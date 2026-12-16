@@ -261,7 +261,7 @@ impl Rig {
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
     async fn grant(&self, grants: Value) {
-        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() };
+        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into(), trusted: false };
         self.reg.set(3, uid(), principal, grants).await.unwrap();
     }
 
@@ -676,7 +676,7 @@ async fn a_pull_request_one_grant_was_admitted_to_is_not_thereby_anothers() {
 
     // A grant cannot widen the prefix, or name one on a capability that has none.
     for (cap, scope) in [("pr.read", json!({"repos": [REPO], "branch_prefix": "feature/"})), ("pr.read", json!({"repos": [REPO], "branch_prefix": "bo"})), ("notes.post", json!({"branch_prefix": "bot/"}))] {
-        let refused = rig.reg.set(3, uid(), Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-42".into() }, json!({ cap: { "scope": scope } })).await;
+        let refused = rig.reg.set(3, uid(), Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-42".into(), trusted: false }, json!({ cap: { "scope": scope } })).await;
         assert!(refused.is_err(), "{cap} {scope}");
     }
 }

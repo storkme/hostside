@@ -7,6 +7,7 @@ use crate::config::Profile;
 use crate::db::{CmdRow, Row, LIVE, VISIBLE};
 use crate::error::{cap, BrokerError};
 use crate::narrow;
+use crate::sandbox_limits;
 use crate::profiles;
 use crate::rules::{self, printable};
 use crate::runner::{Guest, RunnerError};
@@ -1038,8 +1039,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             cap_enabled,
             revoked,
         )?;
-        if !plan.scopes.is_empty() {
-            db.set_grants_scoped(id, &plan.grants, &plan.scopes)?;
+        if !plan.scopes.is_empty() || !plan.limits.is_empty() {
+            db.set_grants_scoped(id, &plan.grants, &plan.scopes, &plan.limits)?;
         }
         // What the source was given travels in its workspace.
         if tainted {
@@ -1074,13 +1075,17 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         bundle: a.bundle.as_deref(),
         cap_enabled,
         principal: cap_enabled.then(|| {
-            json!({
+            let mut p = json!({
                 "client": &*ctx.client,
                 "sandbox": &name,
                 "session": &sid,
-            })
+            });
+            if a.trusted {
+                p["trusted"] = json!(true);
+            }
+            p
         }),
-        grants: cap_enabled.then(|| a.resolve_grants_json_with(&plan.grants, &plan.scopes)),
+        grants: cap_enabled.then(|| a.resolve_grants_json_with(&plan.grants, &plan.scopes, &plan.limits)),
     };
     let made = meta
         .timings
@@ -1283,6 +1288,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         }
         if !plan.scopes.is_empty() {
             o.insert("scopes".into(), Value::Object(plan.scopes.clone()));
+        }
+        if !plan.limits.is_empty() {
+            o.insert("limits".into(), Value::Object(plan.limits.clone()));
         }
     }
     if undone {
@@ -1639,9 +1647,9 @@ async fn sandbox_op(
         "grants" => {
             let (m, n) = read_json(body, false).await?;
             meta.bytes_in = n;
-            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow")) {
+            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow" | "limits")) {
                 return Err(BrokerError::bad(
-                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\"",
+                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\" and \"limits\"",
                 ));
             }
             let Some((req, req_set)) = rules::parse_grant_selection(a, &m)? else {
@@ -1654,6 +1662,8 @@ async fn sandbox_op(
             let cur = row.grant_names();
             let cur_scopes = row.grant_scopes()?;
             let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m)?, &cur_scopes)?;
+            let cur_limits = row.grant_limits()?;
+            let limits = sandbox_limits::effective(a, &cur, &req, sandbox_limits::parse(&m)?, &cur_limits)?;
             let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
             let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
             if !row.cap_enabled && !next.is_empty() {
@@ -1670,7 +1680,7 @@ async fn sandbox_op(
                         "runner",
                         app.runner_of(&row)?.grants(
                             row.vm_id.as_deref().unwrap_or(""),
-                            &a.resolve_grants_json_with(&next, &scopes),
+                            &a.resolve_grants_json_with(&next, &scopes, &limits),
                         ),
                     )
                     .await;
@@ -1705,13 +1715,16 @@ async fn sandbox_op(
                     return Err(app.runner_err(&row, e, "a grants change"));
                 }
             }
-            app.db().set_grants_scoped(row.id, &next, &scopes)?;
+            app.db().set_grants_scoped(row.id, &next, &scopes, &limits)?;
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
                 app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), "added egress grant");
             }
             let mut details = json!({"from": cur, "to": next});
             if scopes != cur_scopes {
                 details["scopes"] = Value::Object(scopes.clone());
+            }
+            if limits != cur_limits {
+                details["limits"] = Value::Object(limits.clone());
             }
             if widened {
                 details["widened"] = json!(true);
@@ -2867,9 +2880,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let runner = app.runner_of(&row)?;
     let a = app.client(&row.client);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
-    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set" | "narrow")) {
+    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set" | "narrow" | "limits")) {
         return Err(BrokerError::bad(
-            "body may only contain disk_mib (disk_mb), grants, grant_set, or narrow",
+            "body may only contain disk_mib (disk_mb), grants, grant_set, narrow, or limits",
         ));
     }
     // Both names of the size: one field, so one of them.
@@ -2894,6 +2907,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     // take a key past what is stored.
     let cur_scopes = row.grant_scopes()?;
     let scopes = narrow::effective(a, &cur_grants, &active_grants, narrow::parse(&m)?, &cur_scopes)?;
+    // The sandbox's own limits: kept unless the request gives them, and judged again against the
+    // client's grant now. Raising or removing one is not a widen (SPEC.md, *Limits for one sandbox*).
+    let cur_limits = row.grant_limits()?;
+    let limits = sandbox_limits::effective(a, &cur_grants, &active_grants, sandbox_limits::parse(&m)?, &cur_limits)?;
     if narrow::widens(a, &cur_grants, &cur_scopes, &active_grants, &scopes) {
         // A trusted client with no `widen` may; a revoked sandbox never.
         if row.revoked || a.widen_rule().is_some() {
@@ -2988,10 +3005,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             .timed("runner", runner.names(&vm_id, &names, any_name))
             .await
             .map_err(|e| app.runner_err(&row, e, "a resume"))?;
-        if row.cap_enabled && (active_grants != row.grant_names() || scopes != cur_scopes) {
+        if row.cap_enabled && (active_grants != row.grant_names() || scopes != cur_scopes || limits != cur_limits) {
             let res = meta
                 .timings
-                .timed("runner", runner.grants(&vm_id, &a.resolve_grants_json_with(&active_grants, &scopes)))
+                .timed("runner", runner.grants(&vm_id, &a.resolve_grants_json_with(&active_grants, &scopes, &limits)))
                 .await;
             match res {
                 Ok(g) => g,
@@ -3038,13 +3055,17 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             bundle: a.bundle.as_deref(),
             cap_enabled,
             principal: cap_enabled.then(|| {
-                json!({
+                let mut p = json!({
                     "client": &row.client,
                     "sandbox": &row.name,
                     "session": sid.as_deref().unwrap_or(""),
-                })
+                });
+                if a.trusted {
+                    p["trusted"] = json!(true);
+                }
+                p
             }),
-            grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes)),
+            grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes, &limits)),
         };
         let booted = meta
             .timings
@@ -3082,7 +3103,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8 WHERE id = ?9",
             params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id],
         )?;
-        db.set_grants_scoped(row.id, &active_grants, &scopes)?;
+        db.set_grants_scoped(row.id, &active_grants, &scopes, &limits)?;
         // The claim ends in the same guard that makes the row `running`: the cap never counts
         // this sandbox twice, so no waiter judges a place taken that is only being handed over.
         db.resuming.remove(&row.id);
@@ -3107,6 +3128,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     }
     if scopes != cur_scopes {
         details["scopes"] = Value::Object(scopes.clone());
+    }
+    if limits != cur_limits {
+        details["limits"] = Value::Object(limits.clone());
     }
     if widened {
         details["widened"] = json!(true);
@@ -4219,6 +4243,7 @@ mod tests {
             held: false,
             logs_until: None,
             grant_scopes: None,
+            grant_limits: None,
             protected: false,
             environment: None,
             environment_build: None,

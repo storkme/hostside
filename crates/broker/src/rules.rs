@@ -91,6 +91,8 @@ pub struct CreatePlan {
     pub grant_set: Option<String>,
     /// The effective scopes of the grants the create narrowed (HS-64).
     pub scopes: crate::narrow::Scopes,
+    /// The `per_minute`/`concurrent` the create gave its grants for this sandbox alone (HS-159).
+    pub limits: crate::sandbox_limits::Limits,
     /// A trusted client's secret shape in its `env`, recorded and not refused.
     pub secret: Option<SecretFound>,
 }
@@ -240,6 +242,7 @@ const CREATE_FIELDS: &[&str] = &[
     "grants",
     "grant_set",
     "narrow",
+    "limits",
     "wait_ms",
 ];
 const COMMAND_FIELDS: &[&str] = &[
@@ -465,6 +468,7 @@ pub fn plan_create(
         None => (a.default_grants(), a.default_grant_set.clone()),
     };
     let scopes = crate::narrow::effective(a, &[], &grants, crate::narrow::parse(m)?, &Default::default())?;
+    let limits = crate::sandbox_limits::effective(a, &[], &grants, crate::sandbox_limits::parse(m)?, &Default::default())?;
     Ok(CreatePlan {
         profiles,
         profile,
@@ -482,6 +486,7 @@ pub fn plan_create(
         grants,
         grant_set,
         scopes,
+        limits,
         secret,
     })
 }

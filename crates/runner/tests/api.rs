@@ -2069,7 +2069,7 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
     reg2.set(
         2,
         920002,
-        hostside_runner::cap::Principal { client: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into() },
+        hostside_runner::cap::Principal { client: "agent-b".into(), sandbox: "sw-agent-b-2".into(), session: "s-11".into(), trusted: false },
         serde_json::json!({"git.push":{}}),
     )
     .await

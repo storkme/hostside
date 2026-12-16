@@ -903,3 +903,46 @@ fn a_trusted_clients_left_out_limits_have_nothing_to_compare_but_its_written_def
     );
     assert!(findings(&unstated, &small_ok, GATEWAY).is_empty());
 }
+
+/// HS-159 (`R-77`): a trusted client has no default daily count, so a grant's `per_day` above the
+/// kind's default is clean on a ceiling that writes none; for any other client it is `over_ceiling`.
+#[test]
+fn a_trusted_clients_day_has_no_default_ceiling() {
+    let fetch = "[clients.coder.grants.\"git.fetch\"]\nscope = { repos = [\"example-org/one\"] }\nlimits = { per_day = 1000000 }";
+    let plain = changed(BROKER, GRANT, fetch);
+    let g = "clients.coder.grants.\"git.fetch\".limits.per_day";
+    assert_eq!(
+        findings(&plain, RUNNER, GATEWAY),
+        [format!("{}over_ceiling: per_day = 1000000, and the capability's ceiling is 200", at(g))],
+        "a client without the key is held to the kind's default"
+    );
+    let trusted = changed(&plain, "runner = \"host1\"", "runner = \"host1\"\ntrusted = true");
+    assert_eq!(findings(&trusted, RUNNER, GATEWAY), Vec::<String>::new(), "a trusted client's day has no default");
+    // A ceiling that writes a daily number still holds a trusted client.
+    let written = changed(GATEWAY, "permissions = { contents = \"read\" }", "permissions = { contents = \"read\" }\nceiling = { per_day = 500 }");
+    assert_eq!(
+        findings(&trusted, RUNNER, &written),
+        [format!("{}over_ceiling: per_day = 1000000, and the capability's ceiling is 500", at(g))],
+    );
+}
+
+/// HS-159, Phase 13 of the KVM proof: the shape its configs have (a trusted `trustcap` with `daycount`, which
+/// writes no limit, on a ceiling that writes no per_day, and `echo` with a per_minute of 100 under the
+/// gateway's 600; `captest` holding `daycount` too) is clean.
+#[test]
+fn the_kvm_proofs_trusted_day_configs_are_clean() {
+    let gateway = format!(
+        "{GATEWAY}\n[upstreams.tool]\nkind = \"unix\"\nsocket = \"/run/hostside-tool/cap.sock\"\ntimeout_secs = 10\n\
+         [capabilities.echo]\nkind = \"backend\"\nupstream = \"tool\"\nmethods = [\"GET\", \"POST\"]\nallow_prefixes = [\"/hello\", \"/after\"]\n\
+         ceiling = {{ per_day = 1000, per_minute = 600, concurrent = 4, body_max_bytes = 65536, response_max_bytes = 1048576 }}\n\
+         [capabilities.daycount]\nkind = \"backend\"\nupstream = \"tool\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/hello\"]\n\
+         ceiling = {{ per_minute = 600, concurrent = 4 }}\n"
+    );
+    let broker = format!(
+        "{BROKER}\n[clients.trustcap]\nlisten = {{ path = \"/run/hostside/trustcap/api.sock\", uid = \"coder\" }}\nrunner = \"host1\"\ntrusted = true\n\
+         [clients.trustcap.grants.daycount]\n[clients.trustcap.grants.echo]\nscope = {{ note = \"from the broker's config\" }}\nlimits = {{ per_minute = 100 }}\n\
+         [clients.captest]\nlisten = {{ path = \"/run/hostside/captest/api.sock\", uid = \"coder\" }}\nrunner = \"host1\"\n\
+         [clients.captest.grants.daycount]\n"
+    );
+    assert_eq!(findings(&broker, RUNNER, &gateway), Vec::<String>::new());
+}

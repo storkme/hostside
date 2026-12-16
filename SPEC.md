@@ -59,7 +59,7 @@ the boot belongs to the session.
   - its current profiles: one, or a list of several whose network is every
     name any of them allows (*Network*, *Profiles that compose*);
   - its stored grants with their narrowed scopes (*Narrowing a grant's
-    scope*);
+    scope*) and limits (*Limits for one sandbox*);
   - `last_used`, an operator's hold, and an operator's revoke.
 
   It lasts until it is deleted: by its client, by the sweep, or at the stop of
@@ -325,10 +325,10 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}` | the sandbox object; see *Network*, *Profiles that compose* |
-| PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) | the sandbox object; see *Capabilities* |
+| PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object; see *Capabilities* |
 | PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
 | GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`). A file over 64 MiB is refused before a byte with `broker_too_large` (413). A smaller one that is over `stream_byte_cap` (16 MiB by default) has its body aborted mid-transfer (*Byte caps on streams*) |
@@ -469,14 +469,16 @@ environment's name (*Environments*). A clone into a copy is a command after
 the create.
 
 `grants` and `grant_set` are optional and mutually exclusive. They select
-configured grants for the client; inline scopes and limits are not accepted.
+configured grants for the client; inline scopes and limits are not accepted
+(`narrow` and `limits`, below, lower a configured grant's for one sandbox).
 An omitted selection uses `default_grant_set`, if configured, otherwise no
 grants. An explicit `"grants": []` is a selection of none, and does not
 fall back to the default. An unknown grant or set is `broker_widen` (403). Stored grants are
 used on resume, with removed config grants dropped; a resume body may select
 only a subset (a trusted client with no `widen` excepted: *Trusted clients*).
 
-`narrow` is optional (HS-64): see *Narrowing a grant's scope*.
+`narrow` is optional (HS-64): see *Narrowing a grant's scope*. `limits` is
+optional (HS-159): see *Limits for one sandbox*.
 
 `wait_ms` is optional: a whole number from 1 to 3600000. See *Waiting
 for room*.
@@ -909,7 +911,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
 | `broker_not_found` | 404 | not the caller's sandbox or command (another client's looks the same as none); a sandbox with no daemon log, asked for `…/commands/daemon/logs`; a sandbox whose guest the runner no longer has (the row is then `gone`); a deleted sandbox's console or network counts past its `logs_until` (*The console*, *The network counts*); not the caller's environment, at any call and as a create's `source.environment` (another client's looks the same as none); a create from an environment whose disk its runner no longer has (the environment is then removed) |
 | `broker_not_running` | 409 | a call that needs the guest, on a sandbox that isn't running; resume first |
-| `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`) or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
+| `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`), the broker's own `over_ceiling` for a sandbox's `limits` over its client's grant, before anything is asked of the runner, at any of the three calls (a stopped sandbox's resume included: *Limits for one sandbox*), or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the client's resume or delete of a sandbox an operator's stop holds, a create whose `source.from` is one, or an environment `PUT` from one; it clears when the operator releases it (*Control socket*) |
 | `broker_protected` | 409 | the client's resume or delete of a sandbox it protected, or an environment `PUT` from one; it clears when the client unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
 | `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
@@ -1237,7 +1239,8 @@ request itself, and **always sets**:
   guest (its usage ledgered).
 
 When capabilities are enabled, the create/start options also contain
-`principal: {"client", "sandbox", "session"}`, the resolved `grants`, and
+`principal: {"client", "sandbox", "session"}` (with `"trusted": true` for a
+trusted client: *Capabilities*), the resolved `grants`, and
 `cap_enabled: true`. The configured `daemon_entrypoint` and `bundle` are
 included when present. The session id is stored before the runner start call.
 
@@ -1385,7 +1388,10 @@ in use); one an operator holds (*Control socket*) is `broker_held`. A protected 
 are checked against the source sandbox's last ones under the client's
 switch rule, as if the source had switched to them (the client's `widen`
 setting; a list by its union, *Profiles that compose*). Taint travels with the
-copy.
+copy. A copy starts **without its source's `limits`**: a sandbox's own limits
+(*Limits for one sandbox*) do not travel, so a copy of a sandbox held to two
+calls a minute has the client's numbers unless its own request states
+`limits` again.
 
 **Created from an environment:** `source: {"environment": "<name>"}` copies
 the environment's disk and takes the environment's defaults, and is judged
@@ -1531,13 +1537,133 @@ names. These checks return `broker_widen` (403). A revoked sandbox is
 tighten-only under either rule, including `PUT /profile`, `PUT /grants`,
 `resume`, and `source.from`. Revoke sets the sticky `revoked` mark; nothing in
 the broker clears it and there is no unrevoke operation. A new sandbox is the
-way to obtain grants again.
+way to obtain grants again. Neither rule covers a sandbox's own `limits`:
+raising or removing one, within the numbers in force without it, is allowed
+under `tighten-only` and `own-profiles` alike (*Limits for one sandbox*; the
+owner's decision of 2026-12-16).
 
 The broker sends the runner `principal: {"client", "sandbox", "session"}`,
-the resolved `grants`, `cap_enabled: true`, and, when configured,
-`daemon_entrypoint` and `bundle`. These options are sent on create and on a
-new-session resume. The session id is written to SQLite before the runner is
-asked to start or resume the guest, so a timed-out boot has the same principal.
+with `"trusted": true` added for a trusted client (*Trusted clients*; the key
+is never sent `false`), the resolved `grants`, `cap_enabled: true`, and, when
+configured, `daemon_entrypoint` and `bundle`. These options are sent on
+create and on a new-session resume. The session id is written to SQLite
+before the runner is asked to start or resume the guest, so a timed-out boot
+has the same principal. A change of grants, and a resume of a sandbox already
+running, register under the principal of the session's start: a change of a
+client's `trusted` reaches a sandbox at its next create or resume from
+stopped.
+
+### Limits for one sandbox
+
+*Since HS-159 (proposal 0014, `R-77`).* A grant's counts (how many of its
+calls a minute, how many at once) come from the capability's ceiling on the
+gateway's menu and the client's grant `limits`. A create, a `PUT …/grants`
+and a resume may carry **`limits`**, which lowers them for that sandbox: an
+object keyed by grant name, each value an object with `per_minute`,
+`concurrent`, or both, each a whole number from 1 (`concurrent` at most
+4294967295), or `null` to drop that key of the sandbox's own (below). Any
+client may send it, trusted or not: lowering is free.
+
+```json
+{"grant_set": "work", "limits": {"git.push": {"per_minute": 2, "concurrent": 1}}}
+```
+
+- The grants it names must be among those the request selects (on a resume
+  with no selection, the stored ones); otherwise `broker_bad_request` (400),
+  `limits."git.push": "git.push" is not among the grants selected`. The
+  shape's refusals are `broker_bad_request` (400) too, each message as
+  given:
+  - `limits` not an object: `limits must be an object keyed by grant name,
+    each {"per_minute": n, "concurrent": n}`;
+  - a grant's value not an object, or an empty one: `limits."git.push" must
+    be an object with per_minute, concurrent or both`;
+  - `per_day`: `limits."git.push".per_day: a sandbox's limits are per_minute
+    and concurrent; a day's count is the client's, shared by its sandboxes`;
+  - any other key (`body_max_bytes`, `response_max_bytes` among them):
+    `limits."git.push".body_max_bytes: a sandbox's limits are per_minute and
+    concurrent`;
+  - a `per_minute` that is not `null` or a whole number from 1 (up to
+    18446744073709551615): `limits."git.push".per_minute: a whole number
+    from 1, or null`; a `concurrent` that is not `null` or a whole number
+    from 1 to 4294967295: `limits."git.push".concurrent: a whole number from
+    1 to 4294967295, or null`.
+- **The one in force.** For each of the two keys a sandbox's grant has one
+  number in force: the lowest of the capability's ceiling (as the menu
+  writes it, or its kind's default; a ceiling written whole as before
+  2026-12-06 without `per_minute` has none for that key), the client's grant
+  `limits` where it writes the key, and the sandbox's `limits` where it
+  gives the key. Where none gives a number there is no limit (only
+  `per_minute`, under that one old ceiling).
+- **Lower than or equal to the one in force, or refused.** A sandbox's
+  limit above the number in force without it is refused as a grant over its
+  ceiling is: `broker_grant_refused` (409), `word: "over_ceiling"`, the
+  `grant` named. Where the client's grant writes the key, the broker refuses
+  it itself before anything is booted or changed: `the grant "git.push" was
+  refused: over_ceiling (limits.per_minute 20 is over this client's grant's
+  10)`. Where only the capability's ceiling is over it, the broker, which
+  does not hold the menu, sends it, and the gateway refuses the grant at
+  registration: the answer is the one that call gives today for a grant the
+  gateway refuses (*Capabilities*), 409 at a create (nothing is kept), at a
+  `PUT …/grants` and at a resume of a sandbox already running (the guest
+  keeps its grants), and `broker_upstream` (502), `upstream_code:
+  "boot_failed"`, at a resume of a stopped sandbox, which stays stopped. A
+  limit equal to the one in force is taken.
+- **Counted for that sandbox alone.** Both keys are counted for each sandbox
+  by its name (docs/cap.md, *Limits*), so a sandbox's `limits` holds that
+  sandbox and no other sandbox of its client. A day's count is the client's
+  and no sandbox sets it.
+- **Kept with the sandbox, as a narrowed scope is.** The broker stores a
+  sandbox's limits with its grants and sends each grant to the runner with
+  them in place of the client's numbers for those keys:
+  `{"scope": …, "limits": {<the client's grant limits, per_minute and
+  concurrent replaced>}}`. A key a request's `limits` omits keeps the value
+  the grant has now (its stored one, or none); a key given `null` drops the
+  sandbox's own value, so the client's grant and the ceiling decide it again
+  (a grant left with neither key has no limits of its own). **That is how a
+  limit is removed**: `{"limits": {"git.push": {"per_minute": null}}}` on a
+  `PUT …/grants` (or a resume) that keeps the grant. Afterwards `GET /_grants`
+  in the guest shows the number in force without it (the client's grant's
+  where written, else the ceiling's), and the sandbox's `GET` shows what it
+  always shows, no limits (below). Leaving the key out of a later request
+  does not remove it; dropping the grant does, with its limits. A resume, and a `PUT
+  …/grants` that keeps a grant and says no `limits` for it, keep its stored
+  limits. A grant newly selected starts with none. Dropping a grant drops its
+  limits; a revoke clears them with the grants.
+- **Judged again whenever kept.** Stored limits are judged at every
+  registration as a request's are: where the operator has since lowered the
+  client's grant (or the ceiling) below one, the call that keeps it is
+  refused as above, naming the grant, its message naming the value as the
+  sandbox's stored one (`the grant "git.push" was refused: over_ceiling (the
+  sandbox's stored limits.per_minute 20 is over this client's grant's 10)`),
+  and a `limits` for that grant in the same request replaces the stored
+  value (`null` drops it). Stored limits that cannot be read
+  fail closed: `broker_internal` (500), never the client's numbers.
+- **Raising one is not a widen** (the owner's decision, 2026-12-16). A
+  request may raise or remove a sandbox's stored limit, up to the number in
+  force without it, under either `widen` rule:
+  the operator's numbers (the ceiling and the client's grant) hold whatever
+  a sandbox's limits say, and a sandbox's own are its caller's guard. Here
+  it differs from a narrowed scope, which `tighten-only` keeps from widening
+  back: a scope is what a sandbox may reach, a limit how fast. It is
+  not recorded as `widened`. A sandbox the operator revoked holds no grants,
+  so it has nothing to raise.
+- **A copy, and a create from an environment, take their own.** A
+  `source.from` copy and a create from an environment have the limits their
+  own request gives, none of the source's. An environment keeps no limits,
+  and its defaults (`PUT /v1/environments/{name}`, `sandbox`) take none: a
+  `limits` there is `broker_refused`, as an unknown key.
+- **Shown.** In the guest, `GET /_grants` shows each capability's limits in
+  force for that sandbox and leaves out a key with no limit (docs/cap.md,
+  *Grants*); its `per_day` and `used_today` are the client's, shared by all
+  its sandboxes. The sandbox object (its `GET`, the list) shows nothing of
+  its limits, set, changed or removed, as it shows nothing of narrowed
+  scopes: only grant names; a client keeps its own record of what it sent,
+  and the guest's `/_grants` is where the numbers in force are read. The audit's `create`, `grants` and `resume` rows carry
+  `limits`, the sandbox's stored limits by grant, when it has any and (for
+  `grants` and `resume`) when they changed (*The audit*).
+- **Where it does not reach.** `limits` lowers a guest's grants alone: a
+  host caller's are the gateway's config. The CLI has no option for it;
+  `limits` is sent by the API, as `narrow` is.
 
 ## Stream
 
@@ -1609,6 +1735,9 @@ profiles and grants, with the grant-specific rules above:
 |---|---|---|
 | `tighten-only` (default) | the new profile's allowed set must be a subset of the current one (a list's set is its union); `deny-all` is always allowed | the assistant. Its VM holds its private repo from the first write, so widening would reopen the route its plan closes. If it needs network after its tree is in, the answer is a new sandbox, not a widen. |
 | `own-profiles` | switching to any of the client's own named profiles, or any list of them, in either direction, but **never to `allow-all`** | the bot (the owner, 2026-11-08: "add a dependency" after the network is cut needs a way back) |
+
+A sandbox's own `limits` on its grants are outside this setting: neither
+rule judges them (*Limits for one sandbox*).
 
 Anything else is refused with `broker_widen`. Widening beyond a client's own
 named profiles is out of scope for the MVP (later it is an approval). Under
@@ -2053,7 +2182,7 @@ field is (`broker_refused`).
 `grants` or `grant_set`; `vcpus`; `mem_mib`; `persistent`;
 `snapshot_expiry_ms`; `timeout_ms`; each of the type a create's field of
 that name has (`broker_bad_request` otherwise). No other: not `disk_mib` (the
-disk's size is the default), not `env`, `task`, `source` or `narrow`, and
+disk's size is the default), not `env`, `task`, `source`, `narrow` or `limits`, and
 not the old `_mb` names. Any other key is `broker_refused`, as an unknown
 create field is; `profile` with `profiles`, and `grants` with `grant_set`,
 are `broker_bad_request`, as in a create. A `profiles` default is a list as
@@ -2754,7 +2883,8 @@ none. A limit that is written holds as it does for any client.
   `long_calls_max`, `idle_secs`, `persistent_unused_secs`, `evictable`,
   `uploads_taint`, `uploads_secret_check` (`true` still refuses an upload),
   `runner`, `bundle`, `daemon_entrypoint`, the grants and their scopes, sets
-  and limits. Which capabilities a client may use stays written, as
+  and limits (but a ceiling's default `per_day` does not apply to it: *No
+  default daily count*, below). Which capabilities a client may use stays written, as
   `grants`: a grant spends someone's key.
 - **Refused on a trusted client at load** (`--check-config` and the start):
   `secret_env_allow`, which would do nothing there (`client <name>:
@@ -2815,6 +2945,37 @@ from the sandbox's row when the sandbox is deleted or `gone`, or its create
 fails, for every client, and the write-ahead log is truncated after it, as the audit's prune does (*The audit*), so neither `broker.db` nor `broker.db-wal` keeps the value (a reader holding the log at that moment delays the truncate: the broker waits for it 100 ms, not its 5 s, and the sweep tries again each pass, as does the broker's start). Nothing the broker answers or writes shows the value: not the sandbox
 object, the control socket's fleet list, `hostsided ps`, the broker's log
 lines, its metrics, or the audit, which keeps the names alone.
+
+**No default daily count** (since HS-159, proposal 0014 `R-77`). For a
+trusted client's sandboxes a capability's `per_day` is the number the menu's
+ceiling writes for it, or the client's grant `limits`, the lower where both
+do; where neither writes one there is none: the kind's default (200 a day
+for a `backend`, 50 for an `http_route`, 100 for a `git_push`, 200 for a
+`git_fetch`; docs/cap.md, *Each kind's default ceiling*) does not apply to
+it. That key alone: every other key of a ceiling keeps the kind's default
+for every client, `per_minute` among them (it bounds one guest, and the
+GitHub ownership rule needs it to be a number). A client without the key
+has the kind's default as before.
+- The day's calls are still counted, by client and capability, as for any
+  client: `GET /_grants` shows `used_today`, and leaves `per_day` out of
+  that capability's `limits`. A call whose count the gateway's store cannot
+  take just then is refused `quota`, as for any client (docs/cap.md,
+  *Limits*).
+- A trusted client's grant may write a `per_day` over the kind's default on
+  a capability whose ceiling writes none: there is no ceiling for it to be
+  over. For a client without the key it is `over_ceiling`, as before.
+  `hostside-check` judges each client's grants by its own key.
+- A ceiling the operator wrote holds. An operator who holds a key in the
+  menu and wants a daily bound on a trusted client writes `per_day` on the
+  capability's ceiling or on the client's grant. Nothing else in hostside
+  bounds what a trusted client's sandboxes spend of a key together
+  (proposal 0014, `K-129`; docs/cap.md, *Known weaknesses*).
+- The gateway learns the client's trust from the runner's registration, as
+  it learns the client's name: the broker's principal carries
+  `"trusted": true` (*Capabilities*). So it is as of the sandbox's create or
+  its last resume from stopped. A mixed pair of binaries never gives a
+  trusted client more than before; docs/cap.md, *`register.sock`*, says what
+  each pair does.
 
 **What it shows.**
 - `GET /v1/status` has `"trusted": true` for a trusted client, and no
@@ -3177,7 +3338,9 @@ notice is its own business.
   workspace as the agent found it at the last boot), `snapshot_*` (the kept
   workspace: its size, its expiry, the create's `snapshot_expiry_ms`), and
   when the running session started and times out (for extend's lifetime
-  cap), active `grants` (JSON names), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it), `protected` (its client's protect),
+  cap), active `grants` (JSON names), `grant_scopes` and `grant_limits`
+  (JSON objects by grant: the narrowed scopes and the sandbox's own limits,
+  null when none), `cap_enabled` and sticky `revoked` and `held` (an operator's stop holds it), `protected` (its client's protect),
   `logs_until` (unix s, set once when it ends for good: until when its
   console is served, *The console*), and `network` (its last session's
   names and caps counts as JSON, as the audit bounds them, written at every
@@ -3210,7 +3373,8 @@ notice is its own business.
   sizes from the seal's answer), `defaults` (JSON, as stored), what its
   sandbox had at the commit (`profile`, its profiles as the sandbox's column
   holds them, `grants` and `grant_scopes` as JSON,
-  as the sandbox's columns are, `tainted`, and `logs_until`, until when that
+  as the sandbox's columns are (not its `grant_limits`: an environment keeps
+  no limits, *Limits for one sandbox*), `tainted`, and `logs_until`, until when that
   sandbox's console is kept), and `last_create_ms` (null until a create
   names it). A delete, and a disk found gone, remove the row.
 - `disks_to_delete`: a disk the broker owes a delete (an environment's,
@@ -3272,7 +3436,7 @@ logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
 |---|---|
-| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
+| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `limits` (by grant, when the create gave any: *Limits for one sandbox*), `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
 | `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
 | `files_get` | `path`, `size` (the file's, as the agent gave it) |
@@ -3281,10 +3445,10 @@ logs, a console, network counts), kills and notices are not kept:
 | `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
-| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
+| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing |
-| `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
+| `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
 | `stream` | the target `unix` path or `port`; never its bytes |
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |

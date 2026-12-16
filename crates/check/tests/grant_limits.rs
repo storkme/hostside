@@ -163,7 +163,7 @@ fn a_limit_given_as_null_is_read_as_left_out_by_both_as_it_always_was() {
     let gateway = GatewayConfig::parse(GATEWAY).unwrap();
     let push = &gateway.capabilities["git.push"];
     let g = push.judge(&json!({"scope": {"repos": ["example-org/example-repo"], "branch_prefix": "bot/"}, "limits": {"per_day": null, "concurrent": 1}})).unwrap();
-    assert_eq!((g.limits.per_day, g.limits.concurrent), (10, 1), "the ceiling's per_day, the grant's concurrent: not `bad_limits`");
+    assert_eq!((g.limits.per_day, g.limits.concurrent), (Some(10), 1), "the ceiling's per_day, the grant's concurrent: not `bad_limits`");
 }
 
 #[test]

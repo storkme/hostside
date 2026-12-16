@@ -163,6 +163,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "protected", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "environment", "TEXT"),
     ("sandboxes", "environment_build", "INTEGER"),
+    ("sandboxes", "grant_limits", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -233,6 +234,9 @@ pub struct Row {
     /// after the environment is replaced or deleted.
     pub environment: Option<String>,
     pub environment_build: Option<i64>,
+    /// The `per_minute` and `concurrent` this sandbox's own request gave its grants (JSON object,
+    /// capability to `{per_minute?, concurrent?}`); a grant not in it has the client's (HS-159).
+    pub grant_limits: Option<String>,
 }
 
 impl Row {
@@ -242,6 +246,23 @@ impl Row {
             .as_deref()
             .and_then(|e| serde_json::from_str(e).ok())
             .unwrap_or_default()
+    }
+
+    /// The limits this sandbox holds for its grants, parsed. Fails closed like
+    /// [`Self::grant_scopes`]: stored limits that cannot be read are `broker_internal`, never the
+    /// client's (higher) numbers.
+    pub fn grant_limits(&self) -> Result<crate::sandbox_limits::Limits, crate::error::BrokerError> {
+        match self.grant_limits.as_deref() {
+            None => Ok(Default::default()),
+            Some(g) => serde_json::from_str(g).map_err(|_| {
+                tracing::error!(sandbox = %self.name, "the stored grant limits are unreadable");
+                crate::error::BrokerError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "broker_internal",
+                    "the stored limits of this sandbox's grants are unreadable; see the broker's log",
+                )
+            }),
+        }
     }
 
     /// The narrowed grants' effective scopes, parsed.
@@ -274,7 +295,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build";
+                    environment, environment_build, grant_limits";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -316,6 +337,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         protected: r.get(35)?,
         environment: r.get(36)?,
         environment_build: r.get(37)?,
+        grant_limits: r.get(38)?,
     })
 }
 
@@ -748,21 +770,24 @@ impl Db {
 
     /// Sets the grants and drops every narrowed scope: a revoke's.
     pub fn set_grants(&self, id: i64, grants: &[String]) -> rusqlite::Result<()> {
-        self.set_grants_scoped(id, grants, &crate::narrow::Scopes::new())
+        self.set_grants_scoped(id, grants, &crate::narrow::Scopes::new(), &crate::sandbox_limits::Limits::new())
     }
 
-    /// Sets the grants and the effective scopes of those narrowed.
+    /// Sets the grants, the effective scopes of those narrowed and the limits the sandbox
+    /// itself holds for them (HS-159).
     pub fn set_grants_scoped(
         &self,
         id: i64,
         grants: &[String],
         scopes: &crate::narrow::Scopes,
+        limits: &crate::sandbox_limits::Limits,
     ) -> rusqlite::Result<()> {
         let json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
         let scopes = (!scopes.is_empty()).then(|| serde_json::Value::Object(scopes.clone()).to_string());
+        let limits = (!limits.is_empty()).then(|| serde_json::Value::Object(limits.clone()).to_string());
         self.conn.execute(
-            "UPDATE sandboxes SET grants = ?1, grant_scopes = ?2 WHERE id = ?3",
-            params![json, scopes, id],
+            "UPDATE sandboxes SET grants = ?1, grant_scopes = ?2, grant_limits = ?3 WHERE id = ?4",
+            params![json, scopes, limits, id],
         )?;
         Ok(())
     }

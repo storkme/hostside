@@ -3,7 +3,7 @@
 capability gateway of Proposal 0005 (`R-21`) and the two rules of Proposal
 0006 (`R-22`, `R-23`).
 
-Drives a running hostsided + hostside-runner across eleven phases (the seventh optional):
+Drives a running hostsided + hostside-runner across thirteen phases (the seventh optional):
   Phase 1 (--sock): no-caps boot (G-15), git-remote-cap presence, inbound
           POST /v1/sandboxes/{name}/stream round-trip + half-close, H-13 refusals.
   Phase 1b (--sock; HS-57): a non-persistent guest crashed by its own root
@@ -135,6 +135,11 @@ Drives a running hostsided + hostside-runner across eleven phases (the seventh o
           shape in a command's args and in a create's env going ahead, the audit naming it and holding none of its bytes
           (rows, table, broker log), the stored env cleared by the delete; a profile change wider than the sandbox's allowed
           and its row saying widened.
+  Phase 13 (--trusted-cap-client-sock and --cap-client-sock, with --broker-audit; HS-159, proposal 0014 R-77): a trusted
+          client's day has no default ceiling and a sandbox's own limits: 201 calls from a real guest on a capability whose
+          ceiling writes no per_day, none refused for a trusted client and the 201st refused `quota` for a client without the
+          key; `limits` on a create lowering one sandbox's per_minute and not its sibling's; one over the grant's, and one
+          over the gateway's ceiling, refused (409) with no sandbox left; a change kept, then removed by null; the audit row.
   Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
           file replaced under the running runner (a new file, so a new identity): an environment
           built before it shows stale true once the sweep has read the runner's health again
@@ -4218,6 +4223,144 @@ def smoke_trusted(sock_path, broker_audit, broker_log):
             safe_delete(sock_path, n)
 
 
+def smoke_sandbox_limits(trusted_sock, plain_sock, broker_audit):
+    """Phase 13 (HS-159, proposal 0014 R-77): a trusted client's day, and limits for one sandbox.
+
+    The gateway's `daycount` capability writes `ceiling = { per_minute = 600, concurrent = 4 }` and NO `per_day`: the
+    backend default (200 a day) is the one in force for a client without the key. (`per_minute` is written only so that
+    201 calls do not take 21 minutes under the default of 10 a minute: the acceptance is about `per_day` not being
+    written.) `trustcap` is trusted; `captest` is not. Each count is the client's, today, and starts again at 00:00 UTC:
+    within five minutes of it the phase waits until it has passed, so both clients' calls fall in one day."""
+    print(f"\n=== Phase 13: a trusted client's day and a sandbox's own limits (HS-159) ({trusted_sock}) ===", flush=True)
+    names = []  # (socket, name)
+
+    def made(sock, body):
+        st, sb = call(sock, "POST", "/v1/sandboxes", body)
+        n = sb.get("name") if isinstance(sb, dict) else None
+        if n:
+            names.append((sock, n))
+        return st, sb, n
+
+    def grants_page(sock, name):
+        st, out, err, _ = run_cmd(sock, name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
+        try:
+            return json.loads(out).get("capabilities", {})
+        except Exception:
+            return {}
+
+    def codes(sock, name, cap, n):
+        """The status of n calls in a row from the guest, as {code: count}, and the last call's refusal word."""
+        script = (
+            f"for i in $(seq 1 {n}); do curl -s -o /dev/null -D /tmp/last.h -w '%{{http_code}}\\n' --unix-socket \"$HOSTSIDE_CAP_SOCK\" http://localhost/call/{cap}/hello; done | sort | uniq -c; "
+            "grep -i '^capability-refusal' /tmp/last.h | tr -d '\\r' || true"
+        )
+        st, out, err, last = run_cmd(sock, name, script, timeout_ms=170000, http_timeout=200)
+        counts, word = {}, None
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                counts[parts[1]] = int(parts[0])
+            elif line.lower().startswith("capability-refusal"):
+                word = line.split(":", 1)[1].strip()
+        return counts, word, f"HTTP {st} {out!r} {err!r}"
+
+    def audit_rows(name):
+        rb = subprocess.run([broker_audit, "--sandbox", name, "--json"], capture_output=True, text=True, timeout=30)
+        rows = []
+        for line in rb.stdout.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        return rows
+
+    # The day's counts start again at 00:00 UTC: within five minutes of it, wait until it has passed, so that both
+    # clients' 201 calls fall in one day.
+    left = 86400 - int(time.time()) % 86400
+    if left < 300:
+        print(f"  (waiting {left + 30} s for 00:00 UTC to pass before the day's counts)", flush=True)
+        time.sleep(left + 30)
+    try:
+        # 1. A trusted client: no daily number, and 201 calls all go through and are counted.
+        st, sb, t = made(trusted_sock, {"task": "kvm-day-trusted", "vcpus": 1, "timeout_ms": 600000, "grants": ["daycount"]})
+        if check("1. trustcap: create with grants=['daycount']: 201", st == 201 and t, f"HTTP {st} {sb}"):
+            held = grants_page(trusted_sock, t).get("daycount", {})
+            lim = held.get("limits", {})
+            # Catches: a trusted client held to the kind's default day, or a day shown that nothing enforces.
+            check("1. trustcap: /_grants daycount.limits has no per_day and per_minute 600", held and "per_day" not in lim and lim.get("per_minute") == 600, f"{held}")
+            counts, word, detail = codes(trusted_sock, t, "daycount", 201)
+            check("1. trustcap: 201 calls to /call/daycount/hello are 201 x 200", counts == {"200": 201}, f"{counts} {detail}")
+            held = grants_page(trusted_sock, t).get("daycount", {})
+            check("1. trustcap: used_today is 201: counted, not refused", held.get("used_today") == 201 and "per_day" not in held.get("limits", {}), f"{held}")
+        # 2. A client without the key: the backend default, 200 a day, and the 201st is refused.
+        st, sb, c = made(plain_sock, {"task": "kvm-day-plain", "vcpus": 1, "timeout_ms": 600000, "grants": ["daycount"]})
+        if check("2. captest: create with grants=['daycount']: 201", st == 201 and c, f"HTTP {st} {sb}"):
+            held = grants_page(plain_sock, c).get("daycount", {})
+            check("2. captest: /_grants daycount.limits.per_day is the default 200", held.get("limits", {}).get("per_day") == 200, f"{held}")
+            counts, word, detail = codes(plain_sock, c, "daycount", 201)
+            # Catches: a default that stopped applying to a client without the key.
+            check("2. captest: 201 calls are 200 x 200 and 1 x 429, the last refused `quota`", counts == {"200": 200, "429": 1} and word == "quota", f"{counts} {word} {detail}")
+        # The two day sandboxes are done: free their room before three more guests start (the runner's mem_budget_mib).
+        for sock, n in [(trusted_sock, t), (plain_sock, c)]:
+            if n:
+                safe_delete(sock, n)
+
+        # 3. One sandbox's own limit: A is held to 2 a minute, its sibling B to the grant's 100.
+        st, sb, a = made(trusted_sock, {"task": "kvm-limit-a", "vcpus": 1, "timeout_ms": 600000, "grants": ["echo"], "limits": {"echo": {"per_minute": 2}}})
+        st_b, sb_b, b = made(trusted_sock, {"task": "kvm-limit-b", "vcpus": 1, "timeout_ms": 600000, "grants": ["echo"]})
+        if check("3. trustcap: sandbox A with limits per_minute 2, sandbox B with none: both 201", st == 201 and st_b == 201 and a and b, f"A {st} {sb} B {st_b} {sb_b}"):
+            la = grants_page(trusted_sock, a).get("echo", {}).get("limits", {})
+            lb = grants_page(trusted_sock, b).get("echo", {}).get("limits", {})
+            check("3. /_grants: A's echo per_minute is 2 and B's 100", la.get("per_minute") == 2 and lb.get("per_minute") == 100, f"A {la} B {lb}")
+            counts, word, detail = codes(trusted_sock, a, "echo", 3)
+            check("3. A: three calls in the minute are 200, 200, 429 `rate_limit`", counts == {"200": 2, "429": 1} and word == "rate_limit", f"{counts} {word} {detail}")
+            counts, word, detail = codes(trusted_sock, b, "echo", 3)
+            check("3. B: three calls in the minute are all 200", counts == {"200": 3}, f"{counts} {detail}")
+
+            # 4. Over the one in force: refused before anything is made, and nothing is left.
+            st_l, listed = call(trusted_sock, "GET", "/v1/sandboxes")
+            before = sorted(x.get("name") for x in listed.get("sandboxes", [])) if isinstance(listed, dict) else None
+            st1, ans1 = call(trusted_sock, "POST", "/v1/sandboxes", {"vcpus": 1, "grants": ["echo"], "limits": {"echo": {"per_minute": 101}}})
+            e1 = ans1.get("error", {}) if isinstance(ans1, dict) else {}
+            check(
+                "4. a create with echo per_minute 101 (the client's grant writes 100): 409 broker_grant_refused over_ceiling, naming the grant's 100",
+                st1 == 409 and e1.get("code") == "broker_grant_refused" and e1.get("word") == "over_ceiling" and "this client's grant's 100" in str(e1.get("message")),
+                f"HTTP {st1} {ans1}",
+            )
+            st2, ans2 = call(trusted_sock, "POST", "/v1/sandboxes", {"vcpus": 1, "grants": ["echo"], "limits": {"echo": {"concurrent": 5}}})
+            e2 = ans2.get("error", {}) if isinstance(ans2, dict) else {}
+            check(
+                "4. a create with echo concurrent 5 (the gateway's ceiling is 4, the grant writes none): 409 broker_grant_refused over_ceiling",
+                st2 == 409 and e2.get("code") == "broker_grant_refused" and e2.get("word") == "over_ceiling",
+                f"HTTP {st2} {ans2}",
+            )
+            for extra in (ans1, ans2):
+                if isinstance(extra, dict) and extra.get("name"):
+                    names.append((trusted_sock, extra["name"]))
+            st_l, listed = call(trusted_sock, "GET", "/v1/sandboxes")
+            after = sorted(x.get("name") for x in listed.get("sandboxes", [])) if isinstance(listed, dict) else None
+            check("4. neither refusal left a sandbox behind", before is not None and before == after, f"before {before} after {after}")
+
+            # 5. Kept, then removed.
+            pm = lambda: grants_page(trusted_sock, a).get("echo", {}).get("limits", {}).get("per_minute")
+            st, ans = call(trusted_sock, "PUT", f"/v1/sandboxes/{a}/grants", {"grants": ["echo"], "limits": {"echo": {"per_minute": 5}}})
+            check("5. PUT /grants with echo per_minute 5: 200, and A's /_grants shows 5", st == 200 and pm() == 5, f"HTTP {st} {ans if st != 200 else ''} shows {pm()}")
+            st, ans = call(trusted_sock, "PUT", f"/v1/sandboxes/{a}/grants", {"grants": ["echo"]})
+            check("5. PUT /grants that says nothing of limits keeps the 5", st == 200 and pm() == 5, f"HTTP {st} {ans if st != 200 else ''} shows {pm()}")
+            st, ans = call(trusted_sock, "PUT", f"/v1/sandboxes/{a}/grants", {"grants": ["echo"], "limits": {"echo": {"per_minute": None}}})
+            check("5. PUT /grants with echo per_minute null removes it: A's /_grants shows the grant's 100 again", st == 200 and pm() == 100, f"HTTP {st} {ans if st != 200 else ''} shows {pm()}")
+            rows = [r.get("details") or {} for r in audit_rows(a) if r.get("kind") == "grants"]
+            with_limits = [d for d in rows if d.get("limits")]
+            check(
+                "5. the audit's grants rows carry limits where they changed (5, then none): the row for 5 is there",
+                any(d["limits"].get("echo", {}).get("per_minute") == 5 for d in with_limits),
+                f"rows {rows}",
+            )
+    finally:
+        for sock, n in names:
+            safe_delete(sock, n)
+
+
 def smoke_waiting_for_room(sock_path, fill_sock_path):
     """Phase 11: the waiting queue is observable only while real guests hold room."""
     print(f"\n=== Phase 11: waiting for room, on real guests (HS-129) ({sock_path}) ===", flush=True)
@@ -5359,6 +5502,7 @@ def main():
     ap.add_argument("--build-client-sock", help="Client broker Unix socket whose client keeps one sandbox and two environments (Phase 10, HS-90): runs `hostside environment build`; needs --hostside-bin and --image-sha256")
     ap.add_argument("--wait-client-sock", help="Client broker Unix socket on a one-running-place budget (Phase 11, HS-129): proves waiting for running room and runner capacity")
     ap.add_argument("--trusted-client-sock", help="Client broker Unix socket whose client is `trusted = true` with no limit written (Phase 12, HS-153); uses --broker-audit and --broker-log")
+    ap.add_argument("--trusted-cap-client-sock", help="Client broker Unix socket whose client is `trusted = true` and holds grants `daycount` and `echo` (Phase 13, HS-159); needs --cap-client-sock and --broker-audit")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
     ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
     ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
@@ -5423,6 +5567,11 @@ def main():
             print("ERROR: --trusted-client-sock also needs --broker-audit", file=sys.stderr)
             sys.exit(2)
         smoke_trusted(args.trusted_client_sock, args.broker_audit, args.broker_log)
+    if args.trusted_cap_client_sock:
+        if not (args.cap_client_sock and args.broker_audit):
+            print("ERROR: --trusted-cap-client-sock also needs --cap-client-sock and --broker-audit", file=sys.stderr)
+            sys.exit(2)
+        smoke_sandbox_limits(args.trusted_cap_client_sock, args.cap_client_sock, args.broker_audit)
     if args.env_client_sock:
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)

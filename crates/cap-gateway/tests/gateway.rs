@@ -196,6 +196,14 @@ allow_prefixes = ["/echo", "/forge", "/hang", "/big"]
 allow_query_keys = ["q"]
 ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 1024, response_max_bytes = 1048576 }
 
+# HS-159: no `per_day` written, so the kind's default (200 a day) applies, except to a trusted client.
+[capabilities."tool.nodday"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/"]
+ceiling = { per_minute = 100000, concurrent = 4 }
+
 [capabilities."tool.slow"]
 kind = "backend"
 upstream = "tool"
@@ -285,7 +293,12 @@ impl Rig {
     }
 
     fn principal() -> Principal {
-        Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into() }
+        Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into(), trusted: false }
+    }
+
+    /// Registers this process's uid as slot 3 for a sandbox of a TRUSTED client.
+    async fn grant_trusted(&self, grants: Value) -> Result<u64, SetError> {
+        self.reg.as_ref().unwrap().set(3, uid(), Principal { trusted: true, ..Rig::principal() }, grants).await
     }
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
@@ -974,4 +987,47 @@ async fn a_refused_body_does_not_spend_the_day() {
     assert_eq!(rig.get("/call/tool.echo/echo/day").await.status, 200);
     assert_eq!(rig.get("/call/tool.echo/echo/day").await.refusal(), (429, "quota"));
     assert_eq!(used().await, Some(2));
+}
+
+// HS-159 (`R-77`): a trusted client has no default daily count.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_clients_day_has_no_default_and_anyone_elses_does() {
+    // Anyone else: the backend's default, 200 a day, and a grant over it refused.
+    let rig = Rig::new().await;
+    assert!(matches!(rig.grant(json!({"tool.nodday": {"limits": {"per_day": 1000000}}})).await, Err(SetError::Grant { word: "over_ceiling", .. })));
+    rig.grant(json!({"tool.nodday": {}})).await.unwrap();
+    for i in 0..200 {
+        assert_eq!(rig.get(&format!("/call/tool.nodday/a{i}")).await.status, 200, "call {i}");
+    }
+    assert_eq!(rig.get("/call/tool.nodday/over").await.refusal(), (429, "quota"));
+    assert_eq!(rig.get("/_grants").await.json()["capabilities"]["tool.nodday"]["limits"]["per_day"], 200);
+
+    // A trusted client: the same menu, more than the default, every call counted, none refused.
+    let rig = Rig::new().await;
+    rig.grant_trusted(json!({"tool.nodday": {}})).await.unwrap();
+    for i in 0..205 {
+        assert_eq!(rig.get(&format!("/call/tool.nodday/a{i}")).await.status, 200, "call {i}");
+    }
+    let page = rig.get("/_grants").await.json();
+    let cap = &page["capabilities"]["tool.nodday"];
+    assert_eq!(cap["used_today"], 205, "counted though there is no limit");
+    assert!(cap["limits"].get("per_day").is_none(), "{cap}");
+    assert_eq!(cap["limits"]["per_minute"], 100000, "the other keys are as for anyone");
+    assert_eq!(cap["limits"]["concurrent"], 4);
+    // A grant's own daily number is still taken, and held.
+    rig.grant_trusted(json!({"tool.nodday": {"limits": {"per_day": 206}}})).await.unwrap();
+    assert_eq!(rig.get("/_grants").await.json()["capabilities"]["tool.nodday"]["limits"]["per_day"], 206);
+    assert_eq!(rig.get("/call/tool.nodday/last").await.status, 200);
+    assert_eq!(rig.get("/call/tool.nodday/over").await.refusal(), (429, "quota"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_written_daily_ceiling_holds_a_trusted_client() {
+    let rig = Rig::new().await;
+    // tool.small writes per_day = 3.
+    assert!(matches!(rig.grant_trusted(json!({"tool.small": {"limits": {"per_day": 4}}})).await, Err(SetError::Grant { word: "over_ceiling", .. })));
+    assert!(matches!(rig.grant_trusted(json!({"tool.small": {"limits": {"per_day": 0}}})).await, Err(SetError::Grant { word: "bad_limits", .. })));
+    rig.grant_trusted(json!({"tool.small": {"limits": {"per_minute": 2}}})).await.unwrap();
+    assert_eq!(rig.get("/_grants").await.json()["capabilities"]["tool.small"]["limits"]["per_day"], 3);
 }

@@ -78,7 +78,7 @@ struct Rig {
 }
 
 fn principal() -> Principal {
-    Principal { client: "agent-a".into(), sandbox: "sw-a-1".into(), session: "s-1".into() }
+    Principal { client: "agent-a".into(), sandbox: "sw-a-1".into(), session: "s-1".into(), trusted: false }
 }
 
 impl Rig {

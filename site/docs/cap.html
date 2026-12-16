@@ -157,7 +157,7 @@ rule below at once and binds nothing.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th></th></tr></thead><tbody><tr><td><code>db_path</code></td><td>the audit and the day's counts; made <code>0600</code>, and a wider file is refused</td></tr><tr><td><code>metrics_listen</code></td><td>optional; loopback only</td></tr><tr><td><code>conf_dir</code></td><td>optional; a directory of <code>*.toml</code> fragments (below)</td></tr><tr><td><code>[listen]</code> <code>front_sock</code>, <code>register_sock</code>, <code>runner_uid</code></td><td>the two sockets, and the one uid that may register slots (default root)</td></tr><tr><td><code>[audit]</code> <code>retention_days</code></td><td>30</td></tr><tr><td><code>[upstreams.&lt;name&gt;]</code></td><td>where calls go, and the one place a credential is named: <em>Upstreams</em>, below</td></tr><tr><td><code>[capabilities."&lt;name&gt;"]</code></td><td>below</td></tr><tr><td><code>[host_callers.&lt;name&gt;]</code></td><td>a caller on the host: <code>listen = { path, uid }</code>, and <code>[host_callers.&lt;name&gt;.grants."&lt;capability&gt;"]</code>, each grant's <code>limits</code> a table of whole numbers as TOML writes them (<code>nan</code>, <code>inf</code>, a datetime, or an array in its place, refused by <code>--check-config</code> naming the key, since 2026-12-15). Named <code>[agents.&lt;name&gt;]</code> until 2026-12-06: the old name is still read, with one warning (<code>&lt;file&gt;: </code>agents<code>is now</code>host_callers<code>; the old name is accepted for now</code>, at the check and once in the log at the start); a config that gives both is refused, naming both</td></tr></tbody></table></div>
 <p>Every capability:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th></th></tr></thead><tbody><tr><td>name</td><td><code>^[a-z0-9][a-z0-9._-]{0,63}$</code>: the broker's rule for a grant's name, which it must match</td></tr><tr><td><code>kind</code></td><td><code>backend</code>, <code>http_route</code>, <code>git_fetch</code> or <code>git_push</code></td></tr><tr><td><code>upstream</code></td><td>one of <code>[upstreams.*]</code>, of a kind this capability's kind goes with</td></tr><tr><td><code>description</code></td><td>optional, 512 bytes: one line for a caller that asks what it holds</td></tr><tr><td><code>ceiling</code></td><td>optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its <strong>kind's default</strong> (the table below), so a capability with no <code>ceiling</code> holds its kind's, and <code>ceiling = { per_day = 50 }</code> holds 50 a day and the default of the rest. The keys: <code>per_day</code>, <code>per_minute</code>, <code>concurrent</code>, <code>body_max_bytes</code> (at most 16 MiB, the front's own cap; <code>pack_max_bytes</code> is the same key by a push's name), <code>response_max_bytes</code> (at most 1 GiB), <code>max_secs</code> (1 to 3600): none zero. <code>max_secs</code> is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind. An operator may lower or raise any key, one at a time. <code>--check-config</code> prints, per capability, the ceiling in force and the keys that took the default. <strong>A config written before that decision keeps its meaning:</strong> a ceiling that gives the four keys that were required then (<code>per_day</code>, <code>concurrent</code>, <code>body_max_bytes</code>, <code>response_max_bytes</code>) and leaves <code>per_minute</code> out has no minute's limit, as it had none. In any other ceiling, <code>per_minute</code> left out is the kind's number</td></tr></tbody></table></div>
-<p><strong>Each kind's default ceiling.</strong> The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited". <a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a> writes each of its ceilings whole; its numbers are its own.</p>
+<p><strong>Each kind's default ceiling.</strong> The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited", with one exception since HS-159 (proposal 0014, <code>R-77</code>): a <strong>trusted</strong> client's sandboxes do not take the kind's <code>per_day</code> (<em>Grants</em>, <em>A trusted client's day</em>, below). <a href="https://github.com/storkme/hostside/blob/main/deploy/hostside-gateway.toml">deploy/hostside-gateway.toml</a> writes each of its ceilings whole; its numbers are its own.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>kind</th><th><code>per_day</code></th><th><code>per_minute</code></th><th><code>concurrent</code></th><th><code>body_max_bytes</code></th><th><code>response_max_bytes</code></th><th><code>max_secs</code></th></tr></thead><tbody><tr><td><code>backend</code></td><td>200</td><td>10</td><td>2</td><td>65536</td><td>1048576</td><td>600</td></tr><tr><td><code>http_route</code></td><td>50</td><td>5</td><td>2</td><td>65536</td><td>1048576</td><td>600</td></tr><tr><td><code>git_push</code></td><td>100</td><td>10</td><td>2</td><td>16777216 (<code>pack_max_bytes</code>)</td><td>1048576</td><td>600</td></tr><tr><td><code>git_fetch</code></td><td>200</td><td>20</td><td>4</td><td>2097152</td><td>268435456</td><td>600</td></tr></tbody></table></div>
 <p>A ceiling that leaves <code>per_minute</code> out, and is not one of those written whole as before, therefore has a minute's limit. <code>hostside-gateway --check-config</code> says it in one line per capability, after its rules hold and before the <code>ok:</code> line: <code>capabilities."&lt;name&gt;": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs</code> (a push's key is named <code>pack_max_bytes</code>; <code>none</code> when nothing took the default, and <code>per_minute = none</code> for a ceiling written whole as before 2026-12-06, without it).</p>
 <p><strong>Whose count each limit is.</strong> <code>per_day</code> is one number for the client and the capability: every sandbox of the client spends it, so jobs run side by side use up one day together. <code>concurrent</code> and <code>per_minute</code> are counted for each sandbox by itself. The table under <em>Limits</em> below says where each is kept.</p>
@@ -337,14 +337,16 @@ start or restart it.</li>
 capability of the menu.</p>
 <ul>
 <li><strong><code>limits</code></strong>: any of <code>per_day</code>, <code>per_minute</code>, <code>concurrent</code>,
-<code>body_max_bytes</code>, <code>response_max_bytes</code>. One left out is the ceiling's.
+<code>body_max_bytes</code>, <code>response_max_bytes</code>. One left out is the ceiling's
+(for a trusted client's slot, a <code>per_day</code> the ceiling does not write is
+none: <em>A trusted client's day</em>, below).
 As the runner registers it, the object is read as serde reads the type: a
 key given as <code>null</code> is left out (the ceiling's number), and an array's items
 would be read as the keys in order, <code>per_day</code> first — which the config files
 refuse before it comes to that (below and <em>The menu</em>), so no such grant
 reaches the runner.
 <code>max_secs</code> is a capability ceiling, not a grant limit: a grant that names it is refused.
-<code>GET /_grants</code> shows it in each capability's <code>limits</code> object, with these five: the ceiling's number, in force for that sandbox's calls.
+<code>GET /_grants</code> shows it in each capability's <code>limits</code> object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: <code>per_minute</code> under a ceiling written whole as before 2026-12-06 without it, and <code>per_day</code> for a trusted client's sandbox where neither the ceiling nor the grant writes one (below).
 One above its ceiling, or zero, or a key the gateway does not know,
 refuses the grant: never clamped, never ignored (<code>P-17</code>). In the broker's
 config.toml, a grant's <code>limits</code> with a key the gateway does not know, or
@@ -383,6 +385,26 @@ scope per sandbox with <code>narrow</code> (<a href="spec.html">SPEC.md</a>, <em
 grant's scope</em>); the broker checks the narrow against the configured
 scope and registers the effective one here, which the gateway judges as
 it judges any scope, against the menu.</li>
+<li><strong>Limited for one sandbox</strong> (HS-159). A client of the broker may lower a
+grant's <code>per_minute</code> and <code>concurrent</code> per sandbox with <code>limits</code>
+(<a href="spec.html">SPEC.md</a>, <em>Limits for one sandbox</em>); the broker checks each
+against the client's grant and registers the grant with those two keys in
+place of the client's. Here it is a grant's <code>limits</code> like any other,
+judged against the ceiling (<code>over_ceiling</code> above it). Both are counted per
+sandbox (<em>Limits</em>), so it holds that sandbox alone.</li>
+<li><strong>A trusted client's day</strong> (HS-159, proposal 0014 <code>R-77</code>). A slot whose
+principal has <code>"trusted": true</code> (<em><code>register.sock</code></em>) is judged with no
+kind's default for <code>per_day</code>: its <code>per_day</code> is the grant's where it gives
+one (not over a ceiling that writes <code>per_day</code>), else the ceiling's where
+the menu writes it, else none. A grant's <code>per_day</code> over the kind's
+default on a ceiling that writes none is then not <code>over_ceiling</code>. With
+none the calls are still counted (<code>used_today</code>, the store's
+<code>daily_usage</code>) and never refused for the day; a count the store cannot
+take still refuses (<code>quota</code>), as for any. Every other key keeps the
+kind's default, <code>per_minute</code> among them. <code>--check-config</code> judges the menu
+alone, with no client in it, so its <code>ceiling in force</code> line still names
+the kind's <code>per_day</code>: for a trusted client's sandboxes it does not hold.
+Host callers are never trusted.</li>
 <li><strong><code>repos</code></strong>: a list of <code>owner/repo</code>, or, in that one form, a whole
 owner: <code>owner/*</code>. No other pattern. Names are compared lowercased, a
 trailing <code>.git</code> taken off. Where the menu's entry has <code>repos</code> of its
@@ -403,7 +425,7 @@ config is.</li>
 <p>Mode <code>0600</code>, and the peer's uid must be <code>runner_uid</code>: any other peer is
 closed unread. JSON lines, 256 KiB at most each, one answer a line. The
 runner's client is <a href="runner.html">runner.md</a>, <em>The capability front</em>.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"sync","slots":[slot…]}</code></td><td><code>{"ok":true}</code></td><td>the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is <strong>left out</strong> and counted (<code>hostside_gateway_sync_rejected_total</code>, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"},"grants":{"&lt;capability&gt;":{…}}}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes. A refused grant's <code>error</code> is <code>grant &lt;name&gt;: &lt;word&gt;</code>: the name as the runner sent it, and why in one closed word (<code>unknown_capability</code>, not on the menu; <code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>, <code>over_ceiling</code>: <em>Grants</em> above). The runner answers a create with the two (<a href="runner.html">runner.md</a>, <em>The API</em>) and the broker hands them to the client (SPEC.md, <em>Capabilities</em>); the gateway's own log keeps the word alone</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr><tr><td><code>{"op":"counts","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's counters so far, the same shape as <code>clear</code>'s; <code>{}</code> for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md <em>The network counts</em>). A connection that is not the latest is refused, as for <code>clear</code>. Not logged</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"sync","slots":[slot…]}</code></td><td><code>{"ok":true}</code></td><td>the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is <strong>left out</strong> and counted (<code>hostside_gateway_sync_rejected_total</code>, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"&lt;capability&gt;":{…}}}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes. A refused grant's <code>error</code> is <code>grant &lt;name&gt;: &lt;word&gt;</code>: the name as the runner sent it, and why in one closed word (<code>unknown_capability</code>, not on the menu; <code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>, <code>over_ceiling</code>: <em>Grants</em> above). The runner answers a create with the two (<a href="runner.html">runner.md</a>, <em>The API</em>) and the broker hands them to the client (SPEC.md, <em>Capabilities</em>); the gateway's own log keeps the word alone</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr><tr><td><code>{"op":"counts","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's counters so far, the same shape as <code>clear</code>'s; <code>{}</code> for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md <em>The network counts</em>). A connection that is not the latest is refused, as for <code>clear</code>. Not logged</td></tr></tbody></table></div>
 <ul>
 <li><strong>A connection owns what it wrote.</strong> Its end removes the slots it wrote,
 and ends their calls: a runner that died holds no grants. A connection
@@ -418,6 +440,38 @@ slot's <code>clear</code> and its connection's end. A grant that comes through a
 <code>set</code> or a <code>sync</code> unchanged is not touched, and its calls go on.</li>
 <li><strong>A new session is a new holder.</strong> A <code>set</code> whose principal differs from
 the slot's record starts its counters again and ends the old one's calls.</li>
+<li><strong><code>trusted</code></strong> (HS-159). The principal may carry <code>"trusted": true</code>, which
+the broker sets for a client with <code>trusted = true</code> in its config and the
+runner passes on as it passes on the client's name. It is sent only when
+true; <code>false</code> and absent are the same, not trusted. It changes one thing:
+the slot's grants are judged with no kind's default <code>per_day</code> (<em>Grants</em>,
+<em>A trusted client's day</em>). It is part of the principal, so a change of it
+is a new holder as above. The binaries are deployed together; a mixed
+pair never gives a trusted client more than before:
+<ul>
+<li><strong>an older runner, this gateway</strong>: the runner sends no <code>trusted</code>, so
+every slot is judged as before, the kind's default <code>per_day</code> included.</li>
+<li><strong>this runner, an older gateway</strong>: an older gateway refuses a principal
+with a key it does not know. A trusted client's <code>set</code> is refused whole
+(<code>set: not a slot</code>), so its create or resume from stopped with
+capabilities fails as a runner failure (<code>boot_failed</code>, the broker's
+<code>broker_upstream</code> 502), and a <code>sync</code> leaves its slots out (counted in
+<code>hostside_gateway_sync_rejected_total</code>, an error in the log), so a
+running sandbox of it loses its grants at the runner's next
+reconnection. A grants change of such a running sandbox, or a resume of
+it while it runs that changes its grants, scopes or limits, is the
+runner's <code>internal</code>: the broker stops the guest (fail closed, as for any
+failed change of grants) and answers <code>broker_upstream</code> 502,
+<code>upstream_code: "internal"</code>. A client without the key is not touched:
+nothing new is sent for it.</li>
+<li><strong>this broker, an older runner</strong>: an older runner refuses a body whose
+principal has a key it does not know (<code>bad_request</code>), so a trusted
+client's create or resume from stopped with capabilities fails
+<code>broker_internal</code> (500), the broker's log saying it made a call the
+runner refused; a client without the key is not touched.</li>
+<li><strong>an older broker, this runner and gateway</strong>: no principal says
+<code>trusted</code>, so everything is as before.</li>
+</ul></li>
 <li><strong><code>generation</code> is the runner's own count</strong>, kept and not judged. What
 orders two writers is the registration connection (above), not a number
 either could send.</li>
@@ -562,7 +616,7 @@ upstream sends a few KiB of headers (GitHub's API does) needs a limit
 with room for them. The audit's <code>resp_bytes</code> is the body's alone.</li>
 </ul>
 <h2 id="limits">Limits</h2>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th>counted per</th><th>kept in</th><th></th></tr></thead><tbody><tr><td><code>concurrent</code></td><td>sandbox (by name) and capability; host caller and capability</td><td>memory</td><td>taken before a request body is read</td></tr><tr><td><code>per_minute</code></td><td>the same</td><td>memory</td><td>a sliding 60 s. A call these two limits refuse is not counted, nor one refused before them (a body whose <code>Content-Length</code> is over its limit); one that passes them and is refused later (a chunked body over its limit, a push that names a ref it may not write) is. Keyed by the sandbox's name, not its session: stopping and resuming does not start a new minute</td></tr><tr><td><code>per_day</code></td><td><strong>client</strong> and capability</td><td><code>daily_usage</code> in the database</td><td>the UTC day. Read and raised in one step by the store's one thread, last of all before the call is sent on; a store that cannot answer refuses, with the same <code>quota</code> answer, and says so in the log (<em>A day's count that could not be taken</em>, below)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th>counted per</th><th>kept in</th><th></th></tr></thead><tbody><tr><td><code>concurrent</code></td><td>sandbox (by name) and capability; host caller and capability</td><td>memory</td><td>taken before a request body is read</td></tr><tr><td><code>per_minute</code></td><td>the same</td><td>memory</td><td>a sliding 60 s. A call these two limits refuse is not counted, nor one refused before them (a body whose <code>Content-Length</code> is over its limit); one that passes them and is refused later (a chunked body over its limit, a push that names a ref it may not write) is. Keyed by the sandbox's name, not its session: stopping and resuming does not start a new minute</td></tr><tr><td><code>per_day</code></td><td><strong>client</strong> and capability</td><td><code>daily_usage</code> in the database</td><td>the UTC day. Read and raised in one step by the store's one thread, last of all before the call is sent on; a store that cannot answer refuses, with the same <code>quota</code> answer, and says so in the log (<em>A day's count that could not be taken</em>, below). A trusted client's slot with no <code>per_day</code> (<em>Grants</em>) is counted the same and never refused for the day</td></tr></tbody></table></div>
 <p>A restart of the gateway forgets the first two and keeps the third
 (<code>K-22</code>). <strong>The day counts calls the gateway set out to send</strong>: a request
 it refused spends nothing of it, so one sandbox's refused requests cannot
@@ -2205,7 +2259,16 @@ with <code>per_day = 50, per_minute = 5</code>, ten sandboxes make fifty counted
 calls (up to four hundred requests to GitHub under the ownership rule)
 inside a minute. <code>per_minute</code> bounds what one sandbox, and so one
 guest, can do; it does not bound the client that holds the key to the
-broker. <strong>Nothing here holds that</strong>: size <code>per_day</code> as the burst.</li>
+broker. <strong>Nothing here holds that</strong>: size <code>per_day</code> as the burst.
+A sandbox's own <code>limits</code> (HS-159) lower that one sandbox's minute and
+in-flight count; they bound nothing across a client's sandboxes either.</li>
+<li><strong>A trusted client may have no day at all</strong> (proposal 0014, <code>K-129</code>).
+Where neither the ceiling nor its grant writes <code>per_day</code>, nothing in
+hostside bounds what a trusted client's sandboxes together spend of a
+key: with <code>per_minute</code> a sandbox's, a client with many sandboxes can
+spend without end. The bound is then the key's own cap at its provider,
+or a <code>per_day</code> the operator writes on the capability's ceiling or on the
+client's grant for a key the host holds.</li>
 </ul>
 <p>Of the kinds that carry a credential:</p>
 <ul>

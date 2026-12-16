@@ -635,7 +635,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     // cannot tell one the gateway remembers (the repository's own, from
     // another branch) from one it does not (a fork's, a plain issue, nothing).
     let writes = method != Method::GET && method != Method::HEAD;
-    if !gw.store.take(&who.account(), cap, limits.per_day).await {
+    if !gw.store.take(&who.account(), cap, limits.per_day.unwrap_or(u64::MAX)).await {
         return refused_after(refusal("quota", StatusCode::TOO_MANY_REQUESTS, "this capability's calls for today are used up (the count starts again at 00:00 UTC) or could not be counted just now"));
     }
 

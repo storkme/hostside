@@ -253,17 +253,18 @@ fn grants(a: &ClientCfg, client: &str, gateway: Option<&GatewayConfig>, findings
         let grant = grant
             .get(cap)
             .expect("resolve_grants_json gives each name it is asked for");
-        let Some(whole) = entry.judge(grant).err() else {
+        let trusted = a.trusted;
+        let Some(whole) = entry.judge_for(grant, trusted).err() else {
             continue;
         };
         // Which field, by the same judge. The scope alone (no limit ever fails empty). The limits
         // beside an empty scope: the judge reads a grant's shape, size and limits before the
         // kind's rules of its scope, so a limit's word there is the limit's, and the empty scope's
         // own refusal (a git grant with no repositories) says the limits passed.
-        let scope = entry.judge(&json!({ "scope": g.scope })).err();
+        let scope = entry.judge_for(&json!({ "scope": g.scope }), trusted).err();
         // The limits as the runner gets them: the table's JSON form, which is what the gateway judges.
         let limits_json = g.limits.json();
-        let limits = match entry.judge(&json!({ "scope": {}, "limits": limits_json })) {
+        let limits = match entry.judge_for(&json!({ "scope": {}, "limits": limits_json }), trusted) {
             Err(e @ (GrantError::BadLimits | GrantError::OverCeiling)) => Some(e),
             _ => None,
         };
@@ -271,7 +272,7 @@ fn grants(a: &ClientCfg, client: &str, gateway: Option<&GatewayConfig>, findings
             findings.push(scope_finding(client, cap, entry, &g.scope, e));
         }
         if let Some(e) = limits {
-            findings.extend(limit_findings(client, cap, entry, &limits_json, e));
+            findings.extend(limit_findings(client, cap, entry, &limits_json, e, trusted));
         }
         if scope.is_none() && limits.is_none() {
             // Neither field alone: the grant as a whole, a shape the broker's file cannot write.
@@ -357,6 +358,7 @@ fn limit_findings(
     entry: &Capability,
     limits: &Value,
     whole: GrantError,
+    trusted: bool,
 ) -> Vec<Finding> {
     // The ceiling in force, as the menu gives it (a grant judged empty would tell too, but a
     // git grant with no repositories is refused before its limits are looked at).
@@ -366,11 +368,11 @@ fn limit_findings(
         for (key, value) in map {
             // The scope beside it is empty, so a refusal that is the scope's own is no key's.
             let Err(e @ (GrantError::BadLimits | GrantError::OverCeiling)) =
-                entry.judge(&json!({ "limits": { key: value } }))
+                entry.judge_for(&json!({ "limits": { key: value } }), trusted)
             else {
                 continue;
             };
-            let text = match (e, ceiling_of(&ceiling, key), value.as_u64()) {
+            let text = match (e, ceiling_of(&ceiling, key, trusted.then(|| entry.ceiling_spec().per_day)), value.as_u64()) {
                 (GrantError::OverCeiling, Some(c), Some(v)) => format!("over_ceiling: {key} = {v}, and the capability's ceiling is {c}"),
                 (GrantError::BadLimits, _, _) => format!("bad_limits: {key} = {value} is not a limit the gateway takes (an unknown key, or a number under 1)"),
                 _ => format!("{e}: {key} = {value}"),
@@ -393,9 +395,9 @@ fn limit_findings(
 }
 
 /// The ceiling's value for the limit a grant names, by the grant's own spelling of it.
-fn ceiling_of(ceiling: &Ceiling, key: &str) -> Option<u64> {
+fn ceiling_of(ceiling: &Ceiling, key: &str, written_day: Option<Option<u64>>) -> Option<u64> {
     match key {
-        "per_day" => Some(ceiling.per_day),
+        "per_day" => written_day.unwrap_or(Some(ceiling.per_day)),
         "per_minute" => ceiling.per_minute,
         "concurrent" => Some(ceiling.concurrent as u64),
         "body_max_bytes" => Some(ceiling.body_max_bytes),

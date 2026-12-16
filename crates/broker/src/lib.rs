@@ -15,6 +15,7 @@ pub mod control;
 mod db;
 pub mod error;
 pub mod narrow;
+pub mod sandbox_limits;
 mod metrics;
 pub mod profiles;
 pub mod rules;

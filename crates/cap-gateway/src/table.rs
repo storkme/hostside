@@ -57,7 +57,7 @@ fn valid_field(s: &str) -> bool {
     !s.is_empty() && s.len() <= PRINCIPAL_FIELD_MAX && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
     // compat(HS-86): `agent` is the old key, from a peer daemon not yet redeployed.
@@ -65,6 +65,15 @@ pub struct Principal {
     pub client: String,
     pub sandbox: String,
     pub session: String,
+    /// The sandbox's client is trusted (proposal 0014, `R-77`): its grants have no
+    /// default daily count. Never sent as `false`; an absent key reads `false`, the
+    /// stricter reading, so an old runner's registration is judged as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trusted: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Principal {
@@ -174,8 +183,8 @@ pub struct SlotTable {
 /// The menu as the table needs it: a name's ceiling, to judge a grant.
 pub type Menu = BTreeMap<String, Capability>;
 
-fn judge(menu: &Menu, name: &str, raw: &Value) -> Result<Grant, GrantError> {
-    menu.get(name).ok_or(GrantError::UnknownCapability)?.judge(raw)
+fn judge(menu: &Menu, name: &str, raw: &Value, trusted: bool) -> Result<Grant, GrantError> {
+    menu.get(name).ok_or(GrantError::UnknownCapability)?.judge_for(raw, trusted)
 }
 
 impl SlotTable {
@@ -208,7 +217,7 @@ impl SlotTable {
             let same = before.as_ref().is_some_and(|b| b.uid == raw.uid && *b.principal == raw.principal);
             let mut grants = BTreeMap::new();
             for (name, value) in &raw.grants {
-                match judge(menu, name, value) {
+                match judge(menu, name, value, raw.principal.trusted) {
                     Ok(grant) => {
                         let kept = before.as_ref().filter(|_| same).and_then(|b| b.grants.get(name)).filter(|h| h.raw == *value && h.grant == grant);
                         grants.insert(name.clone(), kept.cloned().unwrap_or_else(|| Held::new(grant, value.clone())));
@@ -254,7 +263,7 @@ impl SlotTable {
         }
         let mut judged = Vec::with_capacity(raw.grants.len());
         for (name, value) in &raw.grants {
-            match judge(menu, name, value) {
+            match judge(menu, name, value, raw.principal.trusted) {
                 Ok(grant) => judged.push((name.clone(), grant, value.clone())),
                 // The name is the operator's own config (the broker's grant
                 // table), never a guest's string.
@@ -433,6 +442,88 @@ mod tests {
         assert!(serde_json::from_value::<RawSlot>(both).is_err());
     }
 
+    fn trust_menu() -> Menu {
+        use crate::config::CeilingSpec;
+        let cap = |ceiling: CeilingSpec| Capability::Backend {
+            upstream: "u".into(),
+            description: None,
+            methods: vec!["GET".into()],
+            allow_prefixes: vec!["/".into()],
+            allow_query: false,
+            allow_query_keys: vec![],
+            ceiling,
+        };
+        BTreeMap::from([
+            ("none.written".to_string(), cap(CeilingSpec::default())),
+            ("day.written".to_string(), cap(CeilingSpec { per_day: Some(30), ..Default::default() })),
+        ])
+    }
+
+    fn trusted_slot(trusted: bool, grants: Value) -> Value {
+        let mut v = slot(0, 920000, "s-1", grants);
+        if trusted {
+            v["principal"]["trusted"] = json!(true);
+        }
+        v
+    }
+
+    /// HS-159 (`R-77`): a trusted slot has the ceiling's WRITTEN daily number or none.
+    #[test]
+    fn a_trusted_slot_has_no_default_day_and_a_written_one_holds() {
+        let m = trust_menu();
+        let day = |trusted: bool, grants: Value| {
+            let t = SlotTable::new();
+            t.sync(1, vec![], &m);
+            let r = t.set(1, raw(trusted_slot(trusted, grants)), &m);
+            r.map(|_| {
+                let l = granted(&t, 920000, "none.written").map(|h| h.grant.limits).or_else(|| granted(&t, 920000, "day.written").map(|h| h.grant.limits)).unwrap();
+                l
+            })
+        };
+        // No daily number written: the kind's default (200) for anyone else, none for a trusted slot.
+        assert_eq!(day(false, json!({"none.written": {}})).unwrap().per_day, Some(200));
+        assert_eq!(day(true, json!({"none.written": {}})).unwrap().per_day, None);
+        // A grant's own number: over the default is refused for anyone else, taken for a trusted slot.
+        assert!(day(false, json!({"none.written": {"limits": {"per_day": 1000000}}})).unwrap_err().contains("over_ceiling"));
+        assert_eq!(day(true, json!({"none.written": {"limits": {"per_day": 1000000}}})).unwrap().per_day, Some(1000000));
+        assert!(day(true, json!({"none.written": {"limits": {"per_day": 0}}})).unwrap_err().contains("bad_limits"));
+        // A written number holds everyone, and is the trusted slot's number where the grant gives none.
+        assert_eq!(day(true, json!({"day.written": {}})).unwrap().per_day, Some(30));
+        assert_eq!(day(false, json!({"day.written": {}})).unwrap().per_day, Some(30));
+        assert!(day(true, json!({"day.written": {"limits": {"per_day": 31}}})).unwrap_err().contains("over_ceiling"));
+        // The other keys are the kind's defaults for a trusted slot too.
+        let l = day(true, json!({"none.written": {}})).unwrap();
+        assert_eq!((l.per_minute, l.concurrent), (Some(10), 2));
+    }
+
+    #[test]
+    fn a_trusted_sync_is_judged_the_same_way_and_a_change_of_trust_is_a_new_holder() {
+        let m = trust_menu();
+        let t = SlotTable::new();
+        let grants = json!({"none.written": {"limits": {"per_day": 500}}});
+        assert_eq!(t.sync(1, vec![trusted_slot(false, grants.clone())], &m), 1, "over the default: left out");
+        assert_eq!(t.sync(2, vec![trusted_slot(true, grants.clone())], &m), 0);
+        assert_eq!(granted(&t, 920000, "none.written").unwrap().grant.limits.per_day, Some(500));
+        // Trust withdrawn at the next registration: the held grant is judged again, and refused.
+        assert!(t.set(2, raw(trusted_slot(false, grants)), &m).is_err());
+    }
+
+    #[test]
+    fn the_principals_trust_is_never_sent_false_and_an_old_one_reads_untrusted() {
+        let old: Principal = serde_json::from_value(json!({"client": "a", "sandbox": "s", "session": "1"})).unwrap();
+        assert!(!old.trusted);
+        assert_eq!(serde_json::to_value(&old).unwrap(), json!({"client": "a", "sandbox": "s", "session": "1"}), "no key for false");
+        let new: Principal = serde_json::from_value(json!({"client": "a", "sandbox": "s", "session": "1", "trusted": true})).unwrap();
+        assert_eq!(serde_json::to_value(&new).unwrap()["trusted"], true);
+        // A principal with another extra key is still refused: a set whole, a sync leaves the slot out.
+        let odd = |v: Value| json!({"slot": 0, "uid": 920000, "principal": v, "grants": {}});
+        assert!(serde_json::from_value::<RawSlot>(odd(json!({"client": "a", "sandbox": "s", "session": "1", "extra": 1}))).is_err());
+        let t = SlotTable::new();
+        let m = trust_menu();
+        assert_eq!(t.sync(1, vec![odd(json!({"client": "a", "sandbox": "s", "session": "1", "extra": 1})), odd(json!({"client": "a", "sandbox": "s", "session": "1"}))], &m), 1);
+        assert!(matches!(t.lookup(920000, "none.written"), Lookup::NotGranted(_)), "the one with no extra key stands");
+    }
+
     fn granted(t: &SlotTable, uid: u32, cap: &str) -> Option<Arc<Held>> {
         match t.lookup(uid, cap) {
             Lookup::Granted(_, h) => Some(h),
@@ -498,7 +589,7 @@ mod tests {
         // One narrowed: its calls end, the other's go on.
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {"limits": {"per_day": 1}}}))), &m).unwrap();
         assert!(!*r.borrow() && *w.borrow());
-        assert_eq!(granted(&t, 920000, "a.write").unwrap().grant.limits.per_day, 1);
+        assert_eq!(granted(&t, 920000, "a.write").unwrap().grant.limits.per_day, Some(1));
         // One removed.
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.write": {"limits": {"per_day": 1}}}))), &m).unwrap();
         assert!(*r.borrow());

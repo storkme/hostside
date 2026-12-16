@@ -510,7 +510,10 @@ pub struct Limits {
 /// The limits a grant holds once judged against its ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Effective {
-    pub per_day: u64,
+    /// `None` for a trusted client's grant where neither the ceiling nor the grant
+    /// writes a daily number (HS-159): `GET /_grants` leaves the key out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_day: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_minute: Option<u64>,
     pub concurrent: u32,
@@ -622,6 +625,12 @@ impl Ceiling {
     /// A grant's `{scope, limits}` against this ceiling. Both keys may be
     /// absent; nothing else may be present.
     pub fn judge(&self, grant: &Value) -> Result<Grant, GrantError> {
+        self.judge_day(grant, Some(self.per_day))
+    }
+
+    /// As [`Self::judge`], with the daily number a grant is held to: the ceiling's
+    /// for everyone, and for a trusted client the one the menu WROTE, or none.
+    pub fn judge_day(&self, grant: &Value, day: Option<u64>) -> Result<Grant, GrantError> {
         let obj = grant.as_object().ok_or(GrantError::BadGrant)?;
         if obj.keys().any(|k| k != "scope" && k != "limits") {
             return Err(GrantError::BadGrant);
@@ -660,7 +669,13 @@ impl Ceiling {
         };
         Ok(Grant {
             limits: Effective {
-                per_day: pick(limits.per_day, self.per_day)?,
+                per_day: match day {
+                    Some(c) => Some(pick(limits.per_day, c)?),
+                    None => match limits.per_day {
+                        Some(0) => return Err(GrantError::BadLimits),
+                        v => v,
+                    },
+                },
                 per_minute,
                 concurrent: pick(limits.concurrent, self.concurrent)?,
                 body_max_bytes: pick(limits.body_max_bytes, self.body_max_bytes)?,
@@ -864,7 +879,17 @@ impl Capability {
     /// read; for the other kinds the gateway enforces it, and a key it does
     /// not know is refused here (`crate::scope`).
     pub fn judge(&self, grant: &Value) -> Result<Grant, GrantError> {
-        let mut judged = self.ceiling().judge(grant)?;
+        self.judge_for(grant, false)
+    }
+
+    /// As [`Self::judge`] for a grant of a client that is `trusted` or not. A trusted
+    /// client's daily count is the one the capability's ceiling WRITES, or none: the
+    /// kind's default `per_day` does not apply to it (proposal 0014, `R-77`). Every
+    /// other key is judged as for anyone.
+    pub fn judge_for(&self, grant: &Value, trusted: bool) -> Result<Grant, GrantError> {
+        let ceiling = self.ceiling();
+        let day = if trusted { self.ceiling_spec().per_day } else { Some(ceiling.per_day) };
+        let mut judged = ceiling.judge_day(grant, day)?;
         let ceiling = self.repos_ceiling();
         judged.rules = match self {
             Capability::Backend { .. } => Rules::Free,
@@ -1710,10 +1735,10 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
     fn a_grant_inherits_narrows_and_never_widens() {
         let c = Ceiling { per_day: 100, per_minute: Some(10), concurrent: 2, body_max_bytes: 1024, response_max_bytes: 4096, max_secs: 600 };
         let g = c.judge(&json!({})).unwrap();
-        assert_eq!(g.limits, Effective { per_day: 100, per_minute: Some(10), concurrent: 2, body_max_bytes: 1024, response_max_bytes: 4096, max_secs: 600 });
+        assert_eq!(g.limits, Effective { per_day: Some(100), per_minute: Some(10), concurrent: 2, body_max_bytes: 1024, response_max_bytes: 4096, max_secs: 600 });
         assert_eq!(g.scope_header, None);
         let g = c.judge(&json!({"scope": {"repos": ["a/b"]}, "limits": {"per_day": 5, "per_minute": 1, "concurrent": 1}})).unwrap();
-        assert_eq!((g.limits.per_day, g.limits.per_minute, g.limits.concurrent), (5, Some(1), 1));
+        assert_eq!((g.limits.per_day, g.limits.per_minute, g.limits.concurrent), (Some(5), Some(1), 1));
         assert_eq!(g.scope_header.as_deref(), Some(r#"{"repos":["a/b"]}"#));
         for (grant, want) in [
             (json!({"limits": {"per_day": 101}}), GrantError::OverCeiling),
@@ -2490,7 +2515,7 @@ path_template = "/items"
         let d = CapKind::Backend.default_ceiling();
         let (day, minute, concurrent, body, response) = (d.per_day, d.per_minute.unwrap(), d.concurrent, d.body_max_bytes, d.response_max_bytes);
         let at = bare.judge(&json!({"limits": {"per_day": day, "per_minute": minute, "concurrent": concurrent, "body_max_bytes": body, "response_max_bytes": response}})).unwrap();
-        assert_eq!(at.limits, Effective { per_day: day, per_minute: Some(minute), concurrent, body_max_bytes: body, response_max_bytes: response, max_secs: d.max_secs });
+        assert_eq!(at.limits, Effective { per_day: Some(day), per_minute: Some(minute), concurrent, body_max_bytes: body, response_max_bytes: response, max_secs: d.max_secs });
         assert_eq!(bare.judge(&json!({})).unwrap().limits, at.limits, "left out, a limit is the ceiling's");
         for (over, key) in [
             (json!({"limits": {"per_day": day + 1}}), "per_day"),
@@ -2612,7 +2637,7 @@ path_template = "/items"
         assert_eq!(trap, json!({"per_day": null}));
         assert!(serde_json::from_value::<Limits>(trap.clone()).is_ok());
         let notes = &Config::parse(BASE).unwrap().capabilities["notes.read"];
-        assert_eq!(notes.judge(&json!({"limits": trap})).unwrap().limits.per_day, 100, "the ceiling's number, in its place");
+        assert_eq!(notes.judge(&json!({"limits": trap})).unwrap().limits.per_day, Some(100), "the ceiling's number, in its place");
     }
 
     #[test]
@@ -2649,9 +2674,9 @@ path_template = "/items"
         let cfg = Config::parse(BASE).unwrap();
         let notes = &cfg.capabilities["notes.read"];
         let g = notes.judge(&json!({"limits": {"per_day": null}})).unwrap();
-        assert_eq!((g.limits.per_day, g.limits.per_minute, g.limits.concurrent), (100, Some(10), 2));
+        assert_eq!((g.limits.per_day, g.limits.per_minute, g.limits.concurrent), (Some(100), Some(10), 2));
         let g = notes.judge(&json!({"limits": {"per_day": null, "per_minute": 1}})).unwrap();
-        assert_eq!((g.limits.per_day, g.limits.per_minute), (100, Some(1)));
+        assert_eq!((g.limits.per_day, g.limits.per_minute), (Some(100), Some(1)));
         let g = notes.judge(&json!({"limits": {"per_day": null, "per_minute": null, "concurrent": null, "body_max_bytes": null, "response_max_bytes": null}})).unwrap();
         assert_eq!(g.limits, notes.ceiling().judge(&json!({})).unwrap().limits);
         // The type, as on main: `Option<u64>`'s reading of `null` is `None`.

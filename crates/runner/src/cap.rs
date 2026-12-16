@@ -430,6 +430,16 @@ pub struct Principal {
     pub client: String,
     pub sandbox: String,
     pub session: String,
+    /// The sandbox's client is trusted (proposal 0014, `R-77`): the gateway holds its
+    /// grants to no default daily count. Passed on as the broker gave it; never
+    /// sent as `false`, so an old gateway sees a principal it knows. An absent key
+    /// reads `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trusted: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Principal {
@@ -961,6 +971,17 @@ async fn handle_counts(
 
 #[cfg(test)]
 mod tests {
+    /// HS-159: the trust is passed on as the broker gave it, never sent as `false`, and absent reads `false`.
+    #[test]
+    fn a_principals_trust_is_sent_only_when_true_and_an_absent_key_is_untrusted() {
+        let plain: Principal = serde_json::from_str(r#"{"client":"a","sandbox":"s","session":"1"}"#).unwrap();
+        assert!(!plain.trusted);
+        assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({"client":"a","sandbox":"s","session":"1"}));
+        let trusted: Principal = serde_json::from_str(r#"{"client":"a","sandbox":"s","session":"1","trusted":true}"#).unwrap();
+        assert_eq!(serde_json::to_value(&trusted).unwrap(), serde_json::json!({"client":"a","sandbox":"s","session":"1","trusted":true}));
+        assert!(serde_json::from_str::<Principal>(r#"{"client":"a","sandbox":"s","session":"1","extra":1}"#).is_err());
+    }
+
     /// compat(HS-86): a broker not yet redeployed names the principal's first field `agent`.
     #[test]
     fn a_principal_under_the_old_agent_key_is_read_and_both_keys_are_refused() {
@@ -1072,6 +1093,7 @@ mod tests {
             client: "agent-a".into(),
             sandbox: "sw-agent-a-1".into(),
             session: "s-1".into(),
+            trusted: false,
         };
         let gen1 = reg
             .set(0, 920000, principal.clone(), serde_json::json!({"git.push": {}}))
@@ -1139,7 +1161,7 @@ mod tests {
     #[tokio::test]
     async fn a_grant_refusal_after_a_reconnect_is_not_a_clean_refusal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-1".into(), session: "s-1".into() };
+        let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-1".into(), session: "s-1".into(), trusted: false };
         for drop_first in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("register.sock");
@@ -1311,6 +1333,7 @@ mod tests {
             client: "agent-a".into(),
             sandbox: "sw-a-1".into(),
             session: "s-1".into(),
+            trusted: false,
         };
         reg.set(0, 920000, principal.clone(), serde_json::json!({ "git.push": {} }))
             .await
@@ -1419,6 +1442,7 @@ mod tests {
             client: "agent-a".into(),
             sandbox: "sw-a-1".into(),
             session: "s-1".into(),
+            trusted: false,
         };
         reg.set(0, 920000, principal, serde_json::json!({ "git.push": {} }))
             .await
@@ -1453,6 +1477,7 @@ mod tests {
             client: "agent-a".into(),
             sandbox: "sw-agent-a-1".into(),
             session: "s-1".into(),
+            trusted: false,
         };
         // Nothing listens.
         let reg = CapRegistry::new(sock.clone(), None);

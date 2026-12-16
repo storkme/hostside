@@ -11,7 +11,7 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; the last four include
+# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; the last four include
 # environments (HS-90), the command-line client's build and waiting for room (HS-129): the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
@@ -469,7 +469,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/trustbot /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/trustbot /run/hostside/trustcap /run/hostside/control
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 
@@ -793,6 +793,8 @@ disk_mib_default = 1024
 scope = { note = "from the broker's config" }
 limits = { per_day = 50 }
 [clients.captest.grants.slow]
+# HS-159 (Phase 13): no limits of its own, on a capability whose ceiling writes no per_day.
+[clients.captest.grants.daycount]
 [clients.captest.grants."git.fetch"]
 scope = { repos = ["test-org/test-repo", "test-org/big-repo", "test-org/slow-repo", "test-org/empty-repo"] }
 [clients.captest.grants."git.push"]
@@ -941,6 +943,16 @@ EOF
 [clients.trustbot]
 listen = { kind = "unix", uid = "root" }
 trusted = true
+
+# HS-159 (Phase 13): a trusted client with grants. daycount writes no limit (and the gateway's ceiling writes no
+# per_day); echo writes a per_minute of 100 under the gateway's 600. Derived socket path, as trustbot's.
+[clients.trustcap]
+listen = { kind = "unix", uid = "root" }
+trusted = true
+[clients.trustcap.grants.daycount]
+[clients.trustcap.grants.echo]
+scope = { note = "from the broker's config" }
+limits = { per_minute = 100 }
 EOF
     fi
 
@@ -1403,6 +1415,17 @@ upstream = "tool"
 methods = ["GET"]
 allow_prefixes = ["/live"]
 ceiling = { per_day = 100, concurrent = 2, body_max_bytes = 1, response_max_bytes = 1048576 }
+
+# HS-159 (cap_smoke.py's Phase 13): a ceiling that does NOT write per_day, so the backend default (200 a day) is the one
+# in force for a client without the key, and none for a trusted one. per_minute is written only so that 201 calls do not
+# take 21 minutes under the default of 10 a minute.
+[capabilities.daycount]
+kind = "backend"
+upstream = "tool"
+description = "Counts what a day allows."
+methods = ["GET"]
+allow_prefixes = ["/hello"]
+ceiling = { per_minute = 600, concurrent = 4 }
 EOF
     if [ -z "${HOSTSIDE_HOLD:-}" ]; then
         cat >> /etc/hostside-gateway/config.toml <<'EOF'
@@ -1740,6 +1763,7 @@ SHEOF
         return 0
     fi
     wait_ready hostsided "$BROKER_PID" 50 /run/hostside/trustbot/api.sock
+    wait_ready hostsided "$BROKER_PID" 50 /run/hostside/trustcap/api.sock
     claude_arg=()
     proof_long_arg=()
     [ "${HOSTSIDE_PROOF_LONG_CALL:-}" != 1 ] || proof_long_arg=(--long-call)
@@ -1757,6 +1781,7 @@ SHEOF
         --build-client-sock /run/hostside/recipebot/api.sock \
         --wait-client-sock /run/hostside/waitbot/api.sock \
         --trusted-client-sock /run/hostside/trustbot/api.sock \
+        --trusted-cap-client-sock /run/hostside/trustcap/api.sock \
         --hostside-bin /opt/hostside/hostside \
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \

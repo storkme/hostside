@@ -41,8 +41,9 @@ does not touch the runner, the proxy, the gateway or the guest.
 scripts/ci_local.sh
 ```
 
-It runs what CI runs (the scrub check, the tests, the guest agent's static
-build) and checks first that its list of steps is still the workflow's. Its
+It runs what CI runs (the scrub check, the changelog check, the site build,
+the lints, the tests, the guest agent's static build and the aarch64 check)
+and checks first that its list of steps is still the workflow's. Its
 last line names the commit and gives each step's result; paste it into the
 pull request. A run on a tree with uncommitted changes says so and does not
 count. Hosted CI runs on pull requests and on `main` only. When it cannot run,
@@ -68,6 +69,38 @@ TMPDIR=/tmp cargo test --workspace --locked
 
 Such a run is a check, not the record a pull request is merged on: it has no
 last line, and it skips the static build.
+
+## The lints
+
+CI and `scripts/ci_local.sh` run two checks over the Rust tree:
+
+```sh
+cargo clippy --workspace --locked --all-targets -- -D warnings
+python3 scripts/unsafe_ratchet.py
+```
+
+`clippy ... -D warnings` fails on any warning clippy or rustc gives, in the
+shipped code and its tests. The tree says a pattern is deliberate with
+`#[allow(clippy::lint)]` and a word on why, as `too_many_arguments` already
+does in places. Run it against the toolchain CI uses (stable) before pushing:
+a lint new in a newer clippy is still a failure.
+
+`unsafe_ratchet.py` is the unsafe ratchet: every `unsafe` the branch *adds* —
+a block, `unsafe fn`/`impl`/`extern`/`trait` — must carry a `// SAFETY:` (or
+`# Safety` on the item) within eight lines of it, saying why the preconditions
+hold. It reads the diff against the branch the pull request targets, and
+treats a line already in the base (moved, or re-wrapped) as not added. It is a
+ratchet, not an audit: the justifications the tree does not yet have are not a
+failure; it stops the next `unsafe` from arriving without one.
+
+**rustfmt is not enforced, for now.** A pass over the tree (2026-12-16)
+changed 170 files and about 20,000 lines even tuned down (`max_width = 400`,
+`use_small_heuristics = "Max"`, `reorder_imports = false`): rustfmt reflows
+structure, not only width, so no `max_width` avoids it, and the one commit
+would bury `git blame`. If it is adopted later, the path is that one commit
+plus a `.git-blame-ignore-revs` naming it, with
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` so blame skips it —
+not an incremental pass that reflows every file a change touches.
 
 ## The changelog
 

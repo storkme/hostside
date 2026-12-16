@@ -767,8 +767,8 @@ fn bind_unix(path: &Path, owner: Option<(u32, u32)>) -> io::Result<StdUnixListen
             if libc::fchmod(fd, 0o600) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let mut addr: libc::sockaddr_un = std::mem::zeroed();
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            // 108: `sun_path`'s length on this platform.
+            let mut addr = libc::sockaddr_un { sun_family: libc::AF_UNIX as libc::sa_family_t, sun_path: [0; 108] };
             let bytes = path.as_os_str().as_bytes();
             if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "a socket path of 1 to 107 bytes"));

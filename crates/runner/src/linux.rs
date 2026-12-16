@@ -7,6 +7,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 
@@ -25,8 +26,7 @@ fn ret(r: libc::c_int) -> io::Result<()> {
 
 /// `chown(2)`: the owner and the group of the file at `path`.
 pub fn chown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    let c = cstr(path)?;
-    ret(unsafe { libc::chown(c.as_ptr(), uid, gid) })
+    std::os::unix::fs::chown(path, Some(uid), Some(gid))
 }
 
 /// `chown(2)` as the runner makes it: root's work. When the runner is not root (the unit tests,
@@ -50,8 +50,7 @@ pub fn fchmod(fd: RawFd, mode: u32) -> io::Result<()> {
 
 /// `chmod(2)` on the file at `path`.
 pub fn chmod(path: &Path, mode: u32) -> io::Result<()> {
-    let c = cstr(path)?;
-    ret(unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) })
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 /// What `stat(2)` says, as plain numbers.
@@ -214,10 +213,10 @@ pub fn resolve_uid(name: &str) -> io::Result<u32> {
 pub const PROXY_NOFILE: u64 = 65_536;
 
 pub fn nofile_for_child() -> io::Result<(u64, u64)> {
-    let mut cur: libc::rlimit = unsafe { std::mem::zeroed() };
+    let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     ret(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) })?;
-    let hard = cur.rlim_max as u64;
-    let soft = PROXY_NOFILE.min(hard).max(cur.rlim_cur as u64);
+    let hard = cur.rlim_max;
+    let soft = PROXY_NOFILE.min(hard).max(cur.rlim_cur);
     if soft < 1024 {
         tracing::warn!(soft, hard, "RLIMIT_NOFILE is below 1024: a proxy's tunnels may run out of descriptors");
     }
@@ -422,11 +421,11 @@ pub fn proc_uid(pid: u32) -> io::Result<u32> {
 /// file's, so an `fchown` of the descriptor would not move the file.)
 pub fn bind_unix_private(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // 108: `sun_path`'s length on this platform.
+    let mut addr = libc::sockaddr_un { sun_family: libc::AF_UNIX as libc::sa_family_t, sun_path: [0; 108] };
     if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a socket path of 1 to 107 bytes"));
     }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     addr.sun_path[..bytes.len()].iter_mut().zip(bytes).for_each(|(slot, byte)| *slot = *byte as libc::c_char);
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
     if fd < 0 {
@@ -499,7 +498,7 @@ pub struct PeerCred {
 }
 
 pub fn peer_cred(fd: RawFd) -> io::Result<PeerCred> {
-    let mut c: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     ret(unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut c as *mut libc::ucred as *mut libc::c_void, &mut len) })?;
     Ok(PeerCred { pid: c.pid, uid: c.uid, gid: c.gid })
@@ -610,8 +609,8 @@ pub fn connect_unix_as(dir: &Path, name: &std::ffi::OsStr, uid: u32, gid: u32) -
     let sock = unsafe { OwnedFd::from_raw_fd(sock) };
     let mut path = format!("/proc/self/fd/{}/", dfd.as_raw_fd()).into_bytes();
     path.extend_from_slice(name_bytes);
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // 108: `sun_path`'s length on this platform.
+    let mut addr = libc::sockaddr_un { sun_family: libc::AF_UNIX as libc::sa_family_t, sun_path: [0; 108] };
     if path.len() >= addr.sun_path.len() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a socket's path past 107 bytes"));
     }
@@ -655,12 +654,8 @@ pub struct Dir(OwnedFd);
 impl Dir {
     /// The directory at `path`, whose components above the last are trusted (root's).
     pub fn open(path: &Path) -> io::Result<Dir> {
-        let c = cstr(path)?;
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Dir(unsafe { OwnedFd::from_raw_fd(fd) }))
+        let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+        Ok(Dir(OwnedFd::from(dir)))
     }
 
     fn fd(&self) -> RawFd {
@@ -759,8 +754,7 @@ impl Dir {
         }
         // fchmodat follows a symlink, but the descriptor's own entry in /proc/self/fd is the
         // inode it was opened on (checked above not to be a symlink).
-        let via = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).expect("no NUL");
-        ret(unsafe { libc::chmod(via.as_ptr(), mode as libc::mode_t) })?;
+        std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), std::fs::Permissions::from_mode(mode))?;
         if let Some((uid, gid)) = owner {
             if is_root() {
                 ret(unsafe { libc::fchownat(fd.as_raw_fd(), empty.as_ptr() as *const libc::c_char, uid, gid, libc::AT_EMPTY_PATH) })?;

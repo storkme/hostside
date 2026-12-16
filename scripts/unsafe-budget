@@ -2,4 +2,4 @@
 # Counted by `scripts/unsafe_ratchet.py --count` over `crates/**/*.rs`, tests
 # included. A rise needs a reason and this number raised in the same change;
 # lower it when work lands. `docs/unsafe.md` is the map behind it.
-432
+384

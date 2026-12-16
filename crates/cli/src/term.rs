@@ -64,7 +64,7 @@ fn install_panic_hook() {
 
 /// Rows and columns of the terminal on `fd`, if it is one.
 pub fn size(fd: i32) -> Option<(u16, u16)> {
-    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+    let mut w = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
     if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut w) } != 0 || w.ws_row == 0 || w.ws_col == 0 {
         return None;
     }

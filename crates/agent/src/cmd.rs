@@ -38,6 +38,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -611,11 +612,8 @@ impl Registry {
 /// `/work/.sb/cmd`: the agent's directory of commands, opened through
 /// `/work`'s descriptor, under no symlink. Made when `make` and not there.
 pub fn open_cmd_dir(make: bool) -> io::Result<OwnedFd> {
-    let work = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if work < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let work = unsafe { OwnedFd::from_raw_fd(work) };
+    let work = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/work")?;
+    let work = OwnedFd::from(work);
     loop {
         match open_beneath(work.as_raw_fd(), c".sb/cmd", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
             Ok(fd) => return Ok(fd),
@@ -1366,11 +1364,8 @@ pub(crate) struct DaemonPipes {
 /// it is opened. Its two readers and its one writer are started, and the
 /// pipes' writing ends are for the fork.
 pub(crate) fn daemon_log() -> io::Result<DaemonPipes> {
-    let work = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if work < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let work = unsafe { OwnedFd::from_raw_fd(work) };
+    let work = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/work")?;
+    let work = OwnedFd::from(work);
     let (pipes, cmd) = daemon_log_under(work.as_raw_fd())?;
     let _ = DAEMON.set(cmd);
     Ok(pipes)
@@ -1885,23 +1880,18 @@ mod tests {
         static N: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!("hostside-agent-cmddir-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir(&path).unwrap();
-        let cpath = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).unwrap();
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        assert!(fd >= 0);
-        (path, unsafe { OwnedFd::from_raw_fd(fd) })
+        let fd = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(&path).unwrap();
+        (path, OwnedFd::from(fd))
     }
 
     /// A scratch file under /tmp, unlinked at once: the test's for as long as it holds it.
     fn temp() -> File {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let name = CString::new(format!("/tmp/hostside-agent-cmdfile-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))).unwrap();
-        let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600) };
-        assert!(fd >= 0);
-        unsafe {
-            libc::unlink(name.as_ptr());
-            File::from_raw_fd(fd)
-        }
+        let name = format!("/tmp/hostside-agent-cmdfile-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name).unwrap();
+        std::fs::remove_file(&name).unwrap();
+        f
     }
 
     fn log_of(parts: &[(u8, &[u8])]) -> Vec<u8> {

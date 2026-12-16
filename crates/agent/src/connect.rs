@@ -6,6 +6,7 @@ use std::ffi::CString;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -120,22 +121,20 @@ fn connect_unix(
     timeout: Duration,
 ) -> Result<UnixStream, (&'static str, String)> {
     let (root, rel) = validate_unix_path(path, roots)?;
-    let root_c = CString::new(root.dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| (code::BAD_REQUEST, "invalid root path".into()))?;
-    let root_fd = unsafe {
-        libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-    };
-    if root_fd < 0 {
-        let e = io::Error::last_os_error();
-        return Err(if e.kind() == io::ErrorKind::NotFound {
-            (code::NO_SUCH_FILE, "unix socket root not found".into())
-        } else if is_in_the_way(&e) {
-            (code::REFUSED, "symlink or non-directory in unix socket root".into())
-        } else {
-            (code::IO_ERROR, format!("open root: {}", e.kind()))
-        });
-    }
-    let root_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let root_fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root.dir)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                (code::NO_SUCH_FILE, "unix socket root not found".into())
+            } else if is_in_the_way(&e) {
+                (code::REFUSED, "symlink or non-directory in unix socket root".into())
+            } else {
+                (code::IO_ERROR, format!("open root: {}", e.kind()))
+            }
+        })?;
+    let root_fd = OwnedFd::from(root_fd);
     let rel_c = CString::new(rel).map_err(|_| (code::BAD_REQUEST, "unix socket path holds NUL".into()))?;
     let sock_fd = open_beneath(
         root_fd.as_raw_fd(),
@@ -209,8 +208,8 @@ fn connect_unix_timeout(path: &str, timeout: Duration) -> io::Result<UnixStream>
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // 108: `sun_path`'s length on this platform.
+    let mut addr = libc::sockaddr_un { sun_family: libc::AF_UNIX as libc::sa_family_t, sun_path: [0; 108] };
     for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
         *dst = src as libc::c_char;
     }
@@ -539,8 +538,8 @@ mod tests {
         let lfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         assert!(lfd >= 0);
         let _listener = unsafe { OwnedFd::from_raw_fd(lfd) };
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        // 108: `sun_path`'s length on this platform.
+        let mut addr = libc::sockaddr_un { sun_family: libc::AF_UNIX as libc::sa_family_t, sun_path: [0; 108] };
         let path_bytes = sock_path.as_os_str().as_encoded_bytes();
         assert!(path_bytes.len() <= UNIX_PATH_MAX);
         for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
@@ -638,7 +637,7 @@ mod tests {
     }
 
     fn sndtimeo(fd: &impl AsRawFd) -> (i64, i64) {
-        let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
         let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(

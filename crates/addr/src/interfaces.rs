@@ -139,17 +139,18 @@ mod tests {
     #[test]
     fn a_netmask_of_another_family_or_of_zeros_is_the_host_s_own() {
         // SAFETY (each call): a whole sockaddr of the family it says, or null.
-        let v4 = |mask: [u8; 4]| {
-            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            sa.sin_family = libc::AF_INET as libc::sa_family_t;
-            sa.sin_addr.s_addr = u32::from_ne_bytes(mask);
-            sa
+        let v4 = |mask: [u8; 4]| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(mask) },
+            sin_zero: [0; 8],
         };
-        let v6 = |mask: u128| {
-            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_addr.s6_addr = mask.to_be_bytes();
-            sa
+        let v6 = |mask: u128| libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: libc::in6_addr { s6_addr: mask.to_be_bytes() },
+            sin6_scope_id: 0,
         };
         let p4 = |nm: *const libc::sockaddr| prefix_v4(u32::from_be_bytes([192, 168, 1, 10]), or_host_v4(unsafe { netmask_v4(nm) })).to_string();
         let p6 = |nm: *const libc::sockaddr| prefix_v6(0xfd00 << 112 | 1, or_host_v6(unsafe { netmask_v6(nm) })).to_string();

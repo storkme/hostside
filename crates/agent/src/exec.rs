@@ -561,10 +561,10 @@ pub(crate) unsafe fn close_fds(first: u32, last: u32) {
     if !skip && libc::syscall(libc::SYS_close_range, first, last, 0u32) == 0 {
         return;
     }
-    let mut rl: libc::rlimit64 = std::mem::zeroed();
+    let mut rl = libc::rlimit64 { rlim_cur: 0, rlim_max: 0 };
     let mut top: u64 = 1 << 20;
-    if libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NOFILE, std::ptr::null::<libc::rlimit64>(), &mut rl as *mut libc::rlimit64) == 0 && (rl.rlim_cur as u64) < top {
-        top = rl.rlim_cur as u64;
+    if libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NOFILE, std::ptr::null::<libc::rlimit64>(), &mut rl as *mut libc::rlimit64) == 0 && rl.rlim_cur < top {
+        top = rl.rlim_cur;
     }
     let mut fd = first as u64;
     while fd < top && fd <= last as u64 {

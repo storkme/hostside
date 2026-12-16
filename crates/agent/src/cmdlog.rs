@@ -387,16 +387,13 @@ mod tests {
 
     /// A scratch file under /tmp, unlinked at once: the test's for as long as it holds it.
     fn tempfile() -> File {
-        use std::os::unix::io::FromRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("/tmp/hostside-agent-cmdlog-{}-{}\0", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
-        let fd = unsafe { libc::open(name.as_ptr() as *const _, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600) };
-        assert!(fd >= 0);
-        unsafe {
-            libc::unlink(name.as_ptr() as *const _);
-            File::from_raw_fd(fd)
-        }
+        let name = format!("/tmp/hostside-agent-cmdlog-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name).unwrap();
+        std::fs::remove_file(&name).unwrap();
+        f
     }
 
     fn records(parts: &[(u8, &[u8])]) -> Vec<u8> {

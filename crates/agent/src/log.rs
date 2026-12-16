@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::io::Write;
-use std::os::unix::io::FromRawFd;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -22,17 +21,7 @@ pub fn open() {
     if let Ok(mut start) = START.lock() {
         *start = Some(Instant::now());
     }
-    let console = unsafe {
-        let fd = libc::open(
-            c"/dev/console".as_ptr(),
-            libc::O_WRONLY | libc::O_APPEND | libc::O_CLOEXEC,
-        );
-        if fd < 0 {
-            None
-        } else {
-            Some(std::fs::File::from_raw_fd(fd))
-        }
-    };
+    let console = std::fs::OpenOptions::new().append(true).open("/dev/console").ok();
     if let Ok(mut slot) = CONSOLE.lock() {
         *slot = console;
     }

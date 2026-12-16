@@ -22,6 +22,7 @@ use std::ffi::{CString, OsString};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -335,11 +336,8 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 }
 
 fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
-    let master_fd = unsafe { libc::open(c"/dev/ptmx".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-    if master_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    let master = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/ptmx")?;
+    let master = OwnedFd::from(master);
     if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -350,12 +348,8 @@ fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
     if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut num) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let slave_path = CString::new(format!("/dev/pts/{num}")).expect("pty path has no NUL");
-    let slave_fd = unsafe { libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-    if slave_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+    let slave = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(format!("/dev/pts/{num}"))?;
+    let slave = OwnedFd::from(slave);
     Ok((master, slave))
 }
 

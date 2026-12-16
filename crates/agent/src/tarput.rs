@@ -27,8 +27,8 @@
 
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 /// Why an upload is refused, before anything is written.
@@ -233,12 +233,8 @@ pub fn merge(src: &Path, dst: OwnedFd) -> io::Result<()> {
 }
 
 fn open_dir(path: &Path) -> io::Result<OwnedFd> {
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| io_other("a NUL"))?;
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(path)?;
+    Ok(OwnedFd::from(dir))
 }
 
 fn merge_in(src: &Path, src_fd: &OwnedFd, dst: &OwnedFd) -> io::Result<()> {
@@ -429,12 +425,8 @@ mod tests {
     }
 
     fn open(path: &Path) -> io::Result<OwnedFd> {
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(path)?;
+        Ok(OwnedFd::from(dir))
     }
 
     #[test]

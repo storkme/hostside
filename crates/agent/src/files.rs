@@ -14,7 +14,7 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -322,12 +322,11 @@ fn dest_parts(path: &str) -> Result<Vec<std::ffi::OsString>, (&'static str, Stri
 /// directory is what comes back: everything after is relative to it.
 fn dest_make(parts: &[std::ffi::OsString]) -> Result<OwnedFd, (&'static str, String)> {
     let bad = |c: &'static str, m: String| Err((c, m));
-    let work = std::ffi::CString::new(WORK).unwrap();
-    let fd = unsafe { libc::open(work.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return bad(code::IO_ERROR, format!("/work: {}", io::Error::last_os_error().kind()));
-    }
-    let mut cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    let work = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(WORK) {
+        Ok(w) => w,
+        Err(e) => return bad(code::IO_ERROR, format!("/work: {}", e.kind())),
+    };
+    let mut cur = OwnedFd::from(work);
     for part in parts {
         let name = match std::ffi::CString::new(part.as_bytes()) {
             Ok(n) => n,
@@ -389,15 +388,12 @@ pub fn get(conn: &Arc<Conn>, _reader: &mut Stream, req: FilesGet, state: &Arc<St
     let Ok(cpath) = std::ffi::CString::new(relative) else {
         return conn.refuse(code::BAD_REQUEST, "the path holds a NUL");
     };
-    let work = std::ffi::CString::new(WORK).unwrap();
-    let dir = unsafe { libc::open(work.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if dir < 0 {
-        return conn.refuse(code::IO_ERROR, format!("/work: {}", io::Error::last_os_error().kind()));
-    }
-    let opened = open_beneath(dir, &cpath, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0);
-    unsafe {
-        libc::close(dir);
-    }
+    let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(WORK) {
+        Ok(d) => d,
+        Err(e) => return conn.refuse(code::IO_ERROR, format!("/work: {}", e.kind())),
+    };
+    let opened = open_beneath(dir.as_raw_fd(), &cpath, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0);
+    drop(dir);
     let mut file = match opened {
         Ok(fd) => File::from(fd),
         Err(e) => {

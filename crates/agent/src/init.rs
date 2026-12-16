@@ -26,6 +26,7 @@
 //!    ends the guest, which the runner sees as the VM's exit.
 
 use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -320,11 +321,8 @@ fn workspace(dev: &str, new_workspace: bool) -> (Work, bool) {
 /// directory of root's in mode 0700; anything else there (a symlink left
 /// by an older boot, before this rule) is removed.
 fn agent_dirs() {
-    unsafe {
-        let c = std::ffi::CString::new(WS_MOUNT).unwrap();
-        libc::chown(c.as_ptr(), 0, 0);
-        libc::chmod(c.as_ptr(), 0o1777);
-    }
+    let _ = std::os::unix::fs::chown(WS_MOUNT, Some(0), Some(0));
+    let _ = std::fs::set_permissions(WS_MOUNT, std::fs::Permissions::from_mode(0o1777));
     let sb = format!("{WS_MOUNT}/.sb");
     let sound = std::fs::symlink_metadata(&sb).map(|md| {
         use std::os::unix::fs::MetadataExt;
@@ -470,7 +468,8 @@ fn is_valid_owned_dir(path: &str, uid: u32, gid: u32, mode: u32) -> bool {
 }
 
 pub(crate) fn ensure_owned_dir(path: &str, uid: u32, gid: u32, mode: u32, label: &str) -> std::io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
             use std::os::unix::fs::MetadataExt;
@@ -491,55 +490,29 @@ pub(crate) fn ensure_owned_dir(path: &str, uid: u32, gid: u32, mode: u32, label:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let c = std::ffi::CString::new(path)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path holds NUL"))?;
-    let rc = unsafe { libc::mkdir(c.as_ptr(), mode as libc::mode_t) };
-    if rc < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EEXIST) {
-            return Err(e);
-        }
+    match std::fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
-    let raw = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw < 0 {
+    let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+    // SAFETY: `fchown(2)` on the descriptor this call just opened; `dir` is that descriptor.
+    if unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let raw = fd.as_raw_fd();
-    if unsafe { libc::fchown(raw, uid, gid) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { libc::fchmod(raw, mode as libc::mode_t) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(raw, &mut st) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-        || st.st_uid != uid
-        || st.st_gid != gid
-        || (st.st_mode & 0o7777) != mode
-    {
+    dir.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    let md = dir.metadata()?;
+    if !md.is_dir() || md.uid() != uid || md.gid() != gid || (md.mode() & 0o7777) != mode {
         return Err(std::io::Error::other(format!("{label}: ownership/mode verification failed")));
     }
     Ok(())
 }
 
 pub(crate) fn mkdir(path: &str, mode: libc::mode_t) {
-    unsafe {
-        let c = std::ffi::CString::new(path).unwrap();
-        let rc = libc::mkdir(c.as_ptr(), mode);
-        if rc < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EEXIST) {
-                log!("mkdir {path}: {e}");
-            }
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(e) = std::fs::DirBuilder::new().mode(mode).create(path) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            log!("mkdir {path}: {e}");
         }
     }
 }

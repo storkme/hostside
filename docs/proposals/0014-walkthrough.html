@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hostside · Who owns the configuration?</title>
+<style>
+:root{color-scheme:light dark;--paper:light-dark(#f7f6ef,#171d21);--ink:light-dark(#182d37,#e4edea);--dim:light-dark(#51636a,#b5c7c7);--line:light-dark(#c7cfcb,#485659);--sea:light-dark(#006b5e,#64ddc5);--rust:light-dark(#a13c19,#ffa47b);--block:light-dark(#fffefa,#212c31);--tint:color-mix(in srgb,var(--sea) 8%,var(--block))}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.55 system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:24px clamp(16px,4vw,54px) 60px}header,footer,.bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}header,footer{border-bottom:1px solid var(--line);padding:12px 0}header b{font-size:22px;letter-spacing:-1px}small,legend,.tag,footer{font:600 12px/1.5 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.2px;color:var(--dim)}h1,h2{font:normal clamp(38px,6vw,72px)/1.06 Georgia,serif;letter-spacing:-.04em;margin:38px 0 18px}h2{font-size:clamp(30px,4vw,44px);margin:10px 0 20px}p{max-width:72ch;margin:8px 0 18px}.lead{font-size:clamp(18px,2.3vw,23px);max-width:64ch}.sea,.tag{color:var(--sea)}section{margin:40px 0;border-top:1px solid var(--line);padding-top:22px}button,select{font:inherit;font-size:15px;color:var(--ink);background:var(--block);border:1px solid var(--line);padding:10px 14px;border-radius:6px;cursor:pointer;max-width:100%}button[aria-pressed=true]{background:var(--ink);color:var(--paper);border-color:var(--ink)}button:focus-visible,select:focus-visible{outline:3px solid var(--rust);outline-offset:3px}.buttons{display:flex;gap:5px;flex-wrap:wrap}fieldset{border:0;padding:0;margin:0;min-width:0}legend{margin-bottom:8px}.flow{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:24px}.node,.result{padding:18px;background:var(--block);border:1px solid var(--line);border-radius:9px;position:relative;min-width:0}.node{border-top:3px solid var(--sea)}.node h3{font-size:19px;margin:9px 0 4px}.node p,.result p,.cols p{font-size:15px;color:var(--dim);margin:4px 0}.node:after{content:"";position:absolute;top:100%;height:24px;border-left:2px solid var(--sea);left:50%}.join{height:26px;border-bottom:2px solid var(--sea);margin:0 calc((100% - 32px)/6)}.arrow{text-align:center;color:var(--sea);font:26px/32px monospace}.result{background:var(--tint);border-color:var(--sea);display:flex;gap:16px;align-items:center}.result b{font-size:20px;color:var(--sea)}.result svg{flex:none}.bad{--sea:var(--rust);--tint:color-mix(in srgb,var(--rust) 7%,var(--block))}.cols{display:grid;grid-template-columns:1fr 1fr;gap:24px}.cols>div{min-width:0}pre{background:var(--block);border-left:3px solid var(--sea);padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 ui-monospace,monospace;margin:10px 0}code{font: .9em ui-monospace,monospace;overflow-wrap:anywhere}.row{display:grid;grid-template-columns:1fr 2fr;gap:20px;border-top:1px solid var(--line);padding:15px 0}.row span{color:var(--dim)}.note{margin-top:15px;font-size:14px;color:var(--dim)}a{color:var(--sea)}@media(max-width:720px){.flow,.cols,.row{grid-template-columns:1fr}.row{gap:4px}.node:after,.join{display:none}.flow{gap:8px}.node{padding:13px}.result{align-items:flex-start}.result svg{width:28px}main{padding-top:6px}section{margin:28px 0}}@media print{.bar{display:none}section,.result,.row{break-inside:avoid}}
+</style>
+<main>
+<header><b><span class="sea">▰</span> hostside</b><small>Design notes &nbsp; / &nbsp; 0014 + 0013 &nbsp; / &nbsp; Draft</small></header>
+<h1>Who gets to say <em class="sea">yes?</em></h1>
+<p class="lead">A review job needs to search an API. The project can ask for search by name. Whoever owns the key defines exactly what “search” means.</p>
+<p><strong>This page illustrates the first draft of proposal 0014.</strong> The proposal was rewritten on 15 December 2026 around trusted clients, and its section 7 says what was withdrawn. The page is kept as that draft’s record.</p>
+<section>
+<div class="tag">01 &nbsp; / &nbsp; Try a launch</div>
+<h2>One job, three decisions</h2>
+<div class="bar">
+<fieldset><legend>Who supplies the key?</legend><div class="buttons"><button id="own" aria-pressed="true">My account</button><button id="shared" aria-pressed="false">Shared service</button></div></fieldset>
+<label><small>What changes?</small><br><select id="scenario"><option value="ok">Run the lookup</option><option value="edit">Checkout asks for write access</option><option value="off">Host disables personal keys</option><option value="missing">Operation is missing</option><option value="limit">Job exceeds the memory limit</option></select></label>
+</div>
+<div id="diagram">
+<div class="flow">
+<div class="node" id="host"><small>01 / Administrator</small><h3>Can the host run it?</h3><p id="hostText"></p></div>
+<div class="node" id="key"><small>02 / Credential holder</small><h3>What can the key do?</h3><p id="keyText"></p></div>
+<div class="node" id="job"><small>03 / Trusted caller</small><h3>What does this job get?</h3><p id="jobText"></p></div>
+</div>
+<div class="join"></div><div class="arrow" aria-hidden="true">↓</div>
+<div class="result" role="status"><svg viewBox="0 0 48 48" width="46" height="46" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="42" height="36" rx="5"/><path d="M3 14h42M10 10h3m3 0h3M12 21l6 5-6 5m10 0h12"/></svg><div><b id="verdict"></b><p id="reason"></p></div></div>
+</div>
+<p class="note">Illustrative policy check only. No request leaves this page. A real launch still needs capacity and successful runner and gateway checks.</p>
+</section>
+<section>
+<div class="tag">02 &nbsp; / &nbsp; Follow the selected key</div>
+<h2>Write the route once</h2>
+<div class="cols">
+<div><small>Project · hostside.toml</small><pre id="project"></pre><p>The checkout can describe a task. It can’t choose a key file, change the upstream or approve its own request.</p></div>
+<div><small id="owner"></small><pre id="route"></pre><p id="binding"></p></div>
+</div>
+<p class="note" id="path"></p>
+</section>
+<section>
+<div class="tag">03 &nbsp; / &nbsp; Foreman’s first environment</div>
+<h2>Four edits that could disappear</h2>
+<p>Foreman needed four changes on the host to build a Rust environment. A reusable developer policy could cover all four at onboarding. None requires sending a personal credential to the host.</p>
+<div class="row"><b>Save a build</b><span>Allocate room for environments and at least one kept sandbox. The build needs both.</span></div>
+<div class="row"><b>Fetch dependencies</b><span>Permit the existing <code>deps-rust</code> profile during the build. A test run can explicitly select <code>deny-all</code> and zero grants.</span></div>
+<div class="row"><b>Fit the workspace</b><span>Raise the disk maximum from 4 to 8 GiB in this example. Each job can request less.</span></div>
+<p class="note">HS-124 · The shared profile syntax already shipped. The allocation sizes are examples, pending a decision on defaults.</p>
+</section>
+<section>
+<div class="tag">04 &nbsp; / &nbsp; Smallest useful change</div>
+<h2>What I’d build first</h2>
+<p><strong>Start with the existing gateway.</strong> Let the administrator assign a reusable policy. Let Foreman state what its job needs and ask the broker to explain a launch. Try this on two hosts before adding another layer of names.</p>
+<p><strong>Then test the case that still needs an operator.</strong> Sam wants a new API using a personal key. Proposal 0013 would allow that within host limits. It also adds a gateway process per participating sandbox and exposes the key to the remote host. That trade-off needs its own decision.</p>
+<p>In both cases, adding a reviewer stays an application decision. The job gets an operation, and the key stays outside the guest.</p>
+</section>
+<footer>Hostside &nbsp; / &nbsp; Proposals 0014 and 0013 <span>15 December 2026</span></footer>
+<noscript>Enable JavaScript to try the launch decisions and see the configuration examples.</noscript>
+</main>
+<script>
+const el=id=>document.getElementById(id), put=(id,s)=>el(id).textContent=s;
+let personal=true;
+function render(){
+ const mode=el('scenario').value, off=mode==='off'&&personal, missing=mode==='missing', edit=mode==='edit', limit=mode==='limit';
+ const op=(personal?'own.':'')+'search.'+(edit?'write':'query');
+ el('own').setAttribute('aria-pressed',String(personal));el('shared').setAttribute('aria-pressed',String(!personal));
+ for(const [id,bad] of Object.entries({host:off||limit,key:missing,job:edit,diagram:off||limit||missing||edit}))el(id).classList.toggle('bad',bad);
+ put('hostText',limit?'The job asks for 4 GiB. This client may use up to 2 GiB.':off?'The operator has disabled client-owned capabilities.':personal?'The host allows this client to use its own key with api.search.example.':'The host permits the shared search service. Personal keys are '+(mode==='off'?'disabled.':'irrelevant to this path.'));
+ put('keyText',missing?(personal?'Your context has no matching route.':'The operator has removed the search grant.'):(personal?'You define':'The operator defines')+' one read operation, GET /v1/search, with a limit of 20 calls per minute.');
+ put('jobText',edit?'The project now asks to write. The caller selected search only.':'The caller selects one lookup operation. The guest has no direct network access.');
+ put('verdict',off||missing||edit||limit?'Launch refused':'Policy allows the lookup');
+ put('reason',off?'The key belongs to you, but the host controls whether you can bring it. No automatic switch to a shared key.':missing?'A name alone grants nothing. The credential holder must configure the operation.':edit?'The caller never selected write access. Stop before reading a key.':limit?'A different credential cannot raise the host’s memory ceiling.':'The guest can call '+op+' through '+(personal?'its own proposed gateway.':'the shared gateway.')+' The guest receives no key.');
+ put('project','[tasks.lookup]\nargv = ["./lookup"]\nrequires = ["'+op+'"]');
+ put('owner',personal?'You · trusted context':'Operator · gateway menu');
+ put('route',missing?'# No matching operation':(personal?'[providers.search.operations."own.search.query"]':'[capabilities."search.query"]')+'\nkind = "http_route"\nmethods = ["GET"]\npath_template = "/v1/search"');
+ put('binding',personal?'The trusted context also binds the API origin and the local key. Moving to a new host requires a matching binding.':'The gateway holds the shared key. The operator grants the operation to this client, and the caller selects it.');
+ put('path',personal?'0013 · Proposed transport on a successful launch carries the key through the broker and runner to a per-sandbox gateway. Use only a host you trust with the key.':'0014 · The existing host menu can serve this job. The caller sends a grant selection. The key stays with the shared gateway.');
+}
+el('own').onclick=()=>{personal=true;render()};el('shared').onclick=()=>{personal=false;render()};el('scenario').onchange=render;render();
+</script>
+</html>

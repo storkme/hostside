@@ -5,6 +5,9 @@ reasoning behind the broker, the runner, the guest and the capability gateway.
 The specifications ([SPEC.md](../../SPEC.md), [docs/runner.md](../runner.md),
 [docs/engine.md](../engine.md), [docs/cap.md](../cap.md)) say what is built.
 
+[0014, Trusted clients](0014-configuration-ownership.md) is accepted
+(2026-12-16). Its first stage is being built.
+
 Proposals 0001 and 0002 are not published here. Later documents cite some of
 their ids, so the definitions are carried below, condensed. Stable ids, and
 the rule that they are never renumbered, are described in [docs/README.md](../README.md).

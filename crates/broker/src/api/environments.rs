@@ -137,13 +137,14 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     }
 
     // Check 3, the defaults.
-    let defaults = rules::plan_defaults(&app.cfg, client, &req.defaults, &row.profile, &row.grant_names(), &row.grant_scopes()?)?;
+    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, &row.grant_names(), &row.grant_scopes()?)?;
 
     // Check 4, the quota: a new name only.
     let replacing = app.db().env(client, name)?;
     if replacing.is_none() {
         let (held, max) = (app.db().env_count(client)?, app.client(client).environments_max());
-        if held >= max {
+        // `None`: a trusted client with no count (SPEC.md, *Trusted clients*).
+        if let Some(max) = max.filter(|&max| held >= max) {
             return Err(BrokerError::quota_cap(
                 format!("{client} holds {held} environments, its environments_max ({max}); replace or delete one"),
                 cap::ENVIRONMENTS,
@@ -227,6 +228,10 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     }
     if made.recipe.is_some() {
         details.insert("recipe".into(), json!(true));
+    }
+    if widened {
+        // A trusted client with no `widen`: defaults tighten-only would have refused.
+        details.insert("widened".into(), json!(true));
     }
     audit(ctx, meta, kind::ENVIRONMENT_PUT, None, Value::Object(details));
     let status = if old.is_some() { StatusCode::OK } else { StatusCode::CREATED };

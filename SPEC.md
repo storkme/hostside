@@ -307,7 +307,8 @@ in memory until the guest has it, and the guest sets that pace, so a body
 is read only when its upload's turn at its sandbox has come: one body a
 sandbox, and an upload waits, unread, on nothing but another upload to the
 same sandbox. What a client's uploads hold is so at most `upload_max_bytes`
-times the sandboxes it may have (`workspaces_max`, which is also a hard
+times the sandboxes it may have (`workspaces_max`, or for a trusted client
+with none its places, *Trusted clients*; which is also a hard
 ceiling on its bodies: it matters only for a client that sends bodies for
 sandboxes it has since stopped or deleted, whose next body then waits).
 The three numbers above are constants today, not config keys. The unit sets `LimitNOFILE=65536`.
@@ -324,7 +325,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*), `wait_ms` (see *Waiting for room*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), and `narrow` (see *Narrowing a grant's scope*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}` | the sandbox object; see *Network*, *Profiles that compose* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) | the sandbox object; see *Capabilities* |
@@ -473,7 +474,7 @@ An omitted selection uses `default_grant_set`, if configured, otherwise no
 grants. An explicit `"grants": []` is a selection of none, and does not
 fall back to the default. An unknown grant or set is `broker_widen` (403). Stored grants are
 used on resume, with removed config grants dropped; a resume body may select
-only a subset.
+only a subset (a trusted client with no `widen` excepted: *Trusted clients*).
 
 `narrow` is optional (HS-64): see *Narrowing a grant's scope*.
 
@@ -749,7 +750,10 @@ the runner: planned, not done). When the provider changes, only the inside chang
 ### `/v1/status` (stable keys)
 
 Clients depend on these keys, so they don't change without a note to both
-clients. Caps that don't apply are `null`, never a magic number.
+clients. Caps that don't apply are `null`, never a magic number. A trusted
+client's answer (*Trusted clients*) adds `"trusted": true`, and leaves out
+`profile_rule` and each cap it has no limit of its own for; a client without
+the key has no `trusted` key and every key below, as before.
 
 ```json
 {
@@ -861,6 +865,18 @@ clients. Caps that don't apply are `null`, never a magic number.
   use: absolute times in this API are `*_at`/`*_until` strings, and `*_ms`
   are durations. They are not Unix-millisecond numbers. It is `[]` when the
   client has none.
+- `trusted` (*since HS-152*) is `true` for a client with `trusted = true`,
+  and absent for any other. With it, `profile_rule` is absent unless the
+  client's `widen` is written (with none, no change of that client's is
+  judged), and so is each of `caps`'
+  `vcpus_per_sandbox`, `timeout_max_ms`, `extend_max_ms`, `max_persistent`,
+  `protected_max`, `environments_max`, `mem_mb_max`, `disk_mb_max`,
+  `mem_mib_max`, `disk_mib_max` and `workspaces_max` that the client's config
+  (or, for `vcpus_per_sandbox`, its budget) does not write. An absent cap is
+  the host's limit or none (*Trusted clients* has which), never a magic
+  number; `null` keeps its meaning, a cap that does not apply. A consumer
+  that reads a missing cap as a refusal, as `hostside environment build`'s
+  check did for `environments_max`, reads `trusted` first.
 - **These spellings are the contract.** The code uses exactly these names,
   not synonyms like `group_cpu_ms_day`, `switch` or `max_vcpus`. (The config
   keys they mirror are `mem_mib_max` and `disk_mib_max` since 2026-12-06;
@@ -882,12 +898,12 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*) |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a trusted client's `vcpus`, `mem_mib`, `disk_mib`, `timeout_ms` or extend `ms` past any runner's ceiling (*Trusted clients*: the message names the ceiling); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*) |
 | `broker_unknown_profile` | 400 | a profile it names, alone or in a list, isn't one of this client's |
 | `broker_refused` | 403 | a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*) |
-| `broker_widen` | 403 | a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*) |
+| `broker_widen` | 403 | (for a trusted client with no `widen`, only a grant not configured, a `narrow` past the configured scope, and any widening of a sandbox the operator revoked: *Trusted clients*) a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*) |
 | `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. A create or resume without `wait_ms` is refused at once when its room is unavailable; one with it may wait only for `running` or `capacity` room, as below |
-| `broker_secret` | 403 | a secret shape in env or args, or in an upload from a client whose `uploads_secret_check` is on |
+| `broker_secret` | 403 | a secret shape in env or args, or in an upload from a client whose `uploads_secret_check` is on; never the first two for a trusted client, whose shapes are recorded (*Trusted clients*) |
 | `broker_not_owner` | 403 | a `source.from`, or an environment `PUT`'s `source.sandbox`, that isn't the caller's persistent sandbox with a guest (none, another client's, one not kept, one deleted, `gone` or failed, one from before the runner) |
 | `broker_not_allowed` | 404 | an unknown endpoint |
 | `broker_no_such_file` | 404 | a file read of a path that doesn't exist in the sandbox |
@@ -1017,6 +1033,12 @@ back.
 
 ### Limits: clamped or refused
 
+- **A trusted client with a limit left out** is not clamped on it by the
+  broker. Where the host has a maximum (vCPUs, memory, disk, a session's
+  length) its ask goes to the runner, whose maximum refuses it (`broker_bad_request`, naming that maximum; *Trusted
+  clients*, which also has the broker's own bounds past any runner's);
+  `extend_max_ms` and the counts have no maximum. What follows is for a
+  limit the client has.
 - **Durations and counts are clamped** to the client's caps: `timeout_ms`,
   `extend`'s `ms`, `snapshot_expiry_ms` and `vcpus`. The response shows the
   effective value in `expires_at`, `vcpus`, `snapshot` and `snapshot_expiry_ms`.
@@ -1232,7 +1254,8 @@ create's profiles allows.
 
 **Secret-shape check** on `env`, the command string and command `args`,
 and, for a client that has it on, uploaded tar contents. It refuses; it
-never strips. It is there to stop a token being put in a sandbox by mistake,
+never strips. For a trusted client it refuses none of the first three, and
+records what it finds in the audit instead (*Trusted clients*). It is there to stop a token being put in a sandbox by mistake,
 and an operator sets it per client in two places, each by its own setting:
 one command's `env` can be exempted by name (*Naming an env variable
 exempt*), and a client's uploads are refused only when that is switched on
@@ -1478,7 +1501,7 @@ the vocabulary the config's `scope` uses for that grant.
 - A stored scope is kept by a resume with no `narrow`, and by a `PUT
   …/grants` that keeps the grant and says no `narrow` for it. A resume's
   `narrow` may not come out wider than what is stored, for either `widen`
-  rule (`broker_widen`). A grants change whose effective scope for a grant
+  rule (`broker_widen`) (a trusted client with no `widen` excepted: *Trusted clients*). A grants change whose effective scope for a grant
   it keeps is not within the current one counts as a widen: `tighten-only`
   refuses it, and `own-profiles` allows it as it allows the grants (an empty
   set, a subset or a configured named `grant_set`), the narrow having been
@@ -1499,7 +1522,7 @@ the vocabulary the config's `scope` uses for that grant.
   narrow naming one the configured and stored scopes both lack adds a
   constraint (or restates the menu's) and widens nothing.
 - `source.from` takes the new sandbox's scopes from its own request, and a
-  scope past the source's counts as a widen as above.
+  scope past the source's counts as a widen as above (a trusted client with no `widen` excepted: *Trusted clients*).
 
 `tighten-only` permits only a subset of the current grant names. `own-profiles`
 permits an empty set, a subset, or a configured named `grant_set`; it does not
@@ -1728,7 +1751,10 @@ profiles is allowed, in either direction, but never a profile configured
 `mode = "allow-all"`, nor one named `allow-all` unless it is configured
 `mode = "deny-all"`; `deny-all`, and any profile of that mode, is always
 allowed. (A list of two or more holds none of these: they stand alone.) A
-revoked sandbox is `tighten-only` under either. So under
+revoked sandbox is `tighten-only` under either, and for every client. A
+trusted client with no `widen` has no rule here, save on a revoked sandbox:
+any list of its profiles is allowed, an allow-all one among them if its config lists one (*Trusted
+clients*). So under
 `tighten-only` a sandbox on `github` and `deps-rust` may move to either one,
 and not back to both; under `own-profiles` it may.
 
@@ -1806,8 +1832,10 @@ stop. The broker:
    so does a stored list that would now fail the list's rules, the whole
    list: the sandbox's list is `deny-all` from then, *Profiles that
    compose*), the stored grants
-   narrowed by any body selection, and a new lifetime:
-   now plus the create's `timeout_ms`, capped at `timeout_max_ms`;
+   narrowed by any body selection (a trusted client with no `widen` excepted: *Trusted clients*), and a new lifetime:
+   now plus the create's `timeout_ms`, capped at `timeout_max_ms` (a
+   trusted client with none: the runner's `max_lifetime_secs` refuses past
+   it);
 3. answers once the guest runs.
 
 The body may independently include `"wait_ms": n` (*Waiting for room*).
@@ -2497,7 +2525,8 @@ stay separately sweepable. They share the `bot` budget.
 | `assistant` | config (not capped by default) | ≤ 2 | not capped | not capped |
 | `bot` | 2 | ≤ 2 | **150 min** | **30 min** |
 
-A budget's `max_vcpus` is 1 to 16, and 2 when absent. What a host allows is
+A budget's `max_vcpus` is 1 to 16, and 2 when absent (the runner's
+`vcpus_max` when absent, for a trusted client: *Trusted clients*). What a host allows is
 the runner's `limits.vcpus_max` (2 as installed, 16 at most): a create above
 it is the runner's refusal (below), and `hostside-check` reports a budget
 set above it.
@@ -2515,7 +2544,9 @@ sandboxes the client may protect, *Protected sandboxes*; 0 or more),
 `environments_max` (0 when absent; how many environments the client may hold,
 *Environments*; 0 or more, and above 0 only with `persistent_allowed`,
 else `--check-config` and the start refuse the config),
-`long_calls_max`.
+`long_calls_max`. For a trusted client, one of the limits in *Trusted
+clients*' table left out means the host's limit or none; the other keys keep
+these defaults.
 All sizes are MiB, named `_mib` as the runner's are; `/v1` takes `mem_mib`
 and `disk_mib` (`mem_mb` and `disk_mb` kept for now).
 
@@ -2651,7 +2682,200 @@ error.
     ended sessions only.
   - There are no mid-run quota stops. A running session's overrun is bounded
     by `timeout_max_ms`, which caps a session's whole lifetime, extends
-    included (see *Limits*).
+    included (see *Limits*). For a trusted client with no `timeout_max_ms`,
+    the runner's `max_lifetime_secs` bounds it (*Trusted clients*).
+
+### Trusted clients
+
+*Since HS-152 and HS-153 (proposal 0014, `R-75`).* `[clients.<name>]
+trusted = true` marks a client its operator trusts with everything it
+holds: the host's load limits, the rules below that hold for every client,
+and whatever the operator writes still bind it; the rest is the caller's own,
+in each request. The key is `true` or `false`, and absent is `false`: a
+client without it behaves exactly as before, and nothing below applies to
+it. A broker from before this change refuses a config that has the key (an
+unknown key), so it goes in with the new broker, and comes out before a
+rollback to an older one.
+
+**A limit left out.** For a trusted client, a limit of its own that is left
+out is the host's limit where the host has one, and no limit where it has
+none. A limit that is written holds as it does for any client.
+
+| left out | for a trusted client | for a client without the key (unchanged) |
+|---|---|---|
+| `mem_mib_max`, `disk_mib_max` | the runner's `limits.mem_mib_max` and `limits.disk_mib_max` | 1024, 4096 |
+| `max_vcpus`, on its budget or with no budget | the runner's `limits.vcpus_max` | 2 |
+| `timeout_max_ms` | the runner's `limits.max_lifetime_secs`, from each session's start, or a year where that is longer (below) | 1800000 (30 min) |
+| `extend_max_ms` | no limit on one extend; the session's whole length still holds | 600000 (10 min) |
+| `max_persistent`, `protected_max`, `environments_max`, `workspaces_max` | no count: the runner's `disks_max_bytes` and `state_reserve_bytes` bound its disks | 0, 4, 0, derived (above) |
+| `persistent_allowed` | `true` (written `false`, it keeps nothing: `max_persistent`, `protected_max` and `environments_max` are `null` as for any client that keeps nothing, and `workspaces_max` is shown when written and left out when not) | `false` |
+| `profiles` | every profile the config defines except one with `mode = "allow-all"` (such a profile is still the client's when listed by name) | `deny-all` alone |
+| `widen` | no rule: its changes are not judged (below) | `tighten-only` |
+
+- **The host's limit is the runner's, and the runner judges it.** The broker
+  does not read the runner's config. A trusted client's ask with no limit of
+  its own goes to the runner as asked, and nothing of it is clamped: a
+  `vcpus`, `mem_mib` or `disk_mib` over the runner's maximum is the runner's
+  `too_big`, a deadline past `max_lifetime_secs` after the session's start
+  (a create's or a resume's `timeout_ms`, an extend's `ms`) its `too_long`.
+  Each is `broker_bad_request` (400), naming the host's maximum (*Refusals*),
+  at the call that reaches the runner: the create, the copy, the resume, the
+  growth or the extend. Past the most any runner can be set to allow, the
+  broker refuses it itself, `broker_bad_request`, before the runner is
+  asked: `vcpus` over 16 (the runner's own ceiling on `vcpus_max`),
+  `mem_mib` over 1048576 and `disk_mib` over 16777216 (its ceilings on
+  `mem_mib_max` and `disk_mib_max`), and a create's, a resume's, a
+  command's or an environment default's `timeout_ms`, or an extend's `ms`,
+  over 31536000000 (a year: the runner has no ceiling on
+  `max_lifetime_secs`, and a deadline must fit the call that carries it).
+  The message names the ceiling: `vcpus 20 is over 16, the most any host
+  allows`, and likewise `mem_mib`, `disk_mib`, `timeout_ms` and `ms`. A refusal, not a clamp, because the broker has no
+  number of the host's to clamp to; a client without the key is clamped to
+  its own as before (*Limits: clamped or refused*). As installed the
+  runner's limits are 2 vCPUs, 1536 MiB of memory and 16384 MiB of disk a
+  guest, and eight days a session (deploy/runner.toml): for a trusted client
+  they are the only caps on a size, and an operator sizes them to the
+  machine. The broker does not show them: an operator reads them in the
+  runner's config, `/etc/hostside/runner.toml`'s `[limits]`
+  (`vcpus_max`, `mem_mib_max`, `disk_mib_max`, `max_lifetime_secs`; a key
+  left out there has the default docs/runner.md, *Config*, gives), and a
+  client from the refusal that names one.
+- **What a create gets when it asks for nothing is unchanged:**
+  `mem_mib_default` (512), `disk_mib_default` (2048), `timeout_default_ms`
+  (or 300000, 5 min, when absent), and 1 vCPU. A trusted client's written
+  `_default` with its `_max` left out must be from 1 to the ceiling above
+  (1048576 for memory, 16777216 for disk, 31536000000 for the timeout), or
+  the config is refused at load; there is nothing else in the broker's file
+  to hold it under, and hostside-check holds it to the runner's maximum.
+- **A command's `timeout_ms`** is not clamped for a trusted client with no
+  `timeout_max_ms`: the session's end bounds every command.
+- **Every other key keeps its meaning and its default** on a trusted client:
+  `budget` (its running cap and CPU caps are how clients share a host),
+  `long_calls_max`, `idle_secs`, `persistent_unused_secs`, `evictable`,
+  `uploads_taint`, `uploads_secret_check` (`true` still refuses an upload),
+  `runner`, `bundle`, `daemon_entrypoint`, the grants and their scopes, sets
+  and limits. Which capabilities a client may use stays written, as
+  `grants`: a grant spends someone's key.
+- **Refused on a trusted client at load** (`--check-config` and the start):
+  `secret_env_allow`, which would do nothing there (`client <name>:
+  secret_env_allow does nothing on a trusted client: its secret-shape check
+  records and does not refuse; leave it out`).
+
+**The rules that judge a caller.** A trusted client with `widen` left out
+has no such rule, and the changes below are not judged. One with `widen`
+written (`tighten-only` or `own-profiles`) is judged by it exactly as any
+client is, and the lift below does not apply to it: that is how an
+operator, or a harness that wants the broker to keep its sandboxes narrow,
+keeps the rule (proposal 0014, `K-132`).
+
+For a trusted client with no `widen`, none of these is judged, and none
+answers `broker_widen`:
+- a change of a running sandbox's profiles (*Profiles that compose*);
+- a change of its grants beyond a subset or a configured set, and a scope
+  wider than its current one (`PUT …/grants`);
+- a resume whose grants or scopes are wider than the stored ones;
+- a copy (`source.from`) or a create from an environment wider than its
+  source, and an environment's defaults wider than its sandbox
+  (*Environments*).
+
+Each such change is recorded: its row in the audit (`profile`, `grants`,
+`resume`, `create`, `environment_put`) has `widened: true` when the change is
+one the default rule, `tighten-only`, would have refused (*The audit*).
+
+**The rules kept for every client**, trusted or not:
+- A sandbox the operator revoked stays tighten-only for good, whoever its
+  client is: a change of its profiles or grants, a resume with more, and a
+  copy of it with more are refused `broker_widen` as before. The revoke is
+  the operator's act.
+- A `narrow` stays within the scope the client's config gives a grant, and a
+  stored scope is checked against the config as it stands (*Narrowing a
+  grant's scope*). These answer `broker_widen` too, and are not lifted.
+- A grant or a grant set named in a request is one the client's config has
+  (`broker_widen`, as before).
+- An operator's hold, a protected sandbox, taint (it travels with every
+  copy), `env` on a persistent sandbox, a git URL with credentials, and an
+  upload while the network allows every host are refused as before.
+
+**The secret-shape check records and does not refuse.** For a trusted client
+a secret shape in a command's string, its `args` or its `env`, or in a
+create's `env`, is not refused: the call goes ahead with the value as sent,
+nothing stripped. Its audit row names what was found (*The audit*), never a
+byte of the value, and the `argv` the row keeps has each span that matches a
+shape written `[secret]` (for a private key, the whole block from its
+`BEGIN` line to its `END` line, across the arguments that follow when the
+block is split over several, or to the last argument without one), so
+the audit holds no secret's shape still. This
+covers the operator's own `secret_patterns_extra`: an operator who marks a
+client trusted takes the patterns' refusals off it. A trusted client's
+uploads are taken as any client's are, by its `uploads_secret_check`.
+A create's `env`, a token in it included, is kept in the broker's database
+(`db_path`, the broker's user's alone, mode 0600) while the sandbox lives,
+because every command it runs gets that `env` under its own; it is cleared
+from the sandbox's row when the sandbox is deleted or `gone`, or its create
+fails, for every client, and the write-ahead log is truncated after it, as the audit's prune does (*The audit*), so neither `broker.db` nor `broker.db-wal` keeps the value (a reader holding the log at that moment delays the truncate: the broker waits for it 100 ms, not its 5 s, and the sweep tries again each pass, as does the broker's start). Nothing the broker answers or writes shows the value: not the sandbox
+object, the control socket's fleet list, `hostsided ps`, the broker's log
+lines, its metrics, or the audit, which keeps the names alone.
+
+**What it shows.**
+- `GET /v1/status` has `"trusted": true` for a trusted client, and no
+  `trusted` key for one without it. It leaves out `profile_rule` unless
+  `widen` is written, and leaves out of `caps` each cap the client has none of its own: `vcpus_per_sandbox`
+  (unless its budget states `max_vcpus`), `mem_mib_max` and `mem_mb_max`,
+  `disk_mib_max` and `disk_mb_max`, `timeout_max_ms`, `extend_max_ms`,
+  `max_persistent`, `protected_max`, `environments_max` and
+  `workspaces_max`, each unless written. A cap it has is shown as for any
+  client. `persistent_allowed` is shown, `true` unless written `false`.
+  A `null` keeps its meaning, a cap that does not apply; a key left out
+  means the client has no limit of its own there. The budget's `running`,
+  `cpu_ms_month` and `cpu_ms_day` are not the client's own: they stay
+  `null` when the budget sets none, as before. The runner's numbers are
+  not shown, as the broker does not read them: a client learns the host's
+  maximum from the refusal that names it, and an operator reads it in
+  runner.toml (above).
+- `hostsided --check-config` says each trusted client's limits and where each
+  comes from (*Config*, below).
+
+**Config, as `--check-config` prints it.** In the `clients:` line a trusted
+client is `<name> <long_calls_max> (trusted, runner <runner>)`. After the
+grants lines, one line per trusted client names each limit of the table
+above with its source, a written one with its number:
+
+```
+client foreman: trusted: vcpus the runner's vcpus_max, mem the runner's mem_mib_max, disk the runner's disk_mib_max, session the runner's max_lifetime_secs, extend no limit, kept sandboxes no count, protected no count, environments no count, workspaces no count, profiles every one but allow-all (deps-npm, deps-rust, github), widen not judged, secret shapes recorded and not refused
+client bot: trusted: vcpus 2 (budget shared), mem 2048 MiB (written), disk the runner's disk_mib_max, session 3600000 ms (written), extend no limit, kept sandboxes 3 (written), protected no count, environments no count, workspaces no count, profiles github, deps-npm (written), widen tighten-only (written), secret shapes recorded and not refused
+```
+
+A trusted client with `persistent_allowed = false` written says `kept
+sandboxes none (persistent_allowed false, written)` and no protected or
+environments count. The broker reads its own file alone, so the runner's numbers are named
+there, not given; `hostside-check` reads both files and compares them.
+
+**hostside-check** (*The config map*) compares a trusted client's written
+limits with the runner's as any client's. A limit left out is the runner's,
+so there is nothing to compare: the memory, disk, vCPU and session rules
+skip it. A written `mem_mib_default`, `disk_mib_default` or
+`timeout_default_ms` over the runner's maximum is still reported: every
+create that asks for no size or time would be refused.
+
+**The broker's own memory.** A trusted client with no `workspaces_max` has
+no count of workspaces, but its uploads still have a bounded number of
+places for a body held in memory at once until its guest takes it: its
+budget's `max_running`, or 8 (the broker's built-in running cap for a
+budget without one, as in `workspaces_max`'s default) when its budget sets
+none. A body is held per sandbox with a running guest, so an upload past
+that waits its turn and is never refused. A written `workspaces_max` sets the
+places as for any client.
+
+**What the operator takes on** (proposal 0014, *Known weaknesses*). A
+trusted client can take a shared host from its other clients: with no counts
+it can keep sandboxes and environments until the runner's disk reservation is
+full, and every other client's create is then refused; with no
+`timeout_max_ms` a session runs to the runner's backstop (eight days as
+installed) against a monthly CPU budget; with no running cap on its budget
+it can hold every slot. With no `widen` written, a sandbox born narrow no
+longer stays narrow: the client may open its network again, or widen its
+grants, after it closed them, and it may move any sandbox to an allow-all
+profile its config lists. The trust rests on someone reading the audit.
 
 ## Sweep
 
@@ -3048,21 +3272,21 @@ logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
 |---|---|
-| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it |
-| `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
+| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
+| `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
 | `files_get` | `path`, `size` (the file's, as the agent gave it) |
-| `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*); a control revoke has `by: "control"` |
+| `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*); a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
 | `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
-| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `disk_mb` (a growth, if any) |
+| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing |
-| `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"` |
+| `grants` | a change of active grant names: `from`, `to`; a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
 | `stream` | the target `unix` path or `port`; never its bytes |
-| `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
+| `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
 - **Never kept**: command output, file contents, env values (their names
@@ -3081,10 +3305,26 @@ logs, a console, network counts), kills and notices are not kept:
   env name) at 1024 bytes, at most 64 env names, each with `<key>_bytes` and
   `<key>_truncated: true` beside it when cut; and no row's details exceed 32
   KiB. The 1 MiB body of a request is no longer the size of a row.
+- **A trusted client's secret shapes and widenings** (*Trusted clients*).
+  A command or create that held a secret shape, taken because its client is
+  trusted, has `secret_shape` (the kind, by the plain name a refusal would
+  have given it: the first found, in the order the check runs: the string,
+  the `args`, the `env`), `secret_shape_in` (`"command"`, `"args"` or
+  `"env"`) and, for `env`, `secret_shape_env` (that variable's name), as an
+  upload's row names its shape and file. The value is never kept: env values
+  are not stored at all, and in `argv` each span that matches a shape is
+  written `[secret]` before the row is cut to its bound. `widened: true`
+  marks a change of a trusted client with no `widen` that `tighten-only`,
+  the default rule, refuses: a network or grants not within the sandbox's (or
+  its source's) current ones, or a scope wider than the stored one. Neither
+  key is on a row of a client without the key. `hostsided audit` prints
+  them after the row's WHAT: `, holding a GitHub token in args`, `, holding
+  a GitHub token in env GH_TOKEN`, `, widened`.
 - **Limitations.** Only the top-level command is kept: `bash -lc "<string>"`
   keeps the string, not what it spawns. Anything secret-shaped in a
   command's `env`, its string or its `args`, or in a create's `env`, is
-  refused before it is stored. An upload's contents are never stored: its
+  refused before it is stored, for a client without the key; a trusted
+  client's is kept as above, never its value. An upload's contents are never stored: its
   row keeps the kind of a secret shape found in it and, when it can be
   shown, its file, never the value (*The check on uploads*). The check does
   not read the

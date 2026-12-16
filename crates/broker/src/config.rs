@@ -172,6 +172,12 @@ impl Default for Limits {
 /// decides what a host allows, and a budget above it is a finding.
 pub const MAX_VCPUS: i64 = 16;
 
+pub const MEM_MIB_CEILING: i64 = 1_048_576;
+pub const DISK_MIB_CEILING: i64 = 16_777_216;
+/// A year, in ms: the runner has no ceiling on `max_lifetime_secs`, and a deadline must fit
+/// the call that carries it.
+pub const TIME_CEILING_MS: u64 = 31_536_000_000;
+
 /// The vCPUs a budget allows when it sets none. The runner's `vcpus_max`
 /// defaults to the same number.
 pub const DEFAULT_MAX_VCPUS: i64 = 2;
@@ -182,27 +188,33 @@ pub const DEFAULT_MAX_VCPUS: i64 = 2;
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     pub max_running: Option<i64>,
-    #[serde(default = "max_vcpus")]
-    pub max_vcpus: i64,
+    /// The vCPUs a sandbox of a client sharing this budget may have. `None`:
+    /// the budget states none, which is [`DEFAULT_MAX_VCPUS`] for a client
+    /// without `trusted`, and the runner's `vcpus_max` for one with it
+    /// (SPEC.md, *Trusted clients*).
+    #[serde(default)]
+    pub max_vcpus: Option<i64>,
     pub cpu_ms_month: Option<i64>,
     /// Per UTC day.
     pub cpu_ms_day: Option<i64>,
 }
 
 impl Budget {
+    /// The vCPUs the budget allows a client without `trusted`: the stated
+    /// number, else [`DEFAULT_MAX_VCPUS`].
+    pub fn vcpus(&self) -> i64 {
+        self.max_vcpus.unwrap_or(DEFAULT_MAX_VCPUS)
+    }
+
     /// What a client with no `budget` has: a budget of its own that sets no
     /// cap, so it shares none with any other client (2026-12-06). The same as
     /// a `[budgets.<name>]` with nothing in it.
     pub const NONE: Budget = Budget {
         max_running: None,
-        max_vcpus: DEFAULT_MAX_VCPUS,
+        max_vcpus: None,
         cpu_ms_month: None,
         cpu_ms_day: None,
     };
-}
-
-fn max_vcpus() -> i64 {
-    DEFAULT_MAX_VCPUS
 }
 
 /// Sweep thresholds, in seconds unless named otherwise. `interval_secs = 0`
@@ -291,6 +303,19 @@ pub struct ClientCfg {
     /// values are as they were; `switch` is the key's old name.
     #[serde(default, alias = "switch")]
     pub widen: Widen,
+    /// The operator trusts this client with everything it holds (SPEC.md,
+    /// *Trusted clients*). A limit of its own it leaves out is the host's, or
+    /// none. Absent is `false`: the client behaves as it always did. Read the
+    /// limits through the accessors below (`mem_mib_max()` and the rest), which
+    /// tell a limit written from one left out; the plain fields hold the
+    /// default a client without the key gets.
+    #[serde(default)]
+    pub trusted: bool,
+    /// Which of the keys above the file wrote. Set by [`Config::parse_all`].
+    #[serde(skip)]
+    pub written: Written,
+    /// Whether the client may keep sandboxes. For a trusted client that wrote
+    /// no `persistent_allowed`, `true` (set at load).
     #[serde(default)]
     pub persistent_allowed: bool,
     #[serde(default)]
@@ -660,7 +685,94 @@ fn default_long_calls() -> usize {
     DEFAULT_LONG_CALLS
 }
 
+/// Which keys of a client the file wrote, for the keys whose absence means
+/// something to a trusted client (SPEC.md, *Trusted clients*). A key under its
+/// old name counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    pub mem_mib_max: bool,
+    pub disk_mib_max: bool,
+    pub timeout_max_ms: bool,
+    pub extend_max_ms: bool,
+    pub max_persistent: bool,
+    pub protected_max: bool,
+    pub environments_max: bool,
+    pub workspaces_max: bool,
+    pub persistent_allowed: bool,
+    pub profiles: bool,
+    pub widen: bool,
+    pub secret_env_allow: bool,
+}
+
+impl Written {
+    fn of(client: &toml::Table) -> Written {
+        let has = |names: &[&str]| names.iter().any(|n| client.contains_key(*n));
+        Written {
+            mem_mib_max: has(&["mem_mib_max", "mem_mb_max"]),
+            disk_mib_max: has(&["disk_mib_max", "disk_mb_max"]),
+            timeout_max_ms: has(&["timeout_max_ms"]),
+            extend_max_ms: has(&["extend_max_ms"]),
+            max_persistent: has(&["max_persistent"]),
+            protected_max: has(&["protected_max"]),
+            environments_max: has(&["environments_max"]),
+            workspaces_max: has(&["workspaces_max"]),
+            persistent_allowed: has(&["persistent_allowed"]),
+            profiles: has(&["profiles"]),
+            widen: has(&["widen", "switch"]),
+            secret_env_allow: has(&["secret_env_allow"]),
+        }
+    }
+}
+
 impl ClientCfg {
+    /// Whether a limit applies to this client: always, unless it is trusted
+    /// and wrote no number for it.
+    fn limited(&self, written: bool) -> bool {
+        !self.trusted || written
+    }
+
+    /// The most memory a sandbox may have, in MiB; `None` for a trusted client
+    /// with no `mem_mib_max` written (the runner's maximum is the only one).
+    pub fn mem_mib_max(&self) -> Option<i64> {
+        self.limited(self.written.mem_mib_max).then_some(self.mem_mib_max)
+    }
+
+    /// As [`Self::mem_mib_max`], for a workspace.
+    pub fn disk_mib_max(&self) -> Option<i64> {
+        self.limited(self.written.disk_mib_max).then_some(self.disk_mib_max)
+    }
+
+    /// A session's whole lifetime; `None`: the runner's `max_lifetime_secs`.
+    pub fn timeout_max_ms(&self) -> Option<u64> {
+        self.limited(self.written.timeout_max_ms).then_some(self.timeout_max_ms)
+    }
+
+    /// One extend's most; `None`: no limit on one extend.
+    pub fn extend_max_ms(&self) -> Option<u64> {
+        self.limited(self.written.extend_max_ms).then_some(self.extend_max_ms)
+    }
+
+    /// How many kept sandboxes; `None`: no count (a trusted client that wrote no
+    /// `max_persistent`). `Some(0)` for a client that may not keep sandboxes.
+    pub fn max_persistent(&self) -> Option<i64> {
+        if !self.persistent_allowed {
+            return Some(0);
+        }
+        self.limited(self.written.max_persistent).then_some(self.max_persistent)
+    }
+
+    /// How many protected sandboxes; `None`: no count. The caller still asks
+    /// `persistent_allowed` first.
+    pub fn protected_max(&self) -> Option<i64> {
+        self.limited(self.written.protected_max).then_some(self.protected_max)
+    }
+
+    /// The change rule that judges this client: `None` for a trusted client
+    /// that wrote no `widen` (its changes are not judged), else its `widen`.
+    pub fn widen_rule(&self) -> Option<Widen> {
+        (!self.trusted || self.written.widen).then_some(self.widen)
+    }
+
     /// `deny-all` always exists; everything else comes from config.
     pub fn profile(&self, name: &str) -> Option<Profile> {
         if name == "deny-all" {
@@ -723,12 +835,15 @@ impl ClientCfg {
     }
 
     /// How many environments this client may hold: its `environments_max`, 0 when absent, and 0
-    /// for a client that may not keep sandboxes (SPEC.md, *Caps and accounting*).
-    pub fn environments_max(&self) -> i64 {
-        if self.persistent_allowed {
-            i64::from(self.environments_max.unwrap_or(0))
+    /// for a client that may not keep sandboxes (SPEC.md, *Caps and accounting*). `None`: no
+    /// count (a trusted client that may keep sandboxes and wrote no `environments_max`).
+    pub fn environments_max(&self) -> Option<i64> {
+        if !self.persistent_allowed {
+            Some(0)
+        } else if self.trusted && !self.written.environments_max {
+            None
         } else {
-            0
+            Some(i64::from(self.environments_max.unwrap_or(0)))
         }
     }
 
@@ -774,6 +889,57 @@ impl ClientCfg {
             }
         };
         Some(format!("client {name}: grants {}; {given}", grants.join(", ")))
+    }
+}
+
+impl Config {
+    /// `--check-config`'s line for a trusted client: each limit of SPEC.md's *Trusted
+    /// clients* table with its source, a written one with its number. The broker reads its
+    /// own file alone, so the runner's numbers are named, not given. `None` for a client
+    /// without the key.
+    pub fn trusted_line(&self, name: &str) -> Option<String> {
+        let a = self.clients.get(name)?;
+        if !a.trusted {
+            return None;
+        }
+        let host = |key: &str| format!("the runner's {key}");
+        let ms = |n: u64| format!("{n} ms (written)");
+        let n = |n: i64| format!("{n} (written)");
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(format!(
+            "vcpus {}",
+            match self.vcpus_max(name) {
+                Some(v) => format!("{v} (budget {})", self.budget_name(name)),
+                None => host("vcpus_max"),
+            }
+        ));
+        parts.push(format!("mem {}", a.mem_mib_max().map_or_else(|| host("mem_mib_max"), |v| format!("{v} MiB (written)"))));
+        parts.push(format!("disk {}", a.disk_mib_max().map_or_else(|| host("disk_mib_max"), |v| format!("{v} MiB (written)"))));
+        parts.push(format!("session {}", a.timeout_max_ms().map_or_else(|| host("max_lifetime_secs"), ms)));
+        parts.push(format!("extend {}", a.extend_max_ms().map_or_else(|| "no limit".to_string(), ms)));
+        let count = |v: Option<i64>| v.map_or_else(|| "no count".to_string(), n);
+        if a.persistent_allowed {
+            parts.push(format!("kept sandboxes {}", count(a.max_persistent())));
+            parts.push(format!("protected {}", count(a.protected_max())));
+            parts.push(format!("environments {}", count(a.environments_max())));
+        } else {
+            parts.push("kept sandboxes none (persistent_allowed false, written)".to_string());
+        }
+        parts.push(format!("workspaces {}", count(self.workspaces_cap(name))));
+        parts.push(if a.written.profiles {
+            let names = a.profile_names.join(", ");
+            format!("profiles {} (written)", if names.is_empty() { "none" } else { &names })
+        } else {
+            let names: Vec<&str> = a.profiles.keys().map(String::as_str).collect();
+            format!("profiles every one but allow-all ({})", if names.is_empty() { "none".to_string() } else { names.join(", ") })
+        });
+        parts.push(match a.widen_rule() {
+            None => "widen not judged".to_string(),
+            Some(Widen::TightenOnly) => "widen tighten-only (written)".to_string(),
+            Some(Widen::OwnProfiles) => "widen own-profiles (written)".to_string(),
+        });
+        parts.push("secret shapes recorded and not refused".to_string());
+        Some(format!("client {name}: trusted: {}", parts.join(", ")))
     }
 }
 
@@ -1211,6 +1377,7 @@ impl Config {
         }
         let mut cfg: Config = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
         cfg.old_names = old_names;
+        cfg.resolve_written(&root);
         cfg.resolve_profiles();
         cfg.resolve_scopes();
         let mut problems = Vec::new();
@@ -1267,16 +1434,42 @@ impl Config {
         }
     }
 
-    /// Puts each client's named profiles in its established resolved map.
-    /// Unknown names remain absent for `validate` to report by client and name.
+    /// Reads which keys each client wrote off the document, and sets what a
+    /// trusted client gets for a key it left out where that is a plain value
+    /// (`persistent_allowed`). Runs once, in [`Config::parse_all`].
+    fn resolve_written(&mut self, root: &toml::Table) {
+        for table in ["clients", "agents"] {
+            let Some(toml::Value::Table(clients)) = root.get(table) else { continue };
+            for (name, value) in clients {
+                let (toml::Value::Table(t), Some(client)) = (value, self.clients.get_mut(name)) else { continue };
+                client.written = Written::of(t);
+                if client.trusted && !client.written.persistent_allowed {
+                    client.persistent_allowed = true;
+                }
+            }
+        }
+    }
+
+    /// Puts each client's named profiles in its established resolved map. A
+    /// trusted client that wrote no `profiles` gets every profile the config
+    /// defines but one with `mode = "allow-all"`. Unknown names remain absent
+    /// for `validate` to report by client and name.
     fn resolve_profiles(&mut self) {
         let definitions = self.profiles.clone();
         for client in self.clients.values_mut() {
-            client.profiles = client
-                .profile_names
-                .iter()
-                .filter_map(|name| definitions.get(name).cloned().map(|profile| (name.clone(), profile)))
-                .collect();
+            client.profiles = if client.trusted && !client.written.profiles {
+                definitions
+                    .iter()
+                    .filter(|(_, p)| p.profile != Profile::AllowAll)
+                    .map(|(n, p)| (n.clone(), p.clone()))
+                    .collect()
+            } else {
+                client
+                    .profile_names
+                    .iter()
+                    .filter_map(|name| definitions.get(name).cloned().map(|profile| (name.clone(), profile)))
+                    .collect()
+            };
         }
     }
 
@@ -1356,9 +1549,42 @@ impl Config {
             // An environment holds a disk too (SPEC.md, *Caps and accounting*).
             a.max_persistent
                 + if a.persistent_allowed { a.protected_max.max(0) } else { 0 }
-                + a.environments_max()
+                + a.environments_max().unwrap_or(0)
                 + self.budget(client).max_running.unwrap_or(UNCAPPED_RUNNING)
         })
+    }
+
+    /// The most sandboxes of `client` holding a disk at once; `None`: no count
+    /// (a trusted client that wrote no `workspaces_max`: the runner's disk
+    /// reservation bounds its disks). A client without `trusted` always has
+    /// one, [`Self::workspaces_max`].
+    pub fn workspaces_cap(&self, client: &str) -> Option<i64> {
+        let a = &self.clients[client];
+        if a.trusted && !a.written.workspaces_max {
+            None
+        } else {
+            Some(self.workspaces_max(client))
+        }
+    }
+
+    /// The number the client's upload places come from (`crate::upload_places`
+    /// bounds it): its `workspaces_cap`, and for a trusted client with none
+    /// its budget's running cap, or [`UNCAPPED_RUNNING`]: a body is held per
+    /// sandbox with a running guest.
+    pub fn upload_places_basis(&self, client: &str) -> i64 {
+        self.workspaces_cap(client)
+            .unwrap_or_else(|| self.budget(client).max_running.unwrap_or(UNCAPPED_RUNNING))
+    }
+
+    /// The most vCPUs a sandbox of `client` may have; `None` for a trusted
+    /// client whose budget states no `max_vcpus` (the runner's `vcpus_max`).
+    pub fn vcpus_max(&self, client: &str) -> Option<i64> {
+        let b = self.budget(client);
+        if self.clients[client].trusted && b.max_vcpus.is_none() {
+            None
+        } else {
+            Some(b.vcpus())
+        }
     }
 
     /// Every problem with the config, one string each, in the order the rules
@@ -1395,7 +1621,7 @@ impl Config {
             p.push("with more than one runner, every client names its runner".into());
         }
         for (name, b) in &self.budgets {
-            if !(1..=MAX_VCPUS).contains(&b.max_vcpus) {
+            if b.max_vcpus.is_some_and(|v| !(1..=MAX_VCPUS).contains(&v)) {
                 p.push(format!("budget {name}: max_vcpus must be 1..={MAX_VCPUS}"));
             }
         }
@@ -1499,10 +1725,24 @@ impl Config {
                     "client {name}: environments_max above 0 needs persistent_allowed"
                 ));
             }
+            if a.trusted && a.written.secret_env_allow {
+                p.push(format!(
+                    "client {name}: secret_env_allow does nothing on a trusted client: its secret-shape check records and does not refuse; leave it out"
+                ));
+            }
             for (what, max, default) in [
-                ("mem_mib", a.mem_mib_max, a.mem_mib_default),
-                ("disk_mib", a.disk_mib_max, a.disk_mib_default),
+                ("mem_mib", a.mem_mib_max(), a.mem_mib_default),
+                ("disk_mib", a.disk_mib_max(), a.disk_mib_default),
             ] {
+                let Some(max) = max else {
+                    // A trusted client's `_max` left out: nothing in this file
+                    // holds the default under a number (hostside-check does).
+                    let ceiling = if what == "mem_mib" { MEM_MIB_CEILING } else { DISK_MIB_CEILING };
+                    if !(1..=ceiling).contains(&default) {
+                        p.push(format!("client {name}: {what}_default must be 1..={ceiling} (the broker's ceiling; {what}_max is left out)"));
+                    }
+                    continue;
+                };
                 if max < 1 {
                     // The default has nothing to be measured against.
                     p.push(format!("client {name}: {what}_max must be at least 1"));
@@ -1521,11 +1761,14 @@ impl Config {
                 ));
             }
             if let Some(d) = a.timeout_default_ms {
-                if d == 0 || d > a.timeout_max_ms {
-                    p.push(format!(
-                        "client {name}: timeout_default_ms must be 1..=timeout_max_ms ({})",
-                        a.timeout_max_ms
-                    ));
+                match a.timeout_max_ms() {
+                    Some(max) if d == 0 || d > max => p.push(format!(
+                        "client {name}: timeout_default_ms must be 1..=timeout_max_ms ({max})"
+                    )),
+                    None if d == 0 || d > TIME_CEILING_MS => p.push(format!(
+                        "client {name}: timeout_default_ms must be 1..={TIME_CEILING_MS} (the broker's ceiling; timeout_max_ms is left out)"
+                    )),
+                    _ => {}
                 }
             }
             if a.persistent_unused_secs.is_some_and(|s| s < 0) {
@@ -1903,7 +2146,7 @@ mod tests {
         // workspace ceiling of a budget without a running cap.
         assert_eq!(a.budget, None);
         let b = cfg.budget("assistant");
-        assert_eq!((b.max_running, b.max_vcpus, b.cpu_ms_month, b.cpu_ms_day), (None, 2, None, None));
+        assert_eq!((b.max_running, b.max_vcpus, b.cpu_ms_month, b.cpu_ms_day), (None, None, None, None));
         assert_eq!(cfg.budget_clients("assistant"), ["assistant"]);
         assert_eq!(cfg.budget_name("assistant"), "assistant");
         assert_eq!(cfg.workspaces_max("assistant"), 8);
@@ -1918,11 +2161,11 @@ mod tests {
         let with = |line: &str| BASE.replacen("[runners.host1]", &format!("[budgets.assistant]\n{line}\n[runners.host1]"), 1);
         assert_eq!(MAX_VCPUS, 16);
         assert_eq!(DEFAULT_MAX_VCPUS, 2);
-        assert_eq!(Config::parse(&with("")).unwrap().budgets["assistant"].max_vcpus, 2);
+        assert_eq!(Config::parse(&with("")).unwrap().budgets["assistant"].vcpus(), 2);
         for ok in ["max_vcpus = 1", "max_vcpus = 2", "max_vcpus = 16"] {
             assert!(Config::parse(&with(ok)).is_ok(), "{ok}");
         }
-        assert_eq!(Config::parse(&with("max_vcpus = 16")).unwrap().budgets["assistant"].max_vcpus, 16);
+        assert_eq!(Config::parse(&with("max_vcpus = 16")).unwrap().budgets["assistant"].vcpus(), 16);
         for bad in ["max_vcpus = 17", "max_vcpus = 0"] {
             let e = Config::parse(&with(bad)).unwrap_err().to_string();
             assert!(e.contains("max_vcpus must be 1..=16"), "{bad}: {e}");
@@ -1957,15 +2200,15 @@ mod tests {
         let with = |extra: &str| BASE.replacen("[clients.assistant]\n", &format!("[clients.assistant]\n{extra}\n"), 1);
         let base = Config::parse(&with("persistent_allowed = true\nmax_persistent = 2")).unwrap();
         assert_eq!(base.clients["assistant"].environments_max, None);
-        assert_eq!(base.clients["assistant"].environments_max(), 0, "absent: none");
+        assert_eq!(base.clients["assistant"].environments_max(), Some(0), "absent: none");
         assert_eq!(base.workspaces_max("assistant"), 2 + 4 + 8, "nothing added for none");
         let two = Config::parse(&with("persistent_allowed = true\nmax_persistent = 2\nenvironments_max = 2")).unwrap();
-        assert_eq!(two.clients["assistant"].environments_max(), 2);
+        assert_eq!(two.clients["assistant"].environments_max(), Some(2));
         assert_eq!(two.workspaces_max("assistant"), 2 + 4 + 2 + 8, "kept + protected + environments + running");
         let fixed = Config::parse(&with("persistent_allowed = true\nenvironments_max = 2\nworkspaces_max = 3")).unwrap();
         assert_eq!(fixed.workspaces_max("assistant"), 3, "an explicit workspaces_max stays what it says");
         let zero = Config::parse(&with("environments_max = 0")).unwrap();
-        assert_eq!(zero.clients["assistant"].environments_max(), 0, "0 without persistence is allowed");
+        assert_eq!(zero.clients["assistant"].environments_max(), Some(0), "0 without persistence is allowed");
         let bad = Config::parse(&with("environments_max = 1")).unwrap_err().to_string();
         assert!(bad.contains("client assistant: environments_max above 0 needs persistent_allowed"), "{bad}");
         assert!(Config::parse(&with("persistent_allowed = true\nenvironments_max = -1")).is_err(), "never below 0");
@@ -1999,7 +2242,7 @@ mod tests {
             assert_eq!(alone.workspaces_max(a), 8);
         }
         assert_eq!(alone.budget("a").max_running, None);
-        assert_eq!(alone.budget("a").max_vcpus, DEFAULT_MAX_VCPUS);
+        assert_eq!(alone.budget("a").vcpus(), DEFAULT_MAX_VCPUS);
         // One of the two left on the budget: the other is not in it any more.
         let one = two_clients("").replacen("budget = \"g\"\n", "", 1);
         let one = Config::parse(&one).unwrap();
@@ -3035,5 +3278,158 @@ mod tests {
                 );
             }
         }
+    }
+    // ---- Trusted clients (HS-152, SPEC.md *Trusted clients*) ----
+
+    fn trusted(extra: &str) -> Config {
+        Config::parse(&with(&format!("trusted = true\n{extra}"))).unwrap()
+    }
+
+    #[test]
+    fn a_client_without_the_key_or_with_it_false_keeps_every_default() {
+        for text in [BASE.to_string(), with("trusted = false")] {
+            let cfg = Config::parse(&text).unwrap();
+            let a = &cfg.clients["assistant"];
+            assert!(!a.trusted);
+            assert_eq!(a.mem_mib_max(), Some(1024));
+            assert_eq!(a.disk_mib_max(), Some(4096));
+            assert_eq!(a.timeout_max_ms(), Some(1_800_000));
+            assert_eq!(a.extend_max_ms(), Some(600_000));
+            assert_eq!((a.max_persistent(), a.protected_max()), (Some(0), Some(4)));
+            assert_eq!(a.environments_max(), Some(0));
+            assert!(!a.persistent_allowed);
+            assert_eq!(a.widen_rule(), Some(Widen::TightenOnly));
+            assert_eq!(cfg.workspaces_cap("assistant"), Some(8));
+            assert_eq!(cfg.vcpus_max("assistant"), Some(2));
+            assert_eq!(cfg.upload_places_basis("assistant"), 8);
+            assert!(a.profiles.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_trusted_client_with_nothing_written_has_no_limit_of_its_own() {
+        let cfg = trusted("");
+        let a = &cfg.clients["assistant"];
+        assert!(a.trusted);
+        assert_eq!(a.mem_mib_max(), None);
+        assert_eq!(a.disk_mib_max(), None);
+        assert_eq!(a.timeout_max_ms(), None);
+        assert_eq!(a.extend_max_ms(), None);
+        assert_eq!((a.max_persistent(), a.protected_max()), (None, None));
+        assert_eq!(a.environments_max(), None);
+        assert!(a.persistent_allowed, "left out: true");
+        assert_eq!(a.widen_rule(), None);
+        assert_eq!(cfg.workspaces_cap("assistant"), None);
+        assert_eq!(cfg.vcpus_max("assistant"), None, "no budget, none stated");
+        // The broker's own memory: places come from the budget's running cap, or 8.
+        assert_eq!(cfg.upload_places_basis("assistant"), 8);
+        // What a create that asks for nothing gets is unchanged.
+        assert_eq!((a.mem_mib_default, a.disk_mib_default, a.timeout_default()), (512, 2048, 300_000));
+    }
+
+    #[test]
+    fn a_trusted_clients_written_limit_holds_and_a_budgets_vcpus_count_as_written() {
+        let cfg = Config::parse(&with(
+            "trusted = true\nmem_mb_max = 2048\ndisk_mib_max = 8192\ntimeout_max_ms = 3600000\nextend_max_ms = 60000\n\
+             persistent_allowed = true\nmax_persistent = 3\nprotected_max = 1\nenvironments_max = 2\nworkspaces_max = 5\nswitch = \"own-profiles\"\nbudget = \"b\"\n[budgets.b]\nmax_running = 3\nmax_vcpus = 4",
+        ));
+        // `[budgets.b]` is placed after the client's keys: the client table ends at it.
+        let cfg = cfg.unwrap();
+        let a = &cfg.clients["assistant"];
+        assert_eq!((a.mem_mib_max(), a.disk_mib_max()), (Some(2048), Some(8192)), "the old name counts as written");
+        assert_eq!((a.timeout_max_ms(), a.extend_max_ms()), (Some(3_600_000), Some(60_000)));
+        assert_eq!((a.max_persistent(), a.protected_max(), a.environments_max()), (Some(3), Some(1), Some(2)));
+        assert_eq!(cfg.workspaces_cap("assistant"), Some(5));
+        assert_eq!(a.widen_rule(), Some(Widen::OwnProfiles), "the old name counts as written");
+        assert_eq!(cfg.vcpus_max("assistant"), Some(4));
+        assert_eq!(cfg.upload_places_basis("assistant"), 5);
+    }
+
+    #[test]
+    fn a_trusted_clients_upload_places_come_from_its_budgets_running_cap() {
+        let cfg = Config::parse(&with("trusted = true\nbudget = \"b\"\n[budgets.b]\nmax_running = 3")).unwrap();
+        assert_eq!(cfg.workspaces_cap("assistant"), None);
+        assert_eq!(cfg.upload_places_basis("assistant"), 3);
+        assert_eq!(cfg.vcpus_max("assistant"), None, "a budget with no max_vcpus states none");
+    }
+
+    #[test]
+    fn widen_written_holds_for_a_trusted_client_in_either_form() {
+        for (key, want) in [("widen = \"tighten-only\"", Widen::TightenOnly), ("widen = \"own-profiles\"", Widen::OwnProfiles)] {
+            assert_eq!(trusted(key).clients["assistant"].widen_rule(), Some(want), "{key}");
+        }
+        assert_eq!(trusted("switch = \"tighten-only\"").clients["assistant"].widen_rule(), Some(Widen::TightenOnly));
+    }
+
+    #[test]
+    fn persistent_allowed_false_written_on_a_trusted_client_keeps_nothing() {
+        let cfg = trusted("persistent_allowed = false");
+        let a = &cfg.clients["assistant"];
+        assert!(!a.persistent_allowed);
+        assert_eq!(a.environments_max(), Some(0));
+        assert_eq!(cfg.workspaces_cap("assistant"), None, "not written: no count");
+        // A written count of kept sandboxes still needs persistence.
+        let e = Config::parse(&with("trusted = true\npersistent_allowed = false\nmax_persistent = 1")).unwrap_err();
+        assert!(e.contains("max_persistent set but persistence not allowed"), "{e}");
+    }
+
+    #[test]
+    fn a_trusted_client_without_profiles_gets_every_profile_but_allow_all() {
+        let defs = "[profiles.dev]\nallow = [\"example.com\"]\n[profiles.open]\nmode = \"allow-all\"\n[profiles.shut]\nmode = \"deny-all\"";
+        let with_profiles = |client: &str| Config::parse(&format!("{}\n[clients.zz]\nlisten = {{ path = \"/tmp/x/zz.sock\", uid = 3 }}\n{client}\n", with(defs))).unwrap();
+        let cfg = with_profiles("trusted = true");
+        let names: Vec<_> = cfg.clients["zz"].profiles.keys().map(String::as_str).collect();
+        assert_eq!(names, ["dev", "shut"]);
+        assert!(cfg.clients["assistant"].profiles.is_empty(), "a client without the key: none but deny-all");
+        // Listed by name, allow-all is still the client's.
+        let named = with_profiles("trusted = true\nprofiles = [\"open\"]");
+        assert_eq!(named.clients["zz"].profiles.keys().map(String::as_str).collect::<Vec<_>>(), ["open"]);
+        // An empty list written is written: none.
+        let none = with_profiles("trusted = true\nprofiles = []");
+        assert!(none.clients["zz"].profiles.is_empty());
+    }
+
+    #[test]
+    fn secret_env_allow_on_a_trusted_client_is_refused_and_trusted_false_may_have_it() {
+        let e = Config::parse(&with("trusted = true\nsecret_env_allow = [\"TOKEN\"]")).unwrap_err();
+        assert_eq!(
+            e,
+            "client assistant: secret_env_allow does nothing on a trusted client: its secret-shape check records and does not refuse; leave it out"
+        );
+        assert!(Config::parse(&with("trusted = false\nsecret_env_allow = [\"TOKEN\"]")).is_ok());
+        assert!(Config::parse(&with("secret_env_allow = [\"TOKEN\"]")).is_ok());
+    }
+
+    #[test]
+    fn a_trusted_clients_defaults_are_at_least_one_with_no_max_and_held_under_a_written_max() {
+        for bad in ["mem_mib_default = 0", "disk_mib_default = 0", "timeout_default_ms = 0"] {
+            let e = Config::parse(&with(&format!("trusted = true\n{bad}"))).unwrap_err();
+            assert!(e.contains("_default must be 1..=") || e.contains("timeout_default_ms must be 1..="), "{bad}: {e}");
+        }
+        for over in ["mem_mib_default = 1048577", "disk_mib_default = 16777217", "timeout_default_ms = 31536000001"] {
+            let e = Config::parse(&with(&format!("trusted = true\n{over}"))).unwrap_err();
+            assert!(e.contains("the broker's ceiling"), "{over}: {e}");
+        }
+        // Any size up to the ceiling is fine where no max is written (hostside-check holds it to the runner's).
+        let big = trusted("mem_mib_default = 1048576\ndisk_mib_default = 16777216\ntimeout_default_ms = 31536000000");
+        assert_eq!(big.clients["assistant"].mem_mib_default, 1048576);
+        // Written, the max holds the default as it does for any client.
+        let e = Config::parse(&with("trusted = true\nmem_mib_max = 1024\nmem_mib_default = 2048")).unwrap_err();
+        assert!(e.contains("mem_mib_default must be 1..=mem_mib_max (1024)"), "{e}");
+        let e = Config::parse(&with("trusted = true\ntimeout_max_ms = 1000\ntimeout_default_ms = 2000")).unwrap_err();
+        assert!(e.contains("timeout_default_ms must be 1..=timeout_max_ms (1000)"), "{e}");
+    }
+
+    #[test]
+    fn a_stated_max_vcpus_is_one_to_sixteen_and_a_trusted_client_may_leave_it_out() {
+        for bad in ["max_vcpus = 17", "max_vcpus = 0"] {
+            let e = Config::parse(&with(&format!("trusted = true\nbudget = \"b\"\n[budgets.b]\n{bad}"))).unwrap_err();
+            assert!(e.contains("max_vcpus must be 1..=16"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_trusted_key_wants_a_boolean() {
+        assert!(Config::parse(&with("trusted = \"yes\"")).is_err());
     }
 }

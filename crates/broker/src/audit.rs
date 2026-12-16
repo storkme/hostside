@@ -295,6 +295,17 @@ pub fn put_opt(m: &mut Map<String, Value>, key: &str, s: Option<&str>) {
     }
 }
 
+/// A trusted client's secret shape, as a row records it (SPEC.md, *The audit*): the kind's
+/// plain name, where it was (`command`, `args` or `env`) and, for `env`, the variable's name.
+/// Never a byte of the value.
+pub fn secret_found(m: &mut Map<String, Value>, f: &crate::rules::SecretFound) {
+    put(m, "secret_shape", &f.shape);
+    m.insert("secret_shape_in".into(), json!(f.place));
+    if let Some(env) = &f.env {
+        put(m, "secret_shape_env", env);
+    }
+}
+
 /// Env names as a row keeps them: at most [`ENV_NAMES_MAX`], each cut to
 /// [`STRING_MAX`]; `env_names_truncated: true` if any were left out.
 pub fn env_names<'a>(names: impl Iterator<Item = &'a String>, m: &mut Map<String, Value>) {

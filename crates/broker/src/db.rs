@@ -514,12 +514,37 @@ pub struct Db {
     pub resuming: HashMap<i64, (String, i64)>,
     /// Open streams per row; a sandbox with any is not idle.
     pub inflight: HashMap<i64, u32>,
+    /// A truncate of the write-ahead log after an env was cleared could not finish (a reader
+    /// held the log): the sweep tries again each pass ([`Db::wipe_wal_owed`]).
+    pub wal_owed: std::sync::atomic::AtomicBool,
     /// For the tests: the next `put_env` fails before its commit, and rolls back.
     #[cfg(feature = "test-hooks")]
     pub fail_env_commit: bool,
     /// Set: the next read of an environment `put_env` has just written fails.
     #[cfg(feature = "test-hooks")]
     pub fail_env_readback: bool,
+}
+
+/// `PRAGMA wal_checkpoint(TRUNCATE)`, best effort: whether it finished. A reader holding the
+/// log keeps it from finishing (SQLite answers `busy` in the row, not an error); the wait for
+/// one is 100 ms, not the connection's `busy_timeout` (5 s, restored after), since the caller
+/// holds the broker's database lock and every other call waits behind it.
+fn truncate_wal(conn: &Connection) -> bool {
+    let was: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap_or(5000);
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    let r = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(u64::try_from(was).unwrap_or(5000)));
+    match r {
+        Ok(0) => true,
+        Ok(_) => {
+            tracing::warn!("the write-ahead log was not truncated after an env was cleared: a reader held it; the sweep tries again");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the write-ahead log was not truncated after an env was cleared; the sweep tries again");
+            false
+        }
+    }
 }
 
 /// The next number of a counter in `meta`.
@@ -547,6 +572,13 @@ impl Db {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
             }
         }
+        // A create's env is read only to run a command in a live sandbox; one that is deleted,
+        // gone or failed keeps none (a row from before this was cleared at the end).
+        conn.execute("UPDATE sandboxes SET env = NULL WHERE env IS NOT NULL AND status IN ('deleted', 'gone', 'failed')", [])?;
+        // Whether or not this cleared anything: a broker stopped between a clearing and its
+        // truncate left the value in the log. Best effort, as in `wipe_wal_if`: a truncate that
+        // cannot finish never keeps the broker from starting; the sweep tries again.
+        let wal_owed = !truncate_wal(&conn);
         // Commands from before their status was kept: their guests are gone.
         conn.execute("UPDATE commands SET status = 'lost' WHERE status IS NULL", [])?;
         // The seven-day default's rows, from a binary before the default
@@ -605,6 +637,7 @@ impl Db {
             conn,
             resuming: HashMap::new(),
             inflight: HashMap::new(),
+            wal_owed: std::sync::atomic::AtomicBool::new(wal_owed),
             #[cfg(feature = "test-hooks")]
             fail_env_commit: false,
             #[cfg(feature = "test-hooks")]
@@ -694,6 +727,9 @@ impl Db {
         revoked: bool,
     ) -> rusqlite::Result<(i64, String)> {
         let grants_json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
+        // A create with no env stores NULL (`Row::env_map` reads it as empty): a row that holds
+        // an env is one a clearing must take out of the write-ahead log too (`wipe_wal_if`).
+        let env: Option<&str> = (env != "{}").then_some(env);
         self.conn.execute(
             "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
                                     vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked)
@@ -897,21 +933,54 @@ impl Db {
     }
 
     pub fn set_status(&self, id: i64, status: &str) -> rusqlite::Result<()> {
+        let held = self.env_held(id);
         self.conn.execute(
-            "UPDATE sandboxes SET status = ?1 WHERE id = ?2",
+            "UPDATE sandboxes SET status = ?1, env = CASE WHEN ?1 IN ('deleted', 'gone', 'failed') THEN NULL ELSE env END WHERE id = ?2",
             params![status, id],
         )?;
+        self.wipe_wal_if(held && matches!(status, "deleted" | "gone" | "failed"))
+    }
+
+    /// Whether the sandbox's row holds a create's env: a value that clearing must then take out
+    /// of the write-ahead log too ([`Db::wipe_wal_if`]). A create with no env stores NULL.
+    pub fn env_held(&self, id: i64) -> bool {
+        self.conn
+            .query_row("SELECT env IS NOT NULL FROM sandboxes WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap_or(false)
+    }
+
+    /// After an env was cleared (`held`: the row had one), checkpoint and truncate the log, so the
+    /// value does not linger in `broker.db-wal`, whose frames hold the row's earlier pages
+    /// (`secure_delete` zeroes the database file's freed cells, not the log): what
+    /// [`Db::audit_prune`] does for a pruned row. One helper for every clearing. A reader holding
+    /// the log at that moment keeps the truncate from finishing: it is owed, and the sweep's
+    /// next pass tries again ([`Db::wipe_wal_owed`]). Never inside a transaction.
+    pub fn wipe_wal_if(&self, held: bool) -> rusqlite::Result<()> {
+        // Best effort: the row is already cleared, and a truncate that cannot finish must not
+        // undo or fail the call that cleared it.
+        if held && !truncate_wal(&self.conn) {
+            self.wal_owed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
+    }
+
+    /// The sweep's retry of a truncate [`Db::wipe_wal_if`] (or the open) could not finish.
+    pub fn wipe_wal_owed(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.wal_owed.swap(false, Relaxed) && !truncate_wal(&self.conn) {
+            self.wal_owed.store(true, Relaxed);
+        }
     }
 
     /// A wait-enabled create that the runner refused for capacity was only
     /// an admission probe; its allocated row must not be client-visible.
     pub fn discard_failed_create(&self, id: i64) -> rusqlite::Result<()> {
+        let held = self.env_held(id);
         self.conn.execute(
-            "UPDATE sandboxes SET status = 'deleted' WHERE id = ?1 AND status = 'failed'",
+            "UPDATE sandboxes SET status = 'deleted', env = NULL WHERE id = ?1 AND status = 'failed'",
             params![id],
         )?;
-        Ok(())
+        self.wipe_wal_if(held)
     }
 
     /// running -> stopped, once per session. Returns whether this call made the
@@ -1080,6 +1149,7 @@ impl Db {
     /// build sandbox deleted (its guest is the environment's disk now). Returns the new row
     /// and the one it replaced.
     pub fn put_env(&mut self, new: &NewEnv, sandbox: i64, logs_at: i64, now_ms: i64) -> rusqlite::Result<(Env, Option<Env>)> {
+        let held = self.env_held(sandbox);
         let tx = self.conn.unchecked_transaction()?;
         let old = self.env(&new.client, &new.name)?;
         let build = bump_in(&self.conn, "build_counter")?;
@@ -1112,7 +1182,7 @@ impl Db {
         }
         // Its own invariant, whatever the caller held: the build sandbox is there and stopped,
         // else nothing is written (its disk is the environment's now, never owed).
-        let n = self.conn.execute("UPDATE sandboxes SET status = 'deleted' WHERE id = ?1 AND status = 'stopped'", params![sandbox])?;
+        let n = self.conn.execute("UPDATE sandboxes SET status = 'deleted', env = NULL WHERE id = ?1 AND status = 'stopped'", params![sandbox])?;
         if n != 1 {
             return Err(rusqlite::Error::StatementChangedRows(n));
         }
@@ -1129,6 +1199,8 @@ impl Db {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.commit()?;
+        // The build sandbox's env is cleared in this transaction: out of the log too.
+        let _ = self.wipe_wal_if(held);
         Ok((made, old))
     }
 
@@ -1637,6 +1709,46 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert_eq!(db.workspaces("assistant").unwrap(), 1);
     }
 }
+
+    /// A reader holding the log when an env is cleared: the clearing does not wait out the 5 s
+    /// `busy_timeout` under the broker's database lock, the truncate is owed, and the sweep's
+    /// retry does it once the reader is gone (whole-change review r3, findings 1 and 2).
+    #[test]
+    fn a_truncate_a_reader_blocks_is_owed_and_done_later_without_stalling_the_clearing() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("sbx-walowed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        let wal = dir.join("broker.db-wal");
+        let db = Db::open(&path).unwrap();
+        assert!(!db.wal_owed.load(Relaxed), "a fresh open truncates");
+        let tag = db.tag();
+        let (id, _) = db
+            .insert_starting("bot", None, "s-1", "deny-all", false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false)
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT COUNT(*) FROM sandboxes", [], |r| r.get(0)).unwrap();
+        let t = std::time::Instant::now();
+        db.set_status(id, "deleted").unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "the clearing waited {:?}", t.elapsed());
+        assert!(db.wal_owed.load(Relaxed), "a truncate a reader blocked is owed");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        // Still held: still owed.
+        db.wipe_wal_owed();
+        assert!(db.wal_owed.load(Relaxed));
+        reader.execute_batch("COMMIT").unwrap();
+        // The sweep's retry, with the reader gone.
+        db.wipe_wal_owed();
+        assert!(!db.wal_owed.load(Relaxed));
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "the log is truncated");
+        let bt: i64 = db.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(bt, 5000, "the connection's own wait is back");
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A database of the seven-day-default binary: its persistent rows carry
     /// the implicit 604800000 (renewed at every stop). The open clears that

@@ -91,6 +91,8 @@ pub struct CreatePlan {
     pub grant_set: Option<String>,
     /// The effective scopes of the grants the create narrowed (HS-64).
     pub scopes: crate::narrow::Scopes,
+    /// A trusted client's secret shape in its `env`, recorded and not refused.
+    pub secret: Option<SecretFound>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +210,9 @@ pub struct CommandPlan {
     /// The names in `env` whose value was secret-shaped and let through
     /// because the client lists them in `secret_env_allow`. Names only.
     pub secret_env_used: Vec<String>,
+    /// A trusted client's secret shape, recorded and not refused: the first found, in the
+    /// check's order (the string, the args, the env).
+    pub secret: Option<SecretFound>,
     /// The cwd in the guest's terms; `None` is the agent's default (`/work`).
     pub cwd: Option<String>,
     pub sudo: bool,
@@ -281,6 +286,67 @@ fn opt_clamped(m: &Map<String, Value>, k: &str, max: u64) -> Result<Option<u64>,
     }
 }
 
+/// The broker's own bounds past any runner, for a trusted client's ask with no limit of
+/// its own (SPEC.md, *Trusted clients*): the most a runner's limits can be set to allow.
+/// vCPUs: [`crate::config::MAX_VCPUS`].
+pub use crate::config::{DISK_MIB_CEILING, MEM_MIB_CEILING, TIME_CEILING_MS};
+
+/// The refusal for an ask past a ceiling above: `vcpus 20 is over 16, the most any host allows`.
+pub fn past_ceiling(what: &str, n: impl std::fmt::Display, ceiling: impl std::fmt::Display) -> BrokerError {
+    BrokerError::bad(format!("{what} {n} is over {ceiling}, the most any host allows"))
+}
+
+/// A create's or a default's `vcpus`: clamped to the client's `max_vcpus` (SPEC.md, *Limits:
+/// clamped or refused*); for a trusted client whose budget states none, passed on and refused
+/// past the broker's ceiling, the runner's own `too_big` judging the rest.
+fn opt_vcpus(cfg: &Config, client: &str, m: &Map<String, Value>) -> Result<Option<u64>, BrokerError> {
+    match cfg.vcpus_max(client) {
+        Some(max) => opt_clamped(m, "vcpus", max as u64),
+        None => opt_ceiling(m, "vcpus", crate::config::MAX_VCPUS as u64),
+    }
+}
+
+/// A time (`timeout_ms`, an extend's `ms`): clamped to `max` where the client has one, else
+/// passed on and refused past [`TIME_CEILING_MS`].
+pub fn opt_time(m: &Map<String, Value>, k: &str, max: Option<u64>) -> Result<Option<u64>, BrokerError> {
+    match max {
+        Some(max) => opt_clamped(m, k, max),
+        None => opt_ceiling(m, k, TIME_CEILING_MS),
+    }
+}
+
+/// A positive integer, refused (`broker_bad_request`) over `ceiling`.
+fn opt_ceiling(m: &Map<String, Value>, k: &str, ceiling: u64) -> Result<Option<u64>, BrokerError> {
+    match m.get(k) {
+        None => Ok(None),
+        Some(v) => match v.as_u64().filter(|n| *n > 0) {
+            Some(n) if n > ceiling => Err(past_ceiling(k, n, ceiling)),
+            Some(n) => Ok(Some(n)),
+            None => Err(BrokerError::bad(format!("{k} must be a positive integer"))),
+        },
+    }
+}
+
+/// `n` MiB of `what` (`mem`/`disk`) against the client's `max` (`Some`: `broker_quota` over it,
+/// as ever), or against the broker's `ceiling` where a trusted client has none.
+pub fn size_within(
+    client: &str,
+    what: &str,
+    n: i64,
+    max: Option<i64>,
+    ceiling: i64,
+) -> Result<(), BrokerError> {
+    match max {
+        Some(max) if n > max => Err(BrokerError::quota_cap(
+            format!("{n} MiB of {} is over {client}'s {what}_mib_max ({max})", if what == "mem" { "memory" } else { "disk" }),
+            if what == "mem" { cap::MEM } else { cap::DISK },
+            None,
+        )),
+        None if n > ceiling => Err(past_ceiling(&format!("{what}_mib"), n, ceiling)),
+        _ => Ok(()),
+    }
+}
+
 /// An object of strings, each passed through the secret check, except the
 /// values of the names in `exempt` (a command's `secret_env_allow`; a create
 /// passes none). The second answer is the exempt names whose value was
@@ -289,7 +355,9 @@ fn env_map(
     v: &Value,
     secrets: &Secrets,
     exempt: &[String],
+    record: Option<&mut Option<SecretFound>>,
 ) -> Result<(BTreeMap<String, String>, Vec<String>), BrokerError> {
+    let mut record = record;
     let Value::Object(env) = v else {
         return Err(BrokerError::bad("env must be an object of strings"));
     };
@@ -302,7 +370,12 @@ fn env_map(
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(BrokerError::bad("env names must match ^[A-Za-z0-9_]+$"));
         }
-        if let Err(e) = secrets.check(s.as_bytes(), "env") {
+        if let Some(found) = record.as_deref_mut() {
+            // A trusted client: recorded, the first only, and never refused.
+            if found.is_none() {
+                *found = secrets.find(s.as_bytes(), "env", Some(k));
+            }
+        } else if let Err(e) = secrets.check(s.as_bytes(), "env") {
             if !exempt.contains(k) {
                 return Err(e);
             }
@@ -336,26 +409,14 @@ pub fn plan_create(
             "persistence is not allowed for this client",
         ));
     }
-    let max_vcpus = cfg.budget(client).max_vcpus as u64;
-    let vcpus = opt_clamped(m, "vcpus", max_vcpus)?.unwrap_or(1) as i64;
-    let timeout = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?.unwrap_or_else(|| a.timeout_default());
-    // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*).
+    let vcpus = opt_vcpus(cfg, client, m)?.unwrap_or(1) as i64;
+    let timeout = opt_time(m, "timeout_ms", a.timeout_max_ms())?.unwrap_or_else(|| a.timeout_default());
+    // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*). A trusted client with
+    // no cap of its own is refused only past the broker's ceiling; the runner judges the rest.
     let mem_mb = opt_pos(m, "mem_mb", "mem_mib")?.unwrap_or(a.mem_mib_default);
-    if mem_mb > a.mem_mib_max {
-        return Err(BrokerError::quota_cap(
-            format!("{mem_mb} MiB of memory is over {client}'s mem_mib_max ({})", a.mem_mib_max),
-            cap::MEM,
-            None,
-        ));
-    }
+    size_within(client, "mem", mem_mb, a.mem_mib_max(), MEM_MIB_CEILING)?;
     let disk_mb = opt_pos(m, "disk_mb", "disk_mib")?.unwrap_or(a.disk_mib_default);
-    if disk_mb > a.disk_mib_max {
-        return Err(BrokerError::quota_cap(
-            format!("{disk_mb} MiB of disk is over {client}'s disk_mib_max ({})", a.disk_mib_max),
-            cap::DISK,
-            None,
-        ));
-    }
+    size_within(client, "disk", disk_mb, a.disk_mib_max(), DISK_MIB_CEILING)?;
     let snapshot_expiry_ms = if persistent {
         if m.contains_key("env") {
             return Err(BrokerError::refused(
@@ -376,9 +437,11 @@ pub fn plan_create(
         }
         0
     };
+    // A trusted client's shape is recorded, and not refused (SPEC.md, *Trusted clients*).
+    let mut secret = None;
     let env = match m.get("env") {
         None => BTreeMap::new(),
-        Some(env) => env_map(env, secrets, &[])?.0,
+        Some(env) => env_map(env, secrets, &[], a.trusted.then_some(&mut secret))?.0,
     };
     // A `source.environment` of the wrong shape is judged by the create before this (api.rs);
     // a `source` that is none of the three is told all three.
@@ -419,6 +482,7 @@ pub fn plan_create(
         grants,
         grant_set,
         scopes,
+        secret,
     })
 }
 
@@ -524,6 +588,20 @@ pub fn plan_defaults(
     row_grants: &[String],
     row_scopes: &crate::narrow::Scopes,
 ) -> Result<Map<String, Value>, BrokerError> {
+    plan_defaults_judged(cfg, client, defaults, row_profile, row_grants, row_scopes).map(|(kept, _)| kept)
+}
+
+/// [`plan_defaults`], and whether the defaults are wider than the sandbox, which a trusted
+/// client with no `widen` may make and `tighten-only` would refuse (`widened: true` on the
+/// row). The sandbox is never a revoked one: the `PUT` refuses that first.
+pub fn plan_defaults_judged(
+    cfg: &Config,
+    client: &str,
+    defaults: &Map<String, Value>,
+    row_profile: &str,
+    row_grants: &[String],
+    row_scopes: &crate::narrow::Scopes,
+) -> Result<(Map<String, Value>, bool), BrokerError> {
     let a = &cfg.clients[client];
     // The profiles first: checks 3 to 5 of a list (SPEC.md, *Profiles that compose*).
     let named = match crate::profiles::parse(defaults, "sandbox.")? {
@@ -535,13 +613,7 @@ pub fn plan_defaults(
         return Err(BrokerError::refused("persistence is not allowed for this client"));
     }
     if let Some(mem) = opt_pos(defaults, "mem_mb", "mem_mib")? {
-        if mem > a.mem_mib_max {
-            return Err(BrokerError::quota_cap(
-                format!("{mem} MiB of memory is over {client}'s mem_mib_max ({})", a.mem_mib_max),
-                cap::MEM,
-                None,
-            ));
-        }
+        size_within(client, "mem", mem, a.mem_mib_max(), MEM_MIB_CEILING)?;
     }
     if defaults.contains_key("snapshot_expiry_ms") && persistent != Some(true) {
         return Err(BrokerError::refused("sandbox.snapshot_expiry_ms needs sandbox.persistent: true"));
@@ -553,33 +625,34 @@ pub fn plan_defaults(
     // Against the sandbox's last, read under the config as it is now; defaults that name none
     // are `deny-all`, as a create that names none is.
     let (list, union) = named.clone().unwrap_or_else(|| (vec!["deny-all".to_string()], Profile::DenyAll));
-    crate::profiles::check_switch(a, &crate::profiles::now(cfg, client, row_profile), &list, &union, false)?;
+    let mut widened = crate::profiles::judge_switch(a, &crate::profiles::now(cfg, client, row_profile), &list, &union, false)?;
     // A default takes the configured scopes of its grants (it narrows nothing).
     let scopes = crate::narrow::Scopes::new();
-    check_grant_switch_revoked(
+    widened |= judge_grant_switch(
         a,
         row_grants,
         &grants,
         grant_set.as_deref(),
         false,
         crate::narrow::widens(a, row_grants, row_scopes, &grants, &scopes),
-    )?;
+    )?
+    .1;
     let mut kept = defaults.clone();
     // A list is kept sorted; the one key the `PUT` named, never both.
     if let (Some((sorted, _)), true) = (&named, defaults.contains_key("profiles")) {
         kept.insert("profiles".into(), json!(sorted));
     }
-    if let Some(v) = opt_clamped(defaults, "vcpus", cfg.budget(client).max_vcpus as u64)? {
+    if let Some(v) = opt_vcpus(cfg, client, defaults)? {
         kept.insert("vcpus".into(), v.into());
     }
-    if let Some(t) = opt_clamped(defaults, "timeout_ms", a.timeout_max_ms)? {
+    if let Some(t) = opt_time(defaults, "timeout_ms", a.timeout_max_ms())? {
         kept.insert("timeout_ms".into(), t.into());
     }
     let max = cfg.limits.snapshot_expiration_max_ms;
     if let Some(e) = opt_clamped(defaults, "snapshot_expiry_ms", if max == 0 { i64::MAX as u64 } else { max })? {
         kept.insert("snapshot_expiry_ms".into(), e.into());
     }
-    Ok(kept)
+    Ok((kept, widened))
 }
 
 /// A create's body with an environment's defaults merged in (SPEC.md, *A create from an
@@ -771,7 +844,13 @@ pub fn plan_command(a: &ClientCfg, secrets: &Secrets, m: &Map<String, Value>) ->
     let command = opt_str(m, "command")?
         .filter(|c| !c.is_empty())
         .ok_or_else(|| BrokerError::bad("command is required"))?;
-    secrets.check(command.as_bytes(), "command")?;
+    // A trusted client's shapes are recorded, the first one found, and not refused.
+    let mut secret = None;
+    if a.trusted {
+        secret = secrets.find(command.as_bytes(), "command", None);
+    } else {
+        secrets.check(command.as_bytes(), "command")?;
+    }
     let args = match m.get("args") {
         None => vec![],
         Some(Value::Array(a)) => a
@@ -785,7 +864,11 @@ pub fn plan_command(a: &ClientCfg, secrets: &Secrets, m: &Map<String, Value>) ->
         Some(_) => return Err(BrokerError::bad("args must be an array of strings")),
     };
     for arg in &args {
-        secrets.check(arg.as_bytes(), "args")?;
+        if !a.trusted {
+            secrets.check(arg.as_bytes(), "args")?;
+        } else if secret.is_none() {
+            secret = secrets.find(arg.as_bytes(), "args", None);
+        }
     }
     let detach = opt_bool(m, "detach")?.unwrap_or(false);
     let mut argv = vec![command.to_string()];
@@ -807,14 +890,14 @@ pub fn plan_command(a: &ClientCfg, secrets: &Secrets, m: &Map<String, Value>) ->
     let env = match m.get("env") {
         None => BTreeMap::new(),
         Some(env) => {
-            let (env, used) = env_map(env, secrets, &a.secret_env_allow)?;
+            let (env, used) = env_map(env, secrets, &a.secret_env_allow, a.trusted.then_some(&mut secret))?;
             secret_env_used = used;
             env
         }
     };
     let sudo = opt_bool(m, "sudo")?.unwrap_or(false);
-    let timeout_ms = opt_clamped(m, "timeout_ms", a.timeout_max_ms)?;
-    Ok(CommandPlan { argv, env, secret_env_used, cwd, sudo, timeout_ms, detach })
+    let timeout_ms = opt_time(m, "timeout_ms", a.timeout_max_ms())?;
+    Ok(CommandPlan { argv, env, secret_env_used, secret, cwd, sudo, timeout_ms, detach })
 }
 
 pub fn unknown_profile(name: &str) -> BrokerError {
@@ -955,6 +1038,56 @@ pub fn check_grant_narrow_only(
     Ok(next_set_names.into_iter().map(String::from).collect())
 }
 
+/// The names of `next`, each one the client's config has (`broker_widen` for one it has not:
+/// the rule no client is lifted from).
+fn configured_names<'a>(a: &ClientCfg, next: &'a [String]) -> Result<BTreeSet<&'a str>, BrokerError> {
+    let mut names = BTreeSet::new();
+    for n in next {
+        if !a.grants.contains_key(n) {
+            return Err(widen_err(format!(
+                "capability grant {n:?} is not configured for this client"
+            )));
+        }
+        names.insert(n.as_str());
+    }
+    Ok(names)
+}
+
+/// [`check_grant_switch_revoked`] for a caller, and whether the change is one `tighten-only`
+/// would have refused (more names, or `scope_widens`). A trusted client with no `widen` on a
+/// sandbox the operator has not revoked is not judged on that: the answer is the change's names
+/// and `true` for a widening, for its audit row. A grant named that is not configured is
+/// refused for every client. Any other caller is judged as before and the flag is `false`.
+pub fn judge_grant_switch(
+    a: &ClientCfg,
+    cur: &[String],
+    next: &[String],
+    next_set: Option<&str>,
+    revoked: bool,
+    scope_widens: bool,
+) -> Result<(Vec<String>, bool), BrokerError> {
+    if revoked || a.widen_rule().is_some() {
+        return check_grant_switch_revoked(a, cur, next, next_set, revoked, scope_widens).map(|n| (n, false));
+    }
+    let names = configured_names(a, next)?;
+    let cur_set: BTreeSet<&str> = cur.iter().map(String::as_str).filter(|n| a.grants.contains_key(*n)).collect();
+    let widened = !names.is_subset(&cur_set) || scope_widens;
+    Ok((names.into_iter().map(String::from).collect(), widened))
+}
+
+/// [`check_grant_narrow_only`] (a resume's selection) for a caller, and whether the selection
+/// is wider than the stored grants. Lifted as [`judge_grant_switch`] is; a grant not
+/// configured is refused for every client.
+pub fn judge_grant_narrow(a: &ClientCfg, cur: &[String], next: &[String], revoked: bool) -> Result<(Vec<String>, bool), BrokerError> {
+    if revoked || a.widen_rule().is_some() {
+        return check_grant_narrow_only(a, cur, next).map(|n| (n, false));
+    }
+    let names = configured_names(a, next)?;
+    let cur_set: BTreeSet<&str> = cur.iter().map(String::as_str).filter(|n| a.grants.contains_key(*n)).collect();
+    let widened = !names.is_subset(&cur_set);
+    Ok((names.into_iter().map(String::from).collect(), widened))
+}
+
 /// The tested list of secret shapes (the assistant's client keeps the same list), full shapes
 /// with real lengths and alphabets, plus the shape of the broker tokens of the
 /// TCP days (`BROKER_TOKEN_SHAPE`). ASCII word boundaries, as in JavaScript.
@@ -994,6 +1127,33 @@ const BROKER_TOKEN_SHAPE: &str = r"\bsbk_[A-Za-z0-9_-]{43}";
 /// The secret-shape check. It refuses; it never strips. A refusal names the
 /// kind of secret by its plain name, and for an upload the file it is in
 /// when the tar said so; never a byte of the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretFound {
+    /// The kind's plain name, as a refusal would give it.
+    pub shape: String,
+    /// `command`, `args` or `env`.
+    pub place: &'static str,
+    /// For `env`, the variable's name.
+    pub env: Option<String>,
+}
+
+/// Where a private key's block ends: after the end of the first `-----END ... PRIVATE KEY-----`
+/// line at or after `from`; `None` when the text has none.
+fn private_key_end(hay: &[u8], from: usize) -> Option<usize> {
+    const END: &[u8] = b"-----END ";
+    let mut i = from;
+    while let Some(p) = hay[i..].windows(END.len()).position(|w| w == END) {
+        let line_start = i + p;
+        let line_end = hay[line_start..].iter().position(|&b| b == b'\n').map_or(hay.len(), |n| line_start + n);
+        let line = &hay[line_start..line_end];
+        if line.windows(b"PRIVATE KEY".len()).any(|w| w == b"PRIVATE KEY") {
+            return Some(line_end);
+        }
+        i = line_start + END.len();
+    }
+    None
+}
+
 pub struct Secrets {
     /// Every shape in one regex: what a scan runs.
     all: regex::bytes::Regex,
@@ -1045,6 +1205,74 @@ impl Secrets {
         }
         message.push_str("; refused (nothing was stripped)");
         BrokerError::new(StatusCode::FORBIDDEN, "broker_secret", message)
+    }
+
+    /// What a trusted client's secret shape is recorded as (SPEC.md, *Trusted clients*): the
+    /// plain name of the shape that matches first in `hay`, or `None`. Never the value.
+    pub fn find(&self, hay: &[u8], place: &'static str, env: Option<&str>) -> Option<SecretFound> {
+        if !self.all.is_match(hay) {
+            return None;
+        }
+        let shape = self.leftmost(hay).map_or_else(|| "a secret".to_string(), |s| s.name.clone());
+        Some(SecretFound { shape, place, env: env.map(String::from) })
+    }
+
+    /// `s` with each span that matches a shape written `[secret]`.
+    ///
+    /// A private key's shape is its header line alone, but the key is the whole block: from the
+    /// header to the end of its `-----END ... PRIVATE KEY-----` line, or to the end of the
+    /// text when it has none, is written `[secret]`.
+    pub fn redact(&self, s: &str) -> String {
+        self.redact_open(s).0
+    }
+
+    /// [`Self::redact`], and whether a private key's block is still open at the end of `s`: a
+    /// header with no `END` line after it.
+    fn redact_open(&self, s: &str) -> (String, bool) {
+        let hay = s.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(hay.len());
+        let mut at = 0;
+        let mut open = false;
+        while let Some(m) = self.all.find_at(hay, at) {
+            out.extend_from_slice(&hay[at..m.start()]);
+            let mut end = m.end();
+            let found = &hay[m.start()..m.end()];
+            if found.starts_with(b"-----BEGIN ") && found.ends_with(b"PRIVATE KEY-----")
+                || found.starts_with(b"-----BEGIN ") && found.ends_with(b"PRIVATE KEY BLOCK-----")
+            {
+                end = private_key_end(hay, end).unwrap_or_else(|| {
+                    open = true;
+                    hay.len()
+                });
+            }
+            out.extend_from_slice(b"[secret]");
+            // A zero-length match cannot happen (every shape has a length); guard the loop anyway.
+            at = end.max(m.start() + 1);
+        }
+        out.extend_from_slice(&hay[at.min(hay.len())..]);
+        (String::from_utf8_lossy(&out).into_owned(), open)
+    }
+
+    /// What a trusted client's command row keeps of its `argv`: each argument [`Self::redact`]ed,
+    /// and a private key's block split over several arguments written `[secret]` whole, from
+    /// its header to the argument that holds its `END` line, or to the last argument without one.
+    pub fn redact_argv(&self, argv: &[String]) -> Vec<String> {
+        let mut open = false;
+        argv.iter()
+            .map(|w| {
+                let (out, still) = if !open {
+                    self.redact_open(w)
+                } else if let Some(e) = private_key_end(w.as_bytes(), 0) {
+                    // The block ends in this argument: what follows its END line is judged anew.
+                    let (rest, o) = self.redact_open(&w[e..]);
+                    (format!("[secret]{rest}"), o)
+                } else {
+                    ("[secret]".to_string(), true)
+                };
+                open = still;
+                out
+            })
+            .collect()
     }
 
     /// The shape that matches first in `hay`: the one a scan stops at.
@@ -1574,6 +1802,42 @@ mod tests {
             join(&["https://", "0123456789abcdef0123456789abcdef", "@o1.ingest.sentry.io/2"]),
             join(&["sb", "k_", &"A".repeat(43)]),
         ]
+    }
+
+    #[test]
+    fn redact_writes_a_private_keys_whole_block() {
+        let s = secrets();
+        let begin = join(&["-----BEGIN OPENSSH ", "PRIVATE KEY-----"]);
+        let end = join(&["-----END OPENSSH ", "PRIVATE KEY-----"]);
+        // With an END line: the header, the body and the END line go; what follows stays.
+        let one = format!("a {begin}\nQUJDREVGRw==\nBODY2\n{end}\nafter");
+        assert_eq!(s.redact(&one), "a [secret]\nafter");
+        // Without one: to the end of the argument.
+        assert_eq!(s.redact(&format!("x {begin}\nQUJDREVGRw==\nBODY2")), "x [secret]");
+        // Two keys in one argument, each to its own END.
+        let two = format!("{begin}\nAAAA\n{end}\nmid\n{begin}\nBBBB\n{end}");
+        assert_eq!(s.redact(&two), "[secret]\nmid\n[secret]");
+        // An END line of another kind of block is not this key's.
+        let other = format!("{begin}\nAAAA\n-----END CERTIFICATE-----\nZZZZ\n{end}!");
+        assert_eq!(s.redact(&other), "[secret]");
+        // A block split over arguments (whole-change review r3, finding 3): every argument from
+        // the header to the one with the END line, and what follows that line is judged anew.
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            s.redact_argv(&v(&["printf", "%s\\n", &begin, "BODYSPLITA", &end, "after"])),
+            v(&["printf", "%s\\n", "[secret]", "[secret]", "[secret]", "after"])
+        );
+        assert_eq!(s.redact_argv(&v(&["x", &format!("a {begin}\nAAAA"), "BBBB", &format!("CCCC\n{end}\ntail")])), v(&["x", "a [secret]", "[secret]", "[secret]\ntail"]));
+        // Without an END line: to the last argument.
+        assert_eq!(s.redact_argv(&v(&[&begin, "AAAA", "BBBB"])), v(&["[secret]", "[secret]", "[secret]"]));
+        // A whole block in one argument leaves the next alone; a token after a split block's END is still caught.
+        let tok0 = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        assert_eq!(s.redact_argv(&v(&[&format!("{begin}\nAAAA\n{end}"), "plain"])), v(&["[secret]", "plain"]));
+        assert_eq!(s.redact_argv(&v(&[&begin, &format!("{end}\n{tok0}")])), v(&["[secret]", "[secret]\n[secret]"]));
+        // Ordinary shapes still go span by span.
+        let tok = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        assert_eq!(s.redact(&format!("echo {tok} done")), "echo [secret] done");
+        assert_eq!(s.redact("nothing here"), "nothing here");
     }
 
     #[test]
@@ -2296,5 +2560,112 @@ mod tests {
         let table3 = vec![env("base", 1, Some("old"), None), env("mid", 3, Some("img1"), Some(("base", 1)))];
         let lookup3 = |n: &str| table3.iter().find(|e| e.name == n).cloned();
         assert_eq!(stale(&top, &lookup3, &img1), Some(true), "staleness carries down a chain");
+    }
+    // ---- Trusted clients: the limits at the calls (HS-152) ----
+
+    /// A trusted client with nothing written beside a budget-less one with the key and its own
+    /// numbers written, and one without the key at all.
+    const TRUSTED: &str = r#"
+        db_path = ":memory:"
+        [runners.host1]
+        socket = "/run/hostside-runner/api.sock"
+        [budgets.sized]
+        max_vcpus = 3
+        [clients.free]
+        listen = { path = "/tmp/x/free.sock", uid = 1 }
+        trusted = true
+        [clients.written]
+        listen = { path = "/tmp/x/written.sock", uid = 2 }
+        trusted = true
+        budget = "sized"
+        mem_mib_max = 1024
+        disk_mib_max = 4096
+        timeout_max_ms = 60000
+        [clients.plain]
+        listen = { path = "/tmp/x/plain.sock", uid = 3 }
+    "#;
+
+    fn tplan(client: &str, body: Value) -> Result<CreatePlan, BrokerError> {
+        plan_create(&Config::parse(TRUSTED).unwrap(), client, &secrets(), body.as_object().unwrap())
+    }
+
+    #[test]
+    fn a_trusted_client_with_no_limits_is_not_clamped_and_is_refused_past_the_brokers_ceilings() {
+        // Not clamped: the runner judges what is over its maximum.
+        let p = tplan("free", json!({"vcpus": 16, "mem_mib": 1_048_576, "disk_mib": 16_777_216, "timeout_ms": 31_536_000_000u64})).unwrap();
+        assert_eq!((p.vcpus, p.mem_mb, p.disk_mb, p.timeout_ms), (16, 1_048_576, 16_777_216, 31_536_000_000));
+        // A create that asks for nothing gets the defaults, as ever.
+        let p = tplan("free", json!({})).unwrap();
+        assert_eq!((p.vcpus, p.mem_mb, p.disk_mb, p.timeout_ms), (1, 512, 2048, 300_000));
+        // One past a ceiling is the broker's own `broker_bad_request`, naming it.
+        for (body, said) in [
+            (json!({"vcpus": 17}), "vcpus 17 is over 16, the most any host allows"),
+            (json!({"vcpus": 20}), "vcpus 20 is over 16, the most any host allows"),
+            (json!({"mem_mib": 1_048_577}), "mem_mib 1048577 is over 1048576, the most any host allows"),
+            (json!({"mem_mb": 2_000_000}), "mem_mib 2000000 is over 1048576, the most any host allows"),
+            (json!({"disk_mib": 16_777_217}), "disk_mib 16777217 is over 16777216, the most any host allows"),
+            (json!({"timeout_ms": 31_536_000_001u64}), "timeout_ms 31536000001 is over 31536000000, the most any host allows"),
+        ] {
+            let e = tplan("free", body.clone()).unwrap_err();
+            assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"), "{body}");
+            assert_eq!(e.message, said, "{body}");
+        }
+        // A bad value is still a bad value.
+        assert_eq!(tplan("free", json!({"vcpus": 0})).unwrap_err().code, "broker_bad_request");
+        assert_eq!(tplan("free", json!({"timeout_ms": "x"})).unwrap_err().code, "broker_bad_request");
+    }
+
+    #[test]
+    fn a_trusted_clients_written_limit_holds_as_for_any_client() {
+        // vcpus clamped to the budget's stated number; memory and disk refused over their caps;
+        // the timeout clamped.
+        let p = tplan("written", json!({"vcpus": 9, "timeout_ms": 999_999})).unwrap();
+        assert_eq!((p.vcpus, p.timeout_ms), (3, 60_000));
+        let e = tplan("written", json!({"mem_mib": 2048})).unwrap_err();
+        assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_quota"));
+        assert!(e.message.contains("mem_mib_max (1024)"), "{}", e.message);
+        let e = tplan("written", json!({"disk_mib": 8192})).unwrap_err();
+        assert_eq!(e.code, "broker_quota");
+        assert!(e.message.contains("disk_mib_max (4096)"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_client_without_the_key_is_clamped_and_refused_as_before() {
+        let p = tplan("plain", json!({"vcpus": 9, "timeout_ms": 99_999_999})).unwrap();
+        assert_eq!((p.vcpus, p.timeout_ms), (2, 1_800_000));
+        let e = tplan("plain", json!({"mem_mib": 2000})).unwrap_err();
+        assert_eq!(e.code, "broker_quota");
+        assert_eq!(e.message, "2000 MiB of memory is over plain's mem_mib_max (1024)");
+        let e = tplan("plain", json!({"disk_mib": 5000})).unwrap_err();
+        assert_eq!(e.message, "5000 MiB of disk is over plain's disk_mib_max (4096)");
+    }
+
+    #[test]
+    fn an_environments_defaults_for_a_trusted_client_are_not_clamped_and_hold_the_ceilings() {
+        let c = Config::parse(TRUSTED).unwrap();
+        let put = |client: &str, d: Value| plan_defaults(&c, client, d.as_object().unwrap(), "deny-all", &[], &Default::default());
+        let kept = put("free", json!({"vcpus": 16, "mem_mib": 4096, "timeout_ms": 90_000_000})).unwrap();
+        assert_eq!((kept["vcpus"].as_u64(), kept["mem_mib"].as_u64(), kept["timeout_ms"].as_u64()), (Some(16), Some(4096), Some(90_000_000)));
+        assert_eq!(put("free", json!({"vcpus": 17})).unwrap_err().code, "broker_bad_request");
+        assert_eq!(put("free", json!({"mem_mib": 1_048_577})).unwrap_err().code, "broker_bad_request");
+        assert_eq!(put("free", json!({"timeout_ms": 31_536_000_001u64})).unwrap_err().code, "broker_bad_request");
+        let kept = put("written", json!({"vcpus": 9, "timeout_ms": 999_999})).unwrap();
+        assert_eq!((kept["vcpus"].as_u64(), kept["timeout_ms"].as_u64()), (Some(3), Some(60_000)));
+        assert_eq!(put("written", json!({"mem_mib": 2048})).unwrap_err().code, "broker_quota");
+        let kept = put("plain", json!({"vcpus": 9, "timeout_ms": 99_999_999})).unwrap();
+        assert_eq!((kept["vcpus"].as_u64(), kept["timeout_ms"].as_u64()), (Some(2), Some(1_800_000)));
+    }
+
+    #[test]
+    fn a_trusted_clients_command_timeout_is_not_clamped_but_holds_the_ceiling() {
+        let c = Config::parse(TRUSTED).unwrap();
+        let m = |v: Value| v.as_object().unwrap().clone();
+        let run = |client: &str, body: Value| plan_command(&c.clients[client], &secrets(), &m(body));
+        assert_eq!(run("free", json!({"command": "true", "timeout_ms": 90_000_000})).unwrap().timeout_ms, Some(90_000_000));
+        assert_eq!(run("free", json!({"command": "true"})).unwrap().timeout_ms, None);
+        let e = run("free", json!({"command": "true", "timeout_ms": 31_536_000_001u64})).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("broker_bad_request", "timeout_ms 31536000001 is over 31536000000, the most any host allows"));
+        assert_eq!(run("written", json!({"command": "true", "timeout_ms": 90_000_000})).unwrap().timeout_ms, Some(60_000));
+        assert_eq!(run("plain", json!({"command": "true", "timeout_ms": 99_999_999_999u64})).unwrap().timeout_ms, Some(1_800_000));
     }
 }

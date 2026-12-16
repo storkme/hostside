@@ -469,7 +469,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/trustbot /run/hostside/control
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 
@@ -928,6 +928,20 @@ EOF
             /etc/hostside/config.toml > /tmp/config.toml.new
         cat /tmp/config.toml.new > /etc/hostside/config.toml
         rm -f /tmp/config.toml.new
+        # Only here, without HOSTSIDE_HOLD: a trusted client has every profile this config defines, and a held stack's
+        # config must be what it always was.
+        cat >> /etc/hostside/config.toml <<'EOF'
+
+# HS-153 (cap_smoke.py's Phase 12): a trusted client, written as an operator would: the key and a socket, no limit, no
+# budget, no `widen`. Its limits are the runner's, and this proof's runner.toml states only mem_budget_mib (3072), so
+# the rest are the runner's defaults (crates/runner/src/config.rs:22-31): vcpus_max 2, mem_mib_max 2048, disk_mib_max
+# 16384, max_lifetime_secs 86400 (the plain proof; a held stack pins 691200). Phase 12 asks for those numbers.
+# Its listen.path is left out on purpose (proposal 0014, R-70): the broker derives /run/hostside/trustbot/api.sock, the
+# path the mkdir above, the wait and --trusted-client-sock below all use, so the proof shows a derived path bound.
+[clients.trustbot]
+listen = { kind = "unix", uid = "root" }
+trusted = true
+EOF
     fi
 
     # HOSTSIDE_HOLD: the client `dev` for the host's caller. Its socket is in $HOSTSIDE_HOLD_DIR (/hold
@@ -1725,6 +1739,7 @@ SHEOF
         run_hold
         return 0
     fi
+    wait_ready hostsided "$BROKER_PID" 50 /run/hostside/trustbot/api.sock
     claude_arg=()
     proof_long_arg=()
     [ "${HOSTSIDE_PROOF_LONG_CALL:-}" != 1 ] || proof_long_arg=(--long-call)
@@ -1741,6 +1756,7 @@ SHEOF
         --env-client-sock /run/hostside/envbot/api.sock \
         --build-client-sock /run/hostside/recipebot/api.sock \
         --wait-client-sock /run/hostside/waitbot/api.sock \
+        --trusted-client-sock /run/hostside/trustbot/api.sock \
         --hostside-bin /opt/hostside/hostside \
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \

@@ -451,16 +451,29 @@ fn on_runner(
         ));
     }
     // 7. Memory and disk: the broker's MiB are the runner's MiB (its `_mb` names are the old ones of the `_mib` keys).
-    let as_full_host = "the broker answers broker_quota (cap \"capacity\") as it would a full host";
+    // The runner's `too_big` is answered `broker_bad_request` (400), naming its maximum.
+    let as_full_host = "the broker answers broker_bad_request, naming the runner's maximum";
     for (what, max, default, runner_max) in [
-        ("mem_mib", a.mem_mib_max, a.mem_mib_default, lim.mem_mib_max),
+        ("mem_mib", a.mem_mib_max(), a.mem_mib_default, lim.mem_mib_max),
         (
             "disk_mib",
-            a.disk_mib_max,
+            a.disk_mib_max(),
             a.disk_mib_default,
             lim.disk_mib_max,
         ),
     ] {
+        let Some(max) = max else {
+            // A trusted client's `_max` left out is the runner's: nothing to compare. A create
+            // that asks for no size still gets the default, which the runner may refuse.
+            if default > runner_max as i64 {
+                findings.push(Finding::error(
+                    File::Broker,
+                    format!("clients.{client}.{what}_default"),
+                    format!("the default {default} MiB is more than the runner's limits.{what}_max ({runner_max}): every create of {client} that asks for no size is refused by the runner, and {as_full_host}"),
+                ));
+            }
+            continue;
+        };
         if max <= runner_max as i64 {
             continue;
         }
@@ -478,7 +491,8 @@ fn on_runner(
         ));
     }
     // 7. vCPUs: the client's budget's cap, which is the built-in one when it names no budget. A budget is said once.
-    let vcpus = broker.budget(client).max_vcpus;
+    // A trusted client whose budget states none has the runner's, so nothing to compare.
+    let vcpus = broker.vcpus_max(client).unwrap_or(0);
     if vcpus > lim.vcpus_max as i64 {
         let cost = format!("such a create is refused by the runner, and {as_full_host}");
         match a.budget.as_deref().filter(|b| broker.budgets.contains_key(*b)) {
@@ -500,30 +514,42 @@ fn on_runner(
     }
     // 8. A session's whole lifetime, extends included, from each start (HS-14).
     let max_ms = lim.max_lifetime_secs.saturating_mul(1000);
-    if a.timeout_max_ms > max_ms {
-        let refused = format!("the runner refuses it (\"no deadline further than {} s after the session's start\"), and the broker answers broker_bad_request", lim.max_lifetime_secs);
-        let text = if a.timeout_default() > max_ms {
-            format!(
-                "{} ms is more than the runner's limits.max_lifetime_secs ({} s), and so is the default {} ms a create gets: \
-                 every create of {client} that asks for no timeout fails, as {refused}",
-                a.timeout_max_ms,
-                lim.max_lifetime_secs,
-                a.timeout_default()
-            )
-        } else {
-            format!(
-                "{} ms (a session's whole lifetime, extends included) is more than the runner's limits.max_lifetime_secs ({} s): \
-                 a create or a resume that asks for the client's longest timeout fails, as {refused}; the default {} ms fits",
-                a.timeout_max_ms,
-                lim.max_lifetime_secs,
-                a.timeout_default()
-            )
-        };
-        findings.push(Finding::error(
+    let refused = format!("the runner refuses it (\"no deadline further than {} s after the session's start\"), and the broker answers broker_bad_request", lim.max_lifetime_secs);
+    match a.timeout_max_ms() {
+        Some(timeout_max) if timeout_max > max_ms => {
+            let text = if a.timeout_default() > max_ms {
+                format!(
+                    "{timeout_max} ms is more than the runner's limits.max_lifetime_secs ({} s), and so is the default {} ms a create gets: \
+                     every create of {client} that asks for no timeout fails, as {refused}",
+                    lim.max_lifetime_secs,
+                    a.timeout_default()
+                )
+            } else {
+                format!(
+                    "{timeout_max} ms (a session's whole lifetime, extends included) is more than the runner's limits.max_lifetime_secs ({} s): \
+                     a create or a resume that asks for the client's longest timeout fails, as {refused}; the default {} ms fits",
+                    lim.max_lifetime_secs,
+                    a.timeout_default()
+                )
+            };
+            findings.push(Finding::error(
+                File::Broker,
+                format!("clients.{client}.timeout_max_ms"),
+                text,
+            ));
+        }
+        // A trusted client's `timeout_max_ms` left out is the runner's: nothing to compare, but a
+        // create that asks for no timeout still gets the default.
+        None if a.timeout_default() > max_ms => findings.push(Finding::error(
             File::Broker,
-            format!("clients.{client}.timeout_max_ms"),
-            text,
-        ));
+            format!("clients.{client}.timeout_default_ms"),
+            format!(
+                "the default {} ms a create gets is more than the runner's limits.max_lifetime_secs ({} s): every create of {client} that asks for no timeout fails, as {refused}",
+                a.timeout_default(),
+                lim.max_lifetime_secs
+            ),
+        )),
+        _ => {}
     }
 }
 

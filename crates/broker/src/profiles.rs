@@ -211,6 +211,18 @@ pub fn check_switch(a: &ClientCfg, cur: &Now, new: &[String], new_union: &Profil
     }
 }
 
+/// [`check_switch`] for a caller, and whether the change is one `tighten-only` would have
+/// refused. A trusted client with no `widen` (`widen_rule()` is `None`) on a sandbox the
+/// operator has not revoked has no rule: the answer is `Ok(true)` for a change that widens, so
+/// its audit row can say so (SPEC.md, *Trusted clients*). Any other caller is judged by
+/// [`check_switch`] and the answer is `Ok(false)`.
+pub fn judge_switch(a: &ClientCfg, cur: &Now, new: &[String], new_union: &Profile, revoked: bool) -> Result<bool, BrokerError> {
+    if !revoked && a.widen_rule().is_none() {
+        return Ok(!new_union.subset_of(&cur.union));
+    }
+    check_switch(a, cur, new, new_union, revoked).map(|()| false)
+}
+
 /// The column's text: a list of one is its name; two or more a JSON array, sorted as given.
 pub fn encode(list: &[String]) -> String {
     match list {

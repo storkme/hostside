@@ -244,8 +244,26 @@ fn text(v: &Value) -> String {
     }
 }
 
-/// What a row says, in a line.
+/// What a row says, in a line, and what a trusted client's call held or widened.
 fn what(r: &AuditRow) -> String {
+    let mut out = what_base(r);
+    let d = &r.details;
+    if d.get("refused").is_none() {
+        // A secret shape a trusted client sent (an upload's names a file instead).
+        if let (Some(shape), Some(place)) = (d.get("secret_shape"), d.get("secret_shape_in")) {
+            out += &format!(", holding {} in {}", text(shape), text(place));
+            if let Some(env) = d.get("secret_shape_env") {
+                out += &format!(" {}", text(env));
+            }
+        }
+        if d.get("widened") == Some(&Value::Bool(true)) {
+            out += ", widened";
+        }
+    }
+    out
+}
+
+fn what_base(r: &AuditRow) -> String {
     let d = &r.details;
     if let Some(code) = d.get("refused") {
         return format!("refused: {}", text(code));
@@ -758,6 +776,35 @@ mod tests {
         assert_eq!(what(&mk(json!({"protected": true, "was": false}))), "protected");
         assert_eq!(what(&mk(json!({"protected": false, "was": true}))), "unprotected");
         assert_eq!(what(&mk(json!({"protected": false, "was": true, "by": "control"}))), "unprotected (by control)");
+    }
+
+    #[test]
+    fn what_says_what_a_trusted_clients_call_held_or_widened() {
+        let mk = |kind: &str, details: Value| AuditRow {
+            id: 1,
+            at: 0,
+            client: "bot".into(),
+            sandbox: Some("sw-bot-1".into()),
+            kind: kind.into(),
+            details,
+        };
+        let cmd = |extra: Value| {
+            let mut d = json!({"cmd": "c-1", "argv": ["echo", "[secret]"], "cwd": "/work", "root": false, "detach": false, "env_names": []});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            mk(kind::COMMAND, d)
+        };
+        let base = what(&cmd(json!({})));
+        assert!(!base.contains("holding") && !base.contains("widened"), "{base}");
+        let args = what(&cmd(json!({"secret_shape": "a GitHub token", "secret_shape_in": "args"})));
+        assert!(args.contains("  running, holding a GitHub token in args") || args.ends_with(", holding a GitHub token in args"), "{args}");
+        let env = what(&cmd(json!({"secret_shape": "a GitHub token", "secret_shape_in": "env", "secret_shape_env": "GH_TOKEN"})));
+        assert!(env.ends_with(", holding a GitHub token in env GH_TOKEN"), "{env}");
+        assert_eq!(
+            what(&mk(kind::PROFILE, json!({"from_profiles": ["a"], "to_profiles": ["b"], "from": "a", "to": "b", "widened": true}))),
+            "a -> b, widened"
+        );
+        // A refused call is its code alone.
+        assert_eq!(what(&mk(kind::PROFILE, json!({"refused": "broker_widen"}))), "refused: broker_widen");
     }
 
     #[test]

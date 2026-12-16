@@ -451,7 +451,15 @@ pub fn status(v: &Value) -> String {
     // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
     add("client", client_of(v).into());
     add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
-    add("profile rule", s(v, "profile_rule").into());
+    // A trusted client's broker (SPEC.md, *Trusted clients*) says `trusted: true`, and leaves
+    // `profile_rule` out unless the client's config writes `widen`: no rule judges it.
+    let trusted = v.get("trusted").and_then(Value::as_bool) == Some(true);
+    if trusted {
+        add("trusted", "yes".into());
+    }
+    if !trusted || v.get("profile_rule").is_some() {
+        add("profile rule", s(v, "profile_rule").into());
+    }
     add("profiles", dash(names(v.get("profiles"))));
     add("grants", dash(names(v.get("grants"))));
     if let Some(sets) = v.get("grant_sets").and_then(Value::as_object) {
@@ -475,11 +483,25 @@ pub fn status(v: &Value) -> String {
     add("workspaces", of(u(&us, "workspaces").map(|n| n.to_string()), u(&caps, "workspaces_max").map(|n| n.to_string())));
     add("disk held", dash(u(&us, "disk_bytes").map(fmt_bytes)));
     add("running at most", u(&caps, "running").map(|n| n.to_string()).unwrap_or_else(|| "no cap".into()));
-    add("vcpus a sandbox", dash(u(&caps, "vcpus_per_sandbox").map(|n| n.to_string())));
-    add("memory a sandbox", dash(mib(fields::read(&caps, fields::MEM_MAX_READ))));
-    add("disk a sandbox", dash(mib(fields::read(&caps, fields::DISK_MAX_READ))));
-    add("session at most", dash(u(&caps, "timeout_max_ms").map(fmt_ms)));
-    add("extend at most", dash(u(&caps, "extend_max_ms").map(fmt_ms)));
+    // A trusted client's limit left out of `caps` is the host's (the runner's, which the broker
+    // does not show), or none (an extend).
+    let or_host = |shown: Option<String>| match shown {
+        Some(t) => t,
+        None if trusted => "the host's".into(),
+        None => "-".into(),
+    };
+    add("vcpus a sandbox", or_host(u(&caps, "vcpus_per_sandbox").map(|n| n.to_string())));
+    add("memory a sandbox", or_host(mib(fields::read(&caps, fields::MEM_MAX_READ))));
+    add("disk a sandbox", or_host(mib(fields::read(&caps, fields::DISK_MAX_READ))));
+    add("session at most", or_host(u(&caps, "timeout_max_ms").map(fmt_ms)));
+    add(
+        "extend at most",
+        match u(&caps, "extend_max_ms").map(fmt_ms) {
+            Some(t) => t,
+            None if trusted => "no limit".into(),
+            None => "-".into(),
+        },
+    );
     add("upload at most", dash(u(&caps, "upload_max_bytes").map(fmt_bytes)));
     add("output at most", dash(u(&caps, "stream_byte_cap").map(fmt_bytes)));
     let kept = match (caps.get("persistent_allowed").and_then(Value::as_bool), u(&caps, "max_persistent")) {
@@ -490,8 +512,12 @@ pub fn status(v: &Value) -> String {
     };
     add("kept sandboxes", kept);
     if caps.get("persistent_allowed").and_then(Value::as_bool) == Some(true) {
-        if let Some(max) = u(&caps, "protected_max") {
-            add("protected", of(u(&us, "protected").map(|n| n.to_string()), Some(max.to_string())));
+        let held = u(&us, "protected").map(|n| n.to_string());
+        match u(&caps, "protected_max") {
+            Some(max) => add("protected", of(held, Some(max.to_string()))),
+            // Left out of a trusted client's answer: no count.
+            None if trusted && caps.get("protected_max").is_none() => add("protected", of(held, None)),
+            None => {}
         }
     }
     // Only from a broker that counts them: `usage.environments` (and `caps.environments_max`,
@@ -501,6 +527,9 @@ pub fn status(v: &Value) -> String {
             "environments",
             match u(&caps, "environments_max") {
                 Some(max) => format!("{held} of {max}"),
+                // Left out of a trusted client's answer: no count. A `null` is a client that
+                // may keep nothing.
+                None if trusted && caps.get("environments_max").is_none() => format!("{held} (no cap)"),
                 None => format!("{held} (none allowed)"),
             },
         );
@@ -695,6 +724,47 @@ mod tests {
         assert_eq!(line(&st(json!({"environments": 1}), json!({"environments_max": 2}))).as_deref(), Some("environments 1 of 2"));
         assert_eq!(line(&st(json!({"environments": 0}), json!({"environments_max": null}))).as_deref(), Some("environments 0 (none allowed)"));
         assert_eq!(line(&st(json!({}), json!({}))), None, "a broker that does not count them: no line");
+    }
+
+    #[test]
+    fn a_trusted_clients_status_says_where_a_limit_it_has_none_of_comes_from() {
+        let rows = |v: Value| -> Vec<String> { status(&v).lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect() };
+        let has = |r: &[String], l: &str| r.iter().any(|x| x == l);
+        let us = json!({"workspaces": 3, "protected": 1, "environments": 2});
+        // Nothing written: `trusted`, no profile rule, "the host's" for the runner's, "no limit" for an extend.
+        let r = rows(json!({"client": "c", "trusted": true, "profiles": ["deny-all"], "usage": us,
+            "caps": {"upload_max_bytes": 1048576, "persistent_allowed": true}}));
+        for want in [
+            "trusted yes", "vcpus a sandbox the host's", "memory a sandbox the host's", "disk a sandbox the host's",
+            "session at most the host's", "extend at most no limit", "workspaces 3 (no cap)", "kept sandboxes yes",
+            "protected 1 (no cap)", "environments 2 (no cap)",
+        ] {
+            assert!(has(&r, want), "{want}: {r:#?}");
+        }
+        assert!(!r.iter().any(|l| l.starts_with("profile rule")), "{r:#?}");
+        // A limit written is printed as for any client, and `widen` written shows its rule.
+        let r = rows(json!({"client": "c", "trusted": true, "profile_rule": "own-profiles", "usage": us,
+            "caps": {"vcpus_per_sandbox": 4, "mem_mib_max": 2048, "disk_mib_max": 8192, "timeout_max_ms": 3_600_000,
+                     "extend_max_ms": 600_000, "persistent_allowed": true, "max_persistent": 3, "protected_max": 2,
+                     "environments_max": 4, "workspaces_max": 9}}));
+        for want in [
+            "profile rule own-profiles", "vcpus a sandbox 4", "memory a sandbox 2 GiB", "session at most 1h", "extend at most 10m",
+            "workspaces 3 of 9", "kept sandboxes yes, 3 at most", "protected 1 of 2", "environments 2 of 4",
+        ] {
+            assert!(has(&r, want), "{want}: {r:#?}");
+        }
+        // A client that keeps nothing: the null keeps its meaning, trusted or not.
+        let r = rows(json!({"client": "c", "trusted": true, "usage": us,
+            "caps": {"persistent_allowed": false, "max_persistent": null, "protected_max": null, "environments_max": null}}));
+        assert!(has(&r, "kept sandboxes no") && has(&r, "environments 2 (none allowed)"), "{r:#?}");
+        assert!(!r.iter().any(|l| l.starts_with("protected")), "{r:#?}");
+        // A client without the key: no `trusted` row, `-` where a cap is missing, as before.
+        let r = rows(json!({"client": "c", "profile_rule": "tighten-only", "usage": us, "caps": {"persistent_allowed": true}}));
+        assert!(!r.iter().any(|l| l.starts_with("trusted")), "{r:#?}");
+        for want in ["profile rule tighten-only", "vcpus a sandbox -", "session at most -", "extend at most -", "environments 2 (none allowed)"] {
+            assert!(has(&r, want), "{want}: {r:#?}");
+        }
+        assert!(!r.iter().any(|l| l.starts_with("protected")), "{r:#?}");
     }
 
     #[test]

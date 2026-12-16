@@ -132,7 +132,10 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
     }
     // 6, 7. Your client may keep sandboxes, and a new name has room.
     let environments_max = caps.get("environments_max").and_then(Value::as_u64);
-    if caps.get("environments_max").is_some_and(Value::is_null) || caps.get("environments_max").is_none() {
+    // A trusted client's broker leaves `environments_max` out when the client has no count; a
+    // `null` is a client that may keep nothing, and so is a missing one from any other client.
+    let trusted = st.get("trusted").and_then(Value::as_bool) == Some(true);
+    if caps.get("environments_max").is_some_and(Value::is_null) || (caps.get("environments_max").is_none() && !trusted) {
         v.problems.push("your client may not keep sandboxes, so it can build no environment".into());
     } else if let (None, Some(max)) = (f.existing, environments_max) {
         let held = st.pointer("/usage/environments").and_then(Value::as_u64).unwrap_or(0);
@@ -142,8 +145,12 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
             v.problems.push(format!("{name} would be a new environment, and you hold {held} of {max} (environments_max)"));
         }
     }
-    // 8. The grants of [sandbox] against the build's, under the client's widen rule.
-    widen(&mut v, r, st, &WidenFacts { sets: &sets, set_grants: &set_grants, build_set_known, default_set_known, known_defaults: &known_defaults });
+    // 8. The grants of [sandbox] against the build's, under the client's widen rule. A trusted
+    // client's status names no rule unless its config writes one: the broker does not judge its
+    // defaults against the build's, and nor does this.
+    if !trusted || st.get("profile_rule").is_some() {
+        widen(&mut v, r, st, &WidenFacts { sets: &sets, set_grants: &set_grants, build_set_known, default_set_known, known_defaults: &known_defaults });
+    }
     // 9. The upload's size.
     if let Some(cap) = caps.get("upload_max_bytes").and_then(Value::as_u64) {
         if f.packed_bytes > cap {
@@ -541,5 +548,54 @@ mod tests {
         r.profile = list(&["github"]);
         r.sandbox.profile = Some(list(&["open"]));
         assert_eq!(lines(&r, &st), Vec::<String>::new());
+    }
+    /// A trusted client's status (SPEC.md, *Trusted clients*): `trusted`, no `profile_rule`
+    /// unless its config writes `widen`, and every cap it has no limit of its own for left out.
+    fn trusted_status() -> Value {
+        json!({"trusted": true, "profiles": ["deny-all", "deps-rust", "github"], "allow_all_profiles": [],
+               "grants": ["gh.read", "gh.write"], "grant_sets": {"read": ["gh.read"], "write": ["gh.read", "gh.write"]},
+               "default_grant_set": null, "usage": {"environments": 5},
+               "caps": {"upload_max_bytes": 33_554_432, "persistent_allowed": true}})
+    }
+
+    #[test]
+    fn a_trusted_clients_left_out_caps_are_no_check_and_no_count() {
+        let st = trusted_status();
+        // No `environments_max` in a trusted client's answer is no count, not "may keep nothing";
+        // a size or a timeout over what a client it is not would be held to is no check here.
+        let mut r = recipe();
+        r.mem = Some(("64G".into(), 65536));
+        r.disk = Some(("512G".into(), 524_288));
+        r.sandbox.mem = Some(("32G".into(), 32768));
+        r.timeout = Some(("48h".into(), 172_800_000));
+        assert_eq!(run(&r, &st, None, None, 1000), Verdict::default());
+        // The grants against the build's are not judged: no `profile_rule`, no rule.
+        let mut r = recipe();
+        r.sandbox.grants = Some(vec!["gh.write".into()]);
+        assert_eq!(run(&r, &st, None, None, 1000), Verdict::default());
+        // The same status as a client without the key's: missing `environments_max` is "may keep nothing".
+        let mut plain = trusted_status();
+        plain.as_object_mut().unwrap().remove("trusted");
+        assert_eq!(lines(&recipe(), &plain), ["your client may not keep sandboxes, so it can build no environment"]);
+        // A `null` is a client that keeps nothing, trusted or not.
+        let mut none = trusted_status();
+        none["caps"]["environments_max"] = Value::Null;
+        assert_eq!(lines(&recipe(), &none), ["your client may not keep sandboxes, so it can build no environment"]);
+        // A cap it writes holds: a count full, a rule written, a size.
+        let mut written = trusted_status();
+        written["caps"]["environments_max"] = json!(5);
+        written["caps"]["mem_mib_max"] = json!(1024);
+        written["profile_rule"] = json!("tighten-only");
+        let mut r = recipe();
+        r.mem = Some(("4G".into(), 4096));
+        r.sandbox.grants = Some(vec!["gh.write".into()]);
+        assert_eq!(
+            lines(&r, &written),
+            [
+                "recipe.toml: mem: 4 GiB is over your mem_mib_max (1 GiB)",
+                "rust-web would be a new environment, and you hold 5 of 5 (environments_max)",
+                "recipe.toml: sandbox.grants: under tighten-only a sandbox made from it may hold only the build's grants, and gh.write is not one (the build has none)",
+            ]
+        );
     }
 }

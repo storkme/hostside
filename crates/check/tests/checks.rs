@@ -525,7 +525,7 @@ fn a_clients_bundle_is_the_runners() {
 
 #[test]
 fn a_clients_sizes_fit_the_runner() {
-    let full = "the broker answers broker_quota (cap \"capacity\") as it would a full host";
+    let full = "the broker answers broker_bad_request, naming the runner's maximum";
     // 7. Memory: the maximum over the runner's, the default within it.
     let mem = changed(BROKER, CLIENT, &format!("{CLIENT}\nmem_mib_max = 4096"));
     let got = findings(&mem, RUNNER, GATEWAY);
@@ -850,4 +850,56 @@ fn fronts_are_not_checked_without_capabilities() {
     assert!(subids(Some("eve:920000:8\n"), None, &plain).is_empty());
     // The same line with capabilities on warns.
     assert_eq!(subids(Some("eve:920000:8\n"), None, RUNNER).len(), 1);
+}
+
+#[test]
+fn a_trusted_clients_left_out_limits_have_nothing_to_compare_but_its_written_defaults_are_held_to_the_runner() {
+    let full = "the broker answers broker_bad_request, naming the runner's maximum";
+    let trusted = |extra: &str| changed(BROKER, CLIENT, &format!("{CLIENT}\ntrusted = true\n{extra}"));
+    let limits = |lines: &str| changed(RUNNER, CAPS_ON, &format!("{CAPS_ON}[limits]\n{lines}\n"));
+    // Nothing written: no vCPU, size or session rule has a number of the client's to compare.
+    let tiny = limits("vcpus_max = 1\nmem_mib_max = 256\ndisk_mib_max = 1024\nmax_lifetime_secs = 60");
+    let got = findings(&trusted(""), &tiny, GATEWAY);
+    let at_default = |k: &str| at(&format!("clients.coder.{k}"));
+    // Only the defaults a create that asks for nothing gets are over: 512 MiB, 2048 MiB, 300000 ms.
+    assert_eq!(
+        got,
+        [
+            format!("{}the default 512 MiB is more than the runner's limits.mem_mib_max (256): every create of coder that asks for no size is refused by the runner, and {full}", at_default("mem_mib_default")),
+            format!("{}the default 2048 MiB is more than the runner's limits.disk_mib_max (1024): every create of coder that asks for no size is refused by the runner, and {full}", at_default("disk_mib_default")),
+            format!("{}the default 300000 ms a create gets is more than the runner's limits.max_lifetime_secs (60 s): every create of coder that asks for no timeout fails, as the runner refuses it (\"no deadline further than 60 s after the session's start\"), and the broker answers broker_bad_request", at_default("timeout_default_ms")),
+        ]
+    );
+    // Within the runner's limits: nothing, whatever the runner's numbers.
+    let small_ok = limits("vcpus_max = 1\nmem_mib_max = 2048\ndisk_mib_max = 4096\nmax_lifetime_secs = 3600");
+    assert!(findings(&trusted(""), &small_ok, GATEWAY).is_empty());
+    // A written default over the runner's, with the maximum left out.
+    let got = findings(&trusted("mem_mib_default = 4096"), &small_ok, GATEWAY);
+    assert_eq!(
+        got,
+        [format!("{}the default 4096 MiB is more than the runner's limits.mem_mib_max (2048): every create of coder that asks for no size is refused by the runner, and {full}", at_default("mem_mib_default"))]
+    );
+    let got = findings(&trusted("timeout_default_ms = 7200000"), &small_ok, GATEWAY);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(got[0].starts_with(&at_default("timeout_default_ms")) && got[0].contains("7200000 ms"), "{got:#?}");
+    // A limit it writes is compared as any client's is.
+    let got = findings(&trusted("mem_mib_max = 4096"), &small_ok, GATEWAY);
+    assert_eq!(
+        got,
+        [format!("{}4096 MiB is more than the runner's limits.mem_mib_max (2048): a create asking for more than 2048 MiB is refused by the runner, and {full}; the default 512 MiB fits", at_default("mem_mib_max"))]
+    );
+    let got = findings(&trusted("timeout_max_ms = 3600001"), &small_ok, GATEWAY);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert!(got[0].starts_with(&at_default("timeout_max_ms")), "{got:#?}");
+    // A budget that states max_vcpus is compared; one that does not, and no budget, is the runner's.
+    let budget = changed(BROKER, "[runners.host1]", "[budgets.team]\nmax_vcpus = 2\n[runners.host1]");
+    let stated = changed(&budget, CLIENT, &format!("{CLIENT}\ntrusted = true\nbudget = \"team\""));
+    let got = findings(&stated, &small_ok, GATEWAY);
+    assert_eq!(got, [format!("{}a create under this budget may ask for 2 vCPUs, and the runner's limits.vcpus_max is 1: such a create is refused by the runner, and {full}", at("budgets.team.max_vcpus"))]);
+    let unstated = changed(
+        &changed(BROKER, "[runners.host1]", "[budgets.team]\nmax_running = 2\n[runners.host1]"),
+        CLIENT,
+        &format!("{CLIENT}\ntrusted = true\nbudget = \"team\""),
+    );
+    assert!(findings(&unstated, &small_ok, GATEWAY).is_empty());
 }

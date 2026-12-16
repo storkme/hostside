@@ -220,6 +220,8 @@ pub async fn run(app: &Arc<App>, now: i64) {
 async fn pass(app: &Arc<App>, now: i64) {
     // The private audit keeps audit.retention_days (ADR-0009).
     app.prune_audit(now);
+    // A truncate of the write-ahead log owed since an env was cleared while a reader held it.
+    app.db().wipe_wal_owed();
     // A gone or deleted sandbox's last network counts go once their time has passed: its
     // logs_until, or, for a gone one with none, [logs] retention_secs after its last use (HS-59).
     let retention = i64::try_from(app.cfg.logs.retention_secs).unwrap_or(i64::MAX);
@@ -228,8 +230,17 @@ async fn pass(app: &Arc<App>, now: i64) {
     }
     // A create the broker never heard back from is failed; if its guest
     // exists on a runner, the orphan rule below deletes it.
+    let held: bool = app
+        .db()
+        .conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sandboxes WHERE status = 'starting' AND created <= ?1 AND env IS NOT NULL",
+            params![now - app.cfg.sweep.starting_stale_secs],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
     let stale = match app.db().conn.execute(
-        "UPDATE sandboxes SET status = 'failed' WHERE status = 'starting' AND created <= ?1",
+        "UPDATE sandboxes SET status = 'failed', env = NULL WHERE status = 'starting' AND created <= ?1",
         params![now - app.cfg.sweep.starting_stale_secs],
     ) {
         Ok(n) => n,
@@ -239,6 +250,7 @@ async fn pass(app: &Arc<App>, now: i64) {
         }
     };
     if stale > 0 {
+        let _ = app.db().wipe_wal_if(held);
         for client in app.cfg.clients.keys() {
             app.room_freed(client);
         }
@@ -357,11 +369,13 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             }
             // A running session lost so ended without counts: an earlier session's are not
             // kept for it (SPEC.md, *The network counts*); a stopped one's last are its own.
+            let held = app.db().env_held(row.id);
             exec(
                 app,
-                "UPDATE sandboxes SET status = 'gone', network = CASE status WHEN 'running' THEN NULL ELSE network END WHERE id = ?1",
+                "UPDATE sandboxes SET status = 'gone', env = NULL, network = CASE status WHEN 'running' THEN NULL ELSE network END WHERE id = ?1",
                 params![row.id],
             );
+            let _ = app.db().wipe_wal_if(held);
             if now.status == "running" {
                 app.count_end(end::GONE, None, Some(&now.name), None);
             }

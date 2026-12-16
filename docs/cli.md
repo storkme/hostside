@@ -145,6 +145,15 @@ SPEC.md, *Profiles that compose*). It also prints your waiting creates and
 resumes (with the sandbox name for a resume), what room each waits for, its
 arrival time, wait deadline and how many calls are ahead of it.
 
+For a trusted client (SPEC.md, *Trusted clients*) it prints `trusted  yes`,
+a `profile rule` line only when its config writes `widen`, and each limit the client has none of its own
+for says where the limit is instead of a number: `the host's` for `vcpus a
+sandbox`, `memory a sandbox`, `disk a sandbox` and `session at most` (the
+runner's maximum, which the broker does not show; a create over it is
+refused, naming it; the operator's runner.toml `[limits]` holds it), `no limit` for `extend at most`, and for the counts
+`yes` (`kept sandboxes`), `N (no cap)` (`workspaces`, `protected`,
+`environments`). A limit its config writes is printed as for any client.
+
 ```sh
 hostside status
 ```
@@ -381,7 +390,9 @@ exit 1 for a refusal), the capability grants (`--grant NAME`, repeated, or
 `--grant-set NAME`, or `--no-grants`), and the session's expiry (by
 `DURATION`, or with none given by your client's extend cap as `hostside
 status` shows it; clamped to the extend cap and to what is left of the
-session's lifetime). Each prints one line, the sandbox as it now is
+session's lifetime). A trusted client with no extend cap of its own gives a
+`DURATION` (with none, hostside says the status names no extend cap), and
+one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
 (`sw-dev-1 running, profile deps-rust+github, expires in …`): its name,
 status, profile (several joined by `+`), grants and expiry. `resume`,
 `protect` and `unprotect` print the same line.
@@ -573,7 +584,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
      build list of one name (`profiles = ["open"]`) is judged the same way,
      under `profiles`. A list of two or more is not judged here;
    - the sizes are within your caps, and the build's `timeout` too, which the
-     broker would otherwise shorten: `hostside: recipe.toml: mem: 4 GiB is
+     broker would otherwise shorten (a cap your status does not show, as a
+     trusted client's left-out ones, is not checked here: the runner judges
+     it at the create, naming its maximum): `hostside: recipe.toml: mem: 4 GiB is
      over your mem_mib_max (2 GiB)` (likewise `disk` and `disk_mib_max`,
      `sandbox.mem`), `hostside: recipe.toml: timeout: 2h is over your
      timeout_max_ms (45m)`;
@@ -581,8 +594,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
      its disk: `hostside: recipe.toml: from: rust-base is not one of your
      environments`, `hostside: recipe.toml: disk: 4 GiB is below rust-base's
      disk (8 GiB)`;
-   - your client may keep sandboxes: with `caps.environments_max` `null`
-     (`persistent_allowed` off) no build can run, for a new name or a
+   - your client may keep sandboxes: with `caps.environments_max` `null`, or
+     missing from a client that is not trusted (`persistent_allowed` off), no
+     build can run, for a new name or a
      replacement, since its sandbox is a kept one: `hostside: your client
      may not keep sandboxes, so it can build no environment`;
    - a new name (step 2 found none) has room: `usage.environments` below
@@ -590,7 +604,8 @@ create's answer ends `create`, and `upload` begins with it. In order:
      environment, and you hold 2 of 2 (environments_max)`, or with a cap of
      0, `hostside: rust-web would be a new environment, and your client may
      hold none (environments_max is 0)`. A replacement adds none and needs
-     no room, whatever the cap;
+     no room, whatever the cap. A trusted client with no `environments_max`
+     has no count, and passes;
    - the grants of `[sandbox]` pass your client's `widen` rule
      (`profile_rule`) from the build's, as the `PUT` judges them (SPEC.md,
      *Making one*). The build's are its `grant_set`'s, or none; the
@@ -605,7 +620,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
      Under `own-profiles` an explicit list must be empty or within the
      build's: `hostside: recipe.toml: sandbox.grants: under own-profiles a
      list of grants must be empty or within the build's; name a grant_set
-     instead`;
+     instead`. For a trusted client with no `profile_rule` in its status (no
+     `widen` written) this is not checked: the broker does not judge its
+     defaults against the build's;
    - the packed directory is within your upload cap: `hostside: the recipe
      directory packs to 40 MiB, over your upload cap (32 MiB)`.
 
@@ -1285,7 +1302,9 @@ Ask for the size up front: a running sandbox cannot be resized (`resume --disk`
 grows a kept one once stopped), and what you ask is bounded by your client's
 caps, which `hostside status` shows (`vcpus a sandbox`, `memory a sandbox`,
 `disk a sandbox`, `session at most`): vCPUs and the timeout are clamped to them,
-memory or disk over them refused (`broker_quota`, exit 1). Fetch on a dependency
+memory or disk over them refused (`broker_quota`, exit 1). For a trusted
+client a cap shown as `the host's` is the runner's: an ask over it is refused
+(`broker_bad_request`, exit 1, naming the host's maximum), not clamped. Fetch on a dependency
 profile, then move back to `deny-all` to build and test with the network closed
 (your client's rule decides which moves it allows; `tighten-only`, the default,
 only narrows, so create on the profile you need first, or on all of them,

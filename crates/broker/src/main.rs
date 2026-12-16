@@ -104,7 +104,14 @@ async fn main() {
         let each: Vec<String> = cfg
             .clients
             .iter()
-            .map(|(n, a)| format!("{n} {} ({} MiB mem, {} MiB disk, {} workspaces, runner {})", a.long_calls_max, a.mem_mib_max, a.disk_mib_max, cfg.workspaces_max(n), cfg.runner(n)))
+            .map(|(n, a)| {
+                if a.trusted {
+                    // Its limits are on a line of their own below.
+                    format!("{n} {} (trusted, runner {})", a.long_calls_max, cfg.runner(n))
+                } else {
+                    format!("{n} {} ({} MiB mem, {} MiB disk, {} workspaces, runner {})", a.long_calls_max, a.mem_mib_max, a.disk_mib_max, cfg.workspaces_max(n), cfg.runner(n))
+                }
+            })
             .collect();
         let sum: usize = cfg.clients.values().map(|a| a.long_calls_max).sum();
         println!("clients: {}; {sum} long calls in all", each.join(", "));
@@ -113,6 +120,12 @@ async fn main() {
         // the client's default set gives it.
         for (name, a) in &cfg.clients {
             if let Some(line) = a.grants_line(name) {
+                println!("{line}");
+            }
+        }
+        // Each trusted client's limits and where each comes from.
+        for name in cfg.clients.keys() {
+            if let Some(line) = cfg.trusted_line(name) {
                 println!("{line}");
             }
         }

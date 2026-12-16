@@ -733,20 +733,25 @@ impl App {
             ));
         }
         self.check_cpu(db, client)?;
-        if new_persistent && db.persistent_count(client)? >= self.client(client).max_persistent {
-            return Err(BrokerError::quota_cap(
-                format!("{client} has reached its {} persistent sandboxes", self.client(client).max_persistent),
-                cap::PERSISTENT,
-                Some(scope::CLIENT),
-            ));
+        // `None`: a trusted client with no count (SPEC.md, *Trusted clients*).
+        if let Some(max) = self.client(client).max_persistent().filter(|_| new_persistent) {
+            if db.persistent_count(client)? >= max {
+                return Err(BrokerError::quota_cap(
+                    format!("{client} has reached its {max} persistent sandboxes"),
+                    cap::PERSISTENT,
+                    Some(scope::CLIENT),
+                ));
+            }
         }
-        let (kept, max) = (db.workspaces(client)?, self.cfg.workspaces_max(client));
-        if kept >= max {
-            return Err(BrokerError::quota_cap(
-                format!("{client} has {kept} sandboxes holding a disk; the cap is {max} (workspaces_max)"),
-                cap::WORKSPACES,
-                Some(scope::CLIENT),
-            ));
+        if let Some(max) = self.cfg.workspaces_cap(client) {
+            let kept = db.workspaces(client)?;
+            if kept >= max {
+                return Err(BrokerError::quota_cap(
+                    format!("{client} has {kept} sandboxes holding a disk; the cap is {max} (workspaces_max)"),
+                    cap::WORKSPACES,
+                    Some(scope::CLIENT),
+                ));
+            }
         }
         if running_waiting {
             return Err(self.waiting_room_error(cap::RUNNING));
@@ -763,9 +768,10 @@ impl App {
         // A client that may not keep sandboxes has none to protect: its limit is 0, as
         // `/v1/status` says (null), so a sandbox cannot be protected that it could not unprotect.
         let a = self.client(client);
-        let max = if a.persistent_allowed { a.protected_max } else { 0 };
+        // `None`: a trusted client that may keep sandboxes, with no count.
+        let max = if a.persistent_allowed { a.protected_max() } else { Some(0) };
         let n = db.protected_count(client)?;
-        if n >= max {
+        if let Some(max) = max.filter(|&max| n >= max) {
             let msg = if max == 0 {
                 format!("{client} may protect none: its protected_max is 0, or it may not keep sandboxes")
             } else {
@@ -784,7 +790,8 @@ impl App {
     /// not counted against `max_persistent`, so unprotecting is a keep and is held to it.
     pub(crate) fn check_unprotect_cap(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let max = self.client(client).max_persistent;
+        // `None`: no count (a trusted client that may keep sandboxes).
+        let Some(max) = self.client(client).max_persistent() else { return Ok(()) };
         if db.persistent_count(client)? >= max {
             let msg = if max == 0 {
                 format!("{client} may keep no sandboxes (max_persistent is 0); only the operator's `hostsided control unprotect` lifts this protection")
@@ -1139,17 +1146,19 @@ impl App {
         // (SPEC.md, *The network counts*).
         let (ran, marked) = {
             let db = self.db();
+            let held = db.env_held(row.id);
             let ran = db
                 .conn
-                .execute("UPDATE sandboxes SET status = 'gone', network = NULL WHERE id = ?1 AND status = 'running'", params![row.id])
+                .execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL WHERE id = ?1 AND status = 'running'", params![row.id])
                 .unwrap_or(0);
             let marked = if ran == 1 {
                 1
             } else {
                 db.conn
-                    .execute(&format!("UPDATE sandboxes SET status = 'gone' WHERE id = ?1 AND {}", db::LIVE), params![row.id])
+                    .execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL WHERE id = ?1 AND {}", db::LIVE), params![row.id])
                     .unwrap_or(0)
             };
+            let _ = db.wipe_wal_if(held && ran + marked > 0);
             (ran, marked)
         };
         if ran == 1 {
@@ -2050,7 +2059,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         let ctx = api::Ctx {
             app: app.clone(),
             client: name.as_str().into(),
-            uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.workspaces_max(name)))),
+            uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.upload_places_basis(name)))),
         };
         let path = &a.listen.path;
         let uid = a.listen.uid.resolve().map_err(|e| format!("client {name}: {e}"))?;

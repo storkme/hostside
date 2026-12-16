@@ -129,6 +129,12 @@ Drives a running hostsided + hostside-runner across eleven phases (the seventh o
           with a symlink, a hidden file and a 0640 file; SIGINT in the setup.
   Phase 11 (--wait-client-sock; HS-129): waiting for a budget's running place and
           the runner's capacity, including timeout and a disconnected waiter, on real guests.
+  Phase 12 (--trusted-client-sock, with --broker-audit; HS-153): a `trusted = true` client with no limit written:
+          its status shows none of the caps it has no limit of; a guest at the runner's own vcpus_max and over 1024 MiB; the
+          runner's refusals (a size or a session past its maximum) naming its number, and the broker's own ceiling; a token
+          shape in a command's args and in a create's env going ahead, the audit naming it and holding none of its bytes
+          (rows, table, broker log), the stored env cleared by the delete; a profile change wider than the sandbox's allowed
+          and its row saying widened.
   Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
           file replaced under the running runner (a new file, so a new identity): an environment
           built before it shows stale true once the sweep has read the runner's health again
@@ -4046,6 +4052,172 @@ def sandbox_in(sock_path, name):
     return (one if st == 200 else None), pick(listed, "sandboxes"), pick(status, "sandboxes")
 
 
+# The runner's limits as this proof's runner.toml leaves them (it states only mem_budget_mib): the defaults
+# in crates/runner/src/config.rs:22-31. A trusted client with no limit written is held to these, by the runner.
+RUNNER_VCPUS_MAX = 2
+RUNNER_MEM_MIB_MAX = 2048
+RUNNER_LIFETIME_SECS = 86400
+# The most memory a client without the key may have by default (mem_mib_max's default): MemTotal above it shows the
+# trusted client's 1536 MiB reached the guest.
+BROKER_MEM_DEFAULT_MAX = 1024
+
+
+def a_github_token():
+    """A secret shape built at run time from pieces: no literal one sits in this file."""
+    return "".join(["gh", "p_", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"])
+
+
+def smoke_trusted(sock_path, broker_audit, broker_log):
+    """Phase 12: a trusted client (HS-152, HS-153, proposal 0014 R-75): its limits left out are the runner's, a secret
+    shape is recorded and not refused, and a change wider than its sandbox's is allowed and recorded."""
+    print(f"\n=== Phase 12: a trusted client (HS-153) ({sock_path}) ===", flush=True)
+    names = []
+    token = a_github_token()
+    env_name = "TRUST_PROBE_TOKEN"
+
+    def audit_rows(name):
+        rb = subprocess.run([broker_audit, "--sandbox", name, "--json"], capture_output=True, text=True, timeout=30)
+        rows = []
+        for line in rb.stdout.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        return rows, rb
+
+    def refusal(body):
+        st, ans = call(sock_path, "POST", "/v1/sandboxes", body)
+        err = ans.get("error", {}) if isinstance(ans, dict) else {}
+        if st == 201 and isinstance(ans, dict) and ans.get("name"):
+            names.append(ans["name"])
+        return st, err.get("code"), str(err.get("message", ""))
+
+    try:
+        # a. The status answer: the key, and no cap the client has none of.
+        st, status = call(sock_path, "GET", "/v1/status")
+        caps = status.get("caps", {}) if isinstance(status, dict) else {}
+        left_out = ["vcpus_per_sandbox", "mem_mib_max", "mem_mb_max", "disk_mib_max", "disk_mb_max", "timeout_max_ms",
+                    "extend_max_ms", "max_persistent", "protected_max", "environments_max", "workspaces_max"]
+        # Catches: a status that shows a default the client does not have, or leaves out the key.
+        check(
+            "a. status: trusted true, no profile_rule, none of the caps the client has no limit of, persistent_allowed true",
+            st == 200 and status.get("trusted") is True and "profile_rule" not in status
+            and not [k for k in left_out if k in caps] and caps.get("persistent_allowed") is True,
+            f"HTTP {st} trusted={status.get('trusted') if isinstance(status, dict) else None} caps={caps} profile_rule={status.get('profile_rule') if isinstance(status, dict) else None}",
+        )
+
+        # b. A guest at the runner's own vcpus_max and over the 1024 MiB a client without the key gets: made, sized, kept.
+        mem = 1536
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-trusted", "persistent": True, "vcpus": RUNNER_VCPUS_MAX, "mem_mib": mem, "timeout_ms": 600000})
+        name = sb.get("name") if isinstance(sb, dict) else None
+        if name:
+            names.append(name)
+        if not check("b. create a persistent guest of the runner's vcpus_max and 1536 MiB: 201", st == 201 and name, f"HTTP {st} {sb}"):
+            return
+
+        def sized():
+            _, out, err, last = run_cmd(sock_path, name, "nproc; awk '/MemTotal/ {print $2}' /proc/meminfo")
+            lines = out.split()
+            return lines, last, err
+
+        lines, last, err = sized()
+        total_mib = int(lines[1]) // 1024 if len(lines) == 2 and lines[1].isdigit() else 0
+        # Catches: a create clamped to the old default (2 vCPUs is the runner's own limit here, 1024 MiB the broker's).
+        check(
+            f"b. the guest has {RUNNER_VCPUS_MAX} CPUs and over 1024 MiB and up to {mem} (MemTotal is under it by the kernel's share)",
+            lines[:1] == [str(RUNNER_VCPUS_MAX)] and BROKER_MEM_DEFAULT_MAX < total_mib <= mem,
+            f"nproc/MemTotal {lines} ({total_mib} MiB) {err}",
+        )
+        st, _ = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        st2, back = call(sock_path, "POST", f"/v1/sandboxes/{name}/resume", {})
+        lines2, _, _ = sized() if st2 == 200 else ([], None, "")
+        total2 = int(lines2[1]) // 1024 if len(lines2) == 2 and lines2[1].isdigit() else 0
+        check(
+            "b. stop, then resume: the same CPUs and memory again",
+            st in (200, 204) and st2 == 200 and lines2[:1] == [str(RUNNER_VCPUS_MAX)] and BROKER_MEM_DEFAULT_MAX < total2 <= mem,
+            f"stop {st}, resume {st2} {back if st2 != 200 else ''} {lines2} ({total2} MiB)",
+        )
+
+        # c. The runner's own refusals through the broker, each naming its number; and the broker's own ceiling.
+        for label, body, want in [
+            ("vcpus one over the runner's vcpus_max", {"vcpus": RUNNER_VCPUS_MAX + 1}, f"at most {RUNNER_VCPUS_MAX} vCPUs"),
+            ("mem_mib one over the runner's mem_mib_max", {"mem_mib": RUNNER_MEM_MIB_MAX + 1}, f"at most {RUNNER_MEM_MIB_MAX} MiB of guest memory"),
+            ("timeout_ms past the runner's max_lifetime_secs", {"timeout_ms": (RUNNER_LIFETIME_SECS + 60) * 1000}, f"at most {RUNNER_LIFETIME_SECS // 60} min per session"),
+            ("vcpus 17, past what any host allows", {"vcpus": 17}, "vcpus 17 is over 16, the most any host allows"),
+        ]:
+            st, code, msg = refusal(body)
+            # Catches: a clamp where a refusal is owed, and a refusal that does not name the host's number.
+            check(f"c. {label}: 400 broker_bad_request naming it", (st, code) == (400, "broker_bad_request") and want in msg, f"HTTP {st} {code} {msg!r}")
+
+        # d. A command whose args hold a secret shape: runs, and the audit has the shape's name and `[secret]`, never the value.
+        st, out, err, last = run_cmd(sock_path, name, f"echo {token} > /dev/null")
+        rows, rb = audit_rows(name)
+        table = subprocess.run([broker_audit, "--sandbox", name], capture_output=True, text=True, timeout=30).stdout
+        cmd_rows = [r for r in rows if r.get("kind") == "command" and (r.get("details") or {}).get("secret_shape")]
+        d = cmd_rows[-1]["details"] if cmd_rows else {}
+        log_text = open(broker_log, errors="replace").read() if broker_log else ""
+        check(
+            "d. a command with a token shape in its args runs (exit 0); its row says `a GitHub token` in args, the argv holds [secret], the table says holding a GitHub token in args",
+            st == 200 and last.get("exit_code") == 0 and d.get("secret_shape") == "a GitHub token" and d.get("secret_shape_in") == "args"
+            and "[secret]" in d.get("argv", [None, ""])[-1] and "holding a GitHub token in args" in table,
+            f"HTTP {st} last {last} err {err!r} row {d} table {table[-300:]!r}",
+        )
+        check("d. the token's bytes are in neither the audit (rows and table) nor the broker's log", token not in rb.stdout and token not in table and token not in log_text, f"audit {token in rb.stdout}, table {token in table}, log {token in log_text}")
+
+        # The memory budget (3072 MiB in this proof's runner) is for the smaller guests below: this one goes first.
+        call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+
+        # e. A create with the shape in its env: made, the guest has it, the row names the variable; the stored env is cleared by the delete.
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-trusted-env", "vcpus": 1, "timeout_ms": 300000, "env": {env_name: token}})
+        env_sb = sb.get("name") if isinstance(sb, dict) else None
+        if env_sb:
+            names.append(env_sb)
+        if check("e. create with the token shape in env: 201", st == 201 and env_sb, f"HTTP {st} {sb}"):
+            _, out, err, last = run_cmd(sock_path, env_sb, f"printenv {env_name}")
+            check("e. printenv in the guest gives the value", out == token and last.get("exit_code") == 0, f"exit {last.get('exit_code')} {err!r} (value matched: {out == token})")
+            rows, rb = audit_rows(env_sb)
+            create = [r["details"] for r in rows if r.get("kind") == "create" and "refused" not in (r.get("details") or {})]
+            c = create[-1] if create else {}
+            check(
+                "e. the create row names the shape, `env` and the variable",
+                c.get("secret_shape") == "a GitHub token" and c.get("secret_shape_in") == "env" and c.get("secret_shape_env") == env_name,
+                f"row {c}",
+            )
+            check("e. the token is not in the audit", token not in rb.stdout, "")
+            st, _ = call(sock_path, "DELETE", f"/v1/sandboxes/{env_sb}")
+            db_path = "/var/lib/hostside/broker.db"
+            if os.access(db_path, os.R_OK):
+                import sqlite3
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    row = con.execute("SELECT env FROM sandboxes WHERE name = ?", (env_sb,)).fetchone()
+                finally:
+                    con.close()
+                check("e. after the delete the broker's table holds no env for it", st == 204 and row is not None and row[0] is None, f"delete {st}, row {row}")
+            else:
+                print(f"     e. not made: {db_path} is not readable here (delete answered {st})", flush=True)
+
+        # f. A change wider than the sandbox's: allowed, and its row says widened.
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-trusted-wide", "vcpus": 1, "timeout_ms": 300000})
+        wide = sb.get("name") if isinstance(sb, dict) else None
+        if wide:
+            names.append(wide)
+        if check("f. create on deny-all: 201", st == 201 and wide, f"HTTP {st} {sb}"):
+            st, ans = call(sock_path, "PUT", f"/v1/sandboxes/{wide}/profile", {"profile": "github"})
+            rows, _ = audit_rows(wide)
+            prof = [r["details"] for r in rows if r.get("kind") == "profile" and "refused" not in (r.get("details") or {})]
+            table = subprocess.run([broker_audit, "--sandbox", wide], capture_output=True, text=True, timeout=30).stdout
+            # Catches: a trusted client held to tighten-only, or a widening nobody can see afterwards.
+            check(
+                "f. deny-all to github: 200, its row says widened, and the table says so",
+                st == 200 and prof and prof[-1].get("widened") is True and ", widened" in table,
+                f"HTTP {st} {ans if st != 200 else ''} rows {prof}",
+            )
+    finally:
+        for n in names:
+            safe_delete(sock_path, n)
+
+
 def smoke_waiting_for_room(sock_path, fill_sock_path):
     """Phase 11: the waiting queue is observable only while real guests hold room."""
     print(f"\n=== Phase 11: waiting for room, on real guests (HS-129) ({sock_path}) ===", flush=True)
@@ -5186,6 +5358,7 @@ def main():
     ap.add_argument("--env-client-sock", help="Client broker Unix socket whose client may keep environments (Phases 8 and 9, HS-90); needs --image-sha256 and --runner-image")
     ap.add_argument("--build-client-sock", help="Client broker Unix socket whose client keeps one sandbox and two environments (Phase 10, HS-90): runs `hostside environment build`; needs --hostside-bin and --image-sha256")
     ap.add_argument("--wait-client-sock", help="Client broker Unix socket on a one-running-place budget (Phase 11, HS-129): proves waiting for running room and runner capacity")
+    ap.add_argument("--trusted-client-sock", help="Client broker Unix socket whose client is `trusted = true` with no limit written (Phase 12, HS-153); uses --broker-audit and --broker-log")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
     ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
     ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
@@ -5245,6 +5418,11 @@ def main():
         smoke_environments(args.env_client_sock, args.image_sha256)
     if args.wait_client_sock:
         smoke_waiting_for_room(args.wait_client_sock, args.sock)
+    if args.trusted_client_sock:
+        if not args.broker_audit:
+            print("ERROR: --trusted-client-sock also needs --broker-audit", file=sys.stderr)
+            sys.exit(2)
+        smoke_trusted(args.trusted_client_sock, args.broker_audit, args.broker_log)
     if args.env_client_sock:
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)

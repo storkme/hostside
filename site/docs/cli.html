@@ -193,6 +193,13 @@ profiles are the ones you may name, one alone or several together
 SPEC.md, <em>Profiles that compose</em>). It also prints your waiting creates and
 resumes (with the sandbox name for a resume), what room each waits for, its
 arrival time, wait deadline and how many calls are ahead of it.</p>
+<p>For a trusted client (SPEC.md, <em>Trusted clients</em>) it prints <code>trusted  yes</code>,
+a <code>profile rule</code> line only when its config writes <code>widen</code>, and each limit the client has none of its own
+for says where the limit is instead of a number: <code>the host's</code> for <code>vcpus a sandbox</code>, <code>memory a sandbox</code>, <code>disk a sandbox</code> and <code>session at most</code> (the
+runner's maximum, which the broker does not show; a create over it is
+refused, naming it; the operator's runner.toml <code>[limits]</code> holds it), <code>no limit</code> for <code>extend at most</code>, and for the counts
+<code>yes</code> (<code>kept sandboxes</code>), <code>N (no cap)</code> (<code>workspaces</code>, <code>protected</code>,
+<code>environments</code>). A limit its config writes is printed as for any client.</p>
 <pre tabindex="0"><code class="language-sh">hostside status
 </code></pre>
 <p><strong><code>ls</code></strong>, <strong><code>show BOX</code></strong>: your sandboxes, or one in full. <code>ls -q</code> prints the
@@ -389,7 +396,9 @@ sent as <code>profile</code> and several as <code>profiles</code>, and the broke
 exit 1 for a refusal), the capability grants (<code>--grant NAME</code>, repeated, or
 <code>--grant-set NAME</code>, or <code>--no-grants</code>), and the session's expiry (by
 <code>DURATION</code>, or with none given by your client's extend cap as <code>hostside status</code> shows it; clamped to the extend cap and to what is left of the
-session's lifetime). Each prints one line, the sandbox as it now is
+session's lifetime). A trusted client with no extend cap of its own gives a
+<code>DURATION</code> (with none, hostside says the status names no extend cap), and
+one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
 (<code>sw-dev-1 running, profile deps-rust+github, expires in …</code>): its name,
 status, profile (several joined by <code>+</code>), grants and expiry. <code>resume</code>,
 <code>protect</code> and <code>unprotect</code> print the same line.</p>
@@ -550,17 +559,21 @@ upload is refused under one: <code>hostside: recipe.toml: profile: open allows e
 build list of one name (<code>profiles = ["open"]</code>) is judged the same way,
 under <code>profiles</code>. A list of two or more is not judged here;</li>
 <li>the sizes are within your caps, and the build's <code>timeout</code> too, which the
-broker would otherwise shorten: <code>hostside: recipe.toml: mem: 4 GiB is over your mem_mib_max (2 GiB)</code> (likewise <code>disk</code> and <code>disk_mib_max</code>,
+broker would otherwise shorten (a cap your status does not show, as a
+trusted client's left-out ones, is not checked here: the runner judges
+it at the create, naming its maximum): <code>hostside: recipe.toml: mem: 4 GiB is over your mem_mib_max (2 GiB)</code> (likewise <code>disk</code> and <code>disk_mib_max</code>,
 <code>sandbox.mem</code>), <code>hostside: recipe.toml: timeout: 2h is over your timeout_max_ms (45m)</code>;</li>
 <li>with <code>from</code>: it is one of your environments, and <code>disk</code> is not below
 its disk: <code>hostside: recipe.toml: from: rust-base is not one of your environments</code>, <code>hostside: recipe.toml: disk: 4 GiB is below rust-base's disk (8 GiB)</code>;</li>
-<li>your client may keep sandboxes: with <code>caps.environments_max</code> <code>null</code>
-(<code>persistent_allowed</code> off) no build can run, for a new name or a
+<li>your client may keep sandboxes: with <code>caps.environments_max</code> <code>null</code>, or
+missing from a client that is not trusted (<code>persistent_allowed</code> off), no
+build can run, for a new name or a
 replacement, since its sandbox is a kept one: <code>hostside: your client may not keep sandboxes, so it can build no environment</code>;</li>
 <li>a new name (step 2 found none) has room: <code>usage.environments</code> below
 <code>caps.environments_max</code>. <code>hostside: rust-web would be a new environment, and you hold 2 of 2 (environments_max)</code>, or with a cap of
 0, <code>hostside: rust-web would be a new environment, and your client may hold none (environments_max is 0)</code>. A replacement adds none and needs
-no room, whatever the cap;</li>
+no room, whatever the cap. A trusted client with no <code>environments_max</code>
+has no count, and passes;</li>
 <li>the grants of <code>[sandbox]</code> pass your client's <code>widen</code> rule
 (<code>profile_rule</code>) from the build's, as the <code>PUT</code> judges them (SPEC.md,
 <em>Making one</em>). The build's are its <code>grant_set</code>'s, or none; the
@@ -569,7 +582,9 @@ your <code>default_grant_set</code>'s. Under <code>tighten-only</code> each defa
 one of the build's: <code>hostside: recipe.toml: sandbox.grants: under tighten-only a sandbox made from it may hold only the build's grants, and gh.read is not one (the build has none)</code>, or for none named,
 <code>hostside: recipe.toml: [sandbox] names no grants, so a sandbox made from it gets your default grant set read (gh.read), which the build does not have: add grants = [] to [sandbox], or build with that set</code>.
 Under <code>own-profiles</code> an explicit list must be empty or within the
-build's: <code>hostside: recipe.toml: sandbox.grants: under own-profiles a list of grants must be empty or within the build's; name a grant_set instead</code>;</li>
+build's: <code>hostside: recipe.toml: sandbox.grants: under own-profiles a list of grants must be empty or within the build's; name a grant_set instead</code>. For a trusted client with no <code>profile_rule</code> in its status (no
+<code>widen</code> written) this is not checked: the broker does not judge its
+defaults against the build's;</li>
 <li>the packed directory is within your upload cap: <code>hostside: the recipe directory packs to 40 MiB, over your upload cap (32 MiB)</code>.</li>
 </ul>
 <p>Not checked here: <code>sandbox.profile</code> or <code>sandbox.profiles</code> against the
@@ -1086,7 +1101,9 @@ curl http://127.0.0.1:8080/
 grows a kept one once stopped), and what you ask is bounded by your client's
 caps, which <code>hostside status</code> shows (<code>vcpus a sandbox</code>, <code>memory a sandbox</code>,
 <code>disk a sandbox</code>, <code>session at most</code>): vCPUs and the timeout are clamped to them,
-memory or disk over them refused (<code>broker_quota</code>, exit 1). Fetch on a dependency
+memory or disk over them refused (<code>broker_quota</code>, exit 1). For a trusted
+client a cap shown as <code>the host's</code> is the runner's: an ask over it is refused
+(<code>broker_bad_request</code>, exit 1, naming the host's maximum), not clamped. Fetch on a dependency
 profile, then move back to <code>deny-all</code> to build and test with the network closed
 (your client's rule decides which moves it allows; <code>tighten-only</code>, the default,
 only narrows, so create on the profile you need first, or on all of them,

@@ -927,6 +927,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     }
     let disk_stated = m.contains_key("disk_mb") || m.contains_key("disk_mib");
     let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m)?;
+    // A trusted client with no `widen`: a change `tighten-only` would have refused.
+    let mut widened = false;
     if let Some((env, _)) = &from_env {
         // A copy is never smaller than its environment's disk.
         if disk_stated && plan.disk_mb < env.disk_mb {
@@ -936,16 +938,17 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             )));
         }
         // Judged against the record, as a `source.from` copy against its source.
-        profiles::check_switch(a, &profiles::now(&app.cfg, &ctx.client, &env.profile), &plan.profiles, &plan.profile, false)?;
+        widened |= profiles::judge_switch(a, &profiles::now(&app.cfg, &ctx.client, &env.profile), &plan.profiles, &plan.profile, false)?;
         let (env_grants, env_scopes) = (env.grant_names(), env.grant_scopes()?);
-        rules::check_grant_switch_revoked(
+        widened |= rules::judge_grant_switch(
             a,
             &env_grants,
             &plan.grants,
             plan.grant_set.as_deref(),
             false,
             narrow::widens(a, &env_grants, &env_scopes, &plan.grants, &plan.scopes),
-        )?;
+        )?
+        .1;
     }
     let runner = app.runner(&ctx.client);
 
@@ -986,8 +989,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                         "source.from must name a stopped sandbox: stop it first",
                     ));
                 }
-                profiles::check_switch(a, &profiles::now(&app.cfg, &ctx.client, &src.profile), &plan.profiles, &plan.profile, src.revoked)?;
-                rules::check_grant_switch_revoked(
+                widened |= profiles::judge_switch(a, &profiles::now(&app.cfg, &ctx.client, &src.profile), &plan.profiles, &plan.profile, src.revoked)?;
+                widened |= rules::judge_grant_switch(
                     a,
                     &src.grant_names(),
                     &plan.grants,
@@ -995,7 +998,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                     src.revoked,
                     // A copy takes the scopes this create gives it, not the source's.
                     narrow::widens(a, &src.grant_names(), &src.grant_scopes()?, &plan.grants, &plan.scopes),
-                )?;
+                )?
+                .1;
                 (src.vm_id.clone(), src.tainted, src.revoked, src.disk_mb.unwrap_or(plan.disk_mb))
             }
             None => match &from_env {
@@ -1255,6 +1259,13 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     if let Some(o) = details.as_object_mut() {
         crate::audit::put_opt(o, "task", plan.task.as_deref());
         crate::audit::env_names(plan.env.keys(), o);
+        if let Some(found) = &plan.secret {
+            // A trusted client's shape, named and not refused; never the value.
+            crate::audit::secret_found(o, found);
+        }
+        if widened {
+            o.insert("widened".into(), json!(true));
+        }
         let git = plan.source_git.as_ref().map(|g| {
             let mut m = serde_json::Map::new();
             crate::audit::put(&mut m, "url", &g.url);
@@ -1471,7 +1482,15 @@ async fn sandbox_op(
             meta.bytes_in = n;
             let asked = m.get("ms").and_then(Value::as_u64);
             let ms = match (m.len(), asked) {
-                (1, Some(ms)) if ms > 0 => ms.min(a.extend_max_ms),
+                (1, Some(ms)) if ms > 0 => match a.extend_max_ms() {
+                    Some(max) => ms.min(max),
+                    // A trusted client with no extend limit: not clamped, and refused only past
+                    // the broker's ceiling; the runner's `too_long` judges the session's end.
+                    None if ms > rules::TIME_CEILING_MS => {
+                        return Err(rules::past_ceiling("ms", ms, rules::TIME_CEILING_MS))
+                    }
+                    None => ms,
+                },
                 _ => {
                     return Err(BrokerError::bad(
                         "body must be {\"ms\": <positive integer>}",
@@ -1514,7 +1533,8 @@ async fn sandbox_op(
                     return Err(e);
                 }
             };
-            let ms = ms.min(left);
+            // `left` is `None` for a trusted client with no `timeout_max_ms`.
+            let ms = left.map_or(ms, |left| ms.min(left));
             let deadline = expires + ms as i64;
             let r = meta
                 .timings
@@ -1555,7 +1575,7 @@ async fn sandbox_op(
             session(&row)?;
             let (list, new) = profiles::judge(a, &named)?;
             let cur = profiles::now(&app.cfg, &ctx.client, &row.profile);
-            profiles::check_switch(a, &cur, &list, &new, row.revoked)?;
+            let widened = profiles::judge_switch(a, &cur, &list, &new, row.revoked)?;
             let (names, any_name) = new.runner_names();
             let res = meta
                 .timings
@@ -1609,7 +1629,11 @@ async fn sandbox_op(
             if row.tainted && !cur.off_deny_all() && since.is_some() {
                 app.tainted_open(&ctx.client, &row.name, &list, "moved off deny-all");
             }
-            audit(ctx, meta, kind::PROFILE, None, Value::Object(profiles::change_keys(&cur.list, &list)));
+            let mut details = profiles::change_keys(&cur.list, &list);
+            if widened {
+                details.insert("widened".into(), json!(true));
+            }
+            audit(ctx, meta, kind::PROFILE, None, Value::Object(details));
             reply(app, row.id).await
         }
         "grants" => {
@@ -1631,7 +1655,7 @@ async fn sandbox_op(
             let cur_scopes = row.grant_scopes()?;
             let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m)?, &cur_scopes)?;
             let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
-            let next = rules::check_grant_switch_revoked(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
+            let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
             if !row.cap_enabled && !next.is_empty() {
                 return Err(BrokerError::new(
                     StatusCode::CONFLICT,
@@ -1688,6 +1712,9 @@ async fn sandbox_op(
             let mut details = json!({"from": cur, "to": next});
             if scopes != cur_scopes {
                 details["scopes"] = Value::Object(scopes.clone());
+            }
+            if widened {
+                details["widened"] = json!(true);
             }
             audit(ctx, meta, kind::GRANTS, None, details);
             reply(app, row.id).await
@@ -2426,7 +2453,16 @@ async fn command(
         }
         let mut details = serde_json::Map::new();
         details.insert("cmd".into(), json!(cid));
-        details.extend(crate::audit::argv(&plan.argv));
+        match &plan.secret {
+            Some(found) => {
+                // A trusted client's shape: each matching span of `argv` is `[secret]`
+                // before the row is cut to its bound, so the audit holds none.
+                let argv = app.secrets.redact_argv(&plan.argv);
+                details.extend(crate::audit::argv(&argv));
+                crate::audit::secret_found(&mut details, found);
+            }
+            None => details.extend(crate::audit::argv(&plan.argv)),
+        }
         crate::audit::put(&mut details, "cwd", &cwd);
         details.insert("root".into(), json!(plan.sudo));
         crate::audit::env_names(plan.env.keys(), &mut details);
@@ -2839,8 +2875,15 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     // Both names of the size: one field, so one of them.
     let disk = rules::either(&m, "disk_mb", "disk_mib")?;
     let cur_grants = row.grant_names();
-    let active_grants = match rules::parse_grant_selection(a, &m)? {
-        Some((req_grants, _)) => rules::check_grant_narrow_only(a, &cur_grants, &req_grants)?,
+    let mut widened = false;
+    let named_grants = rules::parse_grant_selection(a, &m)?;
+    let grants_named = named_grants.is_some();
+    let active_grants = match named_grants {
+        Some((req_grants, _)) => {
+            let (names, w) = rules::judge_grant_narrow(a, &cur_grants, &req_grants, row.revoked)?;
+            widened |= w;
+            names
+        }
         None => cur_grants
             .iter()
             .filter(|g| a.grants.contains_key(*g))
@@ -2852,11 +2895,15 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let cur_scopes = row.grant_scopes()?;
     let scopes = narrow::effective(a, &cur_grants, &active_grants, narrow::parse(&m)?, &cur_scopes)?;
     if narrow::widens(a, &cur_grants, &cur_scopes, &active_grants, &scopes) {
-        return Err(BrokerError::new(
-            StatusCode::FORBIDDEN,
-            "broker_widen",
-            "resume may not widen a grant's scope past its stored scope",
-        ));
+        // A trusted client with no `widen` may; a revoked sandbox never.
+        if row.revoked || a.widen_rule().is_some() {
+            return Err(BrokerError::new(
+                StatusCode::FORBIDDEN,
+                "broker_widen",
+                "resume may not widen a grant's scope past its stored scope",
+            ));
+        }
+        widened = true;
     }
     // An optional body grows the stopped workspace first: the runner's disk
     // grows (grow only), and the agent grows the filesystem at the boot.
@@ -2868,14 +2915,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                 .as_i64()
                 .filter(|n| *n > 0)
                 .ok_or_else(|| BrokerError::bad(format!("{k} must be a positive integer")))?;
-            let max = a.disk_mib_max;
-            if mb > max {
-                return Err(BrokerError::quota_cap(
-                    format!("{mb} MiB of disk is over {}'s disk_mib_max ({max})", row.client),
-                    cap::DISK,
-                    None,
-                ));
-            }
+            rules::size_within(&row.client, "disk", mb, a.disk_mib_max(), rules::DISK_MIB_CEILING)?;
             if mb <= row.disk_mb.unwrap_or(0) {
                 return Err(BrokerError::bad(format!("{k} can only grow")));
             }
@@ -2987,11 +3027,11 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             g
         }
     } else {
-        // A new lifetime: now plus the row's timeout, capped at timeout_max_ms from now.
-        let timeout_ms = row
-            .timeout_ms
-            .unwrap_or(0)
-            .clamp(1, a.timeout_max_ms as i64);
+        // A new lifetime: now plus the row's timeout, capped at timeout_max_ms from now (a trusted
+        // client with none: not capped; the runner's `too_long` judges it).
+        let timeout_ms = row.timeout_ms.unwrap_or(0).max(1);
+        let cap = a.timeout_max_ms().unwrap_or(rules::TIME_CEILING_MS);
+        let timeout_ms = timeout_ms.min(cap as i64);
         let deadline_ms = started_ms.unwrap_or_else(now_ms) + timeout_ms;
         let guest_opts = runner::GuestOpts {
             daemon_entrypoint: a.daemon_entrypoint.as_deref(),
@@ -3062,11 +3102,14 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     }
     info!(sandbox = %row.name, profile = %profiles::joined(&list), "resumed");
     let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to.or(*grew_disk)}), &list);
-    if cap_enabled || !active_grants.is_empty() {
+    if cap_enabled || !active_grants.is_empty() || grants_named {
         details["grants"] = json!(active_grants);
     }
     if scopes != cur_scopes {
         details["scopes"] = Value::Object(scopes.clone());
+    }
+    if widened {
+        details["widened"] = json!(true);
     }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await
@@ -3172,16 +3215,19 @@ async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
 /// the client's `timeout_max_ms`; a resume starts a new session and a new
 /// lifetime. With no room left, `broker_quota` (`cap: lifetime`). The caller has run
 /// `fill_legacy_times` and checked the session has not already expired.
-async fn lifetime_left(app: &App, row: &Row) -> Result<u64, BrokerError> {
+async fn lifetime_left(app: &App, row: &Row) -> Result<Option<u64>, BrokerError> {
     let now = app.row(row.id)?;
     let (Some(start), Some(end)) = (now.started_ms, now.expires_ms) else {
         return Err(BrokerError::upstream(
             "the runner didn't say when the session started or times out",
         ));
     };
-    let max = app.client(&row.client).timeout_max_ms as i64;
+    // No `timeout_max_ms` (a trusted client's): no room to compute; the runner's
+    // `max_lifetime_secs` bounds the deadline and its `too_long` says so.
+    let Some(max) = app.client(&row.client).timeout_max_ms() else { return Ok(None) };
+    let max = max as i64;
     match max - (end - start) {
-        left if left > 0 => Ok(left as u64),
+        left if left > 0 => Ok(Some(left as u64)),
         _ => Err(BrokerError::quota_cap(
             format!(
                 "{}'s session has reached its maximum lifetime of {max} ms (timeout_max_ms); {}",
@@ -3999,13 +4045,14 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     let live = live_map(app.as_ref(), &rows).await;
     let mut profiles = vec!["deny-all".to_string()];
     profiles.extend(a.profiles.keys().cloned());
-    let rule = match a.widen {
+    // `None` for a trusted client that wrote no `widen`: no rule judges it, so none is shown.
+    let rule = a.widen_rule().map(|w| match w {
         crate::config::Widen::TightenOnly => "tighten-only",
         crate::config::Widen::OwnProfiles => "own-profiles",
-    };
+    });
     // The client's profiles that allow every host (BTreeMap keys: sorted). `deny-all` is none.
     let allow_all: Vec<&String> = a.profiles.keys().filter(|n| a.profile(n) == Some(Profile::AllowAll)).collect();
-    Ok(Json(json!({
+    let mut answer = json!({
         "client": client,
         // The stable key keeps its name; a client with no budget has none.
         // `budget` is the config's word (2026-12-06), beside it, the same value.
@@ -4040,7 +4087,8 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             // No pool on the runner: reserved, always null.
             "cpu_ms_month_pool": Value::Null,
             "running": b.max_running,
-            "vcpus_per_sandbox": b.max_vcpus,
+            "vcpus_per_sandbox": b.vcpus(),
+            // For a trusted client, a limit it left out is removed below.
             "timeout_max_ms": a.timeout_max_ms,
             "extend_max_ms": a.extend_max_ms,
             "upload_max_bytes": app.cfg.limits.upload_max_bytes,
@@ -4058,8 +4106,38 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         },
         "waiting": waiting_calls(app, client),
         "sandboxes": rows.iter().map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
-    }))
-    .into_response())
+    });
+    if a.trusted {
+        // SPEC.md, *Trusted clients*, "What it shows": `trusted`, no `profile_rule` unless `widen`
+        // is written, and each cap the client has no limit of its own for left out (a `null`
+        // keeps its meaning: a cap that does not apply). A client without the key gets none of
+        // this: its answer is as it was.
+        let Value::Object(o) = &mut answer else { unreachable!("json! of an object") };
+        o.insert("trusted".into(), json!(true));
+        if rule.is_none() {
+            o.remove("profile_rule");
+        }
+        if let Some(Value::Object(caps)) = o.get_mut("caps") {
+            let keeps = a.persistent_allowed;
+            let left_out: [(&[&str], bool); 9] = [
+                (&["vcpus_per_sandbox"], app.cfg.vcpus_max(client).is_none()),
+                (&["mem_mib_max", "mem_mb_max"], a.mem_mib_max().is_none()),
+                (&["disk_mib_max", "disk_mb_max"], a.disk_mib_max().is_none()),
+                (&["timeout_max_ms"], a.timeout_max_ms().is_none()),
+                (&["extend_max_ms"], a.extend_max_ms().is_none()),
+                (&["max_persistent"], keeps && a.max_persistent().is_none()),
+                (&["protected_max"], keeps && a.protected_max().is_none()),
+                (&["environments_max"], keeps && a.environments_max().is_none()),
+                (&["workspaces_max"], app.cfg.workspaces_cap(client).is_none()),
+            ];
+            for (keys, out) in left_out {
+                if out {
+                    keys.iter().for_each(|k| drop(caps.remove(*k)));
+                }
+            }
+        }
+    }
+    Ok(Json(answer).into_response())
 }
 
 /// `GET /v1/status`'s `waiting`: the client's own creates and resumes waiting for room, in

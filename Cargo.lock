@@ -493,6 +493,7 @@ dependencies = [
  "hostside-gateway",
  "hostside-runner",
  "hostsided",
+ "libc",
  "serde_json",
  "tempfile",
  "toml",

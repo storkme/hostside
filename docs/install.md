@@ -130,6 +130,14 @@ with a group that client's uid is in.
 d /run/hostside/<client>   2750 hostside <group>  -
 ```
 
+`hostside-check --tmpfiles` prints those lines for your `config.toml` (a
+client with no `listen.path` is in `/run/hostside/<client>`; the group is its
+`listen.uid`'s primary group), ready to append:
+`sudo hostside-check --tmpfiles >> /etc/tmpfiles.d/hostside-clients.conf`.
+Appending again is safe only while the config is unchanged. After you add,
+remove or rename a client, or change a uid, replace the file's old lines with
+the new output instead of appending to them.
+
 `/etc/tmpfiles.d/hostside-gateway-callers.conf`, written once the same way, is for a
 host caller that calls the gateway itself (`[host_callers.<name>]` in its config).
 It takes two lines per host caller: the parent directory, which nothing else

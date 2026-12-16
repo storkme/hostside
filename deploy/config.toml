@@ -126,8 +126,10 @@ allow = ["pypi.org", "files.pythonhosted.org"]
 [clients.assistant]
 budget = "assistant"
 # The directory is made by tmpfiles.d with group assistant-watch (setgid); only
-# the assistant-watch uid may connect. It sends no Authorization header.
-listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant-watch" }
+# the assistant-watch uid may connect. It sends no Authorization header. With no
+# `path`, the socket is /run/hostside/<name>/api.sock (here /run/hostside/assistant/api.sock);
+# `hostside-check --tmpfiles` prints the tmpfiles line each client's directory needs.
+listen = { uid = "assistant-watch" }
 # runner = "main"             # which machine its sandboxes run on (G-10: the
                               # client's setting, never the request's); optional while
                               # one runner is configured

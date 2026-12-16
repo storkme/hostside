@@ -29,7 +29,9 @@ use hostsided::config::{ClientCfg, Config as BrokerConfig};
 use serde_json::{json, Value};
 
 mod subids;
+mod tmpfiles;
 pub use subids::subordinate_ranges;
+pub use tmpfiles::{tmpfiles, Tmpfiles};
 
 /// Which file a finding is about: the one whose key it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

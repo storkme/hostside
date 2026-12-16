@@ -884,14 +884,27 @@ fn old_names_in(root: &toml::Table) -> (Vec<OldName>, Vec<String>) {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "toml::Table")]
 pub struct Listen {
+    /// The socket's path. A client's entry may leave it out: [`Config::parse_all`] then puts
+    /// [`derived_client_path`] here before anything else reads it, so no reader of a loaded
+    /// config sees an empty path. (A `[control]` listener's path is required.)
     pub path: PathBuf,
     pub uid: UidSpec,
+    /// `path = ""` was written: refused by [`Config::parse_all`], not derived.
+    #[serde(skip)]
+    written_empty: bool,
+}
+
+/// Where a client's socket is when its `listen` has no `path` (proposal 0014, `R-70`): the
+/// directory `hostside-check --tmpfiles` prints a line for.
+pub fn derived_client_path(client: &str) -> PathBuf {
+    PathBuf::from(format!("/run/hostside/{client}/api.sock"))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnixListen {
-    path: PathBuf,
+    /// Left out: empty here, filled (a client) or refused (control) by [`Config::parse_all`].
+    path: Option<PathBuf>,
     uid: UidSpec,
 }
 
@@ -928,7 +941,8 @@ impl TryFrom<toml::Table> for Listen {
         let u: UnixListen = toml::Value::Table(t)
             .try_into()
             .map_err(|e: toml::de::Error| format!("listen: {}", e.message()))?;
-        Ok(Listen { path: u.path, uid: u.uid })
+        let written_empty = u.path.as_ref().is_some_and(|p| p.as_os_str().is_empty());
+        Ok(Listen { path: u.path.unwrap_or_default(), uid: u.uid, written_empty })
     }
 }
 
@@ -1199,7 +1213,22 @@ impl Config {
         cfg.old_names = old_names;
         cfg.resolve_profiles();
         cfg.resolve_scopes();
-        let problems = cfg.validate();
+        let mut problems = Vec::new();
+        for (name, a) in cfg.clients.iter_mut() {
+            if a.listen.written_empty {
+                problems.push(format!("client {name}: listen.path is empty; leave it out for {}", derived_client_path(name).display()));
+                a.listen.path = derived_client_path(name); // so validate sees distinct paths
+            } else if a.listen.path.as_os_str().is_empty() {
+                // The name's rule is validate's; a name it refuses never reaches a path.
+                a.listen.path = derived_client_path(name);
+            }
+        }
+        if cfg.control.as_ref().is_some_and(|c| c.listen.written_empty) {
+            problems.push("control: listen.path is empty".to_string());
+        } else if cfg.control.as_ref().is_some_and(|c| c.listen.path.as_os_str().is_empty()) {
+            problems.push("control: listen: missing field `path` (a client's path may be left out; the control socket's is required)".to_string());
+        }
+        problems.extend(cfg.validate());
         if problems.is_empty() {
             Ok(cfg)
         } else {
@@ -2674,6 +2703,100 @@ mod tests {
             all,
             vec!["client b: listener reused (client a has /tmp/x/a.sock)".to_string()]
         );
+    }
+
+    /// `two_clients` with the given listen lines for a and b (each a whole `listen = ...` line).
+    fn two_with_listens(a: &str, b: &str) -> String {
+        format!(
+            "db_path = \":memory:\"\n[runners.host1]\nsocket = \"/run/hostside-runner/api.sock\"\n[clients.a]\n{a}\n[clients.b]\n{b}\n"
+        )
+    }
+
+    #[test]
+    fn a_listen_without_a_path_is_on_the_derived_one() {
+        let cfg = Config::parse_all(&two_with_listens(
+            "listen = { uid = 1 }",
+            "listen = { kind = \"unix\", uid = \"root\" }",
+        ))
+        .unwrap();
+        assert_eq!(cfg.clients["a"].listen.path, PathBuf::from("/run/hostside/a/api.sock"));
+        assert_eq!(cfg.clients["b"].listen.path, PathBuf::from("/run/hostside/b/api.sock"));
+        // The uid is still read as written.
+        assert!(matches!(cfg.clients["a"].listen.uid, UidSpec::Num(1)));
+    }
+
+    #[test]
+    fn an_empty_written_path_is_refused_not_derived() {
+        let all = Config::parse_all(&two_with_listens("listen = { path = \"\", uid = 1 }", "listen = { uid = 2 }")).unwrap_err();
+        assert_eq!(all, vec!["client a: listen.path is empty; leave it out for /run/hostside/a/api.sock".to_string()]);
+        let all = Config::parse_all(&two_with_listens("listen = { path = \"\", uid = 1 }", "listen = { path = \"\", uid = 2 }")).unwrap_err();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().all(|l| l.contains("listen.path is empty")), "{all:?}");
+    }
+
+    #[test]
+    fn a_written_path_is_as_it_was() {
+        let cfg = Config::parse_all(&two_with_listens(
+            "listen = { path = \"/tmp/x/own.sock\", uid = 1 }",
+            "listen = { uid = 2 }",
+        ))
+        .unwrap();
+        assert_eq!(cfg.clients["a"].listen.path, PathBuf::from("/tmp/x/own.sock"));
+        assert_eq!(cfg.clients["b"].listen.path, PathBuf::from("/run/hostside/b/api.sock"));
+    }
+
+    #[test]
+    fn a_derived_path_shared_with_a_written_one_is_refused() {
+        // One derived, one written to the same path: the same refusal as two written.
+        let all = Config::parse_all(&two_with_listens(
+            "listen = { path = \"/run/hostside/b/api.sock\", uid = 1 }",
+            "listen = { uid = 2 }",
+        ))
+        .unwrap_err();
+        assert_eq!(all, vec!["client b: listener reused (client a has /run/hostside/b/api.sock)".to_string()]);
+        // The other way round: a derived, b written to a's derived path.
+        let all = Config::parse_all(&two_with_listens(
+            "listen = { uid = 1 }",
+            "listen = { path = \"/run/hostside/a/api.sock\", uid = 2 }",
+        ))
+        .unwrap_err();
+        assert_eq!(all, vec!["client b: listener reused (client a has /run/hostside/a/api.sock)".to_string()]);
+    }
+
+    #[test]
+    fn two_derived_paths_differ_by_name() {
+        // Names are distinct keys, so two derived paths never meet; the name's rule keeps a name
+        // from making a path with a separator or a dot.
+        for bad in ["a/b", "..", "a.b", "a b", ""] {
+            let text = format!(
+                "db_path = \":memory:\"\n[runners.host1]\nsocket = \"/run/hostside-runner/api.sock\"\n[clients.\"{bad}\"]\nlisten = {{ uid = 1 }}\n"
+            );
+            let all = Config::parse_all(&text).unwrap_err();
+            assert!(
+                all.iter().any(|l| l.contains("must match ^[A-Za-z0-9_-]+$")),
+                "{bad:?}: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_control_listener_needs_its_path() {
+        let base = two_with_listens("listen = { uid = 1 }", "listen = { uid = 2 }");
+        let all = Config::parse_all(&format!("{base}[control]\nlisten = {{ uid = 3 }}\n")).unwrap_err();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].starts_with("control: listen: missing field `path`"), "{all:?}");
+        // With its path written it loads, and the derived client paths are not its own.
+        let cfg = Config::parse_all(&format!(
+            "{base}[control]\nlisten = {{ path = \"/run/hostside/control/api.sock\", uid = 3 }}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.control.unwrap().listen.path, PathBuf::from("/run/hostside/control/api.sock"));
+        // A control path on a client's derived one is refused as a reused listener.
+        let all = Config::parse_all(&format!(
+            "{base}[control]\nlisten = {{ path = \"/run/hostside/a/api.sock\", uid = 3 }}\n"
+        ))
+        .unwrap_err();
+        assert!(all.iter().any(|l| l.contains("control: listener reused")), "{all:?}");
     }
 
     #[test]

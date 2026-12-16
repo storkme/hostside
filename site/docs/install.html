@@ -193,6 +193,13 @@ as a commented template it never replaces: one <code>d</code> line per client,
 with a group that client's uid is in.</p>
 <pre tabindex="0"><code class="language-text">d /run/hostside/&lt;client&gt;   2750 hostside &lt;group&gt;  -
 </code></pre>
+<p><code>hostside-check --tmpfiles</code> prints those lines for your <code>config.toml</code> (a
+client with no <code>listen.path</code> is in <code>/run/hostside/&lt;client&gt;</code>; the group is its
+<code>listen.uid</code>'s primary group), ready to append:
+<code>sudo hostside-check --tmpfiles &gt;&gt; /etc/tmpfiles.d/hostside-clients.conf</code>.
+Appending again is safe only while the config is unchanged. After you add,
+remove or rename a client, or change a uid, replace the file's old lines with
+the new output instead of appending to them.</p>
 <p><code>/etc/tmpfiles.d/hostside-gateway-callers.conf</code>, written once the same way, is for a
 host caller that calls the gateway itself (<code>[host_callers.&lt;name&gt;]</code> in its config).
 It takes two lines per host caller: the parent directory, which nothing else

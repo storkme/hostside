@@ -126,12 +126,21 @@ operator or the sweep deletes it (*Environments*).
 | unit | systemd, `Restart=always`, the usual hardening (`ProtectSystem=strict`, `NoNewPrivileges`, etc.) |
 
 **Identity is the listener.** Every listener belongs to exactly one client,
-and every listener is a Unix socket (`listen = { path, uid }`; `kind` is
+and every listener is a Unix socket (`listen = { path, uid }`; a client's
+`path` may be left out (below); `kind` is
 optional since 2026-12-06, and `"unix"`, the only kind, is its default),
 
 - systemd-tmpfiles creates `/run/hostside/<client>/`, owned by
   `hostside` with the client's configured group and mode `2750`
-  (setgid). The sockets are `/run/hostside/assistant/api.sock`,
+  (setgid). A client's `listen` with no `path` (`listen = { uid = "…" }`)
+  listens on `/run/hostside/<client>/api.sock`, the client's name being the
+  one its table has (a name is `A-Za-z0-9_-` alone, so the path has no other
+  separator); a written `path` is used as it is. Every reader of the config
+  sees the path the listener has, and two listeners on one path are refused
+  at load as before, a derived path and a written one included. The
+  `[control]` listener's `path` is not derived: it is required.
+  `hostside-check --tmpfiles` prints the tmpfiles lines for the config's
+  directories (*Control socket*, and docs/config-map.md). The sockets are `/run/hostside/assistant/api.sock`,
   `…/chatbot-a/api.sock` and `…/chatbot-b/api.sock`. No client sends an
   `Authorization` header, and a listener must not require one. The socket
   inherits the client's group, so the broker needs no `CAP_CHOWN`, and the

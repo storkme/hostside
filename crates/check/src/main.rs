@@ -22,8 +22,12 @@ use hostside_gateway::config::Config as GatewayConfig;
 use hostside_runner::config::Config as RunnerConfig;
 use hostsided::config::Config as BrokerConfig;
 
-const USAGE: &str =
-    "usage: hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]";
+const USAGE: &str = "usage: hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
+       hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]";
+
+/// The broker's user (deploy/hostsided.service's `User=`): the owner of each directory
+/// `--tmpfiles` prints.
+const DEFAULT_BROKER_USER: &str = "hostside";
 
 /// The gateway's config as its unit starts it (deploy/hostside-gateway.service): the gateway
 /// itself has no default path.
@@ -66,6 +70,21 @@ runner's file if the front is elsewhere.
 
 Exit 0 with no error (a warning is none), 1 with an error, 2 for a file that cannot be read
 or is not TOML, or for a wrong argument.
+
+  hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]
+
+Prints the lines the broker's file needs in /etc/tmpfiles.d/hostside-clients.conf and nothing
+else on stdout: one `d <directory> 2750 <broker user> <group> -` per client (the group is the
+primary group of its listen.uid; a client with no listen.path is in /run/hostside/<name>), and
+`d <directory> 0750 <broker user> root -` for [control]. It reads the broker's file alone, and
+only the rules the broker's own loader holds; the runner's and the gateway's files are not
+read. A problem (a file the broker refuses, a listen.uid that is no user of this host, two
+listeners in one directory that disagree) is `error: ...` on stderr, and the lines that can be
+made are still printed. Exit 0 with no problem, 1 with one, 2 for a file that cannot be read
+or is not TOML, or for a wrong argument. --runner, --gateway and --gateway-user are refused
+with it, as --broker-user is without it.
+
+  --broker-user NAME   the broker's user, hostside by default: the owner on each line
 ";
 
 fn main() {
@@ -79,6 +98,8 @@ enum Flag {
     Gateway,
     /// The gateway's user: a name or a uid.
     GatewayUser,
+    /// The broker's user, for `--tmpfiles`: a name.
+    BrokerUser,
 }
 
 impl Flag {
@@ -88,13 +109,14 @@ impl Flag {
             Flag::Runner => "--runner",
             Flag::Gateway => "--gateway",
             Flag::GatewayUser => "--gateway-user",
+            Flag::BrokerUser => "--broker-user",
         }
     }
 
     /// What it takes: a path, or a user.
     fn needs(self) -> &'static str {
         match self {
-            Flag::GatewayUser => "a user",
+            Flag::GatewayUser | Flag::BrokerUser => "a user",
             _ => "a path",
         }
     }
@@ -102,7 +124,8 @@ impl Flag {
 
 fn run(args: Vec<String>) -> i32 {
     // Each flag's value, in `Flag`'s order: three paths and the gateway's user.
-    let mut values: [Option<String>; 4] = [None, None, None, None];
+    let mut values: [Option<String>; 5] = [None, None, None, None, None];
+    let mut tmpfiles = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let flag = match arg.as_str() {
@@ -114,6 +137,13 @@ fn run(args: Vec<String>) -> i32 {
             "--runner" => Flag::Runner,
             "--gateway" => Flag::Gateway,
             "--gateway-user" => Flag::GatewayUser,
+            "--broker-user" => Flag::BrokerUser,
+            "--tmpfiles" => {
+                if std::mem::replace(&mut tmpfiles, true) {
+                    usage("--tmpfiles is given twice");
+                }
+                continue;
+            }
             other => usage(&format!("unknown argument {other:?}")),
         };
         let Some(value) = it.next().filter(|v| !v.is_empty()) else {
@@ -123,7 +153,27 @@ fn run(args: Vec<String>) -> i32 {
             usage(&format!("{} is given twice", flag.word()));
         }
     }
-    let [broker, runner, gateway, gateway_user] = values;
+    let [broker, runner, gateway, gateway_user, broker_user] = values;
+    if tmpfiles {
+        for (flag, value) in [
+            (Flag::Runner, &runner),
+            (Flag::Gateway, &gateway),
+            (Flag::GatewayUser, &gateway_user),
+        ] {
+            if value.is_some() {
+                usage(&format!("{} is not read with --tmpfiles", flag.word()));
+            }
+        }
+        let (broker, warn) = broker
+            .map(|p| (p, None))
+            .unwrap_or_else(hostsided::compat_hs36::default_config);
+        warned(warn);
+        let user = broker_user.unwrap_or_else(|| DEFAULT_BROKER_USER.to_string());
+        return print_tmpfiles(&broker, &user);
+    }
+    if broker_user.is_some() {
+        usage("--broker-user is read with --tmpfiles alone");
+    }
     // The default paths are the two programs' own, an old one included while only it is there
     // (each says so); the gateway takes no default, and its unit's is this one
     // (deploy/hostside-gateway.service).
@@ -178,6 +228,63 @@ fn run(args: Vec<String>) -> i32 {
     } else {
         1
     }
+}
+
+/// `--tmpfiles`: the lines on stdout, the problems on stderr.
+fn print_tmpfiles(broker: &str, user: &str) -> i32 {
+    if user.chars().any(|c| c.is_whitespace() || c == '%') {
+        usage("--broker-user must be a user name, as one word");
+    }
+    let text = read_required(broker);
+    let cfg = match BrokerConfig::parse_all(&text) {
+        Ok(cfg) => cfg,
+        Err(problems) => {
+            for p in problems {
+                eprintln!("error: {broker}: {p}");
+            }
+            return 1;
+        }
+    };
+    let found = hostside_check::tmpfiles(&cfg, user, group_name_of);
+    for line in &found.lines {
+        println!("{line}");
+    }
+    for p in &found.problems {
+        eprintln!("error: {broker}: {p}");
+    }
+    if found.problems.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+/// The name of a uid's primary group (`getpwuid_r`, `getgrgid_r`); the number when the group has
+/// no name, which tmpfiles takes as it is. A uid that is no user is the error.
+fn group_name_of(uid: u32) -> Result<String, String> {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let r = unsafe {
+        libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr() as *mut libc::c_char, buf.len(), &mut out)
+    };
+    if r != 0 {
+        return Err(format!("uid {uid}: {}", std::io::Error::from_raw_os_error(r)));
+    }
+    if out.is_null() {
+        return Err(format!("uid {uid} is not a user of this host: its group is not known"));
+    }
+    let gid = pw.pw_gid;
+    let mut gr: libc::group = unsafe { std::mem::zeroed() };
+    let mut gbuf = vec![0u8; 16384];
+    let mut gout: *mut libc::group = std::ptr::null_mut();
+    let r = unsafe {
+        libc::getgrgid_r(gid, &mut gr, gbuf.as_mut_ptr() as *mut libc::c_char, gbuf.len(), &mut gout)
+    };
+    if r != 0 || gout.is_null() {
+        return Ok(gid.to_string());
+    }
+    Ok(unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_string_lossy().into_owned())
 }
 
 /// `/etc/subuid` or `/etc/subgid`: its text when it is there. Not there is no note (most hosts

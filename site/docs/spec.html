@@ -201,12 +201,21 @@ operator or the sweep deletes it (<em>Environments</em>).</p>
 <h2 id="reference-deployment">Reference deployment</h2>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>host</td><td>the machine the broker runs on</td></tr><tr><td>user</td><td><code>hostside</code>, unprivileged, its own group</td></tr><tr><td>binary</td><td><code>/opt/hostside/hostsided</code> (dynamic glibc)</td></tr><tr><td>config</td><td><code>/etc/hostside/config.toml</code> (<a href="https://github.com/storkme/hostside/blob/main/deploy/config.toml">deploy/config.toml</a> is the example)</td></tr><tr><td>state</td><td><code>/var/lib/hostside/broker.db</code> (SQLite, WAL; mode 0600, in a 0700 directory: the audit is in it)</td></tr><tr><td>sockets</td><td><code>/run/hostside/&lt;client&gt;/api.sock</code>, one per client</td></tr><tr><td>metrics</td><td><code>127.0.0.1:&lt;port&gt;/metrics</code>, Prometheus text</td></tr><tr><td>runner</td><td>each <code>[runners.&lt;name&gt;]</code>'s Unix socket (<code>/run/hostside-runner/api.sock</code>): the runner's API, which admits the broker's uid alone</td></tr><tr><td>egress</td><td>none: the broker dials nothing on the network. See <em>The runner</em>.</td></tr><tr><td>unit</td><td>systemd, <code>Restart=always</code>, the usual hardening (<code>ProtectSystem=strict</code>, <code>NoNewPrivileges</code>, etc.)</td></tr></tbody></table></div>
 <p><strong>Identity is the listener.</strong> Every listener belongs to exactly one client,
-and every listener is a Unix socket (<code>listen = { path, uid }</code>; <code>kind</code> is
+and every listener is a Unix socket (<code>listen = { path, uid }</code>; a client's
+<code>path</code> may be left out (below); <code>kind</code> is
 optional since 2026-12-06, and <code>"unix"</code>, the only kind, is its default),</p>
 <ul>
 <li>systemd-tmpfiles creates <code>/run/hostside/&lt;client&gt;/</code>, owned by
 <code>hostside</code> with the client's configured group and mode <code>2750</code>
-(setgid). The sockets are <code>/run/hostside/assistant/api.sock</code>,
+(setgid). A client's <code>listen</code> with no <code>path</code> (<code>listen = { uid = "…" }</code>)
+listens on <code>/run/hostside/&lt;client&gt;/api.sock</code>, the client's name being the
+one its table has (a name is <code>A-Za-z0-9_-</code> alone, so the path has no other
+separator); a written <code>path</code> is used as it is. Every reader of the config
+sees the path the listener has, and two listeners on one path are refused
+at load as before, a derived path and a written one included. The
+<code>[control]</code> listener's <code>path</code> is not derived: it is required.
+<code>hostside-check --tmpfiles</code> prints the tmpfiles lines for the config's
+directories (<em>Control socket</em>, and docs/config-map.md). The sockets are <code>/run/hostside/assistant/api.sock</code>,
 <code>…/chatbot-a/api.sock</code> and <code>…/chatbot-b/api.sock</code>. No client sends an
 <code>Authorization</code> header, and a listener must not require one. The socket
 inherits the client's group, so the broker needs no <code>CAP_CHOWN</code>, and the

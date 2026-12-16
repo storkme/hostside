@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 serde_json.workspace = true
 toml.workspace = true
+libc.workspace = true
 hostsided = { path = "../broker" }
 hostside-runner = { path = "../runner" }
 hostside-gateway = { path = "../cap-gateway" }

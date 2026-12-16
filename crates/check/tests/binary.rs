@@ -445,3 +445,128 @@ fn the_runners_cap_front_default_is_the_installed_runners_not_hostside_checks() 
         );
     }
 }
+
+/// The current user's uid and the name of its primary group, as `id` says them.
+fn me() -> (String, String) {
+    let id = |flag: &str| {
+        let o = Command::new("id").arg(flag).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    (id("-u"), id("-gn"))
+}
+
+#[test]
+fn tmpfiles_prints_one_line_per_client_and_the_control_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (uid, group) = me();
+    let broker = write(
+        dir.path(),
+        "broker.toml",
+        &format!(
+            "db_path = \":memory:\"\n[runners.main]\nsocket = \"/run/hostside-runner/api.sock\"\n\
+             [clients.assistant]\nlisten = {{ uid = {uid} }}\n\
+             [clients.chatbot-a]\nlisten = {{ path = \"/run/hostside/chatbot-a/api.sock\", uid = {uid} }}\n\
+             [control]\nlisten = {{ path = \"/run/hostside/control/api.sock\", uid = 0 }}\n"
+        ),
+    );
+    let (code, out, err) = run_as(dir.path(), &["--tmpfiles", "--broker", &broker]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(
+        out,
+        format!(
+            "d /run/hostside/assistant 2750 hostside {group} -\n\
+             d /run/hostside/chatbot-a 2750 hostside {group} -\n\
+             d /run/hostside/control 0750 hostside root -\n"
+        )
+    );
+    // The broker's user is named by a flag; no [control] is no control line.
+    let no_control = write(
+        dir.path(),
+        "nc.toml",
+        &format!("db_path = \":memory:\"\n[runners.main]\nsocket = \"/run/hostside-runner/api.sock\"\n[clients.a]\nlisten = {{ uid = {uid} }}\n"),
+    );
+    let (code, out, err) = run_as(
+        dir.path(),
+        &["--tmpfiles", "--broker", &no_control, "--broker-user", "bk"],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, format!("d /run/hostside/a 2750 bk {group} -\n"));
+}
+
+#[test]
+fn tmpfiles_for_the_example_config_is_what_config_map_asks_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (uid, group) = me();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("deploy/config.toml")).unwrap();
+    // The example's users are not on this host: the one uid stands in for each.
+    let text = text
+        .replace("\"assistant-watch\"", &uid)
+        .replace("uid = \"chatbot\"", &format!("uid = {uid}"));
+    let broker = write(dir.path(), "broker.toml", &text);
+    let (code, out, err) = run_as(dir.path(), &["--tmpfiles", "--broker", &broker]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    // docs/config-map.md: `d /run/hostside/<client> 2750 hostside <group> -` per client; the
+    // example's three clients, the first with no path written.
+    assert_eq!(
+        out,
+        format!(
+            "d /run/hostside/assistant 2750 hostside {group} -\n\
+             d /run/hostside/chatbot-a 2750 hostside {group} -\n\
+             d /run/hostside/chatbot-b 2750 hostside {group} -\n"
+        )
+    );
+}
+
+#[test]
+fn tmpfiles_problems_are_on_stderr_and_end_the_run_with_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let (uid, group) = me();
+    // A uid that is no user (and no name): its line is not made, the other still is.
+    let broker = write(
+        dir.path(),
+        "broker.toml",
+        &format!("db_path = \":memory:\"\n[runners.main]\nsocket = \"/run/hostside-runner/api.sock\"\n[clients.a]\nlisten = {{ uid = 4294967290 }}\n[clients.b]\nlisten = {{ uid = {uid} }}\n"),
+    );
+    let (code, out, err) = run_as(dir.path(), &["--tmpfiles", "--broker", &broker]);
+    assert_eq!(code, Some(1));
+    assert_eq!(out, format!("d /run/hostside/b 2750 hostside {group} -\n"));
+    assert!(err.contains("error:") && err.contains("client a: uid 4294967290 is not a user"), "{err}");
+    // A name that is no user: said as the broker's own check says it.
+    let named = write(
+        dir.path(),
+        "named.toml",
+        "db_path = \":memory:\"\n[runners.main]\nsocket = \"/run/hostside-runner/api.sock\"\n[clients.a]\nlisten = { uid = \"no-such-user-xyz\" }\n",
+    );
+    let (code, out, err) = run_as(dir.path(), &["--tmpfiles", "--broker", &named]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(err.contains("client a: no such user \"no-such-user-xyz\""), "{err}");
+    // A config the broker refuses (control with no path): nothing printed, exit 1.
+    let bad = write(
+        dir.path(),
+        "bad.toml",
+        &format!("db_path = \":memory:\"\n[runners.main]\nsocket = \"/run/hostside-runner/api.sock\"\n[clients.a]\nlisten = {{ uid = {uid} }}\n[control]\nlisten = {{ uid = 0 }}\n"),
+    );
+    let (code, out, err) = run_as(dir.path(), &["--tmpfiles", "--broker", &bad]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(err.contains("control: listen: missing field `path`"), "{err}");
+}
+
+#[test]
+fn tmpfiles_refuses_the_flags_it_would_ignore_and_a_missing_file_is_2() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--tmpfiles", "--runner", "x"][..],
+        &["--tmpfiles", "--gateway", "x"][..],
+        &["--tmpfiles", "--gateway-user", "x"][..],
+        &["--broker-user", "x"][..],
+        &["--tmpfiles", "--tmpfiles"][..],
+    ] {
+        let (code, out, err) = run_as(dir.path(), args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{err}");
+    }
+    let (code, out, err) = run_as(dir.path(), &["--tmpfiles", "--broker", "missing.toml"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("missing.toml: not there"), "{err}");
+}

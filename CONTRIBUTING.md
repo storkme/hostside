@@ -93,6 +93,11 @@ treats a line already in the base (moved, or re-wrapped) as not added. It is a
 ratchet, not an audit: the justifications the tree does not yet have are not a
 failure; it stops the next `unsafe` from arriving without one.
 
+The tree's whole count is held to a budget too (`scripts/unsafe-budget`),
+checked by the same script: it may fall, never rise. [docs/unsafe.md](docs/unsafe.md)
+is the inventory behind it — where the `unsafe` is, what can be safe, and the
+order to take it.
+
 **rustfmt is not enforced, for now.** A pass over the tree (2026-12-16)
 changed 170 files and about 20,000 lines even tuned down (`max_width = 400`,
 `use_small_heuristics = "Max"`, `reorder_imports = false`): rustfmt reflows

@@ -65,7 +65,7 @@ timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeo
 
 - `db_path`: the broker's database, in the directory systemd gives the service (`StateDirectory=hostside`, so `/var/lib/hostside`).
 - `[runners.main] socket`: where the runner listens. The same path as the runner's `listen.path`.
-- `[budgets.default]`: a budget. Empty, it sets no cap; every client must name one.
+- `[budgets.default]`: a budget, the caps the clients that name it share. Empty, it sets no cap. A client that names none has a budget of its own with no cap, and shares none.
 - `[clients.assistant]`: one client. `listen` is its own socket, and `uid` the only user that may connect to it: the socket is the client's identity, and there is no token.
 
 The keys the file leaves out have defaults: a session may run 30 minutes in
@@ -232,7 +232,7 @@ starts it with (deploy/hostside-gateway.service).
 
 - `[listen]`: `front_sock`, where each guest's capability front connects; `register_sock`, where the runner registers a guest and its grants; and `runner_uid`, the one user that may register.
 - `[upstreams.github]`: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as [*Registering the GitHub App*](cap.md#registering-the-github-app) says; its steps put the private key at the path `private_key_file` names, owned by `hostside-gateway`, mode 0400 — the gateway refuses a key its group or anyone else can read.
-- `[capabilities."<name>"]`: one thing a holder may do. Together they are the menu. `permissions` is what the minted token is cut down to; `ceiling` is the most any grant of it may allow; it has no default.
+- `[capabilities."<name>"]`: one thing a holder may do. Together they are the menu. `permissions` is what the minted token is cut down to; `ceiling` is the most any grant of it may allow; a key of it left out takes its kind's default ([cap.md](cap.md), *Each kind's default ceiling*).
 - `git.push` takes only branches under `branch_prefix`; `github.pr` only pull requests whose head is under `github_pull_head_prefix`, and only the body keys listed.
 
 `/run/hostside-gateway`, the gateway's socket directory, is the program's own

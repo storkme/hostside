@@ -95,7 +95,7 @@ A client that saves the result as an environment (`hostside environment build`, 
 persistent_allowed = true
 environments_max = 2
 ```
-Left out, `environments_max` is 0, and the first `PUT` of a new environment name is refused `broker_quota`: `assistant holds 0 environments, its environments_max (0); replace or delete one`. It needs `persistent_allowed`, since an environment is made from a kept sandbox; the broker's check refuses `environments_max` above 0 without it. (A trusted client, [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine), is not counted.)
+Left out, `environments_max` is 0, and the first `PUT` of a new environment name is refused `broker_quota`: `assistant holds 0 environments, its environments_max (0); replace or delete one`. It needs `persistent_allowed`, since an environment is made from a kept sandbox; the broker's check refuses `environments_max` above 0 without it. (A trusted client, [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine), needs no `environments_max`: its environments are not counted.)
 
 **Check it:** the broker's and the runner's checks; the runner's says `warning:` when the state filesystem is smaller than `disks_max_bytes` and `state_reserve_bytes` together. **Runnable:** walkthrough 6 (`scripts/walkthroughs/06_rust_build_in_a_window.py`).
 
@@ -324,7 +324,7 @@ trusted = true
 [clients.dev.grants."model.messages"]
 ```
 
-- `listen` with a uid and no `path`: the socket is `/run/hostside/dev/api.sock`, the client's name in the path. Its directory is a tmpfiles line as in setup 1; `sudo hostside-check --tmpfiles` prints it.
+- `listen` with a uid and no `path`: the socket is `/run/hostside/dev/api.sock`, the client's name in the path. Its directory is a tmpfiles line as in setup 1; `sudo hostside-check --tmpfiles` prints it. `uid` is a user's name or its number. The `hostside` CLI looks for `/run/hostside/$USER/api.sock`, so a client named after the user that runs it needs no option; one named otherwise sets `HOSTSIDE_SOCK` or passes `--sock`.
 - `trusted = true`: the key is `true` or `false`, and absent is `false`. A broker from before the key refuses a config that has it: the line goes in with the new broker, and comes out before a rollback to an older one.
 - The grant is the third line only if the client calls a capability (the capability and the runner's `cap_service_uid` are setup 4's). Which capabilities a client may use stays written: a grant spends someone's key. A client with no budget shares no cap with another.
 

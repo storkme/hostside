@@ -144,7 +144,7 @@ talks to, and the runner, which boots the microVMs.</p>
 <ul>
 <li><code>db_path</code>: the broker's database, in the directory systemd gives the service (<code>StateDirectory=hostside</code>, so <code>/var/lib/hostside</code>).</li>
 <li><code>[runners.main] socket</code>: where the runner listens. The same path as the runner's <code>listen.path</code>.</li>
-<li><code>[budgets.default]</code>: a budget. Empty, it sets no cap; every client must name one.</li>
+<li><code>[budgets.default]</code>: a budget, the caps the clients that name it share. Empty, it sets no cap. A client that names none has a budget of its own with no cap, and shares none.</li>
 <li><code>[clients.assistant]</code>: one client. <code>listen</code> is its own socket, and <code>uid</code> the only user that may connect to it: the socket is the client's identity, and there is no token.</li>
 </ul>
 <p>The keys the file leaves out have defaults: a session may run 30 minutes in
@@ -287,7 +287,7 @@ starts it with (deploy/hostside-gateway.service).</p>
 <ul>
 <li><code>[listen]</code>: <code>front_sock</code>, where each guest's capability front connects; <code>register_sock</code>, where the runner registers a guest and its grants; and <code>runner_uid</code>, the one user that may register.</li>
 <li><code>[upstreams.github]</code>: where the credential is. The App's id, its installation id for each owner, and its key file. Make the App as <a href="cap.html#registering-the-github-app"><em>Registering the GitHub App</em></a> says; its steps put the private key at the path <code>private_key_file</code> names, owned by <code>hostside-gateway</code>, mode 0400 — the gateway refuses a key its group or anyone else can read.</li>
-<li><code>[capabilities."&lt;name&gt;"]</code>: one thing a holder may do. Together they are the menu. <code>permissions</code> is what the minted token is cut down to; <code>ceiling</code> is the most any grant of it may allow; it has no default.</li>
+<li><code>[capabilities."&lt;name&gt;"]</code>: one thing a holder may do. Together they are the menu. <code>permissions</code> is what the minted token is cut down to; <code>ceiling</code> is the most any grant of it may allow; a key of it left out takes its kind's default (<a href="cap.html">cap.md</a>, <em>Each kind's default ceiling</em>).</li>
 <li><code>git.push</code> takes only branches under <code>branch_prefix</code>; <code>github.pr</code> only pull requests whose head is under <code>github_pull_head_prefix</code>, and only the body keys listed.</li>
 </ul>
 <p><code>/run/hostside-gateway</code>, the gateway's socket directory, is the program's own

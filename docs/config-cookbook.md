@@ -1,11 +1,13 @@
 # The config cookbook
 
-*Seven common setups, as the lines an operator adds to the files in
+*Eight common setups, as the lines an operator adds to the files in
 [deploy/](../deploy/). Every snippet is taken from deploy/ or from the
 stacks `scripts/kvm_proof.sh` writes, with example names in place of the
 proof's. [config-map.md](config-map.md) says which values must agree across
 the files; [walkthroughs.md](walkthroughs.md) shows the calls a client makes;
-[quickstart.md](quickstart.md) has four setups as complete, small files.*
+[quickstart.md](quickstart.md) has four setups as complete, small files.
+If the client is a tool you run as yourself, [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine)
+is a few lines.*
 
 **Checking.** Each program checks its own file, and each check needs a
 different user:
@@ -34,7 +36,7 @@ retention and can be lost on failure; [SPEC.md](../SPEC.md#connection-audit-hs-1
 
 ## 1. One client that only runs commands
 
-A client gets sandboxes with no network (`deny-all`, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.
+A client gets sandboxes with no network (`deny-all`, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed. (For a tool you run as yourself, [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine) is shorter.)
 
 `config.toml`:
 ```toml
@@ -87,6 +89,13 @@ disks_max_bytes = 113816633344     # (4 x 24576 + 10240) MiB
 ```
 
 `hostside-runner.service`: `MemoryMax=` must hold `mem_budget_mib` plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (`MemoryMax=9G` is 9216).
+
+A client that saves the result as an environment (`hostside environment build`, [recipes.md](recipes.md)) needs two more lines, because without them it may hold none:
+```toml
+persistent_allowed = true
+environments_max = 2
+```
+Left out, `environments_max` is 0, and the first `PUT` of a new environment name is refused `broker_quota`: `assistant holds 0 environments, its environments_max (0); replace or delete one`. It needs `persistent_allowed`, since an environment is made from a kept sandbox; the broker's check refuses `environments_max` above 0 without it. (A trusted client, [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine), is not counted.)
 
 **Check it:** the broker's and the runner's checks; the runner's says `warning:` when the state filesystem is smaller than `disks_max_bytes` and `state_reserve_bytes` together. **Runnable:** walkthrough 6 (`scripts/walkthroughs/06_rust_build_in_a_window.py`).
 
@@ -301,3 +310,32 @@ d /run/hostside/control 0750 hostside root -
 The uid is the operator's or a warden account's, never a client's (the broker refuses a client's uid unless `share_client_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no client's. A stop deletes a non-persistent sandbox, as any stop does, and only a kept one can be held. To cut a running sandbox's network and keep it, use `revoke`: the guest stays up on `deny-all`, unless the runner refuses the change, and then it is stopped (a non-persistent one is deleted). With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the client's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>` (the last lifts a client's protection of a template, so the client can resume and delete it again), run as that uid, finds the socket in the config (or `--socket PATH`).
 
 **Check it:** the broker's check prints a `control: /run/hostside/control/api.sock` line.
+
+## 8. A trusted client: your own tool on your own machine
+
+A tool you run as yourself, such as an editor plugin, a script or a harness of your own, holds everything you hold; there is nothing in it to size down. Mark it `trusted` and write only who it is. It is not for a client that takes instructions from strangers (a chat bot, a reviewer of other people's code): you would not give that one everything it holds, so it is setup 6, with its limits written.
+
+`config.toml`:
+```toml
+[clients.dev]
+listen = { uid = "dev" }
+trusted = true
+
+[clients.dev.grants."model.messages"]
+```
+
+- `listen` with a uid and no `path`: the socket is `/run/hostside/dev/api.sock`, the client's name in the path. Its directory is a tmpfiles line as in setup 1; `sudo hostside-check --tmpfiles` prints it.
+- `trusted = true`: the key is `true` or `false`, and absent is `false`. A broker from before the key refuses a config that has it: the line goes in with the new broker, and comes out before a rollback to an older one.
+- The grant is the third line only if the client calls a capability (the capability and the runner's `cap_service_uid` are setup 4's). Which capabilities a client may use stays written: a grant spends someone's key. A client with no budget shares no cap with another.
+
+**A limit left out is the host's, or none.** The runner's `[limits]` are the only cap on a size: `vcpus_max`, `mem_mib_max`, `disk_mib_max` and `max_lifetime_secs` (deploy/ has 2 vCPUs, 1536 MiB, 16384 MiB and 8 days), so size them to the machine first. A create that asks for nothing still gets 1 vCPU, 512 MiB, a 2048 MiB disk and 5 minutes. A size over the runner's is refused `broker_bad_request` and names the maximum: `this host allows at most 1536 MiB of guest memory (the runner's mem_mib_max)`. Not counted at all: kept sandboxes, protected ones, environments, workspaces and the length of one extend; the runner's `disks_max_bytes` and `state_reserve_bytes` bound the disks. A grant's `per_day` is the one the capability's ceiling or the grant's `limits` writes, and none when neither does.
+
+**What it may do that another client may not.**
+- Name hosts of its own: `hostside new --allow api.example.com` (a host name or `*.` and one, not an address), or an `allow` list in the create or a profile change. This holds only while the client's config writes no `profiles`; with `profiles` written the client gets those and nothing of its own, and `hostside status` says `own hosts  no (profiles written)`. Without `trusted`: `only a trusted client may name its own hosts (allow); a profile from the operator that allows them would do`.
+- Use every profile the config defines but an `allow-all` one, and change a sandbox's network or grants while it runs, unjudged: with `widen` left out it has no rule.
+- Keep sandboxes (`persistent_allowed` is `true` unless written `false`, which keeps nothing), and keep environments (setup 2).
+- Send a secret shape in a command: it is recorded in the audit, not refused. `secret_env_allow` is refused beside `trusted`.
+
+**What it still cannot do.** Widen a sandbox the operator revoked; narrow past a grant's scope in the config; use a grant the config does not give it (`capability grant "x" is not configured for this client`, `broker_widen`). **A limit written beside `trusted` still holds**, `widen` included: that is how you keep a harness's sandboxes narrow.
+
+**Check it:** the broker's check; with the client in it, it prints a line `client dev: trusted: vcpus the runner's vcpus_max, mem the runner's mem_mib_max, …, own hosts yes, widen not judged, …` that says where each limit comes from. The runner's check holds the sizes.

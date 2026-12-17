@@ -138,6 +138,9 @@ streams the command's output as it comes and exits with the
 command's own status. `cp` takes a file or a directory in and brings a file
 out; one side is `BOX:PATH`. `rm` deletes the sandbox and its workspace.
 
+If the client is a tool you run as yourself, a trusted client is shorter than
+the lines above: [config-cookbook.md](config-cookbook.md), setup 8.
+
 ## 2. Install dependencies
 
 The sandbox may open the network to a registry's hosts, and the broker

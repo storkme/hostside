@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Config cookbook · hostside</title>
-<meta name="description" content="Seven common setups, as the lines an operator adds to the files in deploy/. Every snippet is taken from deploy/ or from the stacks scripts/kvm_proof.sh">
+<meta name="description" content="Eight common setups, as the lines an operator adds to the files in deploy/. Every snippet is taken from deploy/ or from the stacks scripts/kvm_proof.sh">
 <link rel="canonical" href="https://hostside.dev/docs/config-cookbook.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="Config cookbook · hostside">
-<meta property="og:description" content="Seven common setups, as the lines an operator adds to the files in deploy/. Every snippet is taken from deploy/ or from the stacks scripts/kvm_proof.sh">
+<meta property="og:description" content="Eight common setups, as the lines an operator adds to the files in deploy/. Every snippet is taken from deploy/ or from the stacks scripts/kvm_proof.sh">
 <meta property="og:url" content="https://hostside.dev/docs/config-cookbook.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
@@ -92,12 +92,14 @@
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="the-config-cookbook">The config cookbook</h1>
-<p><em>Seven common setups, as the lines an operator adds to the files in
+<p><em>Eight common setups, as the lines an operator adds to the files in
 <a href="https://github.com/storkme/hostside/blob/main/deploy/">deploy/</a>. Every snippet is taken from deploy/ or from the
 stacks <code>scripts/kvm_proof.sh</code> writes, with example names in place of the
 proof's. <a href="config-map.html">config-map.md</a> says which values must agree across
 the files; <a href="walkthroughs.html">walkthroughs.md</a> shows the calls a client makes;
-<a href="quickstart.html">quickstart.md</a> has four setups as complete, small files.</em></p>
+<a href="quickstart.html">quickstart.md</a> has four setups as complete, small files.
+If the client is a tool you run as yourself, <a href="#8-a-trusted-client-your-own-tool-on-your-own-machine">setup 8</a>
+is a few lines.</em></p>
 <p><strong>Checking.</strong> Each program checks its own file, and each check needs a
 different user:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>run</th><th>as</th><th>a pass prints</th></tr></thead><tbody><tr><td><code>hostsided --check-config</code></td><td>any user that can read the file</td><td><code>config OK: /etc/hostside/config.toml: N client(s), N runner(s)</code>, then a line per runner, the control socket if any, the clients' sizes and the audit's days</td></tr><tr><td><code>hostside-runner --check-config</code></td><td>root</td><td><code>hostside-runner: /etc/hostside/runner.toml is valid</code>, then a line per thing it found (<code>listen.uid: hostside is uid …</code>, each file, the state filesystem's free bytes, any <code>warning:</code>)</td></tr><tr><td><code>hostside-gateway --check-config /etc/hostside-gateway/config.toml</code></td><td><code>hostside-gateway</code> (<code>sudo -u hostside-gateway …</code>)</td><td><code>ok: N capabilities, N upstreams, N host callers</code></td></tr><tr><td><code>hostside-check</code></td><td>root (<code>sudo hostside-check</code>)</td><td><code>ok:</code> per file, then <code>hostside-check: no errors, no warnings</code>: the three files against each other, after each one's own rules</td></tr></tbody></table></div>
@@ -113,7 +115,7 @@ Deploy this version's broker, runner and proxy together before enabling it
 recorded off and lost). Read individual rows with <code>hostsided audit --kind connection</code>; the session row flags loss and capping. Rows share audit
 retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111">SPEC.md</a> defines fields and limitations.</p>
 <h2 id="1-one-client-that-only-runs-commands">1. One client that only runs commands</h2>
-<p>A client gets sandboxes with no network (<code>deny-all</code>, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.</p>
+<p>A client gets sandboxes with no network (<code>deny-all</code>, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed. (For a tool you run as yourself, <a href="#8-a-trusted-client-your-own-tool-on-your-own-machine">setup 8</a> is shorter.)</p>
 <p><code>config.toml</code>:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[budgets.assistant]</span>
 <span class="hl-key">max_vcpus</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
@@ -153,6 +155,11 @@ retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111
 <span class="hl-key">disks_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">113816633344</span>     <span class="hl-comment"># (4 x 24576 + 10240) MiB</span>
 </code></pre>
 <p><code>hostside-runner.service</code>: <code>MemoryMax=</code> must hold <code>mem_budget_mib</code> plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (<code>MemoryMax=9G</code> is 9216).</p>
+<p>A client that saves the result as an environment (<code>hostside environment build</code>, <a href="recipes.html">recipes.md</a>) needs two more lines, because without them it may hold none:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">persistent_allowed</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
+<span class="hl-key">environments_max</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+</code></pre>
+<p>Left out, <code>environments_max</code> is 0, and the first <code>PUT</code> of a new environment name is refused <code>broker_quota</code>: <code>assistant holds 0 environments, its environments_max (0); replace or delete one</code>. It needs <code>persistent_allowed</code>, since an environment is made from a kept sandbox; the broker's check refuses <code>environments_max</code> above 0 without it. (A trusted client, <a href="#8-a-trusted-client-your-own-tool-on-your-own-machine">setup 8</a>, is not counted.)</p>
 <p><strong>Check it:</strong> the broker's and the runner's checks; the runner's says <code>warning:</code> when the state filesystem is smaller than <code>disks_max_bytes</code> and <code>state_reserve_bytes</code> together. <strong>Runnable:</strong> walkthrough 6 (<code>scripts/walkthroughs/06_rust_build_in_a_window.py</code>).</p>
 <h2 id="3-push-a-branch-to-one-repository-and-open-a-pull-request">3. Push a branch to one repository and open a pull request</h2>
 <p>A sandbox clones one repository, pushes branches under <code>bot/</code> and opens pull requests from them, with no credential in the guest.</p>
@@ -317,6 +324,30 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 </code></pre>
 <p>The uid is the operator's or a warden account's, never a client's (the broker refuses a client's uid unless <code>share_client_uid = true</code> is in <code>[control]</code>, for a machine where every listener runs as one uid), and the path is no client's. A stop deletes a non-persistent sandbox, as any stop does, and only a kept one can be held. To cut a running sandbox's network and keep it, use <code>revoke</code>: the guest stays up on <code>deny-all</code>, unless the runner refuses the change, and then it is stopped (a non-persistent one is deleted). With <code>stop_holds</code> (the default; <code>false</code> turns it off), a stop of a kept sandbox holds it: the client's resume and delete are refused with <code>broker_held</code> until <code>hostsided control release &lt;sandbox&gt;</code>, and the sweep does not delete it. <code>hostsided control ls|revoke &lt;sandbox&gt;|stop &lt;sandbox&gt;|release &lt;sandbox&gt;|unprotect &lt;sandbox&gt;</code> (the last lifts a client's protection of a template, so the client can resume and delete it again), run as that uid, finds the socket in the config (or <code>--socket PATH</code>).</p>
 <p><strong>Check it:</strong> the broker's check prints a <code>control: /run/hostside/control/api.sock</code> line.</p>
+<h2 id="8-a-trusted-client-your-own-tool-on-your-own-machine">8. A trusted client: your own tool on your own machine</h2>
+<p>A tool you run as yourself, such as an editor plugin, a script or a harness of your own, holds everything you hold; there is nothing in it to size down. Mark it <code>trusted</code> and write only who it is. It is not for a client that takes instructions from strangers (a chat bot, a reviewer of other people's code): you would not give that one everything it holds, so it is setup 6, with its limits written.</p>
+<p><code>config.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[clients.dev]</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"dev"</span> <span class="hl-punct">}</span>
+<span class="hl-key">trusted</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
+
+<span class="hl-section">[clients.dev.grants."model.messages"]</span>
+</code></pre>
+<ul>
+<li><code>listen</code> with a uid and no <code>path</code>: the socket is <code>/run/hostside/dev/api.sock</code>, the client's name in the path. Its directory is a tmpfiles line as in setup 1; <code>sudo hostside-check --tmpfiles</code> prints it.</li>
+<li><code>trusted = true</code>: the key is <code>true</code> or <code>false</code>, and absent is <code>false</code>. A broker from before the key refuses a config that has it: the line goes in with the new broker, and comes out before a rollback to an older one.</li>
+<li>The grant is the third line only if the client calls a capability (the capability and the runner's <code>cap_service_uid</code> are setup 4's). Which capabilities a client may use stays written: a grant spends someone's key. A client with no budget shares no cap with another.</li>
+</ul>
+<p><strong>A limit left out is the host's, or none.</strong> The runner's <code>[limits]</code> are the only cap on a size: <code>vcpus_max</code>, <code>mem_mib_max</code>, <code>disk_mib_max</code> and <code>max_lifetime_secs</code> (deploy/ has 2 vCPUs, 1536 MiB, 16384 MiB and 8 days), so size them to the machine first. A create that asks for nothing still gets 1 vCPU, 512 MiB, a 2048 MiB disk and 5 minutes. A size over the runner's is refused <code>broker_bad_request</code> and names the maximum: <code>this host allows at most 1536 MiB of guest memory (the runner's mem_mib_max)</code>. Not counted at all: kept sandboxes, protected ones, environments, workspaces and the length of one extend; the runner's <code>disks_max_bytes</code> and <code>state_reserve_bytes</code> bound the disks. A grant's <code>per_day</code> is the one the capability's ceiling or the grant's <code>limits</code> writes, and none when neither does.</p>
+<p><strong>What it may do that another client may not.</strong></p>
+<ul>
+<li>Name hosts of its own: <code>hostside new --allow api.example.com</code> (a host name or <code>*.</code> and one, not an address), or an <code>allow</code> list in the create or a profile change. This holds only while the client's config writes no <code>profiles</code>; with <code>profiles</code> written the client gets those and nothing of its own, and <code>hostside status</code> says <code>own hosts  no (profiles written)</code>. Without <code>trusted</code>: <code>only a trusted client may name its own hosts (allow); a profile from the operator that allows them would do</code>.</li>
+<li>Use every profile the config defines but an <code>allow-all</code> one, and change a sandbox's network or grants while it runs, unjudged: with <code>widen</code> left out it has no rule.</li>
+<li>Keep sandboxes (<code>persistent_allowed</code> is <code>true</code> unless written <code>false</code>, which keeps nothing), and keep environments (setup 2).</li>
+<li>Send a secret shape in a command: it is recorded in the audit, not refused. <code>secret_env_allow</code> is refused beside <code>trusted</code>.</li>
+</ul>
+<p><strong>What it still cannot do.</strong> Widen a sandbox the operator revoked; narrow past a grant's scope in the config; use a grant the config does not give it (<code>capability grant "x" is not configured for this client</code>, <code>broker_widen</code>). <strong>A limit written beside <code>trusted</code> still holds</strong>, <code>widen</code> included: that is how you keep a harness's sandboxes narrow.</p>
+<p><strong>Check it:</strong> the broker's check; with the client in it, it prints a line <code>client dev: trusted: vcpus the runner's vcpus_max, mem the runner's mem_mib_max, …, own hosts yes, widen not judged, …</code> that says where each limit comes from. The runner's check holds the sizes.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./walkthroughs.html"><span>Previous</span><strong>← Walkthroughs</strong></a>
         <a class="next" href="./remote.html"><span>Next</span><strong>From another machine →</strong></a>
@@ -337,6 +368,7 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 <li class="toc-2"><a href="#5-an-mcp-server-or-a-home-made-tool-as-a-capability">5. An MCP server, or a home-made tool, as a capability</a></li>
 <li class="toc-2"><a href="#6-a-second-client-with-different-limits">6. A second client with different limits</a></li>
 <li class="toc-2"><a href="#7-the-operators-control-socket">7. The operator's control socket</a></li>
+<li class="toc-2"><a href="#8-a-trusted-client-your-own-tool-on-your-own-machine">8. A trusted client: your own tool on your own machine</a></li>
 </ul>
 </aside>
 </div>

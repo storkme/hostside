@@ -387,13 +387,13 @@ pub fn document(cmd: &mut Command) -> Value {
     cmd.build();
     let mut top = Map::new();
     put(&mut top, "name", json!(cmd.get_name()));
-    put(&mut top, "version", json!(cmd.get_version().unwrap_or_default()));
+    put(&mut top, "version", json!(hostside_client::build_stamp::VERSION));
     put(&mut top, "about", json!(text(cmd.get_about())));
     put(
         &mut top,
         "socket",
         json!({
-            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", "/run/hostside/$USER/api.sock, if it exists", "/run/sandbox-broker/$USER/api.sock, if it exists (compat(HS-36): the old path, with a warning; until the next release)"],
+            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", "/run/hostside/$USER/api.sock, if it exists", "/run/sandbox-broker/$USER/api.sock, if it exists (compat(HS-36): the old path, with a warning; read through 0.2.x and removed in 0.3.0)"],
             "default_path": "/run/hostside/$USER/api.sock",
             "with_none": "one line on stderr saying which to set, exit 1 (an attached run, logs and shell: 255, as for any failure of theirs)",
         }),

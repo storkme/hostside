@@ -2016,7 +2016,7 @@ async fn stream(
 ) -> Result<Response, BrokerError> {
     let Some(token) = wanted_stream_token(headers) else {
         return Err(BrokerError::bad(
-            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is accepted until the next release)",
+            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is accepted through 0.2.x and removed in 0.3.0)",
         ));
     };
     if headers.contains_key(header::TRANSFER_ENCODING) {
@@ -4160,6 +4160,10 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     // The client's profiles that allow every host (BTreeMap keys: sorted). `deny-all` is none.
     let allow_all: Vec<&String> = a.profiles.keys().filter(|n| a.profile(n) == Some(Profile::AllowAll)).collect();
     let mut answer = json!({
+        // What the host runs, the broker's own: its version and, if the build was stamped, the
+        // commit it was built from (null if not). Both keys are always there, for every client.
+        "version": crate::build_stamp::VERSION,
+        "commit": crate::build_stamp::commit(),
         "client": client,
         // The stable key keeps its name; a client with no budget has none.
         // `budget` is the config's word (2026-12-06), beside it, the same value.

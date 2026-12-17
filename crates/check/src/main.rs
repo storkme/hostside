@@ -28,7 +28,8 @@ use hostside_gateway::config::Config as GatewayConfig;
 use hostside_runner::config::{access_error, Config as RunnerConfig, OffHost};
 use hostsided::config::Config as BrokerConfig;
 
-const USAGE: &str = "usage: hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
+const USAGE: &str = "usage: hostside-check --version
+       hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
        hostside-check --off-host [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-conf-dir DIR]
        hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]";
 
@@ -115,6 +116,12 @@ or is not TOML, or for a wrong argument. --runner, --gateway and --gateway-user 
 with it, as --broker-user is without it.
 
   --broker-user NAME   the broker's user, hostside by default: the owner on each line
+
+  hostside-check --version
+
+Says `hostside-check <version>`, with ` (<commit>)` after the version when this build was stamped
+with its commit, and nothing else: no file is read and no root is needed. `-V` is the same. It is
+taken as the only argument: beside another it is an unknown argument (exit 2).
 ";
 
 fn main() {
@@ -164,6 +171,13 @@ impl Flag {
 
 fn run(args: Vec<String>) -> i32 {
     // Each flag's value, in `Flag`'s order: three paths, the two users and the fragments' directory.
+    // `--version` is taken as the sole argument only: beside another it is an unknown argument.
+    if let [flag] = args.as_slice() {
+        if hostside_check::build_stamp::is_version_flag(flag) {
+            println!("{}", hostside_check::build_stamp::version_line("hostside-check"));
+            return 0;
+        }
+    }
     let mut values: [Option<String>; 6] = [None, None, None, None, None, None];
     let mut tmpfiles = false;
     let mut off_host = false;

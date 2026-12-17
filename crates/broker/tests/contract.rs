@@ -78,6 +78,24 @@ fn pin(v: &mut Value) {
     }
 }
 
+/// The broker's own build, in a status answer, is checked and then recorded as a placeholder: the
+/// version is whatever the workspace is at (a release's bump is not an edit of every file), and the
+/// commit is whatever stamped the build, if anything stamped it, so a file written by one machine
+/// holds for another. Both keys must be there.
+fn pin_build(body: &mut Value) {
+    let keys = body.as_object().expect("the status answer is an object");
+    assert!(keys.contains_key("version") && keys.contains_key("commit"), "both keys are always there: {body}");
+    assert!(body["version"].is_string(), "{body}");
+    assert_eq!(body["version"], json!(env!("CARGO_PKG_VERSION")), "{body}");
+    let commit = &body["commit"];
+    assert!(
+        commit.is_null() || commit.as_str().is_some_and(|c| (7..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+        "{body}"
+    );
+    body["version"] = json!("<the broker's version>");
+    body["commit"] = Value::Null;
+}
+
 /// What a request's secret-shaped string is recorded as (the module's doc).
 const SECRET_SENT: &str = "<a made-up value with a secret's shape: sent, not recorded>";
 
@@ -151,6 +169,9 @@ impl<'h> Rec<'h> {
             }
         }
         pin(&mut res);
+        if path == "/v1/status" {
+            pin_build(&mut res["body_json"]);
+        }
         self.steps.push(json!({"request": rq, "response": res}));
         resp
     }

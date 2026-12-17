@@ -18,6 +18,9 @@
 //! (`plan`, `gitpkt`). For these the gateway enforces the grant's scope
 //! itself (`scope`).
 
+/// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
+#[path = "../../build_stamp.rs"]
+pub mod build_stamp;
 pub mod backend;
 pub mod compat_hs36;
 pub mod body;

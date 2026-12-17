@@ -6,15 +6,26 @@ Internal changes, fixes that change no interface, and docs are not listed:
 the commit history has those.
 
 hostside is alpha and its interfaces still change. A change marked
-**Breaking:** says what to do instead. There are no version numbers yet, so
-rows are dated. The list starts on 2026-12-08, the day after the source went
-public. [CONTRIBUTING.md](CONTRIBUTING.md), *The changelog*, says how rows
+**Breaking:** says what to do instead. Versions are `0.MINOR.PATCH` while the
+project is alpha: a minor release may break things, and each break is a row
+marked **Breaking:**; a patch release only fixes. A release is a tag `vX.Y.Z`,
+and a row belongs to the first release dated on or after the row's date.
+Rows are dated, and the list starts on 2026-12-08, the day after the source
+went public. [CONTRIBUTING.md](CONTRIBUTING.md), *The changelog*, says how rows
 are added.
+
+## Releases
+
+| version | date | commit |
+|---|---|---|
+
+No release has been tagged yet. The first will be 0.2.0.
 
 ## HTTP API
 
 | date | change |
 |---|---|
+| 2026-12-17 | `GET /v1/status` gains `version` and `commit`: the broker's own version (always a string) and the short git commit it was built from, or `null` when the build was not stamped with one. Both keys are in every client's answer. A broker from before this sends neither. ([SPEC.md](SPEC.md), `/v1/status`) |
 | 2026-12-17 | `GET …/commands/{id}/logs` and `GET …/commands/daemon/logs` take `?follow=false`: what the command has written now, then the stream ends. A command that has ended ends it with its exit line as ever; one that still runs ends it with a new last line, `{"running": true}`, without waiting for the command. `follow=true` or no key is the follow as before; any other value is `broker_bad_request`. ([SPEC.md](SPEC.md), *Commands*) |
 | 2026-12-17 | `POST /v1/sandboxes/{name}/resume` takes optional `timeout_ms`, the new session's length, judged as a create's is (the same type check and clamp to the client's `timeout_max_ms`; for a trusted client with no cap, refused past the broker's ceiling and by the runner past its `max_lifetime_secs`). It becomes the sandbox's stored `timeout_ms`, which later resumes that name none use; a resume of a sandbox that is already running refuses it (`broker_not_running`). The sandbox object gains `timeout_ms`, the stored value. The CLI's `resume` (and `start`) take `--timeout DURATION`. ([SPEC.md](SPEC.md), *Resume*) |
 | 2026-12-17 | `timed_out` is always on an ended command: on the exit line of a `run` stream and of `GET …/commands/{id}/logs`, and on the command object (`GET …/commands`, `GET …/commands/{id}`), `true` or `false`; it was there only when true. A running command's object still has none. The same key is on the daemon log's exit line, on the answer to a detached command that could not be started, and on every `done` notice of action `cmd_finished`. ([SPEC.md](SPEC.md), *Commands*, *Notices*) |
@@ -91,6 +102,7 @@ are added.
 
 | date | change |
 |---|---|
+| 2026-12-17 | `--version` (and `-V`) on every program, `hostside`, `hostsided`, `hostside-runner`, `hostside-gateway`, `hostside-check`, `hostside-proxy` and `hostside-gateway-front`, prints `<program> <version>`, with ` (<commit>)` after the version when the build was stamped with `HOSTSIDE_BUILD_COMMIT`, and does nothing else. `hostside status` has a first line `host`, the broker's version and commit (`hostside 0.1.0 (7d36640)`), and none when the broker is from before it. The warnings about old names (a config path or key, a socket path, an upgrade token, a user or metric name) now say the old name is read through 0.2.x and removed in 0.3.0. ([docs/cli.md](docs/cli.md), [docs/install.md](docs/install.md)) |
 | 2026-12-17 | `hostside notices` lists the client's unacked notices, oldest first, one line each (`--json`: the API's `{"notices": [...]}`; none: nothing on stdout, exit 0); `--wait DURATION` is the API's long-poll (at most 2m: a larger value is a usage error); `hostside notices ack ID...` acks them (`POST /v1/notices/{id}/ack`). Listing never acks. ([SPEC.md](SPEC.md), *Notices*) |
 | 2026-12-17 | `hostside logs BOX ID --no-follow` prints what the command has written and exits without waiting for it: 0 for a command that is still running (with `--json`, a last line `{"running": true}`), the command's own status for one that has ended; works with `--tail`. See the HTTP API row of the same date. |
 | 2026-12-17 | `hostside resume BOX --timeout DURATION` (and `start`): the new session's length, as `new --timeout`; the sandbox keeps it for later resumes. See the HTTP API row of the same date. |

@@ -117,6 +117,13 @@ pull request, dated, at the top of its table. Mark a change
 that makes an existing client, config or script stop working, or behave
 differently, as **Breaking:** and say what to do instead.
 
+Versions are `0.MINOR.PATCH` while hostside is alpha: a minor release may
+break things, and each break is a **Breaking:** row; a patch release only
+fixes. A release is a tag `vX.Y.Z`; the changelog's *Releases* table names
+each one with its date and commit, and a row belongs to the first release
+dated on or after the row's date. Cutting a release adds its table row; no
+change adds a row for the release it will be in.
+
 hostside.dev's Changes page shows the changelog and, below it, every merge.
 The Pages workflow fills that list in from the public repository's history
 when it publishes, and gives each changelog row the merge that last changed

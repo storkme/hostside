@@ -24,7 +24,7 @@ may move, budgets, cleanup, and telling clients about their sandboxes.
 A **client** is one identity the broker is configured with: a Unix socket of
 its own, and the caps, profiles and grants that go with it
 (`[clients.<name>]`). Until December 2026 it was called an *agent*, and the
-config's `[agents.<name>]` is still read for one release. *Agent* now means the
+config's `[agents.<name>]` is still read through 0.2.x and removed in 0.3.0. *Agent* now means the
 program in the guest (`hostside-agent`, PID 1 of every guest) and, in a few
 sentences, the AI agent that a client's tooling runs.
 
@@ -786,6 +786,8 @@ the key has neither key and every key below, as before.
 
 ```json
 {
+  "version": "0.1.0",
+  "commit": "7d36640",
   "client": "assistant",
   "cap_group": "assistant",
   "budget": "assistant",
@@ -847,6 +849,12 @@ the key has neither key and every key below, as before.
 }
 ```
 
+- `version` and `commit` are the broker's own, what the host runs, and are in every
+  client's answer. `version` is the broker's version, always a string. `commit` is the
+  short git commit the broker was built from, 7 to 40 lowercase hex digits, when the build was
+  stamped with it (`HOSTSIDE_BUILD_COMMIT`, docs/install.md); it is `null` for a build that was
+  not. A broker from before these keys sends neither, and a client then has no host version
+  to show. They are the broker's, not the client program's: `hostside --version` says that.
 - `usage.cpu_ms` is this client's usage this UTC month, and `group_*` is its
   budget's (`cap_group` names it: the client's `budget`, or `null` when it
   has none, since 2026-12-06, and it then shares no cap with any other
@@ -1699,7 +1707,7 @@ client may send it, trusted or not: lowering is free.
 ## Stream
 
 `POST /v1/sandboxes/{name}/stream` requires an HTTP/1.1 upgrade with
-`Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted until the next release, and the 101 answers with the token the request sent), no request body, and exactly one query target:
+`Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted through 0.2.x and removed in 0.3.0, and the 101 answers with the token the request sent), no request body, and exactly one query target:
 `unix=/run/...` or `/work/...`, or `port=1..65535`. The broker refuses `/run/hostside`,
 `/work/.sb`, port 1080 and port 2500, and the agent refuses invalid or reserved
 targets. It routes through the guest agent to the target; it does not reach

@@ -25,7 +25,7 @@ pub struct Global {
         display_order = 90,
         help = "the broker's socket, $HOSTSIDE_SOCK or /run/hostside/$USER/api.sock",
         long_help = "Where the broker listens for you. The first of these is used: this, \
-                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (if it exists), else the old /run/sandbox-broker/$USER/api.sock with a warning (until the next release). With \
+                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (if it exists), else the old /run/sandbox-broker/$USER/api.sock with a warning (read through 0.2.x and removed in 0.3.0). With \
                      none, hostside says which to set and exits 1 (an attached run, logs and \
                      shell: 255, as for any failure of theirs)."
     )]
@@ -44,11 +44,18 @@ pub struct Global {
     pub json: bool,
 }
 
+/// What `--version` says after the program's name: the version, and ` (<commit>)` when this
+/// build was stamped with its commit (`crates/build_stamp.rs`).
+fn version_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| hostside_client::build_stamp::describe(hostside_client::build_stamp::VERSION, hostside_client::build_stamp::commit()))
+}
+
 /// The whole command line.
 #[derive(Parser, Debug, PartialEq)]
 #[command(
     name = "hostside",
-    version,
+    version = version_text(),
     disable_help_flag = true,
     about = "A client for hostsided's /v1 API, on your own Unix socket",
     after_help = "`hostside CMD --eli5` explains a command in plain words; `hostside schema` \

@@ -22,12 +22,42 @@
 # base branch and the merge base are there. Run locally, it uses your
 # origin/main as last fetched.
 #
+# It also reads the changelog's "## Releases" table, whatever the branch
+# changes: its header must be `| version | date | commit |`, and each row an X.Y.Z
+# version, a YYYY-MM-DD date and a commit of 7 to 40 lowercase hex digits. The
+# file is CHANGELOG.md, or the one CHANGELOG_FILE names (the check's own test).
+#
 # Exit 0 when the branch passes or there is nothing to check; 1 when it
-# changes an interface with neither a changelog row nor the trailer; 2 when
-# it cannot find the base.
+# changes an interface with neither a changelog row nor the trailer, or the
+# releases table is malformed; 2 when it cannot find the base.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
+
+# The releases table: a `## Releases` section with a header, a separator, then rows of
+# `| X.Y.Z | YYYY-MM-DD | <hex> |`. Every line of the section that has a `|` in it is a table line;
+# prose without one is allowed.
+changelog_file="${CHANGELOG_FILE:-CHANGELOG.md}"
+[ -r "$changelog_file" ] || { echo "changelog_check: cannot read $changelog_file" >&2; exit 1; }
+releases_problems=$(awk '
+  /^## / { in_section = ($0 == "## Releases"); if (in_section) found = 1; next }
+  in_section && /\|/ {
+    n++
+    if (n == 1 && $0 != "| version | date | commit |") print "line " NR ": the header is not `| version | date | commit |`: " $0
+    else if (n == 2 && $0 !~ /^\|-+\|-+\|-+\|$/) print "line " NR ": the separator is not `|---|---|---|`: " $0
+    else if (n > 2 && $0 !~ /^\| [0-9]+\.[0-9]+\.[0-9]+ \| [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] \| [0-9a-f]{7,40} \|$/) print "line " NR ": not `| X.Y.Z | YYYY-MM-DD | <7 to 40 hex> |`: " $0
+  }
+  END {
+    if (!found) print "there is no `## Releases` section"
+    else if (n < 1) print "the Releases section has no table header"
+    else if (n < 2) print "the Releases table has no separator line"
+  }
+' "$changelog_file") || { echo "changelog_check: could not read $changelog_file" >&2; exit 1; }
+if [ -n "$releases_problems" ]; then
+  echo "changelog_check: the Releases table is malformed:" >&2
+  printf '  %s\n' "$releases_problems" >&2
+  exit 1
+fi
 
 # The files that define an interface. A path ending in / covers everything
 # under it.

@@ -698,6 +698,7 @@
           "workspaces_max": 9
         },
         "client": "chatbot-a",
+        "commit": null,
         "default_grant_set": null,
         "grant_sets": {},
         "grants": [],
@@ -720,6 +721,7 @@
           "protected": 0,
           "workspaces": 0
         },
+        "version": "<the broker's version>",
         "waiting": []
       },
       "content_type": "application/json",

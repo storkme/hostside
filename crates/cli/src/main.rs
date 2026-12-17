@@ -57,7 +57,7 @@ fn pick_socket(user: Option<&str>, exists: impl Fn(&std::path::Path) -> bool) ->
     if exists(&new) {
         Ok((new, None))
     } else if exists(&old) {
-        let w = format!("using the old socket path {}; the broker listens at {} now, and the old path works until the next release", old.display(), new.display());
+        let w = format!("using the old socket path {}; the broker listens at {} now, and the old path is read through 0.2.x and removed in 0.3.0", old.display(), new.display());
         Ok((old, Some(w)))
     } else {
         Err(format!("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK ({} is not there, nor is {})", new.display(), old.display()))

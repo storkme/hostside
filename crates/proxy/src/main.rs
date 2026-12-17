@@ -51,6 +51,14 @@ async fn main() {
 }
 
 async fn run() -> i32 {
+    // `--version` alone: the line on stdout and nothing else; no log, no uid check, no fd 3.
+    let mut argv = std::env::args_os().skip(1);
+    if let (Some(arg), None) = (argv.next(), argv.next()) {
+        if arg.to_str().is_some_and(hostside_proxy::build_stamp::is_version_flag) {
+            println!("{}", hostside_proxy::build_stamp::version_line("hostside-proxy"));
+            return 0;
+        }
+    }
     // The log: words and counts on stderr, nothing else.
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)

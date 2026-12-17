@@ -2327,6 +2327,24 @@ async fn status_lists_each_clients_allow_all_profiles_sorted() {
     assert_eq!(other["allow_all_profiles"], json!([]));
 }
 
+/// The broker's own version and commit are in every client's answer: `version` always, `commit`
+/// null for a build that was not stamped (the build every test runs in) and a short hex id when
+/// it was.
+#[tokio::test]
+async fn status_says_which_version_and_commit_the_host_runs() {
+    let h = start().await;
+    for client in ["assistant", "chatbot-b"] {
+        let s = h.call(client, "GET", "/v1/status", None).await.json();
+        let o = s.as_object().unwrap();
+        assert_eq!(o["version"], json!(env!("CARGO_PKG_VERSION")), "{client}");
+        assert!(o.contains_key("commit"), "{client}: both keys are always there");
+        match option_env!("HOSTSIDE_BUILD_COMMIT").filter(|c| (7..=40).contains(&c.len()) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+            None => assert_eq!(o["commit"], Value::Null, "{client}"),
+            Some(c) => assert_eq!(o["commit"], json!(c), "{client}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn status_has_the_stable_keys() {
     let h = start().await;
@@ -2350,6 +2368,7 @@ async fn status_has_the_stable_keys() {
             "cap_group",
             "caps",
             "client",
+            "commit",
             "default_grant_set",
             "grant_sets",
             "grants",
@@ -2357,6 +2376,7 @@ async fn status_has_the_stable_keys() {
             "profiles",
             "sandboxes",
             "usage",
+            "version",
             "waiting"
         ]
     );

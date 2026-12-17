@@ -505,6 +505,12 @@ pub fn command(c: &Value) -> String {
 pub fn status(v: &Value) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
+    // What the host runs: the broker's version and commit. A broker from before it sent them
+    // sends neither key, and then there is no line.
+    if let Some(version) = v.get("version").and_then(Value::as_str) {
+        let commit = v.get("commit").and_then(Value::as_str);
+        add("host", format!("hostside {}", hostside_client::build_stamp::describe(version, commit)));
+    }
     // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
     add("client", client_of(v).into());
     add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
@@ -876,6 +882,23 @@ mod tests {
         let t = sandboxes(&json!({"sandboxes": [kept.clone()]}));
         let cell = t.lines().nth(1).unwrap();
         assert!(cell.contains(&when(soon)), "{t}");
+    }
+
+    #[test]
+    fn status_names_the_host_it_talks_to_when_the_broker_says_so() {
+        let st = |extra: Value| {
+            let mut v = json!({"client": "dev", "profiles": [], "usage": {}, "caps": {}});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            status(&v)
+        };
+        let first = |t: String| t.lines().next().unwrap().to_string();
+        assert_eq!(first(st(json!({"version": "0.1.0", "commit": "7d36640"}))), "host              hostside 0.1.0 (7d36640)");
+        assert_eq!(first(st(json!({"version": "0.1.0", "commit": null}))), "host              hostside 0.1.0");
+        assert_eq!(first(st(json!({"version": "0.1.0"}))), "host              hostside 0.1.0");
+        assert_eq!(first(st(json!({"version": "0.1.0", "commit": "not-a-commit"}))), "host              hostside 0.1.0");
+        // A broker from before the keys: no `host` line, and the first line is the client's.
+        assert!(first(st(json!({}))).starts_with("client"));
+        assert!(st(json!({})).lines().all(|l| !l.starts_with("host ")));
     }
 
     #[test]

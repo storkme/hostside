@@ -15,8 +15,14 @@ use hostside_runner::runtime::Runtime;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (default_path, old_default) = hostside_runner::compat_hs36::default_config();
-    let mut path = PathBuf::from(default_path);
+    // `--version` is taken as the sole argument only, and answered before anything is looked for.
+    if let [flag] = args.as_slice() {
+        if hostside_runner::build_stamp::is_version_flag(flag) {
+            println!("{}", hostside_runner::build_stamp::version_line("hostside-runner"));
+            return;
+        }
+    }
+    let mut given: Option<PathBuf> = None;
     let mut check = false;
     let mut i = 0;
     while i < args.len() {
@@ -25,23 +31,26 @@ fn main() {
                 check = true;
                 if let Some(p) = args.get(i + 1) {
                     if !p.starts_with("--") {
-                        path = PathBuf::from(p);
+                        given = Some(PathBuf::from(p));
                         i += 1;
                     }
                 }
             }
             "--config" => {
-                path = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage("--config needs a path")));
+                given = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage("--config needs a path"))));
                 i += 1;
             }
             "--help" | "-h" => {
-                println!("hostside-runner: the runner of hostsided (docs/runner.md)\n  hostside-runner [--config PATH]        the service, as root\n  hostside-runner --check-config [PATH]  validate and start nothing");
+                println!("hostside-runner: the runner of hostsided (docs/runner.md)\n  hostside-runner [--config PATH]        the service, as root\n  hostside-runner --check-config [PATH]  validate and start nothing\n  hostside-runner --version              say the version and the commit, and nothing else (alone)");
                 return;
             }
             other => usage(&format!("unknown argument {other:?}")),
         }
         i += 1;
     }
+    // The default path is looked for only once the arguments are accepted.
+    let (default_path, old_default) = hostside_runner::compat_hs36::default_config();
+    let path = given.unwrap_or_else(|| PathBuf::from(default_path));
     let (cfg, report) = match Config::load_and_check(&path) {
         Ok(x) => x,
         Err(problems) => {
@@ -85,7 +94,7 @@ fn main() {
 }
 
 fn usage(msg: &str) -> ! {
-    eprintln!("hostside-runner: {msg}\n  hostside-runner [--config PATH] | hostside-runner --check-config [PATH]");
+    eprintln!("hostside-runner: {msg}\n  hostside-runner [--config PATH] | hostside-runner --check-config [PATH] | hostside-runner --version");
     std::process::exit(2);
 }
 

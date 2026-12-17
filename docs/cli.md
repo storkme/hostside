@@ -98,6 +98,14 @@ line is the one that prints. `hostside help COMMAND` is `hostside COMMAND
 --help`. A `--eli5` that is an option's value (`--task --eli5`) or a word of
 run's or shell's command is not the flag.
 
+`hostside --version` (or `-V`) prints `hostside 0.1.0`, with the commit the
+program was built from after the version when the build has one:
+`hostside 0.1.0 (7d36640)`. Every program of hostside says the same of itself
+with `--version`: `hostsided`, `hostside-runner`, `hostside-gateway`,
+`hostside-check`, `hostside-proxy` and `hostside-gateway-front`. It reads no
+config and needs no root. `hostside status` says the same of the host's
+broker on its first line (below).
+
 `hostside schema` prints one JSON document that describes the whole command
 line for a program: the version, the socket rule, the environment variables,
 the exit codes, the duration and size syntax, the root's own flag (`-V`)
@@ -143,7 +151,10 @@ the line on stderr shows what was given, its first 40 characters, and says
 `hostside ls` lists the names. The BOX of `cp` (`BOX:PATH`) and of
 `new --from` are judged the same way.
 
-**`status`**: your client's profiles, grants and grant sets, caps and usage
+**`status`**: first a `host` line, the version and commit of the broker you
+are talking to (`host  hostside 0.1.0 (7d36640)`; the commit is left out when
+that broker's build has none, and a broker from before the line sends neither
+and prints no `host` line). Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (`deny-all`, `allow-all` and a profile configured with a `mode` only alone:

@@ -40,14 +40,14 @@ pub fn renamed(s: &str) -> Option<String> {
 }
 
 /// One line per string value of the TOML `text` that is an old path or an old user name:
-/// `<path>: <key> is <value>: the name is now <new>; the old one works until the next release`.
+/// `<path>: <key> is <value>: the name is now <new>; the old one is read through 0.2.x and removed in 0.3.0`.
 /// A text that does not parse says nothing (the caller has already parsed it).
 pub fn old_names_in(path: &str, text: &str) -> Vec<String> {
     let Ok(value) = text.parse::<toml::Value>() else { return Vec::new() };
     let mut lines = Vec::new();
     walk(&value, String::new(), &mut |key, s| {
         if let Some(new) = renamed(s) {
-            lines.push(format!("{path}: `{key}` is {s}: the name is now {new}; the old one works until the next release"));
+            lines.push(format!("{path}: `{key}` is {s}: the name is now {new}; the old one is read through 0.2.x and removed in 0.3.0"));
         }
     });
     lines

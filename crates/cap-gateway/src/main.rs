@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use hostside_gateway::config::Config;
 use hostside_gateway::store;
 
-const USAGE: &str = "usage: hostside-gateway --config PATH | --check-config PATH | audit --config PATH [--client A] [--sandbox S] [--hours N] [--limit N]";
+const USAGE: &str = "usage: hostside-gateway --version | hostside-gateway --config PATH | --check-config PATH | audit --config PATH [--client A] [--sandbox S] [--hours N] [--limit N]";
 
 fn main() {
     std::process::exit(run(std::env::args().skip(1).collect()));
@@ -48,6 +48,10 @@ fn load(path: &str) -> Result<Config, i32> {
 fn run(args: Vec<String>) -> i32 {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     match strs.as_slice() {
+        ["--version"] | ["-V"] => {
+            println!("{}", hostside_gateway::build_stamp::version_line("hostside-gateway"));
+            0
+        }
         ["--check-config", path] => match load(path) {
             Ok(cfg) => {
                 for w in &cfg.warnings {

@@ -20,6 +20,9 @@
 //! `Prefix`, `Proxy`, `Counters`, `NameCounters`, `interface_prefixes`); the control
 //! protocol of the binary is in `src/main.rs`.
 
+/// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
+#[path = "../../build_stamp.rs"]
+pub mod build_stamp;
 mod name;
 mod proxy;
 mod record;

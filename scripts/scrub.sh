@@ -100,7 +100,7 @@ trap 'rm -f "$tmp" "$tmp2"' EXIT
 
 # compat(HS-36): SB_SCRUB_NAMES and ~/.config/sandbox-broker/ are the old names of both, read second.
 if [ -z "${HOSTSIDE_SCRUB_NAMES:-}" ] && [ -n "${SB_SCRUB_NAMES:-}" ]; then
-  echo "scrub: warning: SB_SCRUB_NAMES is now HOSTSIDE_SCRUB_NAMES (the old name works until the next release)" >&2
+  echo "scrub: warning: SB_SCRUB_NAMES is now HOSTSIDE_SCRUB_NAMES (the old name is read through 0.2.x and removed in 0.3.0)" >&2
   HOSTSIDE_SCRUB_NAMES=$SB_SCRUB_NAMES
 fi
 names_file=${HOSTSIDE_SCRUB_NAMES:-$HOME/.config/hostside/scrub-names.txt}

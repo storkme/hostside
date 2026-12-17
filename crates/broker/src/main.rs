@@ -6,6 +6,13 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
+    // `--version` alone: the line, and nothing else (no log, no config).
+    if let [flag] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        if hostsided::build_stamp::is_version_flag(flag) {
+            println!("{}", hostsided::build_stamp::version_line("hostsided"));
+            return;
+        }
+    }
     // The log is on stderr, as the runner's is. Under systemd it goes to
     // journald and on to Loki, which keep its bytes as they are: colour only
     // when a person is at a terminal.
@@ -18,7 +25,7 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const USAGE: &str = "usage: hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>|rm-environment <client>/<name> [...]";
+    const USAGE: &str = "usage: hostsided --version | hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>|rm-environment <client>/<name> [...]";
     // The admin commands (SPEC.md, *The audit*): the database read-only,
     // beside a running broker; their output is the terminal's alone.
     match args.first().map(String::as_str) {

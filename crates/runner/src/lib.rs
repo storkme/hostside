@@ -15,6 +15,9 @@
 //! [`launcher`] (what boots a guest: real and fake), [`runtime`] (turns,
 //! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface).
 
+/// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
+#[path = "../../build_stamp.rs"]
+pub mod build_stamp;
 pub mod agent;
 pub mod compat_hs36;
 pub mod api;

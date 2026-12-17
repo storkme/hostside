@@ -16,6 +16,9 @@
 //! and the broker's numbers are read by its own methods. Nothing of theirs
 //! is copied.
 
+/// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
+#[path = "../../build_stamp.rs"]
+pub mod build_stamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 

@@ -1298,7 +1298,7 @@ migrate_apply() {
             if ! user_exists "$old"; then
                 run_cmd useradd "${pfx[@]}" -o -u "$uid" -g "$gid" -M -N -d /nonexistent -s /usr/sbin/nologin -c "compat(HS-36) the old name of ${new}" "$old"
             fi
-            mlog "user and group ${old} are now ${new} (uid ${uid}, gid ${gid} kept); ${old} stays as a second name for them until the next release"
+            mlog "user and group ${old} are now ${new} (uid ${uid}, gid ${gid} kept); ${old} stays as a second name for them through 0.2.x and is removed in 0.3.0"
         fi
     done
     for pair in "${MIG_DIRS[@]}"; do
@@ -1385,7 +1385,7 @@ migrate_finish() {
             run_cmd ln -s "$target" "$dst"
         fi
     done
-    mlog "links for the old names of the paths, the units and the binaries (compat(HS-36)), to go in the next release"
+    mlog "links for the old names of the paths, the units and the binaries (compat(HS-36)), kept through 0.2.x and removed in 0.3.0"
     ensure_dir 0755 root root /etc/tmpfiles.d
     install_upgrade 0644 "${REPO_ROOT}/deploy/hostside-compat.tmpfiles.conf" /etc/tmpfiles.d/hostside-compat.conf
     if [ -n "$ROOT" ]; then
@@ -1499,7 +1499,7 @@ migrate_report() {
         for l in "${MIG_LOG[@]}"; do
             printf '  %s\n' "$l"
         done
-        printf 'Your own files that still name an old path or user (tmpfiles lines, configs) keep working until the next release; --check says which.\n\n'
+        printf 'Your own files that still name an old path or user (tmpfiles lines, configs) keep working through 0.2.x and stop in 0.3.0; --check says which.\n\n'
     fi
 }
 

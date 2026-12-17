@@ -5,6 +5,9 @@
 //! the clients ask of it is kept in its private audit (ADR-0009, `audit`),
 //! read on the host by `hostsided audit` and `ps` (`admin`).
 
+/// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
+#[path = "../../build_stamp.rs"]
+pub mod build_stamp;
 pub mod admin;
 pub mod compat_hs36;
 pub mod agent;

@@ -19,6 +19,9 @@
 //! Logs and counters are transport-level only (`G-9`): never capability names,
 //! request paths, headers, or bodies.
 
+/// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
+#[path = "../../build_stamp.rs"]
+pub mod build_stamp;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;

@@ -251,8 +251,41 @@ impl BrokerError {
             "no such file in the sandbox",
         )
     }
-    pub fn not_running(name: &str, status: &str) -> Self {
-        let msg = format!("{name} is {status}; resume it first");
+    /// A call that needs the guest, on a sandbox that is not running, worded by the row's own
+    /// status. A row the broker has recorded `stopped` is told to resume if it is kept, and
+    /// that it cannot if it is not. A row that is `gone` or `starting` is named so. Any other
+    /// row (`running`: the caller knows from the guest, or the expiry, that the session is over,
+    /// and the sweep has not recorded it) is told only that the session has ended.
+    pub fn not_running(row: &crate::db::Row) -> Self {
+        let name = &row.name;
+        // A row with no guest id, or no runner, has no guest to reach, whatever its status says.
+        if row.vm_id.is_none() || row.runner.is_none() {
+            return Self::no_guest(row);
+        }
+        let msg = match row.status.as_str() {
+            "stopped" if row.persistent => format!("{name} is stopped; resume it first"),
+            "stopped" => format!("{name} is stopped and was not kept: it cannot be resumed"),
+            "gone" => format!("{name} is gone"),
+            "starting" => format!("{name} is starting"),
+            _ => format!("{name}'s session has ended"),
+        };
+        Self::new(StatusCode::CONFLICT, "broker_not_running", msg)
+    }
+    /// A sandbox with no guest to reach (no runner, or no guest id on its row).
+    pub fn no_guest(row: &crate::db::Row) -> Self {
+        Self::new(StatusCode::CONFLICT, "broker_not_running", format!("{} is gone", row.name))
+    }
+    /// A resume that asks for a bigger disk on a sandbox that is not stopped: the disk grows only
+    /// at a resume from stopped. It says nothing of the guest's state, which the row may not
+    /// have caught up with; a row that says `running` is told to stop it first (a stop of
+    /// such a row records the end, whether or not the guest has already ended).
+    pub fn disk_needs_stopped(row: &crate::db::Row) -> Self {
+        let name = &row.name;
+        let msg = if row.status == "running" {
+            format!("{name}: a disk can grow only at a resume from stopped; stop it first")
+        } else {
+            format!("{name}: a disk can grow only at a resume from stopped")
+        };
         Self::new(StatusCode::CONFLICT, "broker_not_running", msg)
     }
     pub fn not_owner(msg: impl Into<String>) -> Self {

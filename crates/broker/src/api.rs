@@ -598,7 +598,7 @@ async fn open_agent(app: &App, row: &Row) -> Result<Agent, BrokerError> {
 fn on_guest(app: &App, e: AgentError, row: &Row, what: &str) -> BrokerError {
     match e {
         AgentError::Runner(RunnerError::Refused { code, .. }) if code == "conflict" => {
-            BrokerError::not_running(&row.name, "stopped")
+            BrokerError::not_running(row)
         }
         AgentError::Runner(r) => app.runner_err(row, r, what),
         e => agent::map_refusal(e, what),
@@ -1531,7 +1531,7 @@ async fn sandbox_op(
             // ended, or is ending, whatever the runner has done about it yet, and an extend does
             // not bring it back. Ask the runner nothing.
             if expires <= now_ms() {
-                return Err(BrokerError::not_running(&row.name, "stopped"));
+                return Err(BrokerError::not_running(&row));
             }
             // Only now the lifetime cap: a session past its end is not running, whatever room it had.
             // At the cap, a guest that has ended or is ending (the sweep has not marked it) is also
@@ -1548,7 +1548,7 @@ async fn sandbox_op(
                             .await
                             .map_err(|re| app.runner_err(&row, re, "a read of the session"))?;
                         if g.state != "running" {
-                            return Err(BrokerError::not_running(&row.name, "stopped"));
+                            return Err(BrokerError::not_running(&row));
                         }
                     }
                     return Err(e);
@@ -1572,7 +1572,7 @@ async fn sandbox_op(
                 // The runner moves only a running guest's deadline (docs/runner.md): a guest that
                 // has ended, or is ending, is not running.
                 Err(RunnerError::Refused { code, .. }) if code == "conflict" => {
-                    return Err(BrokerError::not_running(&row.name, "stopped"))
+                    return Err(BrokerError::not_running(&row))
                 }
                 Err(e) => return Err(app.runner_err(&row, e, "an extend")),
             }
@@ -2897,7 +2897,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         return Err(BrokerError::protected(&row.name));
     }
     match row.status.as_str() {
-        "gone" | "starting" => return Err(BrokerError::not_running(&row.name, &row.status)),
+        "gone" | "starting" => return Err(BrokerError::not_running(&row)),
         "stopped" if !row.persistent => {
             return Err(BrokerError::refused(
                 "a non-persistent sandbox has nothing to resume",
@@ -2905,7 +2905,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         }
         _ => {}
     }
-    let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::not_running(&row.name, "gone"))?;
+    let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::no_guest(&row))?;
     let runner = app.runner_of(&row)?;
     let a = app.client(&row.client);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
@@ -2924,7 +2924,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         return Err(BrokerError::new(
             StatusCode::CONFLICT,
             "broker_not_running",
-            format!("{} is running: its session's length is given when a resume boots it, so a timeout_ms goes with a resume of a stopped sandbox", row.name),
+            format!("{}: a session's length is given when a resume boots it, so a timeout_ms goes with a resume of a stopped sandbox", row.name),
         ));
     }
     // Both names of the size: one field, so one of them.
@@ -2979,7 +2979,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                 return Err(BrokerError::bad(format!("{k} can only grow")));
             }
             if row.status != "stopped" {
-                return Err(BrokerError::not_running(&row.name, "running"));
+                return Err(BrokerError::disk_needs_stopped(&row));
             }
             Some(mb)
         }
@@ -3260,7 +3260,7 @@ async fn locked(ctx: &Ctx, row: &Row) -> Result<(OwnedMutexGuard<()>, Row), Brok
 fn session(row: &Row) -> Result<String, BrokerError> {
     match (row.status.as_str(), row.session_id.as_deref(), row.vm_id.as_deref()) {
         ("running", Some(sid), Some(_)) => Ok(sid.to_string()),
-        (st, _, _) => Err(BrokerError::not_running(&row.name, st)),
+        (_, _, _) => Err(BrokerError::not_running(row)),
     }
 }
 
@@ -3278,7 +3278,7 @@ async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
         .await
         .map_err(|e| app.runner_err(row, e, "a read of the session"))?;
     if g.state != "running" {
-        return Err(BrokerError::not_running(&row.name, "stopped"));
+        return Err(BrokerError::not_running(row));
     }
     app.db().conn.execute(
         "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
@@ -4150,8 +4150,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         )
     };
     let live = live_map(app.as_ref(), &rows).await;
-    let mut profiles = vec!["deny-all".to_string()];
-    profiles.extend(a.profiles.keys().cloned());
+    let profiles = a.profile_names();
     // `None` for a trusted client that wrote no `widen`: no rule judges it, so none is shown.
     let rule = a.widen_rule().map(|w| match w {
         crate::config::Widen::TightenOnly => "tighten-only",

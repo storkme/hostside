@@ -795,6 +795,14 @@ impl ClientCfg {
         self.profiles.get(name).map(|p| p.profile.clone())
     }
 
+    /// The profiles this client may name, in the order `GET /v1/status` lists them: `deny-all`
+    /// first, then the client's own, sorted.
+    pub fn profile_names(&self) -> Vec<String> {
+        let mut names = vec!["deny-all".to_string()];
+        names.extend(self.profiles.keys().cloned());
+        names
+    }
+
     /// How long a sandbox on profile `name` may keep the network open, if the
     /// profile sets its own; `None` means the sweep's `network_open_secs`.
     pub fn open_secs(&self, name: &str) -> Option<i64> {

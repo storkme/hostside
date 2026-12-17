@@ -277,7 +277,7 @@ impl App {
     /// calls included.
     pub(crate) fn runner_of(&self, row: &Row) -> Result<&runner::Runner, BrokerError> {
         let name = row.runner.as_deref().ok_or_else(|| {
-            BrokerError::not_running(&row.name, "gone")
+            BrokerError::no_guest(row)
         })?;
         self.runners.get(name).ok_or_else(|| {
             error!(sandbox = %row.name, runner = %name, "a sandbox's runner is not in the config; its guest cannot be reached");

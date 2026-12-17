@@ -213,7 +213,10 @@ async fn a_create_refuses_a_list_by_its_checks_in_order() {
     assert_eq!(refused(&r), bad("profiles names \"github\" twice"));
     // An unknown name: the first in the order given.
     let r = create(&h, "chatbot-a", json!({"profiles": ["github", "nope", "also-nope"]})).await;
-    assert_eq!(refused(&r), (400, "broker_unknown_profile".into(), "no profile \"nope\" for this client".into()));
+    assert_eq!(
+        refused(&r),
+        (400, "broker_unknown_profile".into(), "no profile \"nope\" for this client (has: deny-all, a60, allow-all, b60, big, c60, deps-npm, deps-py, deps-rust, github, p1, p2, p3, p4, p5, p6, p7, p8, p9, shut)".into())
+    );
     // Each that stands alone, with company.
     for (client, list, first) in [
         ("chatbot-a", json!(["deny-all", "github"]), "deny-all"),
@@ -870,4 +873,38 @@ async fn an_environments_defaults_name_a_list() {
     let r = put("g", json!({"profiles": ["deps-npm", "github"]})).await;
     assert_eq!(rc(&r), (403, "broker_widen".into()), "{}", text(&r));
     drop(tight);
+}
+
+/// An unknown profile's refusal lists the client's profiles, as `GET /v1/status` does, for a
+/// create and for a profile change; a client with one profile; and never another client's names.
+#[tokio::test]
+async fn an_unknown_profile_names_what_the_client_has() {
+    let h = start_with(|s| roomy(s).replacen("profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\"]", "profiles = [\"github\"]", 1)).await;
+    let has = |st: &Resp| st.json()["profiles"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>().join(", ");
+    // One profile: deny-all and it.
+    let st = h.call("chatbot-a", "GET", "/v1/status", None).await;
+    assert_eq!(has(&st), "deny-all, github");
+    let r = create(&h, "chatbot-a", json!({"profile": "nosuch"})).await;
+    assert_eq!(
+        (r.status, r.code(), msg(&r)),
+        (400, "broker_unknown_profile".into(), "no profile \"nosuch\" for this client (has: deny-all, github)".into())
+    );
+    let live = h.create("chatbot-a", json!({"profile": "github"})).await;
+    let r = set(&h, "chatbot-a", &live, json!({"profile": "nosuch"})).await;
+    assert_eq!(
+        (r.status, r.code(), msg(&r)),
+        (400, "broker_unknown_profile".into(), "no profile \"nosuch\" for this client (has: deny-all, github)".into())
+    );
+    // Another client's profile is unknown here, and the other client's names are not listed.
+    let st = h.call("assistant", "GET", "/v1/status", None).await;
+    assert!(has(&st).contains("docs"));
+    let r = create(&h, "chatbot-a", json!({"profile": "docs"})).await;
+    let m = msg(&r);
+    assert_eq!(m, "no profile \"docs\" for this client (has: deny-all, github)");
+    for other in ["deps-e2e", "open", "deps-npm"] {
+        assert!(!m.contains(other), "{m}");
+    }
+    // And the same list, in the status's own order, for the client with several.
+    let r = create(&h, "assistant", json!({"profile": "nosuch"})).await;
+    assert_eq!(msg(&r), format!("no profile \"nosuch\" for this client (has: {})", has(&st)));
 }

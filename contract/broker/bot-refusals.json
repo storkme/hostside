@@ -836,7 +836,7 @@
       "body_json": {
         "error": {
           "code": "broker_not_running",
-          "message": "sw-chatbot-a-4 is stopped; resume it first"
+          "message": "sw-chatbot-a-4 is stopped and was not kept: it cannot be resumed"
         }
       },
       "content_type": "application/json",

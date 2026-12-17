@@ -939,11 +939,12 @@ pub fn plan_command(a: &ClientCfg, secrets: &Secrets, m: &Map<String, Value>) ->
     Ok(CommandPlan { argv, env, secret_env_used, secret, cwd, sudo, timeout_ms, detach })
 }
 
-pub fn unknown_profile(name: &str) -> BrokerError {
+/// `has` is every profile the client may name, as `GET /v1/status` lists them.
+pub fn unknown_profile(name: &str, has: &[String]) -> BrokerError {
     BrokerError::new(
         StatusCode::BAD_REQUEST,
         "broker_unknown_profile",
-        format!("no profile {name:?} for this client"),
+        format!("no profile {name:?} for this client (has: {})", has.join(", ")),
     )
 }
 

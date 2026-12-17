@@ -399,7 +399,7 @@
       "body_json": {
         "error": {
           "code": "broker_unknown_profile",
-          "message": "no profile \"allow-all\" for this client"
+          "message": "no profile \"allow-all\" for this client (has: deny-all, deps-npm, deps-py, deps-rust, github)"
         }
       },
       "content_type": "application/json",

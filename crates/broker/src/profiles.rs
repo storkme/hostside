@@ -142,9 +142,9 @@ enum Fault {
 }
 
 impl Fault {
-    fn refusal(self) -> BrokerError {
+    fn refusal(self, a: &ClientCfg) -> BrokerError {
         match self {
-            Fault::Unknown(n) => crate::rules::unknown_profile(&n),
+            Fault::Unknown(n) => crate::rules::unknown_profile(&n, &a.profile_names()),
             Fault::Alone(n) => BrokerError::bad(format!("{n} stands alone: it cannot be in a list with another profile")),
             Fault::EveryHost(n) => BrokerError::bad(format!("{n} allows every host: it cannot be named with hosts of the client's own")),
             Fault::Union(n, false) => BrokerError::bad(format!("these profiles allow {n} names together, over {UNION_MAX}")),
@@ -203,7 +203,7 @@ fn union_of(a: &ClientCfg, list: &[String], names: &[String]) -> Result<Profile,
 /// of one, with no names, is its profile, as before lists; a list of two or more, or any list
 /// with names, is the allowlist of every name its members and the names allow.
 pub fn judge(a: &ClientCfg, list: &[String], names: &[String]) -> Result<(Vec<String>, Profile), BrokerError> {
-    let union = union_of(a, list, names).map_err(Fault::refusal)?;
+    let union = union_of(a, list, names).map_err(|f| f.refusal(a))?;
     let mut sorted = list.to_vec();
     sorted.sort();
     Ok((sorted, union))

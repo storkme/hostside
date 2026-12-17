@@ -84,7 +84,7 @@
       "body_json": {
         "error": {
           "code": "broker_unknown_profile",
-          "message": "no profile \"allow-all\" for this client"
+          "message": "no profile \"allow-all\" for this client (has: deny-all, deps-e2e, deps-npm)"
         }
       },
       "content_type": "application/json",

@@ -1407,6 +1407,72 @@ async fn an_upload_with_a_secret_names_the_file_and_the_shape() {
     assert!(f.vms[&vm].ws.files.contains_key("/work/sandbox/src/config.json"));
 }
 
+/// The refusal's words say only what is true: "resume it first" only for a stopped sandbox that
+/// was kept. Each case is the message of a command on a sandbox that is not running.
+#[tokio::test]
+async fn not_running_says_resume_only_where_a_resume_can_work() {
+    let h = start().await;
+    let ask = |name: String| {
+        let h = &h;
+        async move {
+            let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "ls"}))).await;
+            assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"));
+            r.json()["error"]["message"].as_str().unwrap().to_string()
+        }
+    };
+    // Stopped and kept: a resume works.
+    let kept = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &kept).await;
+    assert_eq!(ask(kept.clone()).await, format!("{kept} is stopped; resume it first"));
+    // Stopped and not kept (the row as it is between the stop and the delete): no resume.
+    let loose = h.create("assistant", json!({})).await;
+    h.sql_exec("UPDATE sandboxes SET status = 'stopped' WHERE name = ?1", rusqlite::params![loose]);
+    let m = ask(loose.clone()).await;
+    assert_eq!(m, format!("{loose} is stopped and was not kept: it cannot be resumed"));
+    assert!(!m.contains("resume it first"));
+    // Gone, and starting: said as they are.
+    let gone = h.create("assistant", json!({"persistent": true})).await;
+    h.sql_exec("UPDATE sandboxes SET status = 'gone' WHERE name = ?1", rusqlite::params![gone]);
+    assert_eq!(ask(gone.clone()).await, format!("{gone} is gone"));
+    let starting = h.create("assistant", json!({})).await;
+    h.sql_exec("UPDATE sandboxes SET status = 'starting' WHERE name = ?1", rusqlite::params![starting]);
+    assert_eq!(ask(starting.clone()).await, format!("{starting} is starting"));
+    // A row with no guest id (one from before the runner) is gone, whatever its status says:
+    // a kept stopped one is not told to resume, a running one is not told its session ended.
+    let old = h.create("assistant", json!({})).await;
+    h.sql_exec("UPDATE sandboxes SET status = 'stopped', persistent = 1, vm_id = NULL WHERE name = ?1", rusqlite::params![old]);
+    assert_eq!(ask(old.clone()).await, format!("{old} is gone"), "stopped, kept, no guest id");
+    h.sql_exec("UPDATE sandboxes SET status = 'running', session_id = NULL WHERE name = ?1", rusqlite::params![old]);
+    assert_eq!(ask(old.clone()).await, format!("{old} is gone"), "running, no guest id");
+    // A guest id but no runner: the same.
+    h.sql_exec("UPDATE sandboxes SET status = 'stopped', vm_id = 'vm-1', runner = NULL WHERE name = ?1", rusqlite::params![old]);
+    assert_eq!(ask(old.clone()).await, format!("{old} is gone"), "stopped, kept, a guest id and no runner");
+    // A resume that asks for a bigger disk on a running sandbox: it says what the disk needs.
+    let live = h.create("assistant", json!({})).await;
+    let r = h.call("assistant", "POST", &sb(&live, "/resume"), Some(json!({"disk_mib": 4096}))).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.json()["error"]["message"].as_str().unwrap(),
+        format!("{live}: a disk can grow only at a resume from stopped; stop it first")
+    );
+}
+
+/// The runner says the guest has ended and the row still says `running` (the sweep has not
+/// recorded it): the refusal says only that the session has ended, for a kept sandbox and for one
+/// that is not, never "stopped" and never an advice to resume.
+#[tokio::test]
+async fn a_row_not_yet_stopped_whose_guest_has_ended_says_the_session_ended() {
+    let h = start().await;
+    for persistent in [true, false] {
+        let name = h.create("assistant", json!({"persistent": persistent})).await;
+        let vm = h.vm_id(&name);
+        h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().state = "stopping".into();
+        let r = h.call("assistant", "POST", &sb(&name, "/extend"), Some(json!({"ms": 1000}))).await;
+        assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.json()["error"]["message"].as_str().unwrap(), format!("{name}'s session has ended"), "persistent {persistent}");
+    }
+}
+
 #[tokio::test]
 async fn stop_then_not_running_and_non_persistent_deleted() {
     let h = start().await;

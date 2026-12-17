@@ -1,9 +1,10 @@
 # The config cookbook
 
 *Eight common setups: setups 1 to 7 are the lines an operator adds to the files in
-[deploy/](../deploy/), and [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine) stands alone as a shorter config than deploy/'s client. Every snippet is taken from deploy/ or from the
+[deploy/](../deploy/), and [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine) stands alone as a shorter config than deploy/'s client. Setups 1 to 7 take every snippet from deploy/ or from the
 stacks `scripts/kvm_proof.sh` writes, with example names in place of the
-proof's. [config-map.md](config-map.md) says which values must agree across
+proof's; setup 8's client is deploy/config.toml's commented example of a
+trusted client, renamed `dev`. [config-map.md](config-map.md) says which values must agree across
 the files; [walkthroughs.md](walkthroughs.md) shows the calls a client makes;
 [quickstart.md](quickstart.md) has four setups as complete, small files.
 If the client is a tool you run as yourself, [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine)

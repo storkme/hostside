@@ -71,6 +71,12 @@ struct State {
     next: u64,
     running: HashMap<String, BTreeMap<u64, Arc<Entry>>>,
     capacity: HashMap<String, BTreeMap<u64, Arc<Entry>>>,
+    /// Test hook: the wake `admit` sends is dropped, as if it were lost (`lose_admit_wakes`).
+    #[cfg(feature = "test-hooks")]
+    admit_wakes_lost: bool,
+    /// Test hook: timer wakes that left a call not first (`count_not_first_timer_wake`).
+    #[cfg(feature = "test-hooks")]
+    not_first_timer_wakes: u64,
 }
 
 #[derive(Default)]
@@ -180,7 +186,11 @@ impl Queues {
         let mut s = self.state();
         let was = entry.participates();
         entry.stage.fetch_max(stage, Ordering::SeqCst);
-        if was && !entry.participates() {
+        #[cfg(feature = "test-hooks")]
+        let lost = s.admit_wakes_lost;
+        #[cfg(not(feature = "test-hooks"))]
+        let lost = false;
+        if was && !entry.participates() && !lost {
             let key = entry.waits_for.clone();
             if let Some(next) = Self::queues(&mut s, &key).get(key.key()).and_then(first) {
                 next.wake.notify_one();
@@ -219,6 +229,24 @@ impl Queues {
             }
         }
         entry
+    }
+
+    /// Test hook: from now on `admit` sends no wake, so only a waiter's slow re-check moves the
+    /// queue past an admitted call.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn lose_admit_wakes(&self) {
+        self.state().admit_wakes_lost = true;
+    }
+
+    /// Test hook: a call woke on its timer, found itself not first, and waits again.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn count_not_first_timer_wake(&self) {
+        self.state().not_first_timer_wakes += 1;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn not_first_timer_wakes(&self) -> u64 {
+        self.state().not_first_timer_wakes
     }
 
     /// This client's waiting calls, oldest arrival first, each with how many calls are ahead of

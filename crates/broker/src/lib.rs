@@ -310,6 +310,20 @@ impl App {
         self.wait_recheck_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// For the tests: how many timer wakes have left a waiting call not first, and waiting again.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn not_first_timer_wakes(&self) -> u64 {
+        self.waiting.not_first_timer_wakes()
+    }
+
+    /// For the tests: the wake a call's admission sends the next queued call is dropped.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lose_admit_wakes(&self) {
+        self.waiting.lose_admit_wakes();
+    }
+
     /// For the tests: how long the sweep waits for its network reads before an idle
     /// stop (`sweep::NETWORK_READ_WAIT`, 10 s, otherwise: a constant, no config key).
     #[cfg(feature = "test-hooks")]

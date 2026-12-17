@@ -564,6 +564,91 @@ async fn two_places_freed_while_the_capacity_head_is_held_serve_both_waiters() {
     assert_eq!(h.app.waiting_calls(), 0);
 }
 
+/// Advances the paused clock in 10 ms steps until `done`, and fails past `limit` of paused time.
+async fn advance_until(limit: Duration, mut done: impl FnMut() -> bool) {
+    let start = tokio::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "not done within {limit:?} of paused time");
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Two waiters behind a head whose attempt is held at the runner, with the wake `Queues::admit`
+/// sends lost: only a waiter's slow re-check can move the call behind the head. Both slots are
+/// freed while the head's attempt is held; the gate is still closed when this returns. Real time:
+/// the creates go through the guest agent, whose timeouts a paused clock would fire at once.
+async fn two_waiters_behind_a_held_head(h: &H, interval: Duration) -> (JoinHandle<Resp>, JoinHandle<Resp>, std::sync::Arc<tokio::sync::Notify>) {
+    h.app.set_wait_recheck_interval(interval);
+    h.app.lose_admit_wakes();
+    h.fake.lock().unwrap().limits.slots = 2;
+    let occupant1 = h.create("assistant", json!({"persistent": true})).await;
+    let occupant2 = h.create("assistant", json!({"persistent": true})).await;
+    let head = spawn_create(h, "chatbot-b", json!({"wait_ms": 60000}));
+    wait_queued(h, 1).await;
+    let next = spawn_create(h, "chatbot-a", json!({"wait_ms": 60000}));
+    wait_queued(h, 2).await;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    h.fake.lock().unwrap().hold_create = Some(gate.clone());
+    h.stop("assistant", &occupant1).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.fake.lock().unwrap().creates_held != 1 {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the head's attempt is held at the runner");
+    h.stop("assistant", &occupant2).await;
+    (head, next, gate)
+}
+
+#[tokio::test]
+async fn a_lost_admit_wake_is_recovered_by_the_timer() {
+    let h = start().await;
+    let interval = Duration::from_millis(300);
+    let (head, next, gate) = two_waiters_behind_a_held_head(&h, interval).await;
+    // While the head holds its place, the call behind is moved only by its timer: step the clock
+    // until it has woken on it twice, then resume real time to release the head.
+    tokio::time::pause();
+    let wakes = h.app.not_first_timer_wakes();
+    advance_until(Duration::from_secs(3), || h.app.not_first_timer_wakes() >= wakes + 2).await;
+    tokio::time::resume();
+    assert!(!next.is_finished(), "the call behind was answered while the head held its place");
+    h.fake.lock().unwrap().hold_create = None;
+    gate.notify_one();
+    let head = head.await.unwrap();
+    assert_eq!(head.status, 201, "{}", String::from_utf8_lossy(&head.body));
+    // With the admit wake lost, only its timer can move the call behind (a call left to its 60 s
+    // wait_ms is refused, not served). The limit is a watchdog for a loaded machine, not a measure:
+    // the create that follows the timer goes through the guest agent in real time.
+    let next = tokio::time::timeout(Duration::from_secs(20), next).await.expect("the call behind is moved by its timer").unwrap();
+    assert_eq!(next.status, 201, "{}", String::from_utf8_lossy(&next.body));
+    assert_eq!(h.app.waiting_calls(), 0);
+}
+
+#[tokio::test]
+async fn timer_moved_waiters_are_served_in_arrival_order() {
+    let h = start().await;
+    let (head, next, gate) = two_waiters_behind_a_held_head(&h, Duration::from_millis(300)).await;
+    let creates = |h: &H| h.reqs().iter().filter(|r| r.method == "POST" && r.path == "/v1/vms").count();
+    let held = creates(&h);
+    // The call behind wakes on its timer at least twice while the head holds its place, and takes nothing.
+    tokio::time::pause();
+    let wakes = h.app.not_first_timer_wakes();
+    advance_until(Duration::from_secs(3), || h.app.not_first_timer_wakes() >= wakes + 2).await;
+    tokio::time::resume();
+    assert_eq!(creates(&h), held, "the call behind made a runner call while the head was still first");
+    assert!(!next.is_finished(), "the call behind was answered before the head");
+    assert_eq!(h.call("chatbot-a", "GET", "/v1/sandboxes", None).await.json()["sandboxes"], json!([]));
+    h.fake.lock().unwrap().hold_create = None;
+    gate.notify_one();
+    let head = head.await.unwrap();
+    assert_eq!(head.status, 201, "{}", String::from_utf8_lossy(&head.body));
+    // A watchdog, as above: 201 can only come by the timer, and well inside the 60 s wait_ms.
+    let next = tokio::time::timeout(Duration::from_secs(20), next).await.expect("the call behind is served after the head").unwrap();
+    assert_eq!(next.status, 201, "{}", String::from_utf8_lossy(&next.body));
+    assert_eq!(creates(&h), held + 1, "the head created once and the call behind once, after it");
+    assert_eq!(h.app.waiting_calls(), 0);
+}
+
 #[tokio::test]
 async fn running_wait_timeout_has_the_running_refusal_and_releases_queue_and_slot() {
     let h = start_with(|s| one_running(s).replace("[clients.assistant]\n", "[clients.assistant]\nlong_calls_max = 1\n")).await;
@@ -658,7 +743,7 @@ async fn queue_head_recheck_finds_runner_room_without_a_broker_event() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_non_head_waiter_does_not_recheck_on_the_heads_timer() {
+async fn a_non_head_waiters_recheck_asks_the_runner_for_nothing() {
     let h = start().await;
     h.app.set_wait_recheck_interval(Duration::from_secs(5));
     h.fake.lock().unwrap().limits.slots = 0;
@@ -678,12 +763,16 @@ async fn a_non_head_waiter_does_not_recheck_on_the_heads_timer() {
             tokio::task::yield_now().await;
         }
     }
-    // Under a recheck interval more, nothing retries: the tail never does.
+    // The tail's own timer (5 s from when it began to wait) has fired during the head's rounds
+    // and again here: each re-check finds it not first and waits again, with no attempt at all.
     tokio::time::advance(Duration::from_secs(4)).await;
     for _ in 0..2000 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(creates(&h), before + 3, "only the head may retry on periodic rechecks");
+    assert_eq!(creates(&h), before + 3, "a non-head re-check must make no runner call: only the head's rounds may create");
+    // And no sandbox row either: with no attempt there is no row (api.rs, `insert_starting` is never reached).
+    assert_eq!(h.call("chatbot-a", "GET", "/v1/sandboxes", None).await.json()["sandboxes"], json!([]));
+    assert_eq!(h.app.waiting_calls(), 2, "the tail is still waiting after its re-checks");
     head.abort();
     tail.abort();
 }

@@ -829,7 +829,15 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         if std::mem::take(&mut newly_queued) && ctx.app.waiting.is_head(&key, arrival) {
             continue;
         }
-        match wait_for_room(&place_ref.entry, ctx.app.waiting.is_head(&key, arrival), ctx.app.wait_recheck_interval(), meta.hangup.clone()).await {
+        let mut wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
+        // A call that is not first and wakes on its timer waits again without an attempt: an attempt
+        // takes the client's locks and writes before the queue check, and a call behind takes none.
+        while matches!(wake, RoomWake::Recheck) && !ctx.app.waiting.is_head(&key, arrival) {
+            #[cfg(feature = "test-hooks")]
+            ctx.app.waiting.count_not_first_timer_wake();
+            wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
+        }
+        match wake {
             RoomWake::Deadline => return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)),
             RoomWake::Gone => return Err(BrokerError::client_gone()),
             RoomWake::Notified | RoomWake::Recheck => continue,
@@ -870,26 +878,22 @@ enum RoomWake {
     Recheck,
 }
 
-async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, head: bool, recheck: Duration, hangup: watch::Receiver<()>) -> RoomWake {
+/// Waits until the call's queue wakes it, its deadline passes, or the client hangs up. The slow
+/// timer wakes it too (`RoomWake::Recheck`), first or not: a wake-up can be lost, and a call behind
+/// may have become first without one. Whether a timer wake leads to an attempt is the caller's
+/// decision: a call that is still not first waits again without one (the loops in `create` and
+/// `resume_wait`).
+async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, hangup: watch::Receiver<()>) -> RoomWake {
     let wake = entry.wake.notified();
     tokio::pin!(wake);
     wake.as_mut().enable();
     let mut hangup = hangup;
-    if head {
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(entry.wait_until) => RoomWake::Deadline,
-            _ = async { while hangup.changed().await.is_ok() {} } => RoomWake::Gone,
-            _ = &mut wake => RoomWake::Notified,
-            _ = tokio::time::sleep(recheck) => RoomWake::Recheck,
-        }
-    } else {
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(entry.wait_until) => RoomWake::Deadline,
-            _ = async { while hangup.changed().await.is_ok() {} } => RoomWake::Gone,
-            _ = &mut wake => RoomWake::Notified,
-        }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(entry.wait_until) => RoomWake::Deadline,
+        _ = async { while hangup.changed().await.is_ok() {} } => RoomWake::Gone,
+        _ = &mut wake => RoomWake::Notified,
+        _ = tokio::time::sleep(recheck) => RoomWake::Recheck,
     }
 }
 
@@ -2867,7 +2871,15 @@ async fn resume_wait(
         if std::mem::take(&mut newly_queued) && ctx.app.waiting.is_head(&key, arrival) {
             continue;
         }
-        match wait_for_room(&place_ref.entry, ctx.app.waiting.is_head(&key, arrival), ctx.app.wait_recheck_interval(), meta.hangup.clone()).await {
+        let mut wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
+        // A call that is not first and wakes on its timer waits again without an attempt: an attempt
+        // takes the client's locks and writes before the queue check, and a call behind takes none.
+        while matches!(wake, RoomWake::Recheck) && !ctx.app.waiting.is_head(&key, arrival) {
+            #[cfg(feature = "test-hooks")]
+            ctx.app.waiting.count_not_first_timer_wake();
+            wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
+        }
+        match wake {
             RoomWake::Deadline => return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)),
             RoomWake::Gone => return Err(BrokerError::client_gone()),
             RoomWake::Notified | RoomWake::Recheck => continue,

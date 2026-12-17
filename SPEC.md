@@ -1036,7 +1036,7 @@ A stop, delete, guest found gone or halted by the sweep, failed create,
 failed or finished resume (its `resuming` claim), or stale `starting` row
 changed to `failed` wakes the head of the queue whose room it could free. A
 waiter leaving for any reason wakes the next head. The broker also re-checks
-each head slowly, no faster than every five seconds. A call arms its wake-up
+each waiter slowly, no faster than every five seconds: a waiter that has become first tries, and one that is not first waits again without an attempt, so it takes no client lock, no row and no runner call. A call arms its wake-up
 before checking for room (and a head is already in the queue before its
 check), so a wake-up between finding no room and waiting is not lost. A broker restart drops
 waiting connections; a client that still wants room asks again and joins the

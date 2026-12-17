@@ -101,11 +101,12 @@ pub struct Rules {
 
 /// Counts since `bind`, and the binary's `{"counters":…}` on the wire.
 ///
-/// `tunnels_open` counts every connection taken in (past the cap), so it is
-/// `granted`, every refusal, and the connections the guest closed before
-/// their reply. `granted` counts the grants. `egress_bytes` and
-/// `ingress_bytes` count data frames' payloads, guest to outside and
-/// outside to guest.
+/// `tunnels_open` counts the connections served: those that got a place under
+/// the cap. A connection refused at the cap is not in it; it is counted under
+/// `refused.cap` alone. So `tunnels_open` is `granted`, every refusal but the
+/// cap's, and the connections the guest closed before their reply. `granted`
+/// counts the grants. `egress_bytes` and `ingress_bytes` count data frames'
+/// payloads, guest to outside and outside to guest.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Counters {
     pub tunnels_open: u64,

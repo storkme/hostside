@@ -22,7 +22,8 @@ fn spawn_resume(h: &H, client: &str, sandbox: String, body: Value) -> JoinHandle
 }
 
 async fn wait_queued(h: &H, count: usize) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // A watchdog for a hang, not a measure: a loaded machine may take seconds to get a call into its queue.
+    tokio::time::timeout(Duration::from_secs(20), async {
         while h.app.waiting_calls() < count {
             tokio::task::yield_now().await;
         }
@@ -647,6 +648,158 @@ async fn timer_moved_waiters_are_served_in_arrival_order() {
     assert_eq!(next.status, 201, "{}", String::from_utf8_lossy(&next.body));
     assert_eq!(creates(&h), held + 1, "the head created once and the call behind once, after it");
     assert_eq!(h.app.waiting_calls(), 0);
+}
+
+/// Two places of one budget taken by kept sandboxes, both freed so that the head of the running queue is woken
+/// once and sees room for two: the second place is freed by a write to the table, which wakes nobody, so the
+/// head's one wake (the first stop) finds both free. Whatever moves the call behind the head is then the
+/// head's own admission (`Queues::admit` through `Meta::admit`), not a stop, not a finish and not a timer.
+async fn free_both_running_places(h: &H, o1: &str, o2: &str) {
+    assert_eq!(h.sql_exec("UPDATE sandboxes SET status = 'stopped' WHERE name = ?1", [o2]), 1);
+    h.stop("assistant", o1).await;
+}
+
+#[tokio::test]
+async fn a_create_that_claims_the_running_place_wakes_the_call_behind_it() {
+    let h = start_with(shared_two_running).await;
+    // No timer can help: 3600 s of real time, and the counter shows none has fired.
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    let o1 = h.create("assistant", json!({"persistent": true})).await;
+    let o2 = h.create("chatbot-a", json!({"persistent": true})).await;
+    let head = spawn_create(&h, "assistant", json!({"wait_ms": 60000}));
+    wait_queued(&h, 1).await;
+    let next = spawn_create(&h, "chatbot-a", json!({"wait_ms": 60000}));
+    wait_queued(&h, 2).await;
+    // The head's create is held at the runner, after it claimed its place: no finish and no refusal of it
+    // can wake the call behind while it is held.
+    let hold = Hold::new("POST /v1/vms {");
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    free_both_running_places(&h, &o1, &o2).await;
+    hold.reached.notified().await;
+    // With the wake in the create path's `meta.admit(app, 1)` removed, the call behind is never woken here:
+    // this watchdog (not a measure: the create goes through the guest agent in real time) runs out.
+    let next = tokio::time::timeout(Duration::from_secs(20), next).await.expect("the call behind is woken by the head's claim").unwrap();
+    assert_eq!(next.status, 201, "{}", String::from_utf8_lossy(&next.body));
+    assert!(!head.is_finished(), "the head was answered while its create was held");
+    assert_eq!(h.app.not_first_timer_wakes(), 0, "a timer moved the call behind, not the head's claim");
+    hold.open.notify_one();
+    let head = head.await.unwrap();
+    assert_eq!(head.status, 201, "{}", String::from_utf8_lossy(&head.body));
+    assert_eq!(h.app.waiting_calls(), 0);
+}
+
+#[tokio::test]
+async fn a_resume_that_claims_the_running_place_wakes_the_call_behind_it() {
+    let h = start_with(shared_two_running).await;
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    // Two stopped sandboxes to resume, then two running ones that fill the budget.
+    let r1 = h.create("assistant", json!({"persistent": true})).await;
+    let r2 = h.create("chatbot-a", json!({"persistent": true})).await;
+    h.stop("assistant", &r1).await;
+    h.stop("chatbot-a", &r2).await;
+    let o1 = h.create("assistant", json!({"persistent": true})).await;
+    let o2 = h.create("chatbot-a", json!({"persistent": true})).await;
+    let head = spawn_resume(&h, "assistant", r1, json!({"wait_ms": 60000}));
+    wait_queued(&h, 1).await;
+    let next = spawn_resume(&h, "chatbot-a", r2, json!({"wait_ms": 60000}));
+    wait_queued(&h, 2).await;
+    // The head's start is held at the runner, after its claim: nothing but the claim's own wake can move the call behind.
+    let hold = Hold::new("/start");
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    free_both_running_places(&h, &o1, &o2).await;
+    hold.reached.notified().await;
+    // With the wake in the resume path's `meta.admit(app, 1)` removed, the call behind is never woken here.
+    let next = tokio::time::timeout(Duration::from_secs(20), next).await.expect("the call behind is woken by the head's claim").unwrap();
+    assert_eq!(next.status, 200, "{}", String::from_utf8_lossy(&next.body));
+    assert!(!head.is_finished(), "the head was answered while its start was held");
+    assert_eq!(h.app.not_first_timer_wakes(), 0, "a timer moved the call behind, not the head's claim");
+    hold.open.notify_one();
+    let head = head.await.unwrap();
+    assert_eq!(head.status, 200, "{}", String::from_utf8_lossy(&head.body));
+    assert_eq!(h.app.waiting_calls(), 0);
+}
+
+/// SPEC.md, *Waiting for room*: "A broker restart drops waiting connections; a client that still wants room asks
+/// again and joins the back." The first broker runs on a runtime of its own, and the restart is that runtime's end:
+/// its tasks, listeners and connections go, as a process's do. (`restart` in `common` starts a second broker beside
+/// the first, which keeps its queue and its waiting call, so it cannot show a drop.)
+#[tokio::test]
+async fn a_restart_drops_waiting_calls_and_remembers_none() {
+    let (fake, socket) = start_fake().await;
+    let dir = std::env::temp_dir().join(format!("sbx-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap());
+    let text = one_running(base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), uid));
+    let cfg = || hostsided::config::Config::parse(&text).unwrap();
+    let call = |client: &str, method: &str, path: &str, body: Option<Value>| {
+        let sock = dir.join(client).join("api.sock");
+        let (method, path) = (method.to_string(), path.to_string());
+        async move {
+            let io = tokio::net::UnixStream::connect(sock).await.unwrap();
+            let mut req = Req::new(&method, &path);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            send(io, &req).await
+        }
+    };
+
+    // The first broker, on its own runtime in its own thread.
+    let (up_tx, up_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let first_cfg = cfg();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let running = rt.block_on(hostsided::start(first_cfg)).unwrap();
+        let app = running.app.clone();
+        up_tx.send(app.clone()).ok();
+        drop(running);
+        stop_rx.recv().ok();
+        drop(app);
+        // The broker stops: every task of the runtime ends, with the connections it held. This waits for the
+        // runtime's async tasks to end (blocking work could outlive the limit; the waiting create has none that
+        // calls the runner), so once the thread is joined the waiting call's task is gone before room is freed.
+        rt.shutdown_timeout(Duration::from_secs(20));
+    });
+    let app = up_rx.await.unwrap();
+
+    let occupant = {
+        let r = call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true}))).await.unwrap();
+        assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+        r.json()["name"].as_str().unwrap().to_string()
+    };
+    let waiting = tokio::spawn(call("assistant", "POST", "/v1/sandboxes", Some(json!({"wait_ms": 3_600_000}))));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while app.waiting_calls() < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the call is waiting");
+    let creates = || fake.lock().unwrap().requests.iter().filter(|r| r.method == "POST" && r.path == "/v1/vms").count();
+    let before = creates();
+    drop(app);
+    stop_tx.send(()).unwrap();
+    thread.join().unwrap();
+
+    // Not served: its connection ended without an answer.
+    let answer = tokio::time::timeout(Duration::from_secs(20), waiting).await.expect("the waiting call ended with the broker").unwrap();
+    assert!(answer.is_err(), "the waiting call was answered by a broker that stopped: {:?}", answer.map(|r| (r.status, String::from_utf8_lossy(&r.body).to_string())));
+
+    // The restart: the same database, a new process's queues.
+    let second = hostsided::start(cfg()).await.unwrap();
+    // Not remembered: nothing waits, in the status or the gauge.
+    let status = call("assistant", "GET", "/v1/status", None).await.unwrap();
+    assert_eq!(status.status, 200);
+    assert_eq!(status.json()["waiting"], json!([]), "the restarted broker's queue is not empty");
+    assert_eq!(second.app.waiting_calls(), 0);
+    // And the room that opens now is nobody's: the call that was waiting makes no sandbox.
+    let stopped = call("assistant", "POST", &format!("/v1/sandboxes/{occupant}/stop"), None).await.unwrap();
+    assert_eq!(stopped.status, 200, "{}", String::from_utf8_lossy(&stopped.body));
+    assert_eq!(creates(), before, "a call that waited before the restart was made a sandbox after it");
+    let listed = call("assistant", "GET", "/v1/sandboxes", None).await.unwrap().json();
+    assert_eq!(listed["sandboxes"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(second.app.waiting_calls(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

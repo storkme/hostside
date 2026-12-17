@@ -33,6 +33,137 @@ mod tmpfiles;
 pub use subids::subordinate_ranges;
 pub use tmpfiles::{tmpfiles, Tmpfiles};
 
+/// The users of the three files on a machine that is not the host (`--off-host`): a name is not
+/// looked up, it is numbered, and the number is the name's. Two names are two numbers and a name
+/// is one number however often it is written, so the rules that compare users (a control
+/// socket's uid against a client's, two host callers on one uid) say what they say on the
+/// host. `root` is 0 everywhere, so a rule that refuses root still does. A number written in a
+/// file is itself. The numbers given to names are counted up from [`Users::FIRST`], and never one
+/// that any of the files writes as a number ([`Users::avoid_in`], called on each file's text
+/// before a name is numbered), so a written number is never taken for a name.
+#[derive(Debug, Default)]
+pub struct Users {
+    names: std::cell::RefCell<Vec<(String, u32)>>,
+    written: std::cell::RefCell<BTreeSet<u32>>,
+}
+
+impl Users {
+    /// The number of the first name given one: well above any uid a host assigns.
+    pub const FIRST: u32 = 0xF000_0000;
+
+    pub fn new() -> Users {
+        Users::default()
+    }
+
+    /// Notes every whole number in `text` (a config file) that fits a uid, so that none is given to
+    /// a name. A text that is not TOML adds nothing: the check says so itself.
+    pub fn avoid_in(&self, text: &str) {
+        fn walk(v: &toml::Value, into: &mut BTreeSet<u32>) {
+            match v {
+                toml::Value::Integer(n) => {
+                    if let Ok(n) = u32::try_from(*n) {
+                        into.insert(n);
+                    }
+                }
+                toml::Value::String(s) => {
+                    // A uid may be written as a string of digits.
+                    if let Ok(n) = s.parse::<u32>() {
+                        into.insert(n);
+                    }
+                }
+                toml::Value::Array(a) => a.iter().for_each(|v| walk(v, into)),
+                toml::Value::Table(t) => t.values().for_each(|v| walk(v, into)),
+                _ => {}
+            }
+        }
+        if let Ok(table) = text.parse::<toml::Table>() {
+            let mut written = self.written.borrow_mut();
+            table.values().for_each(|v| walk(v, &mut written));
+        }
+    }
+
+    /// The number of `name`: 0 for `root`, else the one it was given at its first mention.
+    pub fn uid(&self, name: &str) -> u32 {
+        if name == "root" {
+            return 0;
+        }
+        let mut names = self.names.borrow_mut();
+        if let Some((_, uid)) = names.iter().find(|(n, _)| n == name) {
+            return *uid;
+        }
+        let written = self.written.borrow();
+        let mut uid = names.last().map_or(Self::FIRST, |(_, last)| last + 1);
+        while written.contains(&uid) {
+            uid += 1;
+        }
+        names.push((name.to_string(), uid));
+        uid
+    }
+
+    /// The names that were numbered, in the order they were met: the users not looked up.
+    pub fn names(&self) -> Vec<String> {
+        self.names.borrow().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// `line` with each `uid N` that is a name's number said as `user "name"`: a finding about
+    /// two users that share a uid names the users, not the numbers this program made.
+    pub fn named(&self, line: &str) -> String {
+        let mut out = line.to_string();
+        for (name, uid) in self.names.borrow().iter() {
+            out = out.replace(&format!("uid {uid}"), &format!("user {name:?}"));
+        }
+        out
+    }
+}
+
+/// The users two files' rules compare, and that a name-against-number comparison cannot be judged
+/// for off the host: what is written as a number and what as a name, among the control socket's
+/// uid and the clients' (the broker's own rule) and the host callers' (the gateway's). `None`
+/// unless some set of users compared holds both kinds. `root` is the number 0.
+pub fn mixed_users(broker: &BrokerConfig, gateway: Option<&GatewayConfig>) -> Option<(Vec<String>, Vec<String>)> {
+    use hostsided::config::UidSpec as B;
+    use hostside_gateway::config::UidSpec as G;
+    let mut sets: Vec<Vec<(bool, String)>> = Vec::new();
+    // (is a number, as written)
+    let b = |u: &B| match u {
+        B::Num(n) => (true, n.to_string()),
+        B::Name(n) if n == "root" => (true, "0".to_string()),
+        B::Name(n) => (false, n.clone()),
+    };
+    let g = |u: &G| match u {
+        G::Num(n) => (true, n.to_string()),
+        G::Name(n) => match n.parse::<u32>() {
+            Ok(v) => (true, v.to_string()),
+            Err(_) if n == "root" => (true, "0".to_string()),
+            Err(_) => (false, n.clone()),
+        },
+    };
+    if let Some(c) = &broker.control {
+        let mut set = vec![b(&c.listen.uid)];
+        set.extend(broker.clients.values().map(|a| b(&a.listen.uid)));
+        sets.push(set);
+    }
+    if let Some(gateway) = gateway {
+        sets.push(gateway.host_callers.values().map(|a| g(&a.listen.uid)).collect());
+    }
+    let (mut numbers, mut names) = (BTreeSet::new(), BTreeSet::new());
+    let mut order: Vec<(bool, String)> = Vec::new();
+    for set in sets {
+        if set.iter().any(|(n, _)| *n) && set.iter().any(|(n, _)| !*n) {
+            for item in set {
+                if (if item.0 { &mut numbers } else { &mut names }).insert(item.1.clone()) {
+                    order.push(item);
+                }
+            }
+        }
+    }
+    if order.is_empty() {
+        return None;
+    }
+    let pick = |want: bool| order.iter().filter(|(n, _)| *n == want).map(|(_, s)| s.clone()).collect::<Vec<_>>();
+    Some((pick(true), pick(false)))
+}
+
 /// Which file a finding is about: the one whose key it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum File {

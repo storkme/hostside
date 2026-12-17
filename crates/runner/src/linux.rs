@@ -11,7 +11,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 
-fn cstr(path: &Path) -> io::Result<CString> {
+pub fn cstr(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL byte"))
 }
@@ -175,7 +175,13 @@ pub fn cap_last_cap() -> libc::c_int {
 }
 
 pub fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
+    euid() == 0
+}
+
+/// The effective uid of this process.
+pub fn euid() -> u32 {
+    // SAFETY: `geteuid` takes no argument, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Whether `/dev/kvm` is there and is a character device. Any error is false.
@@ -186,12 +192,18 @@ pub fn kvm_present() -> bool {
         .unwrap_or(false)
 }
 
+/// The name as `getpwnam_r` takes it: what is refused here is refused from the text alone, with
+/// no look at the host (`hostside-check --off-host` asks it of a name it does not look up).
+pub fn user_cstring(name: &str) -> io::Result<CString> {
+    CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the user name"))
+}
+
 /// The uid of a user by name (`getpwnam_r`); a number is taken as itself.
 pub fn resolve_uid(name: &str) -> io::Result<u32> {
     if let Ok(n) = name.parse::<u32>() {
         return Ok(n);
     }
-    let cname = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the user name"))?;
+    let cname = user_cstring(name)?;
     // SAFETY: `getpwnam_r` fills `pw` and points its string fields into `buf`,
     // both live past the call (a `buf` too small for the entry is ERANGE,
     // never a read past it); `out` is set to `pw` or to null.

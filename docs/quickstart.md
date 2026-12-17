@@ -40,7 +40,11 @@ clients.assistant.grants."git.puush": not on the gateway's menu (has: …)`),
 and must end `hostside-check: no errors` before anything starts. It takes
 the installed paths by default; `--broker`, `--runner` and `--gateway` name
 others, and a runner or gateway file that is not there is no error (a note
-says which checks were skipped).
+says which checks were skipped). Where the files are written on another
+machine than the host, `hostside-check --off-host` (with the three paths) does
+the comparing there, without the users and paths only the host has, and says
+on its last line that it was partial: run it again on the host, as root,
+before the units start.
 
 ## 1. Run commands
 

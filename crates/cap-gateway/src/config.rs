@@ -582,26 +582,65 @@ impl Default for UidSpec {
 
 impl UidSpec {
     pub fn resolve(&self) -> Result<u32, String> {
+        self.resolve_with(&host_user)
+    }
+
+    /// The uid, a name that is not a number looked up by `user`: this host's users
+    /// ([`UidSpec::resolve`]), or whatever a caller that is not on the host gives
+    /// (`hostside-check --off-host`).
+    pub fn resolve_with(&self, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<u32, String> {
         match self {
             UidSpec::Num(n) => Ok(*n),
             UidSpec::Name(name) => {
                 if let Ok(n) = name.parse::<u32>() {
                     return Ok(n);
                 }
-                let c = std::ffi::CString::new(name.as_str()).map_err(|_| format!("user {name:?}: a NUL in it"))?;
-                let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-                let mut buf = vec![0u8; 16 << 10];
-                let mut out: *mut libc::passwd = std::ptr::null_mut();
-                let r = unsafe {
-                    libc::getpwnam_r(c.as_ptr(), &mut pw, buf.as_mut_ptr() as *mut libc::c_char, buf.len(), &mut out)
-                };
-                if r != 0 || out.is_null() {
-                    return Err(format!("user {name:?}: no such user"));
-                }
-                Ok(pw.pw_uid)
+                user(name)
             }
         }
     }
+}
+
+/// The effective uid of this process.
+fn euid() -> u32 {
+    // SAFETY: `geteuid` takes no argument, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// An error of reading a file of the menu's, and for a "Permission denied" which uid tried and
+/// who reads it in service: the gateway, as its own user (`User=` in
+/// deploy/hostside-gateway.service). The same shape as the runner's `path_error`
+/// (hostside_runner::config::access_error), whose test in crates/check holds the two together.
+pub fn access_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "{e}: this check ran as uid {}; in service the gateway (its own user) reads it, so run the check as that user",
+            euid()
+        )
+    } else {
+        e.to_string()
+    }
+}
+
+/// The name as `getpwnam_r` takes it: what is refused here is refused from the text alone, with
+/// no look at the host (`hostside-check --off-host` asks it of a name it does not look up).
+pub fn user_cstring(name: &str) -> Result<std::ffi::CString, String> {
+    std::ffi::CString::new(name).map_err(|_| format!("user {name:?}: a NUL in it"))
+}
+
+/// A user of this host by name (`getpwnam_r`).
+fn host_user(name: &str) -> Result<u32, String> {
+    let c = user_cstring(name)?;
+    // SAFETY: `passwd` is plain data, for which all zeroes is a value.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 16 << 10];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `c` is a NUL-ended string, and `pw`, `buf` and `out` outlive the call, which writes within `buf`'s length.
+    let r = unsafe { libc::getpwnam_r(c.as_ptr(), &mut pw, buf.as_mut_ptr() as *mut libc::c_char, buf.len(), &mut out) };
+    if r != 0 || out.is_null() {
+        return Err(format!("user {name:?}: no such user"));
+    }
+    Ok(pw.pw_uid)
 }
 
 /// Why a grant was refused: closed words, for the answer to the runner and
@@ -941,7 +980,7 @@ impl Config {
     /// user's, and writable by their owner alone: whoever writes the menu
     /// decides what every guest may ask.
     pub fn load(path: &Path) -> Result<Config, Vec<String>> {
-        Self::load_for(path, unsafe { libc::geteuid() })
+        Self::load_for(path, euid())
     }
 
     /// [`Config::load`], with the user whose the files may be besides root:
@@ -956,7 +995,7 @@ impl Config {
         if let Some(dir) = root.get("conf_dir").and_then(|v| v.as_str()).map(PathBuf::from) {
             owner_writable_only(&dir, owner_uid).map_err(one)?;
             let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .map_err(|e| one(format!("{}: {e}", dir.display())))?
+                .map_err(|e| one(format!("{}: {}", dir.display(), access_error(&e))))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.extension().is_some_and(|x| x == "toml"))
                 .collect();
@@ -967,12 +1006,23 @@ impl Config {
                 merge_fragment(&mut root, part, &file).map_err(one)?;
             }
         }
-        Self::from_table(root, path)
+        Self::from_table(root, path, &host_user)
+    }
+
+    /// [`Config::load_for`] for a machine that is not the gateway's (`hostside-check --off-host`),
+    /// for a file with no `conf_dir` (its menu is then whole): the file is read as it is, nobody's
+    /// owner or mode is judged, and `user` looks a name up (the host's users are not asked). Every
+    /// rule inside the file is the same. A file with a `conf_dir` is not for this: its menu is the
+    /// fragments' too, and the caller does not load it.
+    pub fn load_off_host(path: &Path, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<Config, Vec<String>> {
+        let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {}", path.display(), access_error(&e))])?;
+        let root: toml::Table = text.parse().map_err(|e| vec![format!("{}: {e}", path.display())])?;
+        Self::from_table(root, path, user)
     }
 
     pub fn parse(text: &str) -> Result<Config, Vec<String>> {
         let root: toml::Table = text.parse().map_err(|e| vec![format!("{e}")])?;
-        Self::from_table(root, Path::new(""))
+        Self::from_table(root, Path::new(""), &host_user)
     }
 
     /// What is said of a host caller's `limits` that is not a table (HS-120's recheck).
@@ -981,7 +1031,7 @@ impl Config {
     /// The tables of a config read whole: the old names taken first, then the struct,
     /// then the rules. `file` names the config in what is said of it (nothing, for one
     /// read from text).
-    fn from_table(mut root: toml::Table, file: &Path) -> Result<Config, Vec<String>> {
+    fn from_table(mut root: toml::Table, file: &Path, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<Config, Vec<String>> {
         let at = |e: String| if file.as_os_str().is_empty() { e } else { format!("{}: {e}", file.display()) };
         let mut warnings = Vec::new();
         old_names(&mut root, &mut warnings).map_err(|e| vec![at(e)])?;
@@ -1030,7 +1080,7 @@ impl Config {
         let warnings = warnings.into_iter().map(at).collect();
         let mut cfg: Config = toml::Value::Table(root).try_into().map_err(|e| vec![at(e.to_string())])?;
         cfg.warnings = warnings;
-        cfg.check()?;
+        cfg.check_with(user)?;
         cfg.warnings
             .extend(cfg.check_warnings().into_iter().map(at));
         Ok(cfg)
@@ -1085,6 +1135,12 @@ impl Config {
 
     /// Every rule at once, so one run of `--check-config` shows them all.
     pub fn check(&self) -> Result<(), Vec<String>> {
+        self.check_with(&host_user)
+    }
+
+    /// [`Config::check`] with the user lookup given: one that needs no host numbers a name by
+    /// the name, so two names stay two users (`hostside-check --off-host`).
+    pub fn check_with(&self, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<(), Vec<String>> {
         let mut bad: Vec<String> = Vec::new();
         if !self.db_path.is_absolute() {
             bad.push("db_path: not an absolute path".into());
@@ -1097,7 +1153,7 @@ impl Config {
         if self.audit.retention_days == 0 {
             bad.push("audit.retention_days: at least 1".into());
         }
-        if let Err(e) = self.listen.runner_uid.resolve() {
+        if let Err(e) = self.listen.runner_uid.resolve_with(user) {
             bad.push(format!("listen.runner_uid: {e}"));
         }
         let mut paths: BTreeSet<&Path> = BTreeSet::new();
@@ -1412,7 +1468,7 @@ impl Config {
             if !valid_plain_name(name) {
                 bad.push(format!("host_callers.{name}: a name is ^[a-z0-9][a-z0-9_-]{{0,63}}$"));
             }
-            match a.listen.uid.resolve() {
+            match a.listen.uid.resolve_with(user) {
                 Err(e) => bad.push(format!("host_callers.{name}.listen.uid: {e}")),
                 Ok(0) => bad.push(format!("host_callers.{name}.listen.uid: not root")),
                 Ok(uid) => {
@@ -1658,24 +1714,24 @@ fn merge_fragment(root: &mut toml::Table, part: toml::Table, file: &Path) -> Res
 fn read_owned(p: &Path, owner_uid: u32) -> Result<String, String> {
     use std::io::Read;
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
-    let link = std::fs::symlink_metadata(p).map_err(|e| at(&e))?;
+    let link = std::fs::symlink_metadata(p).map_err(|e| at(&access_error(&e)))?;
     if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != owner_uid {
         return Err(at(&format!("a link owned by uid {}, neither root nor the gateway's own", link.uid())));
     }
-    let mut file = std::fs::File::open(p).map_err(|e| at(&e))?;
-    let md = file.metadata().map_err(|e| at(&e))?;
+    let mut file = std::fs::File::open(p).map_err(|e| at(&access_error(&e)))?;
+    let md = file.metadata().map_err(|e| at(&access_error(&e)))?;
     if !md.is_file() {
         return Err(at(&"not a regular file"));
     }
     judge_owner(p, &md, owner_uid)?;
     // Where the opened file really is: its directory is judged too.
-    let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).map_err(|e| at(&e))?;
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).map_err(|e| at(&access_error(&e)))?;
     if let Some(dir) = real.parent() {
-        let dmd = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let dmd = std::fs::metadata(dir).map_err(|e| format!("{}: {}", dir.display(), access_error(&e)))?;
         judge_owner(dir, &dmd, owner_uid)?;
     }
     let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|e| at(&e))?;
+    file.read_to_string(&mut text).map_err(|e| at(&access_error(&e)))?;
     Ok(text)
 }
 
@@ -1693,11 +1749,11 @@ fn judge_owner(p: &Path, md: &std::fs::Metadata, owner_uid: u32) -> Result<(), S
 fn owner_writable_only(p: &Path, owner_uid: u32) -> Result<(), String> {
     // A link is judged as well as what it leads to: whoever may replace the
     // link decides which file is read.
-    let link = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let link = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {}", p.display(), access_error(&e)))?;
     if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != owner_uid {
         return Err(format!("{}: a link owned by uid {}, neither root nor the gateway's own", p.display(), link.uid()));
     }
-    let md = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let md = std::fs::metadata(p).map_err(|e| format!("{}: {}", p.display(), access_error(&e)))?;
     judge_owner(p, &md, owner_uid)
 }
 

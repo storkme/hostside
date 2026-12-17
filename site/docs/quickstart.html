@@ -123,7 +123,11 @@ names each mistake by its file and key (<code>error: /etc/hostside/config.toml: 
 and must end <code>hostside-check: no errors</code> before anything starts. It takes
 the installed paths by default; <code>--broker</code>, <code>--runner</code> and <code>--gateway</code> name
 others, and a runner or gateway file that is not there is no error (a note
-says which checks were skipped).</p>
+says which checks were skipped). Where the files are written on another
+machine than the host, <code>hostside-check --off-host</code> (with the three paths) does
+the comparing there, without the users and paths only the host has, and says
+on its last line that it was partial: run it again on the host, as root,
+before the units start.</p>
 <h2 id="1-run-commands">1. Run commands</h2>
 <p>One client, <code>assistant</code>: in the config, one client. It gets sandboxes with
 no network and no capability. Two programs: the broker, which the client

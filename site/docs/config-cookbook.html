@@ -103,11 +103,26 @@ If the client is a tool you run as yourself, <a href="#8-a-trusted-client-your-o
 is a few lines.</em></p>
 <p><strong>Checking.</strong> Each program checks its own file, and each check needs a
 different user:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>run</th><th>as</th><th>a pass prints</th></tr></thead><tbody><tr><td><code>hostsided --check-config</code></td><td>any user that can read the file</td><td><code>config OK: /etc/hostside/config.toml: N client(s), N runner(s)</code>, then a line per runner, the control socket if any, the clients' sizes and the audit's days</td></tr><tr><td><code>hostside-runner --check-config</code></td><td>root</td><td><code>hostside-runner: /etc/hostside/runner.toml is valid</code>, then a line per thing it found (<code>listen.uid: hostside is uid …</code>, each file, the state filesystem's free bytes, any <code>warning:</code>)</td></tr><tr><td><code>hostside-gateway --check-config /etc/hostside-gateway/config.toml</code></td><td><code>hostside-gateway</code> (<code>sudo -u hostside-gateway …</code>)</td><td><code>ok: N capabilities, N upstreams, N host callers</code></td></tr><tr><td><code>hostside-check</code></td><td>root (<code>sudo hostside-check</code>)</td><td><code>ok:</code> per file, then <code>hostside-check: no errors, no warnings</code>: the three files against each other, after each one's own rules</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>run</th><th>as</th><th>a pass prints</th></tr></thead><tbody><tr><td><code>hostsided --check-config</code></td><td>any user that can read the file</td><td><code>config OK: /etc/hostside/config.toml: N client(s), N runner(s)</code>, then a line per runner, the control socket if any, the clients' sizes and the audit's days</td></tr><tr><td><code>hostside-runner --check-config</code></td><td>root</td><td><code>hostside-runner: /etc/hostside/runner.toml is valid</code>, then a line per thing it found (<code>listen.uid: hostside is uid …</code>, each file, the state filesystem's free bytes, any <code>warning:</code>)</td></tr><tr><td><code>hostside-gateway --check-config /etc/hostside-gateway/config.toml</code></td><td><code>hostside-gateway</code> (<code>sudo -u hostside-gateway …</code>)</td><td><code>ok: N capabilities, N upstreams, N host callers</code></td></tr><tr><td><code>hostside-check</code></td><td>root (<code>sudo hostside-check</code>); any user, on any machine, with <code>--off-host</code> (below)</td><td><code>ok:</code> per file, then <code>hostside-check: no errors, no warnings</code>: the three files against each other, after each one's own rules</td></tr></tbody></table></div>
 <p>The first three read one file each. The fourth reads all three, so it is
 the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; <code>sudo scripts/install.sh --check</code> runs
 the four.</p>
+<p>On a machine that is not the host (the laptop the files are written on, a CI
+job) the fourth fails for reasons that are no mistake in the files: <code>no such user "chatbot"</code>, a kernel that is not there or is <code>Permission denied</code>.
+<code>hostside-check --off-host --broker … --runner … --gateway …</code> reads and
+compares the three files all the same, and leaves out what only the host can
+answer: whether a user exists (a name stands for itself: two names are two
+users), whether a kernel, image, binary, bundle or state directory is there, whose it is, its mode and its filesystem, and
+<code>/etc/subuid</code> and <code>/etc/subgid</code>. A grant off the menu, a size the runner
+refuses and a socket the broker does not name are still errors, exit 1. A name the daemons refuse from its text alone (a NUL) is refused here too. Where the control
+socket's, the clients' and a gateway's host callers' users are written both as numbers and
+as names, a note says that whether a name is one of those numbers was not judged. Each
+kind it left out is a <code>note: off-host: 3 users not looked up (…)</code> line, and
+the last line says <code>partial (--off-host)</code>: the host's own run, without the
+flag, is still owed before anything starts there. The gateway's
+<code>conf_dir</code> is not read, here or not (what a directory of this machine holds
+is the host's to say), so with a <code>conf_dir</code> in the gateway's file the gateway's file is not checked at all (its own rules, the grants against its menu and the capability sockets; one note says so, and the last line counts it among the notes that said what was not checked); with no <code>conf_dir</code> the menu is whole and everything is judged as on the host. It is refused beside <code>--tmpfiles</code> and <code>--gateway-user</code>, exit 2.</p>
 <h2 id="private-connection-audit-hs-111">Private connection audit (HS-111)</h2>
 <p><code>audit_connections = true</code> under <code>[clients.&lt;name&gt;]</code> enables bounded private
 egress connection rows for that client's new sessions. It defaults to false.

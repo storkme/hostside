@@ -18,12 +18,29 @@ different user:
 | `hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N client(s), N runner(s)`, then a line per runner, the control socket if any, the clients' sizes and the audit's days |
 | `hostside-runner --check-config` | root | `hostside-runner: /etc/hostside/runner.toml is valid`, then a line per thing it found (`listen.uid: hostside is uid …`, each file, the state filesystem's free bytes, any `warning:`) |
 | `hostside-gateway --check-config /etc/hostside-gateway/config.toml` | `hostside-gateway` (`sudo -u hostside-gateway …`) | `ok: N capabilities, N upstreams, N host callers` |
-| `hostside-check` | root (`sudo hostside-check`) | `ok:` per file, then `hostside-check: no errors, no warnings`: the three files against each other, after each one's own rules |
+| `hostside-check` | root (`sudo hostside-check`); any user, on any machine, with `--off-host` (below) | `ok:` per file, then `hostside-check: no errors, no warnings`: the three files against each other, after each one's own rules |
 
 The first three read one file each. The fourth reads all three, so it is
 the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; `sudo scripts/install.sh --check` runs
 the four.
+
+On a machine that is not the host (the laptop the files are written on, a CI
+job) the fourth fails for reasons that are no mistake in the files: `no such
+user "chatbot"`, a kernel that is not there or is `Permission denied`.
+`hostside-check --off-host --broker … --runner … --gateway …` reads and
+compares the three files all the same, and leaves out what only the host can
+answer: whether a user exists (a name stands for itself: two names are two
+users), whether a kernel, image, binary, bundle or state directory is there, whose it is, its mode and its filesystem, and
+`/etc/subuid` and `/etc/subgid`. A grant off the menu, a size the runner
+refuses and a socket the broker does not name are still errors, exit 1. A name the daemons refuse from its text alone (a NUL) is refused here too. Where the control
+socket's, the clients' and a gateway's host callers' users are written both as numbers and
+as names, a note says that whether a name is one of those numbers was not judged. Each
+kind it left out is a `note: off-host: 3 users not looked up (…)` line, and
+the last line says `partial (--off-host)`: the host's own run, without the
+flag, is still owed before anything starts there. The gateway's
+`conf_dir` is not read, here or not (what a directory of this machine holds
+is the host's to say), so with a `conf_dir` in the gateway's file the gateway's file is not checked at all (its own rules, the grants against its menu and the capability sockets; one note says so, and the last line counts it among the notes that said what was not checked); with no `conf_dir` the menu is whole and everything is judged as on the host. It is refused beside `--tmpfiles` and `--gateway-user`, exit 2.
 
 ## Private connection audit (HS-111)
 

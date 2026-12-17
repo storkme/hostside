@@ -1152,18 +1152,25 @@ impl Config {
     /// (crates/check), which reads this config beside the runner's and the
     /// gateway's, runs the same.
     pub fn host_problems(&self) -> Vec<String> {
+        self.host_problems_with(&host_user)
+    }
+
+    /// [`Config::host_problems`] with the user lookup given: `hostside-check --off-host`
+    /// gives one that needs no host (it numbers a name by the name), so that the
+    /// control socket's uid is still compared with each client's by name.
+    pub fn host_problems_with(&self, user: &dyn Fn(&str) -> Result<u32, String>) -> Vec<String> {
         let mut problems = Vec::new();
         for (name, a) in &self.clients {
-            if let Err(e) = a.listen.uid.resolve() {
+            if let Err(e) = a.listen.uid.resolve_with(user) {
                 problems.push(format!("client {name}: {e}"));
             }
         }
         if let Some(c) = &self.control {
-            if let Err(e) = c.listen.uid.resolve() {
+            if let Err(e) = c.listen.uid.resolve_with(user) {
                 problems.push(format!("control: {e}"));
             }
         }
-        problems.extend(self.control_uid_problem());
+        problems.extend(self.control_uid_problem_with(user));
         problems
     }
 
@@ -1174,14 +1181,21 @@ impl Config {
     /// logs those too, so they are kept apart ([`Config::old_name_lines`]).
     /// Each line begins with `path`.
     pub fn check_config_warnings(&self, path: &str) -> Vec<String> {
+        self.check_config_warnings_with(path, &host_user, true)
+    }
+
+    /// [`Config::check_config_warnings`] with the user lookup given (see [`Config::host_problems_with`]).
+    /// With `absence_known` false, a user that no client has is not said (the lookup could not tell
+    /// whether one does).
+    pub fn check_config_warnings_with(&self, path: &str, user: &dyn Fn(&str) -> Result<u32, String>, absence_known: bool) -> Vec<String> {
         let mut lines = self.unused_scope_lines(path);
-        if let (Some(uid), names) = self.clients_on_control_uid() {
+        if let (Some(uid), names) = self.clients_on_control_uid_with(user) {
             if !names.is_empty() {
                 lines.push(format!(
                     "{path}: control: uid {uid} is also the uid of client {} (share_client_uid = true)",
                     names.join(", ")
                 ));
-            } else if self.control.as_ref().is_some_and(|c| c.share_client_uid) {
+            } else if absence_known && self.control.as_ref().is_some_and(|c| c.share_client_uid) {
                 // A key left from a shared machine would let a later client on
                 // the control's uid through without a refusal: say it is unused.
                 lines.push(format!(
@@ -1197,16 +1211,21 @@ impl Config {
     /// `[control]`; a uid that does not resolve is left out here, because
     /// the start and `--check-config` stop on it themselves.
     pub fn clients_on_control_uid(&self) -> (Option<u32>, Vec<String>) {
+        self.clients_on_control_uid_with(&host_user)
+    }
+
+    /// [`Config::clients_on_control_uid`] with the user lookup given (see [`Config::host_problems_with`]).
+    pub fn clients_on_control_uid_with(&self, user: &dyn Fn(&str) -> Result<u32, String>) -> (Option<u32>, Vec<String>) {
         let Some(c) = &self.control else {
             return (None, vec![]);
         };
-        let Ok(uid) = c.listen.uid.resolve() else {
+        let Ok(uid) = c.listen.uid.resolve_with(user) else {
             return (None, vec![]);
         };
         let names = self
             .clients
             .iter()
-            .filter(|(_, a)| a.listen.uid.resolve().is_ok_and(|u| u == uid))
+            .filter(|(_, a)| a.listen.uid.resolve_with(user).is_ok_and(|u| u == uid))
             .map(|(n, _)| n.clone())
             .collect();
         (Some(uid), names)
@@ -1215,7 +1234,12 @@ impl Config {
     /// The refusal of a control socket on a client's uid, unless
     /// `share_client_uid` allows it (HS-38).
     pub fn control_uid_problem(&self) -> Option<String> {
-        let (uid, names) = self.clients_on_control_uid();
+        self.control_uid_problem_with(&host_user)
+    }
+
+    /// [`Config::control_uid_problem`] with the user lookup given (see [`Config::host_problems_with`]).
+    pub fn control_uid_problem_with(&self, user: &dyn Fn(&str) -> Result<u32, String>) -> Option<String> {
+        let (uid, names) = self.clients_on_control_uid_with(user);
         let (Some(uid), false) = (uid, names.is_empty()) else {
             return None;
         };
@@ -1233,20 +1257,34 @@ impl Config {
 
 impl UidSpec {
     pub fn resolve(&self) -> Result<u32, String> {
+        self.resolve_with(&host_user)
+    }
+
+    /// The uid, a name looked up by `user`: this host's users ([`UidSpec::resolve`]), or
+    /// whatever a caller that is not on the host gives (`hostside-check --off-host`).
+    pub fn resolve_with(&self, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<u32, String> {
         match self {
             UidSpec::Num(n) => Ok(*n),
-            UidSpec::Name(name) => {
-                let c = std::ffi::CString::new(name.as_str())
-                    .map_err(|_| format!("bad user name {name:?}"))?;
-                // Called once at start, before anything else could call getpw*.
-                let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-                if pw.is_null() {
-                    return Err(format!("no such user {name:?}"));
-                }
-                Ok(unsafe { (*pw).pw_uid })
-            }
+            UidSpec::Name(name) => user(name),
         }
     }
+}
+
+/// The name as `getpwnam` takes it: what is refused here is refused from the text alone, with no
+/// look at the host (`hostside-check --off-host` asks it of a name it does not look up).
+pub fn user_cstring(name: &str) -> Result<std::ffi::CString, String> {
+    std::ffi::CString::new(name).map_err(|_| format!("bad user name {name:?}"))
+}
+
+/// A user of this host by name (`getpwnam`).
+fn host_user(name: &str) -> Result<u32, String> {
+    let c = user_cstring(name)?;
+    // Called once at start, before anything else could call getpw*.
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        return Err(format!("no such user {name:?}"));
+    }
+    Ok(unsafe { (*pw).pw_uid })
 }
 
 /// Which network-profile changes a client may make: its `widen` setting

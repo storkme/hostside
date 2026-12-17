@@ -11,18 +11,23 @@
 //!   daemons' own form (`error: <file>: <key>: <sentence>`), then a one-line
 //!   summary. A runner or gateway file that is not there is no error: the
 //!   checks that need it are skipped, and a note says which.
+//! - `--off-host`: the same on a machine that is not the host (a laptop, a CI job): what only
+//!   the host can answer is not asked (who the users are, what is at each path, `/etc/subuid`),
+//!   each kind said in a `note:`, and the last line says the check was partial. Everything
+//!   inside the files and between them is checked as it is on the host.
 //! - Exit 0 with no error (a warning is none), 1 with one, 2 for a file that
 //!   cannot be read or is not TOML, or for a wrong argument.
 
 use std::io::ErrorKind;
 use std::path::Path;
 
-use hostside_check::{check, subordinate_ranges, Files, Level};
+use hostside_check::{check, subordinate_ranges, Files, Level, Users};
 use hostside_gateway::config::Config as GatewayConfig;
-use hostside_runner::config::Config as RunnerConfig;
+use hostside_runner::config::{access_error, Config as RunnerConfig, OffHost};
 use hostsided::config::Config as BrokerConfig;
 
 const USAGE: &str = "usage: hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
+       hostside-check --off-host [--broker PATH] [--runner PATH] [--gateway PATH]
        hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]";
 
 /// The broker's user (deploy/hostsided.service's `User=`): the owner of each directory
@@ -67,6 +72,18 @@ runner's file if the front is elsewhere.
                        file, its conf_dir and the fragments are judged that user's, as the
                        gateway's own check judges them. A user that is not there: a note, and
                        root's alone.
+  --off-host           for a machine that is not the host (a laptop, a CI job): the three files are
+                       read and compared as above, and what only the host can answer is not asked:
+                       whether a user exists (a name stands for itself: two names are two users),
+                       whether a kernel, image, binary, bundle or state directory is there, whose it
+                       is, its mode and its filesystem, and /etc/subuid and /etc/subgid. With a conf_dir in the gateway's
+                       file its fragments are not read, so that file is not checked at all (its own rules, the
+                       grants against its menu, the capability sockets): one note, counted on the last line.
+                       Each kind is a note, with a count. The check is partial, and the last line
+                       says so: the host's own run of hostside-check, without --off-host, is still
+                       owed. Every other problem is found and is an error as it is on the host.
+                       Not with --tmpfiles, which asks the host for each user's group, nor with
+                       --gateway-user, which names who judges files this does not look at.
 
 Exit 0 with no error (a warning is none), 1 with an error, 2 for a file that cannot be read
 or is not TOML, or for a wrong argument.
@@ -102,6 +119,12 @@ enum Flag {
     BrokerUser,
 }
 
+/// Who reads each file in service, for a "Permission denied" to say (deploy/*.service): the
+/// broker is `hostside`, the runner is root, the gateway is `hostside-gateway`.
+const BROKER_READER: &str = "the broker (user hostside)";
+const RUNNER_READER: &str = "the runner (root)";
+const GATEWAY_READER: &str = "the gateway (its own user)";
+
 impl Flag {
     fn word(self) -> &'static str {
         match self {
@@ -126,6 +149,7 @@ fn run(args: Vec<String>) -> i32 {
     // Each flag's value, in `Flag`'s order: three paths and the gateway's user.
     let mut values: [Option<String>; 5] = [None, None, None, None, None];
     let mut tmpfiles = false;
+    let mut off_host = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let flag = match arg.as_str() {
@@ -138,6 +162,12 @@ fn run(args: Vec<String>) -> i32 {
             "--gateway" => Flag::Gateway,
             "--gateway-user" => Flag::GatewayUser,
             "--broker-user" => Flag::BrokerUser,
+            "--off-host" => {
+                if std::mem::replace(&mut off_host, true) {
+                    usage("--off-host is given twice");
+                }
+                continue;
+            }
             "--tmpfiles" => {
                 if std::mem::replace(&mut tmpfiles, true) {
                     usage("--tmpfiles is given twice");
@@ -154,6 +184,12 @@ fn run(args: Vec<String>) -> i32 {
         }
     }
     let [broker, runner, gateway, gateway_user, broker_user] = values;
+    if tmpfiles && off_host {
+        usage("--off-host is not read with --tmpfiles: it asks the host for each user's group");
+    }
+    if off_host && gateway_user.is_some() {
+        usage("--gateway-user is not read with --off-host: it names who judges the files' owners, and none is looked at");
+    }
     if tmpfiles {
         for (flag, value) in [
             (Flag::Runner, &runner),
@@ -187,14 +223,27 @@ fn run(args: Vec<String>) -> i32 {
     warned(warn);
     let gateway = gateway.unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
 
-    let mut report = Report::default();
-    if !hostside_runner::linux::is_root() {
+    let users = Users::new();
+    if off_host {
+        // Every number the files write, before any name is numbered: none is given to a name.
+        for path in [&broker, &runner, &gateway] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                users.avoid_in(&text);
+            }
+        }
+    }
+    let mut report = Report { users: off_host.then_some(&users), ..Report::default() };
+    if !off_host && !hostside_runner::linux::is_root() {
         report.note("not run as root: the three files have three owners, and the runner's check judges its files by theirs. Run it as root".to_string());
     }
-    let gateway_uid = gateway_uid_of(
-        &gateway_user.unwrap_or_else(|| DEFAULT_GATEWAY_USER.to_string()),
-        &mut report,
-    );
+    let gateway_uid = if off_host {
+        0
+    } else {
+        gateway_uid_of(
+            &gateway_user.unwrap_or_else(|| DEFAULT_GATEWAY_USER.to_string()),
+            &mut report,
+        )
+    };
     let files = Files {
         broker: Path::new(&broker),
         runner: Path::new(&runner),
@@ -206,6 +255,9 @@ fn run(args: Vec<String>) -> i32 {
     let runner = own_check_runner(&runner, &mut report);
     let gateway = own_check_gateway(&gateway, gateway_uid, &mut report);
     if let Some(broker) = broker.there() {
+        if off_host {
+            report.mixed = hostside_check::mixed_users(broker, gateway.there());
+        }
         for finding in check(broker, runner.there(), gateway.there()) {
             report.line(finding.level, finding.line(&files));
         }
@@ -215,7 +267,9 @@ fn run(args: Vec<String>) -> i32 {
                 .to_string(),
         );
     }
-    if let Some(runner) = runner.there() {
+    if let (Some(_), true) = (runner.there(), off_host) {
+        report.subids = vec![SUBUID.to_string(), SUBGID.to_string()];
+    } else if let Some(runner) = runner.there() {
         let subuid = read_subids(SUBUID, &mut report);
         let subgid = read_subids(SUBGID, &mut report);
         for finding in subordinate_ranges(subuid.as_deref(), subgid.as_deref(), runner) {
@@ -235,7 +289,7 @@ fn print_tmpfiles(broker: &str, user: &str) -> i32 {
     if user.chars().any(|c| c.is_whitespace() || c == '%') {
         usage("--broker-user must be a user name, as one word");
     }
-    let text = read_required(broker);
+    let text = read_required(broker, BROKER_READER);
     let cfg = match BrokerConfig::parse_all(&text) {
         Ok(cfg) => cfg,
         Err(problems) => {
@@ -329,16 +383,26 @@ fn warned(warn: Option<String>) {
 }
 
 /// What was printed, for the summary and the exit: errors, warnings, and the notes that said
-/// checks were skipped.
+/// checks were skipped. With `--off-host`, `users` numbers the names that were not looked up, and
+/// `paths` and `subids` are what else was passed over, in the order it was met.
 #[derive(Default)]
-struct Report {
+struct Report<'a> {
     errors: usize,
     warnings: usize,
     skipped: usize,
+    users: Option<&'a Users>,
+    paths: Vec<String>,
+    subids: Vec<String>,
+    /// Users written as numbers and as names where the checks compare them.
+    mixed: Option<(Vec<String>, Vec<String>)>,
 }
 
-impl Report {
+impl Report<'_> {
     fn line(&mut self, level: Level, line: String) {
+        let line = match self.users {
+            Some(users) => users.named(&line),
+            None => line,
+        };
         println!("{line}");
         match level {
             Level::Error => self.errors += 1,
@@ -364,7 +428,48 @@ impl Report {
         self.skipped += 1;
     }
 
-    fn summary(&self) {
+    /// What `--off-host` passed over: one note for each kind, with its count and the first few
+    /// names.
+    fn off_host_notes(&mut self) {
+        let Some(users) = self.users else { return };
+        let shown = |items: &[String]| {
+            let more = if items.len() > 4 { ", …" } else { "" };
+            format!("{}{more}", items.iter().take(4).map(String::as_str).collect::<Vec<_>>().join(", "))
+        };
+        let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+        let names = users.names();
+        if !names.is_empty() {
+            self.note(format!("off-host: {} not looked up ({})", plural(names.len(), "user"), shown(&names)));
+        }
+        if let Some((numbers, names)) = self.mixed.take() {
+            self.note(format!(
+                "off-host: {} written as numbers ({}) and {} as names ({}): whether a name is one of those numbers was not judged",
+                plural_users(numbers.len()),
+                shown(&numbers),
+                names.len(),
+                shown(&names)
+            ));
+        }
+        let paths = std::mem::take(&mut self.paths);
+        if !paths.is_empty() {
+            self.note(format!(
+                "off-host: {} not looked at ({}): whether each is there, whose it is, its mode and its filesystem",
+                plural(paths.len(), "path"),
+                shown(&paths)
+            ));
+        }
+        let subids = std::mem::take(&mut self.subids);
+        if !subids.is_empty() {
+            self.note(format!(
+                "off-host: {} not read ({}): the runner's uids and gids were not set against the host's ranges",
+                plural(subids.len(), "subordinate id file"),
+                shown(&subids)
+            ));
+        }
+    }
+
+    fn summary(&mut self) {
+        self.off_host_notes();
         let (errors, warnings) = (
             counted(self.errors, "error"),
             counted(self.warnings, "warning"),
@@ -377,8 +482,17 @@ impl Report {
                 counted(self.skipped, "note")
             )
         };
-        println!("hostside-check: {errors}, {warnings}{skipped}");
+        let partial = if self.users.is_some() {
+            "; partial (--off-host): what only the host can answer was not looked at, and the host's own run of hostside-check, without --off-host, is still owed"
+        } else {
+            ""
+        };
+        println!("hostside-check: {errors}, {warnings}{skipped}{partial}");
     }
+}
+
+fn plural_users(n: usize) -> String {
+    if n == 1 { "1 user is".to_string() } else { format!("{n} users are") }
 }
 
 fn counted(n: usize, what: &str) -> String {
@@ -398,11 +512,11 @@ enum Read {
     NotToml(String),
 }
 
-fn read(path: &str) -> Read {
+fn read(path: &str, reader: &str) -> Read {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Read::Missing,
-        Err(e) => return Read::Unreadable(format!("cannot be read: {e}")),
+        Err(e) => return Read::Unreadable(format!("cannot be read: {}", access_error(&e, reader))),
     };
     match text.parse::<toml::Table>() {
         Ok(_) => Read::Text(text),
@@ -411,8 +525,8 @@ fn read(path: &str) -> Read {
 }
 
 /// A file that must be there: the run ends with 2 if it is not, cannot be read or is not TOML.
-fn read_required(path: &str) -> String {
-    match read(path) {
+fn read_required(path: &str, reader: &str) -> String {
+    match read(path, reader) {
         Read::Text(text) => text,
         Read::Missing => unreadable(path, "not there"),
         Read::Unreadable(why) | Read::NotToml(why) => unreadable(path, &why),
@@ -421,8 +535,8 @@ fn read_required(path: &str) -> String {
 
 /// A file that may be absent: `None` then, and a note says what is skipped. One that is there
 /// and cannot be read, or is not TOML, ends the run with 2, as the broker's does.
-fn read_optional(path: &str, what: &str, checks: &str, report: &mut Report) -> Option<String> {
-    match read(path) {
+fn read_optional(path: &str, reader: &str, what: &str, checks: &str, report: &mut Report) -> Option<String> {
+    match read(path, reader) {
         Read::Text(text) => Some(text),
         Read::Missing => {
             report.skipped_note(format!(
@@ -460,7 +574,7 @@ impl<T> Loaded<T> {
 /// The broker's file: its own rules, then what its `--check-config` asks of the host. The
 /// config when both hold, for the comparison; `Failed` when either did not.
 fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
-    let text = read_required(path);
+    let text = read_required(path, BROKER_READER);
     let cfg = match BrokerConfig::parse_all(&text) {
         Ok(cfg) => cfg,
         Err(problems) => {
@@ -470,7 +584,12 @@ fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
             return Loaded::Failed;
         }
     };
-    let problems = cfg.host_problems();
+    // Off the host a name is not looked up: it is numbered, so the control socket's uid is still
+    // compared with each client's by name.
+    let problems = match report.users {
+        Some(users) => cfg.host_problems_with(&|name| hostsided::config::user_cstring(name).map(|_| users.uid(name))),
+        None => cfg.host_problems(),
+    };
     if !problems.is_empty() {
         for p in problems {
             report.error(format!("{path}: {p}"));
@@ -486,7 +605,16 @@ fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
         .old_name_lines(path)
         .into_iter()
         .chain(hostsided::compat_hs36::old_names_in(path, &text))
-        .chain(cfg.check_config_warnings(path))
+        .chain(match report.users {
+            // A user that no client has is not said when a name and a number are both written
+            // among the control socket's and the clients': the numbers could be the same user.
+            Some(users) => cfg.check_config_warnings_with(
+                path,
+                &|name| hostsided::config::user_cstring(name).map(|_| users.uid(name)),
+                hostside_check::mixed_users(&cfg, None).is_none(),
+            ),
+            None => cfg.check_config_warnings(path),
+        })
     {
         report.warning(line);
     }
@@ -498,13 +626,31 @@ fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
 fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
     let Some(text) = read_optional(
         path,
+        RUNNER_READER,
         "the runner's file",
         "capabilities at the runner, the capability sockets, bundles, sizes and timeouts",
         report,
     ) else {
         return Loaded::Missing;
     };
-    match RunnerConfig::load_and_check_beside(Path::new(path), Path::new(INSTALLED_RUNNER_DIR)) {
+    // Off the host: a name is numbered (a number written is itself, as the runner takes it) and no
+    // path is looked at.
+    let loaded = match report.users {
+        Some(users) => {
+            let user = |name: &str| -> std::io::Result<u32> {
+                match name.parse() {
+                    Ok(n) => Ok(n),
+                    Err(_) => hostside_runner::linux::user_cstring(name).map(|_| users.uid(name)),
+                }
+            };
+            let off = OffHost { user: &user, unlooked: Default::default() };
+            let loaded = RunnerConfig::load_and_check_off_host(Path::new(path), Path::new(INSTALLED_RUNNER_DIR), &off);
+            report.paths.extend(off.unlooked.into_inner());
+            loaded
+        }
+        None => RunnerConfig::load_and_check_beside(Path::new(path), Path::new(INSTALLED_RUNNER_DIR)),
+    };
+    match loaded {
         Ok((cfg, lines)) => {
             println!("ok: {path}: the runner's own rules hold");
             // Its report's `warning:` lines (the state filesystem), as its `--check-config` prints them.
@@ -544,13 +690,40 @@ fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
 fn own_check_gateway(path: &str, gateway_uid: u32, report: &mut Report) -> Loaded<GatewayConfig> {
     let Some(text) = read_optional(
         path,
+        GATEWAY_READER,
         "the gateway's file",
         "grants against the menu, their scope and limits, and the capability sockets",
         report,
     ) else {
         return Loaded::Missing;
     };
-    match GatewayConfig::load_for(Path::new(path), gateway_uid) {
+    let loaded = match report.users {
+        Some(users) => {
+            // A conf_dir's fragments are not read off the host, so the menu is not whole, and
+            // nothing is judged against it: the file is not loaded, and the checks that need
+            // the gateway's menu are skipped as a block. Its text is still held to what the host
+            // refuses from the text alone (a NUL).
+            let dir = text.parse::<toml::Table>().ok().and_then(|t| t.get("conf_dir").and_then(|v| v.as_str().map(String::from)));
+            if let Some(dir) = dir {
+                if dir.contains('\0') {
+                    // What the host's own check says of it: its metadata call refuses a NUL at once.
+                    let why = std::fs::symlink_metadata(&dir).err().map_or_else(String::new, |e| e.to_string());
+                    report.error(format!("{path}: {dir}: {why}"));
+                    report.skipped_note(format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
+                    return Loaded::Failed;
+                }
+                report.skipped_note(format!(
+                    "{path}: conf_dir {dir}: its fragments were not read off-host, so this file was not checked at all: its own rules and every comparison that needs it (the grants against its menu, the capability sockets) were skipped"
+                ));
+                report.paths.push("the gateway's file's conf_dir".to_string());
+                return Loaded::Missing;
+            }
+            report.paths.push("the gateway's file (owner and mode)".to_string());
+            GatewayConfig::load_off_host(Path::new(path), &|name| hostside_gateway::config::user_cstring(name).map(|_| users.uid(name)))
+        }
+        None => GatewayConfig::load_for(Path::new(path), gateway_uid),
+    };
+    match loaded {
         Ok(cfg) => {
             println!(
                 "ok: {path}: the gateway's own rules hold ({} capabilities, {} upstreams)",

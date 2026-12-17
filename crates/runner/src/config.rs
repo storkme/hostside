@@ -82,10 +82,51 @@ pub enum Uid {
 impl Uid {
     /// The uid: the number, or the uid of the user named (`no user named …` when there is none).
     pub fn resolve(&self) -> io::Result<u32> {
+        self.resolve_with(&linux::resolve_uid)
+    }
+
+    /// The uid, a name looked up by `user`: this host's users ([`Uid::resolve`]), or whatever a
+    /// caller that is not on the host gives (`hostside-check --off-host`).
+    pub fn resolve_with(&self, user: &dyn Fn(&str) -> io::Result<u32>) -> io::Result<u32> {
         match self {
             Uid::Number(n) => Ok(*n),
-            Uid::Name(name) => linux::resolve_uid(name),
+            Uid::Name(name) => user(name),
         }
+    }
+}
+
+/// What a check does not ask of the machine it runs on (`hostside-check --off-host`): who the
+/// users are, and what is at each path. `user` looks a name up (a number is itself, as
+/// [`linux::resolve_uid`] takes it); `unlooked` collects, in the order they were passed over,
+/// the keys whose path was not looked at. The daemons never make one: their check asks all of it.
+pub struct OffHost<'a> {
+    pub user: &'a dyn Fn(&str) -> io::Result<u32>,
+    pub unlooked: std::cell::RefCell<Vec<String>>,
+}
+
+impl OffHost<'_> {
+    fn skip(&self, key: impl Into<String>) {
+        self.unlooked.borrow_mut().push(key.into());
+    }
+}
+
+/// An error of touching a path as the check does it, said with who reads the path in service when
+/// the answer was "Permission denied": the runner's check ran as some user, and the runner reads
+/// as root (deploy/hostside-runner.service has no `User=`; docs/runner.md, *Where it runs, and as
+/// whom*). The one shape of that sentence: the gateway's and the checker's say it the same way.
+pub fn path_error(e: &io::Error) -> String {
+    access_error(e, "the runner (root)")
+}
+
+/// `e`, and for a "Permission denied" which uid tried and who reads it in service.
+pub fn access_error(e: &io::Error, reader: &str) -> String {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        format!(
+            "{e}: this check ran as uid {}; in service {reader} reads it, so run the check as that user",
+            linux::euid()
+        )
+    } else {
+        e.to_string()
     }
 }
 
@@ -345,11 +386,27 @@ impl Config {
         Self::load_and_check_in(path, &Ok(runner_dir.to_path_buf()))
     }
 
+    /// [`Config::load_and_check_beside`] on a machine that is not the runner's
+    /// (`hostside-check --off-host`): every rule inside the file holds as it does there, and what
+    /// only the host can answer (the users, and what is at each path) is not asked: `off` says
+    /// how, and collects what was passed over.
+    pub fn load_and_check_off_host(path: &Path, runner_dir: &Path, off: &OffHost) -> Result<(Config, Vec<String>), Vec<String>> {
+        Self::load_and_check_with(path, &Ok(runner_dir.to_path_buf()), Some(off))
+    }
+
     fn load_and_check_in(path: &Path, runner_dir: &io::Result<PathBuf>) -> Result<(Config, Vec<String>), Vec<String>> {
+        Self::load_and_check_with(path, runner_dir, None)
+    }
+
+    fn load_and_check_with(
+        path: &Path,
+        runner_dir: &io::Result<PathBuf>,
+        off: Option<&OffHost>,
+    ) -> Result<(Config, Vec<String>), Vec<String>> {
         let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
         let defaulted = cfg.fill_cap_defaults(runner_dir);
-        let report = cfg.check_filled(&defaulted, runner_dir)?;
+        let report = cfg.check_filled(&defaulted, runner_dir, off)?;
         Ok((cfg, report))
     }
 
@@ -359,7 +416,7 @@ impl Config {
         let mut filled = self.clone();
         let dir = running_dir();
         let defaulted = filled.fill_cap_defaults(&dir);
-        filled.check_filled(&defaulted, &dir)
+        filled.check_filled(&defaulted, &dir, None)
     }
 
     /// Gives the other four `cap_*` keys theirs by default when `cap_service_uid` is set and they
@@ -403,12 +460,22 @@ impl Config {
 
     /// What `--check-config` says of capabilities: `off`, or `on` and each of the five `cap_*`
     /// settings in force, marked `given` or `default`. `Err` names a user the host has not.
+    #[cfg(test)]
     fn cap_report(&self, defaulted: &[&'static str]) -> Result<Vec<String>, String> {
+        self.cap_report_off(defaulted, None)
+    }
+
+    /// [`Config::cap_report`], the user looked up as `off` says when it is given.
+    fn cap_report_off(&self, defaulted: &[&'static str], off: Option<&OffHost>) -> Result<Vec<String>, String> {
         let mark = |key: &'static str| if defaulted.contains(&key) { "default" } else { "given" };
         let Some(uid) = &self.cap_service_uid else {
             return Ok(vec!["capabilities: off".into()]);
         };
-        let resolved = uid.resolve().map_err(|e| format!("cap_service_uid: {uid}: {e}"))?;
+        let resolved = match off {
+            Some(off) => uid.resolve_with(off.user),
+            None => uid.resolve(),
+        }
+        .map_err(|e| format!("cap_service_uid: {uid}: {e}"))?;
         Ok(vec![
             "capabilities: on".into(),
             match uid {
@@ -424,7 +491,7 @@ impl Config {
 
     /// The check, over a config whose capability defaults are filled in (`defaulted` says which
     /// were). [`Config::check`] and [`Config::load_and_check`] are the way in.
-    fn check_filled(&self, defaulted: &[&'static str], runner_dir: &io::Result<PathBuf>) -> Result<Vec<String>, Vec<String>> {
+    fn check_filled(&self, defaulted: &[&'static str], runner_dir: &io::Result<PathBuf>, off: Option<&OffHost>) -> Result<Vec<String>, Vec<String>> {
         let mut problems = Vec::new();
         let mut report = Vec::new();
         let lim = &self.limits;
@@ -578,16 +645,20 @@ impl Config {
             }
         }
         if problems.is_empty() {
-            self.check_files(defaulted, &mut problems, &mut report);
+            match off {
+                Some(off) => self.check_files_off_host(off, &mut problems, &mut report),
+                None => self.check_files(defaulted, &mut problems, &mut report),
+            }
         }
         if problems.is_empty() {
-            match linux::resolve_uid(&self.listen.uid) {
+            let user = off.map_or(&linux::resolve_uid as &dyn Fn(&str) -> io::Result<u32>, |off| off.user);
+            match user(&self.listen.uid) {
                 Ok(uid) => report.push(format!("listen.uid: {} is uid {uid}", self.listen.uid)),
                 Err(e) => problems.push(format!("listen.uid: {}: {e}", self.listen.uid)),
             }
         }
         if problems.is_empty() {
-            match self.cap_report(defaulted) {
+            match self.cap_report_off(defaulted, off) {
                 Ok(lines) => report.extend(lines),
                 Err(problem) => problems.push(problem),
             }
@@ -597,6 +668,68 @@ impl Config {
         } else {
             Err(problems)
         }
+    }
+
+    /// The jailer names the jail after the firecracker binary's file name: a rule of the path as
+    /// written, which needs no host.
+    fn firecracker_name_problem(&self) -> Option<String> {
+        self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true).then(|| {
+            format!(
+                "firecracker: {} is not a file named `firecracker`: the jailer names the jail after it",
+                self.firecracker.display()
+            )
+        })
+    }
+
+    /// The vsock socket's path is bounded by sockaddr_un (108 bytes with its NUL): a rule of the
+    /// path as written, which needs no host.
+    fn socket_path_problem(&self) -> Option<String> {
+        let longest = self
+            .state_dir
+            .join("jail/firecracker")
+            .join("x".repeat(40))
+            .join("root/v.sock_1080");
+        (longest.as_os_str().len() > 107).then(|| {
+            format!(
+                "state_dir: {} is too long: a jail's socket path would exceed 107 bytes",
+                self.state_dir.display()
+            )
+        })
+    }
+
+    /// [`Config::check_files`] for a check off the host: the two rules of the paths as written
+    /// hold, and every path is passed over, said to `off` by its key, with no look at what is
+    /// there (whether it is, whose, its mode, its filesystem and what is free on it).
+    fn check_files_off_host(&self, off: &OffHost, problems: &mut Vec<String>, report: &mut Vec<String>) {
+        for key in ["jailer", "firecracker", "proxy", "kernel", "image"] {
+            off.skip(key);
+        }
+        if self.cap_front.is_some() {
+            off.skip("cap_front");
+        }
+        for name in self.bundles.keys() {
+            off.skip(format!("bundles.{name}"));
+        }
+        off.skip("state_dir");
+        // What the host's stat refuses from the path's bytes alone (a NUL) is refused here too.
+        let mut paths: Vec<(String, &PathBuf)> = vec![
+            ("jailer".into(), &self.jailer),
+            ("firecracker".into(), &self.firecracker),
+            ("proxy".into(), &self.proxy),
+            ("kernel".into(), &self.kernel),
+            ("image".into(), &self.image),
+        ];
+        paths.extend(self.cap_front.iter().map(|p| ("cap_front".to_string(), p)));
+        paths.extend(self.bundles.iter().map(|(n, p)| (format!("bundles.{n}"), p)));
+        paths.push(("state_dir".into(), &self.state_dir));
+        for (name, path) in paths {
+            if let Err(e) = linux::cstr(path) {
+                problems.push(format!("{name}: {}: {}", path.display(), path_error(&e)));
+            }
+        }
+        problems.extend(self.firecracker_name_problem());
+        problems.extend(self.socket_path_problem());
+        report.extend(self.limits.pool_under_one_console().into_iter().map(|w| format!("warning: {w}")));
     }
 
     fn check_files(&self, defaulted: &[&'static str], problems: &mut Vec<String>, report: &mut Vec<String>) {
@@ -616,7 +749,7 @@ impl Config {
         for (name, path, exec, follow, exact_mode) in file_checks {
             let st_res = if follow { linux::stat(path) } else { linux::lstat(path) };
             match st_res {
-                Err(e) => problems.push(format!("{name}: {}: {e}", path.display())),
+                Err(e) => problems.push(format!("{name}: {}: {}", path.display(), path_error(&e))),
                 Ok(st) => {
                     if st.kind != linux::Kind::File {
                         problems.push(format!("{name}: {} is not a regular file", path.display()));
@@ -652,15 +785,10 @@ impl Config {
                 "cap_front is not set: its default is `{CAP_FRONT_FILE}` in the runner's directory ({dir}); set cap_front to name another file"
             ));
         }
-        if self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true) {
-            problems.push(format!(
-                "firecracker: {} is not a file named `firecracker`: the jailer names the jail after it",
-                self.firecracker.display()
-            ));
-        }
+        problems.extend(self.firecracker_name_problem());
         let state = match linux::stat(&self.state_dir) {
             Err(e) => {
-                problems.push(format!("state_dir: {}: {e}", self.state_dir.display()));
+                problems.push(format!("state_dir: {}: {}", self.state_dir.display(), path_error(&e)));
                 return;
             }
             Ok(st) => st,
@@ -706,18 +834,7 @@ impl Config {
                 }
             }
         }
-        // The vsock socket's path is bounded by sockaddr_un (108 bytes with its NUL).
-        let longest = self
-            .state_dir
-            .join("jail/firecracker")
-            .join("x".repeat(40))
-            .join("root/v.sock_1080");
-        if longest.as_os_str().len() > 107 {
-            problems.push(format!(
-                "state_dir: {} is too long: a jail's socket path would exceed 107 bytes",
-                self.state_dir.display()
-            ));
-        }
+        problems.extend(self.socket_path_problem());
         match linux::statfs_available(&self.state_dir) {
             Ok(free) => report.push(format!("state filesystem: {free} bytes free")),
             Err(e) => problems.push(format!("state_dir: {e}")),

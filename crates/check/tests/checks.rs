@@ -972,3 +972,38 @@ fn the_kvm_proofs_trusted_day_configs_are_clean() {
     );
     assert_eq!(findings(&broker, RUNNER, &gateway), Vec::<String>::new());
 }
+
+#[test]
+fn a_denied_path_is_said_in_one_shape_by_the_runner_and_the_gateway() {
+    // HS-171: the runner's and the gateway's "Permission denied" name who tried and who reads in
+    // service in the same words, the reader apart.
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let runner = hostside_runner::config::path_error(&denied);
+    let gateway = hostside_gateway::config::access_error(&denied);
+    assert_eq!(
+        runner.replace("the runner (root)", "READER"),
+        gateway.replace("the gateway (its own user)", "READER"),
+        "{runner} / {gateway}"
+    );
+    assert!(runner.starts_with("permission denied: this check ran as uid ") || runner.starts_with("Permission denied"), "{runner}");
+    assert!(runner.ends_with("reads it, so run the check as that user"), "{runner}");
+    // Anything but a refusal is the error as it was.
+    let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+    assert_eq!(hostside_runner::config::path_error(&gone), gone.to_string());
+    assert_eq!(hostside_gateway::config::access_error(&gone), gone.to_string());
+}
+
+#[test]
+fn a_name_off_the_host_is_numbered_by_the_name() {
+    use hostside_check::Users;
+    let users = Users::new();
+    let (a, b) = (users.uid("tickets"), users.uid("billing"));
+    assert_ne!(a, b, "two names are two users");
+    assert_eq!(users.uid("tickets"), a, "a name is one user");
+    assert_eq!(users.uid("root"), 0);
+    assert_eq!(users.names(), ["tickets", "billing"], "root is no user to look up");
+    assert_eq!(
+        users.named(&format!("control: uid {a} is also the uid of client x, but no client has uid {b}")),
+        "control: user \"tickets\" is also the uid of client x, but no client has user \"billing\""
+    );
+}

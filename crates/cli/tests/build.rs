@@ -77,6 +77,8 @@ fn recipe(toml: &str, files: &[(&str, &str)]) -> PathBuf {
     for (p, c) in files {
         std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
         std::fs::write(dir.join(p), c).unwrap();
+        // Not the umask's: a test that changes a file's mode must start from a known one.
+        std::fs::set_permissions(dir.join(p), std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     dir
 }

@@ -414,7 +414,7 @@ fi
 if ! PATH="${NOSYS_BIN}" "${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run > "$NOSYS_DRY_OUT" 2>&1; then
     fail "--uninstall --dry-run without systemd's tools on PATH was refused"
 fi
-grep -Fxq '20 paths and 3 units were already absent (--verbose lists them).' "$NOSYS_DRY_OUT" \
+grep -Fxq '22 paths and 3 units were already absent (--verbose lists them).' "$NOSYS_DRY_OUT" \
     || fail "--uninstall --dry-run without systemctl did not count the absent units and paths"
 if grep -Fq 'command not found' "$NOSYS_DRY_OUT"; then
     fail "--uninstall --dry-run without systemctl printed a shell's 'command not found'"
@@ -493,6 +493,12 @@ assert_entry f "${STAGE}/opt/hostside-runner/firecracker" "0:0" "755"
 assert_entry f "${STAGE}/opt/hostside-gateway/hostside-gateway" "0:0" "755"
 assert_entry f "${STAGE}/usr/local/bin/hostside" "0:0" "755"
 assert_entry f "${STAGE}/usr/local/lib/hostside/hostside.sha256" "0:0" "644"
+# hostside-check is on PATH too, with its own record (the copy in /opt/hostside is the one the script runs).
+assert_entry f "${STAGE}/usr/local/bin/hostside-check" "0:0" "755"
+assert_entry f "${STAGE}/usr/local/lib/hostside/hostside-check.sha256" "0:0" "644"
+assert_content "${STAGE}/usr/local/bin/hostside-check" "v1-hostside-check"
+assert_content "${STAGE}/usr/local/lib/hostside/hostside-check.sha256" \
+    "$(sha256sum "${FAKE_REPO}/target/release/hostside-check" | cut -d' ' -f1)"
 assert_content "${STAGE}/opt/hostside/hostsided" "v1-hostsided"
 assert_content "${STAGE}/opt/hostside-runner/firecracker" "v1-firecracker"
 assert_content "${STAGE}/usr/local/bin/hostside" "v1-hostside"
@@ -627,6 +633,10 @@ assert_content "${STAGE}/opt/hostside-runner/jailer" "v2-jailer"
 assert_content "${STAGE}/opt/hostside-runner/firecracker" "v2-firecracker"
 assert_content "${STAGE}/opt/hostside-gateway/hostside-gateway" "v2-hostside-gateway"
 assert_content "${STAGE}/usr/local/bin/hostside" "v2-hostside"
+# An upgrade replaces the PATH copy of hostside-check and its record.
+assert_content "${STAGE}/usr/local/bin/hostside-check" "v2-hostside-check"
+assert_content "${STAGE}/usr/local/lib/hostside/hostside-check.sha256" \
+    "$(sha256sum "${FAKE_REPO}/target/release/hostside-check" | cut -d' ' -f1)"
 assert_entry f "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "0:0" "444"
 assert_entry f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
 assert_sparse_copy "${FAKE_CACHE}/kernel/${KERNEL_NAME}" "${STAGE}/var/lib/hostside-runner/images/${KERNEL_NAME}" "$SPARSE_KERNEL_BYTES"
@@ -672,7 +682,7 @@ assert_enable_advice() {
 
 grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$UPGRADE_OUT" \
     || fail "second run did not print the upgrade summary's heading, naming what it found"
-grep -Fxq 'Replaced: the nine binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
+grep -Fxq 'Replaced: the ten binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$UPGRADE_OUT" \
     || fail "upgrade summary did not list what it replaced, the kernel file and the guest image each"
 if grep -Fq 'Installed anew' "$UPGRADE_OUT"; then
     fail "upgrade summary listed something as installed anew though every file was there"
@@ -781,7 +791,9 @@ for removed in \
     "${STAGE}/opt/hostside-gateway/hostside-gateway" \
     "${STAGE}/opt/hostside-gateway" \
     "${STAGE}/usr/local/bin/hostside" \
+    "${STAGE}/usr/local/bin/hostside-check" \
     "${STAGE}/usr/local/lib/hostside/hostside.sha256" \
+    "${STAGE}/usr/local/lib/hostside/hostside-check.sha256" \
     "${STAGE}/usr/local/lib/hostside" \
     "${STAGE}/etc/systemd/system/hostsided.service" \
     "${STAGE}/etc/systemd/system/hostside-runner.service" \
@@ -841,7 +853,7 @@ fi
 UNINSTALL_EMPTY_OUT="${TMP_DIR}/uninstall-empty.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$DRY_STAGE" > "$UNINSTALL_EMPTY_OUT"
 # 14 managed files and 3 /opt directories: all paths, so the line names paths alone.
-grep -Fxq '20 paths were already absent (--verbose lists them).' "$UNINSTALL_EMPTY_OUT" \
+grep -Fxq '22 paths were already absent (--verbose lists them).' "$UNINSTALL_EMPTY_OUT" \
     || fail "--uninstall on empty root did not count the missing paths on one line"
 if grep -Eq '^  ' "$UNINSTALL_EMPTY_OUT"; then
     fail "--uninstall on empty root printed a list without --verbose"
@@ -851,7 +863,7 @@ UNINSTALL_EMPTY_VERBOSE_OUT="${TMP_DIR}/uninstall-empty-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --root "$DRY_STAGE" --verbose > "$UNINSTALL_EMPTY_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$UNINSTALL_EMPTY_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items"
-[ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 20 ] || fail "--verbose listed another number than 20 already absent paths"
+[ "$(grep -c '^  ' "$UNINSTALL_EMPTY_VERBOSE_OUT")" -eq 22 ] || fail "--verbose listed another number than 22 already absent paths"
 grep -Fxq "  ${DRY_STAGE}/opt/hostside-gateway/hostside-gateway" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
 grep -Fxq "  ${DRY_STAGE}/opt/hostside-gateway" "$UNINSTALL_EMPTY_VERBOSE_OUT" || fail "--verbose list lacks an /opt directory"
 if grep -q 'were already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT" || grep -q 'was already absent' "$UNINSTALL_EMPTY_VERBOSE_OUT"; then
@@ -873,7 +885,7 @@ if grep -Fq 'Upgraded an existing install' "$REINSTALL_OUT"; then
 fi
 grep -Fxq 'Replaced: the kernel file and the guest image.' "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not list only the kernel and the image as replaced"
-grep -Fxq 'Installed anew (absent before): the nine binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
+grep -Fxq 'Installed anew (absent before): the ten binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "re-install after --uninstall did not list what it installed anew"
 assert_kept_all "$REINSTALL_OUT" "re-install after --uninstall"
 if grep -Fq 'Created now:' "$REINSTALL_OUT"; then
@@ -907,7 +919,7 @@ rm -f "${STAGE}/var/lib/hostside-runner/images/${IMAGE_NAME}"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$REINSTALL_OUT"
 grep -Fxq "Upgraded an existing install (found: ${STAGE}/etc/systemd/system/hostsided.service)." "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not find the units first"
-grep -Fxq 'Replaced: the nine binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
+grep -Fxq 'Replaced: the ten binaries, the kernel file, the three units, the sysusers snippet and the two program tmpfiles files.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the kernel file alone as replaced"
 grep -Fxq 'Installed anew (absent before): the guest image.' "$REINSTALL_OUT" \
     || fail "upgrade with the image alone absent did not list the image alone as installed anew"
@@ -978,10 +990,10 @@ grep -Fxq "Installed over files left from an earlier install (found: ${LEFT_STAG
 if grep -Fq 'kept configuration' "$LEFT_INSTALL_OUT" || grep -Fq 'Upgraded an existing install' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone called itself an install over a kept configuration, or an upgrade"
 fi
-grep -Fxq 'Replaced: 1 of the nine binaries.' "$LEFT_INSTALL_OUT" \
+grep -Fxq 'Replaced: 1 of the ten binaries.' "$LEFT_INSTALL_OUT" \
     || fail "install over a leftover binary alone did not list the one binary as replaced"
-grep -Fxq 'Installed anew (absent before): 8 of the nine binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$LEFT_INSTALL_OUT" \
-    || fail "install over a leftover binary alone did not list the other eight binaries with the rest as installed anew"
+grep -Fxq 'Installed anew (absent before): 9 of the ten binaries, the kernel file, the guest image, the three units, the sysusers snippet and the two program tmpfiles files.' "$LEFT_INSTALL_OUT" \
+    || fail "install over a leftover binary alone did not list the other nine binaries with the rest as installed anew"
 if grep -Fq 'Kept, untouched:' "$LEFT_INSTALL_OUT"; then
     fail "install over a leftover binary alone listed something as kept"
 fi
@@ -1068,13 +1080,13 @@ assert_absent "${FOR_INSTALL_STAGE}/usr/local/lib/hostside/hostside.sha256"
 grep -Fq "not this script's install" "$FOR_INSTALL_OUT" \
     || fail "install summary did not name the foreign hostside"
 # The summary must not claim the foreign hostside was absent (issue 1).
-if grep -Fq "1 of the nine binaries" "$FOR_INSTALL_OUT"; then
-    fail "install summary claimed the foreign hostside was absent (counted as '1 of the nine binaries')"
+if grep -Fq "1 of the ten binaries" "$FOR_INSTALL_OUT"; then
+    fail "install summary claimed the foreign hostside was absent (counted as '1 of the ten binaries')"
 fi
 # The "Installed anew" line, if printed, must not count the foreign binary.
 if grep -Fq 'Installed anew' "$FOR_INSTALL_OUT"; then
-    # If it mentions binaries, it must say 8 (not 9, not 1).
-    if grep -Fq 'the nine binaries' "$FOR_INSTALL_OUT"; then
+    # If it mentions binaries, it must say 9 (not 10, not 1).
+    if grep -Fq 'the ten binaries' "$FOR_INSTALL_OUT"; then
         fail "install summary counted the foreign hostside among installed-anew binaries"
     fi
 fi
@@ -1083,6 +1095,96 @@ if grep -Fq "all of them are installed anew" "$FOR_INSTALL_OUT" || ! grep -Eq "e
     fail "install summary said all binaries were installed anew but the foreign hostside was kept"
 fi
 rm -rf "$FOR_INSTALL_STAGE"
+
+printf '== 8i. hostside-check on PATH: a foreign /usr/local/bin/hostside-check is left alone by install, --uninstall and --purge, as hostside is\n'
+# Install over a foreign file: it is left (content, mtime), no record is written for it, the
+# rest (hostside and its record) is installed, and the summary says so.
+CHK_INSTALL_STAGE="${TMP_DIR}/chk-install-stage"
+mkdir -p "${CHK_INSTALL_STAGE}/usr/local/bin"
+printf 'pre-existing-foreign-check\n' > "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check"
+chmod 0755 "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check"
+CHK_INSTALL_MTIME=$(stat -c '%Y' "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check")
+sleep 1
+CHK_INSTALL_OUT="${TMP_DIR}/chk-install.out"
+"${FAKE_REPO}/scripts/install.sh" --root "$CHK_INSTALL_STAGE" --cache "$FAKE_CACHE" > "$CHK_INSTALL_OUT"
+assert_content "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check" "pre-existing-foreign-check"
+[ "$(stat -c '%Y' "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check")" -eq "$CHK_INSTALL_MTIME" ] \
+    || fail "install modified mtime of a foreign hostside-check"
+grep -Fq "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check was left because this script did not install it" "$CHK_INSTALL_OUT" \
+    || fail "install did not print the leaving message for a foreign hostside-check"
+assert_absent "${CHK_INSTALL_STAGE}/usr/local/lib/hostside/hostside-check.sha256"
+assert_content "${CHK_INSTALL_STAGE}/usr/local/bin/hostside" "v2-hostside"
+assert_entry f "${CHK_INSTALL_STAGE}/usr/local/lib/hostside/hostside.sha256" "0:0" "644"
+assert_content "${CHK_INSTALL_STAGE}/opt/hostside/hostside-check" "v2-hostside-check"
+grep -Fq "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check (not this script's install)" "$CHK_INSTALL_OUT" \
+    || fail "install summary did not name the foreign hostside-check under Kept"
+grep -Fq "except /usr/local/bin/hostside-check, which was not this script's and was left." "$CHK_INSTALL_OUT" \
+    || fail "install summary said all binaries were installed anew but the foreign hostside-check was kept"
+# A second run does not touch it either, and still installs hostside over its own.
+"${FAKE_REPO}/scripts/install.sh" --root "$CHK_INSTALL_STAGE" --cache "$FAKE_CACHE" > /dev/null
+assert_content "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check" "pre-existing-foreign-check"
+assert_absent "${CHK_INSTALL_STAGE}/usr/local/lib/hostside/hostside-check.sha256"
+
+# --uninstall: hostside (ours) goes, the foreign hostside-check stays, and dry-run and real agree.
+CHK_UN_OUT="${TMP_DIR}/chk-uninstall.out"
+CHK_DRY_UN_OUT="${TMP_DIR}/chk-dry-uninstall.out"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --dry-run --root "$CHK_INSTALL_STAGE" > "$CHK_DRY_UN_OUT"
+assert_content "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check" "pre-existing-foreign-check"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --root "$CHK_INSTALL_STAGE" > "$CHK_UN_OUT"
+assert_content "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check" "pre-existing-foreign-check"
+assert_absent "${CHK_INSTALL_STAGE}/usr/local/bin/hostside"
+assert_absent "${CHK_INSTALL_STAGE}/usr/local/lib/hostside/hostside.sha256"
+assert_absent "${CHK_INSTALL_STAGE}/opt/hostside/hostside-check"
+assert_dry_lists_match "$CHK_DRY_UN_OUT" "$CHK_UN_OUT" "foreign hostside-check --uninstall"
+grep -Fq "${CHK_INSTALL_STAGE}/usr/local/bin/hostside-check" "$CHK_UN_OUT" \
+    || fail "--uninstall did not list the foreign hostside-check under Kept"
+grep -Fq 'foreign binary' "$CHK_UN_OUT" || fail "--uninstall did not call the foreign hostside-check a foreign binary"
+rm -rf "$CHK_INSTALL_STAGE"
+
+# --uninstall of an install whose hostside-check is the script's own: it goes with its record.
+CHK_OWN_STAGE="${TMP_DIR}/chk-own-stage"
+mkdir -p "$CHK_OWN_STAGE"
+"${FAKE_REPO}/scripts/install.sh" --root "$CHK_OWN_STAGE" --cache "$FAKE_CACHE" > /dev/null
+assert_content "${CHK_OWN_STAGE}/usr/local/bin/hostside-check" "v2-hostside-check"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --root "$CHK_OWN_STAGE" > /dev/null
+assert_absent "${CHK_OWN_STAGE}/usr/local/bin/hostside-check"
+assert_absent "${CHK_OWN_STAGE}/usr/local/lib/hostside"
+rm -rf "$CHK_OWN_STAGE"
+
+# --purge: the same, with the foreign file kept and the record's directory gone.
+CHK_PURGE_STAGE="${TMP_DIR}/chk-purge-stage"
+mkdir -p "$CHK_PURGE_STAGE"
+"${FAKE_REPO}/scripts/install.sh" --root "$CHK_PURGE_STAGE" --cache "$FAKE_CACHE" > /dev/null
+printf 'foreign-check-purge\n' > "${CHK_PURGE_STAGE}/usr/local/bin/hostside-check"
+chmod 0755 "${CHK_PURGE_STAGE}/usr/local/bin/hostside-check"
+CHK_DRY_PURGE_OUT="${TMP_DIR}/chk-dry-purge.out"
+CHK_PURGE_OUT="${TMP_DIR}/chk-purge.out"
+setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --dry-run --root "$CHK_PURGE_STAGE" > "$CHK_DRY_PURGE_OUT"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$CHK_PURGE_STAGE" > "$CHK_PURGE_OUT"
+assert_dry_lists_match "$CHK_DRY_PURGE_OUT" "$CHK_PURGE_OUT" "foreign hostside-check --purge"
+assert_content "${CHK_PURGE_STAGE}/usr/local/bin/hostside-check" "foreign-check-purge"
+assert_absent "${CHK_PURGE_STAGE}/usr/local/bin/hostside"
+assert_absent "${CHK_PURGE_STAGE}/usr/local/lib/hostside"
+# Only the plan, the lines under "will be permanently deleted": the Kept list further down names it too.
+if awk '/^The following will be permanently deleted:/ {inplan=1; next} inplan && /^  / {print; next} {inplan=0}' "$CHK_DRY_PURGE_OUT" \
+    | grep -Fxq "  ${CHK_PURGE_STAGE}/usr/local/bin/hostside-check"; then
+    fail "--purge planned to delete a foreign hostside-check"
+fi
+grep -Fxq "  ${CHK_PURGE_STAGE}/usr/local/bin/hostside-check" "$CHK_DRY_PURGE_OUT" \
+    || fail "--purge --dry-run did not list the foreign hostside-check under Kept"
+grep -Fq 'foreign binary' "$CHK_PURGE_OUT" || fail "--purge did not list the foreign hostside-check under Kept"
+rm -rf "$CHK_PURGE_STAGE"
+
+# A hostside-check that differs from its record is foreign too (edited after the install).
+CHK_EDIT_STAGE="${TMP_DIR}/chk-edit-stage"
+mkdir -p "$CHK_EDIT_STAGE"
+"${FAKE_REPO}/scripts/install.sh" --root "$CHK_EDIT_STAGE" --cache "$FAKE_CACHE" > /dev/null
+printf 'edited-by-the-operator\n' > "${CHK_EDIT_STAGE}/usr/local/bin/hostside-check"
+"${FAKE_REPO}/scripts/install.sh" --root "$CHK_EDIT_STAGE" --cache "$FAKE_CACHE" > /dev/null
+assert_content "${CHK_EDIT_STAGE}/usr/local/bin/hostside-check" "edited-by-the-operator"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --root "$CHK_EDIT_STAGE" > /dev/null
+assert_content "${CHK_EDIT_STAGE}/usr/local/bin/hostside-check" "edited-by-the-operator"
+rm -rf "$CHK_EDIT_STAGE"
 
 printf '== 8e. --uninstall --dry-run on an empty record dir does not remove it\n'
 EMPTY_DRY_STAGE="${TMP_DIR}/empty-dry-stage"
@@ -1350,7 +1452,9 @@ for purged in \
     "${STAGE}/opt/hostside-runner" \
     "${STAGE}/opt/hostside-gateway" \
     "${STAGE}/usr/local/bin/hostside" \
+    "${STAGE}/usr/local/bin/hostside-check" \
     "${STAGE}/usr/local/lib/hostside/hostside.sha256" \
+    "${STAGE}/usr/local/lib/hostside/hostside-check.sha256" \
     "${STAGE}/usr/local/lib/hostside" \
     "${STAGE}/etc/systemd/system/hostsided.service" \
     "${STAGE}/etc/systemd/system/hostside-runner.service" \
@@ -1381,11 +1485,11 @@ assert_user_present "$STAGE" test-client
 assert_group_present "$STAGE" test-client
 
 # Second purge when nothing is installed is not an error: one line counts what was already
-# absent (26 paths: 14 files, 3 /opt directories, 7 kept paths, 2 /run directories; 2 users;
+# absent (28 paths: 16 files, 3 /opt directories, 7 kept paths, 2 /run directories; 2 users;
 # 2 groups; a /etc/sysusers.d that is not there is no item); --verbose lists them.
 PURGE2_OUT="${TMP_DIR}/purge2.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$STAGE" > "$PURGE2_OUT"
-grep -Fxq '29 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
+grep -Fxq '31 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$PURGE2_OUT" \
     || fail "second purge did not count the already absent items on one line"
 assert_paths_prefixed "$PURGE2_OUT" "$STAGE" "second purge"
 if grep -Fq 'Not found (already absent):' "$PURGE2_OUT" || grep -Fq '/run/hostside-runner' "$PURGE2_OUT"; then
@@ -1395,7 +1499,7 @@ PURGE2_VERBOSE_OUT="${TMP_DIR}/purge2-verbose.out"
 "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --verbose --root "$STAGE" > "$PURGE2_VERBOSE_OUT"
 grep -Fxq 'Not found (already absent):' "$PURGE2_VERBOSE_OUT" \
     || fail "--verbose did not list the already absent items under their heading"
-[ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 33 ] || fail "--verbose listed another number than 33 already absent items"
+[ "$(grep -c '^  ' "$PURGE2_VERBOSE_OUT")" -eq 35 ] || fail "--verbose listed another number than 35 already absent items"
 grep -Fxq "  ${STAGE}/opt/hostside-runner/hostside-runner" "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a managed file"
 grep -Fxq '  user: hostside-gateway' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a user"
 grep -Fxq '  group: hostside' "$PURGE2_VERBOSE_OUT" || fail "--verbose list lacks a group"
@@ -1604,7 +1708,7 @@ setsid -w "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --root "$KEEP_ST
 if grep -Fq 'The following will be permanently deleted:' "$KEEP_PURGE2_OUT" || grep -Fq "Type 'yes'" "$KEEP_PURGE2_OUT"; then
     fail "--purge with nothing to delete printed a plan or asked for 'yes'"
 fi
-grep -Fxq '28 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
+grep -Fxq '30 paths, 2 users and 2 groups were already absent (--verbose lists them).' "$KEEP_PURGE2_OUT" \
     || fail "--purge with nothing to delete did not count the already absent items on one line"
 diff -u <(printf '  %s\n  %s\n' "${KEEP_STAGE}/opt/hostside-runner" "${KEEP_STAGE}/etc/sysusers.d") \
     <(list_block "$KEEP_PURGE2_OUT" 'Kept (not empty):' | sed 's/^/  /') \
@@ -1724,6 +1828,7 @@ if [ ! -c /dev/kvm ]; then
     assert_absent /etc/systemd/system/hostsided.service
     assert_absent /etc/hostside
     assert_absent /usr/local/bin/hostside
+    assert_absent /usr/local/bin/hostside-check
     assert_user_absent / hostside
     "${FAKE_REPO}/scripts/install.sh" --dry-run --cache "$FAKE_CACHE" > /dev/null 2> "$PREFLIGHT_DRY_ERR" \
         || { cat "$PREFLIGHT_DRY_ERR" >&2; fail "a live --dry-run without /dev/kvm should exit 0"; }
@@ -1860,6 +1965,8 @@ LIVE_CAP_GID=$(getent group hostside-gateway | cut -d: -f3)
 [ -n "$LIVE_BROKER_UID" ] && [ -n "$LIVE_CAP_UID" ] || fail "live install did not create system users"
 assert_entry f /usr/local/bin/hostside "0:0" "755"
 assert_entry f /usr/local/lib/hostside/hostside.sha256 "0:0" "644"
+assert_entry f /usr/local/bin/hostside-check "0:0" "755"
+assert_entry f /usr/local/lib/hostside/hostside-check.sha256 "0:0" "644"
 
 # 15a. --check against fake binaries printing their uid/gid and --check-config argument (hostside-check takes none).
 for bin_path in \
@@ -2123,7 +2230,7 @@ if grep -Fq 'Upgraded an existing install' "$LIVE_REINSTALL_OUT"; then
 fi
 grep -Fxq 'Replaced: the kernel file and the guest image.' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not list the kernel and the image as replaced"
-grep -Fxq 'Installed anew (absent before): the nine binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$LIVE_REINSTALL_OUT" \
+grep -Fxq 'Installed anew (absent before): the ten binaries, the three units, the sysusers snippet and the two program tmpfiles files.' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install after --uninstall did not list what it installed anew"
 grep -Fxq 'systemctl daemon-reload was run (3 of the 3 units changed).' "$LIVE_REINSTALL_OUT" \
     || fail "live re-install did not say daemon-reload was run and the units changed"
@@ -2164,7 +2271,9 @@ for live_purged in \
     /opt/hostside-runner \
     /opt/hostside-gateway \
     /usr/local/bin/hostside \
+    /usr/local/bin/hostside-check \
     /usr/local/lib/hostside/hostside.sha256 \
+    /usr/local/lib/hostside/hostside-check.sha256 \
     /usr/local/lib/hostside \
     /etc/hostside \
     /etc/hostside-gateway \
@@ -2200,7 +2309,7 @@ grep -Fxq "/run/hostside-runner is the RuntimeDirectory= of the runner unit: sys
 LIVE_PURGE2_OUT="${TMP_DIR}/live-purge2.out"
 PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > "$LIVE_PURGE2_OUT"
-grep -Fxq '29 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
+grep -Fxq '31 paths, 3 units, 2 users and 2 groups were already absent (--verbose lists them).' "$LIVE_PURGE2_OUT" \
     || fail "live --purge after a purge did not count the already absent items on one line"
 if grep -Fq 'Not found (already absent):' "$LIVE_PURGE2_OUT" || grep -Fq '/run/hostside-runner' "$LIVE_PURGE2_OUT"; then
     fail "live second --purge listed the already absent items, or mentioned /run/hostside-runner"

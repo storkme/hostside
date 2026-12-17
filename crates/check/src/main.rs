@@ -17,6 +17,8 @@
 //!   inside the files and between them is checked as it is on the host. A gateway file with a
 //!   `conf_dir` is not checked at all there, unless `--gateway-conf-dir DIR` gives its fragments
 //!   from this machine.
+//! - With `--off-host` only the files whose flags are given are read, at least one is needed, and
+//!   the last line names each file that was not checked at all.
 //! - Exit 0 with no error (a warning is none), 1 with one, 2 for a file that
 //!   cannot be read or is not TOML, or for a wrong argument.
 
@@ -30,7 +32,7 @@ use hostsided::config::Config as BrokerConfig;
 
 const USAGE: &str = "usage: hostside-check --version
        hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
-       hostside-check --off-host [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-conf-dir DIR]
+       hostside-check --off-host (--broker PATH | --runner PATH | --gateway PATH)... [--gateway-conf-dir DIR]
        hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]";
 
 /// The broker's user (deploy/hostsided.service's `User=`): the owner of each directory
@@ -75,7 +77,7 @@ runner's file if the front is elsewhere.
                        file, its conf_dir and the fragments are judged that user's, as the
                        gateway's own check judges them. A user that is not there: a note, and
                        root's alone.
-  --off-host           for a machine that is not the host (a laptop, a CI job): the three files are
+  --off-host           for a machine that is not the host (a laptop, a CI job): the files are
                        read and compared as above, and what only the host can answer is not asked:
                        whether a user exists (a name stands for itself: two names are two users),
                        whether a kernel, image, binary, bundle or state directory is there, whose it
@@ -83,6 +85,13 @@ runner's file if the front is elsewhere.
                        file its fragments are not read, so that file is not checked at all (its own rules, the
                        grants against its menu, the capability sockets): one note, counted on the last line,
                        unless --gateway-conf-dir gives the fragments.
+                       Only the files named are read: a file whose flag is not given is not read,
+                       whatever is at its installed path, and a note says so and names the flag that
+                       would give it. At least one of --broker, --runner and --gateway is needed. A
+                       file that was not checked at all, whether it was not given or is the gateway's
+                       with a conf_dir and no --gateway-conf-dir, is named on the last line, after
+                       the count of notes (not checked at all: the runner's file, the gateway's
+                       file). Without the broker's file the files are not compared.
                        Each kind is a note, with a count. The check is partial, and the last line
                        says so: the host's own run of hostside-check, without --off-host, is still
                        owed. Every other problem is found and is an error as it is on the host.
@@ -143,6 +152,9 @@ enum Flag {
 
 /// Who reads each file in service, for a "Permission denied" to say (deploy/*.service): the
 /// broker is `hostside`, the runner is root, the gateway is `hostside-gateway`.
+const BROKER_CHECKS: &str = "the broker's own rules and every comparison between the files";
+const RUNNER_CHECKS: &str = "capabilities at the runner, the capability sockets, bundles, sizes and timeouts";
+const GATEWAY_CHECKS: &str = "grants against the menu, their scope and limits, and the capability sockets";
 const BROKER_READER: &str = "the broker (user hostside)";
 const RUNNER_READER: &str = "the runner (root)";
 const GATEWAY_READER: &str = "the gateway (its own user)";
@@ -246,23 +258,32 @@ fn run(args: Vec<String>) -> i32 {
     if gateway_conf_dir.is_some() && !off_host {
         usage("--gateway-conf-dir is read with --off-host alone: on the host, the conf_dir the gateway's file names is what is read");
     }
-    // The default paths are the two programs' own, an old one included while only it is there
-    // (each says so); the gateway takes no default, and its unit's is this one
-    // (deploy/hostside-gateway.service).
-    let (broker, warn) = broker
-        .map(|p| (p, None))
-        .unwrap_or_else(hostsided::compat_hs36::default_config);
-    warned(warn);
-    let (runner, warn) = runner
-        .map(|p| (p, None))
-        .unwrap_or_else(hostside_runner::compat_hs36::default_config);
-    warned(warn);
-    let gateway = gateway.unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
+    if off_host && broker.is_none() && runner.is_none() && gateway.is_none() {
+        usage("--off-host reads only the files it is given, and none is: give at least one of --broker, --runner and --gateway");
+    }
+    // On the host, the default paths are the two programs' own, an old one included while only it
+    // is there (each says so); the gateway takes no default, and its unit's is this one
+    // (deploy/hostside-gateway.service). Off the host, a file whose flag is not given has no path:
+    // it is not read, whatever is at the installed one.
+    let (broker, runner, gateway) = if off_host {
+        (broker, runner, gateway)
+    } else {
+        let (broker, warn) = broker
+            .map(|p| (p, None))
+            .unwrap_or_else(hostsided::compat_hs36::default_config);
+        warned(warn);
+        let (runner, warn) = runner
+            .map(|p| (p, None))
+            .unwrap_or_else(hostside_runner::compat_hs36::default_config);
+        warned(warn);
+        let gateway = gateway.unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
+        (Some(broker), Some(runner), Some(gateway))
+    };
 
     let users = Users::new();
     if off_host {
         // Every number the files write, before any name is numbered: none is given to a name.
-        for path in [&broker, &runner, &gateway] {
+        for path in [&broker, &runner, &gateway].into_iter().flatten() {
             if let Ok(text) = std::fs::read_to_string(path) {
                 users.avoid_in(&text);
             }
@@ -280,16 +301,41 @@ fn run(args: Vec<String>) -> i32 {
             &mut report,
         )
     };
+    fn path_of(p: &Option<String>) -> &Path {
+        p.as_deref().map_or(Path::new(""), Path::new)
+    }
     let files = Files {
-        broker: Path::new(&broker),
-        runner: Path::new(&runner),
-        gateway: Path::new(&gateway),
+        broker: path_of(&broker),
+        runner: path_of(&runner),
+        gateway: path_of(&gateway),
         subuid: Path::new(SUBUID),
         subgid: Path::new(SUBGID),
     };
-    let broker = own_check_broker(&broker, gateway_conf_dir.as_deref(), &mut report);
-    let runner = own_check_runner(&runner, gateway_conf_dir.as_deref(), &mut report);
-    let gateway = own_check_gateway(&gateway, gateway_uid, gateway_conf_dir.as_deref(), &mut report);
+    let broker_given = broker.is_some();
+    let broker = match &broker {
+        Some(path) => own_check_broker(path, gateway_conf_dir.as_deref(), &mut report),
+        None => {
+            report.not_given(Flag::Broker, "the broker's file", BROKER_CHECKS);
+            Loaded::Missing
+        }
+    };
+    let runner = match &runner {
+        Some(path) => own_check_runner(path, gateway_conf_dir.as_deref(), &mut report),
+        None => {
+            report.not_given(Flag::Runner, "the runner's file", RUNNER_CHECKS);
+            Loaded::Missing
+        }
+    };
+    let gateway = match &gateway {
+        Some(path) => own_check_gateway(path, gateway_uid, gateway_conf_dir.as_deref(), &mut report),
+        None => {
+            report.not_given(Flag::Gateway, "the gateway's file", GATEWAY_CHECKS);
+            if let Some(flag) = gateway_conf_dir.as_deref() {
+                report.note(format!("--gateway-conf-dir {flag} was not used: --gateway was not given"));
+            }
+            Loaded::Missing
+        }
+    };
     if let Some(broker) = broker.there() {
         if off_host {
             report.mixed = hostside_check::mixed_users(broker, gateway.there());
@@ -297,7 +343,7 @@ fn run(args: Vec<String>) -> i32 {
         for finding in check(broker, runner.there(), gateway.there()) {
             report.line(finding.level, finding.line(&files));
         }
-    } else {
+    } else if broker_given {
         report.skipped_note(
             "the three configs were not compared: the broker's did not pass its own check"
                 .to_string(),
@@ -429,6 +475,9 @@ struct Report<'a> {
     users: Option<&'a Users>,
     paths: Vec<String>,
     subids: Vec<String>,
+    /// The files that were not checked at all, off the host: not given, or a gateway file whose
+    /// fragments were not read. Named on the last line.
+    unchecked: Vec<&'static str>,
     /// Users written as numbers and as names where the checks compare them.
     mixed: Option<(Vec<String>, Vec<String>)>,
 }
@@ -462,6 +511,16 @@ impl Report<'_> {
     fn skipped_note(&mut self, line: String) {
         self.note(line);
         self.skipped += 1;
+    }
+
+    /// Off the host, a file whose flag was not given: not read, and said, with the flag that gives it.
+    fn not_given(&mut self, flag: Flag, what: &'static str, checks: &str) {
+        self.skipped_note(format!(
+            "{} was not given: {what} was not read, and the checks that need it were skipped ({checks}); {} PATH gives it",
+            flag.word(),
+            flag.word()
+        ));
+        self.unchecked.push(what);
     }
 
     /// What `--off-host` passed over: one note for each kind, with its count and the first few
@@ -518,12 +577,17 @@ impl Report<'_> {
                 counted(self.skipped, "note")
             )
         };
+        let unchecked = if self.users.is_some() && !self.unchecked.is_empty() {
+            format!("; not checked at all: {}", self.unchecked.join(", "))
+        } else {
+            String::new()
+        };
         let partial = if self.users.is_some() {
             "; partial (--off-host): what only the host can answer was not looked at, and the host's own run of hostside-check, without --off-host, is still owed"
         } else {
             ""
         };
-        println!("hostside-check: {errors}, {warnings}{skipped}{partial}");
+        println!("hostside-check: {errors}, {warnings}{skipped}{unchecked}{partial}");
     }
 }
 
@@ -590,13 +654,14 @@ fn ended_before_fragments(flag: Option<&str>) {
 ///
 /// `unused`: a flag that this file's loading would have used, said in a note when the file ends the
 /// run (a file that cannot be read, or is not TOML) without being loaded.
-fn read_optional(path: &str, reader: &str, what: &str, checks: &str, unused: Option<&str>, report: &mut Report) -> Option<String> {
+fn read_optional(path: &str, reader: &str, what: &'static str, checks: &str, unused: Option<&str>, report: &mut Report) -> Option<String> {
     match read(path, reader) {
         Read::Text(text) => Some(text),
         Read::Missing => {
             report.skipped_note(format!(
                 "{path}: not there: the checks that need {what} were skipped ({checks})"
             ));
+            report.unchecked.push(what);
             None
         }
         Read::Unreadable(why) | Read::NotToml(why) => {
@@ -686,7 +751,7 @@ fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
         path,
         RUNNER_READER,
         "the runner's file",
-        "capabilities at the runner, the capability sockets, bundles, sizes and timeouts",
+        RUNNER_CHECKS,
         unused,
         report,
     ) else {
@@ -751,7 +816,7 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
         path,
         GATEWAY_READER,
         "the gateway's file",
-        "grants against the menu, their scope and limits, and the capability sockets",
+        GATEWAY_CHECKS,
         conf_dir_flag,
         report,
     ) else {
@@ -803,6 +868,7 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
                         "{path}: conf_dir {dir}: its fragments were not read off-host, so this file was not checked at all: its own rules and every comparison that needs it (the grants against its menu, the capability sockets) were skipped"
                     ));
                     report.paths.push("the gateway's file's conf_dir".to_string());
+                    report.unchecked.push("the gateway's file");
                     return Loaded::Missing;
                 }
                 (None, flag) => {

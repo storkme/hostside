@@ -227,8 +227,9 @@ its own.
 | `/opt/hostside-runner/jailer`, `/opt/hostside-runner/firecracker` | root:root | 0755 | the cache's `jailer-v1.18.0-x86_64`, `firecracker-v1.18.0-x86_64` |
 | `/opt/hostside-gateway/hostside-gateway` | root:root | 0755 | `target/release/hostside-gateway` |
 | `/usr/local/bin/hostside` | root:root | 0755 | `target/release/hostside`; the client CLI, see [docs/cli.md](cli.md) |
-| `/usr/local/lib/hostside/` | root:root | 0755 | directory holding the checksum record |
-| `/usr/local/lib/hostside/hostside.sha256` | root:root | 0644 | the checksum record that marks what this script installed; written via sibling temp + rename; `--uninstall`/`--purge` leave a non-matching hostside alone |
+| `/usr/local/bin/hostside-check` | root:root | 0755 | `target/release/hostside-check` again, so that it is on `PATH`; `scripts/install.sh --check` and the end of an install still run the copy in `/opt/hostside`. Installed, upgraded and removed by the same rules as `/usr/local/bin/hostside` |
+| `/usr/local/lib/hostside/` | root:root | 0755 | directory holding the checksum records |
+| `/usr/local/lib/hostside/hostside.sha256`, `/usr/local/lib/hostside/hostside-check.sha256` | root:root | 0644 | the checksum records that mark which `/usr/local/bin/hostside` and `/usr/local/bin/hostside-check` this script installed; written via sibling temp + rename; `--uninstall`/`--purge` leave a file that does not match its record alone |
 | `/var/lib/hostside-runner/` | root:root | 0700 | directory |
 | `/var/lib/hostside-runner/images/` | root:root | 0755 | directory |
 | `/var/lib/hostside-runner/images/vmlinux-6.18.62`, `/var/lib/hostside-runner/images/sandbox-base.ext4` | root:root | 0444 | the cache's kernel, `image/out/`; copied sparse |
@@ -321,23 +322,23 @@ your configs* step follows. Under the last two headings it is no upgrade:
 the units are new to systemd and none is enabled. The lines under the
 three headings are the same:
 
-- `Replaced:` the groups of files that were there (the nine binaries, the
+- `Replaced:` the groups of files that were there (the ten binaries, the
   kernel file, the guest image, the three units, the sysusers snippet and
   the two program tmpfiles files), each for itself; after an `--uninstall`,
   `Replaced: the kernel file and the guest image.` and `Installed anew
   (absent before):` the rest. Over configs alone, `Replaced: nothing, as
   none of the project's files was there; all of them are installed anew.`
-  When `/usr/local/bin/hostside` is a foreign binary (one the script does
-  not own and whose content does not match) the `Installed anew` line does
-  not count it: the binary is listed in `Kept, untouched:` as `(not this
-  script's install)`, and a one-line notice says the path was left during
-  the run.
+  When `/usr/local/bin/hostside` or `/usr/local/bin/hostside-check` is a
+  foreign binary (one the script does not own and whose content does not
+  match) the `Installed anew` line does not count it: the binary is listed in
+  `Kept, untouched:` as `(not this script's install)`, and a one-line notice
+  says the path was left during the run.
 - `Kept, untouched:`, a list of what was there: everything under the config
 directories that exist (`configs, fragments, keys`), the operator tmpfiles
 files that exist (`yours, never replaced`), and everything under each state
 directory that exists, but the kernel file and the guest image under
-  `/var/lib/hostside-runner`. A foreign `/usr/local/bin/hostside` is listed
-  here as `(not this script's install)`.
+  `/var/lib/hostside-runner`. A foreign `/usr/local/bin/hostside` or
+  `/usr/local/bin/hostside-check` is listed here as `(not this script's install)`.
 - `Created now:`, a list of what the run made that is not the project's
   own: an operator tmpfiles file that was absent (`a commented template,
   never to be replaced`), a config directory that was absent (empty: no
@@ -384,13 +385,14 @@ sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [
 `--uninstall` stops and disables `hostsided`, `hostside-gateway`, then
 `hostside-runner`: stopping `hostside-runner` ends every guest, since its unit kills
 the whole control group (`KillMode=control-group`), the guests' proxies
-with it. It then removes the nine binaries,
+with it. It then removes the ten binaries,
 the `/opt` directories once empty, the three units,
 `/etc/tmpfiles.d/hostside.conf`,
 `/etc/tmpfiles.d/hostside-gateway.conf`, the sysusers snippet and the empty
 `/usr/local/lib/hostside` directory, and reloads systemd.
-`/usr/local/bin/hostside` is removed only when its checksum matches the
-record at `/usr/local/lib/hostside/hostside.sha256`: a foreign binary
+`/usr/local/bin/hostside` and `/usr/local/bin/hostside-check` are each removed
+only when its checksum matches its record, `/usr/local/lib/hostside/hostside.sha256`
+and `/usr/local/lib/hostside/hostside-check.sha256`: a foreign binary
 (one the script did not install, or that differs from the record) is left
 alone, and the path is listed under `Kept (re-run with --uninstall --purge
 to remove):` as `(foreign binary)`; with `--purge`, under `Kept (foreign

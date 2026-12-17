@@ -70,7 +70,7 @@ fn what_off_host_says_of_deploy_is_pinned() {
          note: off-host: 3 users not looked up (assistant-watch, chatbot, hostside)\n\
          note: off-host: 7 paths not looked at (jailer, firecracker, proxy, kernel, …): whether each is there, whose it is, its mode and its filesystem\n\
          note: off-host: 2 subordinate id files not read (/etc/subuid, /etc/subgid): the runner's uids and gids were not set against the host's ranges\n\
-         hostside-check: no errors, no warnings; 1 note said what was not checked; partial (--off-host): what only the host can answer was not looked at, and the host's own run of hostside-check, without --off-host, is still owed\n"
+         hostside-check: no errors, no warnings; 1 note said what was not checked; not checked at all: the gateway's file; partial (--off-host): what only the host can answer was not looked at, and the host's own run of hostside-check, without --off-host, is still owed\n"
     );
 }
 
@@ -640,4 +640,147 @@ fn a_fragment_that_is_not_a_regular_file_is_refused_as_on_the_host_and_never_wai
     let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains(&format!("{}: not a regular file", fifo.display())), "{out}");
+}
+
+const FILES: [(&str, &str, &str, &str); 3] = [
+    ("--broker", "config.toml", "the broker's file", "the broker's own rules and every comparison between the files"),
+    ("--runner", "runner.toml", "the runner's file", "capabilities at the runner, the capability sockets, bundles, sizes and timeouts"),
+    ("--gateway", "hostside-gateway.toml", "the gateway's file", "grants against the menu, their scope and limits, and the capability sockets"),
+];
+
+/// The note for a file whose flag was not given, as it reads.
+fn not_given_note(flag: &str, what: &str, checks: &str) -> String {
+    format!("note: {flag} was not given: {what} was not read, and the checks that need it were skipped ({checks}); {flag} PATH gives it\n")
+}
+
+#[test]
+fn off_host_reads_only_the_files_given_and_says_each_one_it_did_not_read() {
+    // Whatever this machine has at /etc/hostside, /etc/hostside-gateway or an old default path, no
+    // run here reads it: every output below is the same on a machine with none and on one with
+    // unreadable files there (the compiled-in default paths cannot be pointed elsewhere, so the
+    // property is that no output or exit depends on them).
+    for mask in 1u8..8 {
+        let given: Vec<_> = (0..3).filter(|i| mask & (1 << i) != 0).collect();
+        let t = Trio::of("examples/03-open-a-pull-request");
+        let mut args = vec!["--off-host"];
+        for &i in &given {
+            args.extend([FILES[i].0, FILES[i].1]);
+        }
+        let (code, out, err) = run(t.dir.path(), &args);
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        assert_eq!(err, "", "{args:?}");
+        assert!(!out.contains("/etc/hostside"), "{args:?}: {out}");
+        let mut named = vec![];
+        for (i, (flag, _, what, checks)) in FILES.iter().enumerate() {
+            let note = not_given_note(flag, what, checks);
+            if given.contains(&i) {
+                assert!(!out.contains(&format!("note: {flag} was not given")), "{args:?}: {out}");
+            } else {
+                assert_eq!(out.matches(&note).count(), 1, "{args:?}: {out}");
+                named.push(*what);
+            }
+        }
+        let last = out.lines().last().unwrap();
+        assert_eq!(last.contains("not checked at all: "), !named.is_empty(), "{args:?}: {last}");
+        if !named.is_empty() {
+            let said = format!("; {} said what was not checked; not checked at all: {}; partial (--off-host)", counted_notes(&out, named.len()), named.join(", "));
+            assert!(last.starts_with("hostside-check: no errors, no warnings") && last.contains(&said), "{args:?}: {last}");
+        }
+        assert_partial(&out);
+        // The files given are checked as before: the broker's own rules hold line is there.
+        assert_eq!(out.contains("ok: config.toml: the broker's own rules hold"), given.contains(&0), "{args:?}: {out}");
+        assert_eq!(out.contains("ok: runner.toml: the runner's own rules hold"), given.contains(&1), "{args:?}: {out}");
+        assert_eq!(out.contains("ok: hostside-gateway.toml: the gateway's own rules hold"), given.contains(&2), "{args:?}: {out}");
+    }
+}
+
+/// The count the last line gives for the notes that said what was not checked: the notes for the
+/// files not given, and the gateway's conf_dir note when it is there.
+fn counted_notes(out: &str, not_given: usize) -> String {
+    let n = not_given + out.matches("so this file was not checked at all").count();
+    if n == 1 { "1 note".to_string() } else { format!("{n} notes") }
+}
+
+#[test]
+fn off_host_with_none_of_the_three_files_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["--off-host"][..], &["--off-host", "--gateway-conf-dir", "/x"][..]] {
+        let (code, out, err) = run(dir.path(), args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+        assert!(
+            err.starts_with("hostside-check: --off-host reads only the files it is given, and none is: give at least one of --broker, --runner and --gateway\nusage:"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_file_given_and_missing_is_still_exit_2_and_a_file_not_given_is_never_looked_for() {
+    let t = Trio::of("examples/03-open-a-pull-request");
+    let (code, out, err) = run(t.dir.path(), &["--off-host", "--runner", "config.toml", "--gateway", "nothere.toml"]);
+    // The runner's file is the broker's text: its own rules refuse it; the gateway's is not there.
+    // Exit 1: an error found, not a file that cannot be read. The runner failed its own check, so
+    // it has its error; the broker was not given and the gateway is not there: both are named.
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert_eq!(
+        out.lines().last().unwrap(),
+        "hostside-check: 1 error, no warnings; 3 notes said what was not checked; not checked at all: the broker's file, the gateway's file; partial (--off-host): what only the host can answer was not looked at, and the host's own run of hostside-check, without --off-host, is still owed"
+    );
+    let (code, out, err) = run(t.dir.path(), &["--off-host", "--broker", "missing.toml", "--runner", "runner.toml"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("missing.toml: not there"), "{err}");
+}
+
+#[test]
+fn the_conf_dir_flag_without_the_gateway_is_said_not_to_be_used() {
+    let t = Trio::of("examples/03-open-a-pull-request");
+    let (code, out, err) = run(t.dir.path(), &["--off-host", "--broker", "config.toml", "--gateway-conf-dir", "/nonexistent-hs182"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("note: --gateway-conf-dir /nonexistent-hs182 was not used: --gateway was not given\n"), "{out}");
+}
+
+#[test]
+fn the_last_line_names_what_was_not_checked() {
+    const PARTIAL: &str = "; partial (--off-host): what only the host can answer was not looked at, and the host's own run of hostside-check, without --off-host, is still owed\n";
+    let all = ["--broker", "config.toml", "--runner", "runner.toml", "--gateway", "hostside-gateway.toml"];
+    let last = |t: &Trio, extra: &[&str], args: &[&str]| {
+        let mut a = vec!["--off-host"];
+        a.extend(extra);
+        a.extend(args);
+        let (code, out, err) = run(t.dir.path(), &a);
+        assert_eq!(code, Some(0), "{out}{err}");
+        format!("{}\n", out.lines().last().unwrap())
+    };
+    // All three checked: the last line is as before.
+    let t = Trio::of("examples/03-open-a-pull-request");
+    assert_eq!(last(&t, &[], &all), format!("hostside-check: no errors, no warnings{PARTIAL}"));
+    // The gateway's file with a conf_dir and no fragments.
+    with_conf_dir(&t, "/nonexistent-hs182/conf.d", "");
+    assert_eq!(
+        last(&t, &[], &all),
+        format!("hostside-check: no errors, no warnings; 1 note said what was not checked; not checked at all: the gateway's file{PARTIAL}")
+    );
+    // The fragments given: the file is checked, so nothing is named.
+    let conf = t.dir.path().join("conf.d");
+    std::fs::create_dir(&conf).unwrap();
+    let with_dir = last(&t, &["--gateway-conf-dir", conf.to_str().unwrap()], &all);
+    assert!(!with_dir.contains("not checked at all"), "{with_dir}");
+    // The runner's flag not given.
+    let t = Trio::of("examples/03-open-a-pull-request");
+    assert_eq!(
+        last(&t, &[], &["--broker", "config.toml", "--gateway", "hostside-gateway.toml"]),
+        format!("hostside-check: no errors, no warnings; 1 note said what was not checked; not checked at all: the runner's file{PARTIAL}")
+    );
+    // Given and not there: the runner's, then the gateway's.
+    let t2 = Trio::of("examples/03-open-a-pull-request");
+    std::fs::remove_file(t2.dir.path().join("runner.toml")).unwrap();
+    std::fs::remove_file(t2.dir.path().join("hostside-gateway.toml")).unwrap();
+    let line = last(&t2, &[], &all);
+    assert!(line.starts_with("hostside-check: no errors, no warnings; 2 notes said what was not checked; not checked at all: the runner's file, the gateway's file; partial (--off-host)"), "{line}");
+    // Both.
+    with_conf_dir(&t, "/nonexistent-hs182/conf.d", "");
+    assert_eq!(
+        last(&t, &[], &["--broker", "config.toml", "--gateway", "hostside-gateway.toml"]),
+        format!("hostside-check: no errors, no warnings; 2 notes said what was not checked; not checked at all: the runner's file, the gateway's file{PARTIAL}")
+    );
 }

@@ -45,7 +45,8 @@ and its last line must begin `hostside-check: no errors, no warnings` before any
 the installed paths by default; `--broker`, `--runner` and `--gateway` name
 others, and a runner or gateway file that is not there is no error (a note
 says which checks were skipped). Where the files are written on another
-machine than the host, `hostside-check --off-host` (with the three paths) does
+machine than the host, `hostside-check --off-host` (with the three paths; a
+file whose path is not given is not read, and the last line names it) does
 the comparing there, without the users and paths only the host has, and says
 on its last line that it was partial: run it again on the host, as root,
 before the units start. A gateway file with a `conf_dir` is not checked at all

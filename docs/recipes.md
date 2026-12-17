@@ -273,12 +273,20 @@ environment*).
 
 | `keep` | sent in `sandbox` | a sandbox made from the environment |
 |---|---|---|
-| absent, or `false` | nothing | not kept by the broker's environment defaults; `hostside new --environment NAME` keeps for 1d by default when the client may keep and `--env` is absent |
+| absent | nothing | no default of the environment's: `hostside new --environment NAME` (and `up`) keep for 1d when the client may keep and `--env` is absent |
+| `false` | `"persistent": false` | not kept, unless the create says `--keep`: the environment's default is not to keep, so neither `new` nor `up` adds its 1d |
 | `true` | `"persistent": true` | kept, with the longest expiry the broker allows when no duration is named (SPEC.md, *Limits*) |
 | a duration, `"7d"` | `"persistent": true, "snapshot_expiry_ms": 604800000` | kept, and deleted seven days after a stop (the `PUT` clamps it to the broker's most) |
 
 A create from the environment can still say otherwise: `hostside new
---environment NAME --no-keep` is not kept, whatever `keep` says.
+--environment NAME --no-keep` is not kept, whatever `keep` says, and `--keep
+[DURATION]` keeps whatever `keep = false` says. *Before 2026-12-17's change, `keep =
+false` was the same as absent.* An environment built before then
+from a recipe with `keep = false` has no default, and the same recipe is
+`unchanged` for `--if-changed` (the digest is of the directory, which did not
+change): change the recipe, or build without `--if-changed`, to store the
+default. `environment save` has no flag for a default of not keeping, so the
+`save` line a refused build prints leaves `keep = false` out.
 
 ### Anything else is refused
 

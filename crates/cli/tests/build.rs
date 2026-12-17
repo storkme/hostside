@@ -2266,6 +2266,46 @@ async fn up_takes_keep_and_no_keep_as_new_does() {
     assert!(o.stderr.contains("persistent") && o.stderr.contains("hostside: hint: hostside rm a kept sandbox, or retry with --no-keep\n"), "{o:?}");
 }
 
+/// `[sandbox] keep = false`: sandboxes made from the environment are not kept unless the create
+/// says so. `new` and `up` do not add their 1d; `--keep` still wins; absent `keep` still gets 1d.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_false_in_a_recipe_means_not_kept() {
+    let h = with_environments(3).await;
+    let sock = h.sock("assistant");
+    let toml = |keep: &str| format!("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\n{keep}");
+    let not_kept = "not kept; deleted when it stops";
+    // Absent `keep`: no default in the environment, so `new`'s own 1d.
+    let none = recipe(&toml("mem = \"512M\"\n"), &[]);
+    let o = hs(&sock, &["environment", "build", "none", path(&none)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "show", "none"]).await;
+    assert!(json_of(&o)["sandbox"].get("persistent").is_none(), "{o:?}");
+    // `keep = false`.
+    let no = recipe(&toml("keep = false\n"), &[]);
+    let o = hs(&sock, &["environment", "build", "no", path(&no)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["--json", "environment", "show", "no"]).await;
+    assert_eq!(json_of(&o)["sandbox"]["persistent"], json!(false), "{o:?}");
+    for args in [&["new", "--environment", "no"][..], &["new", "--environment", "no", "--no-keep"]] {
+        let o = hs(&sock, args).await;
+        assert!(o.stderr.contains(not_kept) && !o.stderr.contains("expires 1d"), "{args:?}: {o:?}");
+        hs(&sock, &["stop", o.stdout.trim()]).await;
+    }
+    // `up` too.
+    let Some(top) = checkout("dev-project", Some(&toml("keep = false\n"))) else { return };
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert!(o.stderr.contains(not_kept) && !o.stderr.contains("expires 1d"), "{o:?}");
+    let made = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: sandbox ").and_then(|r| r.strip_suffix(" made"))).map(String::from).unwrap();
+    hs(&sock, &["stop", &made]).await;
+    // The create's own word wins over the environment's `false`.
+    let o = hs(&sock, &["new", "--environment", "no", "--keep", "2h"]).await;
+    assert!(o.stderr.contains("kept; workspace expires 2h after it stops"), "{o:?}");
+    hs(&sock, &["stop", o.stdout.trim()]).await;
+    // And without the default, `new`'s 1d.
+    let o = hs(&sock, &["new", "--environment", "none"]).await;
+    assert!(o.stderr.contains("kept; workspace expires 1d after it stops"), "{o:?}");
+}
+
 /// A level that lists none says `none`; a recipe that lists none at all says nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hosts_lines_say_none_for_a_level_and_nothing_without_allow() {

@@ -621,7 +621,7 @@ host's network proxy, into the sandbox and out of it, followed by `; workspace
 kept` for a sandbox that is kept, with `until DATE (TIME)` when it expires, or
 `; not kept: the host will delete it` for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is the broker's to delete once it has stopped: usually
-within seconds, with no time promised, and it stays listed until then; `hostside new` keeps a workspace for a day unless it is given `--no-keep`, when the client may keep), boot a kept one again (`--disk SIZE` grows it; `--timeout DURATION` sets
+within seconds, with no time promised, and it stays listed until then; `hostside new` keeps a workspace for a day unless it is given `--no-keep` or its environment's default says otherwise, when the client may keep), boot a kept one again (`--disk SIZE` grows it; `--timeout DURATION` sets
 how long the new session runs, as for `new`, and the sandbox keeps it for
 its later resumes; `--wait
 DURATION` waits for running or capacity room with the same syntax and

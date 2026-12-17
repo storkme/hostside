@@ -122,7 +122,10 @@ pub struct Defaults {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Keep {
+    /// `keep` not written: the environment has no keeping default.
     #[default]
+    Absent,
+    /// `keep = false`: sandboxes made from the environment are not kept, unless a create says so.
     No,
     Yes,
     /// The recipe's own string, and ms.
@@ -1166,7 +1169,8 @@ pub fn put_body(r: &Recipe, sandbox: &str, digest_hex: &str) -> Value {
         s["timeout_ms"] = json!(v);
     }
     match &d.keep {
-        Keep::No => {}
+        Keep::Absent => {}
+        Keep::No => s["persistent"] = json!(false),
         Keep::Yes => s["persistent"] = json!(true),
         Keep::For(_, ms) => {
             s["persistent"] = json!(true);
@@ -1210,7 +1214,9 @@ pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
         opt("--timeout", Some(s));
     }
     match &d.keep {
-        Keep::No => {}
+        // `environment save` has no flag for a default of not keeping: a recipe's `keep = false`
+        // is not in this line (docs/recipes.md, *keep*).
+        Keep::Absent | Keep::No => {}
         Keep::Yes => opt("--keep", None),
         Keep::For(s, _) => {
             opt("--keep", Some(s));
@@ -1627,7 +1633,7 @@ mod tests {
         );
         // Each form of keep.
         let keep = |k: &str| put_body(&recipe(&format!("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nkeep = {k}\n")), "b", digest)["sandbox"].clone();
-        assert_eq!(keep("false"), json!({}));
+        assert_eq!(keep("false"), json!({"persistent": false}));
         assert_eq!(keep("true"), json!({"persistent": true}));
         assert_eq!(keep("\"2d\""), json!({"persistent": true, "snapshot_expiry_ms": 172_800_000}));
         let sets = put_body(&recipe("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\ngrant_set = \"read\"\nvcpus = 4\ntimeout = \"1h\"\n"), "b", digest);
@@ -2911,5 +2917,16 @@ mod tests {
         let link = scratch().join("src-link");
         symlink(&inner, &link).unwrap();
         assert_eq!(include_lines(&via, Some(&link)).len(), 1);
+    }
+
+    /// `[sandbox] keep`: absent is no default, `false` is the default of not keeping.
+    #[test]
+    fn keep_false_is_a_default_and_absent_is_none() {
+        let body = |sandbox: &str| put_body(&recipe(&format!("setup = \"setup.sh\"\nprofile = \"p\"\n{sandbox}")), "b", "d");
+        assert_eq!(body("")["sandbox"], json!({}));
+        assert_eq!(body("[sandbox]\nmem = \"1G\"\n")["sandbox"].get("persistent"), None);
+        assert_eq!(body("[sandbox]\nkeep = false\n")["sandbox"], json!({"persistent": false}));
+        assert_eq!(body("[sandbox]\nkeep = true\n")["sandbox"], json!({"persistent": true}));
+        assert_eq!(body("[sandbox]\nkeep = \"1h\"\n")["sandbox"], json!({"persistent": true, "snapshot_expiry_ms": 3_600_000}));
     }
 }

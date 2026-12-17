@@ -592,7 +592,7 @@ session used, as <code>sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net
 host's network proxy, into the sandbox and out of it, followed by <code>; workspace kept</code> for a sandbox that is kept, with <code>until DATE (TIME)</code> when it expires, or
 <code>; not kept: the host will delete it</code> for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is the broker's to delete once it has stopped: usually
-within seconds, with no time promised, and it stays listed until then; <code>hostside new</code> keeps a workspace for a day unless it is given <code>--no-keep</code>, when the client may keep), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--timeout DURATION</code> sets
+within seconds, with no time promised, and it stays listed until then; <code>hostside new</code> keeps a workspace for a day unless it is given <code>--no-keep</code> or its environment's default says otherwise, when the client may keep), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--timeout DURATION</code> sets
 how long the new session runs, as for <code>new</code>, and the sandbox keeps it for
 its later resumes; <code>--wait DURATION</code> waits for running or capacity room with the same syntax and
 two-second stderr line as <code>new --wait</code>; the grant

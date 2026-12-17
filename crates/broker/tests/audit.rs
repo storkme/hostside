@@ -360,7 +360,9 @@ async fn a_session_s_row_carries_its_usage_and_the_names_its_proxy_saw() {
         s.details,
         json!({"session": sid, "end": "stop", "runner_reason": "halt",
                "usage": {"active_cpu_ms": 1433, "duration_ms": 7498, "egress_bytes": 7555, "ingress_bytes": 12360},
-               "names": {"github.com": {"granted": 2, "refused": {}}, "pastebin.com": {"granted": 0, "refused": {"not_allowed": 1}}}})
+               "names": {"github.com": {"granted": 2, "refused": {}}, "pastebin.com": {"granted": 0, "refused": {"not_allowed": 1}}},
+               // HS-111: the setting the session ran with (off: the client's setting is off), and no flag.
+               "connections": "off"})
     );
     // A session that ends on its own, seen by the sweep: its row too, by the
     // runner's word. What is not name-shaped, or not a proxy's word, is not kept.

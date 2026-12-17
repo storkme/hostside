@@ -34,6 +34,14 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           refused, `github.com` still let through), a change back to two is
           broker_widen (tighten-only), four malformed lists are refused, and the
           audit holds the key rule's create row, one change row and the refusals' rows.
+  Phase 1g (--audit-client-sock, with --sock and --broker-audit; HS-111): a client with
+          audit_connections on: its sandbox's guest asks for github.com (a granted
+          tunnel; reached with HOSTSIDE_PROOF_REAL_NET=1) and for a name no profile
+          allows (not_allowed); once stopped, `hostsided audit --kind connection` holds
+          one row each (the session's, port 443, the outcome, the bytes) and the session
+          row says `connections: on` with no flag; an unfiltered read shows no record,
+          and the network answer none. The client with the setting off (--sock): the same
+          requests, no row, `connections: off`.
   Phase 1f (--sock; HS-125): a create from a commit id that is not the tip, two deep
           (HOSTSIDE_PROOF_GIT_URL, a public https repository on github.com: the stand-in
           code host is reached only through the gateway, never by a create's clone; with
@@ -1035,6 +1043,143 @@ def smoke_profiles_compose(sock_path, broker_audit):
                 check("i. delete it", st == 204, f"HTTP {st}")
             except Exception as e:
                 check("i. delete it", False, f"{type(e).__name__}: {e}")
+
+
+# Names the guest asks for in Phase 1g (the connection audit, HS-111): one the `github` profile allows (a granted tunnel, to the real host
+# where the container has a route out), and one no profile allows (refused by the policy before any lookup: not_allowed).
+AUDIT_GITHUB = "github.com"
+AUDIT_REFUSED = "hs111-audit.example.com"
+# How a granted tunnel can end once the guest is done with it (SPEC.md, *Connection audit*: the closed words beside the refusals').
+TUNNEL_ENDS = {"both_fin", "guest_rst", "outside_rst", "guest_closed", "outside_failed"}
+
+
+def audit_rows(broker_audit, sandbox, kind):
+    """The sandbox's audit rows of one kind (JSON lines), or of every kind that an unfiltered `hostsided audit` shows (kind None)."""
+    args = [broker_audit, "--sandbox", sandbox, "--json"] if kind is None else [broker_audit, "--sandbox", sandbox, "--kind", kind, "--json"]
+    rb = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    rows = []
+    for line in rb.stdout.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows, rb.returncode, rb.stderr
+
+
+def audit_record(rows, host):
+    """The one `connection` row whose host is `host`, its details; None unless exactly one is there."""
+    found = [r.get("details") for r in rows if r.get("kind") == "connection" and isinstance(r.get("details"), dict) and r["details"].get("host") == host]
+    return found[0] if len(found) == 1 else None
+
+
+def smoke_connection_audit(audit_sock_path, off_sock_path, broker_audit):
+    """Phase 1g (HS-111): a client with audit_connections on keeps a row per egress connection attempt of its session, written at the
+    session's end and read from the audit alone with --kind connection: a real connection's (a granted tunnel to github.com, with its
+    bytes) and a refused one (not_allowed, no bytes), under the session row's `connections: on`; a client with the setting off keeps
+    none, whatever its guest asked for. The rows are in no other read of the audit and in no answer over /v1."""
+    print(f"\n=== Phase 1g: the connection audit (HS-111) ({audit_sock_path}; off: {off_sock_path}) ===", flush=True)
+    real_net = os.environ.get("HOSTSIDE_PROOF_REAL_NET") == "1"
+    name = None
+    sock = audit_sock_path
+    try:
+        st, sb = call(sock, "POST", "/v1/sandboxes", {"task": "kvm-audit", "profile": "github", "vcpus": 1, "timeout_ms": 300000})
+        if isinstance(sb, dict) and isinstance(sb.get("name"), str):
+            name = sb["name"]
+        # The sandbox object never carries the setting (SPEC.md, *The sandbox object*: it is the runner's guest object that says
+        # `audit_connections`, never /v1's); whether the session kept records is established by its rows below (b to e).
+        if not check(
+            "a. create on the audit client: 201 with a name (no audit_connections in the object: /v1 never carries the setting)",
+            st == 201 and isinstance(sb, dict) and isinstance(sb.get("name"), str) and sb["name"] != "" and "audit_connections" not in sb,
+            f"HTTP {st} {sb}",
+        ):
+            return
+        # b. One request for a name the profile allows, one for a name none does.
+        gh_code, gh_detail = compose_get(audit_sock_path, name, AUDIT_GITHUB)
+        rf_code, rf_detail = compose_get(audit_sock_path, name, AUDIT_REFUSED)
+        print(f"     {AUDIT_GITHUB} got CONNECT {gh_code}; {AUDIT_REFUSED} got CONNECT {rf_code}", flush=True)
+        # Catches: a session that kept records but shows none of a connection that was made (the proxy's recording not on, or the rows
+        # not written at the end); a row without the name, the port or the outcome the proxy gives; a granted tunnel's bytes not counted.
+        st, _ = call(audit_sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        if not check("b. stop it", st == 200, f"HTTP {st}"):
+            return
+        rows, rc, err = audit_rows(broker_audit, name, "connection")
+        srows, _, _ = audit_rows(broker_audit, name, "session")
+        s = srows[-1].get("details") if srows and isinstance(srows[-1].get("details"), dict) else None
+        if not check(f"b. hostsided audit --kind connection: exit 0, two rows ({AUDIT_GITHUB}, {AUDIT_REFUSED}), each of the session row's session", rc == 0 and len(rows) == 2 and s is not None and all(isinstance(r.get("details"), dict) and r["details"].get("session") == s.get("session") for r in rows), f"exit {rc} rows {rows} session {s} {err[-300:]}"):
+            return
+        gh, rf = audit_record(rows, AUDIT_GITHUB), audit_record(rows, AUDIT_REFUSED)
+        whole = lambda d, host: d is not None and d.get("port") == 443 and d.get("host") == host and all(isinstance(d.get(k), int) and d[k] >= 0 for k in ("egress_bytes", "ingress_bytes", "duration_ms"))
+
+        # A record may be missing (two rows, neither the one looked for: `audit_record` answers None unless exactly one is there): no
+        # expression below raises then; its check is reported as failed, and the phase goes on (a whole phase is never lost to a None).
+        def field(d, k, default=None):
+            """`d[k]`, or `default` when the record is missing, has no such field, or holds one of another type than the default's."""
+            v = d.get(k) if isinstance(d, dict) else None
+            return v if v is not None and (default is None or isinstance(v, type(default))) else default
+
+        # Catches: a granted tunnel with no bytes, or one whose outcome is not how a tunnel ends, or one still open (null) or `shutdown`
+        # at a stop that came after it; a connection refused after the policy (no route out) recorded as something else than its word.
+        # With a route out (HOSTSIDE_PROOF_REAL_NET=1) only a granted tunnel proves the audit: CONNECT 200, a tunnel's end, bytes each way (the
+        # tunnel's byte accounting is what this run is for). A refusal after the policy passes only without it.
+        granted_tunnel = gh_code == 200 and field(gh, "outcome") in TUNNEL_ENDS and field(gh, "egress_bytes", 0) >= 1 and field(gh, "ingress_bytes", 0) >= 1
+        after_policy = gh_code != 200 and field(gh, "outcome") in AFTER_POLICY and AFTER_POLICY_STATUS.get(field(gh, "outcome")) == gh_code and field(gh, "egress_bytes") == 0
+        gh_ok = whole(gh, AUDIT_GITHUB) and (granted_tunnel or (not real_net and (after_policy or (gh_code == 200 and field(gh, "outcome") in TUNNEL_ENDS and field(gh, "egress_bytes", 0) >= 1))))
+        check(
+            f"c. {AUDIT_GITHUB}: one row, the session's, port 443, " + ("a granted tunnel ended as a tunnel does, with bytes each way (HOSTSIDE_PROOF_REAL_NET=1)" if real_net else "a granted tunnel with bytes out, or refused after the policy under its word, no bytes"),
+            gh_ok,
+            f"CONNECT {gh_code} row {gh} {gh_detail}",
+        )
+        # Catches: a refused attempt with no row (refusals not recorded), or one recorded with a granted tunnel's word or with bytes.
+        check(
+            f"d. {AUDIT_REFUSED}: one row, the session's, port 443, outcome not_allowed, no bytes",
+            rf_code == 403 and whole(rf, AUDIT_REFUSED) and field(rf, "outcome") == "not_allowed" and field(rf, "egress_bytes") == 0 and field(rf, "ingress_bytes") == 0,
+            f"CONNECT {rf_code} row {rf} {rf_detail}",
+        )
+        # e. The session's row: the setting the session ran with, and no flag (whole, nothing omitted).
+        check(
+            "e. the session row: connections on, no connections_lost and no connections_capped",
+            s is not None and s.get("connections") == "on" and "connections_lost" not in s and "connections_capped" not in s,
+            f"rows {srows}",
+        )
+        # f. An unfiltered read of the audit shows the session row but none of the records, and no /v1 answer carries one.
+        every, _, _ = audit_rows(broker_audit, name, None)
+        kinds = sorted({r.get("kind") for r in every})
+        st, net = call(audit_sock_path, "GET", f"/v1/sandboxes/{name}/network")
+        net_text = json.dumps(net, sort_keys=True)
+        check(
+            "f. hostsided audit without --kind connection: the session row and no connection row; the network answer has no record",
+            "session" in kinds and "connection" not in kinds and st == 200 and "outcome" not in net_text and "egress_bytes" not in net_text,
+            f"kinds {kinds}; network HTTP {st} {net_text[:300]}",
+        )
+        safe_delete(sock, name)
+        name = None
+        # g. The setting off: the same requests, no row, and the session row says off.
+        sock = off_sock_path
+        st, sb = call(sock, "POST", "/v1/sandboxes", {"task": "kvm-audit-off", "profile": "github", "vcpus": 1, "timeout_ms": 300000})
+        if isinstance(sb, dict) and isinstance(sb.get("name"), str):
+            name = sb["name"]
+        if not check(
+            "g. create on the client with the setting off: 201 with a name, and no audit_connections in the guest object",
+            st == 201 and isinstance(sb, dict) and isinstance(sb.get("name"), str) and name is not None and "audit_connections" not in sb,
+            f"HTTP {st} {sb}",
+        ):
+            return
+        gh_code, gh_detail = compose_get(sock, name, AUDIT_GITHUB)
+        rf_code, rf_detail = compose_get(sock, name, AUDIT_REFUSED)
+        st, _ = call(sock, "POST", f"/v1/sandboxes/{name}/stop")
+        if not check("g. the same two requests made, and stop it", rf_code == 403 and st == 200, f"github CONNECT {gh_code}; refused CONNECT {rf_code}; stop HTTP {st}"):
+            return
+        rows, rc, err = audit_rows(broker_audit, name, "connection")
+        srows, _, _ = audit_rows(broker_audit, name, "session")
+        s = srows[-1].get("details") if srows and isinstance(srows[-1].get("details"), dict) else None
+        check(
+            "h. with the setting off: no connection row, and the session row says connections off with no flag",
+            rc == 0 and rows == [] and s is not None and s.get("connections") == "off" and "connections_lost" not in s and "connections_capped" not in s,
+            f"exit {rc} rows {rows}; session {s} {err[-300:]}",
+        )
+    finally:
+        if name:
+            safe_delete(sock, name)
 
 
 def commit_id(s):
@@ -5792,6 +5937,7 @@ def main():
     ap.add_argument("--env-client-sock", help="Client broker Unix socket whose client may keep environments (Phases 8 and 9, HS-90); needs --image-sha256 and --runner-image")
     ap.add_argument("--build-client-sock", help="Client broker Unix socket whose client keeps one sandbox and two environments (Phase 10, HS-90): runs `hostside environment build`; needs --hostside-bin and --image-sha256")
     ap.add_argument("--wait-client-sock", help="Client broker Unix socket on a one-running-place budget (Phase 11, HS-129): proves waiting for running room and runner capacity")
+    ap.add_argument("--audit-client-sock", help="Client broker Unix socket whose client has audit_connections on and the `github` profile (Phase 1g, HS-111): proves the connection audit's rows, and none for --sock's client; needs --broker-audit")
     ap.add_argument("--trusted-client-sock", help="Client broker Unix socket whose client is `trusted = true` with no limit written (Phase 12, HS-153); uses --broker-audit and --broker-log")
     ap.add_argument("--trusted-cap-client-sock", help="Client broker Unix socket whose client is `trusted = true` and holds grants `daycount` and `echo` (Phase 13, HS-159); needs --cap-client-sock and --broker-audit")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
@@ -5817,6 +5963,8 @@ def main():
     smoke_console_across_resume(args.sock)
     smoke_network_counts(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_profiles_compose(args.sock, args.broker_audit)
+    if args.audit_client_sock:
+        smoke_connection_audit(args.audit_client_sock, args.sock, args.broker_audit)
     smoke_create_from_commit(args.sock)
     if args.cap_client_sock:
         if not args.control_sock:

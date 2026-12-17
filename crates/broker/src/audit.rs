@@ -36,8 +36,13 @@ pub mod kind {
     pub const ENVIRONMENT_PUT: &str = "environment_put";
     /// An environment deleted by its client, or the operator (`by: "control"`).
     pub const ENVIRONMENT_DELETE: &str = "environment_delete";
+    /// One connection attempt of a session that kept its records (HS-111).
+    pub const CONNECTION: &str = "connection";
+    /// A session's total of the connection attempts without a row of their own (HS-111): one
+    /// row, when any were omitted.
+    pub const CONNECTION_TOTAL: &str = "connection_total";
 
-    pub const ALL: [&str; 16] = [
+    pub const ALL: [&str; 18] = [
         COMMAND,
         FILES_PUT,
         FILES_GET,
@@ -54,6 +59,8 @@ pub mod kind {
         PROTECT,
         ENVIRONMENT_PUT,
         ENVIRONMENT_DELETE,
+        CONNECTION,
+        CONNECTION_TOTAL,
     ];
 }
 
@@ -234,6 +241,145 @@ pub fn fit(counts: Value, max: usize) -> Value {
     }
     kept.insert(OTHERS.into(), others);
     Value::Object(kept)
+}
+
+/// How a granted tunnel or an attempt ended, as the proxy's record says it (docs/runner.md,
+/// *Connection records*): its refusal words ([`PROXY_WORDS`]) and these closed ones. A word
+/// the runner gives that is none of them is not the proxy's, and its row is not kept.
+pub const CONNECTION_END_WORDS: [&str; 8] = ["both_fin", "guest_rst", "outside_rst", "guest_closed", "outside_failed", "shutdown", "fault", "closed"];
+
+/// The most connection records a session's rows keep: the proxy's and the runner's bound.
+pub const CONNECTIONS_MAX: usize = 4096;
+
+/// A count as the runner's answer gives it, clamped to what the audit keeps: a nonnegative
+/// signed 64-bit integer (a negative one to 0, one over the range to its maximum); a value
+/// that is not a number is none, and the row it is in is not the proxy's.
+pub fn clamped(v: Option<&Value>) -> Option<i64> {
+    let n = v?.as_number()?;
+    if let Some(i) = n.as_i64() {
+        return Some(i.max(0));
+    }
+    if let Some(u) = n.as_u64() {
+        return Some(i64::try_from(u).unwrap_or(i64::MAX));
+    }
+    n.as_f64().map(|f| (f.max(0.0) as i128).clamp(0, i64::MAX as i128) as i64)
+}
+
+/// A session's connection records as the runner's `GET /v1/vms/{id}/connections` answers them
+/// (HS-111), judged again as they are read: a record is kept only with a hostname as the proxy
+/// normalises one (never an address literal: a last label that does not begin with a digit,
+/// which [`name_shaped`] does not ask) or `null`, a port that is one or `null`, an outcome that
+/// is one of the closed words, and numbers (clamped by [`clamped`]) for its time and counts;
+/// any other is dropped, and the set is lost. Gives each kept row with the `at` its time makes
+/// (the details have none: the audit's `at` is the attempt's), the total's row the same way
+/// when the answer gave one, whether the set is whole (the answer's own `lost`, a record that
+/// was not the proxy's, or more records than the bound), and whether attempts were omitted
+/// (the total counts some, or the bound was passed).
+pub struct Records {
+    pub rows: Vec<(i64, Map<String, Value>)>,
+    pub total: Option<(i64, Map<String, Value>)>,
+    pub lost: bool,
+    pub capped: bool,
+}
+
+pub fn connections(answer: &crate::runner::Connections, session: &str) -> Records {
+    let mut rows = Vec::new();
+    let mut lost = answer.lost;
+    for row in answer.connections.iter().take(CONNECTIONS_MAX) {
+        let Some(o) = row.as_object() else {
+            lost = true;
+            continue;
+        };
+        let mut m = Map::new();
+        m.insert("session".to_string(), json!(session));
+        match o.get("host") {
+            None | Some(Value::Null) => {
+                m.insert("host".into(), Value::Null);
+            }
+            Some(Value::String(h)) if host_shaped(h) => {
+                m.insert("host".into(), json!(h));
+            }
+            Some(_) => {
+                lost = true;
+                continue;
+            }
+        }
+        match o.get("port") {
+            None | Some(Value::Null) => {
+                m.insert("port".into(), Value::Null);
+            }
+            Some(p) => match clamped(Some(p)).filter(|p| *p <= i64::from(u16::MAX)) {
+                Some(p) => {
+                    m.insert("port".into(), json!(p));
+                }
+                None => {
+                    lost = true;
+                    continue;
+                }
+            },
+        }
+        match o.get("outcome") {
+            Some(Value::String(w)) if PROXY_WORDS.contains(&w.as_str()) || CONNECTION_END_WORDS.contains(&w.as_str()) => {
+                m.insert("outcome".into(), json!(w));
+            }
+            _ => {
+                lost = true;
+                continue;
+            }
+        }
+        let (Some(at_ms), Some(egress), Some(ingress), Some(duration)) =
+            (clamped(o.get("at_ms")), clamped(o.get("egress_bytes")), clamped(o.get("ingress_bytes")), clamped(o.get("duration_ms")))
+        else {
+            lost = true;
+            continue;
+        };
+        m.insert("egress_bytes".into(), json!(egress));
+        m.insert("ingress_bytes".into(), json!(ingress));
+        m.insert("duration_ms".into(), json!(duration));
+        rows.push((at_ms, m));
+    }
+    let capped = answer.connections.len() > CONNECTIONS_MAX;
+    if capped {
+        lost = true;
+    }
+    // By the time of each attempt, whatever order the answer came in (which attempts of a
+    // class the proxy kept is not promised: SPEC.md, *The audit*).
+    rows.sort_by_key(|(at, _)| *at);
+    let total = answer.total.as_ref().and_then(|t| {
+        let o = t.as_object()?;
+        let count = clamped(o.get("count"))?;
+        let mut m = Map::new();
+        m.insert("session".to_string(), json!(session));
+        m.insert("count".into(), json!(count));
+        for k in ["egress_bytes", "ingress_bytes", "duration_ms"] {
+            m.insert(k.into(), json!(clamped(o.get(k))?));
+        }
+        Some((clamped(o.get("at_ms"))?, m))
+    });
+    if answer.total.is_some() && total.is_none() {
+        lost = true;
+    }
+    let capped = capped || total.as_ref().is_some_and(|(_, t)| t["count"].as_i64() > Some(0));
+    Records { rows, total, lost, capped }
+}
+
+/// A hostname exactly as the proxy keeps one in a record: the rule of `crates/proxy/src/name.rs`
+/// (`normalise`, on the request's name) reapplied here, as the runner's `id::name_fault` has
+/// it. The proxy normalises before it keeps (lower-case, one trailing dot dropped), so a
+/// record's host is exact: 1 to 253 bytes of ASCII, labels of 1 to 63 lower-case letters,
+/// digits and hyphens (a hyphen at neither end), at least two labels, and a last label that
+/// does not begin with a digit: an address literal (`192.0.2.1`, `0x7f.0.0.0.1`) is never a
+/// name. An upper-case letter, a trailing dot, an empty or a long label, a wildcard is not the
+/// proxy's, and the row is not kept. (`name_shaped`, the count rule, asks less: it was never
+/// meant for a single record.)
+fn host_shaped(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 || !s.is_ascii() {
+        return false;
+    }
+    let labels: Vec<&str> = s.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+        && !labels.last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// `s` cut to at most `max` bytes, on a char boundary.
@@ -590,5 +736,71 @@ mod tests {
         ] {
             assert_eq!(of_op(op), None, "{op}");
         }
+    }
+
+    /// A record as the runner's answer carries it (no `seq`: the file's rows).
+    fn rec(host: Value, outcome: &str) -> Value {
+        json!({"at_ms": 1765000000000u64, "host": host, "port": 443, "outcome": outcome, "egress_bytes": 1, "ingress_bytes": 2, "duration_ms": 3})
+    }
+
+    fn answer(rows: Vec<Value>) -> crate::runner::Connections {
+        crate::runner::Connections { session: 7, connections: rows, total: None, lost: false }
+    }
+
+    /// HS-111: the proxy's hostname rule, reapplied to every non-null host of a runner's
+    /// answer (the count rule alone would keep some of these), the closed words, a port that is
+    /// one, numbers; what is not the proxy's is dropped, and the set says lost.
+    #[test]
+    fn a_record_is_kept_only_with_a_hostname_exactly_as_the_proxy_keeps_one() {
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let long_name = format!("{}.{}.example.com", "a".repeat(63), "b".repeat(63));
+        assert_eq!(long_name.len(), 63 + 1 + 63 + 1 + 11, "253 bytes, the most a name has");
+        let dropped = [
+            "192.0.2.1", "0x7f.0x0.0x0x1", "Example.com", "example.com.", "example", "a..b.com", "-a.example.com", "a-.example.com",
+            &long_label, "*.example.com", "(others)", "exa_mple.com", "example.com:443", "[::1]",
+        ];
+        let mut rows: Vec<Value> = dropped.iter().map(|h| rec(json!(h), "both_fin")).collect();
+        rows.push(rec(json!(long_name), "both_fin"));
+        rows.push(rec(Value::Null, "greeting"));
+        rows.push(rec(json!("example.com"), "made_up"));
+        rows.push(json!({"at_ms": 1, "host": "example.com", "port": 70000, "outcome": "both_fin", "egress_bytes": 1, "ingress_bytes": 2, "duration_ms": 3}));
+        rows.push(json!({"at_ms": 1, "host": "example.com", "port": 443, "outcome": "both_fin", "egress_bytes": -5, "ingress_bytes": u64::MAX, "duration_ms": 3}));
+        let r = connections(&answer(rows), "s-1");
+        assert_eq!(r.rows.len(), 3, "the long name, the null host, and the one with counts clamped: {:?}", r.rows);
+        assert!(r.lost, "what was dropped says so");
+        assert!(!r.capped, "nothing omitted, the bound not passed");
+        // By the time of each attempt: the clamped one first (its attempt was earliest).
+        assert_eq!((r.rows[0].0, r.rows[1].0), (1, 1765000000000), "each with the `at` of its attempt");
+        assert_eq!(r.rows[0].1["egress_bytes"], 0, "a negative count, clamped to 0");
+        assert_eq!(r.rows[0].1["ingress_bytes"], i64::MAX, "one over the range, clamped to its maximum");
+        assert_eq!(r.rows[0].1["session"], "s-1", "the broker's session id, the one it ends");
+        assert_eq!(r.rows[1].1["host"], json!(long_name));
+        assert_eq!(r.rows[2].1["host"], Value::Null);
+        for h in dropped {
+            assert!(!host_shaped(h), "{h} is not the proxy's");
+        }
+        assert!(host_shaped(&long_name) && host_shaped("a-b.c-d.example") && host_shaped("a.b") && !host_shaped("a.b-"));
+    }
+
+    /// HS-111: the bound of the records a session's rows keep is the proxy's and the runner's;
+    /// an answer over it keeps the first 4096 and says capped and lost, as a total that counts
+    /// some says capped alone.
+    #[test]
+    fn the_bound_is_4096_and_a_total_says_capped() {
+        let rows: Vec<Value> = (0..(CONNECTIONS_MAX + 5)).map(|_| rec(json!("example.com"), "both_fin")).collect();
+        let r = connections(&answer(rows), "s-1");
+        assert_eq!(r.rows.len(), CONNECTIONS_MAX);
+        assert!(r.lost && r.capped, "over the bound: both");
+        let a = crate::runner::Connections { total: Some(json!({"count": 3, "at_ms": 1, "egress_bytes": 1, "ingress_bytes": 2, "duration_ms": 4})), ..answer(vec![]) };
+        let r = connections(&a, "s-1");
+        assert!(!r.lost && r.capped, "a total alone: capped, not lost");
+        assert_eq!(Value::Object(r.total.unwrap().1), json!({"session": "s-1", "count": 3, "egress_bytes": 1, "ingress_bytes": 2, "duration_ms": 4}));
+        // A total that is not whole numbers is not kept, and says lost.
+        let a = crate::runner::Connections { total: Some(json!({"count": -1})), ..answer(vec![]) };
+        let r = connections(&a, "s-1");
+        assert!(r.lost && r.total.is_none());
+        // A count of 0 is no omission.
+        let a = crate::runner::Connections { total: Some(json!({"count": 0, "at_ms": 1, "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 0})), ..answer(vec![]) };
+        assert!(!connections(&a, "s-1").capped);
     }
 }

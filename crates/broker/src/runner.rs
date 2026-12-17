@@ -105,6 +105,11 @@ pub struct Guest {
     /// and only copied or deleted. Absent when not.
     #[serde(default)]
     pub sealed: bool,
+    /// The current (or last) session keeps connection records (HS-111): true only when the
+    /// create or the start asked for them and the runner's proxy keeps them. Absent from a
+    /// runner from before, and from a guest whose session kept none.
+    #[serde(default)]
+    pub audit_connections: bool,
 }
 
 impl Guest {
@@ -119,6 +124,22 @@ pub struct LastEnd {
     pub reason: String,
     pub at_ms: i64,
     pub usage: Option<Usage>,
+}
+
+/// A stopped guest's connection records (`GET /v1/vms/{id}/connections`, HS-111): those of its
+/// last session. `connections` and `total` are guest-chosen (a guest asks for the names; a
+/// proxy that was taken could write anything): read as values and kept only as
+/// `audit::connections` keeps them, never logged.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Connections {
+    /// The runner's number of the session they are of.
+    pub session: u64,
+    #[serde(default)]
+    pub connections: Vec<Value>,
+    #[serde(default)]
+    pub total: Option<Value>,
+    #[serde(default)]
+    pub lost: bool,
 }
 
 /// The runner's network counts of a guest (HS-59). `names` and `caps` are guest-chosen (a
@@ -184,6 +205,10 @@ pub struct Health {
     /// `stale`. Absent from an older runner, null when it has none to report.
     #[serde(default)]
     pub image: Option<String>,
+    /// The runner keeps connection records (HS-111): a create or a start may ask
+    /// `audit_connections` of it. Absent from an older runner.
+    #[serde(default)]
+    pub connection_audit: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -193,6 +218,10 @@ pub struct GuestOpts<'a> {
     pub cap_enabled: bool,
     pub principal: Option<Value>,
     pub grants: Option<Value>,
+    /// The session keeps its connection records (HS-111): sent only when the client's setting
+    /// says so and the runner's health said it keeps them (never to one from before, which
+    /// would refuse the field).
+    pub audit_connections: bool,
 }
 
 fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
@@ -212,6 +241,9 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
             obj.insert("grants".into(), grants);
         }
     }
+    if opts.audit_connections {
+        obj.insert("audit_connections".into(), json!(true));
+    }
 }
 
 /// What a runner call came to.
@@ -229,6 +261,18 @@ pub enum RunnerError {
 }
 
 pub type Answer = (StatusCode, HeaderMap, Bytes);
+
+impl RunnerError {
+    /// What may be logged of a failed call, when the runner's own words must not be (a taken
+    /// runner could write anything in a code or a message): a category that is the broker's
+    /// own word (`refused`, `unreachable`), and the HTTP status it refused with, if it answered.
+    pub fn shape(&self) -> (&'static str, Option<u16>) {
+        match self {
+            RunnerError::Refused { status, .. } => ("refused", Some(*status)),
+            RunnerError::Unreachable(_) => ("unreachable", None),
+        }
+    }
+}
 
 impl Runner {
     pub fn new(name: &str, socket: &Path) -> Runner {
@@ -335,6 +379,13 @@ impl Runner {
     /// `GET /v1/vms/{id}`.
     pub async fn get(&self, id: &str) -> Result<Guest, RunnerError> {
         self.json(Method::GET, &format!("/v1/vms/{id}"), None).await
+    }
+
+    /// `GET /v1/vms/{id}/connections` (HS-111): a stopped guest's last session's records. The
+    /// answer is one body under [`JSON_CAP`]: at most about 1.8 MiB (4096 records at most, of a
+    /// 253-byte host and the largest counts; a runner test builds it).
+    pub async fn connections(&self, id: &str) -> Result<Connections, RunnerError> {
+        self.json(Method::GET, &format!("/v1/vms/{id}/connections"), None).await
     }
 
     /// `POST /v1/vms`: makes the disk and boots; 201 once the agent said

@@ -221,6 +221,12 @@ pub struct Vm {
     pub sealed: bool,
     /// The image its last boot was from (the fake's `image` then); null before its first boot.
     pub image: Option<String>,
+    /// HS-111: its last boot was asked `audit_connections` (and the fake's health says it
+    /// keeps them): the guest object says so, and `GET …/connections` answers `connections`.
+    pub audit_connections: bool,
+    /// HS-111: what `GET /v1/vms/{id}/connections` answers for it (the runner's route's
+    /// shape); a test sets the records.
+    pub connections: Value,
 }
 
 /// A console a delete kept (`DELETE …?keep_until_ms=`): its bytes, its cut, until when.
@@ -251,6 +257,10 @@ impl Vm {
         // As the runner's `meta.json`: `sealed` only when true.
         if self.sealed {
             o["sealed"] = json!(true);
+        }
+        // As the runner since HS-111: `audit_connections` only when the session keeps records.
+        if self.audit_connections {
+            o["audit_connections"] = json!(true);
         }
         o
     }
@@ -286,6 +296,8 @@ impl Vm {
             console_cut: false,
             sealed: false,
             image: None,
+            audit_connections: false,
+            connections: json!({"session": 1, "connections": [], "total": null, "lost": false}),
         }
     }
 }
@@ -324,6 +336,9 @@ pub struct Fake {
     pub limits: Limits,
     /// What the health says of `/dev/kvm`; None leaves the field out (a runner older than it).
     pub kvm: Option<bool>,
+    /// HS-111: what the health says of `connection_audit`; None leaves the field out (a runner
+    /// older than it, which must never be sent `audit_connections`).
+    pub connection_audit: Option<bool>,
     /// The next runner request answers with this status and body.
     pub fail_next: Option<(u16, Value)>,
     /// The next runner request whose `"<METHOD> <path> <body>"` contains the
@@ -494,6 +509,7 @@ impl Default for Fake {
             frames: vec![],
             limits: Limits::default(),
             kvm: Some(true),
+            connection_audit: Some(true),
             fail_next: None,
             fail_on: None,
             delay: vec![],
@@ -689,6 +705,7 @@ impl Fake {
         vm.cap_enabled = opts.cap_enabled;
         vm.principal = opts.principal;
         vm.grants = opts.grants;
+        vm.audit_connections = opts.audit_connections;
         Ok(())
     }
 
@@ -867,6 +884,7 @@ struct BootOpts {
     cap_enabled: bool,
     principal: Option<Value>,
     grants: Option<Value>,
+    audit_connections: bool,
 }
 
 fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
@@ -899,12 +917,22 @@ fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
         Some(o) if o.is_object() => Some(o.clone()),
         Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "grants must be an object")),
     };
+    // HS-111: as the real runner, `audit_connections` is a boolean, false when absent. (A
+    // runner from before would refuse the field; `want_boot_opts` is not that runner: the
+    // broker's own rule, never to send it to one whose health did not say it keeps records,
+    // is what the skew tests check, through the recorded body.)
+    let audit_connections = match v.get("audit_connections") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "audit_connections must be a boolean")),
+    };
     Ok(BootOpts {
         daemon_entrypoint,
         bundle,
         cap_enabled,
         principal,
         grants,
+        audit_connections,
     })
 }
 
@@ -1053,7 +1081,20 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             if let Some(image) = &g.image {
                 body["image"] = json!(image);
             }
+            // HS-111: whether the runner keeps connection records; left out as an older runner does.
+            if let Some(audit) = g.connection_audit {
+                body["connection_audit"] = json!(audit);
+            }
             ok(body)
+        }
+        ("GET", ["v1", "vms", id, "connections"]) => {
+            // HS-111: a stopped guest's records; a running one is `conflict`, as the runner's.
+            let g = f.lock().unwrap();
+            match g.vms.get(*id) {
+                Some(vm) if vm.state == "stopped" => ok(vm.connections.clone()),
+                Some(_) => refuse(StatusCode::CONFLICT, "conflict", "the guest is running"),
+                None => refuse(StatusCode::NOT_FOUND, "not_found", "no such guest"),
+            }
         }
         ("POST", ["v1", "vms"]) => {
             let hold = {

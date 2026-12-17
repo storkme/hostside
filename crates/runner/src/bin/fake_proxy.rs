@@ -32,6 +32,20 @@
 //! Started under a name ending in `-deaf`, it is a proxy that hangs at its start: it writes its
 //! pid to `<its name>.pid`, closes its stdin and stdout (so the runner's start fails at once),
 //! and never exits on its own. The runner must kill it, not leave it.
+//!
+//! Started under a name ending in `-mute-pages`, it answers everything until its shutdown,
+//! then reads its `connections` questions and answers none: the runner must give the records
+//! up as lost at its reply's bound, and let the proxy go.
+//!
+//! Started under a name ending in `-old`, it is a proxy from before connection records
+//! (HS-111): its `ready` says nothing of `connections`, and a policy line with the field is a
+//! bad line (exit 2), as the real one's `deny_unknown_fields` makes it.
+//!
+//! Connection records (HS-111): `ready` says it keeps them; the policy line after it, with
+//! `"connections": true`, turns the recording on (`ok`). After `shutdown` (its counters, as
+//! ever) it answers `connections` with the rows of `<its name>.records.json` (an array, two a
+//! page) and, on the last page, the total of `<its name>.total.json` (or a count of 0), until
+//! stdin's end: then it exits 0.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -108,7 +122,13 @@ fn main() {
     });
     let mut out = std::io::stdout().lock();
     let mut stdin = std::io::stdin().lock();
+    let me = std::env::args().next().unwrap_or_default();
+    let old = me.ends_with("-old");
     let mut names = Names::default();
+    let mut recording = false;
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(format!("{me}.records.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let total: serde_json::Value = std::fs::read_to_string(format!("{me}.total.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({"count": 0, "at_ms": null, "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 0}));
+    let mut paged = 0usize;
     let counters = |c: &Counts, names: &Names| {
         serde_json::json!({"counters": {
             "tunnels_open": c.tunnels_open.load(Ordering::Relaxed), "granted": 0,
@@ -129,7 +149,7 @@ fn main() {
     };
     names.policy(&first);
     counts.policies.fetch_add(1, Ordering::Relaxed);
-    writeln!(out, r#"{{"ready":true}}"#).unwrap();
+    writeln!(out, "{}", if old { serde_json::json!({"ready": true}) } else { serde_json::json!({"ready": true, "connections": true}) }).unwrap();
     out.flush().unwrap();
     let flood = std::env::args().next().map(|a| a.ends_with("-flood")).unwrap_or(false);
     if flood {
@@ -157,8 +177,14 @@ fn main() {
         }
         match msg.get("op").and_then(|o| o.as_str()) {
             Some("policy") => {
+                if msg.get("connections").is_some() && old {
+                    std::process::exit(2);
+                }
                 counts.policies.fetch_add(1, Ordering::Relaxed);
                 names.policy(&msg);
+                if msg["connections"].as_bool() == Some(true) {
+                    recording = true;
+                }
                 writeln!(out, r#"{{"ok":true}}"#).unwrap();
             }
             Some("counters") if babble => {
@@ -177,8 +203,35 @@ fn main() {
             }
             Some("shutdown") => {
                 writeln!(out, "{}", counters(&counts, &names)).unwrap();
-                out.flush().unwrap();
-                return;
+                if !recording {
+                    return;
+                }
+                // As the real one (HS-111): pages until stdin's end, then exit 0.
+                loop {
+                    line.clear();
+                    if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let msg: serde_json::Value = match serde_json::from_str(line.trim()) {
+                        Ok(m) => m,
+                        Err(_) => std::process::exit(2),
+                    };
+                    if msg["op"] != "connections" {
+                        std::process::exit(2);
+                    }
+                    if me.ends_with("-mute-pages") {
+                        continue;
+                    }
+                    let page = &records[paged..(paged + 2).min(records.len())];
+                    paged += page.len();
+                    let more = paged < records.len();
+                    let mut answer = serde_json::json!({"connections": page, "more": more});
+                    if !more {
+                        answer["total"] = total.clone();
+                    }
+                    writeln!(out, "{}", answer).unwrap();
+                    out.flush().unwrap();
+                }
             }
             _ => std::process::exit(2),
         }

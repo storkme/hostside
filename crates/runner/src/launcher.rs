@@ -30,6 +30,7 @@ use crate::image::{Ident, Linked};
 use crate::jail::Jail;
 use crate::linux;
 use crate::proxy::{self, Counters, Policy, ProxyProcess};
+use crate::records::Collected;
 use crate::spawner::Spawner;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -52,6 +53,9 @@ pub struct BootRequest<'a> {
     pub daemon_entrypoint: Option<String>,
     pub bundle: Option<&'a Path>,
     pub cap_enabled: bool,
+    /// The session's setting (HS-111): the proxy's recording is turned on when its `ready`
+    /// says it keeps records; the guest object says what came of it.
+    pub audit_connections: bool,
     /// The guest's console lock: the console's reader takes it for each write.
     pub console_lock: console::Lock,
     /// The configured image file (`cfg.image`): the real launcher links what its own config
@@ -86,6 +90,9 @@ pub struct Booted {
     /// and hashes the link again if they differ (docs/runner.md, *The image*). None when the
     /// launcher could not read it: the runtime then goes by the configured path.
     pub image: Option<Linked>,
+    /// The setting the session runs with (HS-111): what the boot was asked for, when the
+    /// proxy said it keeps records and turned its recording on; false otherwise.
+    pub audit_connections: bool,
 }
 
 /// A boot that failed: everything it made is removed before this comes back, unless its
@@ -136,6 +143,9 @@ pub struct Final {
     /// its first counters answer; or taken already by an end that stopped half-way), so the
     /// session's names were never read.
     pub counters: Option<Counters>,
+    /// The session's connection records as the proxy's shutdown gave them (HS-111): a
+    /// session that ran off has none, and is not lost.
+    pub connections: Collected,
     pub cap_front_survived: bool,
     pub proxy_survived: bool,
     /// `guests/<id>` still held a process after its `cgroup.kill`: something the guest's
@@ -198,7 +208,8 @@ pub trait GuestHandle: Send + Sync {
     fn agent_endpoint(&self) -> Option<agent::Endpoint>;
     /// Shuts down side processes (`hostside-proxy` and `hostside-gateway-front`) and `cgroup.kill`s their cgroups
     /// without removing the guest's jail or cgroups (used when the guest process survived SIGKILL).
-    fn shutdown_sides(&self) -> BoxFut<'_, Option<Counters>>;
+    /// The proxy's last counters, and its connection records (HS-111).
+    fn shutdown_sides(&self) -> BoxFut<'_, (Option<Counters>, Collected)>;
     /// The proxy's last counters and shutdown; `cgroup.kill` to the guest's own cgroup;
     /// `cpu.stat` once more; the disk taken back; the jail and the cgroups removed. Once the
     /// process is gone.
@@ -306,7 +317,7 @@ impl RealLauncher {
         use std::os::unix::io::AsRawFd as _;
         // The listener's descriptor is the child's fd 3 (dup2 in the child); it is kept here until
         // the spawn has copied it.
-        let proxy = match ProxyProcess::start(&self.spawner, spec, req.policy).await {
+        let mut proxy = match ProxyProcess::start(&self.spawner, spec, req.policy).await {
             Ok(p) => p,
             Err(e) => {
                 // A proxy whose start failed was killed and its reaping awaited (proxy.rs). One
@@ -320,6 +331,24 @@ impl RealLauncher {
             }
         };
         drop(listener);
+        // HS-111: the recording of connection attempts, turned on with the policy line after
+        // `ready` when the session's setting says so and the proxy said it keeps records.
+        // Before the guest is spawned, so no attempt precedes it. A proxy that does not confirm
+        // the line is one that does not speak the protocol: the boot fails as a proxy's start
+        // does, the proxy killed and its cgroup asked.
+        let audit_connections = req.audit_connections && proxy.records() == Some(true);
+        if audit_connections {
+            if let Err(e) = proxy.record_connections().await {
+                let (_, proxy_exited) = proxy.shutdown_checked().await;
+                let proxy_empty = self.cg.kill_proxy(req.id).await;
+                tracing::warn!(id = req.id, error = %e, "the proxy did not turn its recording on");
+                return Err(if proxy_exited && proxy_empty {
+                    made(BootKind::Proxy, io::Error::other(e.to_string()))
+                } else {
+                    BootError::after_abort(BootKind::Proxy, e.to_string(), false)
+                });
+            }
+        }
         let shutdown_proxy_only = |proxy: ProxyProcess| async move {
             let (_, proxy_exited) = proxy.shutdown_checked().await;
             let proxy_empty = self.cg.kill_proxy(req.id).await;
@@ -503,6 +532,7 @@ impl RealLauncher {
             pidfd,
             slot: req.slot,
             jail: jail.clone(),
+            audit_connections,
             proxy: tokio::sync::Mutex::new(Some(proxy)),
             cap_front: tokio::sync::Mutex::new(cap_front),
             cg: self.cg.clone(),
@@ -592,6 +622,8 @@ pub struct RealGuest {
     pidfd: Arc<linux::Pidfd>,
     slot: Slot,
     jail: Jail,
+    /// The session's setting as it came out (HS-111).
+    audit_connections: bool,
     proxy: tokio::sync::Mutex<Option<ProxyProcess>>,
     cap_front: tokio::sync::Mutex<Option<CapFrontProcess>>,
     cg: Cgroups,
@@ -639,11 +671,18 @@ impl RealGuest {
     }
 
     /// Shuts down `hostside-proxy` and `hostside-gateway-front` and `cgroup.kill`s their cgroups.
-    /// Returns `(counters, proxy_survived, cap_front_survived)`.
-    async fn shutdown_sides_inner(&self) -> (Option<Counters>, bool, bool) {
-        let (counters, proxy_exited) = match self.proxy.lock().await.take() {
-            Some(p) => p.shutdown_checked().await,
-            None => (None, true),
+    /// Returns `(counters, proxy_survived, cap_front_survived, connections)`: the proxy's
+    /// records drained before it is let go (HS-111), when the recording was on.
+    async fn shutdown_sides_inner(&self) -> (Option<Counters>, bool, bool, Collected) {
+        let (counters, proxy_exited, connections) = match self.proxy.lock().await.take() {
+            Some(p) => {
+                let s = p.shutdown_collecting().await;
+                (s.counters, s.exited, s.connections)
+            }
+            // Taken already (an end taken up): its records went with it. A session that ran
+            // with the recording on has none of them left to read: lost, unless the first
+            // attempt had written its file (which `records::write` then keeps).
+            None => (None, true, if self.audit_connections { Collected::on() } else { Collected::off() }),
         };
         let proxy_empty = self.cg.kill_proxy(&self.id).await;
         let proxy_survived = !proxy_exited || !proxy_empty;
@@ -656,11 +695,11 @@ impl RealGuest {
         };
         let cf_empty = self.cg.kill_cap_front(&self.id).await;
         let cap_front_survived = !cap_front_exited || !cf_empty;
-        (counters, proxy_survived, cap_front_survived)
+        (counters, proxy_survived, cap_front_survived, connections)
     }
 
     async fn finish_inner(&self) -> Final {
-        let (counters, proxy_survived, cap_front_survived) = self.shutdown_sides_inner().await;
+        let (counters, proxy_survived, cap_front_survived, connections) = self.shutdown_sides_inner().await;
         self.stdin_w.lock().unwrap().take();
         let console = self.console.lock().unwrap().take();
         if let Some(task) = console {
@@ -703,7 +742,7 @@ impl RealGuest {
             guest_survived,
             "the guest is finished"
         );
-        Final { cpu_usec, counters, cap_front_survived, proxy_survived, guest_survived }
+        Final { cpu_usec, counters, connections, cap_front_survived, proxy_survived, guest_survived }
     }
 }
 
@@ -719,7 +758,8 @@ impl RealGuest {
     fn into_booted(self) -> Booted {
         let info = self.booted.unwrap_or(BootedInfo { started: Instant::now(), boot_ms: 0, work: None });
         let image = self.linked_image.clone();
-        Booted { handle: Box::new(self), started: info.started, boot_ms: info.boot_ms, work: info.work, image }
+        let audit_connections = self.audit_connections;
+        Booted { handle: Box::new(self), started: info.started, boot_ms: info.boot_ms, work: info.work, image, audit_connections }
     }
 }
 
@@ -783,8 +823,11 @@ impl GuestHandle for RealGuest {
         Some(self.endpoint())
     }
 
-    fn shutdown_sides(&self) -> BoxFut<'_, Option<Counters>> {
-        Box::pin(async move { self.shutdown_sides_inner().await.0 })
+    fn shutdown_sides(&self) -> BoxFut<'_, (Option<Counters>, Collected)> {
+        Box::pin(async move {
+            let (counters, _, _, connections) = self.shutdown_sides_inner().await;
+            (counters, connections)
+        })
     }
 
     fn finish(&self) -> BoxFut<'_, Final> {
@@ -828,6 +871,12 @@ pub struct FakeBehaviours {
     /// A file that is not the configured one is what the jail links: its identity and path are
     /// reported (an image replaced after the link; the configured path is not the linked file).
     pub linked_path: Option<PathBuf>,
+    /// The fake's proxy does not keep connection records (HS-111): a proxy from before them,
+    /// whose `ready` says nothing of `connections`, asked for none.
+    pub proxy_lacks_records: bool,
+    /// What a fake guest's end hands back of its connection records (HS-111): the default is
+    /// a session that ran off.
+    pub connections: Collected,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -956,6 +1005,7 @@ impl Launcher for FakeLauncher {
                     let path = b.linked_path.clone().unwrap_or_else(|| req.image.to_path_buf());
                     Ident::of(&path).ok().map(|i| Linked { ident: b.linked_ident.unwrap_or(i), path })
                 },
+                audit_connections: req.audit_connections && !b.proxy_lacks_records,
             })
         })
     }
@@ -1040,8 +1090,8 @@ impl GuestHandle for FakeGuest {
         Some(ep)
     }
 
-    fn shutdown_sides(&self) -> BoxFut<'_, Option<Counters>> {
-        Box::pin(async move { self.last_counters() })
+    fn shutdown_sides(&self) -> BoxFut<'_, (Option<Counters>, Collected)> {
+        Box::pin(async move { (self.last_counters(), self.state.behaviours.lock().unwrap().connections.clone()) })
     }
 
     fn finish(&self) -> BoxFut<'_, Final> {
@@ -1052,8 +1102,9 @@ impl GuestHandle for FakeGuest {
             let cap_front_survived = b.cap_front_survives;
             let proxy_survived = b.proxy_survives;
             let guest_survived = b.guest_cgroup_survives;
+            let connections = b.connections.clone();
             drop(b);
-            Final { cpu_usec: self.cpu_usec(), counters: self.last_counters(), cap_front_survived, proxy_survived, guest_survived }
+            Final { cpu_usec: self.cpu_usec(), counters: self.last_counters(), connections, cap_front_survived, proxy_survived, guest_survived }
         })
     }
 }

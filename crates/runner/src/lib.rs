@@ -31,6 +31,7 @@ pub mod launcher;
 pub mod linux;
 pub mod meta;
 pub mod proxy;
+pub mod records;
 pub mod runtime;
 pub mod spawner;
 pub mod vmconfig;

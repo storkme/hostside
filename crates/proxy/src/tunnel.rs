@@ -39,6 +39,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 
 use crate::proxy::Shared;
+use crate::record::Tally;
 use crate::refusal::Refusal;
 use crate::tls::{self, Verdict};
 
@@ -151,8 +152,13 @@ pub async fn run(guest: UnixStream, outside: TcpStream, live: &crate::proxy::Liv
             return End::Fault;
         }
     };
-    let mut up: Option<Up> = Some(Box::pin(uplink(guest_r, outside_w, Arc::clone(&counts), first)));
-    let mut down: Option<Down> = Some(Box::pin(downlink(outside_r, guest_w, Arc::clone(&counts))));
+    // The tunnel's bytes so far, for its connection record (HS-111): counted as the directions
+    // forward, so they are known even to a tunnel interrupted here. `None` while the recording
+    // is off: then no byte is counted into any tally of the record's.
+    let up_tally = live.tally.clone();
+    let down_tally = live.tally.clone();
+    let mut up: Option<Up> = Some(Box::pin(uplink(guest_r, outside_w, Arc::clone(&counts), up_tally, first)));
+    let mut down: Option<Down> = Some(Box::pin(downlink(outside_r, guest_w, Arc::clone(&counts), down_tally)));
     let mut stop = Box::pin(live.stop.notified());
     let (mut guest_fin, mut outside_fin) = (false, false);
     // Whether the outside's failure already sent its `rst` (the downlink's).
@@ -354,7 +360,7 @@ async fn read_frame(guest: &mut UnixStream, buf: &mut [u8]) -> Result<Option<Got
 /// Under `log` every payload is written as it arrives, before it is looked
 /// at, and a copy of the first bytes is judged; a failure is counted as a
 /// warning, and the tunnel goes on.
-async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<crate::proxy::Counts>, mut first: Option<First>) -> (UpEnd, UnixStream, u64) {
+async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<crate::proxy::Counts>, tally: Option<Arc<Tally>>, mut first: Option<First>) -> (UpEnd, UnixStream, u64) {
     let mut buf = vec![0u8; HEADER + DATA_MAX];
     let mut sent = 0u64;
     // The first bytes: held under `enforce`, a copy under `log`.
@@ -409,6 +415,9 @@ async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<c
                     let n = (seen.len() + rest.len()) as u64;
                     sent += n;
                     counts.egress.fetch_add(n, Ordering::Relaxed);
+                    if let Some(t) = &tally {
+                        t.egress.fetch_add(n, Ordering::Relaxed);
+                    }
                     seen = Vec::new();
                     first = None;
                     continue;
@@ -418,6 +427,9 @@ async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<c
                 }
                 sent += n as u64;
                 counts.egress.fetch_add(n as u64, Ordering::Relaxed);
+                if let Some(t) = &tally {
+                    t.egress.fetch_add(n as u64, Ordering::Relaxed);
+                }
                 if let Some(f) = &first {
                     seen.extend_from_slice(payload);
                     match tls::verdict(&seen, &f.name) {
@@ -469,7 +481,7 @@ async fn watch(mut guest_r: UnixStream) -> (UpEnd, UnixStream, u64) {
 
 /// The outside to the guest, until the outside's end of stream (a `fin`),
 /// its failure (an `rst`), or the guest's going.
-async fn downlink(mut outside_r: TcpStream, mut guest_w: UnixStream, counts: Arc<crate::proxy::Counts>) -> (DownEnd, u64) {
+async fn downlink(mut outside_r: TcpStream, mut guest_w: UnixStream, counts: Arc<crate::proxy::Counts>, tally: Option<Arc<Tally>>) -> (DownEnd, u64) {
     let mut buf = vec![0u8; HEADER + DATA_MAX];
     let mut sent = 0u64;
     let end = loop {
@@ -495,6 +507,9 @@ async fn downlink(mut outside_r: TcpStream, mut guest_w: UnixStream, counts: Arc
         }
         sent += n as u64;
         counts.ingress.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(t) = &tally {
+            t.ingress.fetch_add(n as u64, Ordering::Relaxed);
+        }
     };
     (end, sent)
 }

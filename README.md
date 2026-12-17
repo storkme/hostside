@@ -355,7 +355,7 @@ every command's full argv, cwd, root or not and env **names**, with its
 outcome; every file transfer's direction, path and size; every profile
 change (widen); the lifecycle (create, stop, resume, delete, extend); and per
 session, the hostnames its proxy granted and refused, with counts. Never
-output, file contents, env values, addresses or bytes; a refused call by
+output, file contents, env values, addresses or tunnel content; a refused call by
 its code alone. It lives in `broker.db` (0600), is never logged and never
 served over `/v1`, and is pruned after `[audit] retention_days` (30). A
 sandbox's own client can read that sandbox's console and its session's
@@ -363,11 +363,23 @@ counts of names and capability calls (`hostside console`, `hostside
 network`), which come from the runner, not from the audit
 ([ADR-0010](docs/decisions/0010-a-sandboxs-own-console-and-network-counts.md)).
 
+HS-111's `audit_connections = true` on `[clients.<name>]` (off by
+default; easy to rename) adds private per-egress-connection start time,
+hostname, port, outcome, byte counts and duration, including failed attempts,
+bounded per session. It records no IP addresses or content. Individual rows
+appear in `hostsided audit --kind connection`; the session row reports whether
+collection was on and flags loss or capping. Rows expire with the audit and
+are never logged, metrics or served to clients. They can be lost on a failure
+or restart; see [SPEC.md](SPEC.md#connection-audit-hs-111) for bounds,
+rollout and loss semantics. Deploy the broker, runner and proxy of this
+version together before turning it on: an older part is never sent what it
+would refuse, and a session an older proxy ran is recorded off and lost.
+
 Two admin commands read it on the host, from the database opened
 read-only, beside the running broker:
 
 ```sh
-sudo /opt/hostside/hostsided audit             # everything kept, newest last
+sudo /opt/hostside/hostsided audit             # audit rows, newest last; connection details require --kind connection
 sudo /opt/hostside/hostsided audit --client mybot --kind command --since 2h
 sudo /opt/hostside/hostsided audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
 sudo -u hostside /opt/hostside/hostsided ps   # sandboxes, running commands, the runner's own list

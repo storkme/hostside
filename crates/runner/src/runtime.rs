@@ -20,6 +20,7 @@ use crate::jail::Jail;
 use crate::launcher::{BootRequest, Final, Launcher};
 use crate::meta::{now_ms, GuestView, LastEnd, Meta, State, Usage, REASON_CRASH, REASON_DEADLINE, REASON_HALT, REASON_KILLED, REASON_RESTART};
 use crate::proxy::Policy;
+use crate::records;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How often a running guest's `cpu.stat` is read.
@@ -69,6 +70,9 @@ pub struct CreateReq {
     pub cap_enabled: bool,
     pub principal: Option<Principal>,
     pub grants: serde_json::Value,
+    /// The session's setting (HS-111): the proxy's recording of connection attempts is
+    /// turned on when its `ready` says it keeps records.
+    pub audit_connections: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +86,8 @@ pub struct StartReq {
     pub cap_enabled: bool,
     pub principal: Option<Principal>,
     pub grants: serde_json::Value,
+    /// As `CreateReq::audit_connections`.
+    pub audit_connections: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +114,10 @@ pub struct Health {
     pub kvm: bool,
     /// The hash of the image file now (docs/runner.md, *The image*), null when it cannot be hashed.
     pub image: Option<String>,
+    /// The runner keeps connection records (HS-111): a create or start may ask for
+    /// `audit_connections`, and `GET /v1/vms/{id}/connections` answers them. Whether a boot's
+    /// proxy keeps them is the guest object's `audit_connections` alone.
+    pub connection_audit: bool,
 }
 
 pub struct Runtime {
@@ -191,6 +201,9 @@ pub struct Live {
     pub grants: Mutex<serde_json::Value>,
     /// The session's number (`Meta::session`), which its end's record carries.
     pub session: u64,
+    /// The setting the session runs with (HS-111), as the boot came out: the proxy keeps
+    /// its records when true, and the end writes them.
+    pub audit_connections: bool,
 }
 
 impl Guest {
@@ -467,6 +480,7 @@ impl Runtime {
             mem_available_bytes: mem,
             kvm: crate::linux::kvm_present(),
             image,
+            connection_audit: true,
         }
     }
 
@@ -698,6 +712,7 @@ impl Runtime {
         principal: Option<Principal>,
         grants: serde_json::Value,
         fresh_console: bool,
+        audit_connections: bool,
         new_workspace: bool,
     ) -> Result<(), crate::launcher::BootError> {
         let req = BootRequest {
@@ -711,6 +726,7 @@ impl Runtime {
             daemon_entrypoint,
             bundle,
             cap_enabled,
+            audit_connections,
             console_lock: guest.console_lock.clone(),
             image: &self.cfg.image,
             fresh_console,
@@ -718,6 +734,8 @@ impl Runtime {
         };
         let booted = self.launcher.boot(req).await?;
         let booted_image = booted.image.clone();
+        // HS-111: the last session's records go before this one's can be written.
+        records::remove(&guest.dir);
         let session = guest.meta().session.unwrap_or(0) + 1;
         let (deadline_tx, deadline_rx) = watch::channel(deadline);
         let (done_tx, done_rx) = watch::channel(false);
@@ -731,10 +749,12 @@ impl Runtime {
             principal,
             grants: Mutex::new(grants),
             session,
+            audit_connections: booted.audit_connections,
         });
         guest.update(|m| {
             m.state = State::Running;
             m.session = Some(session);
+            m.audit_connections = booted.audit_connections;
             m.vcpus = vcpus;
             m.mem_mib = mem_mib;
             m.session_start_ms = session_start_ms;
@@ -991,6 +1011,7 @@ impl Runtime {
                 principal,
                 grants,
                 true, // a create's boot: the console starts empty
+                req.audit_connections,
                 matches!(req.disk, DiskSpec::New(_)),
             )
             .await;
@@ -1094,6 +1115,7 @@ impl Runtime {
                 principal,
                 grants,
                 false, // a start's: the console goes on after the earlier boots'
+                req.audit_connections,
                 false,
             )
             .await;
@@ -1193,19 +1215,30 @@ impl Runtime {
                 }
             }
         }
-        let fin = if slot_stays {
+        let mut fin = if slot_stays {
             // Nothing is removed under a live guest process: still shut down side processes
             // (`hostside-proxy` / `hostside-gateway-front`) and `cgroup.kill` their cgroups, take the cgroup's
             // reading, and leave the disk, jail, and guest cgroup as they are.
-            let counters = live.handle.shutdown_sides().await;
+            let (counters, connections) = live.handle.shutdown_sides().await;
             if let Some(cg) = &self.cg {
                 let _ = cg.kill_cap_front(&id).await;
                 let _ = cg.kill_proxy(&id).await;
             }
-            Final { cpu_usec: live.handle.cpu_usec(), counters, cap_front_survived: false, proxy_survived: false, guest_survived: false }
+            Final { cpu_usec: live.handle.cpu_usec(), counters, connections, cap_front_survived: false, proxy_survived: false, guest_survived: false }
         } else {
             live.handle.finish().await
         };
+        // HS-111: the session's connection records, from the proxy's pages at its shutdown,
+        // into their private file for the broker's route alone: whole, or saying they are lost.
+        // A file of this session already there (an end taken up) is kept as it is. A session
+        // that ran off writes none: the route answers it from the guest's own setting, and
+        // whatever its sides handed back is dropped, unallocated and unwritten.
+        if live.audit_connections {
+            let connections = std::mem::take(&mut fin.connections);
+            if let Err(e) = records::write(&guest.dir, live.session, &connections) {
+                tracing::warn!(id = %id, error = %e, "the session's connection records were not written");
+            }
+        }
         if fin.cap_front_survived || fin.proxy_survived || fin.guest_survived {
             slot_stays = true;
         }
@@ -1445,6 +1478,22 @@ impl Runtime {
             _ => BTreeMap::new(),
         };
         Ok(Network { live: true, names: counters.names, caps, counts_lost: false })
+    }
+
+    /// A stopped guest's connection records (`GET /v1/vms/{id}/connections`, HS-111): those
+    /// of its last session, as its end wrote them (`records::answer`): the records, the total,
+    /// and whether they are lost. One answer, under the broker's bound (4096 records at most,
+    /// each a line's worth). A running guest's are not read while it runs, as no other
+    /// stopped-guest-only call is: the turn is taken, and the state judged under it.
+    pub async fn connections(&self, id: &str) -> Result<serde_json::Value, ApiError> {
+        let guest = self.get(id)?;
+        let _turn = self.turn_of(&guest).await?;
+        match guest.state() {
+            State::Stopped => {}
+            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+        }
+        let m = guest.meta();
+        Ok(records::answer(&guest.dir, m.session.unwrap_or(0), m.audit_connections))
     }
 
     /// A guest's console (`GET /v1/vms/{id}/console`): its last `console_keep_bytes` at most,
@@ -2018,6 +2067,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2094,6 +2144,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2155,6 +2206,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2200,6 +2252,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2230,14 +2283,14 @@ mod tests {
         let rt = Runtime::new(cfg, launcher.clone(), None);
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
-        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null };
+        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, audit_connections: false };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
         rt.create(create("copy", DiskSpec::CopyOf("src".into()))).await.unwrap();
         rt.stop("copy").await.unwrap();
         rt.create(create("grown", DiskSpec::GrownCopyOf("src".into(), 128))).await.unwrap();
         rt.stop("grown").await.unwrap();
-        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null }).await.unwrap();
+        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, audit_connections: false }).await.unwrap();
         let boots = launcher.state.boots.lock().unwrap();
         assert_eq!(boots.iter().map(|b| b.new_workspace).collect::<Vec<_>>(), [true, false, false, false]);
     }
@@ -2262,6 +2315,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2277,6 +2331,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2349,6 +2404,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };
@@ -2392,6 +2448,7 @@ mod tests {
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
+            audit_connections: false,
             principal: None,
             grants: serde_json::Value::Null,
         };

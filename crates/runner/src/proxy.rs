@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{oneshot, watch};
@@ -73,6 +74,10 @@ struct PolicyLine<'a> {
     names: &'a [String],
     ports: &'static [u16],
     any_name: bool,
+    /// Turns the proxy's recording of connection attempts on (HS-111): only in the line after
+    /// `ready`, and only once `ready` said the proxy keeps records.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    connections: bool,
 }
 
 #[derive(Serialize)]
@@ -130,8 +135,12 @@ impl Counters {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Inbound {
+    /// `ready`, and whether the proxy keeps connection records (HS-111): a proxy from before
+    /// it says nothing of `connections`, and is never asked.
     Ready {
         ready: bool,
+        #[serde(default)]
+        connections: bool,
     },
     Ok {
         ok: bool,
@@ -171,9 +180,11 @@ impl From<io::Error> for ProxyError {
 }
 
 enum Msg {
-    Ready,
+    Ready { connections: bool },
     Ok,
     Counters(Counters),
+    /// One page of the connection records, as it came (HS-111): judged by `crate::records::Collected`.
+    Connections(serde_json::Value),
 }
 
 /// The questions asked of the proxy whose answers have not come, oldest first. The proxy
@@ -336,6 +347,14 @@ pub struct ProxyProcess {
     /// How long a policy swap waits for its `ok` at most, from its asking ([`SILENCE_MAX`],
     /// unless a test gave a shorter bound).
     swap_bound: Duration,
+    /// The policy the proxy was last given, to give once more with the records' field.
+    last_policy: Policy,
+    /// What `ready` said of connection records (HS-111): `None` before it, then whether the
+    /// proxy keeps them; a proxy that does not is never asked.
+    records: Option<bool>,
+    /// The recording was turned on (the line after `ready` confirmed): the shutdown drains
+    /// the pages.
+    recording: bool,
 }
 
 impl ProxyProcess {
@@ -389,7 +408,7 @@ impl ProxyProcess {
         let stderr_counts = Arc::new(StderrCounts::default());
         tokio::spawn(drain_stderr(stderr, stderr_counts.clone()));
         tokio::spawn(read_stdout(stdout, asked.clone(), pidfd.clone()));
-        let mut p = ProxyProcess { pid, pidfd, stdin: Some(stdin), asked, exited, stderr: stderr_counts, silence: SILENCE_MAX, swap_bound: SILENCE_MAX };
+        let mut p = ProxyProcess { pid, pidfd, stdin: Some(stdin), asked, exited, stderr: stderr_counts, silence: SILENCE_MAX, swap_bound: SILENCE_MAX, last_policy: policy.clone(), records: None, recording: false };
         if let Err(e) = p.first_policy(policy).await {
             end_unstarted(pid, &p.pidfd, &mut p.exited).await;
             return Err(e);
@@ -397,12 +416,49 @@ impl ProxyProcess {
         Ok(p)
     }
 
-    /// The start's policy, and `ready` awaited.
+    /// The start's policy, and `ready` awaited: what it says of connection records is kept.
     async fn first_policy(&mut self, policy: &Policy) -> Result<(), ProxyError> {
-        let answer = self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name }, "ready", false).await?;
+        let answer = self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name, connections: false }, "ready", false).await?;
         match answer.wait(READY_TIMEOUT).await? {
-            Msg::Ready => Ok(()),
+            Msg::Ready { connections } => {
+                self.records = Some(connections);
+                Ok(())
+            }
             _ => Err(ProxyError::Bad("another answer than ready")),
+        }
+    }
+
+    /// Whether the proxy keeps connection records, as its `ready` said: `None` before `ready`.
+    pub fn records(&self) -> Option<bool> {
+        self.records
+    }
+
+    /// Whether the recording of connection attempts was turned on (HS-111): the shutdown
+    /// drains the records then.
+    pub fn recording(&self) -> bool {
+        self.recording
+    }
+
+    /// Turns the recording of connection attempts on (HS-111): the policy once more, with the
+    /// field, in the line after `ready`, `ok` awaited as a swap's is; a proxy that does not
+    /// keep records (`records()` false) is never asked, and the answer is `Bad`. Called before
+    /// the guest is spawned, so no attempt precedes the recording.
+    pub async fn record_connections(&mut self) -> Result<(), ProxyError> {
+        if self.records != Some(true) {
+            return Err(ProxyError::Bad("the proxy keeps no connection records"));
+        }
+        if self.recording {
+            return Ok(());
+        }
+        let policy = self.last_policy.clone();
+        let asked = self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name, connections: true }, "ok", false).await?;
+        match asked.wait_in_turn(&self.asked, self.swap_bound).await {
+            Ok(Msg::Ok) => {
+                self.recording = true;
+                Ok(())
+            }
+            Ok(_) => Err(ProxyError::Bad("another answer than ok")),
+            Err(e) => Err(e),
         }
     }
 
@@ -480,7 +536,8 @@ impl ProxyProcess {
     /// pidfd, and its guest with it ([`end_the_guest_with_its_proxy`]), rather than let the
     /// guest run on names it may no longer hold. The error is the swap's own.
     pub async fn set_policy(&mut self, policy: &Policy) -> Result<(), ProxyError> {
-        let swapped = match self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name }, "ok", false).await {
+        self.last_policy = policy.clone();
+        let swapped = match self.ask(&PolicyLine { op: "policy", names: &policy.names, ports: &PORTS, any_name: policy.any_name, connections: false }, "ok", false).await {
             Ok(answer) => match answer.wait_in_turn(&self.asked, self.swap_bound).await {
                 Ok(Msg::Ok) => Ok(()),
                 Ok(_) => Err(ProxyError::Bad("another answer than ok")),
@@ -525,7 +582,18 @@ impl ProxyProcess {
     /// `shutdown`: returns `(last_counters, exited)`. `exited == false` means the proxy survived `SIGKILL`.
     /// The counters are its answer to the shutdown, or, from a proxy that gives none, the last it
     /// gave (real counts, which may miss its last moments); `None` from one that never gave any.
-    pub async fn shutdown_checked(mut self) -> (Option<Counters>, bool) {
+    pub async fn shutdown_checked(self) -> (Option<Counters>, bool) {
+        let s = self.shutdown_collecting().await;
+        (s.counters, s.exited)
+    }
+
+    /// `shutdown`, then (HS-111, with the recording on) the proxy's `connections` pages,
+    /// drained into one bounded copy before stdin's end: after `shutdown` the proxy answers
+    /// them until the runner lets go, and exits then; so the wait for its exit starts after
+    /// the last page. A page that does not come, or is not whole, leaves the set lost (the
+    /// session is `on`, and says so), never a complete empty record.
+    pub async fn shutdown_collecting(mut self) -> Shutdown {
+        let mut collected = if self.recording { crate::records::Collected::on() } else { crate::records::Collected::off() };
         match self.ask(&Op { op: "shutdown" }, "counters", false).await {
             Err(e) => tracing::warn!(error = %e, pid = self.pid, "the proxy's shutdown was not written"),
             Ok(answer) => match answer.wait(REPLY_TIMEOUT).await {
@@ -533,6 +601,9 @@ impl ProxyProcess {
                 Ok(_) => tracing::warn!(pid = self.pid, "the proxy answered shutdown with something else"),
                 Err(e) => tracing::warn!(error = %e, pid = self.pid, "the proxy gave no last counters"),
             },
+        }
+        if self.recording {
+            self.drain_records(&mut collected).await;
         }
         self.stdin = None; // stdin's end is a shutdown too
         let first: Option<Option<ExitStatus>> = match tokio::time::timeout(EXIT_TIMEOUT, self.exited.wait_for(|s| s.is_some())).await {
@@ -558,7 +629,43 @@ impl ProxyProcess {
             stderr_bytes = self.stderr.bytes.load(Ordering::Relaxed),
             "the proxy exited"
         );
-        (self.last_counters(), exited)
+        Shutdown { counters: self.last_counters(), exited, status, connections: collected }
+    }
+
+    /// The `connections` pages until one says `more: false` (at most [`PAGES_MAX`], so a proxy
+    /// that always says more is not waited on for good), each answered within [`REPLY_TIMEOUT`].
+    async fn drain_records(&mut self, collected: &mut crate::records::Collected) {
+        for _ in 0..PAGES_MAX {
+            let answer = match self.ask(&Op { op: "connections" }, "connections", false).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    tracing::warn!(error = %e, pid = self.pid, "the proxy's records were not asked");
+                    collected.fail();
+                    return;
+                }
+            };
+            match answer.wait(REPLY_TIMEOUT).await {
+                Ok(Msg::Connections(page)) => {
+                    collected.merge(&page);
+                    if page["more"] != serde_json::Value::Bool(true) {
+                        collected.finish();
+                        return;
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!(pid = self.pid, "the proxy answered connections with something else");
+                    collected.fail();
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, pid = self.pid, "the proxy gave no page of its records");
+                    collected.fail();
+                    return;
+                }
+            }
+        }
+        tracing::warn!(pid = self.pid, pages = PAGES_MAX, "the proxy's records did not end");
+        collected.fail();
     }
 
     pub fn exit_status(&self) -> Option<ExitStatus> {
@@ -605,6 +712,20 @@ impl Drop for ProxyProcess {
         self.stdin = None;
     }
 }
+
+/// What a proxy's shutdown came to: its last counters, whether it exited (`false`: it survived
+/// `SIGKILL`), its status when it has one, and its connection records (HS-111).
+#[derive(Debug)]
+pub struct Shutdown {
+    pub counters: Option<Counters>,
+    pub exited: bool,
+    pub status: Option<ExitStatus>,
+    pub connections: crate::records::Collected,
+}
+
+/// The most `connections` pages one shutdown drains: 4096 records fill a few, each under the
+/// line's bound; a proxy that says `more` past this is not waited on for good.
+pub const PAGES_MAX: usize = 64;
 
 /// The most one line of the proxy's may hold. Its counters carry up to 257 names (256 and
 /// `"(others)"`) of up to 253 bytes, each with every word at its largest: about 203 KiB (a
@@ -669,8 +790,12 @@ async fn read_stdout(stdout: ChildStdout, asked: Arc<Mutex<Asked>>, pidfd: Arc<P
             Err(_) => break,
         };
         let text: String = String::from_utf8_lossy(&line).trim().to_string();
-        let msg = match serde_json::from_str::<Inbound>(&text) {
-            Ok(Inbound::Ready { ready: true }) => Some(Msg::Ready),
+        // A page of the connection records (HS-111) is judged as untyped values by the
+        // collector; here its two needed fields say it is one.
+        let msg = match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.get("connections").is_some_and(Value::is_array) && v.get("more").is_some_and(Value::is_boolean) => Some(Msg::Connections(v)),
+            _ => match serde_json::from_str::<Inbound>(&text) {
+            Ok(Inbound::Ready { ready: true, connections }) => Some(Msg::Ready { connections }),
             Ok(Inbound::Ok { ok: true }) => Some(Msg::Ok),
             Ok(Inbound::Counters { mut counters }) => {
                 counters.keep_names_alone();
@@ -687,6 +812,7 @@ async fn read_stdout(stdout: ChildStdout, asked: Arc<Mutex<Asked>>, pidfd: Arc<P
                 }
                 None
             }
+            },
         };
         if let Some(m) = msg {
             let mut a = asked.lock().unwrap_or_else(|e| e.into_inner());

@@ -6,7 +6,7 @@
 | **Recorded** | 2026-11-29, by Claude (Opus 5.5), with the build |
 | **Built** | 2026-11-29, in the broker |
 | **Amends** | G-9 ([proposal 0003](../proposals/0003-off-vercel-the-engine-and-the-guest-half.md) §7) |
-| **Amended by** | [ADR-0010](0010-a-sandboxs-own-console-and-network-counts.md) (2026-12-09): a sandbox's console and its session's names and capability counts are served to that sandbox's own agent, read from the runner; the audit itself is still never served |
+| **Amended by** | [ADR-0011](0011-private-connection-audit.md) (HS-111, 2026-12-15); [ADR-0010](0010-a-sandboxs-own-console-and-network-counts.md) (2026-12-09): a sandbox's console and its session's names and capability counts are served to that sandbox's own agent, read from the runner; the audit itself is still never served |
 
 ## Context
 
@@ -51,7 +51,9 @@ of what was asked, kept somewhere a sandbox's content can't spread from.
   KiB), so a steered client's 1 MiB request is not a 1 MiB row. Only the
   30-day prune bounds the table's rows in number.
 - **Not recorded**: command output, file contents, env values, addresses,
-  bytes of a tunnel.
+  bytes of a tunnel. HS-111 amends this for per-connection byte counts and
+  durations when explicitly enabled; addresses and content remain excluded
+  ([ADR-0011](0011-private-connection-audit.md)).
 - **The names' path**: the proxy counts per hostname (at most 256 names;
   past that, `"(others)"`) into its `counters` answer and still logs none;
   the runner carries the last counters' names into its guest's

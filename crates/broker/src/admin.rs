@@ -127,11 +127,15 @@ pub fn audit(args: &[String], now_ms: i64) -> Result<String, String> {
 /// written (`id`), not by their time, which a wall clock stepping back can
 /// put out of order. With `--since` this reads the whole table rather than
 /// the `audit_at` index: 30 days of rows, read by an operator's command.
+/// The rows that pass the filters. An individual `connection` row (HS-111) is among them only
+/// when `--kind connection` asks for it: a session's records are not what a glance at the
+/// table is for; its session row's summary and the `connection_total` rows are.
 pub fn query(conn: &Connection, client: Option<&str>, sandbox: Option<&str>, kind: Option<&str>, since_ms: Option<i64>) -> Result<Vec<AuditRow>, String> {
     let mut st = conn
         .prepare(
             "SELECT id, at, agent, sandbox, kind, details FROM audit
              WHERE (?1 IS NULL OR agent = ?1) AND (?2 IS NULL OR sandbox = ?2) AND (?3 IS NULL OR kind = ?3) AND at >= ?4
+               AND (?3 = 'connection' OR kind <> 'connection')
              ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
@@ -453,8 +457,38 @@ fn what_base(r: &AuditRow) -> String {
             if !shown.is_empty() {
                 out += &format!("; names: {}", shown.join("; "));
             }
+            // HS-111: the setting the session ran with, and its records' state.
+            out += &format!("; connections {}", text(&d["connections"]));
+            let mut flags = Vec::new();
+            if d["connections_lost"] == true {
+                flags.push("lost");
+            }
+            if d["connections_capped"] == true {
+                flags.push("capped");
+            }
+            if !flags.is_empty() {
+                out += &format!(" ({})", flags.join(", "));
+            }
             out
         }
+        kind::CONNECTION => format!(
+            "{} {} port {}: {}, out {} bytes, in {} bytes, {}",
+            text(&d["session"]),
+            text(&d["host"]),
+            text(&d["port"]),
+            text(&d["outcome"]),
+            text(&d["egress_bytes"]),
+            text(&d["ingress_bytes"]),
+            duration(d["duration_ms"].as_i64().unwrap_or(0))
+        ),
+        kind::CONNECTION_TOTAL => format!(
+            "{}: {} attempts without a row, out {} bytes, in {} bytes, {}",
+            text(&d["session"]),
+            text(&d["count"]),
+            text(&d["egress_bytes"]),
+            text(&d["ingress_bytes"]),
+            duration(d["duration_ms"].as_i64().unwrap_or(0))
+        ),
         _ => clean(&d.to_string()),
     }
 }
@@ -779,6 +813,33 @@ mod tests {
         assert_eq!(duration(1234), "1.2s");
         assert_eq!(duration(61_000), "1m01s");
         assert_eq!(duration(3_723_000), "1h02m");
+    }
+
+    #[test]
+    fn a_connection_row_is_read_only_when_asked_for_and_says_what_it_holds() {
+        // HS-111: the records are not what a glance at the table is for; the total and the
+        // session's summary are.
+        let db = crate::db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        let row = json!({"session": "s-1", "host": "h.example.net", "port": 443, "outcome": "both_fin", "egress_bytes": 10, "ingress_bytes": 20, "duration_ms": 30});
+        db.audit(1, "a", Some("sb"), kind::CONNECTION, None, &row).unwrap();
+        db.audit(2, "a", Some("sb"), kind::CONNECTION, None, &json!({"session": "s-1", "host": null, "port": null, "outcome": "greeting", "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 1_500})).unwrap();
+        db.audit(3, "a", Some("sb"), kind::CONNECTION_TOTAL, None, &json!({"session": "s-1", "count": 2, "egress_bytes": 7, "ingress_bytes": 9, "duration_ms": 11})).unwrap();
+        db.audit(4, "a", Some("sb"), kind::SESSION, None, &json!({"session": "s-1", "end": "stop", "runner_reason": "halt", "usage": {}, "connections": "on", "connections_lost": true, "connections_capped": true})).unwrap();
+        assert!(kind::ALL.contains(&kind::CONNECTION_TOTAL));
+        let all = query(&db.conn, None, None, None, None).unwrap();
+        let kinds: Vec<&str> = all.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["connection_total", "session"], "the records are left out unfiltered");
+        let by_sandbox = query(&db.conn, None, Some("sb"), None, None).unwrap();
+        assert_eq!(by_sandbox.len(), 2, "with --sandbox too");
+        let records = query(&db.conn, None, None, Some(kind::CONNECTION), None).unwrap();
+        assert_eq!(records.len(), 2, "--kind connection asks for them");
+        assert_eq!(query(&db.conn, None, None, Some(kind::CONNECTION_TOTAL), None).unwrap().len(), 1, "--kind connection_total for the totals");
+        assert_eq!(what(&records[0]), "s-1 h.example.net port 443: both_fin, out 10 bytes, in 20 bytes, 0.0s");
+        assert_eq!(what(&records[1]), "s-1 - port -: greeting, out 0 bytes, in 0 bytes, 1.5s", "a host or port not known shows as the table's dash");
+        assert_eq!(what(&all[0]), "s-1: 2 attempts without a row, out 7 bytes, in 9 bytes, 0.0s");
+        assert_eq!(what(&all[1]), "s-1 ended stop (halt): cpu - ms, - ms, out - bytes, in - bytes; connections on (lost, capped)");
+        let off = AuditRow { kind: kind::SESSION.into(), details: json!({"session": "s-2", "end": "stop", "runner_reason": "halt", "usage": {}, "connections": "off"}), ..AuditRow { id: 0, at: 0, client: String::new(), sandbox: None, kind: String::new(), details: Value::Null } };
+        assert_eq!(what(&off), "s-2 ended stop (halt): cpu - ms, - ms, out - bytes, in - bytes; connections off", "no flag when none is set");
     }
 
     #[test]

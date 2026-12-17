@@ -105,6 +105,13 @@ different user:</p>
 the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; <code>sudo scripts/install.sh --check</code> runs
 the four.</p>
+<h2 id="private-connection-audit-hs-111">Private connection audit (HS-111)</h2>
+<p><code>audit_connections = true</code> under <code>[clients.&lt;name&gt;]</code> enables bounded private
+egress connection rows for that client's new sessions. It defaults to false.
+Deploy this version's broker, runner and proxy together before enabling it
+(an older part is never sent the field; a session an older proxy ran is
+recorded off and lost). Read individual rows with <code>hostsided audit --kind connection</code>; the session row flags loss and capping. Rows share audit
+retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111">SPEC.md</a> defines fields and limitations.</p>
 <h2 id="1-one-client-that-only-runs-commands">1. One client that only runs commands</h2>
 <p>A client gets sandboxes with no network (<code>deny-all</code>, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.</p>
 <p><code>config.toml</code>:</p>
@@ -322,6 +329,7 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
   <aside class="toc" aria-label="On this page">
 <h2>On this page</h2>
 <ul>
+<li class="toc-2"><a href="#private-connection-audit-hs-111">Private connection audit (HS-111)</a></li>
 <li class="toc-2"><a href="#1-one-client-that-only-runs-commands">1. One client that only runs commands</a></li>
 <li class="toc-2"><a href="#2-dependency-installs">2. Dependency installs</a></li>
 <li class="toc-2"><a href="#3-push-a-branch-to-one-repository-and-open-a-pull-request">3. Push a branch to one repository and open a pull request</a></li>

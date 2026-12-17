@@ -2636,6 +2636,7 @@ fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
         cap_enabled: false,
         principal: None,
         grants: serde_json::Value::Null,
+        audit_connections: false,
     }
 }
 
@@ -2705,6 +2706,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
                 cap_enabled: false,
                 principal: None,
                 grants: serde_json::Value::Null,
+                audit_connections: false,
             };
             rt.start("v-1", req).await
         }
@@ -3894,4 +3896,261 @@ async fn seal_body_goes_through_the_apis_body_handling() {
     assert!(get(&sock, "g").get("sealed").is_none());
     assert_eq!(post(&sock, "/v1/vms/g/seal", Some("{}")).0, 200);
     server.abort();
+}
+
+// ---- HS-111: a session's connection records
+
+/// A record as the proxy keeps one (a page's row, with its `seq`).
+fn rec(seq: u64, host: &str, port: u16, outcome: &str) -> serde_json::Value {
+    serde_json::json!({"seq": seq, "at_ms": 1765000000000u64 + seq, "host": host, "port": port, "outcome": outcome, "egress_bytes": 10 * seq, "ingress_bytes": 20 * seq, "duration_ms": 30})
+}
+
+fn total() -> serde_json::Value {
+    serde_json::json!({"count": 2, "at_ms": 1765000000005u64, "egress_bytes": 7, "ingress_bytes": 9, "duration_ms": 11})
+}
+
+/// What a fake guest's end hands back: the records of one page, final, and the total.
+fn collected(rows: &[serde_json::Value], total: serde_json::Value) -> hostside_runner::records::Collected {
+    let mut c = hostside_runner::records::Collected::on();
+    c.merge(&serde_json::json!({"connections": rows, "more": false, "total": total}));
+    c.finish();
+    c
+}
+
+fn records() -> Vec<serde_json::Value> {
+    vec![
+    serde_json::json!({"seq": 1, "at_ms": 1765000000001u64, "host": "records.example.net", "port": 443, "outcome": "both_fin", "egress_bytes": 10, "ingress_bytes": 20, "duration_ms": 30}),
+    serde_json::json!({"seq": 2, "at_ms": 1765000000002u64, "host": "other-records.example.net", "port": 8443, "outcome": "not_allowed", "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 2}),
+    ]
+}
+
+/// The two records as the route answers them (no `seq`).
+fn answered() -> serde_json::Value {
+    serde_json::json!([
+        {"at_ms": 1765000000001u64, "host": "records.example.net", "port": 443, "outcome": "both_fin", "egress_bytes": 10, "ingress_bytes": 20, "duration_ms": 30},
+        {"at_ms": 1765000000002u64, "host": "other-records.example.net", "port": 8443, "outcome": "not_allowed", "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 2},
+    ])
+}
+
+fn audit_create_body(id: &str, deadline_ms: i64) -> String {
+    format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":["example.com"],"any_name":false,"deadline_ms":{deadline_ms},"audit_connections":true}}"#)
+}
+
+fn audit_create(sock: &Path, id: &str, deadline_ms: i64) -> (u16, serde_json::Value) {
+    let (status, _, body) = http(sock, "POST", "/v1/vms", Some(&audit_create_body(id, deadline_ms)), &[]);
+    (status, json(&body))
+}
+
+fn audit_start_body() -> String {
+    format!(r#"{{"vcpus":1,"mem_mib":512,"names":["example.com"],"any_name":false,"deadline_ms":{},"audit_connections":true}}"#, now_ms() + 60_000)
+}
+
+fn connections(sock: &Path, id: &str) -> (u16, serde_json::Value) {
+    let (status, _, body) = http(sock, "GET", &format!("/v1/vms/{id}/connections"), None, &[]);
+    (status, json(&body))
+}
+
+fn records_file(dir: &Path, id: &str) -> PathBuf {
+    dir.join("state").join("vms").join(id).join("connections.json")
+}
+
+/// The health says the runner keeps connection records; a session asked to keep them says so
+/// in its guest object; while it runs the route is refused like every stopped-guest-only
+/// call; at its end, by a stop, the deadline, a crash or a delete, the records are written
+/// to their private file, and a stopped guest's route answers them: whole, with the total,
+/// and in no other answer (G-9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_keeps_connection_records_has_them_at_its_end_however_it_ends() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, _rt, fake, _server, sock) = setup("records", Limits::default(), None);
+    fake.set(|b| b.connections = collected(&records(), total()));
+    assert_eq!(health(&sock)["connection_audit"], true, "the runner keeps connection records");
+
+    // A stop.
+    let (status, v) = audit_create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["audit_connections"], true, "the session keeps records: the guest object says so");
+    let (status, v) = connections(&sock, "v-1");
+    assert_eq!((status, v["error"]["code"].as_str()), (409, Some("conflict")), "a running guest's are not read: {v}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let stopped = json(&body);
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["audit_connections"], true);
+    let (status, v) = connections(&sock, "v-1");
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v, serde_json::json!({"session": 1, "connections": answered(), "total": total(), "lost": false}));
+    let file = records_file(dir.path(), "v-1");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "private from its first instant");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("records.example.net"), "the file holds them");
+    // In no other answer: the guest object, the list, the health.
+    for text in [get(&sock, "v-1").to_string(), String::from_utf8_lossy(&http(&sock, "GET", "/v1/vms", None, &[]).2).into_owned(), health(&sock).to_string(), stopped.to_string()] {
+        assert!(!text.contains("records.example.net") && !text.contains("other-records") && !text.contains("\"connections\":"), "never a record outside the route (G-9): {text}");
+    }
+
+    // The deadline.
+    let (status, v) = audit_create(&sock, "v-2", now_ms() + 1500);
+    assert_eq!(status, 201, "{v}");
+    let v = wait_state(&sock, "v-2", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "deadline");
+    assert_eq!(connections(&sock, "v-2"), (200, serde_json::json!({"session": 1, "connections": answered(), "total": total(), "lost": false})));
+
+    // A crash.
+    fake.set(|b| b.exit_after = Some(Duration::from_millis(300)));
+    let (status, v) = audit_create(&sock, "v-3", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let v = wait_state(&sock, "v-3", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "crash");
+    fake.set(|b| b.exit_after = None);
+    assert_eq!(connections(&sock, "v-3"), (200, serde_json::json!({"session": 1, "connections": answered(), "total": total(), "lost": false})));
+
+    // A delete: the records are written at the end, and go with the guest.
+    let (status, v) = audit_create(&sock, "v-4", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let (status, _, body) = http(&sock, "DELETE", "/v1/vms/v-4", None, &[]);
+    assert!(status == 204 || status == 200, "{}", String::from_utf8_lossy(&body));
+    assert!(!records_file(dir.path(), "v-4").exists(), "gone with the guest's directory");
+    assert_eq!(connections(&sock, "v-4").0, 404);
+}
+
+/// A session that ran with the setting off keeps none, whatever its sides hand back: empty
+/// and not lost, and the guest object says nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_ran_with_the_records_off_keeps_none_whatever_its_sides_say() {
+    let (dir, _rt, fake, _server, sock) = setup("records-off", Limits::default(), None);
+    fake.set(|b| b.connections = collected(&records(), total()));
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert!(v.get("audit_connections").is_none(), "off: the guest object says nothing");
+    http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(connections(&sock, "v-1"), (200, serde_json::json!({"session": 1, "connections": [], "total": null, "lost": false})));
+    // No file is written for an off session (SPEC.md, *Connection audit*: off writes none): the
+    // route's answer comes from the guest's own setting.
+    assert!(!records_file(dir.path(), "v-1").exists(), "nothing written: an off session keeps no records file");
+}
+
+/// A session that ran with the setting on and whose records never came whole says so: lost,
+/// never a complete empty record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_whose_records_never_came_whole_says_lost() {
+    let (_dir, _rt, fake, _server, sock) = setup("records-lost", Limits::default(), None);
+    fake.set(|b| b.connections = hostside_runner::records::Collected::on());
+    let (status, _) = audit_create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(connections(&sock, "v-1"), (200, serde_json::json!({"session": 1, "connections": [], "total": null, "lost": true})));
+}
+
+/// A proxy from before the records (one whose `ready` says nothing of them) is asked for
+/// none: the session runs, its guest object says it keeps none, and its route answers empty
+/// and not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_from_before_the_records_is_asked_for_none_and_the_session_is_not_lost() {
+    let (_dir, _rt, fake, _server, sock) = setup("records-old-proxy", Limits::default(), None);
+    fake.set(|b| {
+        b.proxy_lacks_records = true;
+        b.connections = collected(&records(), total());
+    });
+    let (status, v) = audit_create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    assert!(v.get("audit_connections").is_none(), "the proxy keeps none: the guest object says nothing");
+    http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(connections(&sock, "v-1"), (200, serde_json::json!({"session": 1, "connections": [], "total": null, "lost": false})));
+}
+
+/// Each session's records are its own: a new boot goes with the last one's file, and its end
+/// writes its own, under its own session number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_session_replaces_the_last_one_s_records() {
+    let (dir, _rt, fake, _server, sock) = setup("records-sessions", Limits::default(), None);
+    fake.set(|b| b.connections = collected(&records()[..1], total()));
+    let (status, _) = audit_create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(connections(&sock, "v-1").1["session"], 1);
+    assert_eq!(connections(&sock, "v-1").1["connections"].as_array().unwrap().len(), 1);
+    fake.set(|b| b.connections = collected(&records(), total()));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&audit_start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(!records_file(dir.path(), "v-1").exists(), "the last session's file went at the start");
+    assert_eq!(connections(&sock, "v-1").0, 409);
+    http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    let v = connections(&sock, "v-1").1;
+    assert_eq!((v["session"].as_u64(), v["connections"].as_array().unwrap().len()), (Some(2), 2), "{v}");
+}
+
+/// The proxy's own pages (the fake proxy binary, which answers them as the real one does after
+/// its `shutdown`, until stdin's end): the runner turns the recording on with the line after
+/// `ready`, and at the shutdown drains them into one copy before it lets the proxy go, so the
+/// proxy's exit (0, at stdin's end) is awaited only once the last page is in. A proxy from
+/// before the records is never asked, and lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_records_are_drained_from_the_proxy_after_its_shutdown_before_it_is_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "paged");
+    let mut rows = records();
+    // A record answered open, then final: the final version is the one kept.
+    let mut open = rec(3, "third.example.net", 443, "both_fin");
+    open["outcome"] = serde_json::Value::Null;
+    rows.push(open);
+    rows.push(rec(3, "third.example.net", 443, "shutdown"));
+    rows.push(rec(4, "fourth.example.net", 443, "guest_rst"));
+    std::fs::write(dir.path().join("hostside-fake-proxy-paged.records.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    std::fs::write(dir.path().join("hostside-fake-proxy-paged.total.json"), total().to_string()).unwrap();
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    assert_eq!(p.records(), Some(true), "its ready says it keeps records");
+    assert!(!p.recording());
+    p.record_connections().await.expect("the recording is on");
+    assert!(p.recording());
+    let t0 = Instant::now();
+    let s = p.shutdown_collecting().await;
+    assert!(s.counters.is_some(), "its last counters");
+    assert!(s.exited, "it exited at stdin's end");
+    assert_eq!(s.status.unwrap().code(), Some(0), "by itself, at stdin's end: not killed");
+    assert!(t0.elapsed() < Duration::from_secs(4), "the pages came at once, and then its exit: {:?}", t0.elapsed());
+    assert!(!s.connections.lost(), "every page came whole, before the proxy was let go");
+    assert_eq!(s.connections.len(), 4, "the open one's final version replaced it");
+    assert_eq!(s.connections.rows()[2].outcome, "shutdown");
+    assert_eq!(s.connections.total().map(|t| t.count), Some(2));
+    assert_eq!(s.connections.rows()[0].host.as_deref(), Some("records.example.net"));
+}
+
+/// A proxy that gives no page after its shutdown (the fake proxy started as `-mute-pages`)
+/// is given up at the reply's bound: the records are lost, never a complete empty record, and
+/// the proxy is let go and its exit awaited as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_records_are_lost_when_the_proxy_gives_no_page_and_its_exit_is_still_awaited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "mute-pages");
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    p.record_connections().await.expect("the recording is on");
+    let t0 = Instant::now();
+    let s = p.shutdown_collecting().await;
+    assert!(s.counters.is_some());
+    assert!(t0.elapsed() >= Duration::from_secs(5) && t0.elapsed() < Duration::from_secs(8), "the reply's bound, then its exit: {:?}", t0.elapsed());
+    assert!(s.exited && s.status.unwrap().code() == Some(0), "let go at stdin's end, it exits 0: {:?}", s.status);
+    assert!(s.connections.lost() && s.connections.is_empty(), "lost, never a complete empty record");
+}
+
+/// A proxy from before the records (the fake proxy started as `-old`): `ready` says nothing of
+/// `connections`; the runner never sends the field, and asking for the recording is refused
+/// without a word to the proxy, which lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_from_before_the_records_is_never_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
+    let (spec, _listener) = fake_proxy_as(dir.path(), "old");
+    let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
+    assert_eq!(p.records(), Some(false));
+    let e = p.record_connections().await.expect_err("never asked");
+    assert!(matches!(e, hostside_runner::proxy::ProxyError::Bad(_)), "{e}");
+    assert!(!p.recording());
+    assert!(p.exit_status().is_none(), "it lives: the field was never sent");
+    let c = p.counters().await.expect("it answers as ever");
+    assert_eq!(c.names.len(), 0);
+    let s = p.shutdown_collecting().await;
+    assert!(s.exited && !s.connections.lost() && s.connections.is_empty(), "off: nothing kept, nothing lost");
 }

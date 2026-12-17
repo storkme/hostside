@@ -34,7 +34,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -44,6 +44,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout_at, Instant};
 
 use hostside_addr::{self as address, AddressReason, Prefix};
+use crate::record::{Attempt, Page, Store, Tally};
 use crate::refusal::{Refusal, REFUSAL_WORDS};
 use crate::socks::Step;
 use crate::tls::TlsNameCheck;
@@ -282,6 +283,9 @@ pub(crate) struct Live {
     /// The name it was granted for; never logged.
     name: String,
     port: u16,
+    /// Its bytes so far, each way, for its connection record (HS-111) while it runs: `None`
+    /// while the recording is off (no tally is made, no byte counted into any).
+    pub(crate) tally: Option<Arc<Tally>>,
     pub(crate) stop: Notify,
 }
 
@@ -315,6 +319,9 @@ pub(crate) struct Shared {
     pub(crate) stopping: AtomicBool,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
+    /// The session's connection records (HS-111), made when the runner turns the recording
+    /// on: absent while it is off, so nothing is kept or allocated.
+    pub(crate) records: OnceLock<Arc<Store>>,
     limits: Limits,
     #[cfg(test)]
     hooks: Option<Hooks>,
@@ -369,6 +376,7 @@ impl Shared {
             stopping: AtomicBool::new(false),
             stop_tx,
             stop_rx,
+            records: OnceLock::new(),
             limits,
             #[cfg(test)]
             hooks: None,
@@ -454,7 +462,7 @@ impl Shared {
     /// connection that passed an older generation is judged again, and one
     /// that passes is registered before the lock goes, so a swap that
     /// follows finds it.
-    fn register(&self, passed: &Current, name: String, port: u16) -> Result<Arc<Live>, NotGranted> {
+    fn register(&self, passed: &Current, name: String, port: u16, tally: Option<Arc<Tally>>) -> Result<Arc<Live>, NotGranted> {
         let mut state = self.lock();
         if self.stopping.load(Ordering::SeqCst) {
             return Err(NotGranted::Stopped);
@@ -463,7 +471,7 @@ impl Shared {
             return Err(NotGranted::PolicyChanged);
         }
         state.next_id += 1;
-        let live = Arc::new(Live { id: state.next_id, name, port, stop: Notify::new() });
+        let live = Arc::new(Live { id: state.next_id, name, port, tally, stop: Notify::new() });
         state.tunnels.insert(live.id, Arc::clone(&live));
         Ok(live)
     }
@@ -536,8 +544,28 @@ impl Proxy {
         self.shared.counts.snapshot()
     }
 
-    /// Stops listening, closes every tunnel; removes the socket file if `bind` made it.
-    pub async fn shutdown(mut self) {
+    /// Turns the recording of connection attempts on (HS-111): from here every
+    /// connection the proxy takes has a record, bounded, for the `connections`
+    /// answers alone. Once on, it stays on for the proxy's life.
+    pub fn record_connections(&self) {
+        let _ = self.shared.records.set(Store::new());
+        tracing::info!("recording");
+    }
+
+    /// Whether the recording is on.
+    pub fn recording(&self) -> bool {
+        self.shared.records.get().is_some()
+    }
+
+    /// One page of the connection records, for a `connections` question.
+    pub fn connections(&self) -> Page {
+        self.shared.records.get().map(|s| s.page()).unwrap_or_default()
+    }
+
+    /// Stops listening, closes every tunnel, and finalizes every record; removes the
+    /// socket file if `bind` made it. The proxy then serves its control channel
+    /// until stdin's end (the runner's `connections` pages).
+    pub async fn stop(&mut self) {
         // No tunnel registers after this (step 6 checks it under the lock),
         // so every one is found below.
         self.shared.stopping.store(true, Ordering::SeqCst);
@@ -553,7 +581,16 @@ impl Proxy {
         if let Some(path) = self.path.take() {
             let _ = std::fs::remove_file(path);
         }
+        // Every connection's task has ended with the accept loop: no record is open.
+        if let Some(records) = self.shared.records.get() {
+            records.finalize();
+        }
         tracing::info!("shutdown");
+    }
+
+    /// `stop`, and the proxy is gone.
+    pub async fn shutdown(mut self) {
+        self.stop().await;
     }
 }
 
@@ -588,6 +625,11 @@ async fn accept(listener: UnixListener, shared: Arc<Shared>) {
                     Err(_) => {
                         drop(guest);
                         shared.counts.refuse(Refusal::Cap, None);
+                        // Closed unread: its record (HS-111) is `cap`, with nothing asked; only when the
+                        // recording is on (nothing is made for a connection of an off session).
+                        if let Some(records) = shared.records.get() {
+                            Attempt::begin(Some(records)).end("cap");
+                        }
                     }
                 }
             }
@@ -601,11 +643,15 @@ async fn accept(listener: UnixListener, shared: Arc<Shared>) {
 async fn serve(mut guest: UnixStream, shared: Arc<Shared>, _permit: OwnedSemaphorePermit) {
     shared.counts.tunnels_open.fetch_add(1, Ordering::Relaxed);
     let deadline = Instant::now() + shared.limits.handshake;
-    // The name the request asked for, once it is a valid one: what its
-    // refusal (a timeout's too) is counted under.
-    let mut asked: Option<String> = None;
+    // What the request asked for, once the handshake has it (a valid name from step 2, the
+    // port with it): what its refusal (a timeout's too) is counted under, and its record holds.
+    let mut asked = Asked::default();
+    // Its connection record (HS-111): kept while the recording is on, ended at every way out;
+    // its tally is the tunnel's too, so the record's bytes are current while the tunnel runs
+    // (none while off: nothing is made for it, nothing counted).
+    let mut record = Attempt::begin(shared.records.get());
     let result = {
-        let hs = tokio::time::timeout_at(deadline, handshake(&mut guest, &shared, deadline, &mut asked));
+        let hs = tokio::time::timeout_at(deadline, handshake(&mut guest, &shared, deadline, &mut asked, &record.tally));
         tokio::pin!(hs);
         let mut stop = shared.stop_rx.clone();
         let already = *stop.borrow();
@@ -614,14 +660,19 @@ async fn serve(mut guest: UnixStream, shared: Arc<Shared>, _permit: OwnedSemapho
             _ = stop.changed(), if !already => Err(Hs::Stopped),
         }
     };
+    record.asked(asked.name.clone(), asked.port);
     match result {
         Ok(granted) => {
             // 7. The grant: the bound address always zero.
             if guest.write_all(&GRANT).await.is_err() {
                 shared.lock().tunnels.remove(&granted.live.id);
                 tracing::info!("left");
+                // The guest left before the grant: never a granted tunnel (the counters do not
+                // count one), and its record says `closed`.
+                record.end("closed");
                 return;
             }
+            record.granted(&granted.live.name, granted.live.port);
             shared.counts.grant(&granted.live.name);
             tracing::info!("granted");
             // The name check, unless any name passes anyway.
@@ -639,23 +690,40 @@ async fn serve(mut guest: UnixStream, shared: Arc<Shared>, _permit: OwnedSemapho
             if let Some(refusal) = end.refusal() {
                 shared.counts.refuse(refusal, Some(&granted.live.name));
             }
+            record.end(end.word());
         }
         // Counted before the reply, so a reply seen is a refusal counted.
         Err(Hs::Refused(refusal)) => {
-            shared.counts.refuse(refusal, asked.as_deref());
+            shared.counts.refuse(refusal, asked.name.as_deref());
             let _ = guest.write_all(refusal.reply()).await;
+            record.end(refusal.word());
         }
         Err(Hs::Malformed) => {
             shared.counts.refuse(Refusal::Greeting, None);
             let _ = guest.write_all(&REPLY_01).await;
+            record.end(Refusal::Greeting.word());
         }
-        Err(Hs::Closed) => tracing::info!("left"),
+        Err(Hs::Closed) => {
+            tracing::info!("left");
+            record.end("closed");
+        }
         Err(Hs::Timeout) => {
-            shared.counts.refuse(Refusal::HandshakeTimeout, asked.as_deref());
+            shared.counts.refuse(Refusal::HandshakeTimeout, asked.name.as_deref());
             let _ = guest.write_all(Refusal::HandshakeTimeout.reply()).await;
+            record.end(Refusal::HandshakeTimeout.word());
         }
-        Err(Hs::Stopped) => {}
+        // Not counted (the proxy's shutdown, no word of the guest's); a record, as `shutdown`.
+        Err(Hs::Stopped) => record.end("shutdown"),
     }
+}
+
+/// What the handshake obtained of the request, for the connection's record.
+#[derive(Default)]
+struct Asked {
+    /// The normalised name, once it is a valid one.
+    name: Option<String>,
+    /// The request's port, once the request was read that far.
+    port: Option<u16>,
 }
 
 enum Hs {
@@ -688,14 +756,15 @@ fn step(step: Step) -> Hs {
 }
 
 /// Steps 1 to 6, under `deadline` (the caller's timeout is the last word).
-/// `asked` is set to the name once it is a valid one.
-async fn handshake(guest: &mut UnixStream, shared: &Shared, deadline: Instant, asked: &mut Option<String>) -> Result<Granted, Hs> {
+/// `asked` holds what the steps obtained of the request, for the record.
+async fn handshake(guest: &mut UnixStream, shared: &Shared, deadline: Instant, asked: &mut Asked, tally: &Option<Arc<Tally>>) -> Result<Granted, Hs> {
     // 1. The greeting.
     crate::socks::greeting(guest).await.map_err(step)?;
     // 2. The request, to a name the proxy takes.
     let request = crate::socks::request(guest).await.map_err(step)?;
+    asked.port = Some(request.port);
     let name = crate::name::normalise(&request.name).ok_or(Hs::Refused(Refusal::BadName))?;
-    *asked = Some(name.clone());
+    asked.name = Some(name.clone());
     let port = request.port;
     // 3. The policy, before any lookup.
     let passed = shared.current();
@@ -717,7 +786,7 @@ async fn handshake(guest: &mut UnixStream, shared: &Shared, deadline: Instant, a
     // 5. The connection, to the judged addresses themselves.
     let outside = connect(&judged, port, deadline, shared.limits.connect).await?;
     // 6. Judged again under any newer policy, and registered.
-    let live = shared.register(&passed, name, port).map_err(|not_granted| match not_granted {
+    let live = shared.register(&passed, name, port, tally.clone()).map_err(|not_granted| match not_granted {
         NotGranted::PolicyChanged => Hs::Refused(Refusal::PolicyChanged),
         NotGranted::Stopped => Hs::Stopped,
     })?;

@@ -74,6 +74,7 @@ async fn list(
             // The broker's reading of the runner's image (SPEC.md, *Stale*): a health that
             // answers replaces it, with none when it names none; one that does not leaves it.
             app.set_runner_image(name, h.image.clone());
+            app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
         }
         runner_health(app, name, health.as_ref(), listed.as_ref().ok().map(Vec::as_slice));
         match listed {
@@ -149,9 +150,15 @@ fn own_tag(app: &App, id: &str) -> bool {
 
 /// A guest the runner runs that the table does not count as running (a
 /// resume or a create whose answer was never recorded): stopped, so its usage
-/// reaches the ledger, and kept as the row's last session; its end counted
-/// as `stray`. No notice: nothing changed that the client could see. Returns
-/// whether it was stopped.
+/// reaches the ledger, and its end kept as the row's last session; its end
+/// counted as `stray`. No notice and no after_stop, as ever: nothing changed
+/// that the client could see, and no state of the row changes for it (it never
+/// ran, per the table: a row made `running` here would be a persistent
+/// sandbox that an abandoned create's retry resurrected). The end is written
+/// once, by `stray_end`. Returns whether the end is in the audit: false only
+/// when the guest could not be stopped or its end could not be written (the
+/// guest and the row are left as they are; an orphan's delete, which would
+/// take the guest's records with it, waits for the pass that writes it).
 async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
     error!(sandbox = %row.name, status = %row.status, "a guest runs on the runner that the table doesn't count as running; stopping it");
     // Through the runner that listed it, not the one the row names: a row may name a runner
@@ -160,32 +167,36 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
         warn!(sandbox = %row.name, row_runner = ?row.runner, listed_by = %seen.runner,
               "sweep: the row names another runner than the one that listed its guest (a runner renamed in the config?); stopping it where it was seen");
     }
-    match app.runners_map().get(&seen.runner).map(|r| r.stop(&seen.guest.id)) {
-        Some(f) => match f.await {
-            Ok(g) => {
-                let sid = row.session_id.clone().unwrap_or_default();
-                if !app.stopped(row, &sid, Some(&g), end::STRAY) {
-                    // Not running per the table: the usage is ledgered (and
-                    // its audit row written), and the end counted, anyway.
-                    app.count_end(end::STRAY, Some(&g), Some(&row.name), None);
-                    app.session_ended(&app.db(), row, &sid, end::STRAY, Some(&g));
-                    let _ = app.db().conn.execute(
-                        "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size) WHERE id = ?2",
-                        params![g.disk_used_bytes, row.id],
-                    );
-                }
-                act(app, "stray_stop");
-                app.capacity_freed(&seen.runner);
-                true
-            }
-            Err(e) => {
-                warn!(sandbox = %row.name, error = ?e, "sweep: could not stop the guest; the next pass retries");
-                false
-            }
-        },
-        // Not reached: a guest is listed by a runner of the map.
-        None => false,
+    let Some(r) = app.runners_map().get(&seen.runner) else { return false };
+    // The runner's words are its own (a taken runner could write anything): the log has the
+    // shape of the failure alone.
+    let g = match r.stop(&seen.guest.id).await {
+        Ok(g) => g,
+        Err(e) => {
+            let (category, status) = e.shape();
+            warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop the guest; the next pass retries");
+            return false;
+        }
+    };
+    act(app, "stray_stop");
+    app.capacity_freed(&seen.runner);
+    stray_end(app, row, r, &g).await
+}
+
+/// A stopped stray guest's end, written once (HS-111): the connection records
+/// are read while the guest is stopped, then the one transaction
+/// (`App::stray_ended`), which writes nothing when the audit already holds the
+/// end. `g` is the guest as the runner reports it stopped: the stop's answer,
+/// or the list's guest of one an earlier pass stopped. Whether the end is in
+/// the audit.
+async fn stray_end(app: &App, row: &Row, r: &runner::Runner, g: &runner::Guest) -> bool {
+    let sid = row.session_id.clone().unwrap_or_default();
+    // A row whose session the table never knew (`session_id` NULL) gets the empty id, as before.
+    if app.db().session_end_recorded(&row.name, &sid).unwrap_or(false) {
+        return true;
     }
+    let connections = app.connections_of(row, r, g).await;
+    app.stray_ended(row, &sid, g, end::STRAY, connections.as_ref()).is_ok()
 }
 
 fn rows(app: &App, cond: &str, p: impl rusqlite::Params) -> Vec<Row> {
@@ -349,7 +360,10 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
                     app.capacity_freed(&seen.runner);
                     info!(sandbox = %row.name, "sweep: a held sandbox's guest ran again on its runner; stopped, and kept");
                 }
-                Err(e) => warn!(sandbox = %row.name, error = ?e, "sweep: could not stop a held sandbox's guest; the next pass retries"),
+                Err(e) => {
+                    let (category, status) = e.shape();
+                    warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop a held sandbox's guest; the next pass retries")
+                }
             }
         }
     }
@@ -415,7 +429,11 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         // crash, a restart. The runner kept its usage.
         let sid = row.session_id.clone().unwrap_or_default();
         let reason = seen.guest.last_end.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
-        if app.stopped(row, &sid, Some(&seen.guest), end::HALT) {
+        let connections = match app.runners_map().get(&seen.runner) {
+            Some(r) => app.connections_of(row, r, &seen.guest).await,
+            None => None,
+        };
+        if app.stopped(row, &sid, Some(&seen.guest), end::HALT, connections.as_ref()).unwrap_or(false) {
             act(app, "ended");
             app.notice_ended(row, &reason);
             app.after_stop(row).await;
@@ -518,24 +536,39 @@ async fn owed_disks(app: &Arc<App>) -> HashSet<String> {
 }
 
 /// A guest on a runner with this database's tag and no live row: deleted, its session
-/// stopped and ledgered first if it still runs.
+/// stopped and ledgered first if the row it had is one the broker gave up on (an abandoned
+/// create, a row gone whose guest is back) and the runner still has the guest (HS-111: its
+/// end is in the audit before the delete, which takes the guest's records with it). One that
+/// runs is stopped first; one an earlier pass stopped, whose end did not commit, is written
+/// from the list's guest, once. Nothing is owed by a guest that never ran (`last_end` null),
+/// nor by a row the client deleted (nothing of its guest is the broker's to ledger: its end
+/// was written at its stop, under the session that ran). A write that fails leaves the guest
+/// and the row as they are for the next pass.
 async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
     error!(guest = %id, "orphan: on a runner with this database's tag but not in the table; deleting it");
     app.metrics.inc("hostside_orphans_total", &[]);
-    // A row the broker gave up on (an abandoned create, say) whose guest
-    // still runs: that session is stopped and ledgered before the delete.
     let abandoned = app.db().one("vm_id = ?1", params![id]).unwrap_or(None);
-    let stopped = match abandoned.filter(|_| seen.guest.running()) {
-        Some(row) => stop_stray(app, &row, seen).await,
-        None => false,
+    let stopped = match abandoned.as_ref() {
+        Some(row) if seen.guest.running() => stop_stray(app, row, seen).await,
+        Some(row) if row.status != "deleted" && seen.guest.last_end.is_some() => {
+            match app.runners_map().get(&seen.runner) {
+                Some(r) => stray_end(app, row, r, &seen.guest).await,
+                None => false,
+            }
+        }
+        _ => true,
     };
+    if !stopped {
+        error!(guest = %id, "orphan: its end could not be written; the guest is kept for the pass that writes it");
+        return;
+    }
     let deleted = match app.runners_map().get(&seen.runner) {
         Some(r) => matches!(tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), r.delete(id, None)).await, Ok(Ok(()))),
         None => false,
     };
     if deleted {
         app.capacity_freed(&seen.runner);
-        if seen.guest.running() && !stopped {
+        if seen.guest.running() && abandoned.is_none() {
             // The runner ended it with its delete.
             app.count_end(end::STRAY, None, None, Some(id));
         }
@@ -955,6 +988,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
             match app.runners_map()[name].health().await {
                 Ok(h) => {
                     app.set_runner_image(name, h.image.clone());
+                    app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
                     free = bytes(h.state_free_bytes);
                     disks = bytes(h.disks_bytes);
                 }
@@ -1029,6 +1063,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 Ok(h) => {
                     // Every health the sweep reads is its reading of the runner's image too.
                     app.set_runner_image(name, h.image.clone());
+                    app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
                     free = bytes(h.state_free_bytes);
                     disks = bytes(h.disks_bytes);
                 }

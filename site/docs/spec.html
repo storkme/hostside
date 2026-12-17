@@ -2754,7 +2754,8 @@ stored grants, the runner, the gateway, <code>/v1</code>) sees the table as thou
 were written on the grant. <code>grant_sets</code> names must be ordinary
 client ids and may contain only configured grants. <code>default_grant_set</code> must
 name one of those sets. <code>secret_env_allow</code> and <code>uploads_secret_check</code> are
-described under <em>Secret-shape check</em>. Invalid values, unknown grant references, a
+described under <em>Secret-shape check</em>. The <code>audit_connections</code> boolean
+is described under <em>The audit</em> (HS-111); it defaults to false. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 <code>--check-config</code>, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:
@@ -3353,14 +3354,166 @@ which amends ADR-0009), a sandbox's console and its session's names and caps
 counts are served to that sandbox's own client (<em>The console</em>, <em>The network
 counts</em>): read from the runner and the sandbox's row, not from the audit,
 which no endpoint reads still.</p>
+<h3 id="connection-audit-hs-111">Connection audit (HS-111)</h3>
+<p><code>[clients.&lt;name&gt;] audit_connections</code>, a boolean that defaults to <code>false</code>,
+turns it on (implemented 2026-12-15; <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/0011-private-connection-audit.md">ADR-0011</a>,
+amending <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/0009-a-private-audit.md">ADR-0009</a>). It applies to all of that
+client's sandboxes, fixed at session start (create or resume), not per
+profile or sandbox. Changing it affects new sessions only. With it off, no
+connection records are collected, allocated, carried on the wire, or
+written; existing name and aggregate counters are unchanged. The session
+setting and its summary are not connection records.</p>
+<p>When on, each accepted proxy connection attempt gets one private audit row,
+including refusals and failures, subject to the bound and loss cases below.
+The row's kind is <code>connection</code>; its normal audit columns identify client and
+sandbox, and <code>details</code> contains <code>session</code>, <code>host</code>, <code>port</code>, <code>outcome</code>,
+<code>egress_bytes</code>, <code>ingress_bytes</code>, and <code>duration_ms</code>. The broker writes <code>session</code>
+from the session it ends; the proxy's and runner's records carry no broker
+session id. The audit <code>at</code> is the attempt's start time, Unix milliseconds;
+duration is monotonic elapsed milliseconds from acceptance to end (or session
+shutdown). Host is the proxy's normalized valid hostname, or null if no valid hostname was obtained;
+port is null until a request supplies it; <code>command</code> and <code>address_type</code>
+refusals have a null port because their requests are not parsed that far.
+Never retain a raw invalid name or
+an IP literal. Bytes are payload bytes successfully forwarded in each
+direction, guest to outside (<code>egress_bytes</code>) and outside to guest
+(<code>ingress_bytes</code>), excluding framing and handshake; zero when none were
+forwarded. They are counts, never content. A connection in progress at
+session end is finalized then with bytes so far and <code>shutdown</code>.</p>
+<p>The closed <code>outcome</code> vocabulary is <code>both_fin</code>, <code>guest_rst</code>, <code>outside_rst</code>,
+<code>guest_closed</code>, <code>outside_failed</code>, <code>shutdown</code>, <code>fault</code>, <code>closed</code> (guest left
+before a reply), and the proxy's refusal words: <code>greeting</code>, <code>command</code>,
+<code>address_type</code>, <code>bad_name</code>, <code>not_allowed</code>, <code>port</code>, <code>no_answer</code>,
+<code>lookup_timeout</code>, <code>address_rule</code>, <code>refused</code>, <code>unreachable</code>,
+<code>handshake_timeout</code>, <code>policy_changed</code>, <code>bad_frame</code>, <code>cap</code>, <code>tls_name</code>,
+<code>tls_no_name</code>, <code>tls_ech</code>, <code>not_tls</code>. The terminal reason wins: a tunnel
+later closed by a policy change or TLS refusal gets that word, not a separate
+grant row. <code>fault</code> covers an internal failure without a more specific word.</p>
+<p>At most 4096 individual rows per session are retained, plus one
+<code>connection_total</code> row if attempts are omitted. At most 512 of the 4096
+are refused-only attempts (ones that never became a granted tunnel). At the
+bound, granted tunnels take precedence over refused attempts: an attempt
+takes a place at its acceptance while one is free, and with every place
+taken a place goes to an attempt only once it is <em>granted</em>, a retained
+refused-only attempt giving way to it; a refused-only attempt that ends
+while 512 are retained is the total's. Thus granted tunnels may occupy all
+4096 places, and at most 512 refused-only attempts are kept. Which attempts
+of a class are kept is not promised (not the first accepted, nor the first
+ended): the total row counts the rest, each once. An attempt granted and
+later refused is a granted tunnel for this bound. All omitted and displaced
+attempts, including their final bytes and durations, contribute exactly
+once to the total. Its <code>details</code> contains <code>session</code>, <code>count</code>, <code>egress_bytes</code>,
+<code>ingress_bytes</code>, and <code>duration_ms</code> (sums over omitted attempts); it has no
+host, port or outcome. Its <code>at</code> is the earliest acceptance time among those
+attempts. The kind marks it as a total, not an individual connection.
+Selection,
+open attempts, pages and the total must have bounded memory: at most 4096
+individual records plus one total, with no unbounded queue of attempts.
+Use bounded integers and saturating sums. The 4096 include open attempts;
+counts of omitted open attempts are finalized into the total at their end.</p>
+<p>Rows never appear in <code>counters</code>, the runner's <code>meta.json</code>, any guest object,
+any guest list, <code>/network</code>, or client stop usage. The proxy hands finished
+records to the runner in pages, one answer per question, each complete line
+under the runner's 256 KiB proxy line limit. The runner may fetch pages while
+the session runs; after shutdown finalizes every open attempt, it fetches the
+rest. Paging must also convey any later displacement and revised total so the
+runner's bounded per-session copy has exactly the final selection, with no
+duplicate count. Per-tunnel byte counts must remain available while each
+direction is running and through shutdown; current link-future return values
+alone cannot supply bytes so far when a tunnel is interrupted.</p>
+<p>The runner stores the records in a private per-session file (mode 0600,
+accessible to the runner alone), not its meta record, and removes it when the sandbox's next session starts or the sandbox
+is deleted. The broker fetches that file's records through its own runner
+route for one ended guest. Bound each answer below the broker's 16 MiB runner
+answer limit, paging if needed. A successful fetch conveys completeness and
+whether the cap was reached; an incomplete, unavailable or invalid record
+set is lost, not a complete empty set. The broker writes the <code>session</code> row
+and all surviving connection rows in <strong>one transaction</strong> with the once-only
+running-to-stopped transition. A failed transaction leaves the transition
+uncommitted for retry; a committed transition prevents duplicate rows. A
+broker restart can recover an end and file still available at the runner.
+Deletion or the next start removes the file, so they must not race ahead of
+fetching and committing an end the broker intends to record.</p>
+<p>Read connection rows as untyped values at each hop. The runner and broker
+reapply the proxy's hostname normalization and validation rule
+(<code>crates/proxy/src/name.rs</code>), including rejection of IP literals, to every
+non-null host; the broker's looser name-shaped count rule is insufficient.
+Validate all fields and closed outcomes independently. Drop an invalid row
+without failing its page or answer and without logging its contents, and mark
+the record set lost. Clamp numeric values to nonnegative signed 64-bit range
+at the broker; use saturating sums. No raw invalid name, address, DNS answer,
+content, or arbitrary runner-provided string is retained or logged.</p>
+<p>The <code>session</code> row has <code>connections: "off"</code> or <code>"on"</code> for the actual session
+setting. When true, <code>connections_lost: true</code> marks incomplete or unavailable
+records (including whenever <code>counts_lost</code> is set, or the actual setting or
+records cannot be established under version skew); <code>connections_capped: true</code>
+marks attempts omitted by the cap. Omit each flag when false. A known off
+session has no connection rows; at commit, an on session with neither flag
+and no rows made no proxy attempts. Later, retention can prune connection
+rows before their session row, so that inference does not hold indefinitely. If the actual setting cannot be established, use
+<code>"off"</code> with <code>connections_lost: true</code>, not a claim of a complete empty record.</p>
+<p>One loss carries no flag. A stray guest of a sandbox the table does not count as
+running, stopped by the sweep, may never have its end written, when the write
+fails or the broker stops between the guest's stop and the write: that session
+then has neither its <code>session</code> row nor its connection rows, as it had no
+<code>session</code> row before the connection audit. A failed write is logged; a broker
+stop in that window is not.</p>
+<p>At a client or control stop, delete, timeout, guest crash observed by the
+runner, or a stop whose grace period ends in <code>killed</code>, the runner normally
+shuts down the proxy, finalizes open attempts and collects its records. If the
+proxy cannot supply them or an end is interrupted, some or all can be lost.
+The runner's own stop or restart may kill the proxy before collection and
+lose rows, including already finished attempts; no new runner shutdown
+machinery is promised. A failed boot writes no connection or session rows;
+a guest that has vanished writes no connection or session rows. A missing
+row is not evidence that no attempt occurred, and loss must not invent rows.
+Database errors can delay or prevent committing the transaction.</p>
+<p>The broker sends the setting only when the runner's <code>/v1/health</code> advertises support
+(<code>"connection_audit": true</code>; then <code>POST /v1/vms</code> and <code>POST /v1/vms/{id}/start</code>
+carry <code>"audit_connections": true</code>, and only then); otherwise the session starts
+off. The runner sends it to the proxy only after <code>ready</code> and only when <code>ready</code>
+adverts support (<code>"ready": true, "connections": true</code>, by the policy line
+after it, <code>"connections": true</code>); otherwise it
+starts off. The records travel by the proxy's <code>connections</code> pages (<code>{"op":"connections"}</code>
+answered <code>{"connections":[…],"more":&lt;bool&gt;}</code>, draining, each one line under the
+runner's 256 KiB limit) and by the runner's <code>GET /v1/vms/{id}/connections</code> (one
+answer: <code>{"session","connections":[…],"total","lost"}</code>); both are written out in
+<a href="runner.html">docs/runner.md</a>, <em>The proxy's process</em> and <em>A guest's connection
+records</em>. No older part is sent a field it would refuse. The runner records
+the actual setting for the session and reports it in the guest object; the
+broker uses that value at end, not its current config. An older broker never
+requests the setting. If a requested setting cannot be honored under skew,
+the session is off and marked lost, rather than presented as a complete
+record. A broker restart does not change a running session's setting; a runner
+restart ends it and can lose its records. Deploy compatible parts before
+enabling the setting.</p>
+<p>The records are never logged or metrics, and no client endpoint serves them;
+the dedicated runner route is private to the broker. <code>hostsided audit</code> shows
+individual rows only with <code>--kind connection</code>; it shows the total normally
+and under <code>--kind connection_total</code>. They share <code>[audit] retention_days</code>
+(default 30 days), measured from the row's <code>at</code>, so a long-running session's
+old rows can be eligible for pruning as soon as they are written. Capability
+calls are outside this feature.</p>
+<p>A session adds at most 4096 individual rows and one total row to <code>broker.db</code>,
+in addition to its session row. Each connection row's JSON details are under
+1024 bytes by construction (a host is at most 253 bytes as the proxy
+normalises one, the outcome a word of the closed vocabulary, the counts at
+most 19 digits), including the session identifier, and the existing session
+details are bounded to 32 KiB: at most 4,228,096 bytes of details for these
+4098 rows. This is a
+logical data bound, not a physical SQLite file-size bound: columns, indexes,
+page allocation, WAL and other audit rows add space. At 1000 capped sessions
+per day, connection details alone can approach 126 GB over 30 days at this
+conservative maximum; no per-day cap or sampling is promised.</p>
 <p>A row per request that asks something of a sandbox, written once the call
 has done it (a command's, once the broker's own checks have passed and the
 client is open, as the exec is sent); reads (a sandbox's GET, the lists, a command's status, its
 logs, a console, network counts), kills and notices are not kept:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>kind</code></th><th><code>details</code></th></tr></thead><tbody><tr><td><code>create</code></td><td><code>profiles</code> and <code>profile</code>, by the key rule (<em>Profiles that compose</em>), and <code>allow</code>, the sandbox's own hosts, when it has any (<em>A client's own hosts</em>), <code>persistent</code>, <code>vcpus</code>, <code>mem_mb</code>, <code>disk_mb</code> (a copy's is its source's, or the size it was grown to), <code>timeout_ms</code>, <code>task</code>, <code>env_names</code>, selected <code>grants</code>, <code>limits</code> (by grant, when the create gave any: <em>Limits for one sandbox</em>), <code>git</code> (<code>url</code>, <code>revision</code>, <code>depth</code>) or <code>from</code> (the source's name) or <code>environment</code> (<code>{"name", "build"}</code>: the environment and the build copied); <code>undone</code> when its client hung up and the broker deleted it; for a trusted client, <code>widened: true</code> for a copy or a create from an environment wider than its source (with no <code>widen</code>), and <code>secret_shape</code>, <code>secret_shape_in: "env"</code> and <code>secret_shape_env</code> for a shape in its <code>env</code> (<em>Trusted clients</em>, below the table)</td></tr><tr><td><code>command</code></td><td><code>cmd</code> (<code>c-&lt;n&gt;</code>), <code>argv</code> (at most 4096 bytes in all, cut on a char boundary; then <code>argv_bytes</code>, its whole size, and <code>argv_truncated: true</code>), <code>cwd</code>, <code>root</code> (<code>sudo</code>), <code>env_names</code>, <code>detach</code>, <code>timeout_ms</code>; for a trusted client's command with a secret shape, <code>secret_shape</code>, <code>secret_shape_in</code> and, for <code>env</code>, <code>secret_shape_env</code>, with each matching span of <code>argv</code> written <code>[secret]</code> (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): <code>outcome</code> (<code>refused: &lt;code&gt;</code> for the agent's refusal, <code>unknown</code> when the exec was sent and its answer never came whole: it may have run), <code>ended_ms</code>, <code>duration_ms</code>, <code>exit_code</code>, <code>signal</code>, <code>oom</code>, <code>capped</code>, <code>log_full</code>, <code>lost</code></td></tr><tr><td><code>files_put</code></td><td><code>path</code> (the directory it unpacked into), <code>size</code> (the tar.gz's bytes); <code>secret_shape</code> and, when the file is known, <code>secret_shape_file</code>, for an upload taken with a secret shape in it (<em>The check on uploads</em>)</td></tr><tr><td><code>files_get</code></td><td><code>path</code>, <code>size</code> (the file's, as the agent gave it)</td></tr><tr><td><code>profile</code></td><td>the profiles before and after, by the key rule: <code>from_profiles</code> and <code>to_profiles</code> always, <code>from</code> and <code>to</code> beside them for a side of one name (<em>Profiles that compose</em>), and <code>from_allow</code> and <code>to_allow</code>, the sandbox's own hosts before and after, each for a side that has any (<em>A client's own hosts</em>); a control revoke's row has the names before as <code>from_allow</code> and none after; a control revoke has <code>by: "control"</code>; a change of a trusted client with no <code>widen</code> that <code>tighten-only</code> would have refused has <code>widened: true</code></td></tr><tr><td><code>extend</code></td><td><code>asked_ms</code>, <code>ms</code> (as clamped), <code>expires_ms</code></td></tr><tr><td><code>stop</code></td><td><code>was</code> (its status), <code>session</code> (the one it stopped, if any); a control stop has <code>by: "control"</code>, and <code>held: true</code> when it held the sandbox</td></tr><tr><td><code>protect</code></td><td><code>protected</code> (the value asked), <code>was</code> (the value it had), <code>by: "control"</code> for the operator's unprotect; a refused one has <code>refused</code> and the code, as any refusal's row</td></tr><tr><td><code>release</code></td><td><code>by: "control"</code>: the operator cleared a hold (written only if it was held)</td></tr><tr><td><code>resume</code></td><td><code>was</code>, <code>profiles</code> and <code>profile</code> by the key rule (the ones it runs under: <code>deny-all</code> for a profile since removed or a stored list that now counts as <code>deny-all</code>), <code>allow</code>, the names it runs under, when it has any, <code>disk_mb</code> (a growth, if any); <code>grants</code> (the names) when the resume named grants; <code>limits</code> (the sandbox's stored limits by grant) when they changed (<em>Limits for one sandbox</em>); a resume of a trusted client with no <code>widen</code>, with grants or scopes wider than the stored ones, has <code>widened: true</code></td></tr><tr><td><code>delete</code></td><td><code>was</code></td></tr><tr><td><code>session</code></td><td>one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): <code>session</code>, <code>end</code> (the word of <code>hostside_guest_ends_total</code>), <code>runner_reason</code>, <code>usage</code> (as the stop's answer has it), <code>names</code>: the hostnames its proxy granted and refused, and <code>caps</code>: per-grant <code>{"granted": n, "refused": {"&lt;word&gt;": n}}</code> counters from the runner, each bounded to 256 names plus <code>"(others)"</code> (docs/runner.md, <em>The library</em>), and to 20 KiB (<code>names</code>) and 8 KiB (<code>caps</code>) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to <code>"(others)"</code>, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (<em>The network counts</em>), or whose end came with no usage, has <code>counts_lost: true</code> in place of <code>names</code> and <code>caps</code>, never a session that asked for nothing</td></tr><tr><td><code>grants</code></td><td>a change of active grant names: <code>from</code>, <code>to</code>; <code>limits</code> (the sandbox's stored limits by grant) when they changed (<em>Limits for one sandbox</em>); a control revoke has <code>by: "control"</code>; a change of a trusted client with no <code>widen</code> that <code>tighten-only</code> would have refused (more names, or a wider scope) has <code>widened: true</code></td></tr><tr><td><code>stream</code></td><td>the target <code>unix</code> path or <code>port</code>; never its bytes</td></tr><tr><td><code>environment_put</code></td><td>an environment <code>PUT</code> (<em>Environments</em>), its row's <code>sandbox</code> the sandbox it took: <code>environment</code> (the name), <code>build</code> (the new one), <code>replaced</code> (the build it replaced, absent when it made one), <code>from</code> (<code>{"name", "build"}</code>, when it has one), <code>recipe: true</code> when the body gave a digest (never the digest); <code>allow</code>, the defaults' names, when they have any (<em>since HS-158</em>); <code>widened: true</code> for defaults wider than its sandbox from a trusted client with no <code>widen</code>; a refused one is kept as any refusal is (below): <code>{"refused": "&lt;code&gt;"}</code>, its <code>sandbox</code> the one the body named only when a sandbox of that name is the caller's</td></tr><tr><td><code>environment_delete</code></td><td>an environment's delete, its row's <code>sandbox</code> null: <code>environment</code>, <code>build</code>; <code>by: "control"</code> for the operator's. A refused one of the client's is kept as any refusal is: <code>{"refused": "&lt;code&gt;"}</code>; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>kind</code></th><th><code>details</code></th></tr></thead><tbody><tr><td><code>create</code></td><td><code>profiles</code> and <code>profile</code>, by the key rule (<em>Profiles that compose</em>), and <code>allow</code>, the sandbox's own hosts, when it has any (<em>A client's own hosts</em>), <code>persistent</code>, <code>vcpus</code>, <code>mem_mb</code>, <code>disk_mb</code> (a copy's is its source's, or the size it was grown to), <code>timeout_ms</code>, <code>task</code>, <code>env_names</code>, selected <code>grants</code>, <code>limits</code> (by grant, when the create gave any: <em>Limits for one sandbox</em>), <code>git</code> (<code>url</code>, <code>revision</code>, <code>depth</code>) or <code>from</code> (the source's name) or <code>environment</code> (<code>{"name", "build"}</code>: the environment and the build copied); <code>undone</code> when its client hung up and the broker deleted it; for a trusted client, <code>widened: true</code> for a copy or a create from an environment wider than its source (with no <code>widen</code>), and <code>secret_shape</code>, <code>secret_shape_in: "env"</code> and <code>secret_shape_env</code> for a shape in its <code>env</code> (<em>Trusted clients</em>, below the table)</td></tr><tr><td><code>command</code></td><td><code>cmd</code> (<code>c-&lt;n&gt;</code>), <code>argv</code> (at most 4096 bytes in all, cut on a char boundary; then <code>argv_bytes</code>, its whole size, and <code>argv_truncated: true</code>), <code>cwd</code>, <code>root</code> (<code>sudo</code>), <code>env_names</code>, <code>detach</code>, <code>timeout_ms</code>; for a trusted client's command with a secret shape, <code>secret_shape</code>, <code>secret_shape_in</code> and, for <code>env</code>, <code>secret_shape_env</code>, with each matching span of <code>argv</code> written <code>[secret]</code> (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): <code>outcome</code> (<code>refused: &lt;code&gt;</code> for the agent's refusal, <code>unknown</code> when the exec was sent and its answer never came whole: it may have run), <code>ended_ms</code>, <code>duration_ms</code>, <code>exit_code</code>, <code>signal</code>, <code>oom</code>, <code>capped</code>, <code>log_full</code>, <code>lost</code></td></tr><tr><td><code>files_put</code></td><td><code>path</code> (the directory it unpacked into), <code>size</code> (the tar.gz's bytes); <code>secret_shape</code> and, when the file is known, <code>secret_shape_file</code>, for an upload taken with a secret shape in it (<em>The check on uploads</em>)</td></tr><tr><td><code>files_get</code></td><td><code>path</code>, <code>size</code> (the file's, as the agent gave it)</td></tr><tr><td><code>profile</code></td><td>the profiles before and after, by the key rule: <code>from_profiles</code> and <code>to_profiles</code> always, <code>from</code> and <code>to</code> beside them for a side of one name (<em>Profiles that compose</em>), and <code>from_allow</code> and <code>to_allow</code>, the sandbox's own hosts before and after, each for a side that has any (<em>A client's own hosts</em>); a control revoke's row has the names before as <code>from_allow</code> and none after; a control revoke has <code>by: "control"</code>; a change of a trusted client with no <code>widen</code> that <code>tighten-only</code> would have refused has <code>widened: true</code></td></tr><tr><td><code>extend</code></td><td><code>asked_ms</code>, <code>ms</code> (as clamped), <code>expires_ms</code></td></tr><tr><td><code>stop</code></td><td><code>was</code> (its status), <code>session</code> (the one it stopped, if any); a control stop has <code>by: "control"</code>, and <code>held: true</code> when it held the sandbox</td></tr><tr><td><code>protect</code></td><td><code>protected</code> (the value asked), <code>was</code> (the value it had), <code>by: "control"</code> for the operator's unprotect; a refused one has <code>refused</code> and the code, as any refusal's row</td></tr><tr><td><code>release</code></td><td><code>by: "control"</code>: the operator cleared a hold (written only if it was held)</td></tr><tr><td><code>resume</code></td><td><code>was</code>, <code>profiles</code> and <code>profile</code> by the key rule (the ones it runs under: <code>deny-all</code> for a profile since removed or a stored list that now counts as <code>deny-all</code>), <code>allow</code>, the names it runs under, when it has any, <code>disk_mb</code> (a growth, if any); <code>grants</code> (the names) when the resume named grants; <code>limits</code> (the sandbox's stored limits by grant) when they changed (<em>Limits for one sandbox</em>); a resume of a trusted client with no <code>widen</code>, with grants or scopes wider than the stored ones, has <code>widened: true</code></td></tr><tr><td><code>delete</code></td><td><code>was</code></td></tr><tr><td><code>session</code></td><td>one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): <code>session</code>, <code>end</code> (the word of <code>hostside_guest_ends_total</code>), <code>runner_reason</code>, <code>usage</code> (as the stop's answer has it), <code>names</code>: the hostnames its proxy granted and refused, and <code>caps</code>: per-grant <code>{"granted": n, "refused": {"&lt;word&gt;": n}}</code> counters from the runner, each bounded to 256 names plus <code>"(others)"</code> (docs/runner.md, <em>The library</em>), and to 20 KiB (<code>names</code>) and 8 KiB (<code>caps</code>) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to <code>"(others)"</code>, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (<em>The network counts</em>), or whose end came with no usage, has <code>counts_lost: true</code> in place of <code>names</code> and <code>caps</code>, never a session that asked for nothing; HS-111: <code>connections</code> is <code>"on"</code> or <code>"off"</code>, the setting the session ran with (as its guest object reports it, not the config at its end), with <code>connections_lost: true</code> when its records are not whole or could not be read, when <code>counts_lost</code> is set, or when the boot was asked the setting and ran without it, and <code>connections_capped: true</code> when attempts were omitted; each flag left out when false (<em>Connection audit</em>)</td></tr><tr><td><code>connection</code></td><td>one connection attempt of a session that kept its records (HS-111): <code>session</code>, <code>host</code> (normalised hostname or null), <code>port</code> (or null), <code>outcome</code> (a word of the closed vocabulary), <code>egress_bytes</code>, <code>ingress_bytes</code>, <code>duration_ms</code>; its <code>at</code> is the attempt's start; shown only with <code>--kind connection</code></td></tr><tr><td><code>connection_total</code></td><td>a session's total of the connection attempts without a row of their own (HS-111), one row when any were omitted: <code>session</code>, <code>count</code>, <code>egress_bytes</code>, <code>ingress_bytes</code>, <code>duration_ms</code>; its <code>at</code> is the earliest start among them</td></tr><tr><td><code>grants</code></td><td>a change of active grant names: <code>from</code>, <code>to</code>; <code>limits</code> (the sandbox's stored limits by grant) when they changed (<em>Limits for one sandbox</em>); a control revoke has <code>by: "control"</code>; a change of a trusted client with no <code>widen</code> that <code>tighten-only</code> would have refused (more names, or a wider scope) has <code>widened: true</code></td></tr><tr><td><code>stream</code></td><td>the target <code>unix</code> path or <code>port</code>; never its bytes</td></tr><tr><td><code>environment_put</code></td><td>an environment <code>PUT</code> (<em>Environments</em>), its row's <code>sandbox</code> the sandbox it took: <code>environment</code> (the name), <code>build</code> (the new one), <code>replaced</code> (the build it replaced, absent when it made one), <code>from</code> (<code>{"name", "build"}</code>, when it has one), <code>recipe: true</code> when the body gave a digest (never the digest); <code>allow</code>, the defaults' names, when they have any (<em>since HS-158</em>); <code>widened: true</code> for defaults wider than its sandbox from a trusted client with no <code>widen</code>; a refused one is kept as any refusal is (below): <code>{"refused": "&lt;code&gt;"}</code>, its <code>sandbox</code> the one the body named only when a sandbox of that name is the caller's</td></tr><tr><td><code>environment_delete</code></td><td>an environment's delete, its row's <code>sandbox</code> null: <code>environment</code>, <code>build</code>; <code>by: "control"</code> for the operator's. A refused one of the client's is kept as any refusal is: <code>{"refused": "&lt;code&gt;"}</code>; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it</td></tr></tbody></table></div>
 <ul>
 <li><strong>Never kept</strong>: command output, file contents, env values (their names
-alone), addresses, bytes of a tunnel. Of a session's names and caps, only
+alone), addresses, tunnel content. Per-connection byte counts are allowed
+only by the opt-in above (<em>Connection audit</em>). Of a session's names and caps, only
 name-shaped keys, closed refusal words and whole counts are kept (a runner
 that was taken could write anything there).</li>
 <li><strong>A refused call</strong> is kept by its kind, client, sandbox (when the call
@@ -3416,8 +3569,15 @@ the wall clock's, which can step back, so two times may not ascend), as a table 
 WHAT a line per kind) or, with <code>--json</code>, a JSON object a line (<code>id</code>, <code>at</code>,
 <code>at_ms</code>, <code>client</code>, <code>sandbox</code>, <code>kind</code>, <code>details</code>). <code>--since</code> takes an age
 (<code>&lt;n&gt;</code> and <code>s</code>, <code>m</code>, <code>h</code>, <code>d</code> or <code>w</code>) or a UTC time (<code>2026-11-29</code>,
-<code>2026-11-29T14:00</code>, <code>…:SS</code>, a space for the <code>T</code>, a <code>Z</code> taken). A list
-of profiles is printed as its names joined by <code>+</code>, where one name was
+<code>2026-11-29T14:00</code>, <code>…:SS</code>, a space for the <code>T</code>, a <code>Z</code> taken).
+Individual <code>connection</code> rows (HS-111) are excluded unless <code>--kind connection</code> is explicitly supplied, including with <code>--sandbox</code> or <code>--json</code>.
+Their WHAT shows session, host and port (<code>-</code> when unknown), outcome, byte
+counts and duration; <code>connection_total</code> WHAT shows session, omitted count,
+summed byte counts and duration; <code>--kind connection_total</code> selects totals;
+unfiltered output includes totals and the session's connection summary
+(<code>; connections on (lost, capped)</code>, or <code>; connections off</code>). The JSON form
+carries the same details. A <code>profile</code> row's WHAT prints a list
+of profiles as its names joined by <code>+</code>, where one name was
 (<code>profile deps-rust+github</code>; a change <code>github -&gt; deps-rust+github</code>), and
 a sandbox's own hosts after them, each after a <code>+</code> (<code>profile github+api.example.com</code>; a change <code>github+api.example.com -&gt; github</code>).</li>
 <li><code>hostsided ps [--config PATH]</code>: every client's sandboxes that hold a
@@ -3871,6 +4031,7 @@ applies in the body.</em></p>
 <li class="toc-2"><a href="#notices">Notices</a></li>
 <li class="toc-2"><a href="#state-sqlite">State (SQLite)</a></li>
 <li class="toc-2"><a href="#the-audit">The audit</a></li>
+<li class="toc-3"><a href="#connection-audit-hs-111">Connection audit (HS-111)</a></li>
 <li class="toc-2"><a href="#control-socket">Control socket</a></li>
 <li class="toc-2"><a href="#metrics">Metrics</a></li>
 <li class="toc-2"><a href="#tests">Tests</a></li>

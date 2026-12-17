@@ -11,7 +11,7 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; the last four include
+# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; the last four include
 # environments (HS-90), the command-line client's build and waiting for room (HS-129): the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
@@ -64,9 +64,11 @@
 #                      (--delete-branches also starts the gateway again on a menu
 #                      whose git.push allows deletes)
 #   HOSTSIDE_PROOF_REAL_NET  set to 1: Phase 1e (profiles that compose) also requires that the guest reaches github.com and
-#                      index.crates.io through its proxy (CONNECT 200, counted granted). Needs a route out of the container to the
+#                      index.crates.io through its proxy (CONNECT 200, counted granted), and Phase 1g (the connection audit, HS-111)
+#                      that the granted tunnel's audit row carries bytes each way. Needs a route out of the container to the
 #                      real internet. Without it the guest still asks for the two names (and does reach them where the container has a
-#                      route); only the checks that they were reached are left out, and the phase says so.
+#                      route); only the checks that they were reached are left out, and the phase says so (Phase 1g then checks the
+#                      row of a connection refused after the policy instead).
 #   HOSTSIDE_PROOF_GIT_URL    an https URL of a public repository on github.com whose default branch has three commits or more: Phase 1f
 #                      (HS-125) creates a sandbox from the commit behind its tip, two deep, and reads HEAD in the guest. The stand-in
 #                      code host cannot serve it (a create's clone goes through the proxy to a public host; the stand-in is reached
@@ -478,7 +480,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/trustbot /run/hostside/trustcap /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/auditbot /run/hostside/trustbot /run/hostside/trustcap /run/hostside/control
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 
@@ -877,6 +879,19 @@ max_persistent = 2
 environments_max = 2
 workspaces_max = 3
 
+# HS-111 (cap_smoke.py's Phase 1g): the connection audit. Its sessions keep a row per egress connection attempt, written to the
+# broker's audit at the session's end. Its profile (`github`, which the block below gives [clients.nocap] too, so the
+# guest can reach github.com) is added there in the same step: a profile is defined only where that block runs.
+[clients.auditbot]
+audit_connections = true
+budget = "smoke"
+listen = { kind = "unix", path = "/run/hostside/auditbot/api.sock", uid = "root" }
+widen = "tighten-only"
+timeout_max_ms = 600000
+extend_max_ms = 300000
+mem_mib_default = 512
+disk_mib_default = 1024
+
 # HS-129 (cap_smoke.py's Phase 11): one running place makes the broker's
 # running queue observable.
 [clients.waitbot]
@@ -924,7 +939,7 @@ EOF
     # HS-87: two profiles with no name in common on [clients.nocap], for cap_smoke.py's Phase 1e (a sandbox on both, then on one).
     # Only without HOSTSIDE_HOLD: scripts/hold_menu_check.py refuses a client other than `dev` that has profiles, and a held stack's
     # config must be what it always was. Their definitions are shared at the
-    # top level and nocap lists their names.
+    # top level and nocap lists their names; so does [clients.auditbot] (HS-111, Phase 1g), whose guest reaches github.com.
     if [ -z "${HOSTSIDE_HOLD:-}" ]; then
         cat >> /etc/hostside/config.toml <<'EOF'
 
@@ -935,7 +950,7 @@ allow = ["github.com"]
 allow = ["index.crates.io", "static.crates.io"]
 EOF
         awk 'BEGIN { inside = 0 }
-             /^\[/ { inside = ($0 == "[clients.nocap]") }
+             /^\[/ { inside = ($0 == "[clients.nocap]" || $0 == "[clients.auditbot]") }
              { print }
              inside && $0 == "widen = \"tighten-only\"" { print "profiles = [\"github\", \"deps-rust\"]" }' \
             /etc/hostside/config.toml > /tmp/config.toml.new
@@ -1779,6 +1794,7 @@ SHEOF
         /run/hostside/envbot/api.sock \
         /run/hostside/recipebot/api.sock \
         /run/hostside/waitbot/api.sock \
+        /run/hostside/auditbot/api.sock \
         /run/hostside/control/api.sock
     if [ -n "${HOSTSIDE_HOLD:-}" ]; then
         run_hold
@@ -1802,6 +1818,7 @@ SHEOF
         --env-client-sock /run/hostside/envbot/api.sock \
         --build-client-sock /run/hostside/recipebot/api.sock \
         --wait-client-sock /run/hostside/waitbot/api.sock \
+        --audit-client-sock /run/hostside/auditbot/api.sock \
         --trusted-client-sock /run/hostside/trustbot/api.sock \
         --trusted-cap-client-sock /run/hostside/trustcap/api.sock \
         --hostside-bin /opt/hostside/hostside \

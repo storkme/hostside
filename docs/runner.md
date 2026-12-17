@@ -429,12 +429,16 @@ are in the `counters` answer on stdout, the runner's alone.
 
 | runner → proxy (stdin) | proxy → runner (stdout) |
 |---|---|
-| | `{"ready":true}` once it serves fd 3 |
+| | `{"ready":true,"connections":true}` once it serves fd 3 (`connections`, HS-111: the proxy keeps the session's connection records when asked, below) |
 | `{"op":"policy","names":[…],"ports":[443],"any_name":false}` (the first line, before `ready`, is the start policy; its `op` may be left out of that one line) | `{"ok":true}` once the swap is done |
+| `{"op":"policy","names":[…],"ports":[443],"any_name":false,"connections":true}`, the line after `ready` when the session's setting is on (HS-111) | `{"ok":true}`: the recording is on, once, for the proxy's life (a later line without the field leaves it on) |
 | `{"op":"counters"}` | `{"counters":{"tunnels_open":n,"granted":n,"refused":{…},"egress_bytes":n,"ingress_bytes":n,"names":{"github.com":{"granted":n,"refused":{…}},…}}}` (and `"warned":{…}` beside each `refused` that has one) |
-| `{"op":"shutdown"}` | the last `{"counters":…}`, then exit 0 |
+| `{"op":"connections"}` (HS-111; only once the recording is on) | `{"connections":[…],"more":false}`, a page (*Connection records*, below) |
+| `{"op":"shutdown"}` | the last `{"counters":…}`; then, with the recording on (HS-111), the proxy serves the control channel, `connections` pages above all, until stdin's end, and exits 0 at it; never turned on, it exits 0 after that answer, as it did before HS-111 (a runner from before waits for that exit) |
 
-The three fields of a policy line are all needed, and no other is taken; the
+The three fields of a policy line are all needed, and no other is taken but
+`connections` (in the first line it is a bad line: the runner sends it only
+after `ready`); the
 names are entries as the proxy takes them (step 2 and step 3: a hostname, or
 `*.` with a hostname of at least one dot; case and one trailing dot are
 forgiven; anything else holding a `*` is a bad line). Stdin's end (the
@@ -447,6 +451,52 @@ stderr. The binary drops nothing itself (the runner starts it already
 unprivileged) but refuses to run as uid 0. It runs on a current-thread
 tokio runtime (its `pids.max` is 32: one thread, one for stdin, at most
 eight for lookups).
+
+**Connection records** (HS-111; SPEC.md, *The audit*; ADR-0011). With the
+recording on, every connection the proxy takes has one record, from its
+acceptance: the refusals and failures among them (a connection past the cap
+too, as `cap`), and a guest that left before its reply (`closed`). Each is
+`{"seq":n,"at_ms":n,"host":<hostname or null>,"port":<n or
+null>,"outcome":<word or null>,"egress_bytes":n,"ingress_bytes":n,"duration_ms":n}`:
+`at_ms` the acceptance, in Unix milliseconds; `duration_ms` monotonic from
+it; `host` the normalised name once a valid one was obtained (never an
+address, never a raw invalid name) and `port` once the request was read
+that far (a `command` or `address_type` refusal has none); `outcome` one of
+the refusal words (*Refusal words*), the tunnel's ends (`both_fin`,
+`guest_rst`, `outside_rst`, `guest_closed`, `outside_failed`,
+`bad_frame`, `policy_changed`, the name check's four), `shutdown`, `fault`,
+`closed` or `cap`, or `null` while the attempt is open, with its bytes and
+time so far. At most 4096 records are kept, at most 512 of them refused-only
+(never a granted tunnel). An attempt takes a place at its acceptance while
+one is free; with every place taken, a place goes to an attempt only once it
+is *granted*, a retained refused-only record giving way to it then (an
+attempt that arrives at a full store and is refused evicts nothing), and a
+refused-only attempt that ends while 512 are retained is the total's. At
+the bound granted tunnels thus take precedence over refused attempts; which
+attempts of a class are kept is not promised (SPEC.md, *Connection audit*):
+not the first accepted, nor the first ended. An attempt with no place, and
+one a granted tunnel displaces, counts once in the session's total (its
+`count`, the sums of its bytes and durations, and the earliest `at_ms`
+among them). A
+tunnel counts its bytes into its record as it forwards them, so an open
+tunnel's are known when the shutdown finalizes it, with `shutdown`. Only
+what a page answered is marked answered: a final version left for a later
+page (the page was full) is owed there, never lost between two.
+
+The pages drain: each answer holds the records not yet answered and the
+final versions of those answered while open, each line under the runner's
+256 KiB; `"dropped":[seq,…]` when records an earlier page answered were
+displaced since (the runner's copy drops them before it admits the page's
+rows, so a replacement has its place); `more` says another page
+has more. `shutdown` ends every attempt, and from then on every page
+carries `"total":{"count":n,"at_ms":n,"egress_bytes":n,"ingress_bytes":n,"duration_ms":n}`,
+final (a count of 0, and `at_ms` null, when nothing was omitted: the runner
+reads that as a whole total of nothing, and its route answers `null` for
+it). Until the recording is on,
+a `connections` question is answered `{"connections":[],"more":false}` and
+nothing is kept or allocated. A page is stdout's alone: never stderr, never
+`counters` (G-9). The runner turns the recording on before it spawns the
+guest, so no attempt precedes it.
 
 ## The capability front (`hostside-gateway-front`)
 
@@ -690,6 +740,7 @@ log (a seal's is the seal's failure, *Sealed guests*).
 <state_dir>/vms/<id>/work.ext4     its workspace disk (sparse); root's 0600 while it is stopped
 <state_dir>/vms/<id>/console.log   the guest's serial console, its last console_keep_bytes: guest content, root's 0600
 <state_dir>/vms/<id>/console.cut   there when the console was cut to its tail, at any boot since the guest's create: empty, root's 0600
+<state_dir>/vms/<id>/connections.json   the last session's connection records (HS-111), when it kept them: hostnames, so root's 0600, never logged; gone at the next boot and with the guest
 <state_dir>/kept/<id>/             a deleted guest's console.log and console.cut, and kept.json ({"at_ms","until_ms"}): root's 0700
 <state_dir>/jail/firecracker/<id>/root/   the jail while it runs (the jailer's own layout: <base>/<exec file's name>/<id>/root)
 ```
@@ -750,6 +801,34 @@ a running session's counts (one from before `counts`, a dropped connection,
 a refusal) makes the read `internal`: a session's caps are never answered as
 none when they were not read. `not_found` for an id with no guest (the
 broker answers a deleted sandbox's from its own row).
+
+**A guest's connection records** (HS-111; SPEC.md, *The audit*; ADR-0011)
+are served to the broker alone too (`GET /v1/vms/{id}/connections`):
+`{"session","connections":[…],"total","lost"}`. They are the last session's,
+as its end wrote them to `vms/<id>/connections.json` (root's 0600, made
+anew at every end of a session that kept records, however it ended: a stop,
+a delete, the deadline, a crash; never for one that ran off; removed at the
+next boot, and gone with the guest at a delete): the
+proxy's `connections` pages at its shutdown, merged into one copy of at most
+4096 records, each judged again as it is read (a hostname as the proxy
+normalises one, never an address or a raw invalid name; a port; one of the
+closed outcome words; whole nonnegative counts), a record answered open
+replaced by its final version, the displaced ones dropped. A row that is
+not the proxy's is dropped and the set marked `lost: true`; so is a page
+that does not come, a record still open at the end, a proxy that said it
+kept records and gave none, and an end taken up before the first attempt had
+written the file: a session that ran with the recording on is never answered
+a complete empty record unless its proxy said it made no connection. A
+session that ran off (`audit_connections` false or absent at its boot, or a
+proxy from before the records) answers `{"session":n,"connections":[],"total":null,"lost":false}`, and writes
+no file: `connections.json` is made only at the end of a session that kept
+records, however it ended.
+A running guest's are not read while it runs, as no other stopped-guest-only
+call is (`conflict`); a read changes nothing and logs nothing of them. The
+file's content is the record's and the route's alone: never the log, never
+a guest object, never `counters`. A runner's restart under a session ends it
+as `runner_restart` with its proxy gone: its file says `lost`, if the session
+kept records. `not_found` for an id with no guest.
 
 **What a delete keeps.** A delete with `?keep_until_ms=<unix ms>` in the
 future moves the guest's `console.log` and `console.cut` into
@@ -926,7 +1005,18 @@ a chroot that already exists):
 that has gone silent: a question that finds an earlier one given up (its
 time ran out, or its caller went) still unanswered, and nothing answered for
 **30 s** since that one was asked or since the last answer, whichever came
-later, is not asked. A proxy that answers, however slowly, is never killed
+later, is not asked. **Connection records** (HS-111): once `ready` has said
+the proxy keeps them (`"connections":true`; a proxy from before says
+nothing of it), a create or a start that asks `audit_connections` sends the
+policy once more with `"connections":true`, its `ok` awaited as a swap's is,
+before the jailer is spawned, so no attempt precedes the recording; a proxy
+that does not confirm that line is killed and the boot fails as one whose
+proxy's start failed (`boot_failed`). One that did not say it is never asked
+the field, and the session runs with no records (its guest object says so).
+At a shutdown (*Ending a guest*) the runner asks `connections` until a page
+says `more: false` (each within 5 s, 64 pages at most), then ends the
+proxy's stdin: the proxy exits at it, and the 5 s for its exit start after
+the last page. A proxy that answers, however slowly, is never killed
 for its silence; past **64** questions given up and unanswered, a network read's is
 refused instead (`internal`), the proxy left as it is, while a policy swap
 and a shutdown are always asked. An exited proxy is gone to every question.
@@ -1020,8 +1110,11 @@ fresh connection; its `ready` frame read first; `halting` awaited for
 on), then the process is awaited for `halt_grace_secs`; then SIGKILL (every
 signal the runner sends a guest or a proxy goes through the pidfd it opened
 at the fork, before anything could reap the child: never to a pid that was
-reaped and reused), awaited 5 s. Then, always: the proxy's last counters and `shutdown` (SIGKILL if it
-has not exited 5 s after), and the front's the same; `cgroup.kill` written to
+reaped and reused), awaited 5 s. Then, always: the proxy's last counters and `shutdown`, then (a
+session that kept connection records, HS-111) its `connections` pages until one says
+`more: false`, each within 5 s, written into `vms/<id>/connections.json`
+(*A guest's connection records*), then the proxy's stdin's end (SIGKILL if it
+has not exited 5 s after the last page), and the front's the same; `cgroup.kill` written to
 `proxies/<id>` and to `cap_fronts/<id>`, so that a child either side left
 behind dies with it, each waited 2 s for `populated 0`, and to `guests/<id>`
 if it still holds a process once the guest's own is gone (whatever the
@@ -1060,6 +1153,10 @@ start, each step safe to repeat: the session's own task at the deadline (H-7)
 or when the process ends, a `stop`, and `delete`. What the first attempt had
 already read of the proxy's last counters (at its shutdown) is lost with it:
 the end has no bytes, and says `counts_lost`, its names never read (HS-59).
+Its connection records are the other way round (HS-111): written to their
+file as the proxy's shutdown gave them, before the end is whole, so a first
+attempt that got that far leaves them whole for the second; one that did not
+leaves the session on with no file, which the second writes as lost.
 A first attempt that had written the session's end into the record and
 stopped after it (before the end was whole) leaves that end, which the
 second keeps. That end is the session's by its number (`meta.json`'s
@@ -1206,11 +1303,11 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 
 | call | body | does | answers |
 |---|---|---|---|
-| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>"` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image","connection_audit"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it); `connection_audit` is `true` (HS-111: this runner takes `audit_connections` and answers `GET /v1/vms/{id}/connections`; whether a boot's proxy keeps records is its guest object's alone; a runner from before has no such field) |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"cap_enabled":false`, `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>", `"audit_connections":false` (HS-111)` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
-| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
+| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","daemon_entrypoint","bundle","audit_connections"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change; a requested disk over `disk_mib_max` or a resulting disk over `disks_max_bytes` is `too_big`; aggregate disk bytes over `disks_max_bytes` is `limit` |
 | `POST /v1/vms/{id}/seal` | empty, or `{}` (any field is `bad_request`) | HS-88: under the guest's turn, marks a stopped guest whose process is gone `sealed` in its record, for good (*Sealed guests*) | the guest, with `"sealed": true` and its `disk_size_bytes`, `disk_used_bytes` and `image`, once the record with the mark is written; a record that cannot be written is `internal`, with nothing marked; sealing a sealed guest is the same answer and writes nothing; a guest running, `starting` or `stopping`, or one whose slot is kept for a survivor of SIGKILL, is `conflict`; `not_found` for an id with no guest (a runner from before HS-88 answers `not_found` for the path, whatever guest it holds) |
@@ -1219,6 +1316,7 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…}}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed | the guest; a stopped or capability-disabled guest is `conflict` |
 | `GET /v1/vms/{id}/console` | `?tail_bytes=N` | the guest's console: a running or stopped guest's, else a deleted guest's that the pool still keeps; its most recent `console_keep_bytes` at most, and at most the last N | 200, the bytes as they are (`application/octet-stream`), and the header `console-cut: true` or `false`: whether its start is left out (the file was cut to its tail, or N left it out). A guest with no console yet is 200 and empty; `not_found` for an id with neither a guest nor a kept console |
 | `GET /v1/vms/{id}/network` | | the guest's session's counts: a running guest's now (the proxy's `names`; the gateway's `counts` of its slot when it has capabilities), one whose end is under way once the end is done, else its `last_end.usage`'s (*The proxy's process*, *A guest's network counts*) | `{"live", "names", "caps"}`, and `"counts_lost": true` when the last session's were lost (a restart, a proxy that never gave its counters, an end taken up after the first had taken them, a `clear` never acknowledged); `internal` when a running guest's capability counts could not be read, or its end outlasted the wait; `not_found` for an id with no guest |
+| `GET /v1/vms/{id}/connections` | | HS-111: a **stopped** guest's last session's connection records, from `vms/<id>/connections.json` (*A guest's connection records*): taken under the guest's turn, so never during an end | `{"session","connections":[…],"total","lost"}`: `session` the runner's number of the session they are of; each record `{"at_ms","host","port","outcome","egress_bytes","ingress_bytes","duration_ms"}` as the proxy keeps it (*The proxy's process*, *Connection records*), at most 4096; `total` the sums over the attempts without a record (`{"count","at_ms","egress_bytes","ingress_bytes","duration_ms"}`), `null` when there are none or the session ran off; `lost: true` when the session kept records and they are not whole (never a complete empty record for one that made connections); a guest that runs, starts or stops is `conflict`; `not_found` for an id with no guest. One answer, under the broker's 16 MiB bound on a runner answer: at most about 1.8 MiB, with 4096 records of a 253-byte host and the largest counts (a runner test builds it) |
 | `DELETE /v1/vms/{id}` | `?keep_until_ms=<unix ms>` (optional) | ends it if it runs; removes its disk and record, and keeps its console until then (*What a delete keeps*). Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `conflict` while a slot is kept for a process that is still there (a survivor of SIGKILL, or of the `cgroup.kill` of an unfinished start) |
 | `POST /v1/vms/{id}/open` | `Connection: upgrade`, `Upgrade: hostside-agent` (else `bad_request`) | connects to the agent's port (`CONNECT 2500\n` on `v.sock`, `OK …\n`, a byte at a time), answers 101, then relays bytes both ways until either side closes, reading none | 101, then the agent's protocol (its `ready` frame is the broker's to read) |
 
@@ -1280,7 +1378,10 @@ done; `boot_ms`, `work` and `image` are its boot's: `image` the hash of the
 image file its jail linked (*The image*), `null` for a guest whose last boot
 came before the runner recorded images, or whose image could not be hashed.
 A sealed guest also has `"sealed": true` (left out when false, as
-`counts_lost` is).
+`counts_lost` is). A guest whose current (or last) session keeps connection
+records also has `"audit_connections": true` (HS-111; left out otherwise: a
+session that ran off, or one whose proxy from before kept none). The records
+themselves are never in the object (*A guest's connection records*).
 `last_end` is `null` until a first session ends, and stays from the session
 before while a new one runs. **Usage of a session**: `cpu_usec` as above;
 `duration_ms` from the runner's monotonic clock, the jailer's start to the
@@ -1308,6 +1409,7 @@ was never acknowledged, whose caps were never read.
 bytes, lines), and the broker's request id for a call that carries one
 (above). Never a name a guest asked for (a policy is logged as its
 count of names, and a session's end with its counts, never its `names`), a
+hostname, an outcome or a byte count of a connection record (HS-111), a
 byte relayed by `open`, a line of a body, or a line of the console or of the
 proxy's stderr.
 
@@ -1321,8 +1423,8 @@ and other guests' calls are not held by them. The task that watches a session
 session it watches. `open` on a guest that is not
 `running` is `conflict`; so are `stop` of a stopped guest and `start` of one
 that is not, or of one that is sealed. Every wait inside a turn has its own limit (`halt_ack_secs`,
-`halt_grace_secs`, 5 s for a SIGKILL to take, 5 s for the proxy's answers,
-`ready_timeout_secs`, 600 s for a copy), so a wedged agent cannot hold a
+`halt_grace_secs`, 5 s for a SIGKILL to take, 5 s for the proxy's answers and
+each of its `connections` pages at a shutdown, 64 of them, `ready_timeout_secs`, 600 s for a copy), so a wedged agent cannot hold a
 guest's turn past its deadline: the deadline's own end takes the turn as soon
 as the other call's wait has run out.
 

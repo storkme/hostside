@@ -137,6 +137,11 @@ pub struct App {
     /// The image each runner's health named at the sweep's last read of it (`runner_image`):
     /// absent until the first read, `None` for a runner that reports none.
     images: Mutex<HashMap<String, Option<String>>>,
+    /// Whether each runner's health said it keeps connection records (`connection_audit`,
+    /// HS-111) at the sweep's last read of it: absent until then, and false for a runner from
+    /// before the field. A create or a start sends `audit_connections` only to one that said
+    /// so (`runner_audit`).
+    audits: Mutex<HashMap<String, bool>>,
     /// The sweep's memory of each running session's network counts, by session id: the total
     /// it saw at its last look before an idle stop (`sweep::looks`, HS-140). In memory alone,
     /// pruned to the sessions the table has running.
@@ -173,6 +178,26 @@ pub fn random_hex(n: usize) -> String {
             .unwrap_or([0u8; 16]);
     }
     hex(&sha256(&raw))[..n].to_string()
+}
+
+/// What a session's end counts once its rows are committed: the metrics are not rolled
+/// back with a failed transaction, so they wait for its commit (`Ended::count`).
+#[derive(Default)]
+pub(crate) struct Ended {
+    client: String,
+    refused: Vec<(&'static str, i64)>,
+    cap_refused: Vec<(&'static str, i64)>,
+}
+
+impl Ended {
+    fn count(&self, metrics: &crate::metrics::Metrics) {
+        for (word, n) in &self.refused {
+            metrics.add("hostside_proxy_refusals_total", &[("client", self.client.as_str()), ("word", word)], *n);
+        }
+        for (word, n) in &self.cap_refused {
+            metrics.add("hostside_cap_refusals_total", &[("client", self.client.as_str()), ("word", word)], *n);
+        }
+    }
 }
 
 impl App {
@@ -385,6 +410,33 @@ impl App {
     /// The sweep's reading of a runner's health: its image, or none, replaces the last.
     pub(crate) fn set_runner_image(&self, runner: &str, image: Option<String>) {
         self.images.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), image);
+    }
+
+    /// Whether the runner's health said it keeps connection records (HS-111), at the sweep's
+    /// last read of it: false before the first read, and for a runner from before the field.
+    pub(crate) fn runner_audit(&self, runner: &str) -> bool {
+        self.audits.lock().unwrap_or_else(|e| e.into_inner()).get(runner).copied().unwrap_or(false)
+    }
+
+    /// The sweep's reading of a runner's health (`connection_audit`): an answer replaces it.
+    pub(crate) fn set_runner_audit(&self, runner: &str, audit: bool) {
+        self.audits.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), audit);
+    }
+
+    /// Whether the operator asked that a client's sessions keep their connection records
+    /// (HS-111): the client's setting alone, whatever runner they land on. The row remembers
+    /// it (`audit_asked`), and a session asked the setting that ran without it (a runner from
+    /// before, which is never sent the field) is recorded off and lost, never a complete
+    /// empty record.
+    pub(crate) fn asks_connections(&self, client: &str) -> bool {
+        self.cfg.clients.get(client).is_some_and(|c| c.audit_connections)
+    }
+
+    /// Whether a boot of this client's, on this runner, is *sent* the setting (HS-111): asked
+    /// ([`asks_connections`]), and the runner's health having said it keeps records (a runner
+    /// from before is never sent a field it would refuse).
+    pub(crate) fn audits_connections(&self, client: &str, runner: &str) -> bool {
+        self.asks_connections(client) && self.runner_audit(runner)
     }
 
     /// The sweep's last look at a session's network counts (HS-140): `total` is kept as the
@@ -636,15 +688,28 @@ impl App {
 
     /// `audit`, with the table's lock already held.
     pub(crate) fn audit_in(db: &Db, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
+        Self::audit_in_at(db, now_ms(), client, sandbox, kind, cmd, details);
+    }
+
+    /// `audit_in`, with the row's time given: a connection record's is its attempt's (HS-111).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn audit_in_at(db: &Db, at_ms: i64, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) {
+        if let Err(e) = Self::audit_row(db, at_ms, client, sandbox, kind, cmd, details) {
+            error!(kind, error = %e, "an audit row was not stored");
+        }
+    }
+
+    /// `audit_in_at` with its failure given back, for the rows a session's end writes with
+    /// its transition (HS-111): one transaction, so a row not stored leaves the end to retry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn audit_row(db: &Db, at_ms: i64, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) -> rusqlite::Result<()> {
         // The last bound: whatever a handler put in, a row is not larger
         // than `audit::DETAILS_MAX` (its strings are cut one by one first).
         let details = match details.to_string().len() {
             n if n > audit::DETAILS_MAX => json!({"details_truncated": true, "details_bytes": n}),
             _ => details,
         };
-        if let Err(e) = db.audit(now_ms(), client, sandbox, kind, cmd, &details) {
-            error!(kind, error = %e, "an audit row was not stored");
-        }
+        db.audit(at_ms, client, sandbox, kind, cmd, &details)
     }
 
     /// A command's end, once: its audit row's outcome filled in, and
@@ -887,20 +952,6 @@ impl App {
         warn!(client = %client, sandbox = %sandbox, profile = %profile, how, "a tainted sandbox is running off deny-all");
     }
 
-    /// An ended session's active CPU, into the client's ledger for today.
-    pub(crate) fn ledger(&self, db: &Db, row: &Row, cpu_ms: Option<i64>) {
-        match cpu_ms {
-            Some(ms) => {
-                if let Err(e) = db.add_usage(&row.client, &day(now()), ms) {
-                    error!(error = %e, "usage not recorded");
-                }
-            }
-            None => {
-                warn!(sandbox = %row.name, "an ended session without usage; not recorded")
-            }
-        }
-    }
-
     /// A session's end, ledgered once (the lock is held): its CPU into the
     /// ledger; its audit row, with its usage and the names its proxy granted
     /// and refused (ADR-0009); those refusals counted by word in
@@ -908,20 +959,34 @@ impl App {
     /// row's `network`, for its own client to read once the sandbox is gone
     /// or deleted (HS-59, ADR-0010). `cause` is the broker's word for the
     /// end (`end_reason`).
-    pub(crate) fn session_ended(&self, db: &Db, row: &Row, sid: &str, cause: &'static str, guest: Option<&runner::Guest>) {
+    /// A session's end as the audit keeps it (HS-59, HS-111): the usage ledgered, the
+    /// network counts kept on the row, the `session` row, and, for a session that kept its
+    /// connection records, one `connection` row per record at the attempt's time and a
+    /// `connection_total` row when attempts were left without one. The session's row says
+    /// `connections: "on"` or `"off"` (the setting the session ran with, as its guest object
+    /// reports it), `connections_lost: true` when the records are not whole (the runner's
+    /// answer said so, a record was not the proxy's, the answer never came, or the counts
+    /// themselves were lost) and `connections_capped: true` when attempts were omitted; each
+    /// left out when false. A failure is given back, so the caller's transaction is not
+    /// committed: the end is retried, never recorded half. The metrics to count are given
+    /// back to be counted once it is.
+    pub(crate) fn session_ended(
+        &self,
+        db: &Db,
+        row: &Row,
+        sid: &str,
+        cause: &'static str,
+        guest: Option<&runner::Guest>,
+        connections: Option<&runner::Connections>,
+    ) -> rusqlite::Result<Ended> {
         let end = guest.and_then(|g| g.last_end.as_ref());
         let usage = end.and_then(|e| e.usage.as_ref());
-        self.ledger(db, row, usage.map(|u| u.cpu_usec / 1000));
+        match usage.map(|u| u.cpu_usec / 1000) {
+            Some(ms) => db.add_usage(&row.client, &day(now()), ms)?,
+            None => warn!(sandbox = %row.name, "an ended session without usage; not recorded"),
+        }
         let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
-        for (word, n) in refused {
-            let n = i64::try_from(n).unwrap_or(i64::MAX);
-            self.metrics.add("hostside_proxy_refusals_total", &[("client", row.client.as_str()), ("word", word)], n);
-        }
         let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
-        for (word, n) in cap_refused {
-            let n = i64::try_from(n).unwrap_or(i64::MAX);
-            self.metrics.add("hostside_cap_refusals_total", &[("client", row.client.as_str()), ("word", word)], n);
-        }
         // Each list within its own bound, so the row's last bound (`audit_in`) never has to
         // replace the session, its end and its usage because a guest asked for long names.
         let names = audit::fit(names, audit::NAMES_BYTES_MAX);
@@ -940,7 +1005,8 @@ impl App {
             "runner_reason": end.map(|e| e.reason.as_str()),
             "usage": Self::usage_json(&usage.cloned()),
         });
-        if usage.is_none_or(|u| u.counts_lost) {
+        let counts_lost = usage.is_none_or(|u| u.counts_lost);
+        if counts_lost {
             // Counts that were not all read, or none at all (an end without usage): none of
             // them, so the record never says the session asked for nothing (HS-59).
             details["counts_lost"] = json!(true);
@@ -950,7 +1016,46 @@ impl App {
                 details["caps"] = caps;
             }
         }
-        Self::audit_in(db, &row.client, Some(&row.name), audit::kind::SESSION, None, details);
+        // HS-111: the setting the session ran with, as the runner's guest object reports it
+        // (never the config as it stands now). A boot that was asked the setting and ran
+        // without it (a proxy from before, under a runner that then starts the session off)
+        // is off and lost: asked for, not honored, never read as a complete empty record.
+        let on = guest.is_some_and(|g| g.audit_connections);
+        details["connections"] = json!(if on { "on" } else { "off" });
+        let mut records = None;
+        if on {
+            let r = match connections {
+                Some(c) => audit::connections(c, sid),
+                None => {
+                    warn!(sandbox = %row.name, "a session's connection records could not be read: its session row says lost");
+                    audit::Records { rows: Vec::new(), total: None, lost: true, capped: false }
+                }
+            };
+            // Lost with the counts, too: the same runner restart under the guest loses both.
+            if r.lost || counts_lost {
+                details["connections_lost"] = json!(true);
+            }
+            if r.capped {
+                details["connections_capped"] = json!(true);
+            }
+            records = Some(r);
+        } else if row.audit_asked {
+            warn!(sandbox = %row.name, "a session asked the connection setting ran without it: its session row says off and lost");
+            details["connections_lost"] = json!(true);
+        }
+        Self::audit_row(db, now_ms(), &row.client, Some(&row.name), audit::kind::SESSION, None, details)?;
+        if let Some(r) = records {
+            for (at, m) in r.rows {
+                Self::audit_row(db, at, &row.client, Some(&row.name), audit::kind::CONNECTION, None, Value::Object(m))?;
+            }
+            // The total's row only when attempts were omitted: at the earliest start among them.
+            if let Some((at, m)) = r.total.filter(|(_, m)| m["count"].as_i64() > Some(0)) {
+                Self::audit_row(db, at, &row.client, Some(&row.name), audit::kind::CONNECTION_TOTAL, None, Value::Object(m))?;
+            }
+        }
+        let refused = refused.into_iter().map(|(w, n)| (w, i64::try_from(n).unwrap_or(i64::MAX))).collect();
+        let cap_refused = cap_refused.into_iter().map(|(w, n)| (w, i64::try_from(n).unwrap_or(i64::MAX))).collect();
+        Ok(Ended { client: row.client.clone(), refused, cap_refused })
     }
 
     /// A session's usage as `/v1`'s stop answer has it.
@@ -1008,55 +1113,113 @@ impl App {
     /// workspace's size and expiry recorded, its running commands lost, and
     /// the end counted under `cause` (`end_reason`). Returns whether this
     /// call made the transition.
-    pub(crate) fn stopped(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str) -> bool {
-        self.stopped_held(row, sid, guest, cause, false)
+    pub(crate) fn stopped(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
+        self.stopped_held(row, sid, guest, cause, false, connections)
     }
 
     /// `stopped`, the row's hold set in the write that records the stop when `hold`.
-    pub(crate) fn stopped_held(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, hold: bool) -> bool {
+    /// `connections` is what `connections_of` read of the guest's records (HS-111): `None`
+    /// for a session that kept none, and for one whose records could not be read, which
+    /// `session_ended` then records as lost.
+    ///
+    /// `Ok(true)`: this call made the transition, end and rows together. `Ok(false)`: the row
+    /// no longer ran the session (another path recorded its end, or it changed meanwhile);
+    /// nothing was written. `Err`: the transaction failed and is rolled back whole (HS-111:
+    /// never half an end), so the row runs on and the end is retried; a caller that would
+    /// let the guest or its records go after a stop (a delete, a start) must not take the
+    /// `Err` for a stop that succeeded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stopped_held(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, hold: bool, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
         let db = self.db();
         let t = now_ms();
         let end = guest.and_then(|g| g.last_end.as_ref());
         // The commands the stop ends: `lost`, each counted once below.
         let lost = db.running_of_session(row.id, sid).unwrap_or_default();
-        match db.mark_stopped(row.id, sid, t, hold) {
-            Ok(true) => {
-                for id in &lost {
-                    self.command_ended(&db, id);
+        // One transaction (HS-111): the transition, the session's rows and the ledger
+        // together, so a row not stored leaves the row running, and the end is retried (the
+        // transaction is rolled back as it is dropped).
+        let done: rusqlite::Result<Option<Ended>> = (move || {
+            let tx = db.conn.unchecked_transaction()?;
+            match db.mark_stopped(row.id, sid, t, hold)? {
+                true => {
+                    for id in &lost {
+                        self.command_ended(&db, id);
+                    }
+                    let ended = self.session_ended(&db, row, sid, cause, guest, connections)?;
+                    let (size, expires) = match (row.persistent, end) {
+                        (true, Some(e)) => (
+                            guest.map(|g| g.disk_used_bytes),
+                            // `snapshot_expiry_ms` 0 (the default since time
+                            // expiry became opt-in; a config's max could make
+                            // one under the clamp too) means no expiry: clear
+                            // whatever stands, stale from an older binary
+                            // included.
+                            match row.snapshot_expiry_ms {
+                                Some(ms) if ms > 0 => Some(e.at_ms.saturating_add(ms)),
+                                _ => None,
+                            },
+                        ),
+                        // Not a persistent stop we can recompute: leave what
+                        // stands.
+                        _ => (None, row.snapshot_expires),
+                    };
+                    db.conn.execute(
+                        "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size),
+                         snapshot_expires = ?2 WHERE id = ?3",
+                        params![size, expires, row.id],
+                    )?;
+                    tx.commit()?;
+                    Ok(Some(ended))
                 }
-                self.session_ended(&db, row, sid, cause, guest);
-                let (size, expires) = match (row.persistent, end) {
-                    (true, Some(e)) => (
-                        guest.map(|g| g.disk_used_bytes),
-                        // `snapshot_expiry_ms` 0 (the default since time
-                        // expiry became opt-in; a config's max could make
-                        // one under the clamp too) means no expiry: clear
-                        // whatever stands, stale from an older binary
-                        // included.
-                        match row.snapshot_expiry_ms {
-                            Some(ms) if ms > 0 => Some(e.at_ms.saturating_add(ms)),
-                            _ => None,
-                        },
-                    ),
-                    // Not a persistent stop we can recompute: leave what
-                    // stands.
-                    _ => (None, row.snapshot_expires),
-                };
-                let _ = db.conn.execute(
-                    "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size),
-                     snapshot_expires = ?2 WHERE id = ?3",
-                    params![size, expires, row.id],
-                );
-                drop(db);
+                false => Ok(None),
+            }
+        })();
+        match done {
+            Ok(Some(ended)) => {
+                ended.count(&self.metrics);
                 self.cmd_ended.notify_waiters();
                 self.count_end(cause, guest, Some(&row.name), None);
                 self.room_freed_by(&row.client, row.runner.as_deref(), None);
-                true
+                Ok(true)
             }
-            Ok(false) => false,
+            Ok(None) => Ok(false),
             Err(e) => {
-                error!(error = %e, "mark stopped");
-                false
+                error!(error = %e, "a session's end was not recorded: the row runs on, and the end is retried");
+                Err(e)
+            }
+        }
+    }
+
+    /// A stray guest's end (HS-111; SPEC.md, *Sweep*): a guest the runner ran that the table
+    /// did not count as running, so there is no transition to make and no row state changes
+    /// (the row is `stopped`, `failed` or `gone` as it was, as ever for a stray). The session's
+    /// row, its connection rows and the ledger are one transaction, as any end's are, and
+    /// inside it nothing is written when the audit already holds this session's end
+    /// (`Db::session_end_recorded`): a retry after a failure, or a delete that did not go
+    /// through, never writes or ledgers twice. `Ok(true)`: written now, and counted with it.
+    /// `Ok(false)`: already there; nothing written, nothing counted. `Err`: nothing written
+    /// (rolled back whole); the guest and the row are left as they are for the next pass.
+    pub(crate) fn stray_ended(&self, row: &Row, sid: &str, guest: &runner::Guest, cause: &'static str, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
+        let db = self.db();
+        let done: rusqlite::Result<Option<Ended>> = (move || {
+            let tx = db.conn.unchecked_transaction()?;
+            if db.session_end_recorded(&row.name, sid)? {
+                return Ok(None);
+            }
+            let ended = self.session_ended(&db, row, sid, cause, Some(guest), connections)?;
+            tx.commit()?;
+            Ok(Some(ended))
+        })();
+        match done {
+            Ok(Some(ended)) => {
+                ended.count(&self.metrics);
+                self.count_end(cause, Some(guest), Some(&row.name), None);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => {
+                error!(sandbox = %row.name, error = %e, "a stray guest's end was not recorded; the row is left as it is (an abandoned guest is tried again)");
+                Err(e)
             }
         }
     }
@@ -1112,9 +1275,41 @@ impl App {
         };
         let sid = row.session_id.clone().unwrap_or_default();
         let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
-        self.stopped_held(row, &sid, Some(&guest), cause, hold);
+        // HS-111: the records of a session that kept them, read while the guest is stopped
+        // and before the row is stopped, which writes their rows exactly once with the end.
+        let connections = self.connections_of(row, runner, &guest).await;
+        // The end's transaction failed: the row runs on and the end is retried (the sweep's,
+        // or a stop asked again), so this is not answered as a stop that succeeded, which a
+        // delete or a start would follow by letting the guest and its records go (HS-111).
+        // `Ok(false)`: the row no longer ran the session, its end recorded by another path.
+        self.stopped_held(row, &sid, Some(&guest), cause, hold, connections.as_ref()).map_err(|_| BrokerError::internal())?;
         let usage = Self::usage_json(&guest.last_end.as_ref().and_then(|e| e.usage.clone()));
         Ok((usage, reason, guest))
+    }
+
+    /// A stopped guest's connection records (HS-111), when its session kept them: read from
+    /// the runner through `runner` (the one that has the guest, which a row seen by the sweep
+    /// may name otherwise than its own). `None` for a session that kept none, and when the
+    /// runner did not answer: the end goes on, and the session's total row says `lost`. The
+    /// guest is read stopped, so the runner's route answers; an answer that does not read is
+    /// the same as none.
+    pub(crate) async fn connections_of(&self, row: &Row, runner: &runner::Runner, guest: &runner::Guest) -> Option<runner::Connections> {
+        if !guest.audit_connections {
+            return None;
+        }
+        let id = &guest.id;
+        match runner.connections(id).await {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // The runner's code and message are its own strings (a taken runner could write
+                // anything, a hostname included), so the log has the shape of the failure alone:
+                // the HTTP status, and a category that is the broker's own word (SPEC.md,
+                // *Connection audit*: no arbitrary runner-provided string is logged).
+                let (category, status) = e.shape();
+                warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "a stopped guest's connection records were not read; the session's row says lost");
+                None
+            }
+        }
     }
 
     /// A runner call on a row's guest that failed, by the table in
@@ -2010,6 +2205,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         wait_join_gate: Default::default(),
         env_locks: Default::default(),
         images: Default::default(),
+        audits: Default::default(),
         counts_seen: Default::default(),
         #[cfg(feature = "test-hooks")]
         env_reclaim_gate: Default::default(),
@@ -2197,7 +2393,7 @@ mod tests {
             disk_size_bytes: 1, disk_used_bytes: 1, started_ms: None, deadline_ms: None,
             boot_ms: None, work: None,
             last_end: Some(super::runner::LastEnd { reason: "deadline".into(), at_ms: 0, usage: None }),
-            image: None, sealed: false,
+            image: None, sealed: false, audit_connections: false,
         };
         assert_eq!(super::App::end_reason(super::end::HALT, Some(&guest)), super::end::TIMEOUT);
 

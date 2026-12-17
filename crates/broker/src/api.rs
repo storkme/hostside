@@ -1039,6 +1039,10 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             &plan.grants,
             cap_enabled,
             revoked,
+            // HS-111: the operator's ask for this session's boot (the client's setting alone),
+            // remembered apart from whether the field can be sent to this runner, as the guest
+            // options below say it.
+            app.asks_connections(&ctx.client),
         )?;
         if !plan.scopes.is_empty() || !plan.limits.is_empty() {
             db.set_grants_scoped(id, &plan.grants, &plan.scopes, &plan.limits)?;
@@ -1087,6 +1091,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             p
         }),
         grants: cap_enabled.then(|| a.resolve_grants_json_with(&plan.grants, &plan.scopes, &plan.limits)),
+        // HS-111: the client's setting, to a runner whose health said it keeps records.
+        audit_connections: app.audits_connections(&ctx.client, &runner.name),
     };
     let made = meta
         .timings
@@ -2994,16 +3000,24 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let cap_enabled = if already_running { row.cap_enabled } else { a.has_caps() };
     // A new session's lifetime runs from here, on the broker's clock.
     let started_ms = if already_running { row.started_ms } else { Some(now_ms()) };
+    // HS-111: a boot's ask is the session's own; a resume of a running guest boots nothing.
+    // The operator's ask is the row's own to remember before the boot, whether or not this
+    // runner can be sent the field (a runner from before is not, and the session is then off
+    // and lost at its end, never a complete empty record).
+    let mut audit_asked = row.audit_asked;
     let sid = if already_running {
         None
     } else {
         let s = format!("s-{}", app.db().next_id()?);
+        audit_asked = app.asks_connections(&row.client);
         // F-17 & F-6: record the pending session id and boot-time cap_enabled before
         // runner.start, so a timed-out boot that leaves a running guest is stopped under
-        // the new sid matching the capability service's audit principal.
+        // the new sid matching the capability service's audit principal. HS-111: the ask is
+        // written with them, so that guest ends, when the sweep stops it, under the setting
+        // its boot was asked, never the earlier session's.
         app.db().conn.execute(
-            "UPDATE sandboxes SET session_id = ?1, cap_enabled = ?2 WHERE id = ?3",
-            params![&s, cap_enabled, row.id],
+            "UPDATE sandboxes SET session_id = ?1, cap_enabled = ?2, audit_asked = ?4 WHERE id = ?3",
+            params![&s, cap_enabled, row.id, audit_asked],
         )?;
         Some(s)
     };
@@ -3076,6 +3090,8 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                 p
             }),
             grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes, &limits)),
+            // The field goes only to a runner whose health said it keeps records.
+            audit_connections: audit_asked && app.runner_audit(&runner.name),
         };
         let booted = meta
             .timings
@@ -3110,8 +3126,8 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         let mut db = app.db();
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
-             net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10 WHERE id = ?9",
-            params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own)],
+             net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11 WHERE id = ?9",
+            params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked],
         )?;
         db.set_grants_scoped(row.id, &active_grants, &scopes, &limits)?;
         // The claim ends in the same guard that makes the row `running`: the cap never counts
@@ -4259,6 +4275,7 @@ mod tests {
             protected: false,
             environment: None,
             environment_build: None,
+            audit_asked: false,
             allow: None,
         }
     }

@@ -99,6 +99,8 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 CREATE INDEX IF NOT EXISTS audit_cmd ON audit(cmd);
+-- A session's end, looked for by a sweep that may write it (HS-111): by sandbox and kind.
+CREATE INDEX IF NOT EXISTS audit_sandbox_kind ON audit(sandbox, kind);
 -- A client's environments (SPEC.md, *Environments*, HS-88): a named, sealed
 -- disk on a runner, the defaults a create from it takes, and the record of
 -- the sandbox it was made from. `build` comes from meta's `build_counter`,
@@ -163,6 +165,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "protected", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "environment", "TEXT"),
     ("sandboxes", "environment_build", "INTEGER"),
+    ("sandboxes", "audit_asked", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "grant_limits", "TEXT"),
     // A sandbox's own host names (HS-157): a JSON array, NULL for none.
     ("sandboxes", "names", "TEXT"),
@@ -240,6 +243,11 @@ pub struct Row {
     /// after the environment is replaced or deleted.
     pub environment: Option<String>,
     pub environment_build: Option<i64>,
+    /// HS-111: whether the current session's boot was asked `audit_connections` (the client's
+    /// setting, to a runner whose health said it keeps records). The session's end compares it
+    /// with what the guest object reports: asked and not kept is a session the setting could
+    /// not be honored for, recorded off and lost.
+    pub audit_asked: bool,
     /// The `per_minute` and `concurrent` this sandbox's own request gave its grants (JSON object,
     /// capability to `{per_minute?, concurrent?}`); a grant not in it has the client's (HS-159).
     pub grant_limits: Option<String>,
@@ -301,7 +309,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names";
+                    environment, environment_build, grant_limits, names, audit_asked";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -345,6 +353,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         environment_build: r.get(37)?,
         grant_limits: r.get(38)?,
         allow: r.get(39)?,
+        audit_asked: r.get(40)?,
     })
 }
 
@@ -759,6 +768,7 @@ impl Db {
         grants: &[String],
         cap_enabled: bool,
         revoked: bool,
+        audit_asked: bool,
     ) -> rusqlite::Result<(i64, String)> {
         let grants_json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
         // A create with no env stores NULL (`Row::env_map` reads it as empty): a row that holds
@@ -766,10 +776,10 @@ impl Db {
         let env: Option<&str> = (env != "{}").then_some(env);
         self.conn.execute(
             "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
-                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names, audit_asked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![client, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
-                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow],
+                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow, audit_asked],
         )?;
         let id = self.conn.last_insert_rowid();
         let name = format!("sw-{client}-{id}");
@@ -1391,6 +1401,17 @@ impl Db {
         Ok(())
     }
 
+    /// Whether the audit holds the `session` row of a session's end (HS-111): the row written
+    /// under the sandbox's name with this session id. A stray's end makes no transition a
+    /// retry could be told by, so it is written only where this says it is not there yet.
+    pub fn session_end_recorded(&self, sandbox: &str, sid: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit WHERE sandbox = ?1 AND kind = 'session' AND json_extract(details, '$.session') = ?2)",
+            params![sandbox, sid],
+            |r| r.get(0),
+        )
+    }
+
     /// A command's row, its end merged into its details.
     pub fn audit_end(&self, cmd: &str, end: &serde_json::Map<String, Value>) -> rusqlite::Result<()> {
         let row: Option<(i64, String)> = self
@@ -1591,7 +1612,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// A build sandbox as a `PUT` finds one: kept and stopped.
     fn stopped_sandbox(db: &Db, n: i64) -> i64 {
         let id = db
-            .insert_starting("assistant", None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false)
+            .insert_starting("assistant", None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
             .unwrap()
             .0;
         db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![id]).unwrap();
@@ -1706,6 +1727,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             &[],
             false,
             false,
+            false,
         )
         .unwrap();
         db.conn.execute("UPDATE sandboxes SET status = 'running', session_id = 's-3' WHERE id = 1", []).unwrap();
@@ -1764,7 +1786,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(!db.wal_owed.load(Relaxed), "a fresh open truncates");
         let tag = db.tag();
         let (id, _) = db
-            .insert_starting("bot", None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false)
+            .insert_starting("bot", None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false, false)
             .unwrap();
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
@@ -1805,7 +1827,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let now = crate::now();
         let seven = |client: &str, persistent: bool| {
             let (_, name) = db
-                .insert_starting(client, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+                .insert_starting(client, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
                 .unwrap();
             db.conn
                 .execute(
@@ -1819,7 +1841,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let implicit = seven("assistant", true);
         let asked = seven("bot", true);
         let (_, plain) = db
-            .insert_starting("assistant", None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false)
+            .insert_starting("assistant", None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
             .unwrap();
         // An explicit ask under the old clamp: three days, kept.
         db.conn

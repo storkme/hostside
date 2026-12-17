@@ -22,6 +22,7 @@
 
 mod name;
 mod proxy;
+mod record;
 mod refusal;
 mod socks;
 mod tls;
@@ -33,5 +34,6 @@ mod tests;
 // capability gateway; the runner and this crate's users find it here as before.
 pub use hostside_addr::{AddressReason, Prefix, interface_prefixes, judge, judge_lookup};
 pub use proxy::{CAP, Counters, NAMES_MAX, NameCounters, OTHERS, Policy, Proxy, Rules};
+pub use record::Page;
 pub use refusal::{REFUSAL_WORDS, Refusal};
 pub use tls::TlsNameCheck;

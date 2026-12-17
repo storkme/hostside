@@ -973,6 +973,63 @@ async fn shutdown_closes_every_tunnel_and_stops_listening() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// HS-111: a granted tunnel's record carries its name, port, outcome and bytes each way; one
+/// still open is answered with its bytes so far, and the shutdown finalizes it with them and
+/// `shutdown`, as it does a handshake in flight (nothing asked, `shutdown`). The log has no
+/// name, as ever.
+#[tokio::test]
+async fn a_granted_tunnel_s_record_has_its_bytes_and_the_shutdown_finalizes_an_open_one() {
+    let mut h = Harness::echo(vec![]).await;
+    h.proxy.record_connections();
+    let port = h.server.port;
+    // A: a whole tunnel.
+    let mut a = granted(&h, "echo.com").await;
+    send_frame(&mut a, 0x00, b"over the bridge\n").await;
+    assert_eq!(recv_frame(&mut a).await, Some((0x00, b"over the bridge\n".to_vec())));
+    send_frame(&mut a, 0x01, b"").await;
+    assert_eq!(recv_frame(&mut a).await, Some((0x01, Vec::new())));
+    assert!(closed(&mut a).await);
+    until(|| h.proxy.counters().egress_bytes == 16).await;
+    // B: left open with bytes each way.
+    let mut b = granted(&h, "echo.com").await;
+    send_frame(&mut b, 0x00, b"hello").await;
+    assert_eq!(recv_frame(&mut b).await, Some((0x00, b"hello".to_vec())));
+    // C: a greeting and nothing more.
+    let mut c = connect(&h.path).await;
+    assert_eq!(greet(&mut c).await, [5, 0]);
+    let page = h.proxy.connections();
+    assert_eq!(page.connections.len(), 3, "{:?}", page.connections);
+    assert_eq!(page.connections[0]["outcome"], "both_fin");
+    assert_eq!(page.connections[0]["host"], "echo.com");
+    assert_eq!(page.connections[0]["port"], port);
+    assert_eq!(page.connections[0]["egress_bytes"], 16);
+    assert_eq!(page.connections[0]["ingress_bytes"], 16);
+    assert_eq!(page.connections[1]["outcome"], serde_json::Value::Null, "open");
+    assert_eq!(page.connections[1]["egress_bytes"], 5);
+    assert_eq!(page.connections[1]["ingress_bytes"], 5);
+    assert_eq!(page.connections[2]["outcome"], serde_json::Value::Null);
+    assert_eq!(page.connections[2]["host"], serde_json::Value::Null);
+    assert!(page.total.is_none());
+    assert!(!page.more);
+    // The shutdown: every open attempt is finalized with what it had.
+    tokio::time::timeout(Duration::from_secs(5), h.proxy.stop()).await.expect("stop returns");
+    let page = h.proxy.connections();
+    assert_eq!(page.connections.len(), 2, "the final versions of B and C: {:?}", page.connections);
+    assert_eq!(page.connections[0]["seq"], 2);
+    assert_eq!(page.connections[0]["outcome"], "shutdown");
+    assert_eq!(page.connections[0]["egress_bytes"], 5);
+    assert_eq!(page.connections[0]["ingress_bytes"], 5);
+    assert_eq!(page.connections[1]["outcome"], "shutdown");
+    assert_eq!(page.connections[1]["host"], serde_json::Value::Null);
+    assert_eq!(page.connections[1]["port"], serde_json::Value::Null);
+    assert_eq!(page.total.as_ref().unwrap()["count"], 0);
+    assert!(!page.more);
+    let Harness { proxy, server, path, .. } = h;
+    drop(proxy);
+    server.task.abort();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// A listener made by someone else (the runner's fd 3): served, and the
 /// socket file left alone at `shutdown`.
 #[tokio::test]

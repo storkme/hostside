@@ -4,7 +4,10 @@
 //! refused before it could reach anything: what is tried here is the
 //! control protocol, the refusals, the counters, the exits. A granted
 //! tunnel through the binary needs a real name and the network, and is
-//! left to the proof (docs/runner.md, *Proving it*).
+//! left to the proof (docs/runner.md, *Proving it*). The connection records
+//! (HS-111) are tried here for refusals, the only attempts the binary can
+//! be given here; a granted tunnel's bytes are the library's tests'
+//! (`src/tests.rs`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -163,7 +166,7 @@ fn the_control_channel_and_the_refusals() {
     let dir = temp_dir("control");
     let mut proxy = spawn(&dir.join("v.sock_1080"), true, &["--own", "10.0.0.0/8"]);
     proxy.send(POLICY);
-    proxy.expect(serde_json::json!({"ready": true}));
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
     proxy.send(r#"{"op":"counters"}"#);
     proxy.expect(serde_json::json!({"counters": {"tunnels_open": 0, "granted": 0, "refused": {}, "egress_bytes": 0, "ingress_bytes": 0, "names": {}}}));
 
@@ -208,14 +211,16 @@ fn the_control_channel_and_the_refusals() {
         "{counters}"
     );
 
-    // The shutdown: the last counters, then exit 0.
+    // The shutdown: the last counters, then exit 0: the recording was never turned on, so
+    // there are no `connections` pages to drain, and a runner from before HS-111, which waits
+    // for the exit after the answer, gets it at once.
     proxy.send(r#"{"op":"shutdown"}"#);
     let last = proxy.json(Duration::from_secs(10));
     assert_eq!(last["counters"]["tunnels_open"], 8);
     assert_eq!(last["counters"]["names"], counters["names"], "the last counters carry the names");
     assert!(proxy.line(Duration::from_secs(5)).is_none(), "stdout's end");
     let (code, stderr) = proxy.finish(Duration::from_secs(5));
-    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(code, 0, "exited after its answer, stdin still open: {stderr}");
     words_only(&stderr);
     assert!(!stderr.contains("example") && !stderr.contains("other.com"), "never a name on stderr (G-9): {stderr}");
     assert!(stderr.contains("ready\n") && stderr.contains("refused word=\"not_allowed\"\n") && stderr.ends_with("shutdown\n"), "{stderr}");
@@ -231,7 +236,7 @@ fn stdins_end_is_a_shutdown() {
     let dir = temp_dir("eof");
     let mut proxy = spawn(&dir.join("v.sock_1080"), true, &[]);
     proxy.send(POLICY);
-    proxy.expect(serde_json::json!({"ready": true}));
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
     proxy.stdin = None;
     assert!(proxy.line(Duration::from_secs(5)).is_none(), "nothing more on stdout");
     let (code, stderr) = proxy.finish(Duration::from_secs(5));
@@ -270,7 +275,7 @@ fn a_line_that_does_not_parse_ends_the_proxy() {
     assert_eq!(code, 2);
     let mut proxy = spawn(&dir.join("e.sock"), true, &[]);
     proxy.send(r#"{"names":["example.com"],"ports":[443],"any_name":false}"#);
-    proxy.expect(serde_json::json!({"ready": true}));
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
     proxy.send(r#"{"op":"policy","names":["example.com"],"ports":[443],"any_name":false,"extra":1}"#);
     let (code, _) = proxy.finish(Duration::from_secs(5));
     assert_eq!(code, 2, "a field the proxy does not know");
@@ -278,7 +283,7 @@ fn a_line_that_does_not_parse_ends_the_proxy() {
     // A star that is not a `*.suffix` entry: exit 2.
     let mut proxy = spawn(&dir.join("h.sock"), true, &[]);
     proxy.send(r#"{"names":["example.com"],"ports":[443],"any_name":false}"#);
-    proxy.expect(serde_json::json!({"ready": true}));
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
     proxy.send(r#"{"op":"policy","names":["*"],"ports":[443],"any_name":false}"#);
     assert_eq!(proxy.finish(Duration::from_secs(5)).0, 2);
     let mut proxy = spawn(&dir.join("i.sock"), true, &[]);
@@ -288,12 +293,12 @@ fn a_line_that_does_not_parse_ends_the_proxy() {
     // An unknown operation, and a line over the cap, once serving.
     let mut proxy = spawn(&dir.join("f.sock"), true, &[]);
     proxy.send(r#"{"names":["example.com"],"ports":[443],"any_name":false}"#);
-    proxy.expect(serde_json::json!({"ready": true}));
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
     proxy.send(r#"{"op":"explode"}"#);
     assert_eq!(proxy.finish(Duration::from_secs(5)).0, 2);
     let mut proxy = spawn(&dir.join("g.sock"), true, &[]);
     proxy.send(POLICY);
-    proxy.expect(serde_json::json!({"ready": true}));
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
     let long = format!(r#"{{"op":"policy","names":["{}"],"ports":[443],"any_name":false}}"#, "a".repeat(300 * 1024));
     proxy.send(&long);
     assert_eq!(proxy.finish(Duration::from_secs(5)).0, 2);
@@ -335,8 +340,9 @@ fn what_keeps_it_from_starting() {
     for (n, mode) in ["off", "log", "enforce"].into_iter().enumerate() {
         let mut proxy = spawn(&dir.join(format!("ok{n}.sock")), true, &["--tls-name-check", mode, "--own", "10.0.0.0/8"]);
         proxy.send(POLICY);
-        proxy.expect(serde_json::json!({"ready": true}));
+        proxy.expect(serde_json::json!({"ready": true, "connections": true}));
         proxy.send(r#"{"op":"shutdown"}"#);
+        proxy.json(Duration::from_secs(5));
         assert_eq!(proxy.finish(Duration::from_secs(5)).0, 0, "{mode}");
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -390,7 +396,7 @@ fn a_runner_not_reading_stdout_stops_no_tunnel() {
     let dir = temp_dir("full-stdout");
     let mut proxy = spawn(&dir.join("v.sock_1080"), true, &[]);
     proxy.send(POLICY);
-    proxy.expect(serde_json::json!({ "ready": true }));
+    proxy.expect(serde_json::json!({ "ready": true, "connections": true }));
     // More replies than the stdout pipe holds (64 KiB, at about 90 bytes a
     // reply): the proxy's loop ends up inside its write, and stops reading
     // stdin — which holds what the test wrote (some 18 KiB of `counters`).
@@ -408,7 +414,7 @@ fn a_runner_not_reading_stdout_stops_no_tunnel() {
         let line = proxy.line(Duration::from_secs(10)).expect("a reply");
         assert!(line.starts_with(r#"{"counters""#), "{line}");
     }
-    // Then the usual end.
+    // Then the usual end: exit 0 after the shutdown's answer, stdin or not.
     proxy.send(r#"{"op":"shutdown"}"#);
     let last = proxy.json(Duration::from_secs(10));
     assert_eq!(last["counters"]["tunnels_open"], 2);
@@ -416,5 +422,134 @@ fn a_runner_not_reading_stdout_stops_no_tunnel() {
     let (code, stderr) = proxy.finish(Duration::from_secs(5));
     assert_eq!(code, 0, "{stderr}");
     words_only(&stderr);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `shutdown` with the recording never turned on: the proxy exits 0 right after its last
+/// counters, with its stdin still open (a runner from before HS-111 waits for that exit and
+/// kills a proxy that lingers), and answers no `connections` question after it.
+#[test]
+fn a_proxy_never_told_to_record_exits_after_its_shutdown_answer() {
+    let dir = temp_dir("shutdown-exit");
+    let mut proxy = spawn(&dir.join("v.sock_1080"), true, &[]);
+    proxy.send(POLICY);
+    proxy.expect(serde_json::json!({ "ready": true, "connections": true }));
+    let path = dir.join("v.sock_1080");
+    assert_eq!(ask(&path, "other.com", 443), 0x02);
+    proxy.send(r#"{"op":"shutdown"}"#);
+    let last = proxy.json(Duration::from_secs(5));
+    assert_eq!(last["counters"]["tunnels_open"], 1);
+    // Still holding stdin: the exit is the proxy's own doing, not stdin's end.
+    assert!(proxy.stdin.is_some());
+    assert!(proxy.line(Duration::from_secs(5)).is_none(), "nothing more on stdout: no page is owed");
+    let (code, stderr) = proxy.finish(Duration::from_secs(5));
+    assert_eq!(code, 0, "{stderr}");
+    words_only(&stderr);
+    assert!(stderr.ends_with("shutdown\n") && !stderr.contains("recording\n"), "{stderr}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `{"ready": true, "connections": true}`: the proxy of HS-111 says it keeps connection
+/// records. The recording is on only once the runner's policy line after `ready` says so;
+/// until then a `connections` question is answered with nothing, and the attempts made are
+/// not kept. Then every attempt has a record with its outcome and, as far as the handshake
+/// got, its name and port; `shutdown` answers the last counters and finalizes every record,
+/// and the pages that follow drain them, with the total, until stdin's end.
+#[test]
+fn connection_records_are_kept_once_the_policy_line_says_so_and_drain_after_the_shutdown() {
+    let dir = temp_dir("records");
+    let mut proxy = spawn(&dir.join("v.sock_1080"), true, &[]);
+    proxy.send(POLICY);
+    proxy.expect(serde_json::json!({"ready": true, "connections": true}));
+    let path = dir.join("v.sock_1080");
+    // Before the runner's line: an attempt is served and counted, and no record is kept.
+    assert_eq!(ask(&path, "other.com", 443), 0x02);
+    proxy.send(r#"{"op":"connections"}"#);
+    proxy.expect(serde_json::json!({"connections": [], "more": false}));
+    // The runner turns the recording on: the same policy, with the field, acknowledged.
+    proxy.send(r#"{"op":"policy","names":["example.com"],"ports":[443],"any_name":false,"connections":true}"#);
+    proxy.expect(serde_json::json!({"ok": true}));
+    // A line without the field leaves the recording on.
+    proxy.send(r#"{"op":"policy","names":["example.com"],"ports":[443],"any_name":false}"#);
+    proxy.expect(serde_json::json!({"ok": true}));
+    assert_eq!(ask(&path, "other.com", 443), 0x02, "not on the list: its name and port");
+    assert_eq!(ask(&path, "example.com", 80), 0x02, "the port: its name and port");
+    assert_eq!(ask(&path, "1.2.3.4", 443), 0x02, "a literal is not a name: no name, its port");
+    assert_eq!(ask(&path, "example", 443), 0x02, "no dot: no name, its port");
+    assert_eq!(ask(&path, "example.com", 0), 0x02, "a port of zero is kept as asked");
+    drop(UnixStream::connect(&path).unwrap());
+    // Each attempt ends in its own task: a reply is seen before its record is written, and a
+    // connection dropped before its task has seen it go. The pages are taken until all six
+    // records are answered (each page drains what it answers; the runner's polls see the same).
+    let mut rows = Vec::new();
+    while rows.len() < 6 {
+        proxy.send(r#"{"op":"connections"}"#);
+        let page = proxy.json(Duration::from_secs(10));
+        assert_eq!(page["more"], false, "{page}");
+        assert!(page.get("total").is_none(), "not final: no total");
+        assert!(page.get("dropped").is_none());
+        rows.extend(page["connections"].as_array().unwrap().iter().cloned());
+    }
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    let row = |i: usize| rows[i].clone();
+    assert_eq!(row(0)["seq"], 1);
+    assert_eq!(row(0)["host"], "other.com");
+    assert_eq!(row(0)["port"], 443);
+    assert_eq!(row(0)["outcome"], "not_allowed");
+    assert_eq!(row(0)["egress_bytes"], 0);
+    assert_eq!(row(0)["ingress_bytes"], 0);
+    let duration_ms = row(0)["duration_ms"].as_u64().unwrap();
+    assert!(duration_ms < 10_000, "{duration_ms} ms: a refusal ends at its reply (under load, not in the same millisecond)");
+    assert!(row(0)["at_ms"].as_u64().unwrap() > 1_700_000_000_000, "Unix milliseconds");
+    assert_eq!(row(1)["host"], "example.com");
+    assert_eq!(row(1)["port"], 80);
+    assert_eq!(row(1)["outcome"], "port");
+    assert_eq!(row(2)["host"], serde_json::Value::Null, "never an address or a raw name");
+    assert_eq!(row(2)["port"], 443);
+    assert_eq!(row(2)["outcome"], "bad_name");
+    assert_eq!(row(3)["host"], serde_json::Value::Null);
+    assert_eq!(row(3)["outcome"], "bad_name");
+    assert_eq!(row(4)["port"], 0);
+    assert_eq!(row(5)["host"], serde_json::Value::Null);
+    assert_eq!(row(5)["port"], serde_json::Value::Null);
+    assert_eq!(row(5)["outcome"], "closed", "the guest left before its reply");
+    assert_eq!(row(5)["seq"], 6);
+    // A page drains: the same question again, nothing new.
+    proxy.send(r#"{"op":"connections"}"#);
+    proxy.expect(serde_json::json!({"connections": [], "more": false}));
+    // The shutdown: the last counters, then the records' last page, with the total (none
+    // omitted, so its count is 0), as often as asked, until stdin's end: then exit 0.
+    proxy.send(r#"{"op":"shutdown"}"#);
+    let last = proxy.json(Duration::from_secs(10));
+    assert_eq!(last["counters"]["tunnels_open"], 7);
+    assert_eq!(last["counters"]["refused"]["not_allowed"], 2);
+    assert_eq!(last["counters"]["refused"]["port"], 2);
+    assert!(UnixStream::connect(&path).is_err(), "nothing listens any more");
+    for _ in 0..3 {
+        proxy.send(r#"{"op":"connections"}"#);
+        let page = proxy.json(Duration::from_secs(10));
+        assert_eq!(page, serde_json::json!({"connections": [], "more": false, "total": {"count": 0, "at_ms": null, "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 0}}), "drained already: the total alone");
+    }
+    // Nothing of the records is on stderr: words and counts, as ever.
+    proxy.stdin = None;
+    let (code, stderr) = proxy.finish(Duration::from_secs(5));
+    assert_eq!(code, 0, "{stderr}");
+    words_only(&stderr);
+    assert!(stderr.contains("recording\n") && stderr.ends_with("shutdown\n"), "{stderr}");
+    assert!(!stderr.contains("other.com") && !stderr.contains("example.com"), "never a name on stderr (G-9): {stderr}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A `connections` field in the *first* policy line (before `ready`) is not taken: the runner
+/// sends it only in the line after `ready` (docs/runner.md), so a first line that claims it is
+/// not one the runner sends, and ends the proxy as any other bad line.
+#[test]
+fn the_first_policy_line_carries_no_connections_field() {
+    let dir = temp_dir("first-line");
+    let mut proxy = spawn(&dir.join("v.sock_1080"), true, &[]);
+    proxy.send(r#"{"op":"policy","names":["example.com"],"ports":[443],"any_name":false,"connections":true}"#);
+    let (code, stderr) = proxy.finish(Duration::from_secs(5));
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.ends_with("bad_line\n"), "{stderr}");
     let _ = std::fs::remove_dir_all(dir);
 }

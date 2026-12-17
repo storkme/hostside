@@ -22,6 +22,16 @@ the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; `sudo scripts/install.sh --check` runs
 the four.
 
+## Private connection audit (HS-111)
+
+`audit_connections = true` under `[clients.<name>]` enables bounded private
+egress connection rows for that client's new sessions. It defaults to false.
+Deploy this version's broker, runner and proxy together before enabling it
+(an older part is never sent the field; a session an older proxy ran is
+recorded off and lost). Read individual rows with `hostsided audit
+--kind connection`; the session row flags loss and capping. Rows share audit
+retention and can be lost on failure; [SPEC.md](../SPEC.md#connection-audit-hs-111) defines fields and limitations.
+
 ## 1. One client that only runs commands
 
 A client gets sandboxes with no network (`deny-all`, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed.

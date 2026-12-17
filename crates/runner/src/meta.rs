@@ -129,6 +129,12 @@ pub struct Meta {
     /// *Sealed guests*). Left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed: bool,
+    /// The current (or last) session keeps connection records (HS-111): the setting as the
+    /// boot came out, true when the create or start asked for it and the proxy said it keeps
+    /// them. In the API's guest object when true; the records themselves never are
+    /// (`GET /v1/vms/{id}/connections` alone has them).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit_connections: bool,
 }
 
 /// The API's guest object: the record and what the disk holds.
@@ -163,6 +169,7 @@ impl Meta {
             session: None,
             image: None,
             sealed: false,
+            audit_connections: false,
         }
     }
 }

@@ -3,14 +3,23 @@
 //! stdout (docs/runner.md, *The proxy's process*).
 //!
 //! stdin's first line is the start policy (`{"op":"policy",…}`; the `op`
-//! may be left out of that one line); `{"ready":true}` goes to stdout once
-//! fd 3 is served; then, a line at a time: `policy` → `{"ok":true}` once
-//! the swap is done, `counters` → `{"counters":{…}}` (its `names` too, the
-//! hostnames a guest asked for: stdout's alone, never stderr's), `shutdown`
-//! → the last counters, then exit 0. Stdin's end is a shutdown (nothing more is
-//! printed: the runner is gone). A line that does not parse ends the proxy
-//! (exit 2): the runner is its only peer. A policy line whose names are not
-//! hostnames as the proxy takes them is one.
+//! may be left out of that one line); `{"ready":true,"connections":true}` goes
+//! to stdout once fd 3 is served (`connections` says the proxy keeps the
+//! session's connection records, HS-111); then, a line at a time: `policy`
+//! → `{"ok":true}` once the swap is done (a policy line after `ready` with
+//! `"connections":true` turns the recording on, once, for the proxy's life),
+//! `counters` → `{"counters":{…}}` (its `names` too, the hostnames a guest
+//! asked for: stdout's alone, never stderr's), `connections` →
+//! `{"connections":[…],"more":<bool>}` (one page of the records, their
+//! hostnames included: stdout's alone; `dropped` and `total` as docs/runner.md
+//! has them), `shutdown` → the last counters, then every open attempt is
+//! finalized, and the proxy exits 0 as it always did — unless the recording is
+//! on, when it answers `connections` pages until stdin's end and exits 0 at
+//! it (an older runner, which never turned it on, expects the exit after the
+//! answer). Stdin's end is a shutdown too (nothing more is printed:
+//! the runner is gone). A line that does not parse ends the proxy (exit 2):
+//! the runner is its only peer. A policy line whose names are not hostnames
+//! as the proxy takes them is one.
 //!
 //! It drops nothing itself (the runner starts it unprivileged) but refuses
 //! to run as uid 0 (exit 1). The address rule's `own` is its own business:
@@ -96,14 +105,14 @@ async fn run() -> i32 {
             return 2;
         }
     };
-    let proxy = match Proxy::from_listener(listener, policy, Rules { own, tls_name_check }) {
+    let mut proxy = match Proxy::from_listener(listener, policy, Rules { own, tls_name_check }) {
         Ok(proxy) => proxy,
         Err(_) => {
             tracing::error!("fd3");
             return 1;
         }
     };
-    if control.emit(&serde_json::json!({ "ready": true })).await.is_err() {
+    if control.emit(&serde_json::json!({ "ready": true, "connections": true })).await.is_err() {
         proxy.shutdown().await;
         return 0;
     }
@@ -120,6 +129,11 @@ async fn run() -> i32 {
         };
         match serde_json::from_str::<Op>(&line) {
             Ok(Op::Policy(given)) => {
+                // The runner turns the recording on with the policy line after `ready`
+                // (HS-111); only a line that says so does.
+                if given.connections && !proxy.recording() {
+                    proxy.record_connections();
+                }
                 let policy = match checked(given.policy()) {
                     Ok(policy) => policy,
                     Err(()) => {
@@ -137,9 +151,21 @@ async fn run() -> i32 {
                     break;
                 }
             }
+            Ok(Op::Connections) => {
+                if control.emit(&proxy.connections().json()).await.is_err() {
+                    break;
+                }
+            }
             Ok(Op::Shutdown) => {
+                // Every tunnel ends here, and every open record with it: the counters are
+                // final. With the recording on, the `connections` pages that follow drain the
+                // records, until stdin's end; never turned on, the proxy exits after its
+                // answer as it did before HS-111, which is what a runner from before expects.
+                proxy.stop().await;
                 let _ = control.emit(&serde_json::json!({ "counters": proxy.counters() })).await;
-                break;
+                if !proxy.recording() {
+                    break;
+                }
             }
             Err(_) => {
                 tracing::error!("bad_line");
@@ -157,6 +183,8 @@ async fn run() -> i32 {
 enum Op {
     Policy(PolicyLine),
     Counters,
+    /// One page of the session's connection records (HS-111).
+    Connections,
     Shutdown,
 }
 
@@ -166,6 +194,9 @@ struct PolicyLine {
     names: Vec<String>,
     ports: Vec<u16>,
     any_name: bool,
+    /// Turns the recording of connection attempts on (HS-111); absent or false, nothing.
+    #[serde(default)]
+    connections: bool,
 }
 
 impl PolicyLine {
@@ -177,7 +208,9 @@ impl PolicyLine {
 /// The first line: the policy line, with its `op` or without.
 fn start_policy(line: &str) -> Result<Policy, ()> {
     match serde_json::from_str::<Op>(line) {
-        Ok(Op::Policy(given)) => return Ok(given.policy()),
+        // The recording is turned on by the line after `ready` alone (docs/runner.md): a first
+        // line that claims it is not one the runner sends.
+        Ok(Op::Policy(given)) if !given.connections => return Ok(given.policy()),
         Ok(_) => return Err(()),
         Err(_) => {}
     }

@@ -3026,7 +3026,8 @@ stored grants, the runner, the gateway, `/v1`) sees the table as though it
 were written on the grant. `grant_sets` names must be ordinary
 client ids and may contain only configured grants. `default_grant_set` must
 name one of those sets. `secret_env_allow` and `uploads_secret_check` are
-described under *Secret-shape check*. Invalid values, unknown grant references, a
+described under *Secret-shape check*. The `audit_connections` boolean
+is described under *The audit* (HS-111); it defaults to false. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 `--check-config`, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:
@@ -3686,6 +3687,171 @@ counts are served to that sandbox's own client (*The console*, *The network
 counts*): read from the runner and the sandbox's row, not from the audit,
 which no endpoint reads still.
 
+### Connection audit (HS-111)
+
+`[clients.<name>] audit_connections`, a boolean that defaults to `false`,
+turns it on (implemented 2026-12-15; [ADR-0011](docs/decisions/0011-private-connection-audit.md),
+amending [ADR-0009](docs/decisions/0009-a-private-audit.md)). It applies to all of that
+client's sandboxes, fixed at session start (create or resume), not per
+profile or sandbox. Changing it affects new sessions only. With it off, no
+connection records are collected, allocated, carried on the wire, or
+written; existing name and aggregate counters are unchanged. The session
+setting and its summary are not connection records.
+
+When on, each accepted proxy connection attempt gets one private audit row,
+including refusals and failures, subject to the bound and loss cases below.
+The row's kind is `connection`; its normal audit columns identify client and
+sandbox, and `details` contains `session`, `host`, `port`, `outcome`,
+`egress_bytes`, `ingress_bytes`, and `duration_ms`. The broker writes `session`
+from the session it ends; the proxy's and runner's records carry no broker
+session id. The audit `at` is the attempt's start time, Unix milliseconds;
+duration is monotonic elapsed milliseconds from acceptance to end (or session
+shutdown). Host is the proxy's normalized valid hostname, or null if no valid hostname was obtained;
+port is null until a request supplies it; `command` and `address_type`
+refusals have a null port because their requests are not parsed that far.
+Never retain a raw invalid name or
+an IP literal. Bytes are payload bytes successfully forwarded in each
+direction, guest to outside (`egress_bytes`) and outside to guest
+(`ingress_bytes`), excluding framing and handshake; zero when none were
+forwarded. They are counts, never content. A connection in progress at
+session end is finalized then with bytes so far and `shutdown`.
+
+The closed `outcome` vocabulary is `both_fin`, `guest_rst`, `outside_rst`,
+`guest_closed`, `outside_failed`, `shutdown`, `fault`, `closed` (guest left
+before a reply), and the proxy's refusal words: `greeting`, `command`,
+`address_type`, `bad_name`, `not_allowed`, `port`, `no_answer`,
+`lookup_timeout`, `address_rule`, `refused`, `unreachable`,
+`handshake_timeout`, `policy_changed`, `bad_frame`, `cap`, `tls_name`,
+`tls_no_name`, `tls_ech`, `not_tls`. The terminal reason wins: a tunnel
+later closed by a policy change or TLS refusal gets that word, not a separate
+grant row. `fault` covers an internal failure without a more specific word.
+
+At most 4096 individual rows per session are retained, plus one
+`connection_total` row if attempts are omitted. At most 512 of the 4096
+are refused-only attempts (ones that never became a granted tunnel). At the
+bound, granted tunnels take precedence over refused attempts: an attempt
+takes a place at its acceptance while one is free, and with every place
+taken a place goes to an attempt only once it is *granted*, a retained
+refused-only attempt giving way to it; a refused-only attempt that ends
+while 512 are retained is the total's. Thus granted tunnels may occupy all
+4096 places, and at most 512 refused-only attempts are kept. Which attempts
+of a class are kept is not promised (not the first accepted, nor the first
+ended): the total row counts the rest, each once. An attempt granted and
+later refused is a granted tunnel for this bound. All omitted and displaced
+attempts, including their final bytes and durations, contribute exactly
+once to the total. Its `details` contains `session`, `count`, `egress_bytes`,
+`ingress_bytes`, and `duration_ms` (sums over omitted attempts); it has no
+host, port or outcome. Its `at` is the earliest acceptance time among those
+attempts. The kind marks it as a total, not an individual connection.
+Selection,
+open attempts, pages and the total must have bounded memory: at most 4096
+individual records plus one total, with no unbounded queue of attempts.
+Use bounded integers and saturating sums. The 4096 include open attempts;
+counts of omitted open attempts are finalized into the total at their end.
+
+Rows never appear in `counters`, the runner's `meta.json`, any guest object,
+any guest list, `/network`, or client stop usage. The proxy hands finished
+records to the runner in pages, one answer per question, each complete line
+under the runner's 256 KiB proxy line limit. The runner may fetch pages while
+the session runs; after shutdown finalizes every open attempt, it fetches the
+rest. Paging must also convey any later displacement and revised total so the
+runner's bounded per-session copy has exactly the final selection, with no
+duplicate count. Per-tunnel byte counts must remain available while each
+direction is running and through shutdown; current link-future return values
+alone cannot supply bytes so far when a tunnel is interrupted.
+
+The runner stores the records in a private per-session file (mode 0600,
+accessible to the runner alone), not its meta record, and removes it when the sandbox's next session starts or the sandbox
+is deleted. The broker fetches that file's records through its own runner
+route for one ended guest. Bound each answer below the broker's 16 MiB runner
+answer limit, paging if needed. A successful fetch conveys completeness and
+whether the cap was reached; an incomplete, unavailable or invalid record
+set is lost, not a complete empty set. The broker writes the `session` row
+and all surviving connection rows in **one transaction** with the once-only
+running-to-stopped transition. A failed transaction leaves the transition
+uncommitted for retry; a committed transition prevents duplicate rows. A
+broker restart can recover an end and file still available at the runner.
+Deletion or the next start removes the file, so they must not race ahead of
+fetching and committing an end the broker intends to record.
+
+Read connection rows as untyped values at each hop. The runner and broker
+reapply the proxy's hostname normalization and validation rule
+(`crates/proxy/src/name.rs`), including rejection of IP literals, to every
+non-null host; the broker's looser name-shaped count rule is insufficient.
+Validate all fields and closed outcomes independently. Drop an invalid row
+without failing its page or answer and without logging its contents, and mark
+the record set lost. Clamp numeric values to nonnegative signed 64-bit range
+at the broker; use saturating sums. No raw invalid name, address, DNS answer,
+content, or arbitrary runner-provided string is retained or logged.
+
+The `session` row has `connections: "off"` or `"on"` for the actual session
+setting. When true, `connections_lost: true` marks incomplete or unavailable
+records (including whenever `counts_lost` is set, or the actual setting or
+records cannot be established under version skew); `connections_capped: true`
+marks attempts omitted by the cap. Omit each flag when false. A known off
+session has no connection rows; at commit, an on session with neither flag
+and no rows made no proxy attempts. Later, retention can prune connection
+rows before their session row, so that inference does not hold indefinitely. If the actual setting cannot be established, use
+`"off"` with `connections_lost: true`, not a claim of a complete empty record.
+
+One loss carries no flag. A stray guest of a sandbox the table does not count as
+running, stopped by the sweep, may never have its end written, when the write
+fails or the broker stops between the guest's stop and the write: that session
+then has neither its `session` row nor its connection rows, as it had no
+`session` row before the connection audit. A failed write is logged; a broker
+stop in that window is not.
+
+At a client or control stop, delete, timeout, guest crash observed by the
+runner, or a stop whose grace period ends in `killed`, the runner normally
+shuts down the proxy, finalizes open attempts and collects its records. If the
+proxy cannot supply them or an end is interrupted, some or all can be lost.
+The runner's own stop or restart may kill the proxy before collection and
+lose rows, including already finished attempts; no new runner shutdown
+machinery is promised. A failed boot writes no connection or session rows;
+a guest that has vanished writes no connection or session rows. A missing
+row is not evidence that no attempt occurred, and loss must not invent rows.
+Database errors can delay or prevent committing the transaction.
+
+The broker sends the setting only when the runner's `/v1/health` advertises support
+(`"connection_audit": true`; then `POST /v1/vms` and `POST /v1/vms/{id}/start`
+carry `"audit_connections": true`, and only then); otherwise the session starts
+off. The runner sends it to the proxy only after `ready` and only when `ready`
+adverts support (`"ready": true, "connections": true`, by the policy line
+after it, `"connections": true`); otherwise it
+starts off. The records travel by the proxy's `connections` pages (`{"op":"connections"}`
+answered `{"connections":[…],"more":<bool>}`, draining, each one line under the
+runner's 256 KiB limit) and by the runner's `GET /v1/vms/{id}/connections` (one
+answer: `{"session","connections":[…],"total","lost"}`); both are written out in
+[docs/runner.md](docs/runner.md), *The proxy's process* and *A guest's connection
+records*. No older part is sent a field it would refuse. The runner records
+the actual setting for the session and reports it in the guest object; the
+broker uses that value at end, not its current config. An older broker never
+requests the setting. If a requested setting cannot be honored under skew,
+the session is off and marked lost, rather than presented as a complete
+record. A broker restart does not change a running session's setting; a runner
+restart ends it and can lose its records. Deploy compatible parts before
+enabling the setting.
+
+The records are never logged or metrics, and no client endpoint serves them;
+the dedicated runner route is private to the broker. `hostsided audit` shows
+individual rows only with `--kind connection`; it shows the total normally
+and under `--kind connection_total`. They share `[audit] retention_days`
+(default 30 days), measured from the row's `at`, so a long-running session's
+old rows can be eligible for pruning as soon as they are written. Capability
+calls are outside this feature.
+
+A session adds at most 4096 individual rows and one total row to `broker.db`,
+in addition to its session row. Each connection row's JSON details are under
+1024 bytes by construction (a host is at most 253 bytes as the proxy
+normalises one, the outcome a word of the closed vocabulary, the counts at
+most 19 digits), including the session identifier, and the existing session
+details are bounded to 32 KiB: at most 4,228,096 bytes of details for these
+4098 rows. This is a
+logical data bound, not a physical SQLite file-size bound: columns, indexes,
+page allocation, WAL and other audit rows add space. At 1000 capped sessions
+per day, connection details alone can approach 126 GB over 30 days at this
+conservative maximum; no per-day cap or sampling is promised.
+
 A row per request that asks something of a sandbox, written once the call
 has done it (a command's, once the broker's own checks have passed and the
 client is open, as the exec is sent); reads (a sandbox's GET, the lists, a command's status, its
@@ -3704,14 +3870,17 @@ logs, a console, network counts), kills and notices are not kept:
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
-| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing |
+| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
+| `connection` | one connection attempt of a session that kept its records (HS-111): `session`, `host` (normalised hostname or null), `port` (or null), `outcome` (a word of the closed vocabulary), `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the attempt's start; shown only with `--kind connection` |
+| `connection_total` | a session's total of the connection attempts without a row of their own (HS-111), one row when any were omitted: `session`, `count`, `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the earliest start among them |
 | `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
 | `stream` | the target `unix` path or `port`; never its bytes |
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
 - **Never kept**: command output, file contents, env values (their names
-  alone), addresses, bytes of a tunnel. Of a session's names and caps, only
+  alone), addresses, tunnel content. Per-connection byte counts are allowed
+  only by the opt-in above (*Connection audit*). Of a session's names and caps, only
   name-shaped keys, closed refusal words and whole counts are kept (a runner
   that was taken could write anything there).
 - **A refused call** is kept by its kind, client, sandbox (when the call
@@ -3769,8 +3938,16 @@ runner's list in `ps` answers the broker's uid alone.
   WHAT a line per kind) or, with `--json`, a JSON object a line (`id`, `at`,
   `at_ms`, `client`, `sandbox`, `kind`, `details`). `--since` takes an age
   (`<n>` and `s`, `m`, `h`, `d` or `w`) or a UTC time (`2026-11-29`,
-  `2026-11-29T14:00`, `…:SS`, a space for the `T`, a `Z` taken). A list
-  of profiles is printed as its names joined by `+`, where one name was
+  `2026-11-29T14:00`, `…:SS`, a space for the `T`, a `Z` taken).
+  Individual `connection` rows (HS-111) are excluded unless `--kind
+  connection` is explicitly supplied, including with `--sandbox` or `--json`.
+  Their WHAT shows session, host and port (`-` when unknown), outcome, byte
+  counts and duration; `connection_total` WHAT shows session, omitted count,
+  summed byte counts and duration; `--kind connection_total` selects totals;
+  unfiltered output includes totals and the session's connection summary
+  (`; connections on (lost, capped)`, or `; connections off`). The JSON form
+  carries the same details. A `profile` row's WHAT prints a list
+  of profiles as its names joined by `+`, where one name was
   (`profile deps-rust+github`; a change `github -> deps-rust+github`), and
   a sandbox's own hosts after them, each after a `+` (`profile
   github+api.example.com`; a change `github+api.example.com -> github`).

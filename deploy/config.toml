@@ -169,6 +169,14 @@ profiles = ["deps-npm", "deps-e2e"]
 # (broker_secret), for a client whose uploads should never hold a credential
 # (SPEC.md, *The check on uploads*).
 # uploads_secret_check = true
+# Opt in to the private connection audit (the default: false): each egress
+# connection attempt of this client's sessions, refusals and failures too, is a
+# row of the broker's audit at the session's end (hostname, port, outcome, byte
+# counts, duration; never an address or content; at most 4096 a session), read
+# with `hostsided audit --kind connection`. Deploy the broker, runner and proxy
+# of one version together before turning it on (SPEC.md, *Connection audit*;
+# ADR-0011).
+# audit_connections = true
 # No allow-all profile for the assistant.
 
 # Two clients, sharing a uid and a budget: the broker tells

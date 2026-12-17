@@ -55,6 +55,10 @@ pub struct CreateBody {
     pub principal: Option<Principal>,
     #[serde(default)]
     pub grants: serde_json::Value,
+    /// HS-111: the session's connection attempts are kept by its proxy, for the broker's
+    /// `GET /v1/vms/{id}/connections` once it has ended. Off unless asked.
+    #[serde(default)]
+    pub audit_connections: bool,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +90,9 @@ pub struct StartBody {
     pub principal: Option<Principal>,
     #[serde(default)]
     pub grants: serde_json::Value,
+    /// As `CreateBody::audit_connections`.
+    #[serde(default)]
+    pub audit_connections: bool,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +267,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         cap_enabled: b.cap_enabled,
         principal: b.principal,
         grants: b.grants,
+        audit_connections: b.audit_connections,
     };
     to_its_end(async move { created(rt.create(req).await?) }).await
 }
@@ -276,6 +284,7 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         cap_enabled: b.cap_enabled,
         principal: b.principal,
         grants: b.grants,
+        audit_connections: b.audit_connections,
     };
     to_its_end(async move { ok(rt.start(&id, req).await?) }).await
 }
@@ -351,6 +360,12 @@ pub const CONSOLE_CUT_HEADER: &str = "console-cut";
 /// else its last session's.
 async fn network(State(rt): State<Shared>, Path(id): Path<String>) -> R {
     ok(rt.network(&id).await?)
+}
+
+/// `GET /v1/vms/{id}/connections` (HS-111): a stopped guest's last session's connection
+/// records, whole or saying they are lost (`docs/runner.md`, *Connection records*).
+async fn connections(State(rt): State<Shared>, Path(id): Path<String>) -> R {
+    ok(rt.connections(&id).await?)
 }
 
 /// `GET /v1/vms/{id}/console`, `?tail_bytes=N`: the console's bytes as they are (guest
@@ -475,6 +490,7 @@ pub fn router(rt: Shared) -> Router {
         .route("/v1/vms/{id}/open", post(open))
         .route("/v1/vms/{id}/console", get(console))
         .route("/v1/vms/{id}/network", get(network))
+        .route("/v1/vms/{id}/connections", get(connections))
         .fallback(fallback)
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(call_log))

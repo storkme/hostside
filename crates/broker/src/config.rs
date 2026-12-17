@@ -337,6 +337,13 @@ pub struct ClientCfg {
     /// `timeout_max_ms.min(300_000)`.
     #[serde(default)]
     pub timeout_default_ms: Option<u64>,
+    /// Whether this client's sessions keep their connection records (HS-111; SPEC.md, *The
+    /// audit*; ADR-0011): one audit row per egress attempt at the session's end, read from
+    /// the runner by the broker alone. Off when absent. Sent to a runner only when its health
+    /// says it keeps them (`connection_audit`); a runner from before runs the session
+    /// without, and its guest object says so.
+    #[serde(default)]
+    pub audit_connections: bool,
     /// One extend's most. 10 min when absent (2026-12-06).
     #[serde(default = "default_extend_max_ms")]
     pub extend_max_ms: u64,

@@ -69,6 +69,8 @@ fn stray_guest(f: &mut Fake, id: &str, state: &str) {
         console_cut: false,
         sealed: false,
         image: None,
+        audit_connections: false,
+        connections: serde_json::json!({"session": 1, "connections": [], "total": null, "lost": false}),
     };
     f.vms.insert(id.into(), vm);
 }
@@ -231,6 +233,8 @@ impl Vm {
             console_cut: self.console_cut,
             sealed: self.sealed,
             image: self.image.clone(),
+            audit_connections: false,
+            connections: serde_json::json!({"session": 1, "connections": [], "total": null, "lost": false}),
         }
     }
 }
@@ -424,7 +428,9 @@ async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
     };
     assert_eq!(usage(&h, "chatbot-a"), 1433);
     // The runner boots a guest the table never recorded (a resume whose
-    // handler was lost, say); the table still says stopped.
+    // handler was lost, say); the table still says stopped, under the session
+    // id the resume wrote before it asked the runner (F-17 & F-6): a new one,
+    // whose end the audit does not hold yet (the stopped one's is there).
     {
         let mut f = h.fake.lock().unwrap();
         let vm = h.vm_id(&name);
@@ -434,6 +440,7 @@ async fn a_guest_running_behind_the_tables_back_is_stopped_and_ledgered() {
         v.deadline_ms = Some(hostsided::now_ms() + 600_000);
         v.last_end = None;
     }
+    h.sql_exec("UPDATE sandboxes SET session_id = 's-lost-resume' WHERE name = ?1", [&name]);
     h.sweep(0).await;
     assert_eq!(h.reqs_to("POST", "/stop").len(), 2, "the client's stop and the sweep's");
     assert_eq!(usage(&h, "chatbot-a"), 2 * 1433, "its usage is ledgered");
@@ -513,6 +520,71 @@ async fn an_abandoned_guest_is_stopped_through_the_runner_that_listed_it() {
     assert!(!h.fake.lock().unwrap().vms.contains_key(&lost_vm));
     let m = ends(&h.metrics().await);
     assert_eq!(m["stray"], 1, "{m:?}");
+}
+
+/// The audit's rows of these kinds, one column each, oldest first.
+fn audit_kinds(h: &H, col: &str, kinds: &str) -> Vec<String> {
+    let db = h.db();
+    let mut st = db.prepare(&format!("SELECT {col} FROM audit WHERE kind IN ({kinds}) ORDER BY id")).unwrap();
+    st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// A stray guest's end (HS-111): its session row, its connection rows and the ledger are one
+/// transaction, as any end's are, and no state of the row changes for it (the row stays what
+/// it was: a persistent sandbox an abandoned create left `failed` is never made `running`, so
+/// its retry can not resurrect it as a stopped workspace). With the audit refusing a
+/// `connection` row, nothing is written half: the guest is stopped, its delete waits (its
+/// records are still at the runner), and the next pass that can write records the end from
+/// the stopped guest, once, and only then is the guest deleted, persistent or not. A row
+/// whose session the table never knew (`session_id` NULL) gets the empty id, as before.
+#[tokio::test]
+async fn a_stray_end_whose_rows_fail_is_retried_whole_never_written_half() {
+    let h = start_with(|c| c.replacen("[clients.chatbot-a]\n", "[clients.chatbot-a]\naudit_connections = true\n", 1)).await;
+    h.sweep(0).await;
+    let lost = h.create("chatbot-a", json!({"persistent": true})).await;
+    let lost_vm = h.vm_id(&lost);
+    let sid = h.sid(&lost);
+    {
+        let mut f = h.fake.lock().unwrap();
+        let vm = f.vms.get_mut(&lost_vm).unwrap();
+        vm.connections = json!({"session": 1, "connections": [
+            {"at_ms": hostsided::now() * 1000 - 9_000, "host": "stray.example.net", "port": 443, "outcome": "both_fin", "egress_bytes": 1, "ingress_bytes": 2, "duration_ms": 3}
+        ], "total": null, "lost": false});
+    }
+    // A create the broker gave up on, whose guest runs anyway: a stray.
+    h.sql_exec("UPDATE sandboxes SET status = 'failed' WHERE name = ?1", [&lost]);
+    h.fake.lock().unwrap().vms.get_mut(&lost_vm).unwrap().state = "running".into();
+    h.sql_exec("CREATE TRIGGER no_connection BEFORE INSERT ON audit WHEN NEW.kind = 'connection' BEGIN SELECT RAISE(ABORT, 'refused'); END", []);
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("POST", &format!("/v1/vms/{lost_vm}/stop")).len(), 1, "stopped once");
+    assert_eq!(h.status_of(&lost), "failed", "no state of the row changes for a stray: still the abandoned create's");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&lost_vm), "the guest is kept: its records are still at the runner");
+    assert!(h.reqs_to("DELETE", &format!("/v1/vms/{lost_vm}")).is_empty(), "no delete before the end is written");
+    assert!(audit_kinds(&h, "kind", "'session', 'connection', 'connection_total'").is_empty(), "nothing half-recorded");
+    let usage: i64 = h.sql("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = 'chatbot-a'");
+    assert_eq!(usage, 0, "the ledger is in the same transaction");
+    // Still refused: the guest is stopped now, and the end is written from the list's guest, not a second stop.
+    h.sweep(0).await;
+    assert_eq!(h.reqs_to("POST", &format!("/v1/vms/{lost_vm}/stop")).len(), 1, "not stopped twice");
+    assert!(h.fake.lock().unwrap().vms.contains_key(&lost_vm), "still kept");
+    assert!(h.reqs_to("DELETE", &format!("/v1/vms/{lost_vm}")).is_empty(), "and still no delete");
+    assert!(audit_kinds(&h, "kind", "'session', 'connection', 'connection_total'").is_empty(), "still nothing half-recorded");
+    h.sql_exec("DROP TRIGGER no_connection", []);
+    h.sweep(0).await;
+    let audit = audit_kinds(&h, "details", "'session', 'connection'");
+    assert_eq!(audit.len(), 2, "the session's row and its one record: {audit:?}");
+    assert!(audit[0].contains("\"connections\":\"on\"") && audit[0].contains(&sid) && audit[1].contains("stray.example.net"), "{audit:?}");
+    let usage: i64 = h.sql("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = 'chatbot-a'");
+    assert!(usage > 0, "ledgered once, with it: {usage}");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&lost_vm), "deleted once its end is written, persistent or not: an abandoned create's disk is no workspace");
+    assert_eq!(h.reqs_to("DELETE", &format!("/v1/vms/{lost_vm}")).len(), 1, "deleted once");
+    assert_eq!(h.status_of(&lost), "failed", "the row is as it was");
+    assert!(kinds(&h.notices("chatbot-a").await).is_empty(), "no notice for a stray, as ever");
+    assert_eq!(ends(&h.metrics().await)["stray"], 1);
+    h.sweep(0).await;
+    let again = audit_kinds(&h, "details", "'session'");
+    assert_eq!(again.len(), 1, "once: a later pass adds nothing");
+    assert_eq!(h.reqs_to("DELETE", &format!("/v1/vms/{lost_vm}")).len(), 1, "and deletes nothing more");
 }
 
 #[tokio::test]

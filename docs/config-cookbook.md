@@ -15,7 +15,7 @@ different user:
 
 | run | as | a pass prints |
 |---|---|---|
-| `hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N client(s), N runner(s)`, then a line per runner, the control socket if any, the clients' sizes and the audit's days |
+| `/opt/hostside/hostsided --check-config` | any user that can read the file | `config OK: /etc/hostside/config.toml: N client(s), N runner(s)`, then a line per runner, the control socket if any, the clients' sizes and the audit's days |
 | `hostside-runner --check-config` | root | `hostside-runner: /etc/hostside/runner.toml is valid`, then a line per thing it found (`listen.uid: hostside is uid …`, each file, the state filesystem's free bytes, any `warning:`) |
 | `hostside-gateway --check-config /etc/hostside-gateway/config.toml` | `hostside-gateway` (`sudo -u hostside-gateway …`) | `ok: N capabilities, N upstreams, N host callers` |
 | `hostside-check` | root (`sudo hostside-check`); any user, on any machine, with `--off-host` (below) | `ok:` per file, then `hostside-check: no errors, no warnings`: the three files against each other, after each one's own rules |
@@ -28,11 +28,11 @@ the four.
 On a machine that is not the host (the laptop the files are written on, a CI
 job) the fourth fails for reasons that are no mistake in the files: `no such
 user "chatbot"`, a kernel that is not there or is `Permission denied`.
-`hostside-check --off-host --broker … --runner … --gateway …` reads and
+`hostside-check --off-host --broker … --runner … --gateway … --gateway-conf-dir DIR` reads and
 compares the three files all the same, and leaves out what only the host can
 answer: whether a user exists (a name stands for itself: two names are two
 users), whether a kernel, image, binary, bundle or state directory is there, whose it is, its mode and its filesystem, and
-`/etc/subuid` and `/etc/subgid`. A grant off the menu, a size the runner
+`/etc/subuid` and `/etc/subgid`. `--gateway-conf-dir DIR` (a copy of the gateway's fragments on this machine) is there because without it a gateway file that names a `conf_dir` is not checked at all off the host. A grant off the menu, a size the runner
 refuses and a socket the broker does not name are still errors, exit 1. A name the daemons refuse from its text alone (a NUL) is refused here too. Where the control
 socket's, the clients' and a gateway's host callers' users are written both as numbers and
 as names, a note says that whether a name is one of those numbers was not judged. Each
@@ -155,11 +155,11 @@ github_pull_head_prefix = "bot/"
 github_pull_head_key = "head"
 ```
 
-The App's key goes in `/etc/hostside-gateway/keys/github-app.pem`, owned by `hostside-gateway`, mode 0400, in a directory of its own at 0700. deploy/hostside-gateway.toml also has the reads and writes of one's own pull requests (`github.pr.read`, `github.pr.comment`, `github.pr.close`, …), granted the same way.
+The App's key goes in `/etc/hostside-gateway/keys/github-app.pem`, owned by `hostside-gateway`, mode 0400, in a directory of its own at 0700. deploy/hostside-gateway.toml also has the reads and writes of one's own pull requests (`github.pr.read`, `github.pr.comment`, `github.pr.close`, …) as commented-out blocks: uncomment the ones you want and grant them the same way.
 
 Each capability above leaves `ceiling` out: every key of it takes its kind's default (docs/cap.md, *Each kind's default ceiling*).
 
-`runner.toml`, the key that turns capabilities on:
+`runner.toml`, the key that turns capabilities on. It is a top-level key: put it before the first `[table]` of the file (above `[limits]`), because a line added at the end belongs to the last table and is refused there as an unknown key:
 ```toml
 cap_service_uid = "hostside-gateway"
 ```
@@ -212,9 +212,9 @@ allow_query_keys = ["beta"]
 ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216 }
 ```
 
-deploy/hostside-gateway.toml also has `model.count_tokens`, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by `hostside-gateway`, mode 0400.
+deploy/hostside-gateway.toml also has `model.count_tokens`, as a commented-out block, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by `hostside-gateway`, mode 0400.
 
-The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at `/opt/bundle`. Its build lives in `scripts/kvm_proof.sh` today (`mke2fs -d` over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. `runner.toml` names it, on `state_dir`'s filesystem: `bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }`.
+The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at `/opt/bundle`. Its build lives in `scripts/kvm_proof.sh` today (`mke2fs -d` over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. `runner.toml` names it, on `state_dir`'s filesystem. `bundles` is a top-level key too, so it goes before the first `[table]` of the file, as `cap_service_uid` does: `bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }`.
 
 `config.toml` (with the runner's `cap_service_uid = "hostside-gateway"` from setup 3):
 ```toml

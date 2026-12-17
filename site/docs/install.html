@@ -148,8 +148,9 @@ cargo build --release --locked   <span class="hl-comment"># the whole workspace,
 </code></pre>
 <p>A build with <code>HOSTSIDE_BUILD_COMMIT</code> set in its environment carries that commit: each
 program's <code>--version</code> and <code>hostside status</code> then say it (<code>hostside 0.1.0 (7d36640)</code>).
-In a git checkout, <code>HOSTSIDE_BUILD_COMMIT=$(git rev-parse --short=7 HEAD) cargo build --release --locked</code>
-sets it; a build without it has no commit to show and works the same. The value is 7 to 40
+In a git checkout, <code>HOSTSIDE_BUILD_COMMIT=$(git rev-parse HEAD | cut -c1-7) cargo build --release --locked</code>
+sets it (the <code>cut</code> gives exactly seven characters on every clone, where <code>--short=7</code> lengthens the
+abbreviation in a clone with an ambiguous prefix, so two clones could stamp different values); a build without it has no commit to show and works the same. The value is 7 to 40
 lowercase hex digits; any other value is ignored.</p>
 <p><strong>Install:</strong> <code>sudo scripts/install.sh</code> (<code>--dry-run</code> prints each action and
 changes nothing): no config is written, nothing is enabled or started.</p>

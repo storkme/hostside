@@ -98,6 +98,9 @@ source: <a href="https://github.com/storkme/hostside/blob/main/scripts/walkthrou
 if a script block below differs from its file. It is run by hand against a held stack; the prose between the blocks
 is not checked by anything. Walkthrough 6 is opt-in and apart: it makes real requests to the public crate registry,
 so <code>run_all.py</code> never runs it and it does nothing unless it is started on purpose.</p>
+<p>The scripts need the held stack below. The steps of walkthroughs 6 and 7 do not need its grants, though: on an ordinary client with no grants
+they work as <code>hostside</code> commands (<code>hostside new</code>, <code>hostside profile</code>, <code>hostside run</code>; and <code>hostside forward BOX PORT</code>, which does what
+<code>scripts/hostside_forward.py</code> does in walkthrough 7), within the client's own size limits, which may be smaller than the 2 vCPUs, 4 GB and 24 GB disk walkthrough 6 asks for.</p>
 <p>The names the walkthroughs use (<code>jira.mcp</code>, <code>tools.mcp</code>, the grant sets <code>read</code>, <code>work</code>, <code>tools</code>, <code>think</code>, <code>agent</code>) are
 the held stack's own, not a recommended interface; a deployment names its own. The held stack itself is described in
 <a href="cap.html">cap.md</a> (<em>A local stack to develop a consumer against</em>).</p>
@@ -446,7 +449,7 @@ after the widening the push goes through; after the narrowing it is refused agai
 is not in the sandbox's grants. The gateway reads the sandbox's grants at each call, so the change is at once.</p>
 <p><strong>Limits.</strong> The pattern is the client's: it decides when to widen, and a prompt injected into the sandbox cannot widen
 itself, because the grants API is on the broker's socket, which a guest cannot reach. Widening is the client's only
-if its <code>switch</code> is <code>own-profiles</code>, and only by naming one of its configured grant sets: <code>{"grants": [...]}</code> with a
+if its <code>widen</code> is <code>own-profiles</code> (<code>switch</code> is the key's old name), and only by naming one of its configured grant sets: <code>{"grants": [...]}</code> with a
 name the sandbox does not hold is refused <code>403 broker_widen</code>, as is any widening by a <code>tighten-only</code> client. The
 guest's git helper refuses an unforced push that is not a fast-forward, as Git does, but that is the courtesy of an
 honest client: the gateway judges where a ref may move, not its history, so a forced push, or a client that is not

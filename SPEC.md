@@ -63,8 +63,8 @@ the boot belongs to the session.
     scope*) and limits (*Limits for one sandbox*);
   - `last_used`, an operator's hold, and an operator's revoke.
 
-  It lasts until it is deleted: by its client, by the sweep, or at the stop of
-  a sandbox that isn't persistent.
+  It lasts until it is deleted: by its client, by the sweep, or, for a sandbox
+  that isn't persistent, by the broker once its session has ended (*Resume*).
 - **The workspace** is the sandbox's disk (`disk_mib`, `disk_used_bytes`).
   It holds what was uploaded or installed, the overlay of the root's changes,
   the guest's caches (*Inside the guest*), and the logs of its commands and
@@ -331,8 +331,8 @@ bodies noted.
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object; see *Capabilities* |
 | PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
-| PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
-| GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | | the file's bytes (`application/octet-stream`). A file over 64 MiB is refused before a byte with `broker_too_large` (413). A smaller one that is over `stream_byte_cap` (16 MiB by default) has its body aborted mid-transfer (*Byte caps on streams*) |
+| PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB (`upload_max_bytes`); no `Content-Type` is required or read, the body is taken as a tar.gz whatever it says; unpacked into `cwd`, or into the sandbox's own working directory (`/work/sandbox`) when `cwd` is left out: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
+| GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | `path` is relative to `cwd`, or to the sandbox's own working directory (`/work/sandbox`) when `cwd` is left out; an absolute `path` stands alone (`rules::resolve_path`) | the file's bytes (`application/octet-stream`). A file over 64 MiB is refused before a byte with `broker_too_large` (413). A smaller one that is over `stream_byte_cap` (16 MiB by default) has its body aborted mid-transfer (*Byte caps on streams*) |
 | POST | `/v1/sandboxes/{name}/commands` | see *Commands* | an ND-JSON stream, or `{"id", "status"}` when `detach` |
 | POST | `/v1/sandboxes/{name}/stream` | `Upgrade: hostside-stream`; `?unix=<path>` or `?port=<n>` | 101 and a raw bidirectional byte stream; see *Stream* |
 | GET | `/v1/sandboxes/{name}/commands` | | `{"commands": [command…]}`, newest first |
@@ -457,6 +457,14 @@ applies to sandbox objects nested in `/v1/status` and in the sandbox list.
 `disk_mb` are the old ones, kept for now (a resume's `disk_mib` likewise).
 They are one field each, however named: both names of one in a body is
 `broker_bad_request` (400).
+
+When the body leaves them out, `vcpus` is 1 (`rules::plan_create`), `mem_mib`
+and `disk_mib` are the client's `mem_mib_default` and `disk_mib_default`, and
+`timeout_ms` is its `timeout_default_ms`, or else the smaller of its
+`timeout_max_ms` and 5 minutes (`Config::timeout_default`); *Budgets and
+caps* has the defaults of each key. A create from an environment takes the
+environment's values for what the body leaves out, before these
+(*A create from an environment*).
 
 `profile` names the sandbox's network profile, one of the client's;
 `profiles` names a list of one to eight of them, whose network is every name
@@ -2177,8 +2185,14 @@ that sandbox, and to any credential the caller let into a command's `env`
 ## Resume
 
 Resume is explicit: `POST /v1/sandboxes/{name}/resume`. Only a persistent
-sandbox has anything to resume; a non-persistent one is deleted at its
-stop. The broker:
+sandbox has anything to resume. A sandbox that is not persistent is the broker's to delete once its session
+has ended, with nothing for the client to do. No time is promised. After a stop
+its client asked for, it is usually gone within seconds. One whose session ended
+by itself (its deadline, a crash) is the sweep's to delete when it next finds it. An attempt
+that fails may be made again by a later sweep, and the
+operator may have the sweep off (`[sweep] interval_secs = 0`). Until it is
+deleted it is still listed and can be read (*The sandbox object* has its
+`status`). The broker:
 
 1. with a body `{"disk_mib": n, "grants": […]}` or `{"grant_set": "…"}`, first grows the stopped workspace
    (`POST /v1/vms/{id}/disk`: grow only, within `disk_mib_max`; the agent
@@ -2938,7 +2952,7 @@ and `disk_mib_default` (4096, 2048; `disk_mb_*` before), `timeout_max_ms`
 a disk, running or kept, and its environments; default `max_persistent` plus
 `protected_max` and `environments_max` (for a client with
 `persistent_allowed`) plus the budget's running cap, or 8 when the budget has
-none), `max_persistent`, `protected_max` (4 when absent; how many of its kept
+none), `max_persistent` (how many persistent sandboxes the client holds at once: every one that is starting, running or stopped counts, so a stopped kept sandbox keeps its place until it is deleted; a protected one does not, and a `gone` one does not; `Db::persistent_count`, `crates/broker/src/db.rs`), `protected_max` (4 when absent; how many of its kept
 sandboxes the client may protect, *Protected sandboxes*; 0 or more),
 `environments_max` (0 when absent; how many environments the client may hold,
 *Environments*; 0 or more, and above 0 only with `persistent_allowed`,
@@ -3351,7 +3365,7 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 | running in the table, but the runner has it stopped (its deadline, a crash, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
 | idle 10 min (*Idle*: no broker call open, no running command, and no network count risen since the sweep's last look) | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
-| stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it; a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
+| stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it, if it is still there: the sweep deletes the stopped sandboxes that are not kept that it finds (*Resume*); a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`, and a sandbox's own hosts as one without it: *A client's own hosts*) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback), its own hosts cleared; if the runner will not, stop it; stored grants are left alone | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
 | persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
 | a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
@@ -4045,7 +4059,7 @@ exactly what it was.
 |---|---|
 | `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, `profiles` and `profile` (by the key rule of *Profiles that compose*), `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, `allow` when it has hosts of its own (*A client's own hosts*), and `net_since` (null on `deny-all` alone or stopped); a held `gone` one is not in `hostsided ps` |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`; the network swap kills open tunnels and the grant swap cuts capability streams. A stopped one: its stored profiles are forced to `deny-all` (a list of one) and its stored grants to `[]`, so the next resume starts shut. If either runner update fails, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
-| `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is deleted by the stop, as any stop's is. With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
+| `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is then the broker's to delete (*Resume*). With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
 | `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"client", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
 | `GET /control/v1/environments` | every client's environments (*Environments*), by client and then name: `{"environments": [{"client", "name", "build", "built_ms", "runner", "disk_mib", "disk_used_bytes"}…]}` (a new list, so its size has the new name alone). Its defaults, its record and its `recipe` are its client's, and are not in it |

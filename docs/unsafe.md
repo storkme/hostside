@@ -10,7 +10,9 @@ it can be safe, and the order to take it. It is the reference behind
 --count`): **446** `unsafe` sites under `crates/**`, tests included, of which
 **233** are outside a test module. The tables below are that count. The same
 day the agent's socket setup moved to `std` (14 sites gone, 9 of them outside
-tests), so the tree holds **432** and that is the budget.*
+tests), so the tree held **432** and that was the budget that day. The budget
+is whatever `scripts/unsafe-budget` holds, which is lowered as work lands: it was
+375 on 2026-12-17.*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

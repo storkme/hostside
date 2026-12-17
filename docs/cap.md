@@ -142,6 +142,12 @@ HTTP API (HS-164, 2026-12-16). A `backend`'s matching of paths and query, and
 an `http_route`'s headers and credential, in one entry.
 
 ```toml
+[upstreams.jira]
+kind = "http"
+base = "https://jira.example.com"
+auth = { kind = "bearer_file", file = "/etc/hostside-gateway/keys/jira.key" }
+timeout_secs = 60
+
 [capabilities.jira]
 kind = "http_api"
 upstream = "jira"
@@ -1502,7 +1508,7 @@ provider has, `/v1/chat/completions`. So: **template = the provider's whole
 path, less any path the upstream's `base` already has; base URL =
 `/call/<capability>` + the part of the template the client does not add.** The
 gateway matches `<rest>` against the template first and only then puts the
-`base`'s path in front (`crates/cap-gateway/src/plan.rs:264`): with
+`base`'s path in front (the `http_route` arm of `plan` in `crates/cap-gateway/src/plan.rs`, where the destination takes the upstream's `base().prefix`): with
 `base = "https://example.com/api"`, the template `/v1/chat` and a client that
 appends `/chat`, the guest's base URL is `/call/<capability>/v1` and the
 provider is sent `/api/v1/chat`. The example below has a `base` with no path.
@@ -1539,9 +1545,9 @@ request body, a cookie session):
   gateway, and never reaches the provider. Once the checks every call gets
   have passed (a plain path, a capability the menu has, a grant for it: *A
   call*), the route's own begin with the method
-  (`crates/cap-gateway/src/plan.rs:170`): a method the entry does not take is
+  (the `METHOD` refusal in `plan`, `crates/cap-gateway/src/plan.rs`): a method the entry does not take is
   `bad_request` 405; a `GET` or `HEAD` with a body is `bad_request` 400
-  next (`crates/cap-gateway/src/plan.rs:176`); and a path outside the template,
+  next (the `NO_BODY` refusal in `plan`, `crates/cap-gateway/src/plan.rs`); and a path outside the template,
   past those two, is `scope` 403. A client
   whose normal work includes calls the menu does not hold (a start-up probe,
   `GET /v1/models`, a call to count tokens) sees those fail; whether it carries
@@ -1565,8 +1571,7 @@ request body, a cookie session):
 - **A client that keeps a session in a cookie.** No cookie goes either way: a
   caller's `Cookie` can't be on `allow_headers`, and a provider's `Set-Cookie`
   is taken off every answer before the caller sees it
-  (`crates/cap-gateway/src/backend.rs:164`, used for every call at
-  `crates/cap-gateway/src/serve.rs:733`). An API that logs a client in and
+  (`stripped_from_response` in `crates/cap-gateway/src/backend.rs`, applied to every call by `response_headers`, which `crates/cap-gateway/src/serve.rs` calls on each relayed answer). An API that logs a client in and
   then wants the cookie back does not work this way; one that takes the key
   on every call does.
 - **A client that refuses a plain `http://` base URL**: none was found. The
@@ -1576,7 +1581,7 @@ request body, a cookie session):
 - **A request body in a coding the gateway will not pass**: `Content-Encoding`
   and `Transfer-Encoding` cannot be on `allow_headers` (`--check-config`
   refuses them, with `connection`, `keep-alive`, `te`, `trailer`, `upgrade` and
-  any `proxy-*`; `crates/cap-gateway/src/config.rs:718`), so they never go on. A
+  any `proxy-*`; `never_forwarded` in `crates/cap-gateway/src/config.rs`), so they never go on. A
   client that compresses its request bodies would have the header that says so
   dropped, and the provider would be sent the bytes without it (not tried); one
   that does not is fine.
@@ -1593,14 +1598,14 @@ request body, a cookie session):
 ### A header the capability does not list is dropped, not refused
 
 `allow_headers` is the caller's headers that go on; **no other does**
-(`crates/cap-gateway/src/plan.rs:201-206`: a loop over `allow_headers` copies
+(`listed_headers` in `crates/cap-gateway/src/plan.rs`: a loop over `allow_headers` copies
 those headers from the request into a new header map, and `User-Agent` is then
 set to `hostside-gateway`; the names `--check-config` refuses are
-`never_forwarded` in `crates/cap-gateway/src/config.rs:718`). An ordinary header
+`never_forwarded` in `crates/cap-gateway/src/config.rs`). An ordinary header
 that is not on the list is left behind, and the call is made without it if
 the rest of the checks pass. Leaving it behind is not a refusal and is not
 logged as one. (A `Capability-*` header is not ordinary: the gateway refuses
-a call that carries one before anything else, `crates/cap-gateway/src/serve.rs:446`.) A client's own `Authorization` is never on the list, so it
+a call that carries one before anything else, the "No claim to be the gateway" check in `handle`, `crates/cap-gateway/src/serve.rs`.) A client's own `Authorization` is never on the list, so it
 is dropped the same way, and the gateway's `auth` is what the provider sees.
 Only a name `--check-config` refuses (`authorization`, `cookie`, `host`,
 `user-agent`, hop-by-hop headers, and the rest of *Upstreams*' list) is an
@@ -1718,7 +1723,7 @@ refusals are what the run shows.
 
 An agent CLI that speaks MCP can be given a sandbox's capabilities as tools, with nothing to
 configure on the host. `hostside-cap-mcp` is a small static program of the guest's image
-(`/usr/local/bin/hostside-cap-mcp`, `crates/cap-mcp`, the standard library and `serde_json`
+(`/usr/local/bin/hostside-cap-mcp`, `crates/cap-mcp`, the standard library, `serde_json` and `socket2`
 alone) that the CLI starts as a **stdio MCP server**: newline-delimited JSON-RPC 2.0 on its
 standard input and output, nothing but protocol lines on the output, diagnostics on standard
 error. It answers `initialize` (with the protocol version the client names), `ping`,
@@ -2003,7 +2008,7 @@ was is in the audit, by the time.
   a repository and an owner outside the grant, refused with no request
   and no mint; the API route with the guest's own `Authorization` and
   `Cookie` replaced by the gateway's token; a revoke cutting two clones
-  in flight within a tenth of a second; **no token anywhere in the
+  in flight within seconds (the proof allows 8 s; uncut, they last half a minute); **no token anywhere in the
   guest's files or processes afterwards**; and none in the gateway's log,
   metrics or audit. For pull requests of one's own (the stand-in holding
   pull requests, reviews and comments the proof puts there): `/_grants`
@@ -2219,9 +2224,9 @@ defines one more client, `dev`, whose API socket is `$HOSTSIDE_HOLD_DIR/dev/api.
 is the uid that ran the script (the broker's usual `SO_PEERCRED` check; Docker here maps no
 uids, so the host's uid is the container's). `dev` may keep 2 persistent sandboxes of 4, runs 2
 at a time, and holds the proof's menu on `test-org/test-repo` with branch prefix `bot/`:
-`git.fetch`, `git.push`, `github.pr` and Proposal 0006's six, in two grant sets, `read`
+`git.fetch`, `git.push`, `github.pr`, `github.pr.update` and Proposal 0006's six, in two grant sets, `read`
 (`git.fetch` and the four reads) and `work` (`read`, `git.push`, `github.pr`,
-`github.pr.comment`, `github.pr.close`), a third, `tools`, of the MCP capability below, and no `default_grant_set`: a create names its set.
+`github.pr.comment`, `github.pr.close`, `github.pr.update`), a third, `tools`, of the MCP capability below, and no `default_grant_set`: a create names its set.
 A session of `dev` is the time from a create or a resume to a stop or to its deadline, and the broker's ceiling on
 it is 30 minutes (`timeout_max_ms`), measured from the latest start; a persistent sandbox keeps its workspace across a
 stop, and a resume of a stopped sandbox starts a new session (a resume of a running one keeps its own). `HOSTSIDE_HOLD_SESSION_MAX_SECS`, whole seconds from 60 to 86400 (set but empty is

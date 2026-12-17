@@ -211,9 +211,13 @@ a guest that floods its proxy ends only its own proxy.</p>
 <p><code>Prefix::parse</code> takes an address or <code>address/length</code> as the standard library
 writes them, with no bits set past the length (<code>10.1.2.3/8</code> is refused, not
 read as <code>10.0.0.0/8</code>). <code>Counters::tunnels_open</code> counts every connection the
-proxy took in (past the cap): it is <code>granted</code>, plus every refusal, plus the
-connections the guest closed before their reply; <code>granted</code> counts the
-grants. The counts are read atomically and never move backwards.</p>
+proxy served, which is every one that got a place under the cap: it is
+<code>granted</code>, plus every refusal but one, plus the connections the guest closed
+before their reply; <code>granted</code> counts the grants. A connection refused at the
+cap is closed unread and counted under <code>refused.cap</code> alone, not in
+<code>tunnels_open</code>. The counts are read atomically and the totals never move
+backwards (a single name's own row can be folded into <code>"(others)"</code>, as
+below).</p>
 <p><code>Counters::names</code> (2026-11-29, <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/0009-a-private-audit.md">ADR-0009</a>)
 counts by the hostname a request asked for, as normalised (step 2), once it
 got that far: a <code>bad_name</code>, a literal, a greeting or a command refused, or a
@@ -1035,7 +1039,7 @@ ever typed into the guest); stdout and stderr are one pipe, the console.</p></li
 <li><p>Readiness: the runner connects to <code>v.sock</code> in the jail's root, sends
 <code>CONNECT 2500\n</code>, reads <code>OK …\n</code> a byte at a time (so nothing of the
 agent's first frame is consumed), reads the agent's <code>ready</code> frame (at most
-4 KiB; its <code>v</code> must be the protocol's (<code>VERSION</code>, 2): another version ends
+4 KiB; its <code>v</code> must be the protocol's (<code>VERSION</code>, 3): another version ends
 the boot at once, both versions in the <code>boot_failed</code> words, since the image
 is then not of this build; its <code>work</code> kept only as one of <code>rw</code>, <code>ro</code>,
 <code>none</code>, and its <code>build</code> only as a word of at most 64 of <code>[A-Za-z0-9._+-]</code>,
@@ -1456,6 +1460,10 @@ that the proxy's list is the policy (0003, section 3), so
 <code>snapshot_expiry_ms</code> go; and how long the broker keeps a finished command's
 exit once the agent has pruned its directory.</p>
 <h2 id="proving-it">Proving it</h2>
+<p>This section describes the proof harness of 2026-11-29, with its fake proxy. The
+proof today is <code>scripts/kvm_proof.sh</code>, which runs the real runner with the real
+proxy (<code>hostside-proxy</code>) and the rest of the stack in a container with <code>/dev/kvm</code>
+(<em>Try it</em> in <a href="index.html">README.md</a> says how).</p>
 <p>On a development machine, under docker with <code>/dev/kvm</code>, under
 <code>timeout</code> (the jailer needs root, which the container gives; the machine's
 user has none). On the first host (2026-11-29) the deploy's smoke, as the bot's uid
@@ -1504,8 +1512,7 @@ refusals, the state machine, deadlines, limits, <code>copy_of</code>, the end's 
 SIGKILL keeping its slot), a disk that grows and never shrinks, wildcard
 entries, <code>open</code>'s relay, the peer-uid wall, the reconciliation, and the
 proxy's process against <code>hostside-fake-proxy</code>).</p>
-<p><strong>Left for the real proxy</strong> (<code>crates/proxy</code>, being built; the same proof
-with <code>--real-proxy</code> once it is merged): reaches a real name through the real
+<p><strong>Left for the real proxy</strong> (<code>crates/proxy</code>, which was being built then): reaches a real name through the real
 proxy (<code>git ls-remote https://github.com/…</code> under a list of <code>github.com</code>);
 is refused a name off the list, and a listed name that resolves to a private
 address (a test name in the container's <code>/etc/hosts</code>); swaps the list live

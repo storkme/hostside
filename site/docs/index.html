@@ -135,7 +135,7 @@ in <a href="https://github.com/storkme/hostside/blob/main/docs/decisions/">docs/
 which document is the authority for what.</p>
 <p>The broker speaks to its runners alone, each over its Unix socket, and to a
 guest's agent through the runner's <code>open</code>: it dials nothing on the network.
-<code>hostsided --check-config [PATH]</code> validates a config, refuses a key the
+<code>/opt/hostside/hostsided --check-config [PATH]</code> validates a config, refuses a key the
 broker no longer knows, and starts nothing. Each program's <code>--check-config</code>
 reads its own file alone; <code>hostside-check</code> (as root) runs the three and then
 reads the three configs together, which is where a grant off the gateway's

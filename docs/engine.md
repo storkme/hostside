@@ -23,7 +23,7 @@ image) and ADR-0006 (detached commands).*
 | agent | `hostside-agent` (`crates/agent`), static musl, about 1.1 MB stripped, at `/usr/local/bin/hostside-agent`, started by the kernel as `init` |
 | workspace | a disk of the sandbox's own (`/dev/vdb`), ext4, made by the runner (blank) and formatted, checked and mounted by the agent at `/work` |
 | network | none: no device. The only way out is the bridge on the guest's loopback, over the vsock to the host's proxy |
-| machine | 1 vCPU, 1 GiB (the runner's choice per sandbox) |
+| machine | by default 1 vCPU and 512 MiB (the create's, or its client's defaults; the runner's choice per sandbox) |
 
 Walls this half keeps, from proposal 0003: **H-6** (no network device;
 every connection is by name to the host's proxy), **H-8** (the host never
@@ -85,6 +85,11 @@ ro root=/dev/vda init=/usr/local/bin/sb-agent
 sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2
 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon
 ```
+
+That is the line the runner writes. The guest's `/proc/cmdline` is longer:
+Firecracker adds words of its own when it starts the guest (`pci=off`, the
+root device again, and one `virtio_mmio.device=` word for each of the guest's
+devices), and the runner adds `sb.new_workspace` for a workspace that is new.
 
 | key | default | meaning |
 |---|---|---|
@@ -225,7 +230,7 @@ close). The host's first frame says what the connection is for.
 
 | type | frame | way | body | then |
 |---|---|---|---|---|
-| `0x01` | `ready` | agent → host | `{"v":3,"agent":"hostside-agent","build":"a1b2c3d","work":"rw","boot_ms":n}` | the first frame of every connection; `build` is the agent's build as `image/build.sh` stamped it (the source's short commit, `+dirty` on an unclean tree), absent when cargo built the agent without it |
+| `0x01` | `ready` | agent → host | `{"v":3,"agent":"sb-agent","build":"a1b2c3d","work":"rw","boot_ms":n}` | the first frame of every connection; `agent` is `sb-agent` today, and becomes `hostside-agent` when the old names go (`crates/agent/src/serve.rs`); `build` is the agent's build as `image/build.sh` stamped it (the source's short commit, `+dirty` on an unclean tree), absent when cargo built the agent without it |
 | `0x02` | `pong` | agent → host | `{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"daemon_alive":bool}` | answers `ping`; the two byte counts are the workspace's (`statvfs`), absent without one; `orphans` is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (`MemTotal` and `MemAvailable` of `/proc/meminfo`, in bytes), absent if it cannot be read; `daemon_alive` is present when `sb.daemon` was configured |
 | `0x10` | `exec` | host → agent | `{"argv":["…"],"env":{},"cwd":"/work","uid":1000}`, and for a detached one `"id":"…"`, `"detach":true` | `started`, the streams, `exit` |
 | `0x11` | `started` | agent → host | `{"pid":n}` | |

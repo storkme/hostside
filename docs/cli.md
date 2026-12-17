@@ -28,7 +28,9 @@ listener*). `hostside` takes the first of:
 
 1. `--sock PATH`;
 2. `$HOSTSIDE_SOCK`;
-3. `/run/hostside/$USER/api.sock`, if it exists.
+3. `/run/hostside/$USER/api.sock`, if it exists;
+4. `/run/sandbox-broker/$USER/api.sock`, the old path, if it exists and the
+   third does not: it is used with a warning, and works until the next release.
 
 With none of them it says which to set, and exits 1 (an attached `run`, `logs` and
 `shell` exit 255 for it, as for any failure of theirs; `environment build`
@@ -84,7 +86,7 @@ runner has no capability setup), and the message carries a short gloss.
 
 Durations are `90` (seconds), `500ms`, `30s`, `10m`, `2h`, `1h30m`, `2d`.
 Sizes are `512M`, `512MiB`, `2G`, `1.5GiB` (all 1024-based); for `--mem` and
-`--disk` a bare number is MiB. Sizes are shown in MiB and GiB.
+`--disk` a bare number is MiB. Sizes are shown in KiB, MiB and GiB.
 
 ## Help, the schema, completions
 
@@ -269,7 +271,8 @@ hostside run "$box" -- git -C /work/sandbox rev-parse HEAD
 
 With no keep flag and no environment keep default, `new` keeps for 1d by
 default when the client may keep and `--env` is absent. Use `--no-keep` for a
-throwaway; it is deleted when it stops, and an idle stop can come before the
+throwaway; it is the broker's to delete once it has stopped: usually within seconds, with no time promised (it is still listed
+until then), and an idle stop can come before the
 session ends. `--env` is refused on kept sandboxes, so with no explicit or
 environment keep default, `new --env NAME=VALUE` makes a throwaway and says
 so on stderr. `--keep --env` is sent and refused by the broker. Disk pressure
@@ -471,7 +474,8 @@ hostside extend sw-dev-1 15m
 
 **`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the
 session used; a kept sandbox keeps its workspace, and a sandbox that is not
-kept is gone), boot a kept one again (`--disk SIZE` grows it; `--timeout DURATION` sets
+kept is the broker's to delete once it has stopped: usually
+within seconds, with no time promised, and it stays listed until then; `hostside new` keeps a workspace for a day unless it is given `--no-keep`, when the client may keep), boot a kept one again (`--disk SIZE` grows it; `--timeout DURATION` sets
 how long the new session runs, as for `new`, and the sandbox keeps it for
 its later resumes; `--wait
 DURATION` waits for running or capacity room with the same syntax and
@@ -577,8 +581,12 @@ create's answer ends `create`, and `upload` begins with it. In order:
    the format refuses is one line each on stderr, every problem found, and
    exit 2 (`recipe`), with nothing asked of the broker (the socket is not
    even looked for). A `DIR` that is not a directory, or cannot be opened
-   or listed, is one line (`hostside: rust-web: not a directory`) and
-   nothing more. A
+   or listed, is one line (`hostside: rust-web: not a directory` for a path
+   that exists and is not a directory; a path that does not exist gets the
+   system's own words, `hostside: rust-web: No such file or directory (os
+   error 2)`) and nothing more. A file named by `setup` must be executable by
+   its owner (`chmod +x setup.sh`), or the build is refused here, at this
+   step, with nothing asked of the broker. A
    problem of the directory is `hostside: <DIR>/<path>:
    <text>` (`hostside: rust-web/x: not a file, a directory or a symlink`),
    one of `recipe.toml` `hostside: recipe.toml: <key>: <text>` (`hostside:
@@ -1113,8 +1121,8 @@ only its `.git` goes up, as one tar.gz (`PUT …/files`, as `cp` uploads),
 then the checkout in the sandbox (`git reset --hard`). No submodule content
 and no LFS object goes up, only git's objects: the sandbox has the gitlinks
 and the pointer files. A tarball over
-your client's upload cap (`hostside status`; the broker's hard cap is 32
-MiB) is refused before a byte, with the size: "the first 20 commits of the
+your client's upload cap (`hostside status`; the broker's own limit is
+`[limits] upload_max_bytes`, 32 MiB unless the operator set another) is refused before a byte, with the size: "the first 20 commits of the
 repository pack to 40 MiB, over your upload cap of 32 MiB: try a smaller
 `--history`". It is not retried with less history. An update's bundle is
 held to the same cap, the same way ("what the sandbox lacks of the commit's
@@ -1358,7 +1366,7 @@ The limits:
 
 - In: the first push's tar.gz and an update's bundle are each at most your
   client's upload cap (`hostside status`, `caps.upload_max_bytes`; the
-  broker's hard cap, 32 MiB, when it names none). Over it, refused before
+  broker's `[limits] upload_max_bytes`, 32 MiB unless the operator set another). Over it, refused before
   a byte, with the size and, for a first push, the way out, "try a smaller
   `--history`".
 - Out: a fetch's bundle is at most the most one read from a sandbox takes

@@ -169,7 +169,13 @@ of an HTTP API.</p>
 <p><code>kind = "http_api"</code> (upstream: <code>http</code>): <strong>every path under a prefix</strong> of an
 HTTP API (HS-164, 2026-12-16). A <code>backend</code>'s matching of paths and query, and
 an <code>http_route</code>'s headers and credential, in one entry.</p>
-<pre tabindex="0"><code class="language-toml"><span class="hl-section">[capabilities.jira]</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.jira]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://jira.example.com"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer_file"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/keys/jira.key"</span> <span class="hl-punct">}</span>
+<span class="hl-key">timeout_secs</span> <span class="hl-punct">=</span> <span class="hl-number">60</span>
+
+<span class="hl-section">[capabilities.jira]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_api"</span>
 <span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"jira"</span>
 <span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
@@ -1330,7 +1336,7 @@ provider has, <code>/v1/chat/completions</code>. So: <strong>template = the prov
 path, less any path the upstream's <code>base</code> already has; base URL =
 <code>/call/&lt;capability&gt;</code> + the part of the template the client does not add.</strong> The
 gateway matches <code>&lt;rest&gt;</code> against the template first and only then puts the
-<code>base</code>'s path in front (<code>crates/cap-gateway/src/plan.rs:264</code>): with
+<code>base</code>'s path in front (the <code>http_route</code> arm of <code>plan</code> in <code>crates/cap-gateway/src/plan.rs</code>, where the destination takes the upstream's <code>base().prefix</code>): with
 <code>base = "https://example.com/api"</code>, the template <code>/v1/chat</code> and a client that
 appends <code>/chat</code>, the guest's base URL is <code>/call/&lt;capability&gt;/v1</code> and the
 provider is sent <code>/api/v1/chat</code>. The example below has a <code>base</code> with no path.</p>
@@ -1365,9 +1371,9 @@ provider refuses. Putting the real key in the guest for it defeats the point.</l
 gateway, and never reaches the provider. Once the checks every call gets
 have passed (a plain path, a capability the menu has, a grant for it: <em>A
 call</em>), the route's own begin with the method
-(<code>crates/cap-gateway/src/plan.rs:170</code>): a method the entry does not take is
+(the <code>METHOD</code> refusal in <code>plan</code>, <code>crates/cap-gateway/src/plan.rs</code>): a method the entry does not take is
 <code>bad_request</code> 405; a <code>GET</code> or <code>HEAD</code> with a body is <code>bad_request</code> 400
-next (<code>crates/cap-gateway/src/plan.rs:176</code>); and a path outside the template,
+next (the <code>NO_BODY</code> refusal in <code>plan</code>, <code>crates/cap-gateway/src/plan.rs</code>); and a path outside the template,
 past those two, is <code>scope</code> 403. A client
 whose normal work includes calls the menu does not hold (a start-up probe,
 <code>GET /v1/models</code>, a call to count tokens) sees those fail; whether it carries
@@ -1391,8 +1397,7 @@ the narrow one. Nothing groups capabilities under one base URL.</li>
 <li><strong>A client that keeps a session in a cookie.</strong> No cookie goes either way: a
 caller's <code>Cookie</code> can't be on <code>allow_headers</code>, and a provider's <code>Set-Cookie</code>
 is taken off every answer before the caller sees it
-(<code>crates/cap-gateway/src/backend.rs:164</code>, used for every call at
-<code>crates/cap-gateway/src/serve.rs:733</code>). An API that logs a client in and
+(<code>stripped_from_response</code> in <code>crates/cap-gateway/src/backend.rs</code>, applied to every call by <code>response_headers</code>, which <code>crates/cap-gateway/src/serve.rs</code> calls on each relayed answer). An API that logs a client in and
 then wants the cookie back does not work this way; one that takes the key
 on every call does.</li>
 <li><strong>A client that refuses a plain <code>http://</code> base URL</strong>: none was found. The
@@ -1402,7 +1407,7 @@ relay speaks plain HTTP; it was not looked for beyond these two.</li>
 <li><strong>A request body in a coding the gateway will not pass</strong>: <code>Content-Encoding</code>
 and <code>Transfer-Encoding</code> cannot be on <code>allow_headers</code> (<code>--check-config</code>
 refuses them, with <code>connection</code>, <code>keep-alive</code>, <code>te</code>, <code>trailer</code>, <code>upgrade</code> and
-any <code>proxy-*</code>; <code>crates/cap-gateway/src/config.rs:718</code>), so they never go on. A
+any <code>proxy-*</code>; <code>never_forwarded</code> in <code>crates/cap-gateway/src/config.rs</code>), so they never go on. A
 client that compresses its request bodies would have the header that says so
 dropped, and the provider would be sent the bytes without it (not tried); one
 that does not is fine.</li>
@@ -1418,14 +1423,14 @@ and made no call, until <code>socksio</code> was installed beside it.</li>
 </ul>
 <h3 id="a-header-the-capability-does-not-list-is-dropped-not-refused">A header the capability does not list is dropped, not refused</h3>
 <p><code>allow_headers</code> is the caller's headers that go on; <strong>no other does</strong>
-(<code>crates/cap-gateway/src/plan.rs:201-206</code>: a loop over <code>allow_headers</code> copies
+(<code>listed_headers</code> in <code>crates/cap-gateway/src/plan.rs</code>: a loop over <code>allow_headers</code> copies
 those headers from the request into a new header map, and <code>User-Agent</code> is then
 set to <code>hostside-gateway</code>; the names <code>--check-config</code> refuses are
-<code>never_forwarded</code> in <code>crates/cap-gateway/src/config.rs:718</code>). An ordinary header
+<code>never_forwarded</code> in <code>crates/cap-gateway/src/config.rs</code>). An ordinary header
 that is not on the list is left behind, and the call is made without it if
 the rest of the checks pass. Leaving it behind is not a refusal and is not
 logged as one. (A <code>Capability-*</code> header is not ordinary: the gateway refuses
-a call that carries one before anything else, <code>crates/cap-gateway/src/serve.rs:446</code>.) A client's own <code>Authorization</code> is never on the list, so it
+a call that carries one before anything else, the "No claim to be the gateway" check in <code>handle</code>, <code>crates/cap-gateway/src/serve.rs</code>.) A client's own <code>Authorization</code> is never on the list, so it
 is dropped the same way, and the gateway's <code>auth</code> is what the provider sees.
 Only a name <code>--check-config</code> refuses (<code>authorization</code>, <code>cookie</code>, <code>host</code>,
 <code>user-agent</code>, hop-by-hop headers, and the rest of <em>Upstreams</em>' list) is an
@@ -1517,7 +1522,7 @@ refusals are what the run shows.</p>
 <h2 id="capabilities-as-mcp-tools-hostside-cap-mcp">Capabilities as MCP tools: <code>hostside-cap-mcp</code></h2>
 <p>An agent CLI that speaks MCP can be given a sandbox's capabilities as tools, with nothing to
 configure on the host. <code>hostside-cap-mcp</code> is a small static program of the guest's image
-(<code>/usr/local/bin/hostside-cap-mcp</code>, <code>crates/cap-mcp</code>, the standard library and <code>serde_json</code>
+(<code>/usr/local/bin/hostside-cap-mcp</code>, <code>crates/cap-mcp</code>, the standard library, <code>serde_json</code> and <code>socket2</code>
 alone) that the CLI starts as a <strong>stdio MCP server</strong>: newline-delimited JSON-RPC 2.0 on its
 standard input and output, nothing but protocol lines on the output, diagnostics on standard
 error. It answers <code>initialize</code> (with the protocol version the client names), <code>ping</code>,
@@ -1778,7 +1783,7 @@ and of an allowed with a forbidden ref, each refused with nothing sent;
 a repository and an owner outside the grant, refused with no request
 and no mint; the API route with the guest's own <code>Authorization</code> and
 <code>Cookie</code> replaced by the gateway's token; a revoke cutting two clones
-in flight within a tenth of a second; <strong>no token anywhere in the
+in flight within seconds (the proof allows 8 s; uncut, they last half a minute); <strong>no token anywhere in the
 guest's files or processes afterwards</strong>; and none in the gateway's log,
 metrics or audit. For pull requests of one's own (the stand-in holding
 pull requests, reviews and comments the proof puts there): <code>/_grants</code>
@@ -1986,9 +1991,9 @@ defines one more client, <code>dev</code>, whose API socket is <code>$HOSTSIDE_H
 is the uid that ran the script (the broker's usual <code>SO_PEERCRED</code> check; Docker here maps no
 uids, so the host's uid is the container's). <code>dev</code> may keep 2 persistent sandboxes of 4, runs 2
 at a time, and holds the proof's menu on <code>test-org/test-repo</code> with branch prefix <code>bot/</code>:
-<code>git.fetch</code>, <code>git.push</code>, <code>github.pr</code> and Proposal 0006's six, in two grant sets, <code>read</code>
+<code>git.fetch</code>, <code>git.push</code>, <code>github.pr</code>, <code>github.pr.update</code> and Proposal 0006's six, in two grant sets, <code>read</code>
 (<code>git.fetch</code> and the four reads) and <code>work</code> (<code>read</code>, <code>git.push</code>, <code>github.pr</code>,
-<code>github.pr.comment</code>, <code>github.pr.close</code>), a third, <code>tools</code>, of the MCP capability below, and no <code>default_grant_set</code>: a create names its set.
+<code>github.pr.comment</code>, <code>github.pr.close</code>, <code>github.pr.update</code>), a third, <code>tools</code>, of the MCP capability below, and no <code>default_grant_set</code>: a create names its set.
 A session of <code>dev</code> is the time from a create or a resume to a stop or to its deadline, and the broker's ceiling on
 it is 30 minutes (<code>timeout_max_ms</code>), measured from the latest start; a persistent sandbox keeps its workspace across a
 stop, and a resume of a stopped sandbox starts a new session (a resume of a running one keeps its own). <code>HOSTSIDE_HOLD_SESSION_MAX_SECS</code>, whole seconds from 60 to 86400 (set but empty is

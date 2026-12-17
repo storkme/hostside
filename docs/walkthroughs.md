@@ -7,6 +7,10 @@ if a script block below differs from its file. It is run by hand against a held 
 is not checked by anything. Walkthrough 6 is opt-in and apart: it makes real requests to the public crate registry,
 so `run_all.py` never runs it and it does nothing unless it is started on purpose.
 
+The scripts need the held stack below. The steps of walkthroughs 6 and 7 do not need its grants, though: on an ordinary client with no grants
+they work as `hostside` commands (`hostside new`, `hostside profile`, `hostside run`; and `hostside forward BOX PORT`, which does what
+`scripts/hostside_forward.py` does in walkthrough 7), within the client's own size limits, which may be smaller than the 2 vCPUs, 4 GB and 24 GB disk walkthrough 6 asks for.
+
 The names the walkthroughs use (`jira.mcp`, `tools.mcp`, the grant sets `read`, `work`, `tools`, `think`, `agent`) are
 the held stack's own, not a recommended interface; a deployment names its own. The held stack itself is described in
 [cap.md](cap.md) (*A local stack to develop a consumer against*).
@@ -407,7 +411,7 @@ is not in the sandbox's grants. The gateway reads the sandbox's grants at each c
 
 **Limits.** The pattern is the client's: it decides when to widen, and a prompt injected into the sandbox cannot widen
 itself, because the grants API is on the broker's socket, which a guest cannot reach. Widening is the client's only
-if its `switch` is `own-profiles`, and only by naming one of its configured grant sets: `{"grants": [...]}` with a
+if its `widen` is `own-profiles` (`switch` is the key's old name), and only by naming one of its configured grant sets: `{"grants": [...]}` with a
 name the sandbox does not hold is refused `403 broker_widen`, as is any widening by a `tighten-only` client. The
 guest's git helper refuses an unforced push that is not a fast-forward, as Git does, but that is the courtesy of an
 honest client: the gateway judges where a ref may move, not its history, so a forced push, or a client that is not

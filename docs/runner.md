@@ -134,9 +134,13 @@ pub fn interface_prefixes() -> io::Result<Vec<Prefix>>;
 `Prefix::parse` takes an address or `address/length` as the standard library
 writes them, with no bits set past the length (`10.1.2.3/8` is refused, not
 read as `10.0.0.0/8`). `Counters::tunnels_open` counts every connection the
-proxy took in (past the cap): it is `granted`, plus every refusal, plus the
-connections the guest closed before their reply; `granted` counts the
-grants. The counts are read atomically and never move backwards.
+proxy served, which is every one that got a place under the cap: it is
+`granted`, plus every refusal but one, plus the connections the guest closed
+before their reply; `granted` counts the grants. A connection refused at the
+cap is closed unread and counted under `refused.cap` alone, not in
+`tunnels_open`. The counts are read atomically and the totals never move
+backwards (a single name's own row can be folded into `"(others)"`, as
+below).
 
 `Counters::names` (2026-11-29, [ADR-0009](decisions/0009-a-private-audit.md))
 counts by the hostname a request asked for, as normalised (step 2), once it
@@ -1056,7 +1060,7 @@ does not outlive its proxy**: a proxy that ends while its
 5. Readiness: the runner connects to `v.sock` in the jail's root, sends
    `CONNECT 2500\n`, reads `OK …\n` a byte at a time (so nothing of the
    agent's first frame is consumed), reads the agent's `ready` frame (at most
-   4 KiB; its `v` must be the protocol's (`VERSION`, 2): another version ends
+   4 KiB; its `v` must be the protocol's (`VERSION`, 3): another version ends
    the boot at once, both versions in the `boot_failed` words, since the image
    is then not of this build; its `work` kept only as one of `rw`, `ro`,
    `none`, and its `build` only as a word of at most 64 of `[A-Za-z0-9._+-]`,
@@ -1546,6 +1550,11 @@ exit once the agent has pruned its directory.
 
 ## Proving it
 
+This section describes the proof harness of 2026-11-29, with its fake proxy. The
+proof today is `scripts/kvm_proof.sh`, which runs the real runner with the real
+proxy (`hostside-proxy`) and the rest of the stack in a container with `/dev/kvm`
+(*Try it* in [README.md](../README.md) says how).
+
 On a development machine, under docker with `/dev/kvm`, under
 `timeout` (the jailer needs root, which the container gives; the machine's
 user has none). On the first host (2026-11-29) the deploy's smoke, as the bot's uid
@@ -1596,8 +1605,7 @@ SIGKILL keeping its slot), a disk that grows and never shrinks, wildcard
 entries, `open`'s relay, the peer-uid wall, the reconciliation, and the
 proxy's process against `hostside-fake-proxy`).
 
-**Left for the real proxy** (`crates/proxy`, being built; the same proof
-with `--real-proxy` once it is merged): reaches a real name through the real
+**Left for the real proxy** (`crates/proxy`, which was being built then): reaches a real name through the real
 proxy (`git ls-remote https://github.com/…` under a list of `github.com`);
 is refused a name off the list, and a listed name that resolves to a private
 address (a test name in the container's `/etc/hosts`); swaps the list live

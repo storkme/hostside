@@ -7,10 +7,14 @@ page to the files.*
 
 | setup | files | lines | new idea |
 |---|---|---|---|
-| 1. [Run commands](#1-run-commands) | 3 | 21 | a client, a sandbox, no network |
-| 2. [Install dependencies](#2-install-dependencies) | 3 | 49 | a network profile, opened for a while |
-| 3. [Open a pull request](#3-open-a-pull-request) | 4 | 75 | the capability gateway, and grants |
-| 4. [A model CLI inside](#4-a-model-cli-inside) | 4 | 95 | a second upstream, and a bundle |
+| 1. [Run commands](#1-run-commands) | 3 | 22 | a client, a sandbox, no network |
+| 2. [Install dependencies](#2-install-dependencies) | 8 | 182 | a network profile, opened for a while |
+| 3. [Open a pull request](#3-open-a-pull-request) | 4 | 79 | the capability gateway, and grants |
+| 4. [A model CLI inside](#4-a-model-cli-inside) | 4 | 99 | a second upstream, and a bundle |
+
+*Files and lines count every file of the setup's directory under
+[examples/](../examples/) (setup 2 includes its two recipes), and every line
+in them, comments and blank lines too.*
 
 This page is the config and nothing else. Building the programs, the
 kernel and the image, and installing them, is [install.md](install.md)'s:
@@ -37,7 +41,7 @@ runner refuses, all pass them and fail at the first create.
 `hostside-check` runs the three checks, then reads the files together and
 names each mistake by its file and key (`error: /etc/hostside/config.toml:
 clients.assistant.grants."git.puush": not on the gateway's menu (has: …)`),
-and must end `hostside-check: no errors` before anything starts. It takes
+and its last line must begin `hostside-check: no errors, no warnings` before anything starts; it may go on to say what was not checked (`; N notes said what was not checked`), and off the host a successful run also says `; partial (--off-host)` and what that leaves owed. It takes
 the installed paths by default; `--broker`, `--runner` and `--gateway` name
 others, and a runner or gateway file that is not there is no error (a note
 says which checks were skipped). Where the files are written on another
@@ -79,7 +83,7 @@ all, extends included, and one extend adds at most 10 (`timeout_max_ms`,
 `extend_max_ms`). A create without `--timeout` lives 5 minutes, unless
 `timeout_default_ms` says otherwise.
 
-`hostsided --check-config /etc/hostside/config.toml` prints the most this client may ask:
+`/opt/hostside/hostsided --check-config /etc/hostside/config.toml` prints the most this client may ask:
 `clients: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all`.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is `deny-all`: no hostname at all.
@@ -104,10 +108,10 @@ slots = 4
 - `vm_uid_base`, `proxy_uid_base`: slot *n*'s guest and its proxy run as these uids plus *n*. Ranges no other user is in.
 - `slots`: guests at once, at most.
 
-Memory binds before `slots` here. The runner's default budget is
-3584 MiB, and a guest costs its memory and 192 MiB more: five guests of
-the default 512 MiB fit (3520), a sixth does not. `[limits] mem_budget_mib`
-raises it.
+`slots` binds first here: four guests of the default 512 MiB are 2816 MiB
+against the runner's default budget of 3584 MiB. A guest costs its memory and
+192 MiB more, so with more slots memory would bind: five guests fit (3520), a
+sixth does not. `[limits] mem_budget_mib` raises it.
 
 `examples/01-run-commands/hostside-clients.conf`:
 ```text
@@ -178,8 +182,8 @@ Nothing else changes: the runner's file is the same. An opened profile is
 cut back to `deny-all` after 900 s (`[sweep] network_open_secs`), or after
 the profile's own `open_secs`.
 
-Restart the broker with this config, create a sandbox and move it onto the
-profile:
+Restart the broker with this config (`sudo systemctl restart hostsided`),
+create a sandbox and move it onto the profile:
 
 ```sh
 box=$(sudo -u assistant hostside new --task deps)

@@ -96,7 +96,10 @@
 <a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a>, complete: every key they leave out has a default.
 A test loads each of them through the program that reads it, and holds this
 page to the files.</em></p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>21</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>3</td><td>49</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>75</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>95</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>22</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>8</td><td>182</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>79</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>99</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
+<p><em>Files and lines count every file of the setup's directory under
+<a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a> (setup 2 includes its two recipes), and every line
+in them, comments and blank lines too.</em></p>
 <p>This page is the config and nothing else. Building the programs, the
 kernel and the image, and installing them, is <a href="install.html">install.md</a>'s:
 <code>scripts/install.sh</code> puts the units and the tmpfiles lines of the programs'
@@ -120,7 +123,7 @@ not name, a bundle, a memory, a disk, a vCPU count or a session length the
 runner refuses, all pass them and fail at the first create.
 <code>hostside-check</code> runs the three checks, then reads the files together and
 names each mistake by its file and key (<code>error: /etc/hostside/config.toml: clients.assistant.grants."git.puush": not on the gateway's menu (has: …)</code>),
-and must end <code>hostside-check: no errors</code> before anything starts. It takes
+and its last line must begin <code>hostside-check: no errors, no warnings</code> before anything starts; it may go on to say what was not checked (<code>; N notes said what was not checked</code>), and off the host a successful run also says <code>; partial (--off-host)</code> and what that leaves owed. It takes
 the installed paths by default; <code>--broker</code>, <code>--runner</code> and <code>--gateway</code> name
 others, and a runner or gateway file that is not there is no error (a note
 says which checks were skipped). Where the files are written on another
@@ -157,7 +160,7 @@ talks to, and the runner, which boots the microVMs.</p>
 all, extends included, and one extend adds at most 10 (<code>timeout_max_ms</code>,
 <code>extend_max_ms</code>). A create without <code>--timeout</code> lives 5 minutes, unless
 <code>timeout_default_ms</code> says otherwise.</p>
-<p><code>hostsided --check-config /etc/hostside/config.toml</code> prints the most this client may ask:
+<p><code>/opt/hostside/hostsided --check-config /etc/hostside/config.toml</code> prints the most this client may ask:
 <code>clients: assistant 24 (1024 MiB mem, 4096 MiB disk, 8 workspaces, runner main); 24 long calls in all</code>.
 A sandbox is 512 MiB of memory and a 2048 MiB disk unless the create asks
 otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
@@ -180,10 +183,10 @@ otherwise, and its network is <code>deny-all</code>: no hostname at all.</p>
 <li><code>vm_uid_base</code>, <code>proxy_uid_base</code>: slot <em>n</em>'s guest and its proxy run as these uids plus <em>n</em>. Ranges no other user is in.</li>
 <li><code>slots</code>: guests at once, at most.</li>
 </ul>
-<p>Memory binds before <code>slots</code> here. The runner's default budget is
-3584 MiB, and a guest costs its memory and 192 MiB more: five guests of
-the default 512 MiB fit (3520), a sixth does not. <code>[limits] mem_budget_mib</code>
-raises it.</p>
+<p><code>slots</code> binds first here: four guests of the default 512 MiB are 2816 MiB
+against the runner's default budget of 3584 MiB. A guest costs its memory and
+192 MiB more, so with more slots memory would bind: five guests fit (3520), a
+sixth does not. <code>[limits] mem_budget_mib</code> raises it.</p>
 <p><code>examples/01-run-commands/hostside-clients.conf</code>:</p>
 <pre tabindex="0"><code class="language-text">d /run/hostside/assistant  2750 hostside assistant -
 </code></pre>
@@ -240,8 +243,8 @@ each name to the client's <code>profiles</code> list too.</p>
 <p>Nothing else changes: the runner's file is the same. An opened profile is
 cut back to <code>deny-all</code> after 900 s (<code>[sweep] network_open_secs</code>), or after
 the profile's own <code>open_secs</code>.</p>
-<p>Restart the broker with this config, create a sandbox and move it onto the
-profile:</p>
+<p>Restart the broker with this config (<code>sudo systemctl restart hostsided</code>),
+create a sandbox and move it onto the profile:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task deps<span class="hl-punct">)</span>
 sudo -u assistant hostside profile <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> deps-npm
 </code></pre>

@@ -226,7 +226,8 @@ another, and a union of more than 100 names. That is a refusal,
 profiles, or alone (SPEC.md, <em>A client's own hosts</em>): the project's own
 word for what it fetches from, where a profile's hosts are in the
 operator's config. Only a client that may name its own hosts can use it:
-a trusted client whose config does not write <code>profiles</code> (<code>hostside status</code> prints <code>own hosts  yes</code>). For any other client hostside refuses
+a trusted client whose config does not write <code>profiles</code>. <code>hostside status</code> prints <code>own hosts  yes</code> for such a client, and <code>own hosts  no (profiles written)</code> for a trusted client whose config writes <code>profiles</code>; for
+a client that is not trusted it prints no <code>own hosts</code> line at all. For any other client hostside refuses
 the recipe before a guest boots, naming the hosts (<em>What is checked
 before a guest boots</em>). Each is a host name, or <code>*.</code> and one, lowercased,
 by the broker's rule, which hostside also holds them to when it reads the
@@ -447,7 +448,10 @@ hostside's own proof yet; its comments say what it relies on.</li>
 from it builds and tests this workspace with no network.</p>
 <ul>
 <li>Its directory is built with the repository's <code>Cargo.toml</code> and <code>Cargo.lock</code>
-files beside it and none of its sources (<code>recipe.toml</code> says how). So its
+files under <code>deps/</code> in it, at the paths they have in the repository, and
+none of its sources (<code>recipe.toml</code> says how; the build is run on a copy of
+<code>.hostside/env</code> with <code>deps/</code> added, not on <code>.hostside/env</code> in place: its
+<code>setup.sh</code> stops at once, saying <code>deps/Cargo.lock</code> is not there). So its
 digest, and with <code>--if-changed</code> its build, changes when a dependency does
 and not at every commit.</li>
 <li><code>setup.sh</code> fetches every crate the lock file names, builds them through a
@@ -457,7 +461,7 @@ compiles the workspace's own crates and nothing else.</li>
 <li>It was built by <code>hostside environment build</code> on 2026-12-13, in 68 s on
 2 vCPUs, to 0.9 GiB of its 8 GiB disk. In a sandbox made from that
 environment the workspace built in about 25 s, compiling its own 11 crates
-and nothing else, and <code>cargo test --workspace --locked</code> passed all 1569
+(the workspace's count that day; it has 12 now) and nothing else, and <code>cargo test --workspace --locked</code> passed all 1569
 tests with nothing downloaded, in 2.4 GiB of the disk. The same steps made
 by hand on the <code>deny-all</code> profile gave the same result, with about 1 GiB of
 the guest's memory in use at the most. It is not part of hostside's own

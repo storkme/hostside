@@ -56,7 +56,7 @@ which document is the authority for what.
 
 The broker speaks to its runners alone, each over its Unix socket, and to a
 guest's agent through the runner's `open`: it dials nothing on the network.
-`hostsided --check-config [PATH]` validates a config, refuses a key the
+`/opt/hostside/hostsided --check-config [PATH]` validates a config, refuses a key the
 broker no longer knows, and starts nothing. Each program's `--check-config`
 reads its own file alone; `hostside-check` (as root) runs the three and then
 reads the three configs together, which is where a grant off the gateway's
@@ -131,8 +131,9 @@ a client so the refusal past `long_calls_max` does, and a small CPU budget,
 so every `cap` word a client can meet is in it. Between them the files hold
 every refusal code but `broker_internal` and `broker_client_gone` (which no
 client ever receives: it is logged when a client hangs up on a read or while
-a create or resume waits for room), and
-`broker_resume_policy`, reserved and never sent. The files are golden: a run that differs fails, and leaves what it
+a create or resume waits for room), `broker_held`, `broker_protected` and
+`broker_conflict` (which the broker does send, and which no contract file
+shows yet), and `broker_resume_policy`, reserved and never sent. The files are golden: a run that differs fails, and leaves what it
 got in `target/contract-broker-<name>.json`. After an intended change:
 
 ```sh
@@ -434,7 +435,7 @@ status keys and the refusal codes. In short:
   `duration_ms`, `ingress_bytes`, `egress_bytes`) for the session it
   stopped. A persistent sandbox keeps its workspace (its `snapshot`) until
   you delete it (deploy/config.toml drops it after 7 days unused) or until
-  the expiry its create asked for; a non-persistent one is deleted at once.
+  the expiry its create asked for; a non-persistent one is the broker's to delete once its session has ended, usually within seconds of a stop, with no time promised (*Resume* in SPEC.md); it is still listed until then.
 - Every command is the agent's to keep: it runs on when its client hangs up,
   and can be listed, waited on, read and killed by id (`c-<n>`). Attached,
   it streams ND-JSON `{"stream","data"}` lines (one per output frame, never

@@ -167,8 +167,10 @@ environment*).
   profiles, or alone (SPEC.md, *A client's own hosts*): the project's own
   word for what it fetches from, where a profile's hosts are in the
   operator's config. Only a client that may name its own hosts can use it:
-  a trusted client whose config does not write `profiles` (`hostside
-  status` prints `own hosts  yes`). For any other client hostside refuses
+  a trusted client whose config does not write `profiles`. `hostside
+  status` prints `own hosts  yes` for such a client, and `own hosts  no
+  (profiles written)` for a trusted client whose config writes `profiles`; for
+  a client that is not trusted it prints no `own hosts` line at all. For any other client hostside refuses
   the recipe before a guest boots, naming the hosts (*What is checked
   before a guest boots*). Each is a host name, or `*.` and one, lowercased,
   by the broker's rule, which hostside also holds them to when it reads the
@@ -457,7 +459,10 @@ holds two:
 from it builds and tests this workspace with no network.
 
 - Its directory is built with the repository's `Cargo.toml` and `Cargo.lock`
-  files beside it and none of its sources (`recipe.toml` says how). So its
+  files under `deps/` in it, at the paths they have in the repository, and
+  none of its sources (`recipe.toml` says how; the build is run on a copy of
+  `.hostside/env` with `deps/` added, not on `.hostside/env` in place: its
+  `setup.sh` stops at once, saying `deps/Cargo.lock` is not there). So its
   digest, and with `--if-changed` its build, changes when a dependency does
   and not at every commit.
 - `setup.sh` fetches every crate the lock file names, builds them through a
@@ -467,7 +472,7 @@ from it builds and tests this workspace with no network.
 - It was built by `hostside environment build` on 2026-12-13, in 68 s on
   2 vCPUs, to 0.9 GiB of its 8 GiB disk. In a sandbox made from that
   environment the workspace built in about 25 s, compiling its own 11 crates
-  and nothing else, and `cargo test --workspace --locked` passed all 1569
+  (the workspace's count that day; it has 12 now) and nothing else, and `cargo test --workspace --locked` passed all 1569
   tests with nothing downloaded, in 2.4 GiB of the disk. The same steps made
   by hand on the `deny-all` profile gave the same result, with about 1 GiB of
   the guest's memory in use at the most. It is not part of hostside's own

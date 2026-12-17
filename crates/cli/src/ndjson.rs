@@ -17,6 +17,8 @@ pub enum Line {
     Cut { cut: bool },
     Exit { code: Option<i64>, duration_ms: Option<u64>, timed_out: bool, capped: bool },
     Error { code: String, message: String },
+    /// The last line of a snapshot of a command that still runs (`logs --no-follow`).
+    Running,
     /// A line of a shape this client does not know: passed over.
     Other,
 }
@@ -37,6 +39,9 @@ pub fn parse(line: &[u8]) -> Line {
     }
     if let Some(cut) = v.get("cut").and_then(Value::as_bool) {
         return Line::Cut { cut };
+    }
+    if v.get("running").and_then(Value::as_bool) == Some(true) {
+        return Line::Running;
     }
     if v.get("exit_code").is_some() || v.get("duration_ms").is_some() {
         return Line::Exit {
@@ -83,6 +88,8 @@ pub enum End {
     Error { code: String, message: String },
     /// A console's last line.
     Cut(bool),
+    /// A snapshot's last line: the command still runs.
+    Running,
     /// No last line: the connection broke (why).
     Broke(String),
 }
@@ -108,6 +115,8 @@ pub fn outcome(end: &End) -> (i32, Option<String>) {
         End::Error { code, message } => (EXIT_FAILED, Some(format!("{code}: {message}"))),
         // No command's stream ends so: one that does is no command's.
         End::Cut(_) => (EXIT_FAILED, Some("the output stream ended with a console's last line".into())),
+        // What there is now of a command that runs on: read, and nothing failed.
+        End::Running => (0, None),
         End::Broke(why) => (EXIT_FAILED, Some(format!("the output stream ended without an exit line: {why}"))),
     }
 }
@@ -128,6 +137,7 @@ pub async fn follow(body: hyper::body::Incoming, mut each: impl FnMut(&Line, &[u
             Line::Exit { code, duration_ms, timed_out, capped } => *end = Some(End::Exit { code, duration_ms, timed_out, capped }),
             Line::Error { code, message } => *end = Some(End::Error { code, message }),
             Line::Cut { cut } => *end = Some(End::Cut(cut)),
+            Line::Running => *end = Some(End::Running),
             _ => {}
         }
     };
@@ -180,6 +190,8 @@ mod tests {
         assert_eq!(parse(br#"{"cut":true}"#), Line::Cut { cut: true });
         assert_eq!(parse(br#"{"cut":false}"#), Line::Cut { cut: false });
         assert_eq!(parse(br#"{"cut":"yes"}"#), Line::Other);
+        assert_eq!(parse(br#"{"running":true}"#), Line::Running);
+        assert_eq!(parse(br#"{"running":false}"#), Line::Other);
         assert_eq!(parse(b"not json"), Line::Other);
         assert_eq!(parse(br#"{"stream":"other","data":"x"}"#), Line::Other);
         assert_eq!(parse(br#"{"something":"new"}"#), Line::Other);

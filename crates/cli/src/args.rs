@@ -573,7 +573,8 @@ pub enum Commands {
                       stderr to yours as they come. It exits with the command's status when it \
                       ends, as `run` does: for a command still running and for one that has \
                       already ended, with or without --tail, which changes only where the output \
-                      starts. Past the output cap the broker ends the read with an error \
+                      starts. `--no-follow` prints what there is and exits at once, 0 for a \
+                      command that still runs. Past the output cap the broker ends the read with an error \
                       and leaves the command running, and it exits 255.\n\
                       \n\
                       hostside logs sw-dev-1 c-3 --tail 4K\n\
@@ -596,6 +597,15 @@ pub enum Commands {
                          A size: 4K, 1M (1024-based); a bare number is bytes."
         )]
         tail: Option<u64>,
+        #[arg(
+            long = "no-follow",
+            help = "print what there is now and exit, without waiting for the command",
+            long_help = "Print the output there is now, then exit, without waiting for a \
+                         running command to end. A command that is still running: exit 0 \
+                         (with --json, the last line is {\"running\": true}). A command that has \
+                         ended: as without it, its exit status. Works with --tail."
+        )]
+        no_follow: bool,
     },
 
     #[command(
@@ -674,6 +684,41 @@ pub enum Commands {
                          when left out."
         )]
         signal: Option<i64>,
+    },
+
+    #[command(
+        about = "The notices the broker has for you, oldest first; `notices ack ID...` acks them",
+        long_about = "Lists the notices the broker holds for your client and has not seen \
+                      acked, oldest first, one line each: its ID, when, its kind, the sandbox \
+                      and its other fields (a sandbox stopped, a command done, a warning \
+                      before a cut or a delete). With none it prints nothing and exits 0. \
+                      Listing never acks: a notice is listed again until `hostside notices \
+                      ack ID...` acks it, and you ack once the notice is durably recorded on \
+                      your side, not when you have read it. `--wait DURATION` waits for one \
+                      to come when there is none (at most 2m); `--json` prints the broker's \
+                      answer as it came.\n\
+                      \n\
+                      hostside notices\n\
+                      hostside notices --wait 90s\n\
+                      hostside notices ack 412 413",
+        after_long_help = "Exit status: 0; 1 the broker refused (`ack` of an id that is not \
+                          yours: broker_not_found), or could not be reached; 2 a usage \
+                          error.",
+        args_conflicts_with_subcommands = true
+    )]
+    Notices {
+        #[arg(
+            long = "wait",
+            value_name = "DURATION",
+            value_parser = notices_wait_ms,
+            help = "wait for a notice if there is none: at most 2m",
+            long_help = "If there is no notice, wait for one to come: a duration as for \
+                         --timeout, at most 2m (the broker's longest wait). It returns at once \
+                         when there is one, and prints nothing if none came."
+        )]
+        wait_ms: Option<u64>,
+        #[command(subcommand)]
+        cmd: Option<NoticesCommands>,
     },
 
     #[command(
@@ -787,8 +832,9 @@ pub enum Commands {
         visible_alias = "start",
         about = "Boot a stopped kept sandbox again",
         long_about = "Boots a stopped kept sandbox on its workspace again. `--disk` grows \
-                      the workspace, and never shrinks it; the grant options choose among \
-                      the grants it had. A sandbox that was not kept is gone once it \
+                      the workspace, and never shrinks it; `--timeout` sets how long the \
+                      new session runs (the sandbox keeps it for later resumes); the grant \
+                      options choose among the grants it had. A sandbox that was not kept is gone once it \
                       stops, and cannot be resumed. `start` is the same command.\n\
                       \n\
                       hostside stop sw-dev-1 && hostside resume sw-dev-1 --disk 8G",
@@ -807,6 +853,17 @@ pub enum Commands {
                          `new --disk`, a bare number in MiB."
         )]
         disk_mib: Option<u64>,
+        #[arg(
+            long = "timeout",
+            value_name = "DURATION",
+            value_parser = duration_ms,
+            help = "how long the session runs, e.g. 30m (clamped to the cap)",
+            long_help = "The session's lifetime: at its end the guest stops. A duration: 90 \
+                         (seconds), 30m, 2h, 1h30m. Clamped to the cap. `hostside extend` pushes \
+                         it out later. It becomes the sandbox's timeout: a later resume that \
+                         names none uses it too."
+        )]
+        timeout_ms: Option<u64>,
         #[arg(
             long = "wait",
             value_name = "DURATION",
@@ -1216,6 +1273,26 @@ pub enum GitCommands {
 
 /// The commands under `environment`.
 #[derive(Subcommand, Debug, PartialEq)]
+pub enum NoticesCommands {
+    #[command(
+        about = "Ack notices: once each is durably recorded on your side",
+        long_about = "Acks each notice by ID, which stops the broker sending it again. Ack a \
+                      notice once it is durably recorded on your side (in your own records), \
+                      not when you have read it: an acked notice is not listed again. An ID \
+                      that is not one of yours is broker_not_found, and the ones before it \
+                      were acked.\n\
+                      \n\
+                      hostside notices ack 412 413",
+        after_long_help = "Exit status: 0 all acked; 1 the broker refused, or could not be \
+                          reached; 2 a usage error. Nothing on stdout."
+    )]
+    Ack {
+        #[arg(value_name = "ID", required = true, num_args = 1.., help = "a notice's id (from `hostside notices`)")]
+        ids: Vec<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq)]
 pub enum EnvCommands {
     #[command(
         about = "Make an environment from a stopped kept sandbox, or replace one",
@@ -1534,15 +1611,17 @@ pub enum Cmd {
     New(New),
     Run(Run),
     Cmds { name: String, id: Option<String> },
-    Logs { name: String, id: String, tail: Option<u64> },
+    Logs { name: String, id: String, tail: Option<u64>, no_follow: bool },
     Console { name: String, tail: Option<u64> },
     Network { name: String },
     Kill { name: String, id: String, signal: Option<i64> },
+    Notices { wait_ms: Option<u64> },
+    NoticesAck { ids: Vec<u64> },
     Cp { from: Loc, to: Loc },
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
     Grants { name: String, sel: GrantSel },
     Extend { name: String, ms: Option<u64> },
-    Resume { name: String, disk_mib: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel> },
+    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel> },
     Protect { name: String },
     Unprotect { name: String },
     Stop { name: String },
@@ -1570,6 +1649,21 @@ fn duration_ms(s: &str) -> Result<u64, String> {
 /// `--keep` alone or `--keep DURATION`, as the parsed `New`/`EnvSave` carry it: 0 for bare.
 fn keep_of(k: Option<Option<u64>>) -> Option<u64> {
     k.map(|d| d.unwrap_or(0))
+}
+
+/// The most `notices --wait` may ask for: the broker's long-poll limit (SPEC.md, *Notices*).
+const NOTICES_WAIT_MAX_MS: u64 = 120_000;
+
+/// `notices --wait`: a duration from 1 ms to the broker's 120 s, checked here so that a longer
+/// one is a usage error that names the most, not a wait the broker would shorten.
+fn notices_wait_ms(s: &str) -> Result<u64, String> {
+    duration_ms(s).and_then(|ms| {
+        if (1..=NOTICES_WAIT_MAX_MS).contains(&ms) {
+            Ok(ms)
+        } else {
+            Err("a wait for notices is at most 2m (120 seconds)".into())
+        }
+    })
 }
 
 /// `wait_ms` is deliberately checked here as well as by the broker: an impossible wait is a
@@ -1826,6 +1920,7 @@ impl Commands {
             Commands::Console { name, .. } => vec![box_of(&["console"], name)],
             Commands::Network { name } => vec![box_of(&["network"], name)],
             Commands::Kill { name, .. } => vec![box_of(&["kill"], name)],
+            Commands::Notices { .. } => Vec::new(),
             Commands::Cp { src, dst } => [src, dst]
                 .into_iter()
                 .filter_map(|s| match loc(s) {
@@ -1872,10 +1967,12 @@ impl Commands {
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
-            Commands::Logs { name, id, tail } => Cmd::Logs { name, id, tail },
+            Commands::Logs { name, id, tail, no_follow } => Cmd::Logs { name, id, tail, no_follow },
             Commands::Console { name, tail } => Cmd::Console { name, tail },
             Commands::Network { name } => Cmd::Network { name },
             Commands::Kill { name, id, signal } => Cmd::Kill { name, id, signal },
+            Commands::Notices { cmd: Some(NoticesCommands::Ack { ids }), .. } => Cmd::NoticesAck { ids },
+            Commands::Notices { wait_ms, cmd: None } => Cmd::Notices { wait_ms },
             Commands::Cp { src, dst } => {
                 let (from, to) = (loc(&src), loc(&dst));
                 let mut error = |msg: &str| usage(root, "cp", ErrorKind::InvalidValue, msg);
@@ -1897,7 +1994,7 @@ impl Commands {
                 sel: grants.select().expect("clap required one of the three"),
             },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
-            Commands::Resume { name, disk_mib, wait_ms, grants } => Cmd::Resume { name, disk_mib, wait_ms, grants: grants.select() },
+            Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants } => Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select() },
             Commands::Protect { name } => Cmd::Protect { name },
             Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
@@ -1981,13 +2078,15 @@ impl NewOpts {
 const ENVIRONMENT_COMMANDS: &[&str] = &["save", "build", "ls", "show", "rm"];
 /// The words under `git`, for the same.
 const GIT_COMMANDS: &[&str] = &["push", "fetch"];
+/// The word under `notices`, for the same.
+const NOTICES_COMMANDS: &[&str] = &["ack"];
 
 /// The visible aliases of commands (`start`, `resume`'s): command words as the others are, tree
 /// names only through clap's own lookup.
 const ALIASES: &[&str] = &["start"];
 
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
+    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
     "rm", "environment", "git", "forward", "shell", "schema", "completions", "help",
 ];
 
@@ -2020,7 +2119,7 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
             let mut under = |noun: &str, words: &[&str]| {
                 meant.filter(|c| *c == noun).and_then(|_| others.next()).filter(|a| a.to_str().is_some_and(|w| words.contains(&w)))
             };
-            let under = under("environment", ENVIRONMENT_COMMANDS).or_else(|| under("git", GIT_COMMANDS));
+            let under = under("environment", ENVIRONMENT_COMMANDS).or_else(|| under("git", GIT_COMMANDS)).or_else(|| under("notices", NOTICES_COMMANDS));
             // A word that is no command (`help frob`) is clap's to refuse, as it was hostside's.
             if meant.is_none() && !alone {
                 words.to_vec()
@@ -2044,6 +2143,7 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
             let next = out.get(at).and_then(|a| a.to_str());
             if (out[at - 1] == "environment" && next.is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)))
                 || (out[at - 1] == "git" && next.is_some_and(|w| GIT_COMMANDS.contains(&w)))
+                || (out[at - 1] == "notices" && next.is_some_and(|w| NOTICES_COMMANDS.contains(&w)))
             {
                 at += 1;
             }
@@ -2695,6 +2795,11 @@ mod tests {
             ("help environment save", "Usage: hostside environment save"),
             ("help environment save --eli5", "Usage: hostside environment save"),
             ("--eli5 help environment ls", "Usage: hostside environment ls"),
+            ("notices ack --eli5", "Usage: hostside notices ack"),
+            ("--eli5 notices ack", "Usage: hostside notices ack"),
+            ("help notices ack", "Usage: hostside notices ack"),
+            ("notices --eli5", "Usage: hostside notices [OPTIONS]"),
+            ("help notices", "Usage: hostside notices [OPTIONS]"),
             ("environment --eli5", "Usage: hostside environment [OPTIONS] <COMMAND>"),
             ("--eli5 environment", "Usage: hostside environment [OPTIONS] <COMMAND>"),
             ("help environment", "Usage: hostside environment [OPTIONS] <COMMAND>"),
@@ -2714,13 +2819,28 @@ mod tests {
         assert_eq!(cmd("show sw-a-1"), Cmd::Show { name: "sw-a-1".into() });
         assert_eq!(cmd("cmds sw-a-1"), Cmd::Cmds { name: "sw-a-1".into(), id: None });
         assert_eq!(cmd("cmds sw-a-1 c-2"), Cmd::Cmds { name: "sw-a-1".into(), id: Some("c-2".into()) });
-        assert_eq!(cmd("logs sw-a-1 c-2 --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096) });
+        assert_eq!(cmd("logs sw-a-1 c-2 --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096), no_follow: false });
+        assert_eq!(cmd("logs sw-a-1 c-2 --no-follow --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096), no_follow: true });
+        assert_eq!(cmd("logs sw-a-1 c-2 --no-follow"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: None, no_follow: true });
         assert_eq!(cmd("console sw-a-1"), Cmd::Console { name: "sw-a-1".into(), tail: None });
         assert_eq!(cmd("console sw-a-1 --tail 1M"), Cmd::Console { name: "sw-a-1".into(), tail: Some(1 << 20) });
         assert_eq!(cmd("console sw-a-1 --tail 300"), Cmd::Console { name: "sw-a-1".into(), tail: Some(300) });
         assert_eq!(cmd("network sw-a-1"), Cmd::Network { name: "sw-a-1".into() });
         assert_eq!(cmd("kill sw-a-1 c-2 --signal KILL"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: Some(9) });
         assert_eq!(cmd("kill sw-a-1 c-2"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: None });
+        assert_eq!(cmd("notices"), Cmd::Notices { wait_ms: None });
+        assert_eq!(cmd("notices --wait 90s"), Cmd::Notices { wait_ms: Some(90_000) });
+        assert_eq!(cmd("notices --wait 2m"), Cmd::Notices { wait_ms: Some(120_000) });
+        assert_eq!(cmd("notices ack 412"), Cmd::NoticesAck { ids: vec![412] });
+        assert_eq!(cmd("notices ack 412 413 9"), Cmd::NoticesAck { ids: vec![412, 413, 9] });
+        // A wait past the broker's 120 s is a usage error naming the most; so is none, a word, or an ack of nothing.
+        assert!(err("notices --wait 121s").contains("at most 2m"), "{}", err("notices --wait 121s"));
+        assert!(err("notices --wait 3m").contains("at most 2m"));
+        assert!(err("notices --wait soon").contains("not a duration"));
+        assert!(err("notices --wait 0").contains("--wait"));
+        assert!(err("notices ack").contains("<ID>"), "{}", err("notices ack"));
+        assert!(err("notices ack x").contains("invalid value"), "{}", err("notices ack x"));
+        assert!(err("notices ack 1 --wait 5s").contains("--wait"), "{}", err("notices ack 1 --wait 5s"));
         assert!(err("kill sw-a-1 c-2 --signal FOO").contains("--signal"), "{}", err("kill sw-a-1 c-2 --signal FOO"));
         assert!(err("kill sw-a-1 c-2 --signal FOO").contains("a number 1-64"));
         assert_eq!(cmd("profile sw-a-1 deny-all"), Cmd::Profile { name: "sw-a-1".into(), profiles: vec!["deny-all".into()], allow: vec![] });
@@ -2744,9 +2864,11 @@ mod tests {
         assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
         assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
         assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));
-        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), wait_ms: None, grants: None });
-        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])) });
-        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, wait_ms: Some(90_000), grants: None });
+        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), timeout_ms: None, wait_ms: None, grants: None });
+        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])) });
+        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: Some(90_000), grants: None });
+        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(7_200_000), wait_ms: None, grants: None });
+        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(1_800_000), wait_ms: None, grants: None });
         assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None });
         assert!(err("grants sw-a-1").contains("--grant"), "{}", err("grants sw-a-1"));
         assert!(err("grants sw-a-1").contains("Usage: hostside grants"), "{}", err("grants sw-a-1"));

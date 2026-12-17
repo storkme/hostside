@@ -32,6 +32,7 @@
         "snapshot_expiry_ms": null,
         "status": "running",
         "task": "e2e",
+        "timeout_ms": 300000,
         "vcpus": 1,
         "work_free_bytes": 1963982848
       },
@@ -84,6 +85,7 @@
             "exit_code": 0,
             "id": 1,
             "sandbox": "sw-assistant-1",
+            "timed_out": false,
             "type": "done"
           }
         ]
@@ -124,7 +126,8 @@
         "oom": false,
         "signal": null,
         "started_at": "2026-11-08T12:00:00Z",
-        "status": "finished"
+        "status": "finished",
+        "timed_out": false
       },
       "content_type": "application/json",
       "status": 200
@@ -147,7 +150,8 @@
         },
         {
           "duration_ms": 12,
-          "exit_code": 0
+          "exit_code": 0,
+          "timed_out": false
         }
       ],
       "status": 200

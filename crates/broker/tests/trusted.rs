@@ -233,6 +233,25 @@ async fn a_trusted_clients_extend_is_not_clamped_and_the_runner_judges_the_sessi
     assert_eq!(expires(&h, &p) - before, 600_000);
 }
 
+/// HS-169: a trusted client's resume `timeout_ms` is judged as its create's: refused past the
+/// broker's ceiling, and the runner's `too_long` past its session length; nothing is stored.
+#[tokio::test]
+async fn a_trusted_clients_resume_timeout_is_judged_as_its_creates() {
+    let h = start_all().await;
+    let s = h.create("foreman", json!({"timeout_ms": 60_000, "persistent": true})).await;
+    h.stop("foreman", &s).await;
+    let r = h.call("foreman", "POST", &sb(&s, "/resume"), Some(json!({"timeout_ms": 31_536_000_001u64}))).await;
+    assert_eq!(bad_request(&r), "timeout_ms 31536000001 is over 31536000000, the most any host allows");
+    let said = bad_request(&h.call("foreman", "POST", &sb(&s, "/resume"), Some(json!({"timeout_ms": 90_000_000}))).await);
+    assert!(said.contains("max_lifetime_secs"), "{said}");
+    assert_eq!(h.sql::<i64>(&format!("SELECT timeout_ms FROM sandboxes WHERE name = '{s}'")), 60_000);
+    assert_eq!(h.status_of(&s), "stopped");
+    // Taken whole where the runner allows it: no clamp.
+    let r = h.call("foreman", "POST", &sb(&s, "/resume"), Some(json!({"timeout_ms": 3_600_000}))).await;
+    assert_eq!(r.status, 200, "{}", say(&r));
+    assert_eq!(r.json()["timeout_ms"], 3_600_000);
+}
+
 #[tokio::test]
 async fn a_trusted_clients_written_limits_hold_as_for_any_client() {
     let h = start_all().await;

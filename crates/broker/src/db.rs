@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     tainted          INTEGER NOT NULL DEFAULT 0,  -- has had an upload from its client; never cleared
     vm_id            TEXT,            -- v-<tag>-<n>, the guest on the runner
     runner           TEXT,            -- which runner
-    timeout_ms       INTEGER,         -- the create's, clamped: a resume's new lifetime
+    timeout_ms       INTEGER,         -- the create's, or the last resume's that gave one, clamped: a resume's new lifetime
     env              TEXT,            -- the create's env, JSON, under every command's
     mem_mb           INTEGER,
     disk_mb          INTEGER,

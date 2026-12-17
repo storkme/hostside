@@ -145,6 +145,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "push",
+        "timeout_ms": 300000,
         "vcpus": 1,
         "work_free_bytes": 1963982848
       },
@@ -188,6 +189,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "push",
+        "timeout_ms": 300000,
         "usage": {
           "active_cpu_ms": 1433,
           "duration_ms": 7498,

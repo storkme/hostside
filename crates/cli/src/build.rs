@@ -774,7 +774,8 @@ impl<'a> Ctx<'a> {
                     }
                     Ok(End::Error { code, message }) => self.say(&format!("the log is no longer followed ({code}: {message}); waiting for {label} to end")),
                     Ok(End::Broke(why)) => self.say(&format!("the log is no longer followed ({why}); waiting for {label} to end")),
-                    Ok(End::Cut(_)) => self.say(&format!("the log is no longer followed; waiting for {label} to end")),
+                    // A run's stream has neither a console's last line nor a snapshot's.
+                    Ok(End::Cut(_) | End::Running) => self.say(&format!("the log is no longer followed; waiting for {label} to end")),
                 }
             }
         }

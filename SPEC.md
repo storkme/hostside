@@ -54,7 +54,8 @@ the boot belongs to the session.
 - **The sandbox** is a name (`sw-<client>-<n>`, never reused) and its client,
   and what is stored for it:
   - whether it is persistent, and its `task`;
-  - its vcpus and memory, the create's `timeout_ms`, and the create's `env`
+  - its vcpus and memory, its `timeout_ms` (the create's, or the last resume's that
+    gave one), and the create's `env`
     (only a sandbox that isn't persistent has one);
   - its current profiles: one, or a list of several whose network is every
     name any of them allows (*Network*, *Profiles that compose*);
@@ -325,7 +326,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object; see *Capabilities* |
@@ -336,8 +337,8 @@ bodies noted.
 | POST | `/v1/sandboxes/{name}/stream` | `Upgrade: hostside-stream`; `?unix=<path>` or `?port=<n>` | 101 and a raw bidirectional byte stream; see *Stream* |
 | GET | `/v1/sandboxes/{name}/commands` | | `{"commands": [command…]}`, newest first |
 | GET | `/v1/sandboxes/{name}/commands/{id}` | `?wait=true` or `?wait=<s>` | the command object |
-| GET | `/v1/sandboxes/{name}/commands/{id}/logs` | `?tail_bytes=N` | an ND-JSON stream |
-| GET | `/v1/sandboxes/{name}/commands/daemon/logs` | `?tail_bytes=N` | the boot daemon's output, as a command's logs are (see *Commands*) |
+| GET | `/v1/sandboxes/{name}/commands/{id}/logs` | `?tail_bytes=N`, `?follow=false` (see *Commands*) | an ND-JSON stream |
+| GET | `/v1/sandboxes/{name}/commands/daemon/logs` | `?tail_bytes=N`, `?follow=false` | the boot daemon's output, as a command's logs are (see *Commands*) |
 | GET | `/v1/sandboxes/{name}/console` | `?tail_bytes=N` | an ND-JSON stream of the sandbox's serial console, a snapshot; also of a deleted sandbox until its `logs_until` (see *The console*) |
 | GET | `/v1/sandboxes/{name}/network` | | `{"live", "names", "caps"}`: the names its session's proxy granted and refused and its capability calls, counted; also of a deleted sandbox until its `logs_until` (see *The network counts*) |
 | POST | `/v1/sandboxes/{name}/commands/{id}/kill` | optional `{"signal": n}` (15) | 204 |
@@ -375,7 +376,7 @@ and the steps' times are kept as histograms (*Metrics*).
  "profile": "deny-all", "profiles": ["deny-all"],
  "persistent": false, "vcpus": 2, "cwd": "/work/sandbox",
  "mem_mib": 512, "disk_mib": 2048, "mem_mb": 512, "disk_mb": 2048, "disk_used_bytes": 183500800,
- "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
+ "timeout_ms": 600000, "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
  "created_at": "…", "last_used_at": "…", "expires_at": "…",
  "snapshot": null, "snapshot_expiry_ms": null}
 ```
@@ -396,6 +397,13 @@ answer, the list, a show and `/v1/status`.
   `gone`. **Create returns 201 only once the guest runs** and its workspace
   is ready (the runner answers once the agent said `ready`), so `starting`
   shows only in list and status while a create is in flight.
+- `timeout_ms` is the length a session of this sandbox gets, in milliseconds,
+  from its boot: the create's (clamped as a create clamps it), or the last
+  resume's that gave one (*Resume*). It is the length a boot gives a session
+  before the client's `timeout_max_ms` is applied, so it is not this session's
+  length: `expires_at` is when this session ends (an operator's lower
+  `timeout_max_ms` or an `extend` makes them differ). It is `null` only for a
+  sandbox from before the broker kept it.
 - `profiles` is the list of profiles the sandbox is on, sorted by name, in
   every object; `profile` is its one name, there only when the list has one
   (*Profiles that compose*, *The key rule*). So a sandbox on one profile
@@ -525,24 +533,33 @@ shapes:
 ```
 {"stream": "stdout", "data": "…"}
 {"stream": "stderr", "data": "…"}
-{"exit_code": 0, "duration_ms": 1234}
+{"exit_code": 0, "duration_ms": 1234, "timed_out": false}
 ```
 
-The last line is always either `{"exit_code", "duration_ms"}` or
-`{"error": {…}}`. A stream that ends
+The last line is always either `{"exit_code", "duration_ms", "timed_out"}` or
+`{"error": {…}}`, or, in a `logs` read with `follow=false` of a command that is
+still running, `{"running": true}` (below). A stream that ends
 without one of them broke. The exit line of a command that reached its
-`timeout_ms` has `"timed_out": true` besides (the key is there only when
-true; its meaning is the command object's, below). The exit line has `"capped": true` when this stream's output was cut by either the broker stream cap or the agent log cap. On a command object, `capped` instead means its agent log was cut; a broker stream cap alone does not set it. With `detach: true`, the response is
+`timeout_ms` has `"timed_out": true`, and every other exit line has
+`"timed_out": false` (the key is always there; its meaning is the command
+object's, below). The exit line has `"capped": true` when this stream's output was cut by either the broker stream cap or the agent log cap. On a command object, `capped` instead means its agent log was cut; a broker stream cap alone does not set it. With `detach: true`, the response is
 `{"id", "status": "running"}`, and the broker sends a `done` notice
 (action `cmd_finished`) when it ends. `GET …/commands/{id}/logs` uses the
 same line shapes: from the first byte, or the last `tail_bytes`; while the
-command runs the stream follows it, and it ends with the exit line.
+command runs the stream follows it, and it ends with the exit line. With
+`?follow=false` it is a snapshot instead: the output there is when it is read,
+and then the stream ends. A command that has ended ends it with its exit line,
+as it does without the key. One that still runs ends it with one last line,
+`{"running": true}`, and the stream does not wait for the command; the command
+is not touched. `follow=true` and no `follow` are the follow; any other value
+is `broker_bad_request`. The same goes for `…/commands/daemon/logs`, whose
+daemon is the command that runs.
 
 **The daemon's log.** A client with a `daemon_entrypoint` has a daemon
 started at boot (*Create*); its stdout and stderr are kept, and
 `GET …/commands/daemon/logs` serves them as a pretend command's: the same
 `?tail_bytes=N`, the same lines, and the same last line, `{"exit_code",
-"duration_ms"}` once the daemon has ended (`duration_ms` is null: the daemon is
+"duration_ms", "timed_out"}` once the daemon has ended (`duration_ms` is null and `timed_out` false: the daemon is
 no command of the table, and `…/commands/daemon` itself, its kill and its list
 entry are not there). `daemon` is never a command's id (the broker's are
 `c-<n>`). The log is the guest's: its disk's, 16 MiB at most, **fresh at each
@@ -573,7 +590,8 @@ agent could not spawn it; a signal's exit is 128 + n, with `signal` its
 name. `capped`: its log reached the agent's 16 MiB cap and later output was not kept; the command continues and its exit is its own;
 `log_full`: the workspace had no room for more of its log; `oom`: the
 guest's OOM killer killed while it ran. An ended command's object has
-`"timed_out": true` besides, only when true: the command was still running,
+`"timed_out"` besides, always `true` or `false` (a running command's object
+has no `timed_out`, as its `exit_code` is null). It is `true` when the command was still running,
 as far as the broker knew, when its `timeout_ms` passed, and the broker
 then sent its kill. It says the timeout was reached; it does not say what
 wrote the end. The end is reported as always: `exit_code` 137 and `signal`
@@ -2166,9 +2184,18 @@ stop. The broker:
    list: the sandbox's list is `deny-all` from then, *Profiles that
    compose*), the stored grants
    narrowed by any body selection (a trusted client with no `widen` excepted: *Trusted clients*), and a new lifetime:
-   now plus the create's `timeout_ms`, capped at `timeout_max_ms` (a
+   now plus the sandbox's `timeout_ms`, capped at `timeout_max_ms` (a
    trusted client with none: the runner's `max_lifetime_secs` refuses past
-   it);
+   it). The sandbox's `timeout_ms` is the create's, or the body's `timeout_ms`
+   of a resume that gave one: that is judged as a create's is (a whole number
+   over 0, `broker_bad_request` otherwise; clamped to the client's
+   `timeout_max_ms`; for a trusted client with none, refused past the
+   broker's ceiling, and by the runner's `too_long` past its `max_lifetime_secs`),
+   and it is stored once the boot has succeeded, so every later resume that
+   names none uses it, and the sandbox object shows it. A resume of a
+   sandbox that is already running refuses a `timeout_ms`
+   (`broker_not_running`): it boots nothing, so there is no session to give a
+   length to (a running session's length is `extend`'s);
 3. answers once the guest runs.
 
 The body may independently include `"wait_ms": n` (*Waiting for room*).
@@ -3550,7 +3577,8 @@ notice is its own business.
      "build": 3, "reason": "disk_pressure", "at": "2026-11-08T14:30:00Z"}
     ```
 - Async command completion is a `done` with `action: cmd_finished`, `cmd`
-  and `exit_code` (null for a command that was lost or never spawned).
+  and `exit_code` (null for a command that was lost or never spawned), and
+  `timed_out`, `true` or `false`, as on the command's object (*Commands*).
 - `logs_until` (RFC 3339, UTC, as `at`): until when the sandbox's console
   and its network counts are served (*The console*, *The network counts*). On the `stopped` notice of a non-persistent
   sandbox and on a `done` with `action: delete`; never on a persistent
@@ -3591,7 +3619,7 @@ notice is its own business.
   change), `names` (its own host names, *A client's own hosts*: a JSON array,
   sorted, or null for none, which every row from before HS-157 is),
   persistent, vcpus, `mem_mb`,
-  `disk_mb`, created, last_used, status, the create's `timeout_ms` (a
+  `disk_mb`, created, last_used, status, `timeout_ms` (the create's or the last resume's that gave one: a
   resume's lifetime) and `env` (JSON, under every command's), `work` (the
   workspace as the agent found it at the last boot), `snapshot_*` (the kept
   workspace: its size, its expiry, the create's `snapshot_expiry_ms`), and

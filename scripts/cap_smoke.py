@@ -169,6 +169,11 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           create from it stating no network gets the [sandbox] names, one stating profile deny-all none; --if-changed after
           an edit to allow builds again; the recipe from a client without the key refused before a guest, naming the hosts;
           `environment save --allow` by hand from it refused. Phase 10's checks take hostside's recipe_hosts key in.
+  Phase 15 (--hostside-bin; HS-169): four shapes for people who script the CLI, on a real guest: `timed_out` false on an ended
+          command's stream, logs, object and list; `logs --no-follow` of a command still running (what the agent had at the
+          attach, exit 0, `{"running": true}` with --json, --tail, the command still running after it) and of one that has ended
+          (its exit status); `resume --timeout` (the new session's length on the runner's deadline, kept for the next resume,
+          refused for a running sandbox); `notices` listing a command's done notice without acking it, and `notices ack`.
   Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
           file replaced under the running runner (a new file, so a new identity): an environment
           built before it shows stale true once the sweep has read the runner's health again
@@ -394,8 +399,8 @@ def smoke_no_caps_and_stream(sock_path):
 
         # A command ends when its output closes: one whose main process exits 0 and leaves a child
         # holding its stdout runs to its `timeout_ms`, where the broker kills it. Its end then says
-        # `timed_out`, with the main process's own exit code; a command that ends by itself has no
-        # such key, on its stream's last line or on its object. A broker that never kills it holds
+        # `timed_out: true`, with the main process's own exit code; a command that ends by itself says
+        # `timed_out: false`, on its stream's last line and on its object (HS-169). A broker that never kills it holds
         # the stream open: the read then times out here, which is a failed check, not the end of
         # the run (the sandbox's stop below, or the `finally`, ends the `sleep`).
         began = time.monotonic()
@@ -418,7 +423,7 @@ def smoke_no_caps_and_stream(sock_path):
         st_l2, listed = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands")
         true_obj = (listed.get("commands") or [{}])[0] if isinstance(listed, dict) else {}
         check(
-            "a command whose child holds its output runs to its timeout_ms and says timed_out with exit 0; `true` has no such key",
+            "a command whose child holds its output runs to its timeout_ms and says timed_out with exit 0; `true` says timed_out false",
             held_err is None
             and st == 200
             and 3.5 <= took <= 15
@@ -428,10 +433,10 @@ def smoke_no_caps_and_stream(sock_path):
             and (held_obj.get("status"), held_obj.get("exit_code"), held_obj.get("signal"), held_obj.get("timed_out")) == ("finished", 0, None, True)
             and st_t == 200
             and true_last.get("exit_code") == 0
-            and "timed_out" not in true_last
+            and true_last.get("timed_out") is False
             and st_l2 == 200
             and true_obj.get("exit_code") == 0
-            and "timed_out" not in true_obj,
+            and true_obj.get("timed_out") is False,
             (f"the command's stream did not end within {took:.0f}s of a 4 s timeout_ms ({held_err}); " if held_err else "")
             + f"HTTP {st} took={took:.1f}s last={held_last} object={held_obj} true_last={true_last} true_object={true_obj}",
         )
@@ -1425,7 +1430,7 @@ def smoke_daemon_log(sock_path):
             time.sleep(0.2)
         st, out, err, last = got
         check("its logs: both streams, as it printed them", st == 200 and (out, err) == (want_out, want_err), f"HTTP {st} out={out!r} err={err!r} last={last}")
-        check("its logs end with the daemon's exit: status 3, no duration (it is no command)", last == {"exit_code": 3, "duration_ms": None}, f"{last}")
+        check("its logs end with the daemon's exit: status 3, no duration (it is no command), timed_out false", last == {"exit_code": 3, "duration_ms": None, "timed_out": False}, f"{last}")
         st, out, err, last = daemon_logs_of(sock_path, name, "tail_bytes=10")
         check("tail_bytes=10 is the last 10 bytes of its output", st == 200 and len(out) + len(err) == 10, f"HTTP {st} out={out!r} err={err!r}")
         st, body = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/daemon")
@@ -6139,6 +6144,161 @@ def find_key(doc, key):
     return None
 
 
+def smoke_cli_shapes(sock_path, hostside_bin):
+    """Phase 15 (HS-169): `timed_out` always on an ended command, `logs --no-follow`, `resume --timeout`, `notices`: on a real guest, with the
+    real CLI. The client's one kept place is this sandbox's (Phase 1c has deleted its own). Each check says what it would catch."""
+    print(f"\n=== Phase 15: four shapes for scripts (HS-169) ({sock_path}) ===", flush=True)
+    name = None
+
+    def hs(args, timeout=120):
+        p = subprocess.run([hostside_bin, "--sock", sock_path] + args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+
+    def lines_of(text):
+        return [json.loads(l) for l in text.splitlines() if l.strip()]
+
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "cli-shapes", "vcpus": 1, "timeout_ms": 300000, "persistent": True}, timeout=240)
+        if not check("create a persistent sandbox", st == 201 and isinstance(sb, dict) and sb.get("persistent") is True, f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        # Catches: a sandbox object that does not show the stored session length.
+        check("the sandbox object has timeout_ms, the create's", sb.get("timeout_ms") == 300000, f"{sb.get('timeout_ms')}")
+
+        # ---- 1. timed_out on every surface, from a real agent.
+        st, out, err, last = run_cmd(sock_path, name, "echo ended")
+        cid = None
+        st_l, listed = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands")
+        cmds = listed.get("commands") if isinstance(listed, dict) else []
+        if cmds:
+            cid = cmds[0].get("id")
+        st_o, obj = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/{cid}") if cid else (0, {})
+        st_g, log_out, log_body = command_log(sock_path, name, cid) if cid else (0, "", [])
+        log_last = log_body[-1] if isinstance(log_body, list) and log_body else {}
+        # Catches: the key still absent when false, on any of the four.
+        check("an ended command says timed_out false: its stream's last line, its logs' last line, its object and the list",
+              st == 200 and last.get("exit_code") == 0 and last.get("timed_out") is False
+              and st_g == 200 and log_last.get("timed_out") is False
+              and st_o == 200 and obj.get("timed_out") is False
+              and st_l == 200 and cmds and cmds[0].get("timed_out") is False,
+              f"last={last} logs_last={log_last} object={obj} list={cmds[:1]}")
+
+        # ---- 3. logs --no-follow, a command still running.
+        st, d = call(sock_path, "POST", f"/v1/sandboxes/{name}/commands",
+                     {"command": "sh", "args": ["-c", "echo first; sleep 600"], "detach": True})
+        run_id = d.get("id") if isinstance(d, dict) else None
+        check("a detached command that writes a line and runs on", st in (200, 202) and run_id is not None, f"HTTP {st} {d}")
+        if run_id is None:
+            return
+        # The output is in the agent's log before the snapshot asks (the agent writes as the process does: wait for the line).
+        got = ""
+        for _ in range(60):
+            code, got, err = hs(["logs", name, run_id, "--no-follow"])
+            if got == "first\n":
+                break
+            time.sleep(1)
+        # Catches: a snapshot that waits for the command (the call would hit the 120 s watchdog and raise), or one that ends
+        # without the output or with a status other than 0 for a command that runs.
+        check("logs --no-follow of a running command: its output so far, exit 0, nothing on stderr", (code, got, err) == (0, "first\n", ""), f"{code} {got!r} {err!r}")
+        code, got, err = hs(["logs", name, run_id, "--no-follow", "--tail", "3"])
+        # Catches: --tail ignored with --no-follow (the agent's attach counts from the tail).
+        check("logs --no-follow --tail 3: the last three bytes, exit 0", (code, got) == (0, "st\n"), f"{code} {got!r} {err!r}")
+        code, got, err = hs(["--json", "logs", name, run_id, "--no-follow"])
+        try:
+            ls = lines_of(got)
+        except ValueError:
+            ls = []
+        check("--json: the lines as they came, the last is {\"running\": true}", code == 0 and ls and ls[-1] == {"running": True} and ls[0].get("data") == "first\n", f"{code} {got!r}")
+        st_o, obj = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/{run_id}")
+        # Catches: a snapshot that touched the command.
+        check("the command is running still", st_o == 200 and obj.get("status") == "running", f"{obj}")
+        # No-follow with no output yet.
+        st, d = call(sock_path, "POST", f"/v1/sandboxes/{name}/commands", {"command": "sleep", "args": ["600"], "detach": True})
+        quiet_id = d.get("id") if isinstance(d, dict) else None
+        code, got, err = hs(["--json", "logs", name, quiet_id, "--no-follow"]) if quiet_id else (-1, "", "")
+        check("a running command with no output: the one line {\"running\": true}", code == 0 and json.loads(got or "null") == {"running": True}, f"{code} {got!r} {err!r}")
+        # Ended: as logs always was, its own exit status.
+        call(sock_path, "POST", f"/v1/sandboxes/{name}/commands/{run_id}/kill", {"signal": 9})
+        st_w, obj = call(sock_path, "GET", f"/v1/sandboxes/{name}/commands/{run_id}?wait=true", timeout=120)
+        code, got, err = hs(["logs", name, run_id, "--no-follow"])
+        code2, got2, err2 = hs(["logs", name, run_id])
+        # Catches: an ended command's snapshot that differs from logs without the flag.
+        check("an ended command: --no-follow is logs as it was, 137 after SIGKILL",
+              st_w == 200 and obj.get("status") == "finished" and (code, got) == (137, "first\n") and (code2, got2) == (code, got),
+              f"object={obj} {code} {got!r} {err!r} / {code2} {got2!r}")
+        call(sock_path, "POST", f"/v1/sandboxes/{name}/commands/{quiet_id}/kill", {"signal": 9}) if quiet_id else None
+
+        # ---- 4. notices, from the CLI: the done notice of a detached command.
+        code, out, err = hs(["run", name, "--detach", "--", "true"])
+        done_id = out.strip()
+        mine = None
+        for _ in range(60):
+            code, listing, err = hs(["--json", "notices"])
+            try:
+                found = [n for n in json.loads(listing).get("notices", []) if n.get("sandbox") == name and n.get("cmd") == done_id]
+            except ValueError:
+                found = []
+            if found:
+                mine = found[0]
+                break
+            time.sleep(1)
+        check("notices --json: the done notice of the command, as the API gives it", mine is not None and mine.get("type") == "done" and mine.get("action") == "cmd_finished" and mine.get("exit_code") == 0, f"{mine}")
+        if mine is None:
+            return
+        code, human, err = hs(["notices"])
+        row = [l for l in human.splitlines() if f"cmd={done_id}" in l]
+        # Catches: a line without its id (nothing to ack by), or a listing that acks.
+        check("notices: a line for it, begins with its id, names the sandbox", code == 0 and len(row) == 1 and row[0].split()[0] == str(mine["id"]) and name in row[0], f"{code} {human!r}")
+        code, human2, err = hs(["notices"])
+        check("listing again lists it again: listing never acks", code == 0 and f"cmd={done_id}" in human2, f"{human2!r}")
+        code, out, err = hs(["notices", "ack", str(mine["id"])])
+        check("notices ack ID: exit 0, nothing on stdout", (code, out) == (0, ""), f"{code} {out!r} {err!r}")
+        code, listing, err = hs(["--json", "notices"])
+        try:
+            still = [n for n in json.loads(listing).get("notices", []) if n.get("id") == mine["id"]]
+        except ValueError:
+            still = None
+        check("an acked notice is not listed again", code == 0 and still == [], f"{listing[:300]!r}")
+        code, out, err = hs(["notices", "ack", "99999999"])
+        check("ack of an id that is none of this client's: the broker's refusal, broker_not_found, exit 1", code == 1 and err.startswith("hostside: broker_not_found:") and out == "", f"{code} {out!r} {err!r}")
+        code, out, err = hs(["notices", "--wait", "3m"])
+        check("--wait past 2m is a usage error naming the most, exit 2", code == 2 and "at most 2m" in err, f"{code} {err!r}")
+
+        # ---- 2. resume --timeout: the session's length, on the runner's own deadline.
+        code, out, err = hs(["stop", name])
+        check("stop it", code == 0, f"{code} {out!r} {err!r}")
+        code, out, err = hs(["--json", "resume", name, "--timeout", "7m"])
+        try:
+            obj = json.loads(out)
+        except ValueError:
+            obj = {}
+        left = (iso_ms(obj.get("expires_at")) or 0) - int(time.time() * 1000)
+        # Catches: the length ignored (the create's 5 minutes), or not stored, or a deadline the runner was not given.
+        check("resume --timeout 7m: the object's timeout_ms 420000, its expires_at about 7 minutes away",
+              code == 0 and obj.get("timeout_ms") == 420000 and 360000 < left <= 420000, f"{code} timeout_ms={obj.get('timeout_ms')} left={left} {err!r}")
+        code, out, err = hs(["resume", name, "--timeout", "1m"])
+        check("resume --timeout of a running sandbox: refused, broker_not_running, exit 1", code == 1 and "broker_not_running" in err, f"{code} {err!r}")
+        hs(["stop", name])
+        code, out, err = hs(["--json", "start", name])
+        try:
+            obj = json.loads(out)
+        except ValueError:
+            obj = {}
+        left = (iso_ms(obj.get("expires_at")) or 0) - int(time.time() * 1000)
+        # Catches: the stored number not used by a resume that names none.
+        check("start with none: the stored 7 minutes again", code == 0 and obj.get("timeout_ms") == 420000 and 360000 < left <= 420000, f"{code} timeout_ms={obj.get('timeout_ms')} left={left}")
+        hs(["stop", name])
+        code, out, err = hs(["--json", "resume", name, "--timeout", "99m"])
+        try:
+            obj = json.loads(out)
+        except ValueError:
+            obj = {}
+        check("resume --timeout 99m: clamped to the client's timeout_max_ms (10 minutes)", code == 0 and obj.get("timeout_ms") == 600000, f"{code} {out[:200]!r} {err!r}")
+    finally:
+        if name:
+            safe_delete(sock_path, name)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sock", required=True, help="Client broker Unix socket (no-caps client)")
@@ -6235,6 +6395,8 @@ def main():
         smoke_sandbox_limits(args.trusted_cap_client_sock, args.cap_client_sock, args.broker_audit)
     if args.trusted_client_sock and args.hostside_bin:
         smoke_own_names(args.trusted_client_sock, args.sock, args.hostside_bin, args.broker_audit)
+    if args.hostside_bin:
+        smoke_cli_shapes(args.sock, args.hostside_bin)
     if args.env_client_sock:
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)

@@ -8,7 +8,7 @@
 pub mod admin;
 pub mod compat_hs36;
 pub mod agent;
-mod api;
+pub(crate) mod api;
 pub mod audit;
 pub mod config;
 pub mod control;
@@ -1799,8 +1799,10 @@ impl App {
             drop(slot);
             if notice {
                 // The end as the table has it (a stop may have recorded it first).
-                let exit_code = app.db().command_on(&cid, row.id).ok().flatten().and_then(|c| c.exit_code);
-                let body = json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": exit_code});
+                let end = app.db().command_on(&cid, row.id).ok().flatten();
+                let exit_code = end.as_ref().and_then(|c| c.exit_code);
+                let timed_out = end.as_ref().is_some_and(api::ended_timed_out);
+                let body = json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": exit_code, "timed_out": timed_out});
                 app.notice(&client, body);
             }
         });

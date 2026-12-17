@@ -535,6 +535,7 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         "mem_mb": r.mem_mb, "disk_mb": r.disk_mb,
         "mem_mib": r.mem_mb, "disk_mib": r.disk_mb,
         "disk_used_bytes": live.and_then(|l| l.disk_used_bytes),
+        "timeout_ms": r.timeout_ms,
     });
     // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
     o = profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()));
@@ -2577,10 +2578,10 @@ async fn command(
         // code, `finished`), not a refusal.
         Err(AgentError::Refused { code, .. }) if code == proto::code::SPAWN => {
             app.end_command(&cid, None, None, false, false, false, false);
-            let line = json!({"exit_code": null, "duration_ms": 0});
+            let line = exit_line(None, None, Some(0));
             if plan.detach {
-                app.notice(&ctx.client, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null}));
-                return Ok(with_command_id(Json(json!({"id": cid, "status": "finished", "exit_code": null})).into_response(), &cid));
+                app.notice(&ctx.client, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null, "timed_out": false}));
+                return Ok(with_command_id(Json(json!({"id": cid, "status": "finished", "exit_code": null, "timed_out": false})).into_response(), &cid));
             }
             return Ok(with_command_id(one_line(ctx, row, n, slot.unwrap(), line), &cid));
         }
@@ -2660,7 +2661,7 @@ async fn command(
         .then_some(cmd.timeout_at)
         .flatten()
         .map(|at| Instant::now() + Duration::from_millis((at - crate::now_ms()).max(0) as u64));
-    Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), deadline, Kind::Cmd { plain: !exec.detach }), &cid))
+    Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), deadline, Kind::Cmd { plain: !exec.detach }, None), &cid))
 }
 
 /// Every successful `POST …/commands` answer names the command it started in
@@ -2908,9 +2909,22 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let runner = app.runner_of(&row)?;
     let a = app.client(&row.client);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
-    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "grants" | "grant_set" | "narrow" | "limits")) {
+    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits")) {
         return Err(BrokerError::bad(
-            "body may only contain disk_mib (disk_mb), grants, grant_set, narrow, or limits",
+            "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, or limits",
+        ));
+    }
+    // The session's length, judged as a create judges its `timeout_ms` (HS-169): the same type
+    // check, the clamp to the client's `timeout_max_ms`, a refusal past the ceiling where a trusted
+    // client has no cap (the runner's `too_long` judges the rest at the boot). It becomes the
+    // stored number once the boot has succeeded. A running guest boots nothing, so it has no
+    // session to give a length to: refused, as its `disk_mib` is.
+    let new_timeout = rules::opt_time(&m, "timeout_ms", a.timeout_max_ms())?;
+    if new_timeout.is_some() && row.status == "running" {
+        return Err(BrokerError::new(
+            StatusCode::CONFLICT,
+            "broker_not_running",
+            format!("{} is running: its session's length is given when a resume boots it, so a timeout_ms goes with a resume of a stopped sandbox", row.name),
         ));
     }
     // Both names of the size: one field, so one of them.
@@ -3082,7 +3096,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     } else {
         // A new lifetime: now plus the row's timeout, capped at timeout_max_ms from now (a trusted
         // client with none: not capped; the runner's `too_long` judges it).
-        let timeout_ms = row.timeout_ms.unwrap_or(0).max(1);
+        let timeout_ms = new_timeout.map(|t| t as i64).or(row.timeout_ms).unwrap_or(0).max(1);
         let cap = a.timeout_max_ms().unwrap_or(rules::TIME_CEILING_MS);
         let timeout_ms = timeout_ms.min(cap as i64);
         let deadline_ms = started_ms.unwrap_or_else(now_ms) + timeout_ms;
@@ -3138,8 +3152,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         let mut db = app.db();
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
-             net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11 WHERE id = ?9",
-            params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked],
+             net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
+             timeout_ms = COALESCE(?12, timeout_ms) WHERE id = ?9",
+            params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked, new_timeout.map(|t| t as i64)],
         )?;
         db.set_grants_scoped(row.id, &active_grants, &scopes, &limits)?;
         // The claim ends in the same guard that makes the row `running`: the cap never counts
@@ -3305,16 +3320,17 @@ async fn lifetime_left(app: &App, row: &Row) -> Result<Option<u64>, BrokerError>
     }
 }
 
-/// A command object, as `GET …/commands/{id}` and the list answer. `timed_out` is there
-/// only when it is true.
+/// A command object, as `GET …/commands/{id}` and the list answer. `timed_out` is there,
+/// `true` or `false`, once the command has ended; a running command's object has no
+/// `timed_out` (its `exit_code` is null).
 pub(crate) fn command_object(c: &CmdRow) -> Value {
     let mut v = json!({
         "id": c.id, "status": c.status, "exit_code": c.exit_code, "signal": c.signal,
         "capped": c.capped, "log_full": c.log_full, "oom": c.oom,
         "started_at": c.started_ms.map(rfc3339_ms), "ended_at": c.ended_ms.map(rfc3339_ms),
     });
-    if ended_timed_out(c) {
-        v["timed_out"] = json!(true);
+    if c.status != "running" {
+        v["timed_out"] = json!(ended_timed_out(c));
     }
     v
 }
@@ -3323,17 +3339,13 @@ pub(crate) fn command_object(c: &CmdRow) -> Value {
 /// its `timeout_ms` passed (`App::mark_timed_out`), and its end is written now. The mark
 /// does not say what wrote the end, which is reported as always: SIGKILL's, the main
 /// process's own exit code if only its output was held open (by a child), or `lost`.
-fn ended_timed_out(c: &CmdRow) -> bool {
+pub(crate) fn ended_timed_out(c: &CmdRow) -> bool {
     c.timed_out && c.status != "running"
 }
 
-/// A command's last stream line, `timed_out` on it only when true.
+/// A command's last stream line; `timed_out` is always on it, `true` or `false`.
 fn exit_line(c: Option<&CmdRow>, code: Option<i64>, duration_ms: Option<i64>) -> Value {
-    let mut v = json!({"exit_code": code, "duration_ms": duration_ms});
-    if c.is_some_and(ended_timed_out) {
-        v["timed_out"] = json!(true);
-    }
-    v
+    json!({"exit_code": code, "duration_ms": duration_ms, "timed_out": c.is_some_and(ended_timed_out)})
 }
 
 fn command_list(app: &App, row: &Row) -> Result<Response, BrokerError> {
@@ -3357,6 +3369,13 @@ async fn logs(
         None => None,
         Some(s) => Some(s.parse::<u64>().map_err(|_| BrokerError::bad("tail_bytes is a whole number of bytes"))?),
     };
+    // `follow=false` (HS-169): what there is now, then the end of the stream. Anything but
+    // `true` and `false` is a bad request; no key is `true`, today's behaviour.
+    let follow = match q.get("follow") {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return Err(BrokerError::bad("follow is true or false")),
+    };
     let attach = proto::Attach { id: cid.clone(), offset: tail.is_none().then_some(0), tail };
     // Streamed until the command ends: a long call. It only reads, so a
     // hang-up before the client answers drops it.
@@ -3373,7 +3392,7 @@ async fn logs(
         r = meta.timings.timed("exec", opened) => Some(r),
         _ = async { while rx.changed().await.is_ok() {} } => None,
     };
-    let (ag, _attached) = match r {
+    let (ag, attached) = match r {
         Some(Ok(v)) => v,
         // The daemon's log is the guest's alone: no daemon configured, none started (or a
         // guest from before the daemon's log, which has no such id) is a command unknown.
@@ -3391,7 +3410,11 @@ async fn logs(
         // The hang-up: no answer to give.
         None => return Err(BrokerError::client_gone()),
     };
-    Ok(lines(ctx, row, &cid, ag, 0, slot, None, Kind::Logs))
+    // A snapshot of a command that still runs ends once the bytes the agent said it had at the
+    // attach have come (`size` less where they start), with `{"running": true}`; one that has
+    // ended is read as always, and ends with its exit line.
+    let snapshot = (!follow && attached.running).then(|| attached.size.saturating_sub(attached.offset));
+    Ok(lines(ctx, row, &cid, ag, 0, slot, None, Kind::Logs, snapshot))
 }
 
 /// `GET …/console`, `?tail_bytes=N` (SPEC.md, *The console*): the sandbox's serial console
@@ -3790,6 +3813,9 @@ struct Lines {
     deadline: Option<Instant>,
     kill_sent: bool,
     kind: Kind,
+    /// A snapshot of a running command's log (`follow=false`): the output bytes still to come
+    /// before the stream ends with `{"running": true}`. `None`: a follow.
+    snapshot_left: Option<u64>,
 }
 
 fn nd(v: &Value) -> Bytes {
@@ -3818,6 +3844,21 @@ impl Lines {
         let i = usize::from(stream == "stderr");
         let text = take_text(&mut self.carry[i], payload);
         self.line(stream, &text);
+        if let Some(left) = self.snapshot_left.as_mut() {
+            *left = left.saturating_sub(payload.len() as u64);
+        }
+        self.snapshot_end();
+    }
+
+    /// A snapshot of a running command has all it was to have: the stream ends, with the one
+    /// line that says the command did not (`{"running": true}`).
+    fn snapshot_end(&mut self) {
+        if self.snapshot_left == Some(0) && !self.done && !self.pending_cap {
+            self.flush_carry();
+            if !self.pending_cap {
+                self.last(json!({"running": true}));
+            }
+        }
     }
 
     fn line(&mut self, stream: &str, text: &str) {
@@ -3901,7 +3942,7 @@ impl Lines {
         // The daemon is no row of the table: its end is the guest's word, said as it is.
         if self.cid == proto::DAEMON_ID {
             self.fin.exit = code;
-            return self.last(exit_line(None, code, None));
+            return self.last(json!({"exit_code": code, "duration_ms": null, "timed_out": false}));
         }
         if self.app.end_command(&self.cid, code, signal.as_deref(), capped, log_full, oom, lost) {
             self.app.touch(self.fin.row_id);
@@ -3967,6 +4008,7 @@ fn lines(
     slot: tokio::sync::OwnedSemaphorePermit,
     deadline: Option<Instant>,
     kind: Kind,
+    snapshot: Option<u64>,
 ) -> Response {
     let op = match kind {
         Kind::Cmd { .. } => "cmd",
@@ -3993,8 +4035,11 @@ fn lines(
         deadline,
         kill_sent: false,
         kind,
+        snapshot_left: snapshot,
     };
     let s = futures_util::stream::unfold(st, |mut st| async move {
+        // A snapshot with nothing to come (a running command with no output so far).
+        st.snapshot_end();
         loop {
             if let Some(b) = st.out.pop_front() {
                 return Some((Ok::<Bytes, std::io::Error>(b), st));

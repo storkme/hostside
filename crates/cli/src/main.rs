@@ -422,10 +422,25 @@ fn env_path(name: &str) -> String {
 }
 
 /// A resume's body: only what was given.
-fn resume_body(disk_mib: Option<u64>, wait_ms: Option<u64>, grants: Option<&GrantSel>) -> Value {
+/// `logs`'s query: `?tail_bytes=N`, `?follow=false`, both joined by `&`, or nothing.
+fn logs_query(tail: Option<u64>, no_follow: bool) -> String {
+    let mut q: Vec<String> = Vec::new();
+    if let Some(t) = tail {
+        q.push(format!("tail_bytes={t}"));
+    }
+    if no_follow {
+        q.push("follow=false".into());
+    }
+    if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) }
+}
+
+fn resume_body(disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<&GrantSel>) -> Value {
     let mut body = json!({});
     if let Some(d) = disk_mib {
         body[fields::DISK] = json!(d);
+    }
+    if let Some(t) = timeout_ms {
+        body["timeout_ms"] = json!(t);
     }
     if let Some(sel) = grants {
         grants_into(&mut body, sel);
@@ -504,8 +519,8 @@ async fn console_out(resp: hyper::Response<hyper::body::Incoming>, json_out: boo
             }
             EXIT_REFUSED
         }
-        ndjson::End::Exit { .. } => {
-            eprintln!("hostside: the console stream ended with a command's exit line");
+        ndjson::End::Exit { .. } | ndjson::End::Running => {
+            eprintln!("hostside: the console stream ended with a command's last line");
             EXIT_REFUSED
         }
         ndjson::End::Broke(why) => {
@@ -834,13 +849,29 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             grants_into(&mut body, &sel);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
-        Cmd::Resume { name, disk_mib, wait_ms, grants } => {
-            let body = resume_body(disk_mib, wait_ms, grants.as_ref());
+        Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants } => {
+            let body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
             let (v, bytes) = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(&name, "/resume"), Some(&body))).await?;
             if json_out {
                 raw(&bytes);
             } else {
                 out(&show::changed(&v));
+            }
+            Ok(0)
+        }
+        Cmd::Notices { wait_ms } => {
+            // Whole seconds, as the API takes them: a part of one is a whole one.
+            let path = match wait_ms {
+                Some(ms) => format!("/v1/notices?wait={}", ms.div_ceil(1000)),
+                None => "/v1/notices".to_string(),
+            };
+            show!(Method::GET, path, None, show::notices)
+        }
+        Cmd::NoticesAck { ids } => {
+            // One at a time, in the order given; the first refusal ends it (the ones before it are
+            // acked, the others are not: an ack is idempotent, and a notice not acked is listed again).
+            for id in ids {
+                c.call(Method::POST, &format!("/v1/notices/{id}/ack"), None).await?;
             }
             Ok(0)
         }
@@ -853,11 +884,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             c.call(Method::POST, &sb(&name, &format!("/commands/{}/kill", pct(&id, false))), body.as_ref()).await?;
             Ok(0)
         }
-        Cmd::Logs { name, id, tail } => {
+        Cmd::Logs { name, id, tail, no_follow } => {
             let mut path = sb(&name, &format!("/commands/{}/logs", pct(&id, false)));
-            if let Some(t) = tail {
-                path.push_str(&format!("?tail_bytes={t}"));
-            }
+            path.push_str(&logs_query(tail, no_follow));
             let resp = c.open(Method::GET, &path, None).await?;
             Ok(stream_out(resp, json_out).await)
         }
@@ -1126,17 +1155,26 @@ mod tests {
     }
 
     #[test]
+    fn logs_query_carries_only_what_was_given() {
+        assert_eq!(logs_query(None, false), "");
+        assert_eq!(logs_query(Some(4096), false), "?tail_bytes=4096");
+        assert_eq!(logs_query(None, true), "?follow=false");
+        assert_eq!(logs_query(Some(4096), true), "?tail_bytes=4096&follow=false");
+    }
+
+    #[test]
     fn bodies_carry_only_what_was_given() {
         assert_eq!(create_body(&New::default()), json!({}));
-        assert_eq!(resume_body(None, None, None), json!({}));
+        assert_eq!(resume_body(None, None, None, None), json!({}));
         let n = New { mem_mib: Some(512), disk_mib: Some(2048), timeout_ms: Some(1_800_000), ..New::default() };
         assert_eq!(create_body(&n), json!({"mem_mb": 512, "disk_mb": 2048, "timeout_ms": 1_800_000}));
         let n = New { grants: Some(GrantSel::Set("work".into())), ..New::default() };
         assert_eq!(create_body(&n), json!({"grant_set": "work"}));
-        assert_eq!(resume_body(Some(8192), None, Some(&GrantSel::None)), json!({"disk_mb": 8192, "grants": []}));
+        assert_eq!(resume_body(Some(8192), None, None, Some(&GrantSel::None)), json!({"disk_mb": 8192, "grants": []}));
         let n = New { wait_ms: Some(600_000), ..New::default() };
         assert_eq!(create_body(&n), json!({"wait_ms": 600_000}));
-        assert_eq!(resume_body(None, Some(90_000), None), json!({"wait_ms": 90_000}));
+        assert_eq!(resume_body(None, None, Some(90_000), None), json!({"wait_ms": 90_000}));
+        assert_eq!(resume_body(None, Some(7_200_000), None, None), json!({"timeout_ms": 7_200_000}));
         // --no-keep is a false, sent: it overrides an environment's keeping default.
         assert_eq!(create_body(&New { no_keep: true, ..New::default() }), json!({"persistent": false}));
         assert_eq!(create_body(&New { keep: Some(0), ..New::default() }), json!({"persistent": true}));

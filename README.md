@@ -438,7 +438,7 @@ status keys and the refusal codes. In short:
 - Every command is the agent's to keep: it runs on when its client hangs up,
   and can be listed, waited on, read and killed by id (`c-<n>`). Attached,
   it streams ND-JSON `{"stream","data"}` lines (one per output frame, never
-  a character split), ending in `{"exit_code","duration_ms"}` or
+  a character split), ending in `{"exit_code","duration_ms","timed_out"}` or
   `{"error"}`. A command that still ran when its `timeout_ms` passed says
   `"timed_out": true` there and on its object, whatever then wrote its end
   (one whose main process had exited, its output held open by a child, has

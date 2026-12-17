@@ -41,6 +41,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 1963982848
       },
@@ -80,7 +81,8 @@
         },
         {
           "duration_ms": 12,
-          "exit_code": 3
+          "exit_code": 3,
+          "timed_out": false
         }
       ],
       "status": 200
@@ -197,7 +199,8 @@
             "oom": false,
             "signal": null,
             "started_at": "2026-11-08T12:00:00Z",
-            "status": "finished"
+            "status": "finished",
+            "timed_out": false
           }
         ]
       },
@@ -225,7 +228,8 @@
         "oom": false,
         "signal": null,
         "started_at": "2026-11-08T12:00:00Z",
-        "status": "finished"
+        "status": "finished",
+        "timed_out": false
       },
       "content_type": "application/json",
       "status": 200
@@ -250,7 +254,8 @@
         },
         {
           "duration_ms": 12,
-          "exit_code": 0
+          "exit_code": 0,
+          "timed_out": false
         }
       ],
       "status": 200
@@ -289,6 +294,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 1963982832
       },
@@ -329,6 +335,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 1963982832
       },
@@ -369,6 +376,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 1963982832
       },
@@ -430,6 +438,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "usage": {
           "active_cpu_ms": 1433,
           "duration_ms": 7498,
@@ -474,6 +483,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "stopped",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1
       },
       "content_type": "application/json",
@@ -535,6 +545,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 4111466480
       },
@@ -575,6 +586,7 @@
         "snapshot_expiry_ms": 604800000,
         "status": "running",
         "task": "repo-read",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 4111466480
       },
@@ -630,6 +642,7 @@
             "snapshot_expiry_ms": 604800000,
             "status": "running",
             "task": "repo-read",
+            "timeout_ms": 600000,
             "vcpus": 1,
             "work_free_bytes": 4111466480
           }
@@ -751,6 +764,7 @@
         "snapshot_expiry_ms": null,
         "status": "running",
         "task": "two-profiles",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 1963982848
       },
@@ -793,6 +807,7 @@
         "snapshot_expiry_ms": null,
         "status": "running",
         "task": "two-profiles",
+        "timeout_ms": 600000,
         "vcpus": 1,
         "work_free_bytes": 1963982848
       },

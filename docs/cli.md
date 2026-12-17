@@ -74,7 +74,7 @@ runner has no capability setup), and the message carries a short gloss.
 | 0 | done |
 | 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up; `console`: also a stream that broke; `environment build`: 4 where what a create or the save did is not known, below; `git push` and `git fetch`: also a refusal of hostside's own, *git push*, below) |
 | 2 | a usage error (`environment build`: also the recipe refused; `git push`: `--history` out of range) |
-| the command's own | `run`, `logs` and `shell` exit with the command's exit status (`shell`: 128 + n for a command ended by signal n) |
+| the command's own | `run`, `logs` and `shell` exit with the command's exit status (`shell`: 128 + n for a command ended by signal n); `logs --no-follow` of a command that still runs exits 0 |
 | 124 | `run` or `logs`: the command reached its timeout and was killed |
 | 127 | `run` or `logs`: the command could not be started (no exit code); `shell`: the image has no `/usr/local/bin/hostside-pty` |
 | 3, 4 | `environment build`: a command of the build ended without success (3), or what a create or the save did is not known (4); *environment build*, below. `git push` and `git fetch`: git failed, locally or in the sandbox, with the end of its output (3); `git push`: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, `hostside run BOX git -C /work/sandbox log -1`; `git fetch` never exits 4; *git push*, below |
@@ -314,17 +314,22 @@ connection) leaves the command running, as every command is the guest's to
 keep (SPEC.md, *Commands*): `hostside cmds` finds it and `hostside kill`
 stops it.
 
-**`cmds BOX [ID]`**, **`logs BOX ID [--tail SIZE]`**, **`kill BOX ID
+**`cmds BOX [ID]`**, **`logs BOX ID [--tail SIZE] [--no-follow]`**, **`kill BOX ID
 [--signal SIG]`**: the sandbox's commands (newest first), one of them, its
 output (followed while it runs; it exits with the command's status when the
 command ends, as `run` does), and a signal
 (`TERM` by default; a number or a name). When the agent cut the command log,
 `logs` reports that output past the cap was not kept and returns the command's
 status; the logs read's own stream cap still ends the read with an error.
+`--no-follow` prints what there is now and exits without waiting: 0 for a
+command that is still running (with `--json`, the last line is
+`{"running": true}`), and for one that has ended exactly as without it. It
+works with `--tail`.
 
 ```sh
 id=$(hostside run sw-dev-1 --detach -- make -j2)
 hostside logs sw-dev-1 "$id" --tail 4K
+hostside logs sw-dev-1 "$id" --no-follow
 hostside kill sw-dev-1 "$id" --signal INT
 ```
 
@@ -375,6 +380,26 @@ registry.npmjs.org  41       -
 
 CAPABILITY  GRANTED  REFUSED
 github.pr   2        too_large 1
+```
+
+**`notices [--wait DURATION]`**, **`notices ack ID...`**: the notices the
+broker holds for your client (a sandbox stopped, a command done, a warning
+before a cut or a delete: SPEC.md, *Notices*) that you have not acked,
+oldest first. One line each: `ID`, when, the kind (the notice's `type`), the
+sandbox, and the rest of the notice (its `action`, then its other fields as
+`key=value`); with none it prints nothing and exits 0. `--json` prints the
+broker's `{"notices": [...]}` as it came. Listing never acks: a notice is
+listed again, and again, until it is acked, and it is acked once it is
+durably recorded on your side, not when you have read it. `ack` takes
+one or more ids and prints nothing; an id that is not one of yours is
+`broker_not_found`, and the ids before it were acked. `--wait DURATION` waits for a notice when there is none
+(at most `2m`, the broker's longest wait; a longer one is a usage error),
+and returns at once when there is one. Exit 0, or 1 for a refusal.
+
+```sh
+hostside notices
+hostside notices --wait 90s
+hostside notices ack 412 413
 ```
 
 **`cp SRC DST`**: one side is `BOX:PATH`.
@@ -435,7 +460,9 @@ hostside extend sw-dev-1 15m
 
 **`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the
 session used; a kept sandbox keeps its workspace, and a sandbox that is not
-kept is gone), boot a kept one again (`--disk SIZE` grows it; `--wait
+kept is gone), boot a kept one again (`--disk SIZE` grows it; `--timeout DURATION` sets
+how long the new session runs, as for `new`, and the sandbox keeps it for
+its later resumes; `--wait
 DURATION` waits for running or capacity room with the same syntax and
 two-second stderr line as `new --wait`; the grant
 options select among those it had), and delete it with its workspace.
@@ -745,7 +772,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
      has it. If the agent log reached its cap, the exit line says `capped`
      and hostside reports that later output was not kept.
 6. **Success.** `setup`'s object has `status` `finished`, `exit_code` 0,
-   and no `timed_out` (`hostside: setup.sh exited 0`).
+   and `timed_out` false (`hostside: setup.sh exited 0`).
    Then it removes `/work/.recipe` (the same `rm`, `remove`), which must
    succeed by the same rule; stops the sandbox (`POST …/stop`, `stop`),
    whose answer must have `status` `stopped` (`hostside: stopped

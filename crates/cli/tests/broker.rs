@@ -1603,6 +1603,142 @@ async fn start_resumes_like_resume() {
     assert!(o.code == 0 && o.stdout.contains("Usage: hostside resume"), "--eli5 after the alias is resume's help: {o:?}");
 }
 
+/// `resume --timeout` (and `start --timeout`) gives the new session its length, and the sandbox
+/// keeps it (HS-169). A bad duration is a usage error before any call; a running sandbox is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_takes_a_timeout_and_the_sandbox_keeps_it() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = stopped_kept(&sock, "resume-timeout").await;
+    let o = hs(&sock, &["resume", &name, "--timeout", "soon"]).await;
+    assert!(o.code == 2 && o.stderr.contains("\"soon\" is not a duration"), "{o:?}");
+    let o = hs(&sock, &["--json", "resume", &name, "--timeout", "2m"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["timeout_ms"], json!(120_000), "{o:?}");
+    // Running: refused, as the API refuses it.
+    let o = hs(&sock, &["resume", &name, "--timeout", "1m"]).await;
+    assert!(o.code == 1 && o.stderr.contains("broker_not_running"), "{o:?}");
+    // `start` is the same, and a later resume with none keeps the stored number.
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    let o = hs(&sock, &["--json", "start", &name]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["timeout_ms"], json!(120_000), "{o:?}");
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    let o = hs(&sock, &["--json", "start", &name, "--timeout", "3m"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["timeout_ms"], json!(180_000), "{o:?}");
+}
+
+/// `logs --no-follow` prints what there is and exits 0 for a command that still runs (with
+/// `--json` the last line is `{"running": true}`), works with `--tail`, and for an ended command
+/// is `logs` as it was, its exit status included (HS-169). The command is held, not timed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_no_follow_ends_at_what_there_is() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = stopped_kept(&sock, "no-follow").await;
+    assert_eq!(hs(&sock, &["resume", &name]).await.code, 0);
+    program(&h, "held", Program::Held { stdout: b"hello\n".to_vec(), exit: 3 });
+    let o = hs(&sock, &["run", &name, "--detach", "held"]).await;
+    let id = o.stdout.trim().to_string();
+    assert!(id.starts_with("c-"), "{o:?}");
+    // Running: its output so far, exit 0, nothing on stderr; the command runs on.
+    let o = hs(&sock, &["logs", &name, &id, "--no-follow"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "hello\n", ""), "{o:?}");
+    let o = hs(&sock, &["logs", &name, &id, "--no-follow", "--tail", "3"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "lo\n", ""), "{o:?}");
+    let o = hs(&sock, &["--json", "logs", &name, &id, "--no-follow"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let ls: Vec<Value> = o.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(ls, vec![json!({"stream": "stdout", "data": "hello\n"}), json!({"running": true})], "{o:?}");
+    let o = hs(&sock, &["--json", "cmds", &name, &id]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(v["status"], json!("running"), "{o:?}");
+    // Ended: `logs` as it is without the flag, the command's own exit status.
+    h.fake.lock().unwrap().release = true;
+    assert_eq!(hs(&sock, &["--json", "cmds", &name, &id]).await.code, 0);
+    let o = hs(&sock, &["logs", &name, &id]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (3, "hello\n"), "{o:?}");
+    let o = hs(&sock, &["logs", &name, &id, "--no-follow"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (3, "hello\n", ""), "{o:?}");
+    let o = hs(&sock, &["--json", "logs", &name, &id, "--no-follow"]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    assert!(o.stdout.lines().last().unwrap().contains("\"exit_code\":3"), "{o:?}");
+}
+
+/// `hostside notices` lists the client's unacked notices and never acks; `notices ack ID...`
+/// does, and an unknown id is the broker's refusal (HS-169). A notice here is a detached
+/// command's `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notices_list_without_acking_and_ack_by_id() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    // None: nothing on stdout, exit 0.
+    let o = hs(&sock, &["notices"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "{o:?}");
+    let o = hs(&sock, &["--json", "notices"]).await;
+    assert_eq!((o.code, serde_json::from_str::<Value>(&o.stdout).unwrap()), (0, json!({"notices": []})), "{o:?}");
+    // Two commands end: two notices.
+    let name = stopped_kept(&sock, "notices").await;
+    assert_eq!(hs(&sock, &["resume", &name]).await.code, 0);
+    program(&h, "prog", Program::detached());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let o = hs(&sock, &["run", &name, "--detach", "prog"]).await;
+        ids.push(o.stdout.trim().to_string());
+    }
+    h.until("both notices", |h| h.sql::<i64>("SELECT COUNT(*) FROM notices WHERE acked IS NULL") == 2).await;
+    let o = hs(&sock, &["notices"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "a header and one line each: {o:?}");
+    assert!(lines[0].starts_with("ID") && lines[0].contains("KIND") && lines[0].contains("SANDBOX"), "{o:?}");
+    for (l, c) in lines[1..].iter().zip(&ids) {
+        assert!(l.contains("done") && l.contains(&name) && l.contains("cmd_finished") && l.contains(&format!("cmd={c}")), "{l}");
+    }
+    // Listing again lists again: listing never acks.
+    let again = hs(&sock, &["notices"]).await;
+    assert_eq!(again.stdout, o.stdout, "{again:?}");
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM notices WHERE acked IS NULL"), 2);
+    // `--json`: the broker's object as it came, oldest first.
+    let o = hs(&sock, &["--json", "notices"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    let got: Vec<i64> = v["notices"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()).collect();
+    assert_eq!(got.len(), 2);
+    assert!(got[0] < got[1] && v["notices"][0]["action"] == "cmd_finished", "{o:?}");
+    // With one there already, `--wait` returns at once with it (the wait is for when there is none).
+    let o = hs(&sock, &["notices", "--wait", "100s"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stdout.lines().count(), 3, "{o:?}");
+    // A wait past the most is a usage error naming it.
+    let o = hs(&sock, &["notices", "--wait", "3m"]).await;
+    assert!(o.code == 2 && o.stderr.contains("at most 2m"), "{o:?}");
+    // Ack one: it is gone from the list, the other stays; nothing on stdout.
+    let o = hs(&sock, &["notices", "ack", &got[0].to_string()]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "{o:?}");
+    let o = hs(&sock, &["--json", "notices"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["notices"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![got[1]]);
+    // An unknown id is the broker's refusal, as any is shown; the notice listed is still there.
+    let o = hs(&sock, &["notices", "ack", "999999"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: ") && o.stdout.is_empty(), "{o:?}");
+    // Several at once; then none left.
+    let o = hs(&sock, &["notices", "ack", &got[1].to_string(), &got[0].to_string()]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "an ack is idempotent: {o:?}");
+    let o = hs(&sock, &["notices"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    // A wait that is ended by a notice that comes while it waits.
+    let waiter = {
+        let sock = sock.clone();
+        tokio::spawn(async move { hs(&sock, &["notices", "--wait", "100s"]).await })
+    };
+    let o = hs(&sock, &["run", &name, "--detach", "prog"]).await;
+    let c = o.stdout.trim().to_string();
+    let o = waiter.await.unwrap();
+    assert!(o.code == 0 && o.stdout.contains(&format!("cmd={c}")), "{o:?}");
+}
+
 /// The usage lines of `profile` and `grants` name the sandbox first, as the commands take it (HS-163).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_and_grants_usage_names_the_sandbox_first() {

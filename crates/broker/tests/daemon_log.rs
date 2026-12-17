@@ -55,7 +55,7 @@ async fn the_daemon_s_output_is_read_as_a_command_s_logs() {
     let (out, err, last) = read(&r);
     assert_eq!((out.as_str(), err.as_str()), ("one\ntwo\n", "err\n"));
     // The end is a command's: the code, no duration (it is no row of the table).
-    assert_eq!(last, json!({"exit_code": 3, "duration_ms": null}));
+    assert_eq!(last, json!({"exit_code": 3, "duration_ms": null, "timed_out": false}));
     // The agent was asked as for a command: `attach`, from the start, under the reserved id.
     let attach = h.frames_to("attach");
     assert_eq!(attach.last().unwrap().body["id"], "daemon");

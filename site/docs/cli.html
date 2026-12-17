@@ -144,7 +144,7 @@ hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capabi
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
 one the create named, <code>word</code> the gateway's reason or <code>unavailable</code> (the
 runner has no capability setup), and the message carries a short gloss.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below; <code>git push</code> and <code>git fetch</code>: also a refusal of hostside's own, <em>git push</em>, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused; <code>git push</code>: <code>--history</code> out of range)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n)</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below. <code>git push</code> and <code>git fetch</code>: git failed, locally or in the sandbox, with the end of its output (3); <code>git push</code>: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>; <code>git fetch</code> never exits 4; <em>git push</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code>: Ctrl-C, SIGTERM or SIGHUP; <code>git push</code> and <code>git fetch</code>: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once)</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below; <code>git push</code> and <code>git fetch</code>: also a refusal of hostside's own, <em>git push</em>, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused; <code>git push</code>: <code>--history</code> out of range)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n); <code>logs --no-follow</code> of a command that still runs exits 0</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below. <code>git push</code> and <code>git fetch</code>: git failed, locally or in the sandbox, with the end of its output (3); <code>git push</code>: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>; <code>git fetch</code> never exits 4; <em>git push</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code>: Ctrl-C, SIGTERM or SIGHUP; <code>git push</code> and <code>git fetch</code>: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once)</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
 <p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
 Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and
 <code>--disk</code> a bare number is MiB. Sizes are shown in MiB and GiB.</p>
@@ -332,14 +332,19 @@ kill that fails, just exits. Any other way hostside ends (SIGTERM, a lost
 connection) leaves the command running, as every command is the guest's to
 keep (SPEC.md, <em>Commands</em>): <code>hostside cmds</code> finds it and <code>hostside kill</code>
 stops it.</p>
-<p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX ID [--tail SIZE]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
+<p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX ID [--tail SIZE] [--no-follow]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
 output (followed while it runs; it exits with the command's status when the
 command ends, as <code>run</code> does), and a signal
 (<code>TERM</code> by default; a number or a name). When the agent cut the command log,
 <code>logs</code> reports that output past the cap was not kept and returns the command's
-status; the logs read's own stream cap still ends the read with an error.</p>
+status; the logs read's own stream cap still ends the read with an error.
+<code>--no-follow</code> prints what there is now and exits without waiting: 0 for a
+command that is still running (with <code>--json</code>, the last line is
+<code>{"running": true}</code>), and for one that has ended exactly as without it. It
+works with <code>--tail</code>.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run sw-dev-1 --detach -- make -j2<span class="hl-punct">)</span>
 hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K
+hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --no-follow
 hostside kill sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --signal INT
 </code></pre>
 <p><strong><code>console BOX [--tail SIZE]</code></strong>: the sandbox's serial console, as the host
@@ -384,6 +389,23 @@ registry.npmjs.org  41       -
 
 CAPABILITY  GRANTED  REFUSED
 github.pr   2        too_large 1
+</code></pre>
+<p><strong><code>notices [--wait DURATION]</code></strong>, <strong><code>notices ack ID...</code></strong>: the notices the
+broker holds for your client (a sandbox stopped, a command done, a warning
+before a cut or a delete: SPEC.md, <em>Notices</em>) that you have not acked,
+oldest first. One line each: <code>ID</code>, when, the kind (the notice's <code>type</code>), the
+sandbox, and the rest of the notice (its <code>action</code>, then its other fields as
+<code>key=value</code>); with none it prints nothing and exits 0. <code>--json</code> prints the
+broker's <code>{"notices": [...]}</code> as it came. Listing never acks: a notice is
+listed again, and again, until it is acked, and it is acked once it is
+durably recorded on your side, not when you have read it. <code>ack</code> takes
+one or more ids and prints nothing; an id that is not one of yours is
+<code>broker_not_found</code>, and the ids before it were acked. <code>--wait DURATION</code> waits for a notice when there is none
+(at most <code>2m</code>, the broker's longest wait; a longer one is a usage error),
+and returns at once when there is one. Exit 0, or 1 for a refusal.</p>
+<pre tabindex="0"><code class="language-sh">hostside notices
+hostside notices --wait 90s
+hostside notices ack <span class="hl-number">412</span> <span class="hl-number">413</span>
 </code></pre>
 <p><strong><code>cp SRC DST</code></strong>: one side is <code>BOX:PATH</code>.</p>
 <ul>
@@ -435,7 +457,9 @@ hostside extend sw-dev-1 15m
 </code></pre>
 <p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong> (also <code>start BOX</code>, its alias), <strong><code>rm BOX</code></strong>: stop it (it prints what the
 session used; a kept sandbox keeps its workspace, and a sandbox that is not
-kept is gone), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--wait DURATION</code> waits for running or capacity room with the same syntax and
+kept is gone), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--timeout DURATION</code> sets
+how long the new session runs, as for <code>new</code>, and the sandbox keeps it for
+its later resumes; <code>--wait DURATION</code> waits for running or capacity room with the same syntax and
 two-second stderr line as <code>new --wait</code>; the grant
 options select among those it had), and delete it with its workspace.</p>
 <pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1 <span class="hl-punct">&amp;&amp;</span> hostside resume sw-dev-1
@@ -688,7 +712,7 @@ has it. If the agent log reached its cap, the exit line says <code>capped</code>
 and hostside reports that later output was not kept.</li>
 </ul></li>
 <li><p><strong>Success.</strong> <code>setup</code>'s object has <code>status</code> <code>finished</code>, <code>exit_code</code> 0,
-and no <code>timed_out</code> (<code>hostside: setup.sh exited 0</code>).
+and <code>timed_out</code> false (<code>hostside: setup.sh exited 0</code>).
 Then it removes <code>/work/.recipe</code> (the same <code>rm</code>, <code>remove</code>), which must
 succeed by the same rule; stops the sandbox (<code>POST …/stop</code>, <code>stop</code>),
 whose answer must have <code>status</code> <code>stopped</code> (<code>hostside: stopped sw-dev-14</code>); and sends the <code>PUT</code> (<code>put</code>) with <code>[sandbox]</code> as <code>sandbox</code>

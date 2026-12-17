@@ -183,6 +183,18 @@ const TABLE: &[(&str, Io)] = &[
         },
     ),
     (
+        "notices",
+        Io {
+            human: "the broker's unacked notices for your client, oldest first, as a table (id, when, kind, sandbox, detail: the notice's action, then its other fields as key=value); nothing at all when there are none",
+            json: "GET /v1/notices: the broker's JSON as it came, {\"notices\": [...]}",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "notices ack",
+        Io { human: "nothing", json: "nothing (a 204 has no body)", ends: ORDINARY },
+    ),
+    (
         "extend",
         Io {
             human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",

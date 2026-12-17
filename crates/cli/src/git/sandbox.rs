@@ -348,7 +348,7 @@ impl ApiSandbox {
             End::Exit { timed_out: true, .. } => Err(Error::other(format!("{what} reached its timeout in the sandbox"))),
             End::Exit { code: None, .. } => Err(Error::other(format!("{what} could not be started in the sandbox"))),
             End::Error { code, message } => Err(Error::Unanswered(ApiError::other(format!("{code}: {message}")))),
-            End::Cut(_) => Err(Error::other(format!("the stream of {what} ended with a console's line"))),
+            End::Cut(_) | End::Running => Err(Error::other(format!("the stream of {what} ended with a line that is not a command's"))),
             End::Broke(why) => Err(Error::Unanswered(ApiError::other(format!("the stream of {what} ended without an exit line: {why}")))),
         }
     }

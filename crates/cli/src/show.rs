@@ -442,6 +442,45 @@ pub fn commands(v: &Value) -> String {
     table(&rows)
 }
 
+/// `GET /v1/notices`: one line each, oldest first as the broker gives them: the id (what
+/// `notices ack` takes), when, the kind (`type`), the sandbox, and the rest of the notice's own
+/// fields, its `action` first, then each other field as `key=value` (a list joined by `+`).
+/// Nothing at all when there are none: a script reads an empty stdout.
+pub fn notices(v: &Value) -> String {
+    let list = v.get("notices").and_then(Value::as_array).cloned().unwrap_or_default();
+    if list.is_empty() {
+        return String::new();
+    }
+    let mut rows = vec![["ID", "WHEN", "KIND", "SANDBOX", "DETAIL"].iter().map(|c| c.to_string()).collect::<Vec<_>>()];
+    for n in &list {
+        let mut detail: Vec<String> = Vec::new();
+        if let Some(a) = n.get("action").and_then(Value::as_str) {
+            detail.push(a.to_string());
+        }
+        if let Some(o) = n.as_object() {
+            for (k, x) in o {
+                if matches!(k.as_str(), "id" | "type" | "action" | "sandbox" | "at") {
+                    continue;
+                }
+                let text = match x {
+                    Value::String(t) => t.clone(),
+                    Value::Array(a) => a.iter().map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())).collect::<Vec<_>>().join("+"),
+                    other => other.to_string(),
+                };
+                detail.push(format!("{k}={text}"));
+            }
+        }
+        rows.push(vec![
+            n.get("id").map(|i| i.to_string()).unwrap_or_else(|| "-".into()),
+            n.get("at").and_then(Value::as_str).map(when).unwrap_or_else(|| "-".into()),
+            s(n, "type").into(),
+            dash(n.get("sandbox").and_then(Value::as_str).map(str::to_string)),
+            detail.join(" "),
+        ]);
+    }
+    table(&rows)
+}
+
 /// `GET …/commands/<id>`.
 pub fn command(c: &Value) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -675,6 +714,23 @@ mod tests {
         assert!(newer.lines().any(|l| l.starts_with("memory ") && l.ends_with(" 512 MiB")), "mem_mib first: {newer}");
         let g = sandbox(&json!({"name": "x", "grants": []}));
         assert!(g.lines().any(|l| l.starts_with("grants ") && l.ends_with(" (none)")), "{g}");
+    }
+
+    #[test]
+    fn notices_one_line_each_and_nothing_for_none() {
+        assert_eq!(notices(&json!({"notices": []})), "");
+        let v = json!({"notices": [
+            {"id": 412, "type": "warning", "sandbox": "sw-dev-1", "profile": "deps-npm", "profiles": ["deps-npm", "github"],
+             "open_min": 10, "action": "cut_network", "at": "2026-11-08T14:30:00Z"},
+            {"id": 418, "type": "environment_deleted", "environment": "rust-web", "build": 3, "reason": "disk_pressure",
+             "at": "2026-11-08T14:31:00Z"}]});
+        let t = notices(&v);
+        let l: Vec<&str> = t.lines().collect();
+        assert_eq!(l.len(), 3, "{t}");
+        assert!(l[0].starts_with("ID") && l[0].contains("WHEN") && l[0].contains("KIND") && l[0].contains("SANDBOX"), "{t}");
+        let squeeze = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(squeeze(l[1]).starts_with("412 ") && squeeze(l[1]).ends_with(" warning sw-dev-1 cut_network open_min=10 profile=deps-npm profiles=deps-npm+github"), "{t}");
+        assert!(squeeze(l[2]).starts_with("418 ") && squeeze(l[2]).ends_with(" environment_deleted - build=3 environment=rust-web reason=disk_pressure"), "{t}");
     }
 
     #[test]

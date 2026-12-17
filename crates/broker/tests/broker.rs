@@ -2345,6 +2345,61 @@ async fn status_says_which_version_and_commit_the_host_runs() {
     }
 }
 
+/// With the sweep off (`[sweep] interval_secs = 0`, as the test config has it) nothing cuts a
+/// network, so no entry has `open_secs`.
+#[tokio::test]
+async fn status_has_no_open_secs_when_the_sweep_does_not_run() {
+    let h = start().await;
+    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    let nets = s["profile_networks"].as_object().unwrap();
+    assert!(nets.contains_key("deps-npm") && nets.contains_key("open"), "{nets:?}");
+    assert!(nets.values().all(|e| e.get("open_secs").is_none()), "{nets:?}");
+    assert_eq!(nets["open"], json!({"mode": "allow-all"}));
+}
+
+/// `profile_networks`: one entry for each profile the client may name, in the config's words, with
+/// the limit a sandbox on it is held to; a client sees its own profiles and no one else's.
+#[tokio::test]
+async fn status_says_what_each_profile_allows() {
+    let h = start_with(|c| {
+        c.replacen("[clients.assistant]\n", "[profiles.slow]\nallow = [\"b.example.com\", \"a.example.com\", \"*.example.org\"]\nopen_secs = 600\n[profiles.anywhere]\nmode = \"allow-all\"\n[clients.assistant]\n", 1)
+            .replace("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]", "profiles = [\"deps-npm\", \"slow\", \"open\", \"anywhere\", \"none\"]")
+            .replace("interval_secs = 0", "interval_secs = 3600")
+            .replace("[profiles.anywhere]", "[profiles.none]\nmode = \"deny-all\"\n[profiles.anywhere]")
+    })
+    .await;
+    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    assert_eq!(
+        s["profile_networks"],
+        json!({
+            "deny-all": {"mode": "deny-all"},
+            "deps-npm": {"allow": ["registry.npmjs.org"], "open_secs": 900},
+            "slow": {"allow": ["*.example.org", "a.example.com", "b.example.com"], "open_secs": 600},
+            "open": {"mode": "allow-all", "open_secs": 900},
+            "anywhere": {"mode": "allow-all", "open_secs": 900},
+            // A profile configured with `mode = "deny-all"` has no network to close, whatever it is named.
+            "none": {"mode": "deny-all"},
+        })
+    );
+    let names: Vec<&str> = s["profiles"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+    let mut keys: Vec<&str> = s["profile_networks"].as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted, "one entry for each name in `profiles`, and no other");
+    let other = h.call("chatbot-b", "GET", "/v1/status", None).await.json();
+    assert_eq!(
+        other["profile_networks"],
+        json!({
+            "deny-all": {"mode": "deny-all"},
+            "github": {"allow": ["github.com"], "open_secs": 900},
+            "deps-npm": {"allow": ["registry.npmjs.org"], "open_secs": 900},
+            "deps-rust": {"allow": ["index.crates.io", "static.crates.io"], "open_secs": 900},
+            "deps-py": {"allow": ["files.pythonhosted.org", "pypi.org"], "open_secs": 900},
+        })
+    );
+}
+
 #[tokio::test]
 async fn status_has_the_stable_keys() {
     let h = start().await;
@@ -2372,6 +2427,7 @@ async fn status_has_the_stable_keys() {
             "default_grant_set",
             "grant_sets",
             "grants",
+            "profile_networks",
             "profile_rule",
             "profiles",
             "sandboxes",

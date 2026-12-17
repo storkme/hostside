@@ -4159,6 +4159,32 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     });
     // The client's profiles that allow every host (BTreeMap keys: sorted). `deny-all` is none.
     let allow_all: Vec<&String> = a.profiles.keys().filter(|n| a.profile(n) == Some(Profile::AllowAll)).collect();
+    // What the config says of each profile the client may name (`profiles`, above), in the config's
+    // words: `allow` (the hosts, sorted), or `mode`; and `open_secs`, how long a sandbox on it may
+    // keep the network open (the profile's own, else `[sweep] network_open_secs`), only where a limit is
+    // enforced: not for a profile whose mode is `deny-all` (no network to close), and not at all when
+    // the sweep does not run (`[sweep] interval_secs = 0`), which is what cuts a network.
+    let profile_networks: serde_json::Map<String, Value> = profiles
+        .iter()
+        .filter_map(|name| {
+            let mut entry = serde_json::Map::new();
+            match a.profile(name)? {
+                Profile::DenyAll => {
+                    entry.insert("mode".into(), json!("deny-all"));
+                }
+                Profile::AllowAll => {
+                    entry.insert("mode".into(), json!("allow-all"));
+                }
+                Profile::Allow(hosts) => {
+                    entry.insert("allow".into(), json!(hosts));
+                }
+            }
+            if app.cfg.sweep.interval_secs > 0 && !entry.get("mode").is_some_and(|m| m == "deny-all") {
+                entry.insert("open_secs".into(), json!(app.cfg.open_limit(client, name)));
+            }
+            Some((name.clone(), Value::Object(entry)))
+        })
+        .collect();
     let mut answer = json!({
         // What the host runs, the broker's own: its version and, if the build was stamped, the
         // commit it was built from (null if not). Both keys are always there, for every client.
@@ -4172,6 +4198,7 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         "profile_rule": rule,
         "profiles": profiles,
         "allow_all_profiles": allow_all,
+        "profile_networks": profile_networks,
         // Names only: a grant's scope and limits are the gateway's to show.
         // BTreeMap keys are sorted; a set's list is sorted and deduplicated.
         "grants": a.grants.keys().collect::<Vec<_>>(),

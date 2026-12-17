@@ -247,6 +247,23 @@
         "default_grant_set": null,
         "grant_sets": {},
         "grants": [],
+        "profile_networks": {
+          "deny-all": {
+            "mode": "deny-all"
+          },
+          "deps-e2e": {
+            "allow": [
+              "archive.ubuntu.com",
+              "registry.npmjs.org",
+              "security.ubuntu.com"
+            ]
+          },
+          "deps-npm": {
+            "allow": [
+              "registry.npmjs.org"
+            ]
+          }
+        },
         "profile_rule": "tighten-only",
         "profiles": [
           "deny-all",
@@ -396,6 +413,23 @@
         "default_grant_set": null,
         "grant_sets": {},
         "grants": [],
+        "profile_networks": {
+          "deny-all": {
+            "mode": "deny-all"
+          },
+          "deps-e2e": {
+            "allow": [
+              "archive.ubuntu.com",
+              "registry.npmjs.org",
+              "security.ubuntu.com"
+            ]
+          },
+          "deps-npm": {
+            "allow": [
+              "registry.npmjs.org"
+            ]
+          }
+        },
         "profile_rule": "tighten-only",
         "profiles": [
           "deny-all",

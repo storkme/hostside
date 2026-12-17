@@ -1224,6 +1224,35 @@ async fn protect_and_unprotect_read_as_one_line_and_show_in_the_listings() {
     assert_eq!(o.code, 0, "{o:?}");
 }
 
+/// `hostside status` shows what each profile allows, one line each under `profiles`; `--json` is
+/// the broker's answer as it came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_what_each_profile_allows() {
+    let h = start_with(|c| {
+        c.replacen("[clients.assistant]\n", "[profiles.slow]\nallow = [\"b.example.com\", \"a.example.com\"]\nopen_secs = 600\n[clients.assistant]\n", 1)
+            .replace("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]", "profiles = [\"deps-npm\", \"slow\", \"open\"]")
+            .replace("interval_secs = 0", "interval_secs = 3600")
+    })
+    .await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["status"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let lines: Vec<&str> = o.stdout.lines().skip_while(|l| !l.starts_with("profiles")).take(4).collect();
+    println!("{}", lines.join("\n"));
+    assert_eq!(
+        lines,
+        [
+            "profiles          deny-all  no network",
+            "                  deps-npm  registry.npmjs.org (closes after 15m)",
+            "                  open      every host (closes after 15m)",
+            "                  slow      a.example.com, b.example.com (closes after 10m)",
+        ]
+    );
+    let o = hs(&sock, &["--json", "status"]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["profile_networks"]["slow"], json!({"allow": ["a.example.com", "b.example.com"], "open_secs": 600}));
+}
+
 /// `start`, with the assistant allowed `n` environments (`environments_max`).
 async fn start_with_environments(n: u32) -> H {
     start_with(|c| c.replacen("max_persistent = 2\n", &format!("max_persistent = 2\nenvironments_max = {n}\n"), 1)).await

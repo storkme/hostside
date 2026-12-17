@@ -160,7 +160,20 @@ and prints no `host` line). Then your client's profiles, grants and grant sets, 
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (`deny-all`, `allow-all` and a profile configured with a `mode` only alone:
-SPEC.md, *Profiles that compose*). It also prints your waiting creates and
+SPEC.md, *Profiles that compose*). They are listed one to a line under
+`profiles`, each with what it allows: its hosts as the config lists them
+(sorted), `no network` for `deny-all`, `every host` for a profile that allows
+them all, and, for any profile that opens the network, how long it stays open
+(`closes after 15m`: the profile's own `open_secs`, else the sweep's). A sandbox
+on several profiles is held to the smallest of their limits. A broker from before
+`profile_networks` sends no such answer, and the names are then on one line.
+
+```text
+profiles          deny-all   no network
+                  deps-py    files.pythonhosted.org, pypi.org (closes after 15m)
+                  open       every host (closes after 15m)
+```
+ It also prints your waiting creates and
 resumes (with the sandbox name for a resume), what room each waits for, its
 arrival time, wait deadline and how many calls are ahead of it.
 

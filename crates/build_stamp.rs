@@ -5,8 +5,9 @@
 //! `hostside`, `hostside-runner`, `hostside-gateway`, `hostside-check`, `hostside-proxy`,
 //! `hostside-gateway-front`), so that they say it one way without a new crate or a new
 //! dependency between them. The stamp is the compile-time variable `HOSTSIDE_BUILD_COMMIT`
-//! (`scripts/install.sh` sets it from `git rev-parse --short=7 HEAD`); unset, a build has
-//! no commit and says only its version. The guest agent has a stamp of its own
+//! (whoever builds a release sets it, from `git rev-parse HEAD | cut -c1-7`: exactly seven
+//! characters on every clone, where `--short=7` can lengthen on an ambiguous prefix); unset, a
+//! build has no commit and says only its version. The guest agent has a stamp of its own
 //! (`HOSTSIDE_AGENT_BUILD`, set by `image/build.sh`) and is not part of this.
 
 /// The workspace's version, as every crate has it.

@@ -702,6 +702,33 @@
         "default_grant_set": null,
         "grant_sets": {},
         "grants": [],
+        "profile_networks": {
+          "deny-all": {
+            "mode": "deny-all"
+          },
+          "deps-npm": {
+            "allow": [
+              "registry.npmjs.org"
+            ]
+          },
+          "deps-py": {
+            "allow": [
+              "files.pythonhosted.org",
+              "pypi.org"
+            ]
+          },
+          "deps-rust": {
+            "allow": [
+              "index.crates.io",
+              "static.crates.io"
+            ]
+          },
+          "github": {
+            "allow": [
+              "github.com"
+            ]
+          }
+        },
         "profile_rule": "own-profiles",
         "profiles": [
           "deny-all",

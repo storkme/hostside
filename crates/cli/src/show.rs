@@ -501,6 +501,22 @@ pub fn command(c: &Value) -> String {
     table(&rows)
 }
 
+/// What one entry of `profile_networks` says, in words: `no network`, `every host`, or the hosts,
+/// each with ` (closes after 15m)` when the network is held open for a limited time.
+fn profile_network(entry: &Value) -> String {
+    let what = match (entry.get("mode").and_then(Value::as_str), entry.get("allow").and_then(Value::as_array)) {
+        (Some("deny-all"), _) => "no network".to_string(),
+        (Some("allow-all"), _) => "every host".to_string(),
+        (_, Some(hosts)) => hosts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+        _ => "-".to_string(),
+    };
+    // A limit that is not a whole number of seconds that fits a duration is not shown.
+    match entry.get("open_secs").and_then(Value::as_u64).and_then(|secs| secs.checked_mul(1000)) {
+        Some(ms) => format!("{what} (closes after {})", fmt_ms(ms)),
+        None => what,
+    }
+}
+
 /// `GET /v1/status`.
 pub fn status(v: &Value) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -523,7 +539,20 @@ pub fn status(v: &Value) -> String {
     if !trusted || v.get("profile_rule").is_some() {
         add("profile rule", s(v, "profile_rule").into());
     }
-    add("profiles", dash(names(v.get("profiles"))));
+    match (v.get("profiles").and_then(Value::as_array), v.get("profile_networks").and_then(Value::as_object)) {
+        // One line for each profile, under the one label: what it allows, and for how long the
+        // network stays open on it. A broker from before `profile_networks` sends none, and then
+        // the names are one line, as before.
+        (Some(list), Some(nets)) if !list.is_empty() => {
+            let list: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            let width = list.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+            for (i, name) in list.iter().enumerate() {
+                let what = nets.get(*name).map(profile_network).unwrap_or_default();
+                add(if i == 0 { "profiles" } else { "" }, format!("{name:<width$}  {what}"));
+            }
+        }
+        _ => add("profiles", dash(names(v.get("profiles")))),
+    }
     // Whether the client may name host names of its own (`--allow`); a broker from before that
     // sends no key, and then no line.
     match v.get("own_hosts").and_then(Value::as_bool) {
@@ -882,6 +911,40 @@ mod tests {
         let t = sandboxes(&json!({"sandboxes": [kept.clone()]}));
         let cell = t.lines().nth(1).unwrap();
         assert!(cell.contains(&when(soon)), "{t}");
+    }
+
+    #[test]
+    fn status_shows_each_profile_on_a_line_of_its_own() {
+        let nets = json!({
+            "deny-all": {"mode": "deny-all"},
+            "deps-py": {"allow": ["pypi.org", "files.pythonhosted.org"], "open_secs": 900},
+            "own": {"allow": ["a.example.com"]},
+            "open": {"mode": "allow-all", "open_secs": 5400}
+        });
+        let v = json!({"client": "dev", "profiles": ["deny-all", "deps-py", "own", "open"], "profile_networks": nets, "usage": {}, "caps": {}});
+        let t = status(&v);
+        let lines: Vec<&str> = t.lines().skip_while(|l| !l.starts_with("profiles")).take(4).collect();
+        assert_eq!(
+            lines,
+            [
+                "profiles          deny-all  no network",
+                "                  deps-py   pypi.org, files.pythonhosted.org (closes after 15m)",
+                "                  own       a.example.com",
+                "                  open      every host (closes after 1h30m)",
+            ]
+        );
+        // A limit that is no duration (too big, fractional, negative, not a number) leaves the
+        // clause out and does not panic.
+        for bad in [json!(18446744073709551615u64), json!(18446744073709552u64), json!(1.5), json!(-5), json!("15m")] {
+            let t = status(&json!({"client": "dev", "profiles": ["own"], "profile_networks": {"own": {"allow": ["a.example.com"], "open_secs": bad}}, "usage": {}, "caps": {}}));
+            assert!(t.lines().any(|l| l == "profiles          own  a.example.com"), "{bad}: {t}");
+        }
+        // A broker from before `profile_networks`: the names, on one line, as before.
+        let old = status(&json!({"client": "dev", "profiles": ["deny-all", "deps-py"], "usage": {}, "caps": {}}));
+        assert!(old.lines().any(|l| l == "profiles          deny-all, deps-py"), "{old}");
+        // A name the broker sent no entry for still has its line.
+        let partial = status(&json!({"client": "dev", "profiles": ["deny-all", "x"], "profile_networks": {"deny-all": {"mode": "deny-all"}}, "usage": {}, "caps": {}}));
+        assert!(partial.lines().any(|l| l == "                  x"), "{partial}");
     }
 
     #[test]

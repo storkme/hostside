@@ -457,7 +457,9 @@ pub enum Commands {
     #[command(
         about = "Your client: profiles, grants and grant sets, caps and usage",
         long_about = "What your client may do, as `key  value` lines: its budget, the rule \
-                      that decides which profile moves it allows, its network profiles, its \
+                      that decides which profile moves it allows, its network profiles (one line \
+                      for each: the hosts it allows, or `no network`, or `every host`, and how \
+                      long the network stays open on it), its \
                       grants and grant sets, and its caps (how many sandboxes run at once, \
                       vCPUs, memory and disk a sandbox, the session's and the extend's \
                       maximum, upload and output caps, kept and protected sandboxes, and how many \
@@ -789,7 +791,7 @@ pub enum Commands {
     #[command(
         about = "Move the sandbox to another network profile, or a list of them, with hosts of your own",
         long_about = "Moves the sandbox to another of your network profiles (`hostside \
-                      status` lists them), or to a list of them: name several and its network \
+                      status` lists them and shows what each allows), or to a list of them: name several and its network \
                       is the union of their allow lists. `--allow HOST` (repeat it) adds \
                       hosts of your own, beside the profiles or alone (then with deny-all). \
                       The change states the sandbox's whole network: with no `--allow` the \

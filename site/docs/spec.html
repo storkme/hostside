@@ -787,6 +787,11 @@ the key has neither key and every key below, as before.</p>
   <span class="hl-key">"profile_rule"</span><span class="hl-punct">:</span> <span class="hl-string">"tighten-only"</span><span class="hl-punct">,</span>
   <span class="hl-key">"profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-e2e"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-npm"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"allow_all_profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
+  <span class="hl-key">"profile_networks"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span>
+    <span class="hl-key">"deny-all"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"mode"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+    <span class="hl-key">"deps-e2e"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"allow"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"files.pythonhosted.org"</span><span class="hl-punct">,</span> <span class="hl-string">"pypi.org"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">"open_secs"</span><span class="hl-punct">:</span> <span class="hl-number">900</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
+    <span class="hl-key">"deps-npm"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"allow"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span><span class="hl-punct">,</span> <span class="hl-key">"open_secs"</span><span class="hl-punct">:</span> <span class="hl-number">3600</span><span class="hl-punct">}</span>
+  <span class="hl-punct">}</span><span class="hl-punct">,</span>
   <span class="hl-key">"grants"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"grant_sets"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"readonly"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"gh.read"</span><span class="hl-punct">,</span> <span class="hl-string">"local.kv"</span><span class="hl-punct">]</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
   <span class="hl-key">"default_grant_set"</span><span class="hl-punct">:</span> <span class="hl-string">"readonly"</span><span class="hl-punct">,</span>
@@ -848,6 +853,17 @@ short git commit the broker was built from, 7 to 40 lowercase hex digits, when t
 stamped with it (<code>HOSTSIDE_BUILD_COMMIT</code>, docs/install.md); it is <code>null</code> for a build that was
 not. A broker from before these keys sends neither, and a client then has no host version
 to show. They are the broker's, not the client program's: <code>hostside --version</code> says that.</li>
+<li><code>profile_networks</code> has one entry for each name in <code>profiles</code> (always, for every client:
+<code>deny-all</code> is always there, so it is never empty), saying what the operator's config says of
+that profile: <code>{"allow": [hosts]}</code> for a profile with an allow list (the hosts, lowercased and
+sorted, <code>*.</code> entries as written), or <code>{"mode": "deny-all"}</code> or <code>{"mode": "allow-all"}</code> for a
+profile that stands alone. An entry has <code>"open_secs": N</code> only where a limit is in force for a
+sandbox on that profile, never for an entry whose <code>mode</code> is <code>deny-all</code> (whatever the profile is
+named: it has no network to close), and never when the sweep does not run (<code>[sweep] interval_secs = 0</code>: nothing then cuts a network). It is how long a sandbox on the profile may
+keep the network open before the sweep cuts it (<em>The network clock and profile limits</em>):
+the profile's own <code>open_secs</code>, else <code>[sweep] network_open_secs</code>. A sandbox on a list of
+profiles is held to the smallest of its members' limits. The key is the client's configured profiles alone:
+nothing of a trusted client's own hosts. A broker from before it sends no key.</li>
 <li><code>usage.cpu_ms</code> is this client's usage this UTC month, and <code>group_*</code> is its
 budget's (<code>cap_group</code> names it: the client's <code>budget</code>, or <code>null</code> when it
 has none, since 2026-12-06, and it then shares no cap with any other

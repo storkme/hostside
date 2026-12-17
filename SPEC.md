@@ -802,6 +802,11 @@ the key has neither key and every key below, as before.
   "profile_rule": "tighten-only",
   "profiles": ["deny-all", "deps-e2e", "deps-npm"],
   "allow_all_profiles": [],
+  "profile_networks": {
+    "deny-all": {"mode": "deny-all"},
+    "deps-e2e": {"allow": ["files.pythonhosted.org", "pypi.org"], "open_secs": 900},
+    "deps-npm": {"allow": ["registry.npmjs.org"], "open_secs": 3600}
+  },
   "grants": ["gh.read", "local.kv"],
   "grant_sets": {"readonly": ["gh.read", "local.kv"]},
   "default_grant_set": "readonly",
@@ -863,6 +868,18 @@ the key has neither key and every key below, as before.
   stamped with it (`HOSTSIDE_BUILD_COMMIT`, docs/install.md); it is `null` for a build that was
   not. A broker from before these keys sends neither, and a client then has no host version
   to show. They are the broker's, not the client program's: `hostside --version` says that.
+- `profile_networks` has one entry for each name in `profiles` (always, for every client:
+  `deny-all` is always there, so it is never empty), saying what the operator's config says of
+  that profile: `{"allow": [hosts]}` for a profile with an allow list (the hosts, lowercased and
+  sorted, `*.` entries as written), or `{"mode": "deny-all"}` or `{"mode": "allow-all"}` for a
+  profile that stands alone. An entry has `"open_secs": N` only where a limit is in force for a
+  sandbox on that profile, never for an entry whose `mode` is `deny-all` (whatever the profile is
+  named: it has no network to close), and never when the sweep does not run (`[sweep]
+  interval_secs = 0`: nothing then cuts a network). It is how long a sandbox on the profile may
+  keep the network open before the sweep cuts it (*The network clock and profile limits*):
+  the profile's own `open_secs`, else `[sweep] network_open_secs`. A sandbox on a list of
+  profiles is held to the smallest of its members' limits. The key is the client's configured profiles alone:
+  nothing of a trusted client's own hosts. A broker from before it sends no key.
 - `usage.cpu_ms` is this client's usage this UTC month, and `group_*` is its
   budget's (`cap_group` names it: the client's `budget`, or `null` when it
   has none, since 2026-12-06, and it then shares no cap with any other

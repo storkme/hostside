@@ -579,11 +579,11 @@ fn truncate_wal(conn: &Connection) -> bool {
     match r {
         Ok(0) => true,
         Ok(_) => {
-            tracing::warn!("the write-ahead log was not truncated after an env was cleared: a reader held it; the sweep tries again");
+            tracing::warn!("the write-ahead log was not truncated: a reader held it; the sweep tries again");
             false
         }
         Err(e) => {
-            tracing::warn!(error = %e, "the write-ahead log was not truncated after an env was cleared; the sweep tries again");
+            tracing::warn!(error = %e, "the write-ahead log was not truncated; the sweep tries again");
             false
         }
     }
@@ -1436,12 +1436,14 @@ impl Db {
     /// whose frames still hold the pruned rows' earlier pages: after a prune
     /// that deleted something, the log is checkpointed and truncated, so
     /// they do not linger in `broker.db-wal`. (A reader holding the log, the
-    /// `audit` command mid-read, can make the truncate partial: the next
-    /// prune that deletes something does it again.)
+    /// `audit` command mid-read, keeps the truncate from finishing: it is
+    /// owed ([`Db::wal_owed`]) and the sweep's next pass tries again.)
     pub fn audit_prune(&self, before_ms: i64) -> rusqlite::Result<usize> {
         let n = self.conn.execute("DELETE FROM audit WHERE at < ?1", params![before_ms])?;
-        if n > 0 {
-            self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        // As `wipe_wal_if`: a reader holding the log leaves the truncate owed, not a 5 s wait.
+        // As `wipe_wal_if`: a reader holding the log leaves the truncate owed, not a 5 s wait.
+        if n > 0 && !truncate_wal(&self.conn) {
+            self.wal_owed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(n)
     }
@@ -1804,6 +1806,41 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         db.wipe_wal_owed();
         assert!(!db.wal_owed.load(Relaxed));
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "the log is truncated");
+        let bt: i64 = db.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(bt, 5000, "the connection's own wait is back");
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The audit's prune, with a reader holding the log: the prune that deletes does not wait out
+    /// the 5 s `busy_timeout` under the database lock, its truncate is owed, and the sweep's
+    /// retry does it once the reader is gone; the pruned row's bytes are then in neither file.
+    #[test]
+    fn a_prune_a_reader_blocks_is_owed_and_done_later_without_stalling() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("sbx-prune-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        let wal = dir.join("broker.db-wal");
+        let db = Db::open(&path).unwrap();
+        let marker = "PRUNED-AUDIT-MARKER-7f3a";
+        db.audit(1, "bot", None, "probe", None, &serde_json::json!({ "m": marker })).unwrap();
+        db.audit(i64::MAX / 2, "bot", None, "probe", None, &serde_json::json!({ "m": "kept" })).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0)).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(db.audit_prune(1000).unwrap(), 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "the prune waited {:?}", t.elapsed());
+        assert!(db.wal_owed.load(Relaxed), "a truncate a reader blocked is owed");
+        reader.execute_batch("COMMIT").unwrap();
+        db.wipe_wal_owed();
+        assert!(!db.wal_owed.load(Relaxed));
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "the log is truncated");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()), "the pruned row is in broker.db");
         let bt: i64 = db.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
         assert_eq!(bt, 5000, "the connection's own wait is back");
         drop(reader);

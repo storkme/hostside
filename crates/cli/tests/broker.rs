@@ -1743,7 +1743,19 @@ async fn notices_list_without_acking_and_ack_by_id() {
     }
     // Listing again lists again: listing never acks.
     let again = hs(&sock, &["notices"]).await;
-    assert_eq!(again.stdout, o.stdout, "{again:?}");
+    // Without the WHEN column: it is a relative time to a tenth of a second while a notice is
+    // young, so two listings a moment apart may differ there and nowhere else.
+    let no_when = |t: &str| -> Vec<String> {
+        t.lines()
+            .map(|l| {
+                let id = l.split_whitespace().next().unwrap_or("");
+                let rest = l.find("KIND").or_else(|| l.find("done")).map_or(l, |i| &l[i..]);
+                format!("{id} {rest}")
+            })
+            .collect()
+    };
+    assert_eq!(no_when(&again.stdout), no_when(&o.stdout), "{again:?}");
+    assert_eq!(again.stdout.lines().count(), o.stdout.lines().count(), "{again:?}");
     assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM notices WHERE acked IS NULL"), 2);
     // `--json`: the broker's object as it came, oldest first.
     let o = hs(&sock, &["--json", "notices"]).await;

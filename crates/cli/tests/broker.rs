@@ -1552,3 +1552,67 @@ async fn a_client_that_may_not_name_its_own_is_refused_and_status_says_so() {
     let o = hs(&h.sock("assistant"), &["new", "--allow", "api.example.com"]).await;
     assert!(o.code == 1 && o.stderr.contains("only a trusted client"), "{o:?}");
 }
+
+/// `new`'s stdout is the name and a newline, and nothing else: its notes are on stderr (HS-167).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_prints_only_the_name_on_stdout() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--task", "stdout-only", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.strip_suffix('\n').unwrap_or_else(|| panic!("the name ends the line: {o:?}"));
+    assert!(name.starts_with("sw-assistant-") && !name.contains(char::is_whitespace), "{o:?}");
+    assert!(o.stderr.contains("not kept") && o.stderr.lines().all(|l| !l.contains(name)), "the notes are on stderr: {o:?}");
+    let _ = hs(&sock, &["rm", name]).await;
+}
+
+/// A BOX that is not a sandbox name is a usage error before anything is sent (HS-167): the
+/// socket here is nobody's, so a request would have failed with "cannot connect", and does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_is_not_a_name_is_refused_before_any_call() {
+    let h = start().await;
+    let nobody = h.dir.join("nobody.sock");
+    // The control: a name that is one reaches for the socket, and fails there.
+    let o = hs(&nobody, &["show", "sw-ok"]).await;
+    assert!(o.code == 1 && o.stderr.contains("cannot connect"), "{o:?}");
+    // A newline in it: one line on stderr, the escape shown, the rule and `hostside ls` named.
+    let o = hs(&nobody, &["show", "sw\nx"]).await;
+    assert!(o.code == 2 && !o.stderr.contains("cannot connect"), "{o:?}");
+    assert!(o.stderr.contains(r"'sw\nx' is not a sandbox name") && o.stderr.contains("`hostside ls` lists them"), "{o:?}");
+    assert_eq!(o.stderr.lines().next().map(|l| l.starts_with("error: ")), Some(true), "{o:?}");
+    // The BOX side of cp is judged too, and a long one is shortened to 40 characters.
+    let long = format!("{}!", "y".repeat(50));
+    let o = hs(&nobody, &["cp", &format!("{long}:/x"), "./f"]).await;
+    assert!(o.code == 2 && o.stderr.contains(&format!("'{}...' is not a sandbox name", "y".repeat(40))), "{o:?}");
+    let o = hs(&nobody, &["new", "--from", "a\tb"]).await;
+    assert!(o.code == 2 && o.stderr.contains(r"'a\tb' is not"), "{o:?}");
+}
+
+/// `start` is `resume`, an alias that the help and the schema name (HS-167).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_resumes_like_resume() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = stopped_kept(&sock, "start-alias").await;
+    let o = hs(&sock, &["start", &name]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running")), "{o:?}");
+    let o = hs(&sock, &["--json", "schema"]).await;
+    let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!(doc["commands"]["resume"]["aliases"], json!(["start"]), "{o:?}");
+    let o = hs(&sock, &["start", "--eli5"]).await;
+    assert!(o.code == 0 && o.stdout.contains("Usage: hostside resume"), "--eli5 after the alias is resume's help: {o:?}");
+}
+
+/// The usage lines of `profile` and `grants` name the sandbox first, as the commands take it (HS-163).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_and_grants_usage_names_the_sandbox_first() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["profile", "--help"]).await;
+    assert!(o.stdout.contains("Usage: hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>>"), "{o:?}");
+    let o = hs(&sock, &["grants", "--help"]).await;
+    assert!(o.stdout.contains("Usage: hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants>"), "{o:?}");
+    // The usage error of a missing group prints the same line.
+    let o = hs(&sock, &["grants", "sw-x"]).await;
+    assert!(o.code == 2 && o.stderr.contains("Usage: hostside grants [OPTIONS] <BOX>"), "{o:?}");
+}

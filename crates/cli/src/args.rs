@@ -784,11 +784,12 @@ pub enum Commands {
     },
 
     #[command(
+        visible_alias = "start",
         about = "Boot a stopped kept sandbox again",
         long_about = "Boots a stopped kept sandbox on its workspace again. `--disk` grows \
                       the workspace, and never shrinks it; the grant options choose among \
                       the grants it had. A sandbox that was not kept is gone once it \
-                      stops, and cannot be resumed.\n\
+                      stops, and cannot be resumed. `start` is the same command.\n\
                       \n\
                       hostside stop sw-dev-1 && hostside resume sw-dev-1 --disk 8G",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
@@ -1636,6 +1637,29 @@ fn environment_name(s: &str) -> Result<String, String> {
     }
 }
 
+/// A sandbox's name as the broker accepts one (crates/broker/src/rules.rs, `valid_id`, whose
+/// rule is `^[A-Za-z0-9_-]+$` and at most 128 characters). Mirrored here, as the task and the
+/// environment names are, and checked by a test against the broker's own. Checked wherever a BOX
+/// is taken, so that a bad one is a usage error before anything is sent.
+fn is_sandbox_name(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The refusal of a BOX that is not a sandbox's name: what was given, its first 40 characters with
+/// each control character shown as an escape (so that it is one line), and where the names are.
+fn box_refusal(s: &str) -> String {
+    let mut shown = String::new();
+    for c in s.chars().take(40) {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    let more = if s.chars().count() > 40 { "..." } else { "" };
+    format!("'{shown}{more}' is not a sandbox name (letters, digits, - and _); `hostside ls` lists them")
+}
+
 /// `K=V`, with K a plain name.
 fn env_pair(s: &str) -> Result<(String, String), String> {
     match s.split_once('=') {
@@ -1711,11 +1735,15 @@ pub fn command() -> Command {
     next_word_is_the_value(&mut cmd);
     // `grants` needs one of the three ways (which conflict pairwise already).
     let selection = ArgGroup::new("selection").required(true).args(["grant", "grant_set", "no_grants"]);
-    cmd = cmd.mut_subcommand("grants", |c| c.group(selection));
+    // The usage line names the sandbox first, as the command takes it (HS-163): clap would list the
+    // group, which is required, before BOX.
+    cmd = cmd.mut_subcommand("grants", |c| {
+        c.group(selection).override_usage("hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants>")
+    });
     // `profile` needs a network: profiles, host names, or both (HS-158). A group, so that the usage
     // and the error name both.
     let network = ArgGroup::new("network").required(true).multiple(true).args(["profiles", "allow"]);
-    cmd = cmd.mut_subcommand("profile", |c| c.group(network));
+    cmd = cmd.mut_subcommand("profile", |c| c.group(network).override_usage("hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>>"));
     for (command, flag, needs) in REQUIRES {
         cmd = cmd.mut_subcommand(command, |c| c.mut_arg(*flag, |a| a.requires(*needs)));
     }
@@ -1768,13 +1796,70 @@ where
     let m = cmd.try_get_matches_from_mut(argv)?;
     let cli = Cli::from_arg_matches(&m)?;
     let sub = match cli.cmd {
-        Some(c) => Some(c.into_cmd(&m, cmd)?),
+        Some(c) => {
+            c.check_boxes(cmd)?;
+            Some(c.into_cmd(&m, cmd)?)
+        }
         None => None,
     };
     Ok((cli.g, sub))
 }
 
+/// A sandbox name a command takes, with the path of the command that takes it.
+fn box_of(path: &'static [&'static str], name: &str) -> (&'static [&'static str], String) {
+    (path, name.to_string())
+}
+
 impl Commands {
+    /// Every sandbox name this command takes (BOX, `--from BOX`, `environment save`'s BOX and
+    /// the BOX side of each `cp` path), each with the path of the command it is taken by.
+    fn boxes(&self) -> Vec<(&'static [&'static str], String)> {
+        use Loc::Remote;
+        match self {
+            Commands::Ls { .. } | Commands::Status | Commands::Schema | Commands::Completions { .. } => Vec::new(),
+            Commands::Show { name } => vec![box_of(&["show"], name)],
+            Commands::New(n) => n.from.iter().map(|f| box_of(&["new"], f)).collect(),
+            Commands::Run { exec, .. } => vec![box_of(&["run"], &exec.name)],
+            Commands::Shell { exec, .. } => vec![box_of(&["shell"], &exec.name)],
+            Commands::Cmds { name, .. } => vec![box_of(&["cmds"], name)],
+            Commands::Logs { name, .. } => vec![box_of(&["logs"], name)],
+            Commands::Console { name, .. } => vec![box_of(&["console"], name)],
+            Commands::Network { name } => vec![box_of(&["network"], name)],
+            Commands::Kill { name, .. } => vec![box_of(&["kill"], name)],
+            Commands::Cp { src, dst } => [src, dst]
+                .into_iter()
+                .filter_map(|s| match loc(s) {
+                    Remote { name, .. } => Some(box_of(&["cp"], &name)),
+                    _ => None,
+                })
+                .collect(),
+            Commands::Profile { name, .. } => vec![box_of(&["profile"], name)],
+            Commands::Grants { name, .. } => vec![box_of(&["grants"], name)],
+            Commands::Extend { name, .. } => vec![box_of(&["extend"], name)],
+            Commands::Resume { name, .. } => vec![box_of(&["resume"], name)],
+            Commands::Protect { name } => vec![box_of(&["protect"], name)],
+            Commands::Unprotect { name } => vec![box_of(&["unprotect"], name)],
+            Commands::Stop { name } => vec![box_of(&["stop"], name)],
+            Commands::Rm { name } => vec![box_of(&["rm"], name)],
+            Commands::Environment { cmd: EnvCommands::Save(save) } => vec![box_of(&["environment", "save"], &save.sandbox)],
+            Commands::Environment { .. } => Vec::new(),
+            Commands::Git { cmd: GitCommands::Push { name, .. }, .. } => vec![box_of(&["git", "push"], name)],
+            Commands::Git { cmd: GitCommands::Fetch { name, .. }, .. } => vec![box_of(&["git", "fetch"], name)],
+            Commands::Forward { name, .. } => vec![box_of(&["forward"], name)],
+        }
+    }
+
+    /// Refuses the first sandbox name that is not one, as a usage error of the command that takes
+    /// it, before anything is sent.
+    fn check_boxes(&self, root: &mut Command) -> Result<(), clap::Error> {
+        for (path, name) in self.boxes() {
+            if !is_sandbox_name(&name) {
+                return Err(usage_at(root, path, ErrorKind::InvalidValue, &box_refusal(&name)));
+            }
+        }
+        Ok(())
+    }
+
     /// The command as the rest of the program reads it. `root` is the built tree, for the
     /// usage line of an error; `m` its matches, for which of two flags came last.
     fn into_cmd(self, m: &ArgMatches, root: &mut Command) -> Result<Cmd, clap::Error> {
@@ -1897,6 +1982,10 @@ const ENVIRONMENT_COMMANDS: &[&str] = &["save", "build", "ls", "show", "rm"];
 /// The words under `git`, for the same.
 const GIT_COMMANDS: &[&str] = &["push", "fetch"];
 
+/// The visible aliases of commands (`start`, `resume`'s): command words as the others are, tree
+/// names only through clap's own lookup.
+const ALIASES: &[&str] = &["start"];
+
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
     "rm", "environment", "git", "forward", "shell", "schema", "completions", "help",
@@ -1912,7 +2001,7 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
     let Some(name) = argv.first() else { return Vec::new() };
     let words = &argv[1..];
     let head = head(words);
-    let is_command = |a: &OsString| a.to_str().is_some_and(|w| COMMANDS.contains(&w));
+    let is_command = |a: &OsString| a.to_str().is_some_and(|w| COMMANDS.contains(&w) || ALIASES.contains(&w));
     let command = head.word.filter(|&i| is_command(&words[i]));
     let out = match command {
         None => words.to_vec(),
@@ -1995,7 +2084,16 @@ fn head(words: &[OsString]) -> Head {
 
 /// A usage error of the command `name`, as clap formats its own.
 fn usage(root: &mut Command, name: &str, kind: ErrorKind, msg: &str) -> clap::Error {
-    root.find_subcommand_mut(name).expect("a command of the tree").error(kind, msg)
+    usage_at(root, &[name], kind, msg)
+}
+
+/// A usage error of the command at `path` (`["environment", "save"]`), as clap formats its own.
+fn usage_at(root: &mut Command, path: &[&str], kind: ErrorKind, msg: &str) -> clap::Error {
+    let mut c = root;
+    for name in path {
+        c = c.find_subcommand_mut(name).expect("a command of the tree");
+    }
+    c.error(kind, msg)
 }
 
 #[cfg(test)]
@@ -2245,6 +2343,23 @@ mod tests {
         for n in &names {
             assert!(COMMANDS.contains(n), "{n} is not among the command words");
         }
+        for a in ALIASES {
+            assert!(tree.find_subcommand(a).is_some(), "{a} is no alias of the tree");
+        }
+    }
+
+    #[test]
+    fn a_box_is_the_brokers_name_rule() {
+        // The rule is the broker's own (`valid_id`): what it accepts, this accepts, and the refusal
+        // shows the first 40 characters with each control character escaped, on one line.
+        for s in ["sw-dev-1", "a_b", "A", "-", "0", &"x".repeat(128), "", "a.b", "a b", "a\nb", "\u{e9}", &"x".repeat(129)] {
+            assert_eq!(is_sandbox_name(s), hostsided::rules::valid_id(s), "{s:?}");
+        }
+        assert_eq!(
+            box_refusal("a\nb"),
+            "'a\\nb' is not a sandbox name (letters, digits, - and _); `hostside ls` lists them"
+        );
+        assert!(box_refusal(&"y".repeat(45)).starts_with(&format!("'{}...' is not", "y".repeat(40))));
     }
 
     #[test]

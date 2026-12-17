@@ -466,6 +466,11 @@ fn command(sc: &mut Command, name: &str) -> Value {
         "stdout": {"human": io.human, "json": io.json},
         "exit_codes": ends(io.ends),
     });
+    // The visible aliases (`resume`'s `start`), so that a script can read the other name too.
+    let aliases: Vec<&str> = sc.get_visible_aliases().collect();
+    if !aliases.is_empty() {
+        doc["aliases"] = json!(aliases);
+    }
     let mut subs = Map::new();
     for sub in sc.get_subcommands_mut().filter(|c| c.get_name() != "help" && name != "help") {
         let sub_name = sub.get_name().to_string();

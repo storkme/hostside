@@ -137,6 +137,12 @@ and one line, for scripts.
 
 ## Commands
 
+A BOX is a sandbox's name: 1 to 128 of the letters, digits, `-` and `_` (the
+broker's rule). Any other is a usage error, exit 2, before anything is sent:
+the line on stderr shows what was given, its first 40 characters, and says
+`hostside ls` lists the names. The BOX of `cp` (`BOX:PATH`) and of
+`new --from` are judged the same way.
+
 **`status`**: your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
@@ -427,7 +433,7 @@ hostside profile sw-dev-1 github --allow api.example.com
 hostside extend sw-dev-1 15m
 ```
 
-**`stop BOX`**, **`resume BOX`**, **`rm BOX`**: stop it (it prints what the
+**`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the
 session used; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is gone), boot a kept one again (`--disk SIZE` grows it; `--wait
 DURATION` waits for running or capacity room with the same syntax and

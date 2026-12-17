@@ -186,6 +186,11 @@ elsewhere, or with <code>NO_COLOR</code> set (<code>CLICOLOR_FORCE</code> styles
 hostside's own error lines (<code>hostside: code: message ...</code>) are always plain
 and one line, for scripts.</p>
 <h2 id="commands">Commands</h2>
+<p>A BOX is a sandbox's name: 1 to 128 of the letters, digits, <code>-</code> and <code>_</code> (the
+broker's rule). Any other is a usage error, exit 2, before anything is sent:
+the line on stderr shows what was given, its first 40 characters, and says
+<code>hostside ls</code> lists the names. The BOX of <code>cp</code> (<code>BOX:PATH</code>) and of
+<code>new --from</code> are judged the same way.</p>
 <p><strong><code>status</code></strong>: your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
@@ -428,7 +433,7 @@ hostside profile sw-dev-1 deps-rust github
 hostside profile sw-dev-1 github --allow api.example.com
 hostside extend sw-dev-1 15m
 </code></pre>
-<p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong>, <strong><code>rm BOX</code></strong>: stop it (it prints what the
+<p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong> (also <code>start BOX</code>, its alias), <strong><code>rm BOX</code></strong>: stop it (it prints what the
 session used; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is gone), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--wait DURATION</code> waits for running or capacity room with the same syntax and
 two-second stderr line as <code>new --wait</code>; the grant

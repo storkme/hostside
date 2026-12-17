@@ -6,7 +6,10 @@ The specifications ([SPEC.md](../../SPEC.md), [docs/runner.md](../runner.md),
 [docs/engine.md](../engine.md), [docs/cap.md](../cap.md)) say what is built.
 
 [0014, Trusted clients](0014-configuration-ownership.md) is accepted
-(2026-12-16). Its first stage is being built.
+(2026-12-16) and built.
+
+[0013, A trusted client's own capabilities](0013-a-trusted-clients-own-capabilities.md)
+is accepted (2026-12-17). Nothing of it is built, and no work is scheduled.
 
 Proposals 0001 and 0002 are not published here. Later documents cite some of
 their ids, so the definitions are carried below, condensed. Stable ids, and

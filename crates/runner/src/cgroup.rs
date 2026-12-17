@@ -132,18 +132,6 @@ impl Cgroups {
         parse_usage_usec(&text)
     }
 
-    /// Whether a process is still in `cap_fronts/<id>` (`cgroup.events` says `populated 1`).
-    /// Fail closed: a cgroup that exists but cannot be read counts as populated.
-    pub fn cap_front_populated(&self, id: &str) -> bool {
-        dir_populated(&self.cap_fronts_dir().join(id))
-    }
-
-    /// Whether a process is still in `proxies/<id>` (`cgroup.events` says `populated 1`).
-    /// Fail closed: a cgroup that exists but cannot be read counts as populated.
-    pub fn proxy_populated(&self, id: &str) -> bool {
-        dir_populated(&self.proxies_dir().join(id))
-    }
-
     /// Writes `cgroup.kill` to `cap_fronts/<id>` if populated and waits bounded for `populated 0`.
     /// Returns `true` when the cgroup is empty or absent, `false` if it remains populated.
     pub async fn kill_cap_front(&self, id: &str) -> bool {

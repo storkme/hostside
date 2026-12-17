@@ -29,7 +29,7 @@
 
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -527,28 +527,25 @@ async fn send(guest_w: &mut UnixStream, ty: u8, payload: &[u8]) -> Result<(), ()
 /// closes nothing while another is open, unlike tokio's split halves, which
 /// shut down a side on drop.
 fn dup<S: Dup>(socket: &S) -> io::Result<S> {
-    // SAFETY: `fcntl` on a live descriptor; the copy it returns is whole.
-    let fd = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    S::from_dup(fd)
+    socket.try_dup()
 }
 
-trait Dup: Sized + AsRawFd {
-    /// Takes over a descriptor that is a copy of this stream's.
-    fn from_dup(fd: std::os::unix::io::RawFd) -> io::Result<Self>;
+trait Dup: Sized {
+    /// Another handle on this socket's, for a stream of its own.
+    fn try_dup(&self) -> io::Result<Self>;
 }
 
 impl Dup for TcpStream {
-    fn from_dup(fd: std::os::unix::io::RawFd) -> io::Result<TcpStream> {
-        TcpStream::from_std(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+    fn try_dup(&self) -> io::Result<TcpStream> {
+        use std::os::fd::AsFd;
+        TcpStream::from_std(std::net::TcpStream::from(self.as_fd().try_clone_to_owned()?))
     }
 }
 
 impl Dup for UnixStream {
-    fn from_dup(fd: std::os::unix::io::RawFd) -> io::Result<UnixStream> {
-        UnixStream::from_std(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
+    fn try_dup(&self) -> io::Result<UnixStream> {
+        use std::os::fd::AsFd;
+        UnixStream::from_std(std::os::unix::net::UnixStream::from(self.as_fd().try_clone_to_owned()?))
     }
 }
 

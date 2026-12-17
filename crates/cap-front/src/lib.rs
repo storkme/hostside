@@ -22,7 +22,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -33,7 +32,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Full};
+#[cfg(test)]
+use http_body_util::Empty;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
@@ -1130,17 +1131,6 @@ fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody<Byte
     resp
 }
 
-#[allow(dead_code)]
-fn empty_response(status: StatusCode) -> Response<BoxBody<Bytes, BoxError>> {
-    let mut resp = Response::new(
-        Empty::<Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed(),
-    );
-    *resp.status_mut() = status;
-    resp
-}
-
 #[derive(Debug)]
 struct BodyLimitExceeded;
 
@@ -1208,11 +1198,8 @@ where
 }
 
 fn dup_unix(s: &UnixStream) -> io::Result<UnixStream> {
-    let fd = unsafe { libc::dup(s.as_raw_fd()) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let std_stream = unsafe { std::os::unix::net::UnixStream::from(OwnedFd::from_raw_fd(fd)) };
+    use std::os::fd::AsFd;
+    let std_stream = std::os::unix::net::UnixStream::from(s.as_fd().try_clone_to_owned()?);
     std_stream.set_nonblocking(true)?;
     UnixStream::from_std(std_stream)
 }

@@ -244,12 +244,6 @@ impl Agent {
         tokio::time::timeout(waits(within), self.expect(want, on_other)).await.map_err(|_| AgentError::TimedOut("an answer that was due"))?
     }
 
-    /// [`expect_json`](Self::expect_json), with the end `within`.
-    pub async fn expect_json_within<T: DeserializeOwned>(&mut self, within: Duration, want: u8) -> Result<T, AgentError> {
-        let payload = self.expect_within(within, want, |_, _| Ok(())).await?;
-        proto::parse(&payload).ok_or(AgentError::Bad("an answer that does not read"))
-    }
-
     /// [`expect_json`](Self::expect_json), within [`ANSWER_TIMEOUT`].
     pub async fn expect_json_prompt<T: DeserializeOwned>(&mut self, want: u8) -> Result<T, AgentError> {
         let payload = self.expect_within(ANSWER_TIMEOUT, want, |_, _| Ok(())).await?;

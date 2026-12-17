@@ -97,11 +97,7 @@ impl Stream {
 
     /// Another handle on the same socket, for a thread of its own.
     pub fn try_clone(&self) -> io::Result<Stream> {
-        let fd = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if fd < 0 {
-            return Err(last_os_error("vsock dup"));
-        }
-        Ok(Stream { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+        Ok(Stream { fd: self.fd.as_fd().try_clone_to_owned()? })
     }
 
     /// Ends one way of the stream, or both. A wake-up for a thread blocked

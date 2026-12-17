@@ -777,10 +777,8 @@ async fn backpressure() {
 }
 
 fn dup_unix(s: &UnixStream) -> UnixStream {
-    use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::fcntl(s.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    assert!(fd >= 0);
-    UnixStream::from_std(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) }).unwrap()
+    use std::os::fd::AsFd;
+    UnixStream::from_std(std::os::unix::net::UnixStream::from(s.as_fd().try_clone_to_owned().unwrap())).unwrap()
 }
 
 /// A swap of the policy closes a tunnel that no longer passes (an `rst`,

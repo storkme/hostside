@@ -20,6 +20,7 @@ mod init;
 mod log;
 mod serve;
 mod state;
+mod relay;
 mod tarput;
 mod tunnel;
 mod vsock;

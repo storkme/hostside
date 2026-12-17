@@ -1214,15 +1214,44 @@ network. The gateway can be that path, with the key where only the gateway
 holds it: the CLI is given a base URL and a **dummy** key, and a call is
 `http_route` to a model API's `http` upstream whose `auth` puts the real key
 in `x-api-key`. The CLI's calls then go
-guest → `hostside-gateway-relay` → `$HOSTSIDE_CAP_SOCK` → vsock → front → gateway → the
+guest → `$HOSTSIDE_CAP_URL` (or `hostside-gateway-relay` on a port of one's own) → vsock → front → gateway → the
 provider, and the answer comes back the same way, **as it is sent**: a
 server-sent event stream arrives event by event, not at its end.
 
 Nothing in the gateway is special for this. What had been missing is the
 guest's end: a CLI wants an HTTP base URL on TCP, and the gateway is a Unix
-socket.
+socket. The guest agent now answers at a base URL itself.
 
-### The relay: `hostside-gateway-relay`
+### The URL: `$HOSTSIDE_CAP_URL`
+
+A guest that has capabilities (a capability socket, `$HOSTSIDE_CAP_SOCK`) also has
+`HOSTSIDE_CAP_URL=http://127.0.0.1:18787` in every command's environment (the
+boot daemon's too), and the guest agent listens there from boot, with nothing
+to start. After a resume the agent boots again, so it listens again. A client
+that takes a base URL is given `$HOSTSIDE_CAP_URL/call/<capability>[/prefix]`:
+`$HOSTSIDE_CAP_URL/call/<capability>/<path>` and `$HOSTSIDE_CAP_URL/_grants` are exactly what
+`curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/<capability>/<path>` and
+`…/_grants` are. **The built-in port is the relay below, started for you:** the guest agent runs
+`hostside-gateway-relay`'s own serving code in a thread on `127.0.0.1:18787`, towards
+`$HOSTSIDE_CAP_SOCK`, with the relay's defaults. It reads no HTTP and decides nothing, so a
+connection to the port is a client of the socket like any other, and the menu, the grant and the
+ceilings apply as they always do. Its table is the relay's, below, with its defaults:
+
+| | |
+|---|---|
+| address | `127.0.0.1`, port `18787`, fixed: no setting, kernel-command-line key or config key changes either. A guest with no capabilities has neither the variable nor a listener |
+| connections | 32 at once (the relay's default), counting against the socket's 64, so the port holds at most half of its room, by design: one over is closed unanswered |
+| idle | 330 s without a byte either way closes a connection (the relay's `--idle-secs` default); it bounds silence, not a call that keeps moving bytes (the gateway's `max_secs` does) |
+| streaming, one call a connection, drain | as the relay's, below |
+| stop | a stopped guest ends every connection |
+| start | if the port cannot be bound at boot, the agent fails as it does when the socket cannot be made |
+
+For another port, use the relay below. Do not start it on 18787: the agent holds that port, and the relay cannot bind it.
+
+### The relay: `hostside-gateway-relay`, for another port
+
+The built-in port above is the default. The relay is for a client that
+must have a port of its own choosing.
 
 A small static binary of the guest's image (`/usr/local/bin/hostside-gateway-relay`,
 `crates/agent/src/bin/hostside_gateway_relay.rs`, standard library and `libc` alone),
@@ -1250,7 +1279,7 @@ is, so the menu, the grant and the ceilings apply as they always do.
 | stop | `SIGTERM` or `SIGINT`: no new connection; both sides of every open one are shut at once, whatever is still arriving; the process waits at most 1 s for its workers, and exits `0` |
 | output | one line to stdout when it listens, and lines to stderr for a connection that could not be made or that a limit ended. Never a byte of what is relayed |
 
-**Who can use the port.** The socket `/run/hostside/cap.sock` is `0600`, owned by uid 1000 (the sandbox user); the relay's port can be connected to by any uid in the guest. This changes nothing today, for two reasons found in the image and the agent. The only uids a command runs as are the sandbox user and root (the image gives `sandbox` `NOPASSWD: ALL` sudo, and the agent runs a command as uid 1000 or as root), and root opens the socket anyway. And the socket's mode is tidiness, not a wall (`crates/agent/src/cap.rs`): any process in the guest can dial the host's capability vsock port itself, so the guest's grants are held by whatever runs in it, with or without the relay. An operator who runs something under another uid in the guest (a service of a bundle, say) should know that it can reach the gateway through this port, as it already could through the vsock.
+**Who can use the port.** The socket `/run/hostside/cap.sock` is `0600`, owned by uid 1000 (the sandbox user); the built-in port (`127.0.0.1:18787`) and the relay's port can be connected to by any uid in the guest. This changes nothing today, for two reasons found in the image and the agent. The only uids a command runs as are the sandbox user and root (the image gives `sandbox` `NOPASSWD: ALL` sudo, and the agent runs a command as uid 1000 or as root), and root opens the socket anyway. And the socket's mode is tidiness, not a wall (`crates/agent/src/cap.rs`): any process in the guest can dial the host's capability vsock port itself, so the guest's grants are held by whatever runs in it, with or without a port. An operator who runs something under another uid in the guest (a service of a bundle, say) should know that it can reach the gateway through these ports, as it already could through the vsock.
 
 **Limits that remain.**
 
@@ -1330,7 +1359,7 @@ limits = { per_day = 500 }
 For Anthropic's CLI, as its "LLM gateway" documentation has them:
 
 ```
-ANTHROPIC_BASE_URL=http://127.0.0.1:8787/call/model.messages
+ANTHROPIC_BASE_URL=$HOSTSIDE_CAP_URL/call/model.messages
 ANTHROPIC_API_KEY=any-dummy-value          # sent as x-api-key; dropped by the gateway
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 ```
@@ -1454,8 +1483,9 @@ to the provider.
    (*Upstreams*, above).
 2. One `http_route` capability for each call the client makes, with the
    headers it needs in `allow_headers`.
-3. In the guest, the relay (`hostside-gateway-relay --port 8787`), and the
-   client's base URL set to `http://127.0.0.1:8787/call/<capability>[/prefix]`,
+3. In the guest, nothing to start: the client's base URL set to
+   `$HOSTSIDE_CAP_URL/call/<capability>[/prefix]` (`http://127.0.0.1:18787`; for
+   a port of one's own, `hostside-gateway-relay --port 8787`),
    with any dummy value for its key. The client sends the dummy as it would the
    key; the gateway never passes it on (an `Authorization` header never goes,
    and the credential's own header cannot be on `allow_headers`) and puts the real
@@ -1622,8 +1652,7 @@ The key file is the gateway's own (`0400`, owned by the gateway's user). In the
 guest:
 
 ```
-setsid hostside-gateway-relay --port 8787 > /work/relay.log 2>&1 < /dev/null &
-OPENAI_BASE_URL=http://127.0.0.1:8787/call/chat.completions/v1 \
+OPENAI_BASE_URL=$HOSTSIDE_CAP_URL/call/chat.completions/v1 \
 OPENAI_API_KEY=any-dummy-value python3 your_script.py
 ```
 
@@ -2316,9 +2345,9 @@ deployment names its own.
 | | the host leg | the guest leg |
 |---|---|---|
 | who calls | the caller on the host, holding no token of the upstream's | a guest |
-| socket | `$HOSTSIDE_HOLD_DIR/dev/cap.sock`, the gateway's, for the host caller `dev` (the same uid as the broker's) | `$HOSTSIDE_CAP_SOCK` in the guest (and `hostside-gateway-relay`) |
+| socket | `$HOSTSIDE_HOLD_DIR/dev/cap.sock`, the gateway's, for the host caller `dev` (the same uid as the broker's) | `$HOSTSIDE_CAP_SOCK` in the guest (and `$HOSTSIDE_CAP_URL`, `hostside-gateway-relay`) |
 | capability | `jira.mcp`: an `http_route`, `POST` and `DELETE`, one path (`/v2/mcp` by default) | `tools.mcp`: a `backend`, `GET`, `POST` and `DELETE`, paths under `/mcp` (the server answers a `GET`, with its 405 if it likes) |
-| URL | `http://localhost/call/jira.mcp/v2/mcp` over the socket | `http://localhost/call/tools.mcp/mcp` over `$HOSTSIDE_CAP_SOCK`, or `http://127.0.0.1:<port>/call/tools.mcp/mcp` through `hostside-gateway-relay --port <port>` |
+| URL | `http://localhost/call/jira.mcp/v2/mcp` over the socket | `http://localhost/call/tools.mcp/mcp` over `$HOSTSIDE_CAP_SOCK`, or `$HOSTSIDE_CAP_URL/call/tools.mcp/mcp` (or `http://127.0.0.1:<port>/call/tools.mcp/mcp` through `hostside-gateway-relay --port <port>`) |
 | goes to | an `http` upstream whose `auth` is `bearer_file`: the gateway adds `Authorization: Bearer …`. By default the stand-in, on loopback in the container, with a token made at run time | a `unix` upstream, `$HOSTSIDE_HOLD_DIR/dev/tool.sock`: a server **the caller runs on the host**, as the invoking user |
 | grant | `[host_callers.dev.grants."jira.mcp"]` in the gateway's menu: `GET /_grants` shows it (with `HOSTSIDE_HOLD_HOST_PR=1` the host caller also holds `github.pr`, below) | the broker's client `dev` holds `tools.mcp`, in the grant set **`tools`** (`{"grant_set": "tools"}` in a create). `read` and `work` are as they were, because this check and these docs name their exact lists; a guest that needs both writes the names out, `{"grants": ["git.fetch", …, "tools.mcp"]}`, since a create takes a set or a list and not both |
 
@@ -2479,8 +2508,7 @@ needed, found by trying it in a guest, all in `scripts/dev_stack_mcp_check.py`'s
 
 ```
 cp /opt/bundle/claude /work/sandbox/claude            # the bundle is read-only
-setsid hostside-gateway-relay --port 18787 > relay.log 2>&1 < /dev/null &
-# mcp.json: {"mcpServers": {"bot": {"type": "http", "url": "http://127.0.0.1:18787/call/tools.mcp/mcp"}}}
+# mcp.json: {"mcpServers": {"bot": {"type": "http", "url": "http://127.0.0.1:18787/call/tools.mcp/mcp"}}}   # $HOSTSIDE_CAP_URL
 export HOME=/home/sandbox CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 \
        ANTHROPIC_API_KEY=guest-dummy-key NO_COLOR=1 ENABLE_TOOL_SEARCH=false \
        ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages

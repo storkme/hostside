@@ -249,7 +249,7 @@ retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111
 
 <span class="hl-section">[clients.chatbot-a.grants."model.messages"]</span>
 </code></pre>
-<p>Grant <code>model.count_tokens</code> the same way if the menu has it. The grants have no scope: an <code>http</code> upstream's calls name no repository. Per command, the client starts <code>hostside-gateway-relay --port 18787</code> in the guest (the CLI speaks to a URL, not to <code>$HOSTSIDE_CAP_SOCK</code>) and runs the CLI with <code>ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages</code> and a dummy <code>ANTHROPIC_API_KEY</code>.</p>
+<p>Grant <code>model.count_tokens</code> the same way if the menu has it. The grants have no scope: an <code>http</code> upstream's calls name no repository. Per command, the client runs the CLI in the guest with <code>ANTHROPIC_BASE_URL=$HOSTSIDE_CAP_URL/call/model.messages</code> (the CLI speaks to a URL, not to <code>$HOSTSIDE_CAP_SOCK</code>; the guest agent answers at <code>$HOSTSIDE_CAP_URL</code> from boot, so nothing is started) and a dummy <code>ANTHROPIC_API_KEY</code>.</p>
 <p><strong>Check it:</strong> all three checks; the runner's reports the bundle's file. <strong>Runnable:</strong> walkthrough 4.</p>
 <h2 id="5-an-mcp-server-or-a-home-made-tool-as-a-capability">5. An MCP server, or a home-made tool, as a capability</h2>
 <p>A hosted MCP service is reached with a token only the gateway holds; a tool of the host's own is offered to sandboxes on a Unix socket.</p>

@@ -75,7 +75,7 @@ spec.loader.exec_module(dsc)
 # may carry anything of this shape, nor a bearer credential of any shape.
 TOKEN_SHAPE = re.compile(rb"mcp-mock-[0-9a-f]{8,}")
 BEARER_CREDENTIAL = re.compile(rb"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}")
-RELAY_PORT = 18787
+RELAY_PORT = 8787  # not 18787: the guest agent listens there itself (HS-165), and a relay could not bind it
 READ_MAX = 16 << 20  # what raw_http reads of one answer; more is a failed step
 
 

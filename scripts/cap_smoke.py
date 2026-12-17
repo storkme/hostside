@@ -340,6 +340,21 @@ def smoke_no_caps_and_stream(sock_path):
         st, out, err, _ = run_cmd(sock_path, name, "test -x /usr/local/bin/git-remote-cap && echo ok")
         check("git-remote-cap installed in image", st == 200 and out == "ok", f"out={out!r} err={err!r}")
 
+        # HS-165: no capability socket, so neither variable and nothing on the fixed port (18787 = 0x4963).
+        st, out, err, _ = run_cmd(
+            sock_path,
+            name,
+            "echo cap_url=${HOSTSIDE_CAP_URL-unset}; echo cap_sock=${HOSTSIDE_CAP_SOCK-unset}; "
+            "echo listen=$(awk 'NR>1 && $4==\"0A\" && index($2, \":4963\") {print $2}' /proc/net/tcp | tr '\\n' ' ')",
+        )
+        got = fields(out)
+        # Catches: the URL given to a guest that has no capabilities, or a port listening there anyway.
+        check(
+            "guest with no capabilities: HOSTSIDE_CAP_URL (and HOSTSIDE_CAP_SOCK) are not set and nothing listens on 127.0.0.1:18787",
+            st == 200 and got.get("cap_url") == "unset" and got.get("cap_sock") == "unset" and got.get("listen", "") == "",
+            f"HTTP {st} out={out!r} err={err!r}",
+        )
+
         # HS-55: `git archive HEAD` puts a pax global header (type g) first, and the guest agent
         # refused the whole upload for it (403 broker_refused, unsupported_entry). It is passed over.
         tar, targz = git_archive_targz()
@@ -3542,6 +3557,51 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
         seen0 = len(model.requests())
         tally = []  # (capability, refusal word or "") of every call this sandbox makes
 
+        # --- HS-165: the capabilities at $HOSTSIDE_CAP_URL, the first command of a fresh guest, nothing started ---
+        url_body = json.dumps({"model": "mock-model", "max_tokens": 4, "messages": [{"role": "user", "content": "say hi"}]})
+        code, out, err = g(
+            "mkdir -p /work/m; cd /work/m; "
+            f"printf %s '{b64(url_body)}' | base64 -d > u.req; "
+            "echo cap_url=$HOSTSIDE_CAP_URL; "
+            "curl -sS -o grants.json -w 'grants_status=%{http_code}\\n' \"$HOSTSIDE_CAP_URL/_grants\"; echo grants_rc=$?; "
+            "echo grants_b64=$(base64 -w0 < grants.json); "
+            f"curl -sS -D u.head -o u.json -X POST -H 'accept: application/json' {GUEST_HEADERS} --data-binary @u.req \"$HOSTSIDE_CAP_URL/call/{MODEL}/v1/messages\"; echo url_rc=$?; "
+            "echo url_status=$(head -n 1 u.head | tr -d '\\r' | cut -d' ' -f2); echo url_body=$(base64 -w0 < u.json); "
+            "echo listen=$(awk -v p=:4963 'NR>1 && $4==\"0A\" && index($2, p) {print $2}' /proc/net/tcp | tr '\\n' ' '); "
+            "echo relays=$(for d in /proc/[0-9]*; do [ \"$(readlink $d/exe 2>/dev/null)\" = /usr/local/bin/hostside-gateway-relay ] && echo y; done | wc -l)"
+        )
+        got = fields(out)
+        try:
+            grants = json.loads(base64.b64decode(got.get("grants_b64", "")))
+        except ValueError:
+            grants = None
+        try:
+            via_url = json.loads(base64.b64decode(got.get("url_body", "")))
+        except ValueError:
+            via_url = {}
+        tally += [(MODEL, "")]  # `/_grants` is not a call and not counted; the model call is
+        # Catches: no variable, nothing listening from boot, or a port that answers but is not the socket's gateway.
+        check(
+            "guest: the first command reads $HOSTSIDE_CAP_URL/_grants (200, its grants listed) with nothing started: 127.0.0.1:18787 listening, no relay process",
+            code == 0
+            and got.get("cap_url") == "http://127.0.0.1:18787"
+            and got.get("grants_rc") == "0"
+            and got.get("grants_status") == "200"
+            and grants is not None
+            and MODEL in json.dumps(grants)
+            and got.get("listen", "").split() == ["0100007F:4963"]
+            and got.get("relays") == "0",
+            f"exit={code} got={ {k: v for k, v in got.items() if k != 'url_body'} } grants={grants!r} err={err!r}",
+        )
+        check(
+            "guest: one model call through $HOSTSIDE_CAP_URL gets 200 and the stand-in's JSON answer, as through the relay",
+            got.get("url_rc") == "0"
+            and got.get("url_status") == "200"
+            and via_url.get("content", [{}])[0].get("text") == f"version={ANTHROPIC_VERSION} beta={ANTHROPIC_BETA}"
+            and via_url.get("usage", {}).get("output_tokens") == 4,
+            f"got={ {k: v for k, v in got.items() if k != 'grants_b64'} } err={err!r}",
+        )
+
         # --- the relay, started as an ordinary command that outlives its call ---
         code, out, err = g(
             "mkdir -p /work/m; cd /work/m; "
@@ -3875,10 +3935,10 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             other = None
         time.sleep(0.2)
         after_refusals = model.requests(path="/v1/messages")
-        expected_calls = 9 + int(long_call)  # 2 original streams + 2 ceiling streams + optional long stream + 2 plain + 3 counts
-        expected_messages = 6 + int(long_call)  # two original + two ceiling streams + optional long stream + two plain
+        expected_calls = 10 + int(long_call)  # 2 original streams + 2 ceiling streams + optional long stream + 2 plain + 1 plain through $HOSTSIDE_CAP_URL + 3 counts
+        expected_messages = 7 + int(long_call)  # two original + two ceiling streams + optional long stream + two plain + one through $HOSTSIDE_CAP_URL
         check(
-            f"none of the refused calls reached the stand-in: it was asked for exactly {expected_calls} granted calls (four regular streams, {int(long_call)} optional long stream, two plain calls, three counts), and saw ?beta=true on one",
+            f"none of the refused calls reached the stand-in: it was asked for exactly {expected_calls} granted calls (four regular streams, {int(long_call)} optional long stream, three plain calls (one at $HOSTSIDE_CAP_URL), three counts), and saw ?beta=true on one",
             len(model.requests()) - seen0 == expected_calls
             and len(after_refusals) - sum(1 for r in model.requests()[:seen0] if r["path"] == "/v1/messages") == expected_messages
             and [r.get("query") for r in model.requests()[seen0:] if r["path"] == "/v1/messages"].count("beta=true") == 1,
@@ -4026,16 +4086,16 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
         limited_n = delta('hostside_gateway_refusals_total{client="captest",word="rate_limit"}')
         large_n = delta('hostside_gateway_refusals_total{client="captest",word="too_large"}')
         check(
-            "the gateway's metrics count them: model.messages granted 5 times (two streams, two plain, the one cut), model.count_tokens 3, and the words rate_limit twice and too_large once",
-            (granted, count_granted, limited_n, large_n) == (5, 3, 2, 1),
+            "the gateway's metrics count them: model.messages granted 6 times (two streams, three plain, the one cut), model.count_tokens 3, and the words rate_limit twice and too_large once",
+            (granted, count_granted, limited_n, large_n) == (6, 3, 2, 1),
             f"granted={granted} count_granted={count_granted} rate_limit={limited_n} too_large={large_n}",
         )
         if broker_audit:
             rb, caps = session_caps(broker_audit, stopped)
             check(
-                "the broker's audit keeps the session's counters: model.messages granted 5 times and refused for scope, bad_request, too_large and not_granted, model.count_tokens granted 3 and refused twice for rate_limit",
+                "the broker's audit keeps the session's counters: model.messages granted 6 times and refused for scope, bad_request, too_large and not_granted, model.count_tokens granted 3 and refused twice for rate_limit",
                 rb.returncode == 0
-                and caps.get(MODEL, {}).get("granted") == 5
+                and caps.get(MODEL, {}).get("granted") == 6
                 and caps.get(MODEL, {}).get("refused") == {"bad_request": 3, "scope": 3, "too_large": 1, "not_granted": 1}
                 and caps.get(COUNT) == {"granted": 3, "refused": {"rate_limit": 2}},
                 f"rc={rb.returncode} caps={caps} err={rb.stderr[:200]!r}",

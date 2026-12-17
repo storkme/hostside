@@ -196,7 +196,7 @@ pub fn boot() -> ! {
     let cap = match cfg.cap_port {
         Some(port) => match crate::cap::Cap::start(cfg.host_cid, port) {
             Ok(c) => {
-                log!("cap socket {} -> cid {} port {}", crate::cap::CAP_SOCK, cfg.host_cid, port);
+                log!("cap socket {} and {} -> cid {} port {}", crate::cap::CAP_SOCK, crate::cap::CAP_URL, cfg.host_cid, port);
                 Some(c)
             }
             Err(e) => fail(format!("the cap listener: {e}")),

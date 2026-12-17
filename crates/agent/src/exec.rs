@@ -58,6 +58,8 @@ pub fn default_env(home: &str, bridge: Option<&str>, cap_sock: Option<&str>) -> 
     if let Some(sock) = cap_sock {
         put("HOSTSIDE_CAP_SOCK", sock.into());
         put("SB_CAP_SOCK", sock.into()); // compat(HS-36): same
+        // The same capabilities at a base URL, answering from boot (HS-165); no `SB_` twin.
+        put("HOSTSIDE_CAP_URL", crate::cap::CAP_URL.into());
     }
     // A clone or a commit never waits on a terminal there is not, and a
     // checkout never smudges LFS; depth and submodules are
@@ -851,6 +853,8 @@ mod tests {
         assert_eq!(env["PIP_CACHE_DIR"], "/work/.cache/pip");
         assert_eq!(env["HOSTSIDE_CAP_SOCK"], "/run/hostside/cap.sock");
         assert_eq!(env["SB_CAP_SOCK"], "/run/hostside/cap.sock"); // compat(HS-36)
+        assert_eq!(env["HOSTSIDE_CAP_URL"], "http://127.0.0.1:18787");
+        assert!(!env.contains_key("SB_CAP_URL")); // a new name: no compat twin
         assert_eq!(env["SB_WORK"], "/work");
         assert_eq!(env["https_proxy"], "http://127.0.0.1:1080");
         assert_eq!(env["ALL_PROXY"], "socks5h://127.0.0.1:1080");
@@ -864,6 +868,7 @@ mod tests {
         assert_eq!(env["no_proxy"], env["NO_PROXY"]);
         assert!(!env.contains_key("HTTPS_PROXY"));
         assert!(!env.contains_key("HOSTSIDE_CAP_SOCK"));
+        assert!(!env.contains_key("HOSTSIDE_CAP_URL")); // no capabilities: neither variable
     }
 
     #[test]
@@ -891,6 +896,7 @@ mod tests {
         let checked = check(req, Some("127.0.0.1:1"), Some("/run/hostside/cap.sock")).unwrap();
         assert!(checked.env.iter().any(|e| e.to_bytes() == b"HOME=/work/x"));
         assert!(checked.env.iter().any(|e| e.to_bytes() == b"HOSTSIDE_CAP_SOCK=/run/hostside/cap.sock"));
+        assert!(checked.env.iter().any(|e| e.to_bytes() == b"HOSTSIDE_CAP_URL=http://127.0.0.1:18787"));
         assert_eq!(checked.cwd.to_bytes(), b"/work");
         assert_eq!(checked.uid, 1000);
         assert_eq!(checked.argv[0].to_bytes(), b"sh");

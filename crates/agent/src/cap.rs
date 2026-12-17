@@ -4,6 +4,10 @@
 //! root-owned) and relays each accepted connection as a framed byte tunnel (`tunnel::relay`) to
 //! host vsock `(sb.cid, sb.cap)` with **no SOCKS5 greeting** (`P-11`).
 //!
+//! The same guest also has `127.0.0.1:18787` (HS-165): the relay's own code (`relay.rs`, the code of
+//! `hostside-gateway-relay`) run in a thread with the relay's defaults, towards this socket. A port
+//! connection is a client of the socket like any other and counts against its limit.
+//!
 //! The socket's mode is tidiness, not a wall: any process in the guest can dial vsock
 //! `(sb.cid, sb.cap)` itself. Whatever runs in a guest holds that guest's grants (ADR-0004;
 //! proposal 0004's in-guest user split, H-14, was withdrawn on 2026-12-01).
@@ -15,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::relay;
 use crate::vsock::{Stream, VMADDR_CID_HOST};
 
 /// Directory holding the agent's capability socket.
@@ -25,12 +30,25 @@ pub const OLD_CAP_DIR: &str = "/run/sb";
 pub const CAP_SOCK: &str = "/run/hostside/cap.sock";
 /// Maximum concurrent capability connections held at once (matching `bridge::CONNECTIONS`).
 pub const CONNECTIONS: usize = 64;
+/// The loopback port the agent's relay thread listens on (HS-165). Fixed: no setting names another.
+pub const CAP_PORT: u16 = 18787;
+/// `HOSTSIDE_CAP_URL`: where a command finds the port.
+pub const CAP_URL: &str = "http://127.0.0.1:18787";
+/// The relay thread blocks in `accept` (a stop wakes it by connecting) and logs as the agent does.
+const RELAY_HOOKS: relay::Hooks = relay::Hooks { poll: None, log: relay_log };
+
+fn relay_log(line: &str) {
+    crate::log!("cap port: {line}");
+}
+
 /// The socket's owner: the sandbox user, who runs every non-root command and the boot daemon.
 const SANDBOX_UID: u32 = 1000;
 
 pub struct Cap {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    /// Where the relay thread listens, once it does: a stop connects here to wake its `accept`.
+    tcp: Option<std::net::SocketAddr>,
 }
 
 impl Cap {
@@ -41,12 +59,38 @@ impl Cap {
         // compat(HS-36): `/run/hostside` still names the same directory, for programs that have its path.
         let _ = std::os::unix::fs::symlink("hostside", OLD_CAP_DIR);
         let dial_cid = if cid == 0 { VMADDR_CID_HOST } else { cid };
-        Self::start_with(
-            Path::new(CAP_SOCK),
-            SANDBOX_UID,
-            SANDBOX_UID,
-            Arc::new(move || Stream::connect(dial_cid, cap_port)),
-        )
+        Self::start_on(Path::new(CAP_SOCK), CAP_PORT, SANDBOX_UID, SANDBOX_UID, Arc::new(move || Stream::connect(dial_cid, cap_port)))
+    }
+
+    /// The socket, then the relay thread on `127.0.0.1:port` towards it. A port that cannot be
+    /// bound fails the start and takes the socket node away again.
+    fn start_on<F>(path: &Path, port: u16, uid: u32, gid: u32, dial: Arc<F>) -> io::Result<Cap>
+    where
+        F: Fn() -> io::Result<Stream> + Send + Sync + 'static,
+    {
+        let mut cap = Self::start_with(path, uid, gid, dial)?;
+        match cap.serve_port(port) {
+            Ok(()) => Ok(cap),
+            Err(e) => {
+                drop(cap);
+                let _ = std::fs::remove_file(path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs the relay's serving code in a thread on `127.0.0.1:port`, towards this socket, with the
+    /// relay's defaults (32 connections, 330 s idle) and no signals: the agent has its own. It
+    /// stops with this `Cap`.
+    fn serve_port(&mut self, port: u16) -> io::Result<()> {
+        let listener = relay::bind_loopback(port)?;
+        self.tcp = Some(listener.local_addr()?);
+        let config = relay::Config::defaults(self.path.clone());
+        let stop = Arc::clone(&self.stop);
+        std::thread::Builder::new()
+            .spawn(move || relay::serve_with(listener, config, stop, None, RELAY_HOOKS))
+            .map_err(io::Error::other)?;
+        Ok(())
     }
 
     fn start_with<F>(path: &Path, uid: u32, gid: u32, dial: Arc<F>) -> io::Result<Cap>
@@ -59,7 +103,11 @@ impl Cap {
         std::thread::Builder::new()
             .spawn(move || accept(listener, dial, stopped))
             .map_err(io::Error::other)?;
-        Ok(Cap { path: path.to_path_buf(), stop })
+        Ok(Cap {
+            path: path.to_path_buf(),
+            stop,
+            tcp: None,
+        })
     }
 }
 
@@ -67,6 +115,9 @@ impl Drop for Cap {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.path);
+        if let Some(addr) = self.tcp {
+            let _ = std::net::TcpStream::connect(addr);
+        }
     }
 }
 
@@ -158,6 +209,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The port is the relay run by the agent: a request through it reaches what is behind the
+    /// socket, and the answer comes back, as through the socket.
+    #[test]
+    fn a_request_through_the_port_reaches_the_stand_in_behind_the_socket() {
+        let dir = temp_dir("port");
+        let md = std::fs::metadata(&dir).unwrap();
+        let (host_tx, host_rx) = mpsc::channel::<Stream>();
+        let host_tx = std::sync::Mutex::new(host_tx);
+        let dial = Arc::new(move || {
+            let (client, host) = Stream::pair()?;
+            host_tx.lock().unwrap().send(host).map_err(io::Error::other)?;
+            Ok(client)
+        });
+        let cap = Cap::start_on(&dir.join("cap.sock"), 0, std::os::unix::fs::MetadataExt::uid(&md), std::os::unix::fs::MetadataExt::gid(&md), dial).unwrap();
+        let mut client = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, cap.tcp.unwrap().port())).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let req = b"GET /_grants HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        client.write_all(req).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut host = host_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let mut got = Vec::new();
+        loop {
+            match frame::read(&mut host).unwrap().unwrap() {
+                Found::Frame(ty::TUNNEL_DATA, p) => got.extend_from_slice(&p),
+                Found::Frame(ty::TUNNEL_FIN, _) => break,
+                _ => panic!("unexpected frame"),
+            }
+        }
+        assert_eq!(got, req);
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        frame::write(&mut host, ty::TUNNEL_DATA, resp).unwrap();
+        frame::write(&mut host, ty::TUNNEL_FIN, &[]).unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        assert_eq!(out, resp);
+        drop(cap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The agent's relay thread blocks in `accept` (no polling): a stop wakes it, and the port
+    /// stops listening.
+    #[test]
+    fn dropping_the_cap_stops_the_blocking_relay() {
+        let dir = temp_dir("blocking");
+        let md = std::fs::metadata(&dir).unwrap();
+        let dial = Arc::new(|| Err(io::Error::other("no host")));
+        let cap = Cap::start_on(&dir.join("cap.sock"), 0, std::os::unix::fs::MetadataExt::uid(&md), std::os::unix::fs::MetadataExt::gid(&md), dial).unwrap();
+        let addr = cap.tcp.unwrap();
+        assert!(std::net::TcpStream::connect(addr).is_ok());
+        drop(cap);
+        let mut closed = false;
+        for _ in 0..200 {
+            if std::net::TcpStream::connect(addr).is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(closed, "the port still listens after the stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A port that is taken fails the start and leaves no socket node.
+    #[test]
+    fn a_taken_port_fails_the_start_and_removes_the_socket() {
+        let taken = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let dir = temp_dir("taken");
+        let md = std::fs::metadata(&dir).unwrap();
+        let sock = dir.join("cap.sock");
+        let dial = Arc::new(|| Err(io::Error::other("no host")));
+        let r = Cap::start_on(&sock, port, std::os::unix::fs::MetadataExt::uid(&md), std::os::unix::fs::MetadataExt::gid(&md), dial);
+        assert!(r.is_err());
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

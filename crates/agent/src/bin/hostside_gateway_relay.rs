@@ -43,42 +43,32 @@
 //! `setsid hostside-gateway-relay --port 8787 >/work/relay.log 2>&1 </dev/null &`, or as a
 //! detached command of the broker's API.
 
+// What the command's own code and its tests (which reach these through `super::*`) use.
+#[allow(unused_imports)]
 use std::collections::HashMap;
+#[allow(unused_imports)]
 use std::io::{self, Read, Write};
+#[allow(unused_imports)]
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+#[allow(unused_imports)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[allow(unused_imports)]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[allow(unused_imports)]
 use std::sync::{Arc, Mutex};
+#[allow(unused_imports)]
 use std::time::{Duration, Instant};
 
-/// Where the guest's agent puts the capability socket (`HOSTSIDE_CAP_SOCK` names it).
-const DEFAULT_SOCK: &str = "/run/hostside/cap.sock";
+// The serving code is shared with the guest agent, which runs it on a port of its own.
+#[path = "../relay.rs"]
+mod relay;
+use relay::*;
+
 /// The agent's own limit on connections to that socket (`crates/agent/src/cap.rs`).
 const MAX_CONNS_LIMIT: usize = 64;
-const DEFAULT_MAX_CONNS: usize = 32;
-/// Bounds silence on a connection; the gateway's per-capability max_secs decides call length.
-const DEFAULT_IDLE_SECS: u64 = 330;
 const MAX_IDLE_SECS: u64 = 3600;
-/// How often a waiting read looks at the stop flag and the idle clock.
-const POLL: Duration = Duration::from_millis(250);
-/// What a stop waits for the workers to be gone, after every open connection has been shut: the
-/// process then exits whatever is left.
-const STOP_WAIT: Duration = Duration::from_secs(1);
-/// After the gateway's answer, what a client still sending is read and dropped for: at most this
-/// many bytes (the front takes a body of 16 MiB at most), this long in all, and with no more than
-/// this long between two reads.
-const DRAIN_MAX: u64 = 32 << 20;
-const DRAIN_TOTAL: Duration = Duration::from_secs(30);
-const DRAIN_QUIET: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Debug)]
-struct Config {
-    sock: PathBuf,
-    max_conns: usize,
-    idle: Duration,
-}
 
 struct Args {
     port: u16,
@@ -124,11 +114,6 @@ fn parse_args(args: &[String], env_sock: Option<String>) -> Result<Args, String>
     Ok(Args { port, config: Config { sock, max_conns, idle: Duration::from_secs(idle_secs) } })
 }
 
-/// The one address this listens on, and the only one: no argument names another.
-fn bind_loopback(port: u16) -> io::Result<TcpListener> {
-    TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
-}
-
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -172,247 +157,6 @@ fn main() -> ExitCode {
     serve(listener, args.config, stop, Some(&STOP_SIGNAL));
     eprintln!("hostside-gateway-relay: stopped");
     ExitCode::SUCCESS
-}
-
-/// The connections open now, by number: a clone of each side, so that a stop can close them at once.
-type Live = Arc<Mutex<HashMap<u64, (TcpStream, UnixStream)>>>;
-
-/// Accepts until `stop` (or the process's signal flag) is set, then closes every open connection
-/// and waits at most `STOP_WAIT` for the workers to be gone.
-fn serve(listener: TcpListener, config: Config, stop: Arc<AtomicBool>, signal: Option<&'static AtomicBool>) {
-    if listener.set_nonblocking(true).is_err() {
-        eprintln!("hostside-gateway-relay: cannot poll the listener");
-        return;
-    }
-    let live = Arc::new(AtomicUsize::new(0));
-    let registry: Live = Arc::new(Mutex::new(HashMap::new()));
-    let mut count = 0u64;
-    loop {
-        if stop.load(Ordering::SeqCst) || signal.is_some_and(|s| s.load(Ordering::SeqCst)) {
-            break;
-        }
-        match listener.accept() {
-            Ok((client, _)) => {
-                count += 1;
-                if live.fetch_add(1, Ordering::SeqCst) >= config.max_conns {
-                    live.fetch_sub(1, Ordering::SeqCst);
-                    eprintln!("hostside-gateway-relay: connection {count} closed at the limit of {}", config.max_conns);
-                    continue;
-                }
-                let (held, stop, config, registry) = (Arc::clone(&live), Arc::clone(&stop), config.clone(), Arc::clone(&registry));
-                let n = count;
-                let spawned = std::thread::Builder::new().spawn(move || {
-                    handle(client, n, &config, &stop, signal, &registry);
-                    held.fetch_sub(1, Ordering::SeqCst);
-                });
-                if spawned.is_err() {
-                    live.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    stop.store(true, Ordering::SeqCst);
-    // Both sides of every connection are shut, so each worker's read returns at once, whatever
-    // is still arriving: no worker waits for its next timeout to see the stop.
-    for (c, u) in registry.lock().unwrap().values() {
-        let _ = c.shutdown(Shutdown::Both);
-        let _ = u.shutdown(Shutdown::Both);
-    }
-    let until = Instant::now() + STOP_WAIT;
-    while live.load(Ordering::SeqCst) > 0 && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn handle(client: TcpStream, n: u64, config: &Config, stop: &Arc<AtomicBool>, signal: Option<&'static AtomicBool>, registry: &Live) {
-    let up = match UnixStream::connect(&config.sock) {
-        Ok(u) => u,
-        Err(e) => {
-            eprintln!("hostside-gateway-relay: connection {n}: cannot reach {}: {}", config.sock.display(), e.kind());
-            return;
-        }
-    };
-    let _ = client.set_nonblocking(false);
-    // A connection whose sockets cannot be cloned is not in the registry: on a stop it ends by its
-    // own timeouts (the stop flag, seen at the next poll) and not at once.
-    if let (Ok(c), Ok(u)) = (client.try_clone(), up.try_clone()) {
-        registry.lock().unwrap().insert(n, (c, u));
-    }
-    let ctl = Arc::new(Ctl {
-        start: Instant::now(),
-        last: AtomicU64::new(0),
-        done_at: AtomicU64::new(0),
-        stopping: AtomicBool::new(false),
-        stop: Arc::clone(stop),
-        signal,
-        idle: config.idle,
-    });
-    // A stop that came between the accept and the registration is seen here.
-    if !ctl.stopped() {
-        if let End::Idle = relay(client, up, &ctl) {
-            eprintln!("hostside-gateway-relay: connection {n} closed after {} s without a byte", config.idle.as_secs());
-        }
-    }
-    registry.lock().unwrap().remove(&n);
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum End {
-    /// The side read from sent its end.
-    Eof,
-    /// A read failed, or the side written to is gone.
-    Failed,
-    /// The side written to is gone but this one is not: the gateway answered early and closed,
-    /// while the client is still sending (a body over its limit).
-    WriteFailed,
-    /// No byte either way for the idle time.
-    Idle,
-    /// The relay is stopping.
-    Stopped,
-    /// After the gateway's answer: the client sent more than `DRAIN_MAX` bytes, was quiet for
-    /// `DRAIN_QUIET`, or took more than `DRAIN_TOTAL`.
-    Drained,
-}
-
-/// What one connection's two threads share.
-struct Ctl {
-    start: Instant,
-    /// Milliseconds after `start` of the last byte moved, either way.
-    last: AtomicU64,
-    /// Milliseconds after `start`, plus one, when the gateway's side ended; 0 before.
-    done_at: AtomicU64,
-    /// This connection is being closed.
-    stopping: AtomicBool,
-    stop: Arc<AtomicBool>,
-    signal: Option<&'static AtomicBool>,
-    idle: Duration,
-}
-
-impl Ctl {
-    fn now(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
-    }
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst) || self.signal.is_some_and(|s| s.load(Ordering::SeqCst))
-    }
-}
-
-fn shut(client: &TcpStream, up: &UnixStream) {
-    let _ = client.shutdown(Shutdown::Both);
-    let _ = up.shutdown(Shutdown::Both);
-}
-
-/// Moves bytes between the two. The gateway answers a connection once. When its side ends the
-/// answer has been written whole, so the client is sent its end (a FIN, not a reset) and what it
-/// is still sending is read and dropped, for at most `DRAIN_MAX` bytes, `DRAIN_TOTAL` and with no
-/// more than `DRAIN_QUIET` between two reads: a client that is still uploading a refused body
-/// then reads the whole answer; one that is not, and keeps its connection, is closed. The
-/// client's own end ends the connection at once. When the client's side ends first, the gateway
-/// hears it and its answer is still carried.
-fn relay(client: TcpStream, up: UnixStream, ctl: &Arc<Ctl>) -> End {
-    let _ = client.set_nodelay(true);
-    for r in [client.set_read_timeout(Some(POLL)), up.set_read_timeout(Some(POLL)), client.set_write_timeout(Some(ctl.idle)), up.set_write_timeout(Some(ctl.idle))] {
-        if r.is_err() {
-            return End::Failed;
-        }
-    }
-    let (Ok(client_r), Ok(up_w), Ok(client_all), Ok(up_all)) = (client.try_clone(), up.try_clone(), client.try_clone(), up.try_clone()) else { return End::Failed };
-
-    // client -> gateway
-    let uplink = {
-        let ctl = Arc::clone(ctl);
-        std::thread::Builder::new().spawn(move || {
-            let (mut src, mut dst) = (client_r, up_w);
-            let end = copy(&mut src, &mut dst, &ctl, u64::MAX);
-            match end {
-                // The client is done sending: the gateway hears it, and the answer still comes.
-                End::Eof => {
-                    let _ = dst.shutdown(Shutdown::Write);
-                }
-                // The gateway is not reading (it answered at the request's head and closed): the
-                // rest of the upload is read and dropped, within the drain's bounds, so that the
-                // client can finish sending and read the answer.
-                End::WriteFailed => {
-                    let end = copy(&mut src, &mut io::sink(), &ctl, DRAIN_MAX);
-                    if end != End::Eof {
-                        ctl.stopping.store(true, Ordering::SeqCst);
-                        shut(&client_all, &up_all);
-                    }
-                }
-                _ => {
-                    ctl.stopping.store(true, Ordering::SeqCst);
-                    shut(&client_all, &up_all);
-                }
-            }
-            end
-        })
-    };
-    let Ok(uplink) = uplink else { return End::Failed };
-
-    // gateway -> client, on this thread
-    let (mut src, mut dst) = (up, client);
-    let end = copy(&mut src, &mut dst, ctl, u64::MAX);
-    if end == End::Eof {
-        ctl.done_at.store(ctl.now() + 1, Ordering::SeqCst);
-        let _ = dst.shutdown(Shutdown::Write);
-        let _ = src.shutdown(Shutdown::Both);
-    } else {
-        ctl.stopping.store(true, Ordering::SeqCst);
-        shut(&dst, &src);
-    }
-    let up_end = uplink.join().unwrap_or(End::Failed);
-    shut(&dst, &src);
-    if up_end == End::Idle || end == End::Idle {
-        End::Idle
-    } else {
-        end
-    }
-}
-
-/// Copies `src` to `dst` as it arrives, until its end, an error, the idle time, a stop, or (more
-/// than `limit` bytes, or after the gateway's end) the drain's bounds. A read returns what is
-/// there, and it is written before the next read: nothing waits to fill a buffer.
-fn copy<R: Read, W: Write>(src: &mut R, dst: &mut W, ctl: &Ctl, limit: u64) -> End {
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut moved = 0u64;
-    loop {
-        match src.read(&mut buf) {
-            Ok(0) => return End::Eof,
-            Ok(n) => {
-                ctl.last.store(ctl.now(), Ordering::Relaxed);
-                if dst.write_all(&buf[..n]).is_err() {
-                    return End::WriteFailed;
-                }
-                ctl.last.store(ctl.now(), Ordering::Relaxed);
-                moved += n as u64;
-                if moved > limit {
-                    return End::Drained;
-                }
-            }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
-                if ctl.stopped() {
-                    return End::Stopped;
-                }
-                if ctl.stopping.load(Ordering::SeqCst) {
-                    return End::Failed;
-                }
-                let now = ctl.now();
-                let quiet = now - ctl.last.load(Ordering::Relaxed);
-                if quiet >= ctl.idle.as_millis() as u64 {
-                    return End::Idle;
-                }
-                let done = ctl.done_at.load(Ordering::SeqCst);
-                if done != 0 && (quiet >= DRAIN_QUIET.as_millis() as u64 || now.saturating_sub(done - 1) >= DRAIN_TOTAL.as_millis() as u64) {
-                    return End::Drained;
-                }
-            }
-            // A Unix socket closed with bytes unread (the gateway answered a body it did not read)
-            // tells its peer so: after the data it had sent, that is its end.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return End::Eof,
-            Err(_) => return End::Failed,
-        }
-    }
 }
 
 #[cfg(test)]

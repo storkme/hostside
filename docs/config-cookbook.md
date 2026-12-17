@@ -209,7 +209,7 @@ bundle = "claude-bundle"
 [clients.chatbot-a.grants."model.messages"]
 ```
 
-Grant `model.count_tokens` the same way if the menu has it. The grants have no scope: an `http` upstream's calls name no repository. Per command, the client starts `hostside-gateway-relay --port 18787` in the guest (the CLI speaks to a URL, not to `$HOSTSIDE_CAP_SOCK`) and runs the CLI with `ANTHROPIC_BASE_URL=http://127.0.0.1:18787/call/model.messages` and a dummy `ANTHROPIC_API_KEY`.
+Grant `model.count_tokens` the same way if the menu has it. The grants have no scope: an `http` upstream's calls name no repository. Per command, the client runs the CLI in the guest with `ANTHROPIC_BASE_URL=$HOSTSIDE_CAP_URL/call/model.messages` (the CLI speaks to a URL, not to `$HOSTSIDE_CAP_SOCK`; the guest agent answers at `$HOSTSIDE_CAP_URL` from boot, so nothing is started) and a dummy `ANTHROPIC_API_KEY`.
 
 **Check it:** all three checks; the runner's reports the bundle's file. **Runnable:** walkthrough 4.
 

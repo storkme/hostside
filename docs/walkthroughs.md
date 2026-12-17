@@ -306,11 +306,10 @@ try:
         code, out, err = sb.run("mkdir -p /work/sandbox && cp /opt/bundle/claude /work/sandbox/claude && chmod 0755 /work/sandbox/claude && HOME=/home/sandbox /work/sandbox/claude --version", 180000)
         expect(code == 0, "the CLI is in the guest (a read-only bundle disk), version " + out.strip(), err[-200:])
 
-        base = "http://127.0.0.1:18787"      # hostside-gateway-relay: a TCP port in the guest that forwards to $HOSTSIDE_CAP_SOCK, for clients that cannot speak to a socket
+        base = "http://127.0.0.1:18787"      # $HOSTSIDE_CAP_URL: the guest agent's own port, answering as $HOSTSIDE_CAP_SOCK does, for clients that take a base URL; nothing to start
         mcp_json = json.dumps({"mcpServers": {"bot": {"type": "http", "url": base + "/call/tools.mcp/mcp"}}})
-        code, out, err = sb.run(f"cd /work/sandbox; setsid hostside-gateway-relay --port 18787 > relay.log 2>&1 < /dev/null &\n"
-                                "for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/18787) 2>/dev/null && exit 0; sleep 0.1; done; cat relay.log; exit 1")
-        expect(code == 0, "hostside-gateway-relay is listening in the guest", out[-200:] + err[-200:])
+        code, out, err = sb.run('test "$HOSTSIDE_CAP_URL" = ' + base + ' && (exec 3<>/dev/tcp/127.0.0.1/18787)')
+        expect(code == 0, "the guest's capability URL is set and answering from boot, with no relay started", out[-200:] + err[-200:])
         code, out, err = sb.run(f"""cd /work/sandbox && echo '{mcp_json}' > mcp.json
             export HOME=/home/sandbox CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 NO_COLOR=1 ENABLE_TOOL_SEARCH=false \\
                    ANTHROPIC_API_KEY=guest-dummy-key ANTHROPIC_BASE_URL={base}/call/model.messages

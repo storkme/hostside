@@ -652,8 +652,10 @@ hostside unprotect sw-dev-1
 
 **`environment save NAME BOX [OPTIONS]`**, **`environment ls`**,
 **`environment show NAME`**, **`environment rm NAME`**: your environments, a
-named starting point for sandboxes (SPEC.md, *Environments*). The noun is
-spelled out because `--env` sets a variable.
+named starting point for sandboxes (SPEC.md, *Environments*). The flag is
+spelled out (`--environment`) because `--env` sets a variable; the command may
+be typed `env` (`hostside env ls`), as `start` is `resume`: every subcommand
+is the same, and what hostside prints keeps the word `environment`.
 
 - `save` makes the environment `NAME` from `BOX`, a stopped kept sandbox of
   yours, or replaces the one of that name (`PUT /v1/environments/NAME`).
@@ -667,7 +669,9 @@ spelled out because `--env` sets a variable.
   defaults' own hosts, refused by the broker for a client that may not
   name its own, whoever runs `save`),
   `--grant NAME` (repeated) or `--grant-set NAME` or `--no-grants`, `--vcpus
-  N`, `--mem SIZE`, `--timeout DURATION`, `--keep [DURATION]`.
+  N`, `--mem SIZE`, `--timeout DURATION`, `--keep [DURATION]` or `--no-keep`
+  (the default of not keeping: `persistent: false`, so `new --environment`
+  adds no keep of its own; the two together are a usage error, exit 2).
   Without a grant option the sandboxes made from it get your client's
   default grant set; under `tighten-only`, from a sandbox with no grants,
   that can be refused (`broker_widen`), and `--no-grants` is the way through.
@@ -1010,7 +1014,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    is read from a running sandbox, and it lives on the sandbox's disk, so it
    outlasts the stop. The `save` line carries `[sandbox]` as `save`'s
    options (`grants = []` is `--no-grants`, a duration `keep` is `--keep
-   DURATION`, each profile of a list has its own `--profile`, and each host
+   DURATION`, `keep = false` is `--no-keep`, each profile of a list has its own `--profile`, and each host
    of `allow` its own `--allow`). To finish
    a build by hand, resume the sandbox, do what the script did not, remove
    `/work/.recipe`, stop it, and run that line; the environment then has no

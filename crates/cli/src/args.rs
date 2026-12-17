@@ -1084,11 +1084,12 @@ pub enum Commands {
     },
 
     #[command(
+        visible_alias = "env",
         about = "Your environments: save a sandbox as one, list, show, remove",
         long_about = "Your environments, each a named starting point for sandboxes: a \
                       workspace disk with the defaults of the sandboxes made from it \
-                      (`hostside new --environment NAME`). The noun is spelled out because \
-                      `--env` sets a variable. `environment save NAME BOX` makes one from a \
+                      (`hostside new --environment NAME`). The flag is spelled out because \
+                      `--env` sets a variable; the command may be typed `env`. `environment save NAME BOX` makes one from a \
                       stopped kept sandbox, `environment ls` lists them, `environment show \
                       NAME` prints one and `environment rm NAME` deletes it. Each has its own \
                       help: `hostside environment save --eli5`.\n\
@@ -1662,6 +1663,16 @@ pub struct EnvSaveOpts {
                      says --no-keep."
     )]
     pub keep: Option<Option<u64>>,
+
+    #[arg(
+        long = "no-keep",
+        conflicts_with = "keep",
+        help = "sandboxes made from it are not kept by default",
+        long_help = "Sandboxes made from this environment are not persistent unless the create \
+                     says --keep: stores `persistent: false` as its default, so `hostside new \
+                     --environment NAME` does not add its own 1d keep. Not with --keep."
+    )]
+    pub no_keep: bool,
 }
 
 /// `environment save`, checked: only what is given is sent.
@@ -1677,12 +1688,13 @@ pub struct EnvSave {
     pub mem_mib: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub keep: Option<u64>,
+    pub no_keep: bool,
 }
 
 impl EnvSaveOpts {
     fn into_save(self) -> EnvSave {
-        let EnvSaveOpts { name, sandbox, profiles, allow, grants, vcpus, mem_mib, timeout_ms, keep } = self;
-        EnvSave { name, sandbox, profiles, allow, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep: keep_of(keep) }
+        let EnvSaveOpts { name, sandbox, profiles, allow, grants, vcpus, mem_mib, timeout_ms, keep, no_keep } = self;
+        EnvSave { name, sandbox, profiles, allow, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep: keep_of(keep), no_keep }
     }
 }
 
@@ -2281,9 +2293,9 @@ const GIT_COMMANDS: &[&str] = &["push", "fetch"];
 /// The word under `notices`, for the same.
 const NOTICES_COMMANDS: &[&str] = &["ack"];
 
-/// The visible aliases of commands (`start`, `resume`'s): command words as the others are, tree
+/// The visible aliases of commands (`start`, `resume`'s; `env`, `environment`'s): command words as the others are, tree
 /// names only through clap's own lookup.
-const ALIASES: &[&str] = &["start"];
+const ALIASES: &[&str] = &["start", "env"];
 
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
@@ -2317,7 +2329,7 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
             };
             // `help environment save`, `help git push`: the word under the noun is part of the command meant.
             let mut under = |noun: &str, words: &[&str]| {
-                meant.filter(|c| *c == noun).and_then(|_| others.next()).filter(|a| a.to_str().is_some_and(|w| words.contains(&w)))
+                meant.filter(|c| *c == noun || (noun == "environment" && *c == "env")).and_then(|_| others.next()).filter(|a| a.to_str().is_some_and(|w| words.contains(&w)))
             };
             let under = under("environment", ENVIRONMENT_COMMANDS).or_else(|| under("git", GIT_COMMANDS)).or_else(|| under("notices", NOTICES_COMMANDS));
             // A word that is no command (`help frob`) is clap's to refuse, as it was hostside's.
@@ -2341,7 +2353,7 @@ pub fn normalise(argv: &[OsString]) -> Vec<OsString> {
             let mut at = w - head.eli5.len() + 1;
             // Under `environment`, the help meant is its subcommand's: past that word too.
             let next = out.get(at).and_then(|a| a.to_str());
-            if (out[at - 1] == "environment" && next.is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)))
+            if ((out[at - 1] == "environment" || out[at - 1] == "env") && next.is_some_and(|w| ENVIRONMENT_COMMANDS.contains(&w)))
                 || (out[at - 1] == "git" && next.is_some_and(|w| GIT_COMMANDS.contains(&w)))
                 || (out[at - 1] == "notices" && next.is_some_and(|w| NOTICES_COMMANDS.contains(&w)))
             {
@@ -2947,6 +2959,32 @@ mod tests {
     }
 
     #[test]
+    fn env_is_the_environment_command_and_the_flag_is_untouched() {
+        assert_eq!(cmd("env ls"), cmd("environment ls"));
+        assert_eq!(cmd("env show rust-base"), cmd("environment show rust-base"));
+        assert_eq!(cmd("env rm rust-base"), cmd("environment rm rust-base"));
+        assert_eq!(cmd("env save e b --no-keep"), cmd("environment save e b --no-keep"));
+        assert_eq!(cmd("env build e dir --if-changed"), cmd("environment build e dir --if-changed"));
+        // The bare word is what `environment` is: a usage error that names the command it is.
+        assert!(err("env").contains("Usage: hostside environment"), "{}", err("env"));
+        assert!(err("env frob").contains("unrecognized subcommand"), "{}", err("env frob"));
+        // The help and the long help, by any route, are `environment`'s.
+        assert_eq!(help("env --help"), help("environment --help"));
+        assert_eq!(help("env --eli5"), help("environment --eli5"));
+        assert_eq!(help("help env --eli5"), help("environment --eli5"));
+        assert_eq!(help("help env save"), help("environment save --help"));
+        assert_eq!(help("--eli5 env save"), help("environment save --eli5"));
+        // `--env` is still a variable, and `--environment` still a source.
+        match cmd("new --env A=b --environment rust-base") {
+            Cmd::New(n) => assert_eq!((n.env, n.source), (vec![("A".to_string(), "b".to_string())], Some(Source::Environment("rust-base".into())))),
+            c => panic!("{c:?}"),
+        }
+        assert!(err("new --env rust-base").contains("NAME=VALUE"), "{}", err("new --env rust-base"));
+        // Nothing else was `env`.
+        assert!(command().get_subcommands().filter(|c| c.get_name() == "env" || c.get_visible_aliases().any(|a| a == "env")).count() == 1);
+    }
+
+    #[test]
     fn environment_commands_parse() {
         assert_eq!(cmd("environment ls"), Cmd::EnvironmentLs);
         assert_eq!(cmd("environment show rust-base"), Cmd::EnvironmentShow { name: "rust-base".into() });
@@ -3015,6 +3053,12 @@ mod tests {
             cmd("environment save e b --profile github --allow a.example.com"),
             Cmd::EnvironmentSave(EnvSave { name: "e".into(), sandbox: "b".into(), profiles: vec!["github".into()], allow: vec!["a.example.com".into()], ..EnvSave::default() })
         );
+        assert_eq!(
+            cmd("environment save e b --no-keep"),
+            Cmd::EnvironmentSave(EnvSave { name: "e".into(), sandbox: "b".into(), no_keep: true, ..EnvSave::default() })
+        );
+        assert!(err("environment save e b --keep --no-keep").contains("cannot be used with"), "{}", err("environment save e b --keep --no-keep"));
+        assert!(err("environment save e b --no-keep --keep 1d").contains("cannot be used with"));
         let bad_keep = err("environment save --keep rust-base sw-dev-1");
         assert!(bad_keep.contains("rust-base") && bad_keep.contains("not a duration"), "{bad_keep}");
         // The grant options are one choice, as for new; a global is taken anywhere.

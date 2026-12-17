@@ -479,6 +479,9 @@ fn environment_body(e: &EnvSave) -> Value {
     if let Some(sel) = &e.grants {
         grants_into(&mut defaults, sel);
     }
+    if e.no_keep {
+        defaults["persistent"] = json!(false);
+    }
     if let Some(expiry) = e.keep {
         defaults["persistent"] = json!(true);
         if expiry > 0 {
@@ -1533,6 +1536,9 @@ mod tests {
         // HS-158: `--allow` is `sandbox.allow`, beside profiles or alone; nothing sent when none.
         let own = EnvSave { allow: s(&["a.example.com", "b.example.com"]), ..save(&[]) };
         assert_eq!(environment_body(&own)["sandbox"], json!({"allow": ["a.example.com", "b.example.com"]}));
+        // `--no-keep` is a default of not keeping; `--keep` one of keeping; neither, none.
+        assert_eq!(environment_body(&EnvSave { no_keep: true, ..save(&[]) })["sandbox"], json!({"persistent": false}));
+        assert!(environment_body(&save(&[]))["sandbox"].get("persistent").is_none());
         let both = EnvSave { allow: s(&["a.example.com"]), ..save(&["github"]) };
         assert_eq!(environment_body(&both)["sandbox"], json!({"profile": "github", "allow": ["a.example.com"]}));
         assert!(environment_body(&save(&[])).get("sandbox").is_none());

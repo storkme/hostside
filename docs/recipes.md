@@ -285,8 +285,7 @@ false` was the same as absent.* An environment built before then
 from a recipe with `keep = false` has no default, and the same recipe is
 `unchanged` for `--if-changed` (the digest is of the directory, which did not
 change): change the recipe, or build without `--if-changed`, to store the
-default. `environment save` has no flag for a default of not keeping, so the
-`save` line a refused build prints leaves `keep = false` out.
+default.
 
 ### Anything else is refused
 

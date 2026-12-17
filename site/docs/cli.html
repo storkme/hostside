@@ -616,8 +616,10 @@ hostside unprotect sw-dev-1
 </code></pre>
 <p><strong><code>environment save NAME BOX [OPTIONS]</code></strong>, <strong><code>environment ls</code></strong>,
 <strong><code>environment show NAME</code></strong>, <strong><code>environment rm NAME</code></strong>: your environments, a
-named starting point for sandboxes (SPEC.md, <em>Environments</em>). The noun is
-spelled out because <code>--env</code> sets a variable.</p>
+named starting point for sandboxes (SPEC.md, <em>Environments</em>). The flag is
+spelled out (<code>--environment</code>) because <code>--env</code> sets a variable; the command may
+be typed <code>env</code> (<code>hostside env ls</code>), as <code>start</code> is <code>resume</code>: every subcommand
+is the same, and what hostside prints keeps the word <code>environment</code>.</p>
 <ul>
 <li><code>save</code> makes the environment <code>NAME</code> from <code>BOX</code>, a stopped kept sandbox of
 yours, or replaces the one of that name (<code>PUT /v1/environments/NAME</code>).
@@ -630,7 +632,9 @@ sandboxes made from it, each sent only when given: <code>--profile NAME</code>
 (repeated, as for <code>new</code>), <code>--allow HOST</code> (repeated, as for <code>new</code>: the
 defaults' own hosts, refused by the broker for a client that may not
 name its own, whoever runs <code>save</code>),
-<code>--grant NAME</code> (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--timeout DURATION</code>, <code>--keep [DURATION]</code>.
+<code>--grant NAME</code> (repeated) or <code>--grant-set NAME</code> or <code>--no-grants</code>, <code>--vcpus N</code>, <code>--mem SIZE</code>, <code>--timeout DURATION</code>, <code>--keep [DURATION]</code> or <code>--no-keep</code>
+(the default of not keeping: <code>persistent: false</code>, so <code>new --environment</code>
+adds no keep of its own; the two together are a usage error, exit 2).
 Without a grant option the sandboxes made from it get your client's
 default grant set; under <code>tighten-only</code>, from a sandbox with no grants,
 that can be refused (<code>broker_widen</code>), and <code>--no-grants</code> is the way through.
@@ -911,7 +915,7 @@ more. The exit is the failure's.</p>
 a signal came while <code>setup</code> ran, and names that command; a command's log
 is read from a running sandbox, and it lives on the sandbox's disk, so it
 outlasts the stop. The <code>save</code> line carries <code>[sandbox]</code> as <code>save</code>'s
-options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep DURATION</code>, each profile of a list has its own <code>--profile</code>, and each host
+options (<code>grants = []</code> is <code>--no-grants</code>, a duration <code>keep</code> is <code>--keep DURATION</code>, <code>keep = false</code> is <code>--no-keep</code>, each profile of a list has its own <code>--profile</code>, and each host
 of <code>allow</code> its own <code>--allow</code>). To finish
 a build by hand, resume the sandbox, do what the script did not, remove
 <code>/work/.recipe</code>, stop it, and run that line; the environment then has no

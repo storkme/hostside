@@ -1214,9 +1214,8 @@ pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
         opt("--timeout", Some(s));
     }
     match &d.keep {
-        // `environment save` has no flag for a default of not keeping: a recipe's `keep = false`
-        // is not in this line (docs/recipes.md, *keep*).
-        Keep::Absent | Keep::No => {}
+        Keep::Absent => {}
+        Keep::No => opt("--no-keep", None),
         Keep::Yes => opt("--keep", None),
         Keep::For(s, _) => {
             opt("--keep", Some(s));
@@ -1654,6 +1653,9 @@ mod tests {
         );
         let bare = Defaults::default();
         assert_eq!(save_line("e", "b", &bare), "hostside environment save e b");
+        // `keep = false` is `--no-keep`, so finishing by hand loses nothing.
+        let no = Defaults { keep: Keep::No, ..Defaults::default() };
+        assert_eq!(save_line("e", "b", &no), "hostside environment save e b --no-keep");
         let all = Defaults {
             profile: Some("p".into()),
             allow: None,

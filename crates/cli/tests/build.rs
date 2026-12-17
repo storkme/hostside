@@ -2306,6 +2306,42 @@ async fn keep_false_in_a_recipe_means_not_kept() {
     assert!(o.stderr.contains("kept; workspace expires 1d after it stops"), "{o:?}");
 }
 
+/// `environment save --no-keep` sends `persistent: false`; the broker stores it; with `--keep` it is
+/// a usage error; and a failed build's `finish it:` line for `keep = false` carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_save_no_keep_is_a_default_of_not_keeping() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![], stdout: vec![], exit: 3 });
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nkeep = false\n", &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "e", path(&d)]).await;
+    let name = json_of(&o)["kept"].as_str().unwrap_or_else(|| panic!("{o:?}")).to_string();
+    let o = hs(&sock, &["environment", "build", "e", path(&d)]).await;
+    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: finish it:      hostside environment save e sw-assistant-") && l.ends_with(" --no-keep")), "{o:?}");
+    let o = hs(&sock, &["environment", "save", "e", &name, "--keep", "--no-keep"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    let (s, seen) = relay_rec(&h, vec![]);
+    let o = hs(&s, &["environment", "save", "e", &name, "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(body_of(&seen, "PUT", "/v1/environments/e")["sandbox"], json!({"persistent": false}));
+    let o = hs(&sock, &["--json", "environment", "show", "e"]).await;
+    assert_eq!(json_of(&o)["sandbox"]["persistent"], json!(false), "{o:?}");
+}
+
+/// `env` is `environment`: the same request, the same exit codes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn env_is_an_alias_of_environment() {
+    let h = with_environments(2).await;
+    let (s, seen) = relay_rec(&h, vec![]);
+    let long = hs(&s, &["environment", "ls"]).await;
+    let short = hs(&s, &["env", "ls"]).await;
+    assert_eq!((long.code, &long.stdout), (short.code, &short.stdout));
+    assert_eq!(saw(&seen, "GET", "/v1/environments"), 2);
+    let sock = h.sock("assistant");
+    let (a, b) = (hs(&sock, &["environment"]).await, hs(&sock, &["env"]).await);
+    assert_eq!((a.code, b.code), (2, 2), "{a:?} {b:?}");
+}
+
 /// A level that lists none says `none`; a recipe that lists none at all says nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hosts_lines_say_none_for_a_level_and_nothing_without_allow() {

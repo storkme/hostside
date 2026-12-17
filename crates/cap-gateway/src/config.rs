@@ -994,17 +994,7 @@ impl Config {
         let mut root: toml::Table = text.parse().map_err(|e| one(format!("{}: {e}", path.display())))?;
         if let Some(dir) = root.get("conf_dir").and_then(|v| v.as_str()).map(PathBuf::from) {
             owner_writable_only(&dir, owner_uid).map_err(one)?;
-            let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .map_err(|e| one(format!("{}: {}", dir.display(), access_error(&e))))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-                .collect();
-            files.sort();
-            for file in files {
-                let text = read_owned(&file, owner_uid).map_err(one)?;
-                let part: toml::Table = text.parse().map_err(|e| one(format!("{}: {e}", file.display())))?;
-                merge_fragment(&mut root, part, &file).map_err(one)?;
-            }
+            fold_fragments(&mut root, &dir, &mut false, &|file| read_owned(file, owner_uid)).map_err(one)?;
         }
         Self::from_table(root, path, &host_user)
     }
@@ -1017,6 +1007,20 @@ impl Config {
     pub fn load_off_host(path: &Path, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<Config, Vec<String>> {
         let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {}", path.display(), access_error(&e))])?;
         let root: toml::Table = text.parse().map_err(|e| vec![format!("{}: {e}", path.display())])?;
+        Self::from_table(root, path, user)
+    }
+
+    /// [`Config::load_off_host`] with the fragments read from `dir` in place of the directory
+    /// the file's own `conf_dir` names (`hostside-check --off-host --gateway-conf-dir`): the
+    /// fragments are chosen and folded in as on the host, but nobody's owner or mode is judged,
+    /// and a `dir` that cannot be read is an error. The caller says whether the file names a
+    /// `conf_dir` at all.
+    ///
+    /// `listed` is set once `dir` could be listed, whatever a fragment in it then does.
+    pub fn load_off_host_with_fragments(path: &Path, dir: &Path, listed: &mut bool, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<Config, Vec<String>> {
+        let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {}", path.display(), access_error(&e))])?;
+        let mut root: toml::Table = text.parse().map_err(|e| vec![format!("{}: {e}", path.display())])?;
+        fold_fragments(&mut root, dir, listed, &read_unowned).map_err(|e| vec![e])?;
         Self::from_table(root, path, user)
     }
 
@@ -1683,6 +1687,25 @@ fn old_names(root: &mut toml::Table, warnings: &mut Vec<String>) -> Result<(), S
     }
 }
 
+/// Folds the `.toml` files of `dir` into `root`, in the order of their paths: what the gateway
+/// does with its `conf_dir`, on the host and in `hostside-check --off-host --gateway-conf-dir`
+/// alike. `read` returns a fragment's text, judging its owner or not as the caller does.
+fn fold_fragments(root: &mut toml::Table, dir: &Path, listed: &mut bool, read: &dyn Fn(&Path) -> Result<String, String>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {}", dir.display(), access_error(&e)))?;
+    *listed = true;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    files.sort();
+    for file in files {
+        let text = read(&file)?;
+        let part: toml::Table = text.parse().map_err(|e| format!("{}: {e}", file.display()))?;
+        merge_fragment(root, part, &file)?;
+    }
+    Ok(())
+}
+
 fn merge_fragment(root: &mut toml::Table, part: toml::Table, file: &Path) -> Result<(), String> {
     for (key, value) in part {
         if key != "upstreams" && key != "capabilities" {
@@ -1712,23 +1735,41 @@ fn merge_fragment(root: &mut toml::Table, part: toml::Table, file: &Path) -> Res
 /// A link is judged as well as what it leads to. The owners are judged by
 /// `owner_uid`: the user the files may be, besides root (the gateway's own).
 fn read_owned(p: &Path, owner_uid: u32) -> Result<String, String> {
+    read_menu_file(p, Some(owner_uid))
+}
+
+/// [`read_owned`] with nobody's owner or mode judged (`hostside-check --off-host
+/// --gateway-conf-dir`): what is left is the same, a regular file or an error.
+fn read_unowned(p: &Path) -> Result<String, String> {
+    read_menu_file(p, None)
+}
+
+/// `owner_uid`: judge the owner and mode of the link, the file and its directory, as the gateway
+/// does; `None`: judge none of them. Either way only a regular file is read, and it is opened
+/// without waiting, so a FIFO is refused as it is not a regular file instead of being waited on.
+fn read_menu_file(p: &Path, owner_uid: Option<u32>) -> Result<String, String> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
-    let link = std::fs::symlink_metadata(p).map_err(|e| at(&access_error(&e)))?;
-    if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != owner_uid {
-        return Err(at(&format!("a link owned by uid {}, neither root nor the gateway's own", link.uid())));
+    if let Some(owner_uid) = owner_uid {
+        let link = std::fs::symlink_metadata(p).map_err(|e| at(&access_error(&e)))?;
+        if link.file_type().is_symlink() && link.uid() != 0 && link.uid() != owner_uid {
+            return Err(at(&format!("a link owned by uid {}, neither root nor the gateway's own", link.uid())));
+        }
     }
-    let mut file = std::fs::File::open(p).map_err(|e| at(&access_error(&e)))?;
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).map_err(|e| at(&access_error(&e)))?;
     let md = file.metadata().map_err(|e| at(&access_error(&e)))?;
     if !md.is_file() {
         return Err(at(&"not a regular file"));
     }
-    judge_owner(p, &md, owner_uid)?;
-    // Where the opened file really is: its directory is judged too.
-    let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).map_err(|e| at(&access_error(&e)))?;
-    if let Some(dir) = real.parent() {
-        let dmd = std::fs::metadata(dir).map_err(|e| format!("{}: {}", dir.display(), access_error(&e)))?;
-        judge_owner(dir, &dmd, owner_uid)?;
+    if let Some(owner_uid) = owner_uid {
+        judge_owner(p, &md, owner_uid)?;
+        // Where the opened file really is: its directory is judged too.
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).map_err(|e| at(&access_error(&e)))?;
+        if let Some(dir) = real.parent() {
+            let dmd = std::fs::metadata(dir).map_err(|e| format!("{}: {}", dir.display(), access_error(&e)))?;
+            judge_owner(dir, &dmd, owner_uid)?;
+        }
     }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|e| at(&access_error(&e)))?;

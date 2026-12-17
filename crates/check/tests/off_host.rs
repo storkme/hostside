@@ -414,3 +414,230 @@ fn a_user_no_client_has_is_not_said_when_names_and_numbers_are_compared() {
     let (_, out, _) = t.run(&["--off-host"]);
     assert!(out.contains("no client has"), "{out}");
 }
+
+// --- `--gateway-conf-dir DIR`: the gateway's fragments, read from this machine. ---
+
+/// A fragment that adds a capability and its upstream, as a tool that ships its own menu entry does.
+const NOTES_FRAGMENT: &str = "[upstreams.notes]\nkind = \"unix\"\nsocket = \"/run/example-tool/cap.sock\"\ntimeout_secs = 30\n\n[capabilities.\"notes.read\"]\nkind = \"backend\"\nupstream = \"notes\"\ndescription = \"Read this workspace's notes\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/notes\"]\nceiling = { per_day = 2000, per_minute = 60, concurrent = 4, body_max_bytes = 1024, response_max_bytes = 1048576 }\n";
+
+/// A trio whose gateway names `conf.d` (next to it, with `fragments` written to it, as (file, text)), and
+/// the directory.
+fn trio_with_fragments(fragments: &[(&str, &str)]) -> (Trio, PathBuf) {
+    let t = Trio::of("examples/03-open-a-pull-request");
+    let conf = t.dir.path().join("conf.d");
+    std::fs::create_dir(&conf).unwrap();
+    for (name, text) in fragments {
+        std::fs::write(conf.join(name), text).unwrap();
+    }
+    with_conf_dir(&t, "/etc/hostside-gateway/conf.d", "");
+    (t, conf)
+}
+
+#[test]
+fn the_fragments_given_make_the_gateways_file_whole_off_host() {
+    let (t, conf) = trio_with_fragments(&[("notes.toml", NOTES_FRAGMENT)]);
+    t.append("config.toml", "\n[clients.assistant.grants.\"notes.read\"]\n");
+    let (code, out, err) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    // The file is checked: its rules hold, with the capability the fragment defines counted.
+    assert!(out.contains("ok: hostside-gateway.toml: the gateway's own rules hold (4 capabilities, 2 upstreams)"), "{out}");
+    assert!(!out.contains("not checked at all") && !out.contains("error:"), "{out}");
+    // The note names both directories, and says what was not looked at.
+    assert!(
+        out.contains(&format!(
+            "note: hostside-gateway.toml: the gateway's fragments are taken from {} (--gateway-conf-dir), in place of the conf_dir /etc/hostside-gateway/conf.d the file names; their owner and mode are not looked at",
+            conf.display()
+        )),
+        "{out}"
+    );
+    assert_partial(&out);
+    // The directory is counted with the other paths not looked at: one more than without the flag.
+    assert!(out.contains("off-host: 8 paths not looked at ("), "{out}");
+    // A grant of a capability no fragment and no file defines is found, as a missing one is without a conf_dir.
+    let (t, conf) = trio_with_fragments(&[("notes.toml", NOTES_FRAGMENT)]);
+    t.append("config.toml", "\n[clients.assistant.grants.\"notes.missing\"]\n");
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("clients.assistant.grants.\"notes.missing\": not on the gateway's menu"), "{out}");
+    // Without the fragments, the same grant of the fragment's capability is not on the menu.
+    let (t, conf) = trio_with_fragments(&[]);
+    t.append("config.toml", "\n[clients.assistant.grants.\"notes.read\"]\n");
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("clients.assistant.grants.\"notes.read\": not on the gateway's menu"), "{out}");
+}
+
+#[test]
+fn an_empty_directory_of_fragments_is_a_whole_menu_of_the_files_own_entries() {
+    let (t, conf) = trio_with_fragments(&[]);
+    let (code, out, err) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("ok: hostside-gateway.toml: the gateway's own rules hold (3 capabilities, 1 upstreams)"), "{out}");
+}
+
+#[test]
+fn a_fragment_that_breaks_a_folding_rule_fails_as_it_does_on_the_host() {
+    // A capability the file defines already.
+    let dup = "[capabilities.\"git.push\"]\nkind = \"backend\"\nupstream = \"github\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/x\"]\n";
+    let (t, conf) = trio_with_fragments(&[("dup.toml", dup)]);
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("dup.toml: capabilities.git.push is defined already"), "{out}");
+    // A capability two fragments define.
+    let (t, conf) = trio_with_fragments(&[("a.toml", NOTES_FRAGMENT), ("b.toml", NOTES_FRAGMENT)]);
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("b.toml: capabilities.notes.read is defined already"), "{out}");
+    // A key a fragment may not hold, and a fragment that is not TOML.
+    let (t, conf) = trio_with_fragments(&[("c.toml", "db_path = \"/x\"\n")]);
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("c.toml: a fragment holds [upstreams.*] and [capabilities.*] alone"), "{out}");
+    let (t, conf) = trio_with_fragments(&[("d.toml", "= not toml")]);
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("d.toml: "), "{out}");
+    // A file that does not end in .toml is not a fragment.
+    let (t, conf) = trio_with_fragments(&[("notes.toml.bak", NOTES_FRAGMENT)]);
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("(3 capabilities, 1 upstreams)"), "{out}");
+}
+
+#[test]
+fn a_directory_that_cannot_be_read_is_an_error_naming_it_and_never_a_skip() {
+    let (t, conf) = trio_with_fragments(&[]);
+    let missing = conf.join("not-here");
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", missing.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains(&format!("error: hostside-gateway.toml: {}: ", missing.display())), "{out}");
+    assert!(out.contains("No such file or directory"), "{out}");
+    // Nothing was read, so no note says it was.
+    assert!(!out.contains("the gateway's fragments are taken from"), "{out}");
+    // A file in place of a directory.
+    let file = t.dir.path().join("config.toml");
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", file.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains(&format!("error: hostside-gateway.toml: {}: ", file.display())), "{out}");
+    assert!(!out.contains("the gateway's fragments are taken from"), "{out}");
+}
+
+#[test]
+fn a_gateway_file_that_is_not_toml_or_has_a_conf_dir_that_is_no_string_has_its_own_error_alone() {
+    // Not TOML: the check stops at once with its own exit 2, as it does without the flag.
+    // A conf_dir that is no string: the file's own error is the only one, and the note says the flag was not used.
+    for (text, why, exit) in [("conf_dir = [\n", "not toml", 2), ("conf_dir = 5\n", "no string", 1)] {
+        let t = Trio::of("examples/03-open-a-pull-request");
+        let conf = t.dir.path().join("conf.d");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::write(t.dir.path().join("hostside-gateway.toml"), text).unwrap();
+        let (code, out, err) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+        assert_eq!(code, Some(exit), "{why}: {out}{err}");
+        assert!(!out.contains("names no conf_dir") && !err.contains("names no conf_dir"), "{why}: {out}{err}");
+        if exit == 2 {
+            // The note comes before the exit, and the file's own error after it.
+            assert!(out.contains("was not used: the check ended before the gateway's fragments were read, as the error below says"), "{why}: {out}");
+        }
+        if exit == 1 {
+            assert!(out.contains("error: hostside-gateway.toml"), "{why}: {out}");
+            assert!(out.contains("was not used: the gateway's file is not TOML with a conf_dir that is a string"), "{why}: {out}");
+            assert_eq!(out.matches("error:").count(), 1, "{why}: {out}");
+        } else {
+            assert!(err.contains("not TOML"), "{why}: {err}");
+        }
+    }
+}
+
+#[test]
+fn a_file_with_no_conf_dir_is_an_error_when_a_directory_is_given() {
+    let t = Trio::of("examples/03-open-a-pull-request");
+    let conf = t.dir.path().join("conf.d");
+    std::fs::create_dir(&conf).unwrap();
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("error: hostside-gateway.toml: --gateway-conf-dir "), "{out}");
+    assert!(out.contains("the file names no conf_dir"), "{out}");
+}
+
+#[test]
+fn with_no_gateway_file_the_directory_given_is_said_not_to_be_used() {
+    let t = Trio::of("examples/03-open-a-pull-request");
+    std::fs::remove_file(t.dir.path().join("hostside-gateway.toml")).unwrap();
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", "/nonexistent-hs174"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("note: --gateway-conf-dir /nonexistent-hs174 was not used: the gateway's file is not there"), "{out}");
+}
+
+#[test]
+fn the_directory_flag_is_refused_where_it_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, says) in [
+        (&["--gateway-conf-dir", "/x"][..], "on the host, the conf_dir the gateway's file names is what is read"),
+        (&["--tmpfiles", "--gateway-conf-dir", "/x"][..], "--gateway-conf-dir is not read with --tmpfiles"),
+        (&["--off-host", "--gateway-conf-dir", "/x", "--gateway-conf-dir", "/y"][..], "--gateway-conf-dir is given twice"),
+        (&["--off-host", "--gateway-conf-dir"][..], "--gateway-conf-dir needs a directory"),
+    ] {
+        let (code, out, err) = run(dir.path(), args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.contains("usage:") && err.contains(says), "{args:?}: {err}");
+    }
+    let (_, out, _) = run(dir.path(), &["--help"]);
+    assert!(out.contains("  --gateway-conf-dir DIR"), "{out}");
+}
+
+#[test]
+fn a_nul_in_the_conf_dir_is_refused_with_the_flag_as_without_it() {
+    let t = Trio::of("examples/03-open-a-pull-request");
+    let conf = t.dir.path().join("conf.d");
+    std::fs::create_dir(&conf).unwrap();
+    with_conf_dir(&t, "/bad\\u0000path", "");
+    let (_, plain, _) = t.run(&["--off-host"]);
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    // The error and the skip note are as without the flag; one note more says the flag was not used.
+    let said = "note: --gateway-conf-dir ";
+    assert_eq!(out.matches(said).count(), 1, "{out}");
+    assert!(out.contains("was not used: the file's conf_dir is refused before any fragment is read"), "{out}");
+    let without: String = out.lines().filter(|l| !l.starts_with(said)).map(|l| format!("{l}\n")).collect();
+    assert_eq!(without, plain);
+}
+
+#[test]
+fn a_broker_or_runner_file_that_ends_the_run_early_says_the_flag_was_not_used() {
+    for file in ["config.toml", "runner.toml"] {
+        let t = Trio::of("examples/03-open-a-pull-request");
+        let conf = t.dir.path().join("conf.d");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::write(t.dir.path().join(file), "x = [\n").unwrap();
+        let (code, out, err) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+        assert_eq!(code, Some(2), "{file}: {out}{err}");
+        assert!(out.contains("was not used: the check ended before the gateway's fragments were read"), "{file}: {out}");
+        assert!(err.contains("not TOML"), "{file}: {err}");
+    }
+}
+
+#[test]
+fn a_fragment_that_is_not_a_regular_file_is_refused_as_on_the_host_and_never_waited_on() {
+    use std::os::unix::fs::symlink;
+    let (t, conf) = trio_with_fragments(&[]);
+    symlink("/dev/null", conf.join("null.toml")).unwrap();
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains(&format!("error: hostside-gateway.toml: {}: not a regular file", conf.join("null.toml").display())), "{out}");
+    // The directory is listed, so the note is there; the fragment's own error follows it.
+    assert!(out.contains("the gateway's fragments are taken from"), "{out}");
+
+    let (t, conf) = trio_with_fragments(&[]);
+    std::fs::create_dir(conf.join("d.toml")).unwrap();
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains(&format!("{}: not a regular file", conf.join("d.toml").display())), "{out}");
+
+    let (t, conf) = trio_with_fragments(&[]);
+    let fifo = conf.join("x.toml");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let (code, out, _) = t.run(&["--off-host", "--gateway-conf-dir", conf.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains(&format!("{}: not a regular file", fifo.display())), "{out}");
+}

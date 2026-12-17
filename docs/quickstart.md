@@ -44,7 +44,9 @@ says which checks were skipped). Where the files are written on another
 machine than the host, `hostside-check --off-host` (with the three paths) does
 the comparing there, without the users and paths only the host has, and says
 on its last line that it was partial: run it again on the host, as root,
-before the units start.
+before the units start. A gateway file with a `conf_dir` is not checked at all
+there unless its fragments come too: `--gateway-conf-dir DIR` reads them from a
+copy on that machine.
 
 ## 1. Run commands
 

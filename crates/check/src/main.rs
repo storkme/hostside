@@ -14,7 +14,9 @@
 //! - `--off-host`: the same on a machine that is not the host (a laptop, a CI job): what only
 //!   the host can answer is not asked (who the users are, what is at each path, `/etc/subuid`),
 //!   each kind said in a `note:`, and the last line says the check was partial. Everything
-//!   inside the files and between them is checked as it is on the host.
+//!   inside the files and between them is checked as it is on the host. A gateway file with a
+//!   `conf_dir` is not checked at all there, unless `--gateway-conf-dir DIR` gives its fragments
+//!   from this machine.
 //! - Exit 0 with no error (a warning is none), 1 with one, 2 for a file that
 //!   cannot be read or is not TOML, or for a wrong argument.
 
@@ -27,7 +29,7 @@ use hostside_runner::config::{access_error, Config as RunnerConfig, OffHost};
 use hostsided::config::Config as BrokerConfig;
 
 const USAGE: &str = "usage: hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
-       hostside-check --off-host [--broker PATH] [--runner PATH] [--gateway PATH]
+       hostside-check --off-host [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-conf-dir DIR]
        hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]";
 
 /// The broker's user (deploy/hostsided.service's `User=`): the owner of each directory
@@ -78,12 +80,23 @@ runner's file if the front is elsewhere.
                        whether a kernel, image, binary, bundle or state directory is there, whose it
                        is, its mode and its filesystem, and /etc/subuid and /etc/subgid. With a conf_dir in the gateway's
                        file its fragments are not read, so that file is not checked at all (its own rules, the
-                       grants against its menu, the capability sockets): one note, counted on the last line.
+                       grants against its menu, the capability sockets): one note, counted on the last line,
+                       unless --gateway-conf-dir gives the fragments.
                        Each kind is a note, with a count. The check is partial, and the last line
                        says so: the host's own run of hostside-check, without --off-host, is still
                        owed. Every other problem is found and is an error as it is on the host.
                        Not with --tmpfiles, which asks the host for each user's group, nor with
                        --gateway-user, which names who judges files this does not look at.
+  --gateway-conf-dir DIR
+                       with --off-host alone: the gateway's fragments are read from DIR on this
+                       machine, in place of the directory the gateway's file names as its conf_dir
+                       (on the host, that conf_dir is what is read). The file is then checked whole,
+                       as a file with no conf_dir is: its own rules and every comparison that needs
+                       its menu. The fragments are chosen and folded in as the gateway does it
+                       (the .toml files of DIR, in the order of their names; a name defined twice is
+                       an error), but their owner and mode are not looked at, and a note says so.
+                       It is an error if the file names no conf_dir, or if DIR cannot be read.
+                       Not with --tmpfiles.
 
 Exit 0 with no error (a warning is none), 1 with an error, 2 for a file that cannot be read
 or is not TOML, or for a wrong argument.
@@ -117,6 +130,8 @@ enum Flag {
     GatewayUser,
     /// The broker's user, for `--tmpfiles`: a name.
     BrokerUser,
+    /// The directory the gateway's fragments are read from, with `--off-host`.
+    GatewayConfDir,
 }
 
 /// Who reads each file in service, for a "Permission denied" to say (deploy/*.service): the
@@ -133,6 +148,7 @@ impl Flag {
             Flag::Gateway => "--gateway",
             Flag::GatewayUser => "--gateway-user",
             Flag::BrokerUser => "--broker-user",
+            Flag::GatewayConfDir => "--gateway-conf-dir",
         }
     }
 
@@ -140,14 +156,15 @@ impl Flag {
     fn needs(self) -> &'static str {
         match self {
             Flag::GatewayUser | Flag::BrokerUser => "a user",
+            Flag::GatewayConfDir => "a directory",
             _ => "a path",
         }
     }
 }
 
 fn run(args: Vec<String>) -> i32 {
-    // Each flag's value, in `Flag`'s order: three paths and the gateway's user.
-    let mut values: [Option<String>; 5] = [None, None, None, None, None];
+    // Each flag's value, in `Flag`'s order: three paths, the two users and the fragments' directory.
+    let mut values: [Option<String>; 6] = [None, None, None, None, None, None];
     let mut tmpfiles = false;
     let mut off_host = false;
     let mut it = args.into_iter();
@@ -162,6 +179,7 @@ fn run(args: Vec<String>) -> i32 {
             "--gateway" => Flag::Gateway,
             "--gateway-user" => Flag::GatewayUser,
             "--broker-user" => Flag::BrokerUser,
+            "--gateway-conf-dir" => Flag::GatewayConfDir,
             "--off-host" => {
                 if std::mem::replace(&mut off_host, true) {
                     usage("--off-host is given twice");
@@ -183,7 +201,7 @@ fn run(args: Vec<String>) -> i32 {
             usage(&format!("{} is given twice", flag.word()));
         }
     }
-    let [broker, runner, gateway, gateway_user, broker_user] = values;
+    let [broker, runner, gateway, gateway_user, broker_user, gateway_conf_dir] = values;
     if tmpfiles && off_host {
         usage("--off-host is not read with --tmpfiles: it asks the host for each user's group");
     }
@@ -195,6 +213,7 @@ fn run(args: Vec<String>) -> i32 {
             (Flag::Runner, &runner),
             (Flag::Gateway, &gateway),
             (Flag::GatewayUser, &gateway_user),
+            (Flag::GatewayConfDir, &gateway_conf_dir),
         ] {
             if value.is_some() {
                 usage(&format!("{} is not read with --tmpfiles", flag.word()));
@@ -209,6 +228,9 @@ fn run(args: Vec<String>) -> i32 {
     }
     if broker_user.is_some() {
         usage("--broker-user is read with --tmpfiles alone");
+    }
+    if gateway_conf_dir.is_some() && !off_host {
+        usage("--gateway-conf-dir is read with --off-host alone: on the host, the conf_dir the gateway's file names is what is read");
     }
     // The default paths are the two programs' own, an old one included while only it is there
     // (each says so); the gateway takes no default, and its unit's is this one
@@ -251,9 +273,9 @@ fn run(args: Vec<String>) -> i32 {
         subuid: Path::new(SUBUID),
         subgid: Path::new(SUBGID),
     };
-    let broker = own_check_broker(&broker, &mut report);
-    let runner = own_check_runner(&runner, &mut report);
-    let gateway = own_check_gateway(&gateway, gateway_uid, &mut report);
+    let broker = own_check_broker(&broker, gateway_conf_dir.as_deref(), &mut report);
+    let runner = own_check_runner(&runner, gateway_conf_dir.as_deref(), &mut report);
+    let gateway = own_check_gateway(&gateway, gateway_uid, gateway_conf_dir.as_deref(), &mut report);
     if let Some(broker) = broker.there() {
         if off_host {
             report.mixed = hostside_check::mixed_users(broker, gateway.there());
@@ -289,7 +311,7 @@ fn print_tmpfiles(broker: &str, user: &str) -> i32 {
     if user.chars().any(|c| c.is_whitespace() || c == '%') {
         usage("--broker-user must be a user name, as one word");
     }
-    let text = read_required(broker, BROKER_READER);
+    let text = read_required(broker, BROKER_READER, None);
     let cfg = match BrokerConfig::parse_all(&text) {
         Ok(cfg) => cfg,
         Err(problems) => {
@@ -525,17 +547,36 @@ fn read(path: &str, reader: &str) -> Read {
 }
 
 /// A file that must be there: the run ends with 2 if it is not, cannot be read or is not TOML.
-fn read_required(path: &str, reader: &str) -> String {
+///
+/// `unused`: `--gateway-conf-dir`'s value, said in a note when the run ends here, before the
+/// gateway's fragments were reached.
+fn read_required(path: &str, reader: &str, unused: Option<&str>) -> String {
     match read(path, reader) {
         Read::Text(text) => text,
-        Read::Missing => unreadable(path, "not there"),
-        Read::Unreadable(why) | Read::NotToml(why) => unreadable(path, &why),
+        Read::Missing => {
+            ended_before_fragments(unused);
+            unreadable(path, "not there")
+        }
+        Read::Unreadable(why) | Read::NotToml(why) => {
+            ended_before_fragments(unused);
+            unreadable(path, &why)
+        }
+    }
+}
+
+/// The note for a `--gateway-conf-dir` that a run ending early never used.
+fn ended_before_fragments(flag: Option<&str>) {
+    if let Some(flag) = flag {
+        println!("note: --gateway-conf-dir {flag} was not used: the check ended before the gateway's fragments were read, as the error below says");
     }
 }
 
 /// A file that may be absent: `None` then, and a note says what is skipped. One that is there
 /// and cannot be read, or is not TOML, ends the run with 2, as the broker's does.
-fn read_optional(path: &str, reader: &str, what: &str, checks: &str, report: &mut Report) -> Option<String> {
+///
+/// `unused`: a flag that this file's loading would have used, said in a note when the file ends the
+/// run (a file that cannot be read, or is not TOML) without being loaded.
+fn read_optional(path: &str, reader: &str, what: &str, checks: &str, unused: Option<&str>, report: &mut Report) -> Option<String> {
     match read(path, reader) {
         Read::Text(text) => Some(text),
         Read::Missing => {
@@ -544,7 +585,10 @@ fn read_optional(path: &str, reader: &str, what: &str, checks: &str, report: &mu
             ));
             None
         }
-        Read::Unreadable(why) | Read::NotToml(why) => unreadable(path, &why),
+        Read::Unreadable(why) | Read::NotToml(why) => {
+            ended_before_fragments(unused);
+            unreadable(path, &why)
+        }
     }
 }
 
@@ -573,8 +617,8 @@ impl<T> Loaded<T> {
 
 /// The broker's file: its own rules, then what its `--check-config` asks of the host. The
 /// config when both hold, for the comparison; `Failed` when either did not.
-fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
-    let text = read_required(path, BROKER_READER);
+fn own_check_broker(path: &str, unused: Option<&str>, report: &mut Report) -> Loaded<BrokerConfig> {
+    let text = read_required(path, BROKER_READER, unused);
     let cfg = match BrokerConfig::parse_all(&text) {
         Ok(cfg) => cfg,
         Err(problems) => {
@@ -623,12 +667,13 @@ fn own_check_broker(path: &str, report: &mut Report) -> Loaded<BrokerConfig> {
 
 /// The runner's file, through its own `load_and_check`: the config with its capability defaults
 /// filled in, as its service takes it.
-fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
+fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Loaded<RunnerConfig> {
     let Some(text) = read_optional(
         path,
         RUNNER_READER,
         "the runner's file",
         "capabilities at the runner, the capability sockets, bundles, sizes and timeouts",
+        unused,
         report,
     ) else {
         return Loaded::Missing;
@@ -687,14 +732,18 @@ fn own_check_runner(path: &str, report: &mut Report) -> Loaded<RunnerConfig> {
 /// included): owned by root or by that user, as the gateway's own `--check-config` takes it. The
 /// credential files are not read: as root that would be the wrong user's answer (the gateway's
 /// own `--check-config`, as its user, is `scripts/install.sh --check`'s).
-fn own_check_gateway(path: &str, gateway_uid: u32, report: &mut Report) -> Loaded<GatewayConfig> {
+fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, report: &mut Report) -> Loaded<GatewayConfig> {
     let Some(text) = read_optional(
         path,
         GATEWAY_READER,
         "the gateway's file",
         "grants against the menu, their scope and limits, and the capability sockets",
+        conf_dir_flag,
         report,
     ) else {
+        if let Some(flag) = conf_dir_flag {
+            report.note(format!("--gateway-conf-dir {flag} was not used: the gateway's file is not there"));
+        }
         return Loaded::Missing;
     };
     let loaded = match report.users {
@@ -703,23 +752,58 @@ fn own_check_gateway(path: &str, gateway_uid: u32, report: &mut Report) -> Loade
             // nothing is judged against it: the file is not loaded, and the checks that need
             // the gateway's menu are skipped as a block. Its text is still held to what the host
             // refuses from the text alone (a NUL).
-            let dir = text.parse::<toml::Table>().ok().and_then(|t| t.get("conf_dir").and_then(|v| v.as_str().map(String::from)));
-            if let Some(dir) = dir {
+            let table = text.parse::<toml::Table>().ok();
+            let key = table.as_ref().and_then(|t| t.get("conf_dir"));
+            let dir = key.and_then(|v| v.as_str().map(String::from));
+            if let Some(dir) = &dir {
                 if dir.contains('\0') {
                     // What the host's own check says of it: its metadata call refuses a NUL at once.
-                    let why = std::fs::symlink_metadata(&dir).err().map_or_else(String::new, |e| e.to_string());
+                    let why = std::fs::symlink_metadata(dir).err().map_or_else(String::new, |e| e.to_string());
                     report.error(format!("{path}: {dir}: {why}"));
                     report.skipped_note(format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
+                    if let Some(flag) = conf_dir_flag {
+                        report.note(format!("--gateway-conf-dir {flag} was not used: the file's conf_dir is refused before any fragment is read"));
+                    }
                     return Loaded::Failed;
                 }
-                report.skipped_note(format!(
-                    "{path}: conf_dir {dir}: its fragments were not read off-host, so this file was not checked at all: its own rules and every comparison that needs it (the grants against its menu, the capability sockets) were skipped"
-                ));
-                report.paths.push("the gateway's file's conf_dir".to_string());
-                return Loaded::Missing;
             }
-            report.paths.push("the gateway's file (owner and mode)".to_string());
-            GatewayConfig::load_off_host(Path::new(path), &|name| hostside_gateway::config::user_cstring(name).map(|_| users.uid(name)))
+            let user = |name: &str| hostside_gateway::config::user_cstring(name).map(|_| users.uid(name));
+            match (&dir, conf_dir_flag) {
+                (Some(dir), Some(flag)) => {
+                    let mut listed = false;
+                    let loaded = GatewayConfig::load_off_host_with_fragments(Path::new(path), Path::new(flag), &mut listed, &user);
+                    // Said when the directory could be listed, whether or not a fragment then failed:
+                    // nothing is said of a directory that could not be.
+                    if listed {
+                        report.note(format!(
+                            "{path}: the gateway's fragments are taken from {flag} (--gateway-conf-dir), in place of the conf_dir {dir} the file names; their owner and mode are not looked at"
+                        ));
+                        report.paths.push("the gateway's file (owner) and its fragments (owner and mode)".to_string());
+                    } else {
+                        report.paths.push("the gateway's file (owner and mode)".to_string());
+                    }
+                    loaded
+                }
+                (Some(dir), None) => {
+                    report.skipped_note(format!(
+                        "{path}: conf_dir {dir}: its fragments were not read off-host, so this file was not checked at all: its own rules and every comparison that needs it (the grants against its menu, the capability sockets) were skipped"
+                    ));
+                    report.paths.push("the gateway's file's conf_dir".to_string());
+                    return Loaded::Missing;
+                }
+                (None, flag) => {
+                    if let Some(flag) = flag {
+                        if table.is_some() && key.is_none() {
+                            report.error(format!("{path}: --gateway-conf-dir {flag}: the file names no conf_dir, so there is nothing for the directory to stand in for"));
+                        } else {
+                            // Not TOML, or a conf_dir that is no string: the file's own error is the one.
+                            report.note(format!("--gateway-conf-dir {flag} was not used: the gateway's file is not TOML with a conf_dir that is a string"));
+                        }
+                    }
+                    report.paths.push("the gateway's file (owner and mode)".to_string());
+                    GatewayConfig::load_off_host(Path::new(path), &user)
+                }
+            }
         }
         None => GatewayConfig::load_for(Path::new(path), gateway_uid),
     };

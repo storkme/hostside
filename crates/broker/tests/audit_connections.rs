@@ -54,8 +54,12 @@ fn set_connections(h: &H, name: &str, v: Value) {
 
 /// The attempt times are moments ago, as the proxy's clock (the host's) gives them: the
 /// audit's retention prunes by a row's `at`, and a record's row is at its attempt.
+///
+/// Read once for the whole test binary: the clock is in whole seconds, so two reads on either
+/// side of a second's turn would differ by 1000, and a test compares a row's time with one.
 fn base_ms() -> i64 {
-    hostsided::now() * 1000 - 10_000
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| hostsided::now() * 1000 - 10_000)
 }
 
 fn records() -> Value {

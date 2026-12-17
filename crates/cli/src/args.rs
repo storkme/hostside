@@ -507,6 +507,95 @@ pub enum Commands {
     New(NewOpts),
 
     #[command(
+        about = "From a git checkout: build its environment, make a sandbox from it, push the commit in",
+        long_about = "Run inside a git checkout whose top holds .hostside/env/recipe.toml (a \
+                      recipe: docs/recipes.md). In order, it builds the environment the recipe \
+                      describes, as `hostside environment build NAME .hostside/env \
+                      --if-changed` does, with the top of the checkout as the recipe's source, \
+                      so an environment that is already current is not built again; makes a \
+                      sandbox from it, as `hostside new --environment NAME` does, with the \
+                      environment's own defaults; and pushes the current commit into the \
+                      sandbox, as `hostside git push BOX HEAD:BRANCH` does, so the workspace \
+                      has the branch checked out. NAME is the recipe's `name`, or else the name \
+                      of the checkout's top directory when that is a valid environment name. \
+                      BRANCH is the current branch (`main` on a detached HEAD).\n\
+                      \n\
+                      The sandbox's name is the only thing on stdout, so `box=$(hostside up)` \
+                      works. Each step says what it did on stderr, and the last line is \
+                      `hostside: BOX is up; hostside shell BOX`. The push sends the \
+                      commit: when changes are not committed, one line says how many paths \
+                      differ and that the sandbox has the commit without them. The build, \
+                      though, reads the recipe directory and the included files as they are \
+                      on disk, committed or not. \
+                      If a step after the sandbox exists fails (the push), the sandbox is left \
+                      as it is, named on stderr, and `up` deletes nothing.\n\
+                      \n\
+                      hostside up\n\
+                      box=$(hostside up --task review)\n\
+                      hostside up --wait 10m\n\
+                      hostside up --no-keep\n\
+                      \n\
+                      --keep [DURATION] and --no-keep mean what they mean for `hostside new`; \
+                      with neither, `up` does what `hostside new --environment NAME` does.\n\
+                      \n\
+                      --json is refused: `up` prints a sandbox's name, and the steps' own \
+                      answers are different objects. For those, run the three commands.",
+        after_long_help = "Exit status: 0, the name on stdout; 1 a step was refused by the \
+                          broker or could not reach it; 2 a usage error, or a recipe or checkout \
+                          that cannot be used (no .hostside/env/recipe.toml, not a git \
+                          checkout, no name for the environment, a refused recipe); 3 a command \
+                          of the build, or git, ended without success; 4 not known whether \
+                          something was made (the step says which); 130 Ctrl-C, SIGTERM or \
+                          SIGHUP. A step that fails ends `up` with that step's own status."
+    )]
+    Up {
+        #[arg(
+            long = "wait",
+            value_name = "DURATION",
+            value_parser = wait_ms,
+            help = "wait for running or host-capacity room (for each sandbox it makes)",
+            long_help = "Wait for room: a duration as for --timeout, at most 1h. It is given \
+                         to the environment's build and to the sandbox, each of which waits at \
+                         most that long. If a create has not answered after two seconds, \
+                         hostside says that the call may be waiting and that hostside status \
+                         shows it."
+        )]
+        wait_ms: Option<u64>,
+        #[arg(
+            long,
+            value_name = "TEXT",
+            value_parser = task,
+            help = "a label of yours: 1 to 64 of a-z, 0-9 and - (default: the branch's name)",
+            long_help = "The sandbox's label, as for `hostside new --task`: 1 to 64 characters, \
+                         each a lowercase letter, a digit or a hyphen. Left out, it is the \
+                         current branch's name, with each run of other characters made one \
+                         hyphen, cut at 64; a detached HEAD, or a name with nothing left, gives \
+                         no label."
+        )]
+        task: Option<String>,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = duration_ms,
+            help = "keep its workspace (optionally for a duration after it stops)",
+            long_help = "As for `hostside new --keep`: a persistent sandbox, kept when it stops. With no \
+                         duration, it gets the longest expiry the broker allows; with a duration, it is \
+                         deleted that long after its last stop. Left out, `up` does what `hostside new \
+                         --environment NAME` does: the environment's keeping default, else 1d when the \
+                         client may keep."
+        )]
+        keep: Option<Option<u64>>,
+        #[arg(
+            long = "no-keep",
+            conflicts_with = "keep",
+            help = "not kept, whatever the environment's default says",
+            long_help = "As for `hostside new --no-keep`: not a persistent sandbox, so it is deleted \
+                         once it has stopped, whatever the environment's default says. Not with --keep."
+        )]
+        no_keep: bool,
+    },
+
+    #[command(
         about = "Run a command in the sandbox: its output as it comes, its exit status",
         long_about = "Runs CMD in the sandbox and streams its stdout and stderr to yours as \
                       they come; exits with its exit status. Everything from the first word \
@@ -1396,7 +1485,12 @@ pub enum EnvCommands {
                       build 7  unchanged`. Watch for: a build that fails keeps its sandbox, \
                       stopped, and prints how to look at it, finish it by hand (`hostside \
                       environment save ...`) or delete it. Ctrl-C stops the script (SIGTERM) and \
-                      keeps the sandbox the same way; a second Ctrl-C exits at once.",
+                      keeps the sandbox the same way; a second Ctrl-C exits at once.\n\
+                      \n\
+                      A recipe with `include` (docs/recipes.md) has files of the repository \
+                      put under deps/ of the directory it builds, as if you had copied them \
+                      there; --source DIR says where they are read from, and without it the \
+                      top of the git checkout that holds DIR is used.",
         after_long_help = "Exit status: 0 made, replaced, or unchanged; 1 a check failed or the \
                           broker refused or did not answer before the save; 2 a usage error or a \
                           refused recipe; 3 a command of the build ended without success; 4 not \
@@ -1412,6 +1506,30 @@ pub enum EnvCommands {
         dir: std::path::PathBuf,
         #[arg(long, help = "build nothing when the environment already has this recipe's digest and is not stale")]
         if_changed: bool,
+        #[arg(
+            long,
+            value_name = "SOURCE",
+            help = "where the recipe's `include` files are read from (default: the top of the git checkout that holds DIR)",
+            long_help = "The directory the recipe's `include` patterns are relative to. Left \
+                         out, it is the top of the git checkout that holds DIR (`git rev-parse \
+                         --show-toplevel`); a recipe with an `include` and no checkout there \
+                         is refused, naming this flag. Given for a recipe that has no \
+                         `include`, it is refused, since nothing would be read from it."
+        )]
+        source: Option<std::path::PathBuf>,
+        #[arg(
+            long = "dry-run",
+            conflicts_with_all = ["if_changed", "wait_ms"],
+            help = "read the recipe, resolve its `include`, print the digest and the files, and ask the broker nothing",
+            long_help = "Read the recipe as a build does, resolve its `include` and make its digest, \
+                         print what a build would send, and exit 0 without asking the broker for \
+                         anything (no broker need be running). Prints the digest, then one line for \
+                         each included file (`deps/<path>`); with --json, one object, \
+                         {\"recipe\": DIGEST, \"included\": [...]}. Every refusal a build makes \
+                         before it talks to the broker is made here, with the same message and exit \
+                         status. Not with --if-changed or --wait, which it would ignore."
+        )]
+        dry_run: bool,
         #[arg(
             long = "wait",
             value_name = "DURATION",
@@ -1680,7 +1798,8 @@ pub enum Cmd {
     EnvironmentLs,
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
-    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64> },
+    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool },
+    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool },
     GitPush(GitPush),
     GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
@@ -1967,7 +2086,11 @@ where
     let sub = match cli.cmd {
         Some(c) => {
             c.check_boxes(cmd)?;
-            Some(c.into_cmd(&m, cmd)?)
+            let c = c.into_cmd(&m, cmd)?;
+            if cli.g.json && matches!(c, Cmd::Up { .. }) {
+                return Err(usage(cmd, "up", ErrorKind::ArgumentConflict, "--json is not taken: up prints a sandbox's name; run the steps (environment build, new, git push) for their JSON"));
+            }
+            Some(c)
         }
         None => None,
     };
@@ -1988,6 +2111,7 @@ impl Commands {
             Commands::Ls { .. } | Commands::Status | Commands::Schema | Commands::Completions { .. } => Vec::new(),
             Commands::Show { name } => vec![box_of(&["show"], name)],
             Commands::New(n) => n.from.iter().map(|f| box_of(&["new"], f)).collect(),
+            Commands::Up { .. } => Vec::new(),
             Commands::Run { exec, .. } => vec![box_of(&["run"], &exec.name)],
             Commands::Shell { exec, .. } => vec![box_of(&["shell"], &exec.name)],
             Commands::Cmds { name, .. } => vec![box_of(&["cmds"], name)],
@@ -2039,6 +2163,7 @@ impl Commands {
             Commands::Show { name } => Cmd::Show { name },
             Commands::Status => Cmd::Status,
             Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
+            Commands::Up { wait_ms, task, keep, no_keep } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep },
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
@@ -2079,7 +2204,7 @@ impl Commands {
                 EnvCommands::Ls => Cmd::EnvironmentLs,
                 EnvCommands::Show { name } => Cmd::EnvironmentShow { name },
                 EnvCommands::Rm { name } => Cmd::EnvironmentRm { name },
-                EnvCommands::Build { name, dir, if_changed, wait_ms } => Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms },
+                EnvCommands::Build { name, dir, if_changed, wait_ms, source, dry_run } => Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms, source, dry_run },
             },
             Commands::Git { dir, cmd } => {
                 let dir = dir.unwrap_or_else(|| ".".into());
@@ -2161,7 +2286,7 @@ const NOTICES_COMMANDS: &[&str] = &["ack"];
 const ALIASES: &[&str] = &["start"];
 
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
+    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
     "rm", "environment", "git", "forward", "shell", "schema", "completions", "help",
 ];
 
@@ -2798,22 +2923,57 @@ mod tests {
     }
 
     #[test]
+    fn up_parses_and_refuses_json() {
+        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false });
+        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false });
+        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false });
+        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false });
+        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true });
+        assert!(err("up --keep --no-keep").contains("cannot be used with"), "{}", err("up --keep --no-keep"));
+        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false });
+        // The task's rule is `new`'s, and so is the wait's.
+        assert!(err("up --task Review").contains("a label is 1 to 64 of a-z, 0-9 and -"), "{}", err("up --task Review"));
+        assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));
+        // It takes no sandbox and no other word.
+        assert!(err("up box-1").contains("unexpected argument 'box-1'"), "{}", err("up box-1"));
+        // --json is refused, before and after the word: a flag that would be ignored.
+        for line in ["--json up", "up --json"] {
+            let e = err(line);
+            assert!(e.contains("--json is not taken: up prints a sandbox's name"), "{line}: {e}");
+            assert!(e.contains("Usage: hostside up"), "{e}");
+        }
+        // The socket is a global, as everywhere.
+        assert_eq!(p("up --sock /x").unwrap().0.sock.as_deref(), Some("/x"));
+    }
+
+    #[test]
     fn environment_commands_parse() {
         assert_eq!(cmd("environment ls"), Cmd::EnvironmentLs);
         assert_eq!(cmd("environment show rust-base"), Cmd::EnvironmentShow { name: "rust-base".into() });
         assert_eq!(cmd("environment rm rust-base"), Cmd::EnvironmentRm { name: "rust-base".into() });
         assert_eq!(
             cmd("environment build rust-web ./env/rust-web"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false, wait_ms: None }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false, wait_ms: None, source: None, dry_run: false }
         );
         assert_eq!(
             cmd("environment build rust-web env --if-changed"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true, wait_ms: None }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true, wait_ms: None, source: None, dry_run: false }
         );
         assert_eq!(
             cmd("environment build rust-web env --wait 1h"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: Some(3_600_000) }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: Some(3_600_000), source: None, dry_run: false }
         );
+        assert_eq!(
+            cmd("environment build rust-web env --source ../.."),
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: None, source: Some("../..".into()), dry_run: false }
+        );
+        assert_eq!(
+            cmd("environment build x env --dry-run --source s"),
+            Cmd::EnvironmentBuild { name: "x".into(), dir: "env".into(), if_changed: false, wait_ms: None, source: Some("s".into()), dry_run: true }
+        );
+        for bad in ["--if-changed", "--wait 1m"] {
+            assert!(err(&format!("environment build x env --dry-run {bad}")).contains("cannot be used with"), "{bad}");
+        }
         assert!(err("environment build Rust env").contains("invalid value 'Rust'"));
         assert!(err("environment build rust-web").contains("<DIR>"), "{}", err("environment build rust-web"));
         assert!(err("environment build").contains("<NAME>"), "{}", err("environment build"));

@@ -2362,7 +2362,8 @@ sandbox made from it; a build keeps secrets out of its output.
 
 **Building one is the client's** (*since HS-89*; proposal 0011, `R-52`,
 `H-36`). `hostside environment build` (docs/cli.md) makes a kept sandbox,
-uploads a recipe directory to it, runs the recipe's script, stops the
+uploads a recipe directory to it (with the files of the recipe's `include`, from a
+source directory, as entries under `deps/`: docs/recipes.md), runs the recipe's script, stops the
 sandbox and sends the `PUT` below with the directory's digest as `recipe`
 (docs/recipes.md). Each step is an ordinary call, which any
 client can make itself: the broker reads no recipe, a recipe's files pass as
@@ -2411,7 +2412,8 @@ writing them again.
   changes only with a new build.
 - `recipe` is the 64 lowercase hex the client gave, or `null`. The broker
   stores and returns it and never checks it. `hostside environment build`
-  sends the SHA-256 of its recipe directory, framed as
+  sends the SHA-256 of its recipe directory (the files of an `include` as
+  entries `deps/...` of it), framed as
   docs/recipes.md says (*The digest*), so a client can tell
   whether an environment was built from a directory as it is now;
   `hostside environment save` sends none. It is the client's word, not the

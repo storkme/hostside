@@ -75,13 +75,13 @@ runner has no capability setup), and the message carries a short gloss.
 |---|---|
 | 0 | done |
 | 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up; `console`: also a stream that broke; `environment build`: 4 where what a create or the save did is not known, below; `git push` and `git fetch`: also a refusal of hostside's own, *git push*, below) |
-| 2 | a usage error (`environment build`: also the recipe refused; `git push`: `--history` out of range) |
+| 2 | a usage error (`environment build`: also the recipe refused; `up`: also not in a git checkout, no recipe, no name for the environment, or the recipe refused; `git push`: `--history` out of range) |
 | the command's own | `run`, `logs` and `shell` exit with the command's exit status (`shell`: 128 + n for a command ended by signal n); `logs --no-follow` of a command that still runs exits 0 |
 | 124 | `run` or `logs`: the command reached its timeout and was killed |
 | 127 | `run` or `logs`: the command could not be started (no exit code); `shell`: the image has no `/usr/local/bin/hostside-pty` |
-| 3, 4 | `environment build`: a command of the build ended without success (3), or what a create or the save did is not known (4); *environment build*, below. `git push` and `git fetch`: git failed, locally or in the sandbox, with the end of its output (3); `git push`: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, `hostside run BOX git -C /work/sandbox log -1`; `git fetch` never exits 4; *git push*, below |
+| 3, 4 | `environment build` and `up`: a command of the build ended without success (3), or what a create or the save did is not known (4); *environment build*, below; `up` also has `git push`'s, below. `git push` and `git fetch`: git failed, locally or in the sandbox, with the end of its output (3); `git push`: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, `hostside run BOX git -C /work/sandbox log -1`; `git fetch` never exits 4; *git push*, below |
 | 129, 131, 143 | `shell`: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up |
-| 130 | `run`: interrupted by Ctrl-C (the command was sent SIGTERM); `shell`: ended by SIGINT, as above; `environment build`: Ctrl-C, SIGTERM or SIGHUP; `git push` and `git fetch`: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once) |
+| 130 | `run`: interrupted by Ctrl-C (the command was sent SIGTERM); `shell`: ended by SIGINT, as above; `environment build` and `up`: Ctrl-C, SIGTERM or SIGHUP; `git push` and `git fetch`: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once) |
 | 255 | an attached `run`, `logs` and `shell`: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; `shell` also when it disconnected (`~.`) |
 
 Durations are `90` (seconds), `500ms`, `30s`, `10m`, `2h`, `1h30m`, `2d`.
@@ -314,6 +314,74 @@ default's grants, and any `--profile` or `--allow` nothing of the default's
 network (its profiles and its hosts go together).
 `--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
+
+**`up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep]`**: from a git checkout, a workspace
+with the checkout's commit in it, in one command. Run it inside a checkout
+whose top holds `.hostside/env/recipe.toml` ([recipes.md](recipes.md)). In
+order, each step the command of that name, by the same code:
+
+1. The checkout's top (`git rev-parse --show-toplevel`, from the current
+   directory or any directory under it) and its recipe, `<top>/.hostside/env/`.
+   Not in a checkout is `hostside: /path is not in a git checkout; hostside
+   up is run inside one`; no `recipe.toml` there is `hostside: no
+   .hostside/env/recipe.toml in /path/to/top; docs/recipes.md says how to
+   write one`. Both are exit 2, before the broker is asked for anything.
+2. The environment's name: the recipe's `name`, or else the name of the
+   checkout's top directory, when that is an environment's name (1 to 40 of
+   `a-z`, `0-9` and `-`). Neither is exit 2 (`hostside: the checkout's
+   directory name "My_Project" is not an environment's name (1 to 40 of a-z,
+   0-9 and -); add name = "..." to .hostside/env/recipe.toml`).
+3. `hostside environment build NAME <top>/.hostside/env --if-changed`, with the
+   top of the checkout as the recipe's source (`--source`, *environment
+   build*), so an environment that is current is not built again. Its
+   progress is on stderr as for that command, and the line `hostside:
+   environment hs-up-demo  build 43  made` (`replaced` or `unchanged`)
+   follows it. `--wait` is its `--wait`.
+4. `hostside new --environment NAME`, with the environment's own defaults
+   and nothing else added: its keeping lines on stderr, as `new` prints them,
+   after the line `hostside: sandbox sw-dev-12 made`. `--task TEXT` is
+   `new`'s; left out, the task is the current branch's name with each run of
+   characters other than `a-z` and `0-9` made one `-`, in lowercase, with no
+   `-` at either end, cut at 64 (`feature/Add-Login` is `feature-add-login`);
+   a detached `HEAD`, or a name with nothing left, gives no task. `--wait` is
+   `new`'s `--wait`: each of the two creates waits at most that long.
+   `--keep [DURATION]` and `--no-keep` are `new`'s, with its parsing (the two
+   together are a usage error), its lines and its hint when a cap refuses a
+   keep; with neither, `up` does what `new --environment NAME` does.
+5. `hostside git push BOX HEAD:BRANCH`, where BRANCH is the current branch
+   (`main` for a detached `HEAD`), so the workspace has the branch checked out
+   at `/work/sandbox` with the commit in it. The push's own lines are on
+   stderr.
+6. The sandbox's name on stdout, one line (so `box=$(hostside up)` works),
+   and last on stderr `hostside: sw-dev-12 is up; hostside shell sw-dev-12`.
+
+The push sends the commit, and the build reads the recipe directory and the
+files its `include` names as they are on disk, committed or not: an
+uncommitted change to one of them is in the environment, and not in the
+sandbox's repository. When `git status --porcelain` is not empty after the
+push, one line on stderr says how many paths differ: `hostside: 3 paths differ
+from the commit; the sandbox has the commit, without them` (`1 path differs
+from the commit; the sandbox has the commit, without it`).
+
+If a step fails, `up` ends with that step's own exit status and prints no name
+on stdout. When it fails after the sandbox was made (the push), the sandbox is
+left as it is and the line says so: `hostside: the push did not end well;
+sw-dev-12 was made and is left as it is (hostside show sw-dev-12; hostside rm
+sw-dev-12 deletes it)`. `up` deletes nothing. The exit statuses are the
+steps': 0 up; 1 the broker refused a step or could not be reached, or a check
+of the build failed; 2 a usage error, or what step 1 and 2 refuse, or a recipe
+the build refuses; 3 a command of the build, or git, ended without success;
+4 not known whether something was made (the build's, or the push's); 130
+Ctrl-C, SIGTERM or SIGHUP. `--json` is a usage error (exit 2): the
+steps' answers are different objects, and `up` prints a name; run the three
+commands for their JSON.
+
+```sh
+cd ~/src/hostside
+hostside up                       # builds the environment if its recipe changed, makes a sandbox, pushes HEAD
+box=$(hostside up --task review)  # the name alone on stdout
+hostside shell "$box"
+```
 
 **`run BOX [OPTIONS] CMD [ARGS...]`**: runs a command and streams its stdout
 and stderr to yours as they come; exits with its exit status. Everything from
@@ -635,7 +703,7 @@ hostside new --environment rust-base
 hostside environment rm rust-base
 ```
 
-**`environment build NAME DIR [--if-changed] [--wait DURATION]`**: builds the environment
+**`environment build NAME DIR [--if-changed] [--wait DURATION] [--source SOURCE] [--dry-run]`**: builds the environment
 `NAME` from the recipe in the directory `DIR`, in a sandbox of yours, and
 saves it as `save` does, with the recipe's digest: the format, its rules
 and the digest are [recipes.md](recipes.md). A
@@ -659,7 +727,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
    `recipe.toml`, one of those files (recipes.md, *The directory*). What
    the format refuses is one line each on stderr, every problem found, and
    exit 2 (`recipe`), with nothing asked of the broker (the socket is not
-   even looked for). A `DIR` that is not a directory, or cannot be opened
+   even looked for). A recipe with `include` has the files it names read
+   from the source directory in the same way, as entries under `deps/`
+   (below). A `DIR` that is not a directory, or cannot be opened
    or listed, is one line (`hostside: rust-web: not a directory` for a path
    that exists and is not a directory; a path that does not exist gets the
    system's own words, `hostside: rust-web: No such file or directory (os
@@ -1030,6 +1100,28 @@ as the failure set them). A second signal exits 130 at once, with
 `hostside: interrupted again; left as it is` and the object as it stands
 then, likewise.
 
+**`include` and `--source`.** A recipe with an `include` (recipes.md, *Files
+of the repository*) has files of a source directory put under `deps/` of the
+directory that is built, as if you had copied them there first, so that the
+digest and the upload are those of that directory. The source directory is
+`--source SOURCE`; without it, the top of the git checkout that holds `DIR`
+(`git -C DIR rev-parse --show-toplevel`). A recipe with an `include` and
+neither is refused at step 1, exit 2: `hostside: recipe.toml: include: env is
+not in a git checkout; give --source DIR`. `--source` for a recipe with no
+`include` is refused too, since nothing would be read from it: `hostside:
+--source /src: recipe.toml has no include, so no file is read from there`. A
+pattern that matches no file, or a directory or a symlink, is refused naming
+the pattern (and the path); recipes.md has them all. After the line that names
+the digest, `hostside: 4 files of the source directory under deps/ (include)`
+says how many were taken.
+
+**`--dry-run`** reads the recipe, resolves its `include` and makes the digest,
+as step 1 does, then prints the digest and one line for each included file
+(`deps/<path>`) and exits 0, asking the broker nothing (it works with no
+broker running). With `--json`: `{"recipe": DIGEST, "included": [...]}`. Step
+1's refusals are made too, with the same lines and exit 2. It is refused with
+`--if-changed` or `--wait`, which it would ignore.
+
 **What it prints.** stdout has the one line of step 2 or step 6 and nothing
 else. stderr has hostside's lines, each starting `hostside: `, and the
 script's output between them; with `--json` too. With `--json`, stdout has
@@ -1085,6 +1177,7 @@ a rule over the other keys. Within a class, the other keys say more:
 ```sh
 hostside environment build rust-web ./env/rust-web
 hostside environment build rust-web ./env/rust-web --if-changed --json | jq .build
+hostside environment build rust-web ./env/rust-web --source ~/src/rust-web   # a recipe with include
 ```
 
 A build is a sandbox like any other: it runs behind the same wall, is

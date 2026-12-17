@@ -146,7 +146,7 @@ hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capabi
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
 one the create named, <code>word</code> the gateway's reason or <code>unavailable</code> (the
 runner has no capability setup), and the message carries a short gloss.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below; <code>git push</code> and <code>git fetch</code>: also a refusal of hostside's own, <em>git push</em>, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused; <code>git push</code>: <code>--history</code> out of range)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n); <code>logs --no-follow</code> of a command that still runs exits 0</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below. <code>git push</code> and <code>git fetch</code>: git failed, locally or in the sandbox, with the end of its output (3); <code>git push</code>: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>; <code>git fetch</code> never exits 4; <em>git push</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code>: Ctrl-C, SIGTERM or SIGHUP; <code>git push</code> and <code>git fetch</code>: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once)</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below; <code>git push</code> and <code>git fetch</code>: also a refusal of hostside's own, <em>git push</em>, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused; <code>up</code>: also not in a git checkout, no recipe, no name for the environment, or the recipe refused; <code>git push</code>: <code>--history</code> out of range)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n); <code>logs --no-follow</code> of a command that still runs exits 0</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code> and <code>up</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below; <code>up</code> also has <code>git push</code>'s, below. <code>git push</code> and <code>git fetch</code>: git failed, locally or in the sandbox, with the end of its output (3); <code>git push</code>: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>; <code>git fetch</code> never exits 4; <em>git push</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code> and <code>up</code>: Ctrl-C, SIGTERM or SIGHUP; <code>git push</code> and <code>git fetch</code>: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once)</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
 <p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
 Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and
 <code>--disk</code> a bare number is MiB. Sizes are shown in KiB, MiB and GiB.</p>
@@ -335,6 +335,60 @@ default's grants, and any <code>--profile</code> or <code>--allow</code> nothing
 network (its profiles and its hosts go together).
 <code>--disk</code> is at least the environment's size: a larger one grows the copy, a smaller one is <code>broker_bad_request</code>. An environment you do
 not have is <code>broker_not_found</code>.</p>
+<p><strong><code>up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep]</code></strong>: from a git checkout, a workspace
+with the checkout's commit in it, in one command. Run it inside a checkout
+whose top holds <code>.hostside/env/recipe.toml</code> (<a href="recipes.html">recipes.md</a>). In
+order, each step the command of that name, by the same code:</p>
+<ol>
+<li>The checkout's top (<code>git rev-parse --show-toplevel</code>, from the current
+directory or any directory under it) and its recipe, <code>&lt;top&gt;/.hostside/env/</code>.
+Not in a checkout is <code>hostside: /path is not in a git checkout; hostside up is run inside one</code>; no <code>recipe.toml</code> there is <code>hostside: no .hostside/env/recipe.toml in /path/to/top; docs/recipes.md says how to write one</code>. Both are exit 2, before the broker is asked for anything.</li>
+<li>The environment's name: the recipe's <code>name</code>, or else the name of the
+checkout's top directory, when that is an environment's name (1 to 40 of
+<code>a-z</code>, <code>0-9</code> and <code>-</code>). Neither is exit 2 (<code>hostside: the checkout's directory name "My_Project" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = "..." to .hostside/env/recipe.toml</code>).</li>
+<li><code>hostside environment build NAME &lt;top&gt;/.hostside/env --if-changed</code>, with the
+top of the checkout as the recipe's source (<code>--source</code>, <em>environment
+build</em>), so an environment that is current is not built again. Its
+progress is on stderr as for that command, and the line <code>hostside: environment hs-up-demo  build 43  made</code> (<code>replaced</code> or <code>unchanged</code>)
+follows it. <code>--wait</code> is its <code>--wait</code>.</li>
+<li><code>hostside new --environment NAME</code>, with the environment's own defaults
+and nothing else added: its keeping lines on stderr, as <code>new</code> prints them,
+after the line <code>hostside: sandbox sw-dev-12 made</code>. <code>--task TEXT</code> is
+<code>new</code>'s; left out, the task is the current branch's name with each run of
+characters other than <code>a-z</code> and <code>0-9</code> made one <code>-</code>, in lowercase, with no
+<code>-</code> at either end, cut at 64 (<code>feature/Add-Login</code> is <code>feature-add-login</code>);
+a detached <code>HEAD</code>, or a name with nothing left, gives no task. <code>--wait</code> is
+<code>new</code>'s <code>--wait</code>: each of the two creates waits at most that long.
+<code>--keep [DURATION]</code> and <code>--no-keep</code> are <code>new</code>'s, with its parsing (the two
+together are a usage error), its lines and its hint when a cap refuses a
+keep; with neither, <code>up</code> does what <code>new --environment NAME</code> does.</li>
+<li><code>hostside git push BOX HEAD:BRANCH</code>, where BRANCH is the current branch
+(<code>main</code> for a detached <code>HEAD</code>), so the workspace has the branch checked out
+at <code>/work/sandbox</code> with the commit in it. The push's own lines are on
+stderr.</li>
+<li>The sandbox's name on stdout, one line (so <code>box=$(hostside up)</code> works),
+and last on stderr <code>hostside: sw-dev-12 is up; hostside shell sw-dev-12</code>.</li>
+</ol>
+<p>The push sends the commit, and the build reads the recipe directory and the
+files its <code>include</code> names as they are on disk, committed or not: an
+uncommitted change to one of them is in the environment, and not in the
+sandbox's repository. When <code>git status --porcelain</code> is not empty after the
+push, one line on stderr says how many paths differ: <code>hostside: 3 paths differ from the commit; the sandbox has the commit, without them</code> (<code>1 path differs from the commit; the sandbox has the commit, without it</code>).</p>
+<p>If a step fails, <code>up</code> ends with that step's own exit status and prints no name
+on stdout. When it fails after the sandbox was made (the push), the sandbox is
+left as it is and the line says so: <code>hostside: the push did not end well; sw-dev-12 was made and is left as it is (hostside show sw-dev-12; hostside rm sw-dev-12 deletes it)</code>. <code>up</code> deletes nothing. The exit statuses are the
+steps': 0 up; 1 the broker refused a step or could not be reached, or a check
+of the build failed; 2 a usage error, or what step 1 and 2 refuse, or a recipe
+the build refuses; 3 a command of the build, or git, ended without success;
+4 not known whether something was made (the build's, or the push's); 130
+Ctrl-C, SIGTERM or SIGHUP. <code>--json</code> is a usage error (exit 2): the
+steps' answers are different objects, and <code>up</code> prints a name; run the three
+commands for their JSON.</p>
+<pre tabindex="0"><code class="language-sh">cd ~/src/hostside
+hostside up                       <span class="hl-comment"># builds the environment if its recipe changed, makes a sandbox, pushes HEAD</span>
+<span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside up --task review<span class="hl-punct">)</span>  <span class="hl-comment"># the name alone on stdout</span>
+hostside shell <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
 <p><strong><code>run BOX [OPTIONS] CMD [ARGS...]</code></strong>: runs a command and streams its stdout
 and stderr to yours as they come; exits with its exit status. Everything from
 the first word after <code>BOX</code> that is not an option belongs to the command (use
@@ -608,7 +662,7 @@ hostside environment ls
 hostside new --environment rust-base
 hostside environment rm rust-base
 </code></pre>
-<p><strong><code>environment build NAME DIR [--if-changed] [--wait DURATION]</code></strong>: builds the environment
+<p><strong><code>environment build NAME DIR [--if-changed] [--wait DURATION] [--source SOURCE] [--dry-run]</code></strong>: builds the environment
 <code>NAME</code> from the recipe in the directory <code>DIR</code>, in a sandbox of yours, and
 saves it as <code>save</code> does, with the recipe's digest: the format, its rules
 and the digest are <a href="recipes.html">recipes.md</a>. A
@@ -632,7 +686,9 @@ packed as step 5 sends it, together; then it parses and checks
 <code>recipe.toml</code>, one of those files (recipes.md, <em>The directory</em>). What
 the format refuses is one line each on stderr, every problem found, and
 exit 2 (<code>recipe</code>), with nothing asked of the broker (the socket is not
-even looked for). A <code>DIR</code> that is not a directory, or cannot be opened
+even looked for). A recipe with <code>include</code> has the files it names read
+from the source directory in the same way, as entries under <code>deps/</code>
+(below). A <code>DIR</code> that is not a directory, or cannot be opened
 or listed, is one line (<code>hostside: rust-web: not a directory</code> for a path
 that exists and is not a directory; a path that does not exist gets the
 system's own words, <code>hostside: rust-web: No such file or directory (os error 2)</code>) and nothing more. A file named by <code>setup</code> must be executable by
@@ -932,6 +988,24 @@ exits 130 at once, with <code>hostside: interrupted; left as it is</code> and, w
 as the failure set them). A second signal exits 130 at once, with
 <code>hostside: interrupted again; left as it is</code> and the object as it stands
 then, likewise.</p>
+<p><strong><code>include</code> and <code>--source</code>.</strong> A recipe with an <code>include</code> (recipes.md, <em>Files
+of the repository</em>) has files of a source directory put under <code>deps/</code> of the
+directory that is built, as if you had copied them there first, so that the
+digest and the upload are those of that directory. The source directory is
+<code>--source SOURCE</code>; without it, the top of the git checkout that holds <code>DIR</code>
+(<code>git -C DIR rev-parse --show-toplevel</code>). A recipe with an <code>include</code> and
+neither is refused at step 1, exit 2: <code>hostside: recipe.toml: include: env is not in a git checkout; give --source DIR</code>. <code>--source</code> for a recipe with no
+<code>include</code> is refused too, since nothing would be read from it: <code>hostside: --source /src: recipe.toml has no include, so no file is read from there</code>. A
+pattern that matches no file, or a directory or a symlink, is refused naming
+the pattern (and the path); recipes.md has them all. After the line that names
+the digest, <code>hostside: 4 files of the source directory under deps/ (include)</code>
+says how many were taken.</p>
+<p><strong><code>--dry-run</code></strong> reads the recipe, resolves its <code>include</code> and makes the digest,
+as step 1 does, then prints the digest and one line for each included file
+(<code>deps/&lt;path&gt;</code>) and exits 0, asking the broker nothing (it works with no
+broker running). With <code>--json</code>: <code>{"recipe": DIGEST, "included": [...]}</code>. Step
+1's refusals are made too, with the same lines and exit 2. It is refused with
+<code>--if-changed</code> or <code>--wait</code>, which it would ignore.</p>
 <p><strong>What it prints.</strong> stdout has the one line of step 2 or step 6 and nothing
 else. stderr has hostside's lines, each starting <code>hostside: </code>, and the
 script's output between them; with <code>--json</code> too. With <code>--json</code>, stdout has
@@ -955,6 +1029,7 @@ a rule over the other keys. Within a class, the other keys say more:</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>exit (<code>outcome</code>)</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>made, replaced, or with <code>--if-changed</code> unchanged</td></tr><tr><td>1 (<code>refused</code>)</td><td>a check of step 3 failed, or the broker is too old; the broker refused, at any step but those of exit 4; a call's connection could not be made, at any step, the create and the <code>PUT</code> included (the <code>PUT</code> on both tries); a call other than the create and the <code>PUT</code> was not answered; or the sandbox went. Nothing was saved, and a sandbox made is kept and named, or said gone</td></tr><tr><td>2 (<code>recipe</code>)</td><td>a usage error (with no object), or the recipe refused (step 1): nothing asked of the broker</td></tr><tr><td>3 (<code>failed</code>)</td><td>a command of the build ended without success: <code>setup</code>, or a removal of <code>/work/.recipe</code>. The sandbox is kept and named, or said gone; with <code>--json</code>, the command's object, and for <code>setup</code> the output's tail</td></tr><tr><td>4 (<code>unknown</code>)</td><td>the outcome is not known: a create sent and not answered (one whose connection could not be made is exit 1), a <code>PUT</code> answered <code>broker_upstream</code> or <code>broker_internal</code>, a <code>PUT</code> not answered on either try with one of them sent, or answered <code>broker_not_owner</code> with the environment not showing the build's sandbox. Building again with <code>--if-changed</code>, or the printed <code>save</code> line, settles it</td></tr><tr><td>130 (<code>interrupted</code>)</td><td>a signal, as above</td></tr></tbody></table></div>
 <pre tabindex="0"><code class="language-sh">hostside environment build rust-web ./env/rust-web
 hostside environment build rust-web ./env/rust-web --if-changed --json <span class="hl-punct">|</span> jq .build
+hostside environment build rust-web ./env/rust-web --source ~/src/rust-web   <span class="hl-comment"># a recipe with include</span>
 </code></pre>
 <p>A build is a sandbox like any other: it runs behind the same wall, is
 ledgered to your client, takes one of your kept places until the <code>PUT</code>

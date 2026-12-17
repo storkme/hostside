@@ -1776,7 +1776,7 @@ async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     };
-    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None };
+    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None };
     let mut p = Lines(vec![]);
     let t0 = std::time::Instant::now();
     let r = build::build(|| Ok(hostside_client::api::Client::new("/nonexistent/api.sock")), &req, &mut p, std::future::pending(), past(8)).await;
@@ -1894,7 +1894,7 @@ async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
     }
     let (relay_sock, seen) = relay_rec(&h, vec![]);
     let top = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
-    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None };
+    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None };
     let mut p = Lines(vec![]);
     let stop = std::future::poll_fn(|_| if NOTE.load(Ordering::SeqCst) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending });
     let r = build::build(|| Ok(hostside_client::api::Client::new(&relay_sock)), &req, &mut p, stop, std::future::pending::<()>()).await;
@@ -2017,6 +2017,253 @@ async fn a_recipe_with_allow_alone_sends_it_and_says_the_hosts_before_the_create
     assert_eq!(o.code, 0, "{o:?}");
     built(&o.stdout, "rust-web", "replaced");
     assert!(o.stderr.contains("these hosts beside its profiles: index.crates.io, other.crates.io\n"), "{o:?}");
+}
+
+/// `include`: the files of `--source` go under `deps/`; the progress line counts them, the build's
+/// `--json` has no key of this feature's (only `--dry-run --json` lists the files), and the digest follows the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipe_with_include_takes_its_files_from_the_source() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let toml = "setup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"Cargo.toml\", \"crates/*/Cargo.toml\"]\n";
+    let d = recipe(toml, &[]);
+    let src = recipe(SIMPLE, &[("Cargo.toml", "[workspace]\n"), ("crates/a/Cargo.toml", "a\n"), ("crates/a/src/lib.rs", "x\n")]);
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d), "--source", path(&src)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v = json_of(&o);
+    assert!(v.get("included").is_none(), "a build's --json is the broker's environment plus recipe_hosts, nothing else of ours: {o:?}");
+    assert!(o.stderr.contains("hostside: 2 files of the source directory under deps/ (include)\n"), "{o:?}");
+    let first = v["recipe"].as_str().unwrap().to_string();
+    // Again, nothing changed: unchanged, and it says the same files.
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d), "--source", path(&src), "--if-changed"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(json_of(&o).get("included").is_none(), "unchanged: {o:?}");
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--source", path(&src), "--if-changed"]).await;
+    assert!(o.stdout.ends_with("  unchanged\n"), "{o:?}");
+    // A file that is included changes: the digest does, and the build is made again.
+    std::fs::write(src.join("crates/a/Cargo.toml"), "changed\n").unwrap();
+    let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d), "--source", path(&src), "--if-changed"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_ne!(json_of(&o)["recipe"].as_str().unwrap(), first, "{o:?}");
+    // A file that is not included does not: unchanged again.
+    std::fs::write(src.join("crates/a/src/lib.rs"), "y\n").unwrap();
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--source", path(&src), "--if-changed"]).await;
+    assert!(o.stdout.ends_with("  unchanged\n"), "{o:?}");
+    // The upload held them: the script's directory was packed with `deps/` in it.
+    // A pattern that matches nothing is a recipe problem: exit 2, the failure object says so.
+    let bad = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"vendor/*.toml\"]\n", &[]);
+    let o = hs(&sock, &["--json", "environment", "build", "e", path(&bad), "--source", path(&src)]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v.get("included").is_none()), (2, Some("recipe"), Some("recipe"), true), "{o:?}");
+    assert_eq!(v["lines"].as_array().unwrap().len(), 1, "{v}");
+    assert!(v["lines"][0].as_str().unwrap().starts_with("recipe.toml: include: \"vendor/*.toml\" matches no file in "), "{v}");
+    // `--source` for a recipe with no include is refused, and nothing is made.
+    let plain = recipe(SIMPLE, &[]);
+    let o = hs(&sock, &["environment", "build", "e", path(&plain), "--source", path(&src)]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("recipe.toml has no include, so no file is read from there"), "{o:?}");
+    // A recipe with no include says `[]`.
+    let o = hs(&sock, &["--json", "environment", "build", "e", path(&plain)]).await;
+    assert!(o.code == 0 && json_of(&o).get("included").is_none(), "{o:?}");
+}
+
+/// `hs`, run in `cwd`.
+async fn hs_in(sock: &Path, cwd: &Path, args: &[&str]) -> Out {
+    let mut cmd = tokio::process::Command::new(bin());
+    cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK").current_dir(cwd);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = tokio::time::timeout(Duration::from_secs(60), cmd.spawn().expect("hostside runs").wait_with_output())
+        .await
+        .expect("hostside ended within a minute")
+        .unwrap();
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+/// A git checkout of the name `dir_name` with `.hostside/env/` holding `toml`, `setup.sh` and
+/// one committed file, `VERSION`. `None` when there is no git here.
+fn checkout(dir_name: &str, toml: Option<&str>) -> Option<PathBuf> {
+    let top = recipe(SIMPLE, &[]).join(dir_name);
+    std::fs::create_dir_all(&top).unwrap();
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&top).args(args).output().ok().filter(|o| o.status.success());
+    git(&["init", "-q", "-b", "main"])?;
+    if let Some(toml) = toml {
+        let env = top.join(".hostside/env");
+        std::fs::create_dir_all(&env).unwrap();
+        std::fs::write(env.join("recipe.toml"), toml).unwrap();
+        std::fs::write(env.join("setup.sh"), "#!/bin/sh\nset -e\necho hi\n").unwrap();
+        std::fs::set_permissions(env.join("setup.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(top.join("VERSION"), "1.0\n").unwrap();
+    git(&["add", "-A"])?;
+    git(&["-c", "user.name=dev", "-c", "user.email=dev@example.com", "commit", "-q", "-m", "first"])?;
+    Some(top)
+}
+
+/// `up` that cannot start says why and exits 2, before it asks the broker for anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_refuses_what_it_cannot_start_from() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    // Not in a checkout.
+    let plain = recipe(SIMPLE, &[]);
+    if std::process::Command::new("git").arg("-C").arg(&plain).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success()) {
+        return; // TMPDIR is inside a checkout here
+    }
+    let o = hs_in(&sock, &plain, &["up"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {} is not in a git checkout; hostside up is run inside one\n", plain.display()), "{o:?}");
+    let Some(top) = checkout("dev", None) else { return };
+    // A checkout with no recipe.
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: no .hostside/env/recipe.toml in {}; docs/recipes.md says how to write one\n", top.display()), "{o:?}");
+    // No `name`, and a directory whose name is not one.
+    let bad_dir = checkout("My_Project", Some(SIMPLE)).unwrap();
+    let o = hs_in(&sock, &bad_dir, &["up"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert_eq!(o.stderr, "hostside: the checkout's directory name \"My_Project\" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = \"...\" to .hostside/env/recipe.toml\n", "{o:?}");
+    // A `name` that is not one.
+    let bad_name = checkout("dev", Some("name = \"Dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")).unwrap();
+    let o = hs_in(&sock, &bad_name, &["up"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert_eq!(o.stderr, "hostside: recipe.toml: name: not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)\n", "{o:?}");
+    // A recipe the build refuses: the build's own lines, exit 2, and no sandbox.
+    let broken = checkout("dev", Some("name = \"dev\"\nsetup = \"setup.sh\"\n")).unwrap();
+    let o = hs_in(&sock, &broken, &["up"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert!(o.stderr.contains("hostside: recipe.toml: profile: required:"), "{o:?}");
+    // From a directory under the top, the same checkout is found. --json is a usage error.
+    std::fs::create_dir_all(broken.join("sub/deeper")).unwrap();
+    let o = hs_in(&sock, &broken.join("sub/deeper"), &["up"]).await;
+    assert!(o.stderr.contains("recipe.toml: profile: required:"), "{o:?}");
+    let o = hs_in(&sock, &broken, &["up", "--json"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert!(o.stderr.contains("--json is not taken: up prints a sandbox's name"), "{o:?}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "nothing was made");
+}
+
+/// The steps in order, and a failure after the sandbox exists: the environment is built, the
+/// sandbox is made from it, the push fails (the fake guest has no git), and `up` names the sandbox,
+/// leaves it as it is, prints nothing on stdout and exits with the push's status. A second run
+/// builds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_leaves_the_sandbox_when_the_push_fails() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"VERSION\"]\n[sandbox]\nprofile = \"deps-npm\"\n";
+    let Some(top) = checkout("dev-project", Some(toml)) else { return };
+    let o = hs_in(&sock, &top, &["up", "--task", "try-up"]).await;
+    assert_eq!(o.code, 3, "git failed in the sandbox: {o:?}");
+    assert_eq!(o.stdout, "", "no name on a failure: {o:?}");
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    let at = |what: &str| lines.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no `{what}` in {o:?}"));
+    assert!(at("1 file of the source directory under deps/ (include)") < at("hostside: environment dev  build 1  made"), "{o:?}");
+    assert!(at("hostside: environment dev  build 1  made") < at("hostside: sandbox sw-assistant-"), "{o:?}");
+    assert!(at("hostside: sandbox sw-assistant-") < at("the push did not end well"), "{o:?}");
+    let made = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: sandbox ").and_then(|r| r.strip_suffix(" made"))).unwrap_or_else(|| panic!("{o:?}")).to_string();
+    assert!(o.stderr.contains(&format!("hostside: the push did not end well; {made} was made and is left as it is (hostside show {made}; hostside rm {made} deletes it)\n")), "{o:?}");
+    assert!(!o.stderr.contains("is up;"), "{o:?}");
+    // The sandbox is there, made from the environment, with the task given.
+    let o = hs(&sock, &["--json", "show", &made]).await;
+    let v = json_of(&o);
+    assert_eq!((v["task"].as_str(), v["environment"]["name"].as_str()), (Some("try-up"), Some("dev")), "{o:?}");
+    // The environment's second build is not made: `unchanged`.
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert!(o.stderr.contains("hostside: environment dev  build 1  unchanged\n"), "{o:?}");
+}
+
+/// `--dry-run` asks the broker nothing: no socket is there, and it prints the digest and the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dry_run_resolves_include_and_asks_the_broker_nothing() {
+    let nowhere = Path::new("/nonexistent/api.sock");
+    let toml = "setup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"Cargo.toml\"]\n";
+    let d = recipe(toml, &[]);
+    let src = recipe(SIMPLE, &[("Cargo.toml", "[workspace]\n")]);
+    let o = hs(nowhere, &["environment", "build", "x", path(&d), "--source", path(&src), "--dry-run"]).await;
+    let digest = o.stdout.lines().next().unwrap_or("").to_string();
+    assert_eq!((o.code, digest.len(), o.stdout.lines().nth(1), o.stdout.lines().count()), (0, 64, Some("deps/Cargo.toml"), 2), "{o:?}");
+    let o = hs(nowhere, &["--json", "environment", "build", "x", path(&d), "--source", path(&src), "--dry-run"]).await;
+    assert_eq!(json_of(&o), json!({"recipe": digest, "included": ["deps/Cargo.toml"]}), "{o:?}");
+    let o = hs(nowhere, &["--json", "environment", "build", "x", path(&recipe(SIMPLE, &[])), "--dry-run"]).await;
+    assert_eq!(json_of(&o)["included"], json!([]), "{o:?}");
+    // The refusals of a build, the same, with the same exit.
+    let o = hs(nowhere, &["environment", "build", "x", path(&d), "--source", path(&src.join("none")), "--dry-run"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    let o = hs(nowhere, &["environment", "build", "x", path(&recipe(SIMPLE, &[])), "--source", path(&src), "--dry-run"]).await;
+    assert!(o.code == 2 && o.stderr.contains("recipe.toml has no include"), "{o:?}");
+    // Flags it would ignore.
+    for extra in ["--if-changed", "--wait=1m"] {
+        let o = hs(nowhere, &["environment", "build", "x", path(&d), "--dry-run", extra]).await;
+        assert_eq!(o.code, 2, "{extra}: {o:?}");
+    }
+}
+
+/// `up` on a recipe with no `include`: the checkout is its implicit source, which says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_builds_a_recipe_without_include() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let Some(top) = checkout("dev-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert!(o.stderr.contains("hostside: environment dev  build 1  made\n"), "{o:?}");
+    assert!(!o.stderr.contains("--source"), "{o:?}");
+}
+
+/// A signal while `up`'s create is out ends it with 130, says a sandbox may have been made, deletes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(target_os = "linux")]
+async fn a_signal_during_ups_create_ends_it_with_130() {
+    let h = with_environments(2).await;
+    // The build reads the environment once; `up`'s own create reads it again first, and that is held.
+    let (s, seen) = relay_rec(&h, vec![rule("GET", "/v1/environments/dev", 1, 1, Do::Hold(20_000))]);
+    let Some(top) = checkout("dev-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    let c = tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(&s)
+        .arg("up")
+        .env_remove("HOSTSIDE_SOCK")
+        .current_dir(&top)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_seen(&seen, "GET", "/v1/environments/dev", 2).await;
+    sig(&c);
+    let t0 = std::time::Instant::now();
+    let (code, _, err) = ended_within(c, 10).await;
+    assert_eq!(code, Some(130), "{err}");
+    assert!(err.contains("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted"), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+}
+
+/// `up --no-keep` and `--keep` are `new`'s; a cap that refuses a keep gets `new`'s hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_takes_keep_and_no_keep_as_new_does() {
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let Some(top) = checkout("dev-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    // The fake guest has no git, so each `up` ends at its push with its sandbox running: stop it.
+    let stop = |o: &Out| {
+        let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: sandbox ").and_then(|r| r.strip_suffix(" made"))).map(String::from);
+        name
+    };
+    let o = hs_in(&sock, &top, &["up", "--no-keep"]).await;
+    if let Some(n) = stop(&o) { hs(&sock, &["stop", &n]).await; }
+    assert!(o.stderr.contains("not kept; deleted when it stops"), "{o:?}");
+    let o = hs_in(&sock, &top, &["up", "--keep", "2h"]).await;
+    assert!(o.stderr.contains("kept; workspace expires 2h after it stops"), "{o:?}");
+    if let Some(n) = stop(&o) { hs(&sock, &["stop", &n]).await; }
+    let o = hs_in(&sock, &top, &["up", "--keep", "--no-keep"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert!(o.stderr.contains("kept; workspace expires 1d after it stops"), "the default is new's 1d: {o:?}");
+    if let Some(n) = stop(&o) { hs(&sock, &["stop", &n]).await; }
+    // Kept sandboxes are at their cap (2): the next keep is refused with `new`'s hint.
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("persistent") && o.stderr.contains("hostside: hint: hostside rm a kept sandbox, or retry with --no-keep\n"), "{o:?}");
 }
 
 /// A level that lists none says `none`; a recipe that lists none at all says nothing.

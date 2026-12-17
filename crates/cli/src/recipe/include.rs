@@ -1,0 +1,490 @@
+//! `include` (docs/recipes.md): files of the source directory that a build needs and that live
+//! outside the recipe directory. Each becomes an entry of the build directory at
+//! `deps/<its path from the source>`, as if a person had copied it there before the build, so
+//! the digest and the upload are those of that directory.
+//!
+//! The source directory is walked by descriptors, as the recipe directory is: never into a
+//! directory named `.git`, never through a symlink, and only as far as the patterns ask.
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Where `include` reads from. `Given` is a `--source` a person wrote: a recipe with no `include`
+/// refuses it. `Implicit` is the checkout's top that `up` uses, and a recipe with no `include`
+/// has nothing to read from it and says nothing.
+#[derive(Debug, Clone, Copy)]
+pub enum Source<'a> {
+    Given(&'a Path),
+    Implicit(&'a Path),
+}
+
+/// One part of a pattern: `**` (any number of directories), or a name in which `*` is any run
+/// of bytes within it.
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    Deep,
+    Glob(Vec<u8>),
+}
+
+/// The directory the included files go under in the build directory.
+const DEPS: &[u8] = b"deps";
+
+/// One pattern, checked: the reason (without the key's prefix) when it is not one.
+fn parts(pattern: &str) -> Result<Vec<Part>, String> {
+    let shown = format!("{pattern:?}");
+    if pattern.is_empty() {
+        return Err(format!("{shown} is empty"));
+    }
+    if pattern.starts_with('/') {
+        return Err(format!("{shown} starts with /: a pattern is relative to the source directory"));
+    }
+    let mut out = Vec::new();
+    for part in pattern.split('/') {
+        match part {
+            "" => return Err(format!("{shown} has an empty part (a // or a / at the end)")),
+            ".." => return Err(format!("{shown} has a .. part: a pattern stays inside the source directory")),
+            "." => return Err(format!("{shown} has a . part: leave it out")),
+            "**" => out.push(Part::Deep),
+            p => out.push(Part::Glob(p.as_bytes().to_vec())),
+        }
+    }
+    if out.last() == Some(&Part::Deep) {
+        return Err(format!("{shown} ends in **: end a pattern with the name of the files"));
+    }
+    Ok(out)
+}
+
+/// `include`'s value: an array of one or more patterns, each checked; the reason when it is not.
+pub(super) fn patterns(v: &toml::Value) -> Result<Vec<String>, String> {
+    let not_a_list = "must be an array of one or more path patterns, such as [\"Cargo.toml\", \"crates/*/Cargo.toml\"]";
+    let items = v.as_array().ok_or(not_a_list)?;
+    let list = items.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>().ok_or(not_a_list)?;
+    if list.is_empty() {
+        return Err(not_a_list.into());
+    }
+    for p in &list {
+        parts(p)?;
+    }
+    Ok(list)
+}
+
+/// What a first look at `recipe.toml` found.
+#[derive(Default)]
+pub(super) struct Peek {
+    /// The file was read and is TOML.
+    pub ok: bool,
+    /// It has an `include` key, valid or not.
+    pub has_key: bool,
+    /// The patterns, when the key is valid.
+    pub patterns: Vec<String>,
+}
+
+/// A first look at `recipe.toml` for its `include`, before the directory is hashed: the walk is
+/// sorted by path, and the included files take their places in it. The file that is hashed is
+/// read again; a recipe.toml that changed between the two reads is refused there.
+pub(super) fn peek(root: &fs::File) -> Peek {
+    let Ok(fd) = open_rel(root.as_raw_fd(), b"recipe.toml", libc::O_RDONLY | libc::O_NONBLOCK) else {
+        return Peek::default();
+    };
+    let Ok(st) = fstat(fd.as_raw_fd()) else {
+        return Peek::default();
+    };
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_size.max(0) as u64 > TOML_MAX as u64 {
+        return Peek::default();
+    }
+    let mut text = String::new();
+    if fs::File::from(fd).take(TOML_MAX as u64).read_to_string(&mut text).is_err() {
+        return Peek::default();
+    }
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Peek::default();
+    };
+    match table.get("include") {
+        None => Peek { ok: true, ..Peek::default() },
+        Some(v) => Peek { ok: true, has_key: true, patterns: patterns(v).unwrap_or_default() },
+    }
+}
+
+/// The top of the git checkout that holds `dir` (`git rev-parse --show-toplevel`), or why not.
+pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
+    let shown = dir.display();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git could not be run to find the checkout of {shown}: {e}"))?;
+    if out.status.success() {
+        let mut top = out.stdout;
+        while top.last() == Some(&b'\n') {
+            top.pop();
+        }
+        if top.is_empty() {
+            return Err(format!("{shown} is not in a git checkout"));
+        }
+        return Ok(std::path::PathBuf::from(OsStr::from_bytes(&top)));
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let line = said.lines().next().unwrap_or("").trim();
+    if line.contains("not a git repository") {
+        Err(format!("{shown} is not in a git checkout"))
+    } else {
+        Err(format!("git could not find the checkout of {shown}: {line}"))
+    }
+}
+
+/// The files `include` took, ready to join the walk's entries.
+pub(super) struct Found {
+    /// Entries at `deps/…`, each file with no content yet (it is read from `root` in its turn).
+    pub entries: Vec<Entry>,
+    /// The files, as `deps/<path>`, in the digest's order.
+    pub files: Vec<String>,
+    /// For each file's entry path, its path under `root`.
+    pub src: HashMap<Vec<u8>, Vec<u8>>,
+    pub root: fs::File,
+    /// The source directory as it is shown in a line.
+    pub shown: String,
+}
+
+/// The include step of a read: nothing when the recipe has no `include` and none was asked for;
+/// the files when it has; lines (each a problem) when it cannot be done. `peek` is the first
+/// look at recipe.toml, `nodes` the recipe directory's own entries.
+pub(super) fn phase(dir: &Path, shown: &str, source: Option<Source<'_>>, peek: &Peek, nodes: &[Entry], lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Option<Found>, Vec<String>> {
+    if peek.patterns.is_empty() {
+        return match source {
+            Some(Source::Given(s)) if peek.ok && !peek.has_key => Err(vec![format!("--source {}: recipe.toml has no include, so no file is read from there", s.display())]),
+            _ => Ok(None),
+        };
+    }
+    if nodes.iter().any(|n| n.path == DEPS) {
+        return Err(vec![format!("{}: the recipe directory has its own deps; with include, deps/ is where the included files go", display(shown, Path::new("deps")))]);
+    }
+    let src = match source {
+        Some(Source::Given(s) | Source::Implicit(s)) => s.to_path_buf(),
+        None => checkout_top(dir).map_err(|why| vec![format!("recipe.toml: include: {why}; give --source DIR")])?,
+    };
+    let mut src_shown = src.display().to_string();
+    while src_shown.len() > 1 && src_shown.ends_with('/') {
+        src_shown.pop();
+    }
+    // The source's own path is resolved once, here, to its real path: a checkout is often reached
+    // through a link. Everything after works on the resolved path, and nothing inside it is followed.
+    let real = match fs::canonicalize(&src) {
+        Ok(r) if r.is_dir() => r,
+        Ok(_) => return Err(vec![format!("{src_shown}: not a directory")]),
+        Err(e) => return Err(vec![format!("{src_shown}: {e}")]),
+    };
+    // Opened once, and not through a link at its last part; this descriptor is the root of the
+    // walk and of every read.
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&real)
+        .map_err(|e| vec![format!("{src_shown}: {e}")])?;
+    let mut compiled = Vec::new();
+    for p in &peek.patterns {
+        compiled.push((p.clone(), parts(p).map_err(|why| vec![format!("recipe.toml: include: {why}")])?));
+    }
+    // The recipe's own directory: its files are entries of the build directory at their own
+    // paths already, so no pattern takes anything under it. When it is the source itself, that
+    // is everything, and every pattern matches no file. Judged by identity (device and inode) of
+    // directories this process has opened, not by path text: the path only says where to look.
+    let (mut skip, mut everything) = (None, false);
+    #[allow(clippy::unnecessary_cast)] // the types differ by platform (macOS: i32 for the device)
+    let ident = |fd: RawFd| fstat(fd).ok().map(|st| (st.st_dev as u64, st.st_ino as u64));
+    if let (Ok(d), Some(root_id)) = (fs::canonicalize(dir), ident(root.as_raw_fd())) {
+        if let Ok(r) = d.strip_prefix(&real) {
+            let rel = r.as_os_str().as_bytes().to_vec();
+            let opened = if rel.is_empty() {
+                root.as_fd().try_clone_to_owned().ok()
+            } else {
+                open_rel(root.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_DIRECTORY).ok()
+            };
+            let recipe_id = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(dir).ok().and_then(|f| ident(f.as_raw_fd()));
+            if opened.as_ref().and_then(|o| ident(o.as_raw_fd())) == recipe_id && recipe_id.is_some() {
+                if rel.is_empty() {
+                    everything = recipe_id == Some(root_id);
+                } else {
+                    skip = Some(rel);
+                }
+            }
+        }
+    }
+    let hits = if everything { Vec::new() } else { walk(&root, &src_shown, &compiled, skip.as_deref(), lister, cancel)? };
+    // Each pattern must take a regular file, and only regular files.
+    let mut files: BTreeMap<Vec<u8>, (u16, u64)> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (i, (text, _)) in compiled.iter().enumerate() {
+        let mine: Vec<&Hit> = hits.iter().filter(|h| h.pat == i).collect();
+        if mine.is_empty() {
+            problems.push(format!("recipe.toml: include: {text:?} matches no file in {src_shown}"));
+        }
+        for h in mine {
+            let at = display(&src_shown, Path::new(OsStr::from_bytes(&h.path)));
+            match h.kind {
+                libc::S_IFREG => {
+                    // git's two modes: the digest does not depend on the machine's umask or the source's modes.
+                    files.insert(h.path.clone(), (if h.mode & 0o100 != 0 { 0o755 } else { 0o644 }, h.mtime));
+                }
+                libc::S_IFDIR => problems.push(format!("recipe.toml: include: {text:?} matches {at}, which is a directory, not a regular file")),
+                libc::S_IFLNK => problems.push(format!("recipe.toml: include: {text:?} matches {at}, which is a symlink, not a regular file")),
+                _ => problems.push(format!("recipe.toml: include: {text:?} matches {at}, which is not a regular file")),
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    // `deps` and each directory on the way to a file: all 0755, whatever the source's are.
+    let now = crate::units::now_ms().max(0) as u64 / 1000;
+    let mut made = BTreeSet::new();
+    let mut entries = vec![Entry { kind: b'd', mode: 0o755, path: DEPS.to_vec(), content: Vec::new(), mtime: now }];
+    let mut map = HashMap::new();
+    let mut listed = Vec::new();
+    for (path, (mode, mtime)) in &files {
+        for (i, b) in path.iter().enumerate() {
+            if *b == b'/' && made.insert(path[..i].to_vec()) {
+                entries.push(Entry { kind: b'd', mode: 0o755, path: under(&path[..i]), content: Vec::new(), mtime: now });
+            }
+        }
+        let at = under(path);
+        entries.push(Entry { kind: b'f', mode: *mode, path: at.clone(), content: Vec::new(), mtime: *mtime });
+        listed.push(String::from_utf8_lossy(&at).into_owned());
+        map.insert(at, path.clone());
+    }
+    Ok(Some(Found { entries, files: listed, src: map, root, shown: src_shown }))
+}
+
+/// `deps/<path>`.
+fn under(path: &[u8]) -> Vec<u8> {
+    let mut p = DEPS.to_vec();
+    p.push(b'/');
+    p.extend_from_slice(path);
+    p
+}
+
+/// A name met by a pattern's last part.
+struct Hit {
+    pat: usize,
+    path: Vec<u8>,
+    /// The file type bits, `S_IFREG` and the like.
+    kind: libc::mode_t,
+    mode: u16,
+    mtime: u64,
+}
+
+/// A directory still to list: its path under the source, and the (pattern, part) pairs that are
+/// looking for a match in it.
+type Pending = (Vec<u8>, Vec<(usize, usize)>);
+
+/// The names that a pattern's last part took, and the directories walked into (their modes).
+type Walked = Vec<Hit>;
+
+/// Walks `root` as far as the patterns ask, all of them at once, one listing for each directory.
+fn walk(root: &fs::File, shown: &str, pats: &[(String, Vec<Part>)], skip: Option<&[u8]>, lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Walked, Vec<String>> {
+    let mut hits = Vec::new();
+    let mut problems = Vec::new();
+    let mut stack: Vec<Pending> = vec![(Vec::new(), (0..pats.len()).map(|p| (p, 0)).collect())];
+    while let Some((rel, active)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(vec![]);
+        }
+        // `**` may match no directory: the part after it is also tried here.
+        let mut act = active;
+        let mut i = 0;
+        while i < act.len() {
+            let (p, k) = act[i];
+            if pats[p].1[k] == Part::Deep && !act.contains(&(p, k + 1)) {
+                act.push((p, k + 1));
+            }
+            i += 1;
+        }
+        let fd = if rel.is_empty() { root.as_fd().try_clone_to_owned() } else { open_rel(root.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_DIRECTORY) };
+        let listed = fd.and_then(|fd| lister(fd.as_raw_fd()).map(|names| (fd, names)));
+        let (fd, names) = match listed {
+            Ok(x) => x,
+            Err(e) => {
+                problems.push(format!("{}: {e}", display(shown, Path::new(OsStr::from_bytes(&rel)))));
+                continue;
+            }
+        };
+        for name in names {
+            if name == b".git" {
+                continue;
+            }
+            let mut path = rel.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
+            if skip == Some(path.as_slice()) {
+                continue;
+            }
+            let st = match lstat_at(fd.as_raw_fd(), &name) {
+                Ok(st) => st,
+                Err(e) => {
+                    problems.push(format!("{}: {e}", display(shown, Path::new(OsStr::from_bytes(&path)))));
+                    continue;
+                }
+            };
+            let kind = st.st_mode & libc::S_IFMT;
+            let (mode, mtime) = ((st.st_mode & 0o777) as u16, st.st_mtime.max(0) as u64);
+            let mut child = Vec::new();
+            for &(p, k) in &act {
+                match &pats[p].1[k] {
+                    Part::Deep => {
+                        if kind == libc::S_IFDIR && name[0] != b'.' {
+                            child.push((p, k));
+                        }
+                    }
+                    Part::Glob(g) if (name[0] != b'.' || g.first() == Some(&b'.')) && glob(g, &name) => {
+                        if k + 1 == pats[p].1.len() {
+                            hits.push(Hit { pat: p, path: path.clone(), kind, mode, mtime });
+                        } else if kind == libc::S_IFDIR {
+                            child.push((p, k + 1));
+                        }
+                    }
+                    Part::Glob(_) => {}
+                }
+            }
+            if !child.is_empty() {
+                child.sort();
+                child.dedup();
+                stack.push((path, child));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(hits)
+    } else {
+        Err(problems)
+    }
+}
+
+/// Whether `name` fits `pat`, in which `*` is any run of bytes (none included).
+fn glob(pat: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while n < name.len() {
+        if p < pat.len() && pat[p] == b'*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if p < pat.len() && pat[p] == name[n] {
+            p += 1;
+            n += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_fits_a_part_with_stars() {
+        for (pat, name, want) in [
+            ("Cargo.toml", "Cargo.toml", true),
+            ("Cargo.toml", "Cargo.lock", false),
+            ("*", "anything", true),
+            ("*", ".hidden", true), // `glob` alone; the walk holds a leading dot apart
+            ("*.toml", "a.toml", true),
+            ("*.toml", "a.toml.bak", false),
+            ("a*c", "abbbc", true),
+            ("a*c", "ac", true),
+            ("a*c", "abbb", false),
+            ("a**c", "abc", true),
+            ("*a*b*", "xaxbx", true),
+            ("*a*b*", "xbxax", false),
+            ("a?", "ab", false),
+            ("a[b]", "ab", false),
+        ] {
+            assert_eq!(glob(pat.as_bytes(), name.as_bytes()), want, "{pat} against {name}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_refused_with_its_reason() {
+        for (pattern, said) in [
+            ("", "\"\" is empty"),
+            ("/etc/passwd", "starts with /"),
+            ("../x/Cargo.toml", "has a .. part"),
+            ("a/../b", "has a .. part"),
+            ("./Cargo.toml", "has a . part"),
+            ("a//b", "has an empty part"),
+            ("a/", "has an empty part"),
+            ("crates/**", "ends in **"),
+            ("**", "ends in **"),
+        ] {
+            let why = parts(pattern).unwrap_err();
+            assert!(why.contains(said), "{pattern:?}: {why}");
+            assert!(why.starts_with(&format!("{pattern:?}")), "it names the pattern: {why}");
+        }
+        assert_eq!(parts("crates/*/Cargo.toml").unwrap(), vec![Part::Glob(b"crates".to_vec()), Part::Glob(b"*".to_vec()), Part::Glob(b"Cargo.toml".to_vec())]);
+        assert_eq!(parts("**/Cargo.toml").unwrap(), vec![Part::Deep, Part::Glob(b"Cargo.toml".to_vec())]);
+        // `**` inside a part is two stars.
+        assert_eq!(parts("a**b").unwrap(), vec![Part::Glob(b"a**b".to_vec())]);
+    }
+
+    #[test]
+    fn the_value_is_a_list_of_one_or_more_patterns() {
+        let v = |s: &str| format!("include = {s}").parse::<toml::Table>().unwrap().remove("include").unwrap();
+        assert_eq!(patterns(&v("[\"Cargo.toml\"]")).unwrap(), ["Cargo.toml"]);
+        for bad in ["[]", "\"Cargo.toml\"", "[1]", "[\"a\", 2]"] {
+            assert!(patterns(&v(bad)).unwrap_err().starts_with("must be an array of one or more path patterns"), "{bad}");
+        }
+        assert!(patterns(&v("[\"ok\", \"/bad\"]")).unwrap_err().contains("starts with /"));
+    }
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::*;
+
+    /// `*` and `**` do not take a name that starts with `.`; a part that starts with `.` does.
+    #[test]
+    fn a_leading_dot_is_matched_only_by_a_part_that_starts_with_one() {
+        let s = scratch_src();
+        let taken = |pattern: &str| -> Vec<String> {
+            let pats = vec![(pattern.to_string(), parts(pattern).unwrap())];
+            let root = fs::File::open(&s).unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            let seen = flag.clone();
+            let hits = walk(&root, "S", &pats, None, &move |fd| list(fd, &seen), &flag).unwrap();
+            let mut v: Vec<String> = hits.iter().map(|h| String::from_utf8_lossy(&h.path).into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(taken("*/x"), ["a/x"]);
+        assert_eq!(taken("**/x"), ["a/x", "x"]);
+        assert_eq!(taken(".*/x"), [".cargo/x"]);
+        assert_eq!(taken(".cargo/x"), [".cargo/x"]);
+        assert_eq!(taken("*"), ["a", "x"]);
+        assert_eq!(taken(".*"), [".cargo", ".hidden"]);
+        assert_eq!(taken("**/.git/x"), Vec::<String>::new());
+    }
+
+    fn scratch_src() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("incl-dot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for f in ["x", "a/x", ".cargo/x", ".hidden", "a/.y/x", ".git/x"] {
+            let p = d.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "1").unwrap();
+        }
+        d
+    }
+}

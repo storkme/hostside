@@ -244,6 +244,8 @@ mod tests {
 
     fn recipe() -> Recipe {
         Recipe {
+            name: None,
+            include: Vec::new(),
             setup: "setup.sh".into(),
             profile: "deps-rust".into(),
             allow: Vec::new(),

@@ -102,6 +102,8 @@ The build's sandbox is kept, and the build exits 1 ([cli.md](cli.md),
 ## `recipe.toml`
 
 ```toml
+name        = "rust-web"      # optional: the environment's name when a command is not given one
+include     = ["Cargo.toml", "crates/*/Cargo.toml"]  # optional: files of the source directory, put under deps/
 from        = "rust-base"     # optional: an environment of yours to build on
 setup       = "setup.sh"      # required: run as root in /work
 profile     = "deps-rust"     # the build's network (or profiles = [...]), or allow, or both
@@ -137,6 +139,8 @@ environment*).
 | `allow` | array of one or more strings: host names | **one of the three is required** | `allow`, as written (*since HS-158*) |
 | `grant_set` | string: one of your grant sets | no grants | `grant_set`; absent, `"grants": []` |
 | `from` | string: one of your environments | a fresh image | `source.environment` |
+| `name` | string: an environment's name | none | not sent: `hostside up` builds under it |
+| `include` | array of one or more strings: path patterns | none | not sent: the files go into the upload, under `deps/` |
 | `vcpus` | integer, 1 or more | your client's, or `from`'s default | `vcpus` (clamped to your cap) |
 | `mem` | string: a size | your client's, or `from`'s default | `mem_mib` |
 | `disk` | string: a size | your client's, or `from`'s disk size | `disk_mib` |
@@ -188,6 +192,14 @@ environment*).
 - **`from`** is an environment's name (1 to 40 of `a-z`, `0-9` and `-`,
   starting with a letter or a digit), and not the name being built: an
   environment is not built on itself. *Built on another*, below.
+- **`name`** is the environment's name for a command that is not given
+  one: `hostside up` builds and starts from it. It follows the same rule as
+  the `NAME` of `hostside environment build NAME DIR` (1 to 40 of `a-z`,
+  `0-9` and `-`, starting with a letter or a digit), and is refused
+  otherwise. That command still takes its `NAME`, and where the two differ
+  `NAME` is the one used: the recipe's `name` is not read.
+- **`include`** puts files of the repository into the build directory
+  ([Files of the repository](#files-of-the-repository-include), below).
 - **Sizes** are as `--mem` and `--disk` take them ([cli.md](cli.md),
   *Output and exit status*): `512M`, `2G`, `1.5GiB`, and a bare number is
   MiB; a whole number of MiB, more than zero. Over your client's cap
@@ -281,7 +293,9 @@ wrong>`, and exit 2. Nothing is accepted and ignored:
 - a value of another type than its row says: `recipe.toml: mem: a size is a
   string, such as "1536M"`;
 - a size or a duration that does not parse, or is zero; `vcpus` below 1;
-- `from` off the name rule, or the name being built;
+- `from` off the name rule, or the name being built; `name` off the name rule;
+- `include` that is not an array of one or more strings, or has a pattern
+  that is refused (*Files of the repository*, below);
 - `setup` off its rule, not a regular-file entry of the walk, or not
   executable by its owner;
 - `grants` and `grant_set` together in `[sandbox]`;
@@ -353,6 +367,94 @@ bridge, so `curl`, `git` and `apt` reach what the build's profile allows.
   default: the build's sandbox, its environment and every sandbox made from
   it (`K-91`).
 
+## Files of the repository: `include`
+
+A build often needs a few files that live outside the recipe directory: the
+manifests and the lock file of the project it builds for. `include` lists them
+as path patterns, and they go into the build directory under `deps/`, as if
+you had copied them there before the build:
+
+```toml
+name    = "rust-web"
+setup   = "setup.sh"
+profile = "deps-rust"
+include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]
+```
+
+`setup.sh` then finds `/work/.recipe/deps/Cargo.toml`,
+`/work/.recipe/deps/crates/a/Cargo.toml` and the rest, each at its path from
+the source directory. The environment's digest is the one a recipe directory
+with those files copied into `deps/` has, so it changes when one of them does
+and not at any other commit.
+
+**The source directory** is where the patterns start. `hostside environment
+build NAME DIR --source SOURCE` names it. Without `--source` it is the top of
+the git checkout that holds `DIR` (`git -C DIR rev-parse --show-toplevel`),
+and `hostside up` always uses the checkout's top. A recipe with an `include`,
+no `--source` and no checkout is refused, naming the flag (`recipe.toml:
+include: env is not in a git checkout; give --source DIR`). `--source` with a
+recipe that has no `include` is refused too, since nothing would be read from
+it (`--source /src: recipe.toml has no include, so no file is read from
+there`). That refusal is for a `--source` a person wrote: the checkout that
+`hostside up` passes is implicit, and a recipe with no `include` says nothing of it.
+
+**A pattern** is a path relative to the source directory, its parts joined by
+`/`. In a part, `*` matches any run of characters (none included); a part that
+is exactly `**` matches any number of directories, none included
+(`**/Cargo.toml` is the top's `Cargo.toml` and every other). As in a shell,
+neither `*` nor `**` matches a name that starts with `.`: a part that itself
+starts with `.` does (`.cargo/config.toml`, `.*/x`). Nothing else is special: `?` and `[` are themselves. A pattern
+is refused, naming it, when it is empty, starts with `/`, has an empty part (a
+`//` or a `/` at its end), a `.` part or a `..` part, or ends in `**`.
+
+**What is matched.** Files as they are on disk under the source, tracked or
+not, ignored or not: hostside does not read git's index or its ignore files. A
+caller that wants exactly a commit's files gives `--source` a directory that
+holds that commit's tree. The recipe directory is read the same way, as it is on disk: a build reads
+what is on disk, while `hostside up` pushes the commit. A recipe directory that lies inside the source is
+never matched: nothing under it is taken, since its files are entries of the
+build directory at their own paths already.
+
+**Resolving without building.** `hostside environment build NAME DIR [--source
+SOURCE] --dry-run` reads the recipe, resolves `include` and makes the digest,
+prints the digest and then one line for each included file (`deps/<path>`), and
+exits 0 without asking the broker anything, so it works with no broker running.
+`--json` prints `{"recipe": "<64 hex>", "included": ["deps/...", ...]}`
+(`included` is `[]` with no include). It makes every refusal a build makes
+before it talks to the broker, with the same message and exit status, and is
+refused with `--if-changed` or `--wait`, which it would ignore.
+
+**What is walked.** The source's own path is resolved once, to its real path
+(a checkout is often reached through a link); no link inside it is followed.
+The source directory is walked only as far as the patterns ask: a pattern with
+no `**` never goes where it cannot match. Never into a directory named `.git`,
+and never through a symlink. When the recipe directory is the source itself,
+everything is under it, so every pattern matches no file and is refused. Each pattern must match a
+regular file: one that matches nothing is refused (`recipe.toml: include:
+"vendor/*/Cargo.toml" matches no file in /src`), and so is a match that is a
+directory, a symlink or any other kind of entry (`recipe.toml: include:
+"crates/*" matches /src/crates/a, which is a directory, not a regular file`).
+A file two patterns match is taken once.
+
+**What is made.** Each file is an entry of the build directory at `deps/<its
+path from the source>`, with its bytes read once, the digest and the upload
+made from that read, as any file of the directory is ([The
+directory](#the-directory)). Modes are git's two, whatever the source has, so
+that the digest is the same from a checkout, from a `git archive` extract and
+under any umask: every file is `0644`, or `0755` when its owner's execute bit
+is set, and `deps` itself and each directory on the way to a file is `0755`.
+The recipe directory is not written to, and one that has an entry `deps` of
+its own is refused with `include` (`rust-web/deps: the recipe directory has its
+own deps; with include, deps/ is where the included files go`). A file that
+changed while it was read is refused as any is (`changed while it was read;
+build again`), and so is a `recipe.toml` that changed between the two times
+hostside reads it (it reads it once for its `include`, and once for its
+digest).
+
+A build says `4 files of the source directory under deps/ (include)` on stderr;
+the files themselves are listed by `--dry-run`, above. A build's `--json` is the
+broker's environment as before and has no key of this feature's.
+
 ## Built on another
 
 With `from`, the build's sandbox is a copy of that environment's disk (a
@@ -374,8 +476,9 @@ The environment's `recipe` is the SHA-256 of the directory, as 64 lowercase
 hex. Two directories that differ in a path, a type, a mode, a file's bytes
 or a symlink's target never give the same input.
 
-**The entries** are the directory's entries (*The directory*, above), not
-the directory itself: each regular file, directory and symlink, hidden ones
+**The entries** are the directory's entries (*The directory*, above), with
+the files of an `include` as the entries `deps` and `deps/...` they would be
+if copied there (*Files of the repository*), not the directory itself: each regular file, directory and symlink, hidden ones
 included, a symlink as a link (never followed, dangling or not), and each
 path of a hard link as a file of its own. A path is relative to the
 directory, its parts joined by `/`, with no `./` before it and no `/` after
@@ -459,7 +562,8 @@ holds two:
 from it builds and tests this workspace with no network.
 
 - Its directory is built with the repository's `Cargo.toml` and `Cargo.lock`
-  files under `deps/` in it, at the paths they have in the repository, and
+  files under `deps/` in it (what an `include` of those files does without the
+  copy: `include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]`), at the paths they have in the repository, and
   none of its sources (`recipe.toml` says how; the build is run on a copy of
   `.hostside/env` with `deps/` added, not on `.hostside/env` in place: its
   `setup.sh` stops at once, saying `deps/Cargo.lock` is not there). So its

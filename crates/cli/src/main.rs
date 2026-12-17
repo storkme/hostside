@@ -678,19 +678,37 @@ impl hostside_client::build::Progress for Say {
 
 /// `environment build NAME DIR`: the library's build, with a signal's count for its two futures:
 /// Ctrl-C, SIGTERM and SIGHUP stop it once; a second ends it at once, left as it is.
-async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, json_out: bool) -> i32 {
+async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool) -> i32 {
+    match build_environment(g, name, dir, if_changed, wait_ms, source, json_out).await {
+        Ok(done) => {
+            if json_out {
+                // The environment as the broker sent it.
+                raw(done.raw());
+            } else {
+                out(&format!("{}\n", done.line()));
+            }
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+/// The build itself: what a failure prints (its lines, and with `--json` its object) is printed,
+/// and the exit status is the `Err`. The success is the caller's to print.
+async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool) -> Result<hostside_client::build::Done, i32> {
     use hostside_client::build::{self, Failed, Outcome, Step};
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
     let mut second_rx = tx.subscribe();
-    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+    // Scoped to the build: when it has returned, a signal is the caller's (`up` has more steps).
+    let listener = match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
         (Ok(mut int), Ok(mut term), Ok(mut hup)) => {
             tokio::spawn(async move {
                 loop {
                     tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
                     tx.send_modify(|n| *n += 1);
                 }
-            });
+            })
         }
         _ => {
             eprintln!("hostside: signals: cannot be listened to");
@@ -701,10 +719,10 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
                 f.lines = vec!["signals: cannot be listened to".into()];
                 raw(f.to_json().to_string().as_bytes());
             }
-            return 1;
+            return Err(1);
         }
-    }
-    let req = build::Request { name, dir, if_changed, wait_ms };
+    };
+    let req = build::Request { name, dir, if_changed, wait_ms, source };
     let mut say = Say;
     let stop = async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
@@ -712,16 +730,10 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
     let again = async move {
         let _ = second_rx.wait_for(|n| *n >= 2).await;
     };
-    match build::build(|| socket(g).map(Client::new), &req, &mut say, stop, again).await {
-        Ok(done) => {
-            if json_out {
-                // The environment as the broker sent it.
-                raw(done.raw());
-            } else {
-                out(&format!("{}\n", done.line()));
-            }
-            0
-        }
+    let result = build::build(|| socket(g).map(Client::new), &req, &mut say, stop, again).await;
+    listener.abort();
+    match result {
+        Ok(done) => Ok(done),
         Err(f) => {
             for l in &f.stderr {
                 eprintln!("hostside: {l}");
@@ -729,7 +741,7 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
             if json_out {
                 raw(f.to_json().to_string().as_bytes());
             }
-            f.exit() as i32
+            Err(f.exit() as i32)
         }
     }
 }
@@ -743,14 +755,14 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error>
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
     let mut second_rx = tx.subscribe();
-    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+    let listener = match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
         (Ok(mut int), Ok(mut term), Ok(mut hup)) => {
             tokio::spawn(async move {
                 loop {
                     tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
                     tx.send_modify(|n| *n += 1);
                 }
-            });
+            })
         }
         _ => {
             eprintln!("hostside: signals: cannot be listened to");
@@ -760,7 +772,7 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error>
             }
             return Ok(EXIT_REFUSED);
         }
-    }
+    };
     let req = Request { name: &p.name, dir: &p.dir, refspec: p.refspec.as_deref(), history: p.history, force: p.force };
     let c = Client::new(&socket(g).map_err(Error::other)?);
     // Pinned: the push polls them by `&mut` between its steps.
@@ -770,7 +782,10 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error>
     let again = Box::pin(async move {
         let _ = second_rx.wait_for(|n| *n >= 2).await;
     });
-    push::run(&c, &req, json_out, stop, again).await
+    // Scoped to the push: `up` has steps after it, and a signal there is `up`'s.
+    let r = push::run(&c, &req, json_out, stop, again).await;
+    listener.abort();
+    r
 }
 
 /// `git fetch`: the library's fetch, with a signal's count for its two futures, as the push's.
@@ -811,8 +826,14 @@ async fn git_fetch(g: &Global, f: &GitFetch, json_out: bool) -> Result<i32, Erro
 
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     // The build looks for the socket itself, after its recipe is read (docs/cli.md, step 2).
-    if let Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms } = &cmd {
-        return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, g.json).await);
+    if let Cmd::EnvironmentBuild { name, dir, source, dry_run: true, .. } = &cmd {
+        return Ok(dry_run(name, dir, source.as_deref(), g.json));
+    }
+    if let Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms, source, .. } = &cmd {
+        return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, source.as_deref().map(hostside_client::recipe::Source::Given), g.json).await);
+    }
+    if let Cmd::Up { wait_ms, task, keep, no_keep } = &cmd {
+        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep).await;
     }
     // The fetch and the push: their own exit statuses, with a signal's count.
     if let Cmd::GitFetch(f) = &cmd {
@@ -854,61 +875,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
         Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
-            let mut n = n;
-            let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
-                if let Some(Source::Environment(name)) = &n.source {
-                    let (env, _) = c.json(Method::GET, &env_path(name), None).await?;
-                    let sandbox = env.get("sandbox").and_then(Value::as_object);
-                    (
-                        sandbox.is_some_and(|s| s.contains_key("persistent") || s.contains_key("snapshot_expiry_ms")),
-                        sandbox.is_some_and(|s| s.get("persistent").and_then(Value::as_bool) == Some(true) || s.contains_key("snapshot_expiry_ms")),
-                    )
-                } else { (false, false) }
-            } else { (true, true) };
-            let mut default_not_allowed = false;
-            let mut env_throwaway = !n.env.is_empty() && n.keep.is_none() && !n.no_keep && !env_default_keeps;
-            if n.keep.is_none() && !n.no_keep && !env_has_keep_default {
-                if !n.env.is_empty() {
-                    n.no_keep = true;
-                    env_throwaway = true;
-                } else {
-                    let (status, _) = c.json(Method::GET, "/v1/status", None).await?;
-                    if status.pointer("/caps/persistent_allowed").and_then(Value::as_bool) == Some(true) {
-                        n.keep = Some(86_400_000);
-                    } else {
-                        n.no_keep = true;
-                        default_not_allowed = true;
-                    }
-                }
-            }
-            let body = create_body(&n);
-            let (v, bytes) = match wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await {
-                Ok(answer) => answer,
-                Err(e) => return Err(e),
-            };
-            if json_out {
-                raw(&bytes);
-            } else {
-                let name = v.get("name").and_then(Value::as_str).unwrap_or("");
-                out(&format!("{name}\n"));
-                let kept = v.get("persistent").and_then(Value::as_bool).unwrap_or(false);
-                let keep_line = if kept {
-                    match v.get("snapshot_expiry_ms").and_then(Value::as_u64) {
-                        Some(0) | None => "kept; workspace has no expiry after it stops".to_string(),
-                        Some(ms) => format!("kept; workspace expires {} after it stops", units::fmt_ms(ms)),
-                    }
-                } else { "not kept; deleted when it stops (an idle stop can come before the session ends)".into() };
-                let end_line = v.get("expires_at").and_then(Value::as_str)
-                    .map(|t| format!("session ends {}", units::when(t)))
-                    .unwrap_or_else(|| "session end is not in the broker's answer".into());
-                if default_not_allowed {
-                    eprintln!("this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
-                } else if env_throwaway {
-                    eprintln!("not kept (--env is refused on kept sandboxes): deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
-                } else {
-                    eprintln!("{keep_line}\n{end_line}");
-                }
-            }
+            new_sandbox(&c, n, json_out, true).await?;
             Ok(0)
         }
         Cmd::Protect { name } => {
@@ -944,7 +911,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         }
         Cmd::EnvironmentLs => show!(Method::GET, "/v1/environments", None, show::environments),
         Cmd::EnvironmentShow { name } => show!(Method::GET, env_path(&name), None, show::environment),
-        Cmd::EnvironmentBuild { .. } | Cmd::GitPush(_) | Cmd::GitFetch(_) => unreachable!("run's first lines take them"),
+        Cmd::EnvironmentBuild { .. } | Cmd::Up { .. } | Cmd::GitPush(_) | Cmd::GitFetch(_) => unreachable!("run's first lines take them"),
         Cmd::EnvironmentRm { name } => {
             c.call(Method::DELETE, &env_path(&name), None).await?;
             Ok(0)
@@ -1139,6 +1106,256 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     }
 }
 
+/// `new`: the create, and what is said of it. Returns the sandbox's name. With `name_on_stdout`
+/// (`new`) the name is printed on stdout; without it (`up`, which prints it last) one line on
+/// stderr says the sandbox was made, and the name is the caller's to print.
+async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool) -> Result<String, Error> {
+    let mut n = n;
+    let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
+        if let Some(Source::Environment(name)) = &n.source {
+            let (env, _) = c.json(Method::GET, &env_path(name), None).await?;
+            let sandbox = env.get("sandbox").and_then(Value::as_object);
+            (
+                sandbox.is_some_and(|s| s.contains_key("persistent") || s.contains_key("snapshot_expiry_ms")),
+                sandbox.is_some_and(|s| s.get("persistent").and_then(Value::as_bool) == Some(true) || s.contains_key("snapshot_expiry_ms")),
+            )
+        } else { (false, false) }
+    } else { (true, true) };
+    let mut default_not_allowed = false;
+    let mut env_throwaway = !n.env.is_empty() && n.keep.is_none() && !n.no_keep && !env_default_keeps;
+    if n.keep.is_none() && !n.no_keep && !env_has_keep_default {
+        if !n.env.is_empty() {
+            n.no_keep = true;
+            env_throwaway = true;
+        } else {
+            let (status, _) = c.json(Method::GET, "/v1/status", None).await?;
+            if status.pointer("/caps/persistent_allowed").and_then(Value::as_bool) == Some(true) {
+                n.keep = Some(86_400_000);
+            } else {
+                n.no_keep = true;
+                default_not_allowed = true;
+            }
+        }
+    }
+    let body = create_body(&n);
+    let (v, bytes) = match wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await {
+        Ok(answer) => answer,
+        Err(e) => return Err(e),
+    };
+    if json_out {
+        raw(&bytes);
+    } else {
+        let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+        if name_on_stdout {
+            out(&format!("{name}\n"));
+        } else {
+            eprintln!("hostside: sandbox {name} made");
+        }
+        let kept = v.get("persistent").and_then(Value::as_bool).unwrap_or(false);
+        let keep_line = if kept {
+            match v.get("snapshot_expiry_ms").and_then(Value::as_u64) {
+                Some(0) | None => "kept; workspace has no expiry after it stops".to_string(),
+                Some(ms) => format!("kept; workspace expires {} after it stops", units::fmt_ms(ms)),
+            }
+        } else { "not kept; deleted when it stops (an idle stop can come before the session ends)".into() };
+        let end_line = v.get("expires_at").and_then(Value::as_str)
+            .map(|t| format!("session ends {}", units::when(t)))
+            .unwrap_or_else(|| "session end is not in the broker's answer".into());
+        if default_not_allowed {
+            eprintln!("this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
+        } else if env_throwaway {
+            eprintln!("not kept (--env is refused on kept sandboxes): deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
+        } else {
+            eprintln!("{keep_line}\n{end_line}");
+        }
+    }
+    Ok(v.get("name").and_then(Value::as_str).unwrap_or("").to_string())
+}
+
+/// `environment build --dry-run`: the recipe read and its `include` resolved, as a build does
+/// before it asks the broker anything; the digest and the files are printed, nothing is sent.
+fn dry_run(name: &str, dir: &std::path::Path, source: Option<&std::path::Path>, json_out: bool) -> i32 {
+    use hostside_client::{build::{Failed, Outcome, Step}, recipe};
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    match recipe::read_cancellable(dir, name, source.map(recipe::Source::Given), &cancel) {
+        Some(Ok((_, packed))) => {
+            let digest = recipe::hex(&packed.digest);
+            if json_out {
+                raw(json!({"recipe": digest, "included": packed.included}).to_string().as_bytes());
+            } else {
+                out(&format!("{digest}\n"));
+                for f in &packed.included {
+                    out(&format!("{f}\n"));
+                }
+            }
+            0
+        }
+        r => {
+            let lines = r.and_then(Result::err).unwrap_or_default();
+            for l in &lines {
+                eprintln!("hostside: {l}");
+            }
+            if json_out {
+                let mut f = Failed::start();
+                f.outcome = Outcome::Recipe;
+                f.step = Step::Recipe;
+                f.lines = lines;
+                raw(f.to_json().to_string().as_bytes());
+            }
+            Outcome::Recipe.exit() as i32
+        }
+    }
+}
+
+/// Resolves at the first Ctrl-C, SIGTERM or SIGHUP; never when they cannot be listened to.
+async fn any_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        (Ok(mut a), Ok(mut b), Ok(mut c)) => tokio::select! { _ = a.recv() => {}, _ = b.recv() => {}, _ = c.recv() => {} },
+        _ => std::future::pending().await,
+    }
+}
+
+/// A git command in `top`, its stdout trimmed of the final newline; `None` when it failed.
+fn git_in(top: &std::path::Path, args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(top)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
+}
+
+/// A branch's name as a task: lowercase, each run of anything but a-z and 0-9 one hyphen, no
+/// hyphen at either end, cut at 64. `None` when nothing is left.
+fn task_of_branch(branch: &str) -> Option<String> {
+    let mut t = String::new();
+    for c in branch.chars() {
+        if c.is_ascii_alphanumeric() {
+            t.push(c.to_ascii_lowercase());
+        } else if !t.ends_with('-') {
+            t.push('-');
+        }
+    }
+    t.truncate(64);
+    let t = t.trim_matches('-');
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// What `up` says when `n` paths of the checkout differ from the commit it pushed (the build,
+/// which ran before, read the recipe and the included files as they are on disk).
+fn not_sent_line(n: usize) -> String {
+    if n == 1 {
+        "1 path differs from the commit; the sandbox has the commit, without it".into()
+    } else {
+        format!("{n} paths differ from the commit; the sandbox has the commit, without them")
+    }
+}
+
+/// `up`: from a git checkout, build its environment, make a sandbox from it and push the
+/// commit in. Each step is the command of that name, by the same code; see `--help`.
+async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool) -> Result<i32, Error> {
+    use hostside_client::recipe;
+    // 1. The checkout, and its recipe.
+    let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
+    let top = match recipe::checkout_top(&here) {
+        Ok(t) => t,
+        Err(why) => {
+            let why = match why.strip_suffix("is not in a git checkout") {
+                Some(head) => format!("{head}is not in a git checkout; hostside up is run inside one"),
+                None => why,
+            };
+            eprintln!("hostside: {why}");
+            return Ok(2);
+        }
+    };
+    let env_dir = top.join(".hostside").join("env");
+    if !env_dir.join("recipe.toml").is_file() {
+        eprintln!("hostside: no .hostside/env/recipe.toml in {}; docs/recipes.md says how to write one", top.display());
+        return Ok(2);
+    }
+    // 2. The environment's name.
+    let name = match recipe::declared_name(&env_dir) {
+        Ok(Some(n)) => n,
+        Ok(None) => {
+            let dir = top.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if recipe::is_environment_name(&dir) {
+                dir
+            } else {
+                eprintln!("hostside: the checkout's directory name {dir:?} is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = \"...\" to .hostside/env/recipe.toml");
+                return Ok(2);
+            }
+        }
+        Err(line) => {
+            eprintln!("hostside: {line}");
+            return Ok(2);
+        }
+    };
+    let branch = git_in(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty());
+    // 3. The environment.
+    match build_environment(g, &name, &env_dir, true, wait_ms, Some(recipe::Source::Implicit(&top)), false).await {
+        Ok(done) => eprintln!("hostside: environment {}", done.line()),
+        Err(code) => return Ok(code),
+    }
+    // 4. The sandbox.
+    let c = Client::new(&socket(g).map_err(Error::other)?);
+    let n = New {
+        task: task.map(String::from).or_else(|| branch.as_deref().and_then(task_of_branch)),
+        wait_ms,
+        keep,
+        no_keep,
+        source: Some(Source::Environment(name.clone())),
+        ..New::default()
+    };
+    // A signal during the create ends `up` with 130, and says the sandbox may have been made;
+    // nothing is deleted. (The build's own listener is gone, so the signal is ours here.)
+    let boxn = tokio::select! {
+        r = new_sandbox(&c, n, false, false) => r?,
+        _ = any_signal() => {
+            eprintln!("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted");
+            return Ok(EXIT_INTERRUPTED);
+        }
+    };
+    // 5. The commit.
+    let refspec = format!("HEAD:{}", branch.as_deref().unwrap_or("main"));
+    let push = GitPush { name: boxn.clone(), dir: top.clone(), refspec: Some(refspec), history: None, force: false };
+    let code = match git_push(g, &push, false).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("hostside: {e}");
+            EXIT_REFUSED
+        }
+    };
+    if code != 0 {
+        eprintln!("hostside: the push did not end well; {boxn} was made and is left as it is (hostside show {boxn}; hostside rm {boxn} deletes it)");
+        return Ok(code);
+    }
+    // 7. What the push did not send. A signal here ends `up` too: the sandbox exists.
+    let status = {
+        let top = top.clone();
+        tokio::task::spawn_blocking(move || git_in(&top, &["status", "--porcelain"]))
+    };
+    let status = tokio::select! {
+        r = status => r.ok().flatten(),
+        _ = any_signal() => {
+            eprintln!("hostside: interrupted; {boxn} was made and is left as it is (hostside show {boxn}); nothing was deleted");
+            return Ok(EXIT_INTERRUPTED);
+        }
+    };
+    let differ = status.map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count());
+    if differ > 0 {
+        eprintln!("hostside: {}", not_sent_line(differ));
+    }
+    // 6. The name.
+    out(&format!("{boxn}\n"));
+    eprintln!("hostside: {boxn} is up; hostside shell {boxn}");
+    Ok(0)
+}
+
 /// The commands whose own failures are 255, since their success is the
 /// command's own status.
 fn streams(cmd: &Cmd) -> bool {
@@ -1214,7 +1431,7 @@ fn main() {
         }
     };
     // The cap hint names `new`'s own flag, so only `new` prints it.
-    let is_new = matches!(cmd, Cmd::New(_));
+    let is_new = matches!(cmd, Cmd::New(_) | Cmd::Up { .. });
     let code = match rt.block_on(run(&g, cmd)) {
         Ok(code) => code,
         Err(e) => {
@@ -1506,5 +1723,30 @@ mod tests {
         let e = pick_socket(Some("al"), |_| false).unwrap_err();
         assert!(e.contains("/run/hostside/al/api.sock") && e.contains("/run/sandbox-broker/al/api.sock"), "{e}");
         assert!(pick_socket(None, |_| true).is_err());
+    }
+
+    #[test]
+    fn a_branch_name_becomes_a_task() {
+        for (branch, task) in [
+            ("main", Some("main")),
+            ("feature/Add-Login", Some("feature-add-login")),
+            ("fix_the__thing", Some("fix-the-thing")),
+            ("-x-", Some("x")),
+            ("v1.2.3", Some("v1-2-3")),
+            ("\u{e9}t\u{e9}", Some("t")),
+            ("///", None),
+            ("", None),
+        ] {
+            assert_eq!(task_of_branch(branch).as_deref(), task, "{branch:?}");
+        }
+        let long = format!("{}/{}", "a".repeat(40), "b".repeat(40));
+        let t = task_of_branch(&long).unwrap();
+        assert_eq!(t.len(), 64);
+        assert!(args::command().find_subcommand("up").is_some());
+        assert_eq!(not_sent_line(1), "1 path differs from the commit; the sandbox has the commit, without it");
+        assert_eq!(not_sent_line(3), "3 paths differ from the commit; the sandbox has the commit, without them");
+        // Whatever it makes is a task the broker takes.
+        let cut = task_of_branch(&format!("{}/x", "a".repeat(63))).unwrap();
+        assert_eq!(cut, "a".repeat(63), "a hyphen the cut leaves at the end is dropped");
     }
 }

@@ -3,6 +3,9 @@
 //! broker; the one I/O is the directory's read, which makes every file's bytes once, so that the
 //! digest and the upload come from the same read.
 
+mod include;
+pub use include::{checkout_top, Source};
+
 use crate::units::{parse_duration_ms, parse_mib};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -82,6 +85,10 @@ impl From<String> for Profiles {
 /// The build's own keys of `recipe.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recipe {
+    /// `name`: the environment's name when a command is not given one.
+    pub name: Option<String>,
+    /// `include`: path patterns of files of the source directory, as written.
+    pub include: Vec<String>,
     pub setup: String,
     /// The build's profiles; empty when the recipe states `allow` alone.
     pub profile: Profiles,
@@ -145,6 +152,8 @@ pub struct Packed {
     pub digest: [u8; 32],
     pub tar_gz: Vec<u8>,
     pub entries: Vec<Entry>,
+    /// The files `include` put under `deps/`, as `deps/<path>`, in the digest's order.
+    pub included: Vec<String>,
 }
 
 /// Reads the recipe in `dir` for the environment `name`: every problem of the directory and of
@@ -158,9 +167,9 @@ pub fn read(dir: &Path, name: &str) -> Result<(Recipe, Packed), Vec<String>> {
 /// [`read`] that stops when `cancel` is set: the flag is looked at at every entry of the walk
 /// and at every piece of a file (8 KiB at most), so a read of a huge file ends within one
 /// piece's time. `None` when it was cancelled, whatever it had found.
-pub fn read_cancellable(dir: &Path, name: &str, cancel: &Arc<AtomicBool>) -> Option<Result<(Recipe, Packed), Vec<String>>> {
+pub fn read_cancellable(dir: &Path, name: &str, source: Option<Source<'_>>, cancel: &Arc<AtomicBool>) -> Option<Result<(Recipe, Packed), Vec<String>>> {
     let flag = cancel.clone();
-    let r = read_listing_with(dir, name, &|_| {}, &move |fd| list(fd, &flag), cancel);
+    let r = read_listing_from(dir, name, source, &|_| {}, &move |fd| list(fd, &flag), cancel);
     (!cancel.load(Ordering::Relaxed)).then_some(r)
 }
 
@@ -174,8 +183,14 @@ pub fn read_with(dir: &Path, name: &str, between: &dyn Fn(&Path)) -> Result<(Rec
 
 /// [`read_with`], with the directory listing a seam: a test makes one fail.
 fn read_listing_with(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
+    read_listing_from(dir, name, None, between, lister, cancel)
+}
+
+/// [`read_listing_with`], with the source directory `--source` gave (`None`: the checkout that
+/// holds `dir`, when the recipe has an `include`).
+fn read_listing_from(dir: &Path, name: &str, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
     // Every line is one physical line: control characters are escaped, and a backslash doubled.
-    read_lines(dir, name, between, lister, cancel).map_err(|lines| lines.iter().map(|l| escape(l)).collect())
+    read_lines(dir, name, source, between, lister, cancel).map_err(|lines| lines.iter().map(|l| escape(l)).collect())
 }
 
 /// `s` with each control character (below 0x20, and 0x7f) as `\n`, `\r`, `\t` or `\xNN`, and
@@ -195,13 +210,23 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-fn read_lines(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
-    let mut t = tree(dir, between, lister, cancel)?;
+fn read_lines(dir: &Path, name: &str, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
+    let mut t = tree(dir, source, between, lister, cancel)?;
     let toml_node = t.nodes.iter().find(|e| e.path == b"recipe.toml");
     let recipe = match toml_node {
         Some(e) if e.kind == b'f' => match t.toml.take().map(String::from_utf8) {
             Some(Ok(text)) => match parse(&text, name, &t.nodes, &t.unread) {
-                Ok(r) => Some(r),
+                Ok(r) => {
+                    // The `include` that was acted on came from a first look at recipe.toml; the
+                    // one that is hashed and uploaded is this one. They are the same file unless
+                    // it changed between the two reads.
+                    if r.include != t.peeked {
+                        t.problems.push("recipe.toml: changed while it was read; build again".into());
+                        None
+                    } else {
+                        Some(r)
+                    }
+                }
                 Err(mut p) => {
                     t.problems.append(&mut p);
                     None
@@ -221,7 +246,10 @@ fn read_lines(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &Lister, 
     };
     match (recipe, t.problems.is_empty()) {
         (Some(r), true) => match t.sink.finish(t.nodes) {
-            Ok(p) => Ok((r, p)),
+            Ok(mut p) => {
+                p.included = t.included;
+                Ok((r, p))
+            }
             Err(e) => Err(vec![e]),
         },
         _ => Err(t.problems),
@@ -236,11 +264,15 @@ struct Tree {
     toml: Option<Vec<u8>>,
     problems: Vec<String>,
     unread: Vec<Vec<u8>>,
+    /// The `include` patterns of the first look at `recipe.toml`, as written.
+    peeked: Vec<String>,
+    /// The files put under `deps/`, as `deps/<path>` in the digest's order.
+    included: Vec<String>,
 }
 
 type Lister = dyn Fn(RawFd) -> std::io::Result<Vec<Vec<u8>>>;
 
-fn tree(dir: &Path, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Tree, Vec<String>> {
+fn tree(dir: &Path, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Tree, Vec<String>> {
     let mut shown = dir.display().to_string();
     while shown.len() > 1 && shown.ends_with('/') {
         shown.pop();
@@ -267,6 +299,23 @@ fn tree(dir: &Path, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<Atomi
         return Err(found.into_iter().map(|(_, l)| l).collect());
     }
     nodes.sort_by(|a, b| a.path.cmp(&b.path));
+    // The files `include` names, from the source directory, as entries under `deps/`.
+    let first_look = include::peek(&root);
+    let inc = include::phase(dir, &shown, source, &first_look, &nodes, lister, cancel);
+    let peeked = first_look.patterns;
+    let (mut included, mut inc_src) = (Vec::new(), std::collections::HashMap::new());
+    let mut source_root = None;
+    match inc {
+        Ok(Some(f)) => {
+            nodes.extend(f.entries);
+            nodes.sort_by(|a, b| a.path.cmp(&b.path));
+            included = f.files;
+            inc_src = f.src;
+            source_root = Some((f.root, f.shown));
+        }
+        Ok(None) => {}
+        Err(lines) => found.extend(lines.into_iter().map(|l| (usize::MAX - 1, l))),
+    }
     let mut sink = Sink::new().map_err(|e| vec![e])?;
     sink.cancel = cancel.clone();
     let mut toml: Option<Vec<u8>> = None;
@@ -275,13 +324,27 @@ fn tree(dir: &Path, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<Atomi
         if cancel.load(Ordering::Relaxed) {
             return Err(vec![]);
         }
-        let at = display(&shown, Path::new(OsStr::from_bytes(&n.path)));
+        let from_source = inc_src.get(&n.path).cloned();
+        let at = match (&from_source, &source_root) {
+            (Some(src), Some((_, sshown))) => display(sshown, Path::new(OsStr::from_bytes(src))),
+            _ => display(&shown, Path::new(OsStr::from_bytes(&n.path))),
+        };
         let seq = seqs.get(&n.path).copied().unwrap_or(usize::MAX);
         match n.kind {
             b'f' => {
-                between(&dir.join(OsStr::from_bytes(&n.path)));
                 let keep = (n.path == b"recipe.toml").then_some(&mut toml);
-                if let Err(why) = sink.file(&root, n, keep) {
+                let res = match (&from_source, &source_root) {
+                    (Some(src), Some((sroot, sshown))) => {
+                        between(&Path::new(sshown).join(OsStr::from_bytes(src)));
+                        sink.file_at(sroot, src, n, keep, true)
+                    }
+                    _ => {
+                        between(&dir.join(OsStr::from_bytes(&n.path)));
+                        let open = n.path.clone();
+                        sink.file_at(&root, &open, n, keep, false)
+                    }
+                };
+                if let Err(why) = res {
                     found.push((seq, format!("{at}: {why}")));
                     unread.push(n.path.clone());
                 }
@@ -295,7 +358,7 @@ fn tree(dir: &Path, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<Atomi
     }
     found.sort_by_key(|(seq, _)| *seq);
     let problems = found.into_iter().map(|(_, l)| l).collect();
-    Ok(Tree { shown, nodes, sink, toml, problems, unread })
+    Ok(Tree { shown, nodes, sink, toml, problems, unread, peeked, included })
 }
 
 /// Where a recipe.toml too big to be one stops being read into memory.
@@ -537,20 +600,48 @@ fn leads_out(target: &Path, start: usize) -> bool {
 // --- recipe.toml ---
 
 const NOT_A_KEY: &str = "not a key of a recipe";
+const NOT_A_NAME: &str = "not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)";
+
+/// The line for a recipe.toml the parser refused: its line and column, then its message.
+fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    let at = e.span().map(|s| {
+        let before = &text[..s.start.min(text.len())];
+        format!("line {}, column {}: ", before.matches('\n').count() + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1)
+    });
+    format!("recipe.toml: {}{}", at.unwrap_or_default(), e.message())
+}
+
+/// The `name` the recipe in `dir` states, for a command that was not given one (`hostside up`):
+/// `None` when it states none. Only the file's text and this key are looked at; the build reads
+/// the whole directory and judges the rest. The line (without `hostside: `) when it cannot say.
+pub fn declared_name(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("recipe.toml");
+    let shown = path.display();
+    let file = fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(TOML_MAX as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{shown}: {e}"))?;
+    if bytes.len() > TOML_MAX {
+        return Err(format!("{shown}: too big for a recipe.toml (over {})", crate::units::fmt_bytes(TOML_MAX as u64)));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "recipe.toml: not UTF-8 text".to_string())?;
+    let table: toml::Table = text.parse().map_err(|e| toml_error(&text, &e))?;
+    match table.get("name") {
+        None => Ok(None),
+        Some(toml::Value::String(n)) if is_environment_name(n) => Ok(Some(n.clone())),
+        Some(toml::Value::String(_)) => Err(format!("recipe.toml: name: {NOT_A_NAME}")),
+        Some(_) => Err("recipe.toml: name: a string, an environment's name, such as \"rust-web\"".to_string()),
+    }
+}
 
 fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Result<Recipe, Vec<String>> {
     let table: toml::Table = match text.parse() {
         Ok(t) => t,
-        Err(e) => {
-            let at = e.span().map(|s| {
-                let before = &text[..s.start.min(text.len())];
-                format!("line {}, column {}: ", before.matches('\n').count() + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1)
-            });
-            return Err(vec![format!("recipe.toml: {}{}", at.unwrap_or_default(), e.message())]);
-        }
+        Err(e) => return Err(vec![toml_error(text, &e)]),
     };
     let mut p = Problems::default();
     let mut r = Recipe {
+        name: None,
+        include: Vec::new(),
         setup: String::new(),
         profile: Profiles::default(),
         allow: Vec::new(),
@@ -575,6 +666,19 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
             "profile" => profile = p.string(k, v, "a profile of yours, such as \"deps-rust\""),
             "grant_set" => r.grant_set = p.string(k, v, "a grant set of yours, such as \"read\""),
             "from" => r.from = p.string(k, v, "an environment of yours, such as \"rust-base\""),
+            "name" => {
+                if let Some(n) = p.string(k, v, "an environment's name, such as \"rust-web\"") {
+                    if is_environment_name(&n) {
+                        r.name = Some(n);
+                    } else {
+                        p.add(k, NOT_A_NAME);
+                    }
+                }
+            }
+            "include" => match include::patterns(v) {
+                Ok(list) => r.include = list,
+                Err(why) => p.add(k, &why),
+            },
             "vcpus" => r.vcpus = p.vcpus(k, v),
             "mem" => r.mem = p.size(k, v),
             "disk" => r.disk = p.size(k, v),
@@ -616,7 +720,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
     }
     if let Some(from) = &r.from {
         if !is_environment_name(from) {
-            p.add("from", "not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)");
+            p.add("from", NOT_A_NAME);
         } else if from == name {
             p.add("from", "an environment is not built on itself");
         }
@@ -926,10 +1030,11 @@ impl Sink {
         Ok(tee.over)
     }
 
-    /// A file of the walk, opened under `root` without following a link, and taken whole.
-    fn file(&mut self, root: &fs::File, e: &mut Entry, keep: Option<&mut Option<Vec<u8>>>) -> Result<(), String> {
+    /// A file of the walk, opened under `root` without following a link, and taken whole. `open`
+    /// is its path under `root`: the entry's own, or (an included file) its path in the source.
+    fn file_at(&mut self, root: &fs::File, open: &[u8], e: &mut Entry, keep: Option<&mut Option<Vec<u8>>>, git_modes: bool) -> Result<(), String> {
         let changed = || "changed while it was read; build again".to_string();
-        let fd = match open_rel(root.as_raw_fd(), &e.path, libc::O_RDONLY | libc::O_NONBLOCK) {
+        let fd = match open_rel(root.as_raw_fd(), open, libc::O_RDONLY | libc::O_NONBLOCK) {
             Ok(fd) => fd,
             // Not a link and not a directory any more: it is not what the walk met.
             Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO)) => return Err(changed()),
@@ -940,7 +1045,8 @@ impl Sink {
             return Err(changed());
         }
         // The mode that is hashed and packed is the opened file's, and the entry says the same.
-        e.mode = (st.st_mode & 0o777) as u16;
+        // An included file has git's two modes, whatever its source's.
+        e.mode = if git_modes { if st.st_mode & 0o100 != 0 { 0o755 } else { 0o644 } } else { (st.st_mode & 0o777) as u16 };
         let size = st.st_size.max(0) as u64;
         // A `recipe.toml` too big to hold is refused before a byte of it is read.
         if keep.is_some() && size > TOML_MAX as u64 {
@@ -962,7 +1068,7 @@ impl Sink {
         let digest: [u8; 32] = self.hash.finalize().into();
         let gz = self.tar.into_inner().map_err(|e| format!("the archive: {e}"))?;
         let tar_gz = gz.finish().map_err(|e| format!("the archive: {e}"))?;
-        Ok(Packed { digest, tar_gz, entries })
+        Ok(Packed { digest, tar_gz, entries, included: Vec::new() })
     }
 }
 
@@ -1249,7 +1355,7 @@ mod tests {
     fn dir_digest(dir: &Path) -> String {
         let flag = Arc::new(AtomicBool::new(false));
         let seen = flag.clone();
-        let t = tree(dir, &|_| {}, &move |fd| list(fd, &seen), &flag).unwrap();
+        let t = tree(dir, None, &|_| {}, &move |fd| list(fd, &seen), &flag).unwrap();
         assert!(t.problems.is_empty(), "{:?}", t.problems);
         hex(&t.sink.finish(t.nodes).unwrap().digest)
     }
@@ -2265,7 +2371,7 @@ mod tests {
         assert_eq!(list(fd.as_raw_fd(), &AtomicBool::new(false)).unwrap().len(), 3000);
         assert_eq!(list(fd.as_raw_fd(), &AtomicBool::new(true)).unwrap_err().to_string(), "cancelled");
         // And through the reader: cancelled is `None`, whatever it found.
-        assert!(read_cancellable(&big, "x", &set).is_none());
+        assert!(read_cancellable(&big, "x", None, &set).is_none());
     }
 
     /// The `read` calls this process has made (`syscr`). One `pread` of an open /proc/self/io
@@ -2446,5 +2552,364 @@ mod tests {
                 "DIR/z: not a file, a directory or a symlink",
             ]
         );
+    }
+
+    // --- include and name ---
+
+    /// `recipe.toml` and `setup.sh` of an include recipe, in a fresh directory.
+    fn include_recipe(list: &str) -> std::path::PathBuf {
+        let r = scratch().join("recipe");
+        fs::create_dir(&r).unwrap();
+        put(&r, "recipe.toml", 0o644, &format!("setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = {list}\n"));
+        put(&r, "setup.sh", 0o755, SETUP);
+        r
+    }
+
+    /// A source directory: two manifests at the top, two crates, a source file nothing includes.
+    fn source_dir() -> std::path::PathBuf {
+        let s = scratch().join("src");
+        fs::create_dir(&s).unwrap();
+        put(&s, "Cargo.toml", 0o644, "[workspace]\n");
+        put(&s, "Cargo.lock", 0o640, "lock\n");
+        mkdir(&s, "crates", 0o755);
+        put(&s, "crates/a/Cargo.toml", 0o644, "a\n");
+        put(&s, "crates/a/src/lib.rs", 0o644, "fn a() {}\n");
+        put(&s, "crates/b/Cargo.toml", 0o600, "b\n");
+        s
+    }
+
+    fn read_from(dir: &Path, source: Option<&Path>) -> Result<(Recipe, Packed), Vec<String>> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen = flag.clone();
+        read_listing_from(dir, "x", source.map(Source::Given), &|_| {}, &move |fd| list(fd, &seen), &flag)
+    }
+
+    fn include_lines(dir: &Path, source: Option<&Path>) -> Vec<String> {
+        let shown = [(dir.display().to_string(), "R"), (source.map(|s| s.display().to_string()).unwrap_or_default(), "S")];
+        read_from(dir, source).map(|_| ()).unwrap_err().into_iter().map(|mut l| {
+            for (path, short) in &shown {
+                if !path.is_empty() {
+                    l = l.replace(path.as_str(), short);
+                }
+            }
+            l
+        }).collect()
+    }
+
+    const MANIFESTS: &str = "[\"Cargo.toml\", \"Cargo.lock\", \"crates/*/Cargo.toml\"]";
+
+    /// The digest of a recipe with an `include` is that of the directory a person would have made
+    /// by copying the same files into `deps/` first.
+    #[test]
+    fn an_included_recipe_has_the_digest_of_a_hand_made_deps() {
+        let (r, s) = (include_recipe(MANIFESTS), source_dir());
+        let (recipe, packed) = read_from(&r, Some(&s)).unwrap();
+        assert_eq!(recipe.include, ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]);
+        let toml = format!("setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = {MANIFESTS}\n");
+        let mut by_hand = vec![
+            f("recipe.toml", 0o644, &toml),
+            f("setup.sh", 0o755, SETUP),
+            d("deps", 0o755),
+            f("deps/Cargo.toml", 0o644, "[workspace]\n"),
+            f("deps/Cargo.lock", 0o644, "lock\n"),
+            d("deps/crates", 0o755),
+            d("deps/crates/a", 0o755),
+            f("deps/crates/a/Cargo.toml", 0o644, "a\n"),
+            d("deps/crates/b", 0o755),
+            f("deps/crates/b/Cargo.toml", 0o644, "b\n"),
+        ];
+        by_hand.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(hex(&packed.digest), hx(&by_hand));
+        assert_eq!(packed.included, ["deps/Cargo.lock", "deps/Cargo.toml", "deps/crates/a/Cargo.toml", "deps/crates/b/Cargo.toml"]);
+        // The upload holds them at `.recipe/deps/...`, with their own modes and bytes; the
+        // recipe directory itself is not written to.
+        let mut got = std::collections::BTreeMap::new();
+        for e in tar::Archive::new(flate2::read::GzDecoder::new(packed.tar_gz.as_slice())).entries().unwrap() {
+            let mut e = e.unwrap();
+            let name = e.path().unwrap().display().to_string();
+            let mut body = String::new();
+            e.read_to_string(&mut body).unwrap();
+            got.insert(name, (e.header().mode().unwrap() & 0o777, body));
+        }
+        assert_eq!(got[".recipe/deps/crates/b/Cargo.toml"], (0o644, "b\n".to_string()), "git's modes, not the source's 0600");
+        assert_eq!(got[".recipe/deps/Cargo.lock"], (0o644, "lock\n".to_string()));
+        assert!(!got.contains_key(".recipe/deps/crates/a/src/lib.rs"));
+        assert!(!r.join("deps").exists(), "the recipe directory is not written to");
+        // The same files, taken from the source whatever the order of the patterns.
+        let r2 = include_recipe("[\"crates/*/Cargo.toml\", \"Cargo.lock\", \"Cargo.toml\"]");
+        let (_, again) = read_from(&r2, Some(&s)).unwrap();
+        assert_eq!(again.included, packed.included);
+    }
+
+    /// A recipe with no `include` reads as it always did: V1's digest, nothing under `deps/`.
+    #[test]
+    fn a_recipe_without_include_is_read_as_before() {
+        let d1 = scratch().join("v1");
+        fs::create_dir(&d1).unwrap();
+        v1(&d1, 0o644, 0o755, "../setup.sh");
+        let (r, packed) = read_from(&d1, None).unwrap();
+        assert!(r.include.is_empty() && r.name.is_none());
+        assert_eq!(hex(&packed.digest), "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899");
+        assert!(packed.included.is_empty());
+        // `deps` is the recipe's own then, as any name is.
+        put(&d1, "deps/x", 0o644, "1");
+        assert!(read_from(&d1, None).is_ok());
+        // A source is refused for a recipe that would read nothing from it.
+        let s = source_dir();
+        let d2 = scratch().join("v1");
+        fs::create_dir(&d2).unwrap();
+        v1(&d2, 0o644, 0o755, "../setup.sh");
+        assert_eq!(include_lines(&d2, Some(&s)), ["--source S: recipe.toml has no include, so no file is read from there"]);
+    }
+
+    #[test]
+    fn include_refuses_what_it_cannot_take() {
+        let s = source_dir();
+        // A pattern with a file in none of its places.
+        let r = include_recipe("[\"Cargo.toml\", \"vendor/*/Cargo.toml\"]");
+        assert_eq!(include_lines(&r, Some(&s)), ["recipe.toml: include: \"vendor/*/Cargo.toml\" matches no file in S"]);
+        // A match that is a directory, and one that is a symlink.
+        let r = include_recipe("[\"crates/*\"]");
+        assert_eq!(
+            include_lines(&r, Some(&s)),
+            ["recipe.toml: include: \"crates/*\" matches S/crates/a, which is a directory, not a regular file", "recipe.toml: include: \"crates/*\" matches S/crates/b, which is a directory, not a regular file"]
+        );
+        symlink("Cargo.toml", s.join("link.toml")).unwrap();
+        let r = include_recipe("[\"link.toml\"]");
+        assert_eq!(include_lines(&r, Some(&s)), ["recipe.toml: include: \"link.toml\" matches S/link.toml, which is a symlink, not a regular file"]);
+        // A symlink to a directory is not walked through.
+        symlink("crates", s.join("via")).unwrap();
+        let r = include_recipe("[\"via/*/Cargo.toml\"]");
+        assert_eq!(include_lines(&r, Some(&s)), ["recipe.toml: include: \"via/*/Cargo.toml\" matches no file in S"]);
+        // The recipe's own `deps`.
+        let r = include_recipe("[\"Cargo.toml\"]");
+        put(&r, "deps/x", 0o644, "1");
+        assert_eq!(include_lines(&r, Some(&s)), ["R/deps: the recipe directory has its own deps; with include, deps/ is where the included files go"]);
+        // A source that is not a directory, or not there.
+        let r = include_recipe("[\"Cargo.toml\"]");
+        assert_eq!(include_lines(&r, Some(&s.join("Cargo.toml"))), ["S: not a directory"]);
+        assert!(include_lines(&r, Some(&s.join("nope")))[0].starts_with("S: No such file or directory"));
+        // A bad pattern is refused when the recipe is parsed, naming it, and nothing is walked.
+        let r = include_recipe("[\"../Cargo.toml\"]");
+        assert_eq!(include_lines(&r, Some(&s)), ["recipe.toml: include: \"../Cargo.toml\" has a .. part: a pattern stays inside the source directory"]);
+    }
+
+    /// No source given and no git checkout above the recipe: the line names `--source`.
+    #[test]
+    fn include_without_a_checkout_names_source() {
+        let r = include_recipe("[\"Cargo.toml\"]");
+        // TMPDIR is not inside a checkout here (the tests run with a short TMPDIR), but a
+        // developer's may be: skip when it is.
+        if checkout_top(&r).is_ok() {
+            return;
+        }
+        let lines = include_lines(&r, None);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], "recipe.toml: include: R/recipe is not in a git checkout; give --source DIR".replace("R/recipe", &r.display().to_string()).replace(&r.display().to_string(), "R"));
+    }
+
+    /// With no source given, a recipe's files are read from the top of the checkout that holds it.
+    #[test]
+    fn include_defaults_to_the_top_of_the_checkout() {
+        let top = scratch().join("repo");
+        fs::create_dir(&top).unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&top).args(args).output();
+            matches!(o, Ok(o) if o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        put(&top, "Cargo.toml", 0o644, "[workspace]\n");
+        let r = top.join(".hostside/env");
+        fs::create_dir_all(&r).unwrap();
+        put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"Cargo.toml\"]\n");
+        put(&r, "setup.sh", 0o755, SETUP);
+        let (_, packed) = read_from(&r, None).unwrap();
+        assert_eq!(packed.included, ["deps/Cargo.toml"]);
+        // And the checkout's own `.git` is never entered, even by a `**`.
+        put(&top, ".git/Cargo.toml", 0o644, "not me");
+        put(&top, "sub/.git/Cargo.toml", 0o644, "not me");
+        put(&top, "sub/deeper/Cargo.toml", 0o644, "me");
+        put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"**/Cargo.toml\"]\n");
+        let (_, packed) = read_from(&r, None).unwrap();
+        assert_eq!(packed.included, ["deps/Cargo.toml", "deps/sub/deeper/Cargo.toml"]);
+    }
+
+    #[test]
+    fn double_star_matches_any_number_of_directories_and_none() {
+        let s = source_dir();
+        put(&s, "crates/a/deep/er/Cargo.toml", 0o644, "x\n");
+        let r = include_recipe("[\"crates/**/Cargo.toml\"]");
+        let (_, packed) = read_from(&r, Some(&s)).unwrap();
+        assert_eq!(packed.included, ["deps/crates/a/Cargo.toml", "deps/crates/a/deep/er/Cargo.toml", "deps/crates/b/Cargo.toml"]);
+        // `**` first matches the top too; a file found by two patterns is taken once.
+        let r = include_recipe("[\"**/Cargo.toml\", \"Cargo.toml\"]");
+        let (_, packed) = read_from(&r, Some(&s)).unwrap();
+        assert_eq!(packed.included.len(), 4, "{:?}", packed.included);
+        assert_eq!(packed.included[0], "deps/Cargo.toml");
+    }
+
+    /// recipe.toml is read twice, once to see its `include`: one that changed in between is refused.
+    #[test]
+    fn a_recipe_toml_that_changes_between_its_two_reads_is_refused() {
+        let (r, s) = (include_recipe("[\"Cargo.toml\"]"), source_dir());
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen = flag.clone();
+        let toml = r.join("recipe.toml");
+        let got = read_listing_from(
+            &r,
+            "x",
+            Some(Source::Given(&s)),
+            &|path| {
+                if path.ends_with("recipe.toml") {
+                    fs::write(path, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n").unwrap();
+                }
+            },
+            &move |fd| list(fd, &seen),
+            &flag,
+        );
+        assert_eq!(got.map(|_| ()).unwrap_err(), ["recipe.toml: changed while it was read; build again"], "{}", toml.display());
+    }
+
+    #[test]
+    fn name_and_include_are_keys_of_a_recipe() {
+        let ok = |t: &str| parse(&format!("setup = \"setup.sh\"\nprofile = \"p\"\n{t}"), "rust-web", &[f("setup.sh", 0o755, "")], &[]);
+        let r = ok("name = \"hostside\"\ninclude = [\"Cargo.toml\", \"crates/*/Cargo.toml\"]\n").unwrap();
+        assert_eq!((r.name.as_deref(), r.include.as_slice()), (Some("hostside"), ["Cargo.toml".to_string(), "crates/*/Cargo.toml".to_string()].as_slice()));
+        assert!(ok("").map(|r| r.name.is_none() && r.include.is_empty()).unwrap());
+        let name_rule = "recipe.toml: name: not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)";
+        for bad in ["Hostside", "-x", "", "a_b", &"a".repeat(41)] {
+            assert_eq!(ok(&format!("name = {bad:?}\n")).unwrap_err(), [name_rule], "{bad}");
+        }
+        assert!(ok(&format!("name = {:?}\n", "a".repeat(40))).is_ok());
+        assert_eq!(ok("name = 3\n").unwrap_err(), ["recipe.toml: name: a string, an environment's name, such as \"rust-web\""]);
+        assert!(ok("include = []\n").unwrap_err()[0].starts_with("recipe.toml: include: must be an array of one or more path patterns"));
+        assert_eq!(ok("include = [\"/etc\"]\n").unwrap_err(), ["recipe.toml: include: \"/etc\" starts with /: a pattern is relative to the source directory"]);
+    }
+
+    /// `up` reads the name before it builds: the recipe's `name`, nothing, or a line saying why not.
+    #[test]
+    fn a_declared_name_is_read_on_its_own() {
+        let r = include_recipe("[\"Cargo.toml\"]");
+        assert_eq!(declared_name(&r).unwrap(), None);
+        put(&r, "recipe.toml", 0o644, "name = \"hostside\"\nsetup = \"setup.sh\"\n");
+        assert_eq!(declared_name(&r).unwrap(), Some("hostside".into()));
+        put(&r, "recipe.toml", 0o644, "name = \"Host\"\n");
+        assert_eq!(declared_name(&r).unwrap_err(), "recipe.toml: name: not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)");
+        put(&r, "recipe.toml", 0o644, "name = 1\n");
+        assert!(declared_name(&r).unwrap_err().starts_with("recipe.toml: name: a string"));
+        put(&r, "recipe.toml", 0o644, "name = \n");
+        assert!(declared_name(&r).unwrap_err().starts_with("recipe.toml: line 1, column "));
+        fs::remove_file(r.join("recipe.toml")).unwrap();
+        assert!(declared_name(&r).unwrap_err().contains("recipe.toml: No such file or directory"));
+    }
+
+    /// A recipe directory inside the source is never matched: its files are entries already.
+    #[test]
+    fn include_never_matches_under_the_recipes_own_directory() {
+        let s = source_dir();
+        let r = s.join("env");
+        fs::create_dir(&r).unwrap();
+        put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"**/Cargo.toml\"]\n");
+        put(&r, "setup.sh", 0o755, SETUP);
+        put(&r, "Cargo.toml", 0o644, "mine\n");
+        put(&r, "sub/Cargo.toml", 0o644, "mine\n");
+        let (_, packed) = read_from(&r, Some(&s)).unwrap();
+        assert_eq!(packed.included, ["deps/Cargo.toml", "deps/crates/a/Cargo.toml", "deps/crates/b/Cargo.toml"]);
+    }
+
+    /// Included entries have git's modes: directories 0755, files 0644 or 0755 by the owner's
+    /// execute bit, whatever the source has, so the digest is the same from any checkout.
+    #[test]
+    fn included_entries_have_gits_modes_whatever_the_sources() {
+        let r = include_recipe("[\"tool.sh\", \"d/f\", \"d/g\"]");
+        let make = |dir_mode: u32, plain: u32, exec: u32| {
+            let s = scratch().join("src");
+            fs::create_dir(&s).unwrap();
+            put(&s, "tool.sh", exec, "#!/bin/sh\n");
+            put(&s, "d/f", plain, "f\n");
+            put(&s, "d/g", exec, "g\n");
+            mkdir(&s, "d", dir_mode);
+            s
+        };
+        let a = read_from(&r, Some(&make(0o755, 0o644, 0o755))).unwrap().1;
+        let b = read_from(&r, Some(&make(0o750, 0o600, 0o700))).unwrap().1;
+        assert_eq!(hex(&a.digest), hex(&b.digest));
+        let toml = "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"tool.sh\", \"d/f\", \"d/g\"]\n".to_string();
+        let mut by_hand = vec![
+            f("recipe.toml", 0o644, &toml),
+            f("setup.sh", 0o755, SETUP),
+            d("deps", 0o755),
+            d("deps/d", 0o755),
+            f("deps/d/f", 0o644, "f\n"),
+            f("deps/d/g", 0o755, "g\n"),
+            f("deps/tool.sh", 0o755, "#!/bin/sh\n"),
+        ];
+        by_hand.sort_by(|x, y| x.path.cmp(&y.path));
+        assert_eq!(hex(&a.digest), hx(&by_hand));
+    }
+
+    /// The source may be reached through a link; it is resolved once, and nothing inside it is followed.
+    #[test]
+    fn a_source_reached_through_a_link_works_and_links_inside_it_are_not_followed() {
+        let (r, s) = (include_recipe("[\"Cargo.toml\", \"crates/*/Cargo.toml\"]"), source_dir());
+        let link = scratch().join("checkout");
+        symlink(&s, &link).unwrap();
+        let (_, via) = read_from(&r, Some(&link)).unwrap();
+        let (_, direct) = read_from(&r, Some(&s)).unwrap();
+        assert_eq!(hex(&via.digest), hex(&direct.digest));
+        assert_eq!(via.included, direct.included);
+        // A link inside, to a directory that holds a match, is not walked.
+        let other = scratch().join("other");
+        put(&other, "x/Cargo.toml", 0o644, "x");
+        symlink(&other, s.join("crates/lnk")).unwrap();
+        let (_, again) = read_from(&r, Some(&link)).unwrap();
+        assert_eq!(again.included, direct.included);
+        // And the recipe directory inside a linked source is still left out.
+        let inner = s.join("env");
+        fs::create_dir(&inner).unwrap();
+        put(&inner, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"**/Cargo.toml\"]\n");
+        put(&inner, "setup.sh", 0o755, SETUP);
+        put(&inner, "Cargo.toml", 0o644, "mine");
+        let (_, packed) = read_from(&inner, Some(&link)).unwrap();
+        assert!(packed.included.iter().all(|f| !f.starts_with("deps/env/")), "{:?}", packed.included);
+    }
+
+    /// When the recipe directory is the source, everything is under it: every pattern matches nothing.
+    #[test]
+    fn a_recipe_directory_that_is_the_source_matches_nothing() {
+        let r = include_recipe("[\"Cargo.toml\", \"**/setup.sh\"]");
+        put(&r, "Cargo.toml", 0o644, "mine");
+        let lines = include_lines(&r, Some(&r));
+        assert_eq!(lines, ["recipe.toml: include: \"Cargo.toml\" matches no file in R", "recipe.toml: include: \"**/setup.sh\" matches no file in R"]);
+        // A recipe with no include: an implicit source says nothing, a given one is refused.
+        let plain = scratch().join("v1");
+        fs::create_dir(&plain).unwrap();
+        v1(&plain, 0o644, 0o755, "../setup.sh");
+        let s = source_dir();
+        let implicit = read_listing_from(&plain, "x", Some(Source::Implicit(&s)), &|_| {}, &|fd| list(fd, &AtomicBool::new(false)), &Arc::new(AtomicBool::new(false)));
+        assert_eq!(hex(&implicit.unwrap().1.digest), "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899");
+        assert!(read_from(&plain, Some(&s)).is_err());
+    }
+
+    /// The recipe directory is recognised by what it is (device and inode), not by how its path
+    /// is spelled: reached through a link, it is still the one inside the source.
+    #[test]
+    fn the_recipe_directory_is_known_by_identity_not_by_its_path() {
+        let s = source_dir();
+        let inner = s.join("env");
+        fs::create_dir(&inner).unwrap();
+        put(&inner, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"**/Cargo.toml\"]\n");
+        put(&inner, "setup.sh", 0o755, SETUP);
+        put(&inner, "Cargo.toml", 0o644, "mine");
+        let via = scratch().join("recipe-link");
+        symlink(&inner, &via).unwrap();
+        let (_, packed) = read_from(&via, Some(&s)).unwrap();
+        assert_eq!(packed.included, ["deps/Cargo.toml", "deps/crates/a/Cargo.toml", "deps/crates/b/Cargo.toml"]);
+        // And the source itself reached through a link, with the recipe directory the source: nothing.
+        let link = scratch().join("src-link");
+        symlink(&inner, &link).unwrap();
+        assert_eq!(include_lines(&via, Some(&link)).len(), 1);
     }
 }

@@ -2146,7 +2146,8 @@ whole broker's, never used twice. What a build printed is therefore in every
 sandbox made from it; a build keeps secrets out of its output.</p>
 <p><strong>Building one is the client's</strong> (<em>since HS-89</em>; proposal 0011, <code>R-52</code>,
 <code>H-36</code>). <code>hostside environment build</code> (docs/cli.md) makes a kept sandbox,
-uploads a recipe directory to it, runs the recipe's script, stops the
+uploads a recipe directory to it (with the files of the recipe's <code>include</code>, from a
+source directory, as entries under <code>deps/</code>: docs/recipes.md), runs the recipe's script, stops the
 sandbox and sends the <code>PUT</code> below with the directory's digest as <code>recipe</code>
 (docs/recipes.md). Each step is an ordinary call, which any
 client can make itself: the broker reads no recipe, a recipe's files pass as
@@ -2192,7 +2193,8 @@ It is what the build ran on, not what the runner says later, and it
 changes only with a new build.</li>
 <li><code>recipe</code> is the 64 lowercase hex the client gave, or <code>null</code>. The broker
 stores and returns it and never checks it. <code>hostside environment build</code>
-sends the SHA-256 of its recipe directory, framed as
+sends the SHA-256 of its recipe directory (the files of an <code>include</code> as
+entries <code>deps/...</code> of it), framed as
 docs/recipes.md says (<em>The digest</em>), so a client can tell
 whether an environment was built from a directory as it is now;
 <code>hostside environment save</code> sends none. It is the client's word, not the

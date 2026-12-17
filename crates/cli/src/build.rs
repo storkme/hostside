@@ -23,6 +23,9 @@ pub struct Request<'a> {
     pub dir: &'a Path,
     pub if_changed: bool,
     pub wait_ms: Option<u64>,
+    /// `--source`: where the recipe's `include` files are read from (none: the checkout that
+    /// holds `dir`).
+    pub source: Option<recipe::Source<'a>>,
 }
 
 /// Where a person is told what happens. Lines are without any `hostside: ` prefix: the front
@@ -465,8 +468,8 @@ impl<'a> Ctx<'a> {
         // the read has been told to end: a caller that lives on is left with no thread hashing.
         let _end_the_read = EndTheRead(cancel.clone());
         let mut worker = {
-            let (dir, nm, flag) = (req.dir.to_path_buf(), name.to_string(), cancel.clone());
-            tokio::task::spawn_blocking(move || recipe::read_cancellable(&dir, &nm, &flag))
+            let (dir, nm, flag, source) = (req.dir.to_path_buf(), name.to_string(), cancel.clone(), req.source.map(|s| match s { recipe::Source::Given(p) => (p.to_path_buf(), true), recipe::Source::Implicit(p) => (p.to_path_buf(), false) }));
+            tokio::task::spawn_blocking(move || recipe::read_cancellable(&dir, &nm, source.as_ref().map(|(p, given)| if *given { recipe::Source::Given(p) } else { recipe::Source::Implicit(p) }), &flag))
         };
         let read = match self.g(&mut worker).await {
             Err(Signalled) => {
@@ -493,6 +496,7 @@ impl<'a> Ctx<'a> {
         let digest = recipe::hex(&packed_all.digest);
         let entries = packed_all.entries;
         let packed = packed_all.tar_gz;
+        let included = json!(packed_all.included);
         // A signal that came while the recipe was read ends here: the recipe's own problems
         // (above) stay exit 2 whether or not one came.
         if self.signalled_now().await {
@@ -501,6 +505,9 @@ impl<'a> Ctx<'a> {
         }
         self.st.recipe = Some(digest.clone());
         self.say(&format!("recipe {}, {} entries, {} packed", &digest[..12], entries.len(), fmt_bytes(packed.len() as u64)));
+        if let Some(n) = included.as_array().map(Vec::len).filter(|n| *n > 0) {
+            self.say(&format!("{n} {} of the source directory under deps/ (include)", if n == 1 { "file" } else { "files" }));
+        }
         self.at(Step::Read);
         self.recipe = Some(r.clone());
         self.st.recipe_hosts = Some(recipe::hosts(&r));

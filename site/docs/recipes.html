@@ -176,7 +176,9 @@ uploads</em>), a file with one is
 The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a>,
 <em>environment build</em>). Take the secret out of the directory and build again.</p>
 <h2 id="recipetoml"><code>recipe.toml</code></h2>
-<pre tabindex="0"><code class="language-toml"><span class="hl-key">from</span>        <span class="hl-punct">=</span> <span class="hl-string">"rust-base"</span>     <span class="hl-comment"># optional: an environment of yours to build on</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">name</span>        <span class="hl-punct">=</span> <span class="hl-string">"rust-web"</span>      <span class="hl-comment"># optional: the environment's name when a command is not given one</span>
+<span class="hl-key">include</span>     <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"Cargo.toml"</span><span class="hl-punct">,</span> <span class="hl-string">"crates/*/Cargo.toml"</span><span class="hl-punct">]</span>  <span class="hl-comment"># optional: files of the source directory, put under deps/</span>
+<span class="hl-key">from</span>        <span class="hl-punct">=</span> <span class="hl-string">"rust-base"</span>     <span class="hl-comment"># optional: an environment of yours to build on</span>
 <span class="hl-key">setup</span>       <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>      <span class="hl-comment"># required: run as root in /work</span>
 <span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># the build's network (or profiles = [...]), or allow, or both</span>
 <span class="hl-comment"># allow     = ["index.crates.io", "static.crates.io"]  # a trusted client's own hosts</span>
@@ -200,7 +202,7 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 is absent is not sent, so its value is your client's (its config) or, with
 <code>from</code>, the default of the environment beneath (SPEC.md, <em>A create from an
 environment</em>).</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>one of the three is required</strong></td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><strong>one of the three is required</strong></td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>allow</code></td><td>array of one or more strings: host names</td><td><strong>one of the three is required</strong></td><td><code>allow</code>, as written (<em>since HS-158</em>)</td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>one of the three is required</strong></td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><strong>one of the three is required</strong></td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>allow</code></td><td>array of one or more strings: host names</td><td><strong>one of the three is required</strong></td><td><code>allow</code>, as written (<em>since HS-158</em>)</td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>name</code></td><td>string: an environment's name</td><td>none</td><td>not sent: <code>hostside up</code> builds under it</td></tr><tr><td><code>include</code></td><td>array of one or more strings: path patterns</td><td>none</td><td>not sent: the files go into the upload, under <code>deps/</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
 <ul>
 <li><strong><code>setup</code></strong> is relative, its parts joined by <code>/</code>, none of them empty, <code>.</code>
 or <code>..</code>. It names a regular-file entry of the walk (not a symlink, and not
@@ -245,6 +247,14 @@ beneath say.</li>
 <li><strong><code>from</code></strong> is an environment's name (1 to 40 of <code>a-z</code>, <code>0-9</code> and <code>-</code>,
 starting with a letter or a digit), and not the name being built: an
 environment is not built on itself. <em>Built on another</em>, below.</li>
+<li><strong><code>name</code></strong> is the environment's name for a command that is not given
+one: <code>hostside up</code> builds and starts from it. It follows the same rule as
+the <code>NAME</code> of <code>hostside environment build NAME DIR</code> (1 to 40 of <code>a-z</code>,
+<code>0-9</code> and <code>-</code>, starting with a letter or a digit), and is refused
+otherwise. That command still takes its <code>NAME</code>, and where the two differ
+<code>NAME</code> is the one used: the recipe's <code>name</code> is not read.</li>
+<li><strong><code>include</code></strong> puts files of the repository into the build directory
+(<a href="#files-of-the-repository-include">Files of the repository</a>, below).</li>
 <li><strong>Sizes</strong> are as <code>--mem</code> and <code>--disk</code> take them (<a href="cli.html">cli.md</a>,
 <em>Output and exit status</em>): <code>512M</code>, <code>2G</code>, <code>1.5GiB</code>, and a bare number is
 MiB; a whole number of MiB, more than zero. Over your client's cap
@@ -312,7 +322,9 @@ problem is one line on stderr, <code>hostside: recipe.toml: &lt;key&gt;: &lt;wha
 table other than <code>[sandbox]</code>: <code>recipe.toml: sandbox.disk: not a key of a recipe</code>;</li>
 <li>a value of another type than its row says: <code>recipe.toml: mem: a size is a string, such as "1536M"</code>;</li>
 <li>a size or a duration that does not parse, or is zero; <code>vcpus</code> below 1;</li>
-<li><code>from</code> off the name rule, or the name being built;</li>
+<li><code>from</code> off the name rule, or the name being built; <code>name</code> off the name rule;</li>
+<li><code>include</code> that is not an array of one or more strings, or has a pattern
+that is refused (<em>Files of the repository</em>, below);</li>
 <li><code>setup</code> off its rule, not a regular-file entry of the walk, or not
 executable by its owner;</li>
 <li><code>grants</code> and <code>grant_set</code> together in <code>[sandbox]</code>;</li>
@@ -379,6 +391,73 @@ grants.</li>
 default: the build's sandbox, its environment and every sandbox made from
 it (<code>K-91</code>).</li>
 </ul>
+<h2 id="files-of-the-repository-include">Files of the repository: <code>include</code></h2>
+<p>A build often needs a few files that live outside the recipe directory: the
+manifests and the lock file of the project it builds for. <code>include</code> lists them
+as path patterns, and they go into the build directory under <code>deps/</code>, as if
+you had copied them there before the build:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">name</span>    <span class="hl-punct">=</span> <span class="hl-string">"rust-web"</span>
+<span class="hl-key">setup</span>   <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>
+<span class="hl-key">include</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"Cargo.toml"</span><span class="hl-punct">,</span> <span class="hl-string">"Cargo.lock"</span><span class="hl-punct">,</span> <span class="hl-string">"crates/*/Cargo.toml"</span><span class="hl-punct">]</span>
+</code></pre>
+<p><code>setup.sh</code> then finds <code>/work/.recipe/deps/Cargo.toml</code>,
+<code>/work/.recipe/deps/crates/a/Cargo.toml</code> and the rest, each at its path from
+the source directory. The environment's digest is the one a recipe directory
+with those files copied into <code>deps/</code> has, so it changes when one of them does
+and not at any other commit.</p>
+<p><strong>The source directory</strong> is where the patterns start. <code>hostside environment build NAME DIR --source SOURCE</code> names it. Without <code>--source</code> it is the top of
+the git checkout that holds <code>DIR</code> (<code>git -C DIR rev-parse --show-toplevel</code>),
+and <code>hostside up</code> always uses the checkout's top. A recipe with an <code>include</code>,
+no <code>--source</code> and no checkout is refused, naming the flag (<code>recipe.toml: include: env is not in a git checkout; give --source DIR</code>). <code>--source</code> with a
+recipe that has no <code>include</code> is refused too, since nothing would be read from
+it (<code>--source /src: recipe.toml has no include, so no file is read from there</code>). That refusal is for a <code>--source</code> a person wrote: the checkout that
+<code>hostside up</code> passes is implicit, and a recipe with no <code>include</code> says nothing of it.</p>
+<p><strong>A pattern</strong> is a path relative to the source directory, its parts joined by
+<code>/</code>. In a part, <code>*</code> matches any run of characters (none included); a part that
+is exactly <code>**</code> matches any number of directories, none included
+(<code>**/Cargo.toml</code> is the top's <code>Cargo.toml</code> and every other). As in a shell,
+neither <code>*</code> nor <code>**</code> matches a name that starts with <code>.</code>: a part that itself
+starts with <code>.</code> does (<code>.cargo/config.toml</code>, <code>.*/x</code>). Nothing else is special: <code>?</code> and <code>[</code> are themselves. A pattern
+is refused, naming it, when it is empty, starts with <code>/</code>, has an empty part (a
+<code>//</code> or a <code>/</code> at its end), a <code>.</code> part or a <code>..</code> part, or ends in <code>**</code>.</p>
+<p><strong>What is matched.</strong> Files as they are on disk under the source, tracked or
+not, ignored or not: hostside does not read git's index or its ignore files. A
+caller that wants exactly a commit's files gives <code>--source</code> a directory that
+holds that commit's tree. The recipe directory is read the same way, as it is on disk: a build reads
+what is on disk, while <code>hostside up</code> pushes the commit. A recipe directory that lies inside the source is
+never matched: nothing under it is taken, since its files are entries of the
+build directory at their own paths already.</p>
+<p><strong>Resolving without building.</strong> <code>hostside environment build NAME DIR [--source SOURCE] --dry-run</code> reads the recipe, resolves <code>include</code> and makes the digest,
+prints the digest and then one line for each included file (<code>deps/&lt;path&gt;</code>), and
+exits 0 without asking the broker anything, so it works with no broker running.
+<code>--json</code> prints <code>{"recipe": "&lt;64 hex&gt;", "included": ["deps/...", ...]}</code>
+(<code>included</code> is <code>[]</code> with no include). It makes every refusal a build makes
+before it talks to the broker, with the same message and exit status, and is
+refused with <code>--if-changed</code> or <code>--wait</code>, which it would ignore.</p>
+<p><strong>What is walked.</strong> The source's own path is resolved once, to its real path
+(a checkout is often reached through a link); no link inside it is followed.
+The source directory is walked only as far as the patterns ask: a pattern with
+no <code>**</code> never goes where it cannot match. Never into a directory named <code>.git</code>,
+and never through a symlink. When the recipe directory is the source itself,
+everything is under it, so every pattern matches no file and is refused. Each pattern must match a
+regular file: one that matches nothing is refused (<code>recipe.toml: include: "vendor/*/Cargo.toml" matches no file in /src</code>), and so is a match that is a
+directory, a symlink or any other kind of entry (<code>recipe.toml: include: "crates/*" matches /src/crates/a, which is a directory, not a regular file</code>).
+A file two patterns match is taken once.</p>
+<p><strong>What is made.</strong> Each file is an entry of the build directory at <code>deps/&lt;its path from the source&gt;</code>, with its bytes read once, the digest and the upload
+made from that read, as any file of the directory is (<a href="#the-directory">The
+directory</a>). Modes are git's two, whatever the source has, so
+that the digest is the same from a checkout, from a <code>git archive</code> extract and
+under any umask: every file is <code>0644</code>, or <code>0755</code> when its owner's execute bit
+is set, and <code>deps</code> itself and each directory on the way to a file is <code>0755</code>.
+The recipe directory is not written to, and one that has an entry <code>deps</code> of
+its own is refused with <code>include</code> (<code>rust-web/deps: the recipe directory has its own deps; with include, deps/ is where the included files go</code>). A file that
+changed while it was read is refused as any is (<code>changed while it was read; build again</code>), and so is a <code>recipe.toml</code> that changed between the two times
+hostside reads it (it reads it once for its <code>include</code>, and once for its
+digest).</p>
+<p>A build says <code>4 files of the source directory under deps/ (include)</code> on stderr;
+the files themselves are listed by <code>--dry-run</code>, above. A build's <code>--json</code> is the
+broker's environment as before and has no key of this feature's.</p>
 <h2 id="built-on-another">Built on another</h2>
 <p>With <code>from</code>, the build's sandbox is a copy of that environment's disk (a
 create with <code>source.environment</code>), so the script finds what the one beneath
@@ -394,8 +473,9 @@ the start; hostside says so before it boots, and builds it.</p>
 <p>The environment's <code>recipe</code> is the SHA-256 of the directory, as 64 lowercase
 hex. Two directories that differ in a path, a type, a mode, a file's bytes
 or a symlink's target never give the same input.</p>
-<p><strong>The entries</strong> are the directory's entries (<em>The directory</em>, above), not
-the directory itself: each regular file, directory and symlink, hidden ones
+<p><strong>The entries</strong> are the directory's entries (<em>The directory</em>, above), with
+the files of an <code>include</code> as the entries <code>deps</code> and <code>deps/...</code> they would be
+if copied there (<em>Files of the repository</em>), not the directory itself: each regular file, directory and symlink, hidden ones
 included, a symlink as a link (never followed, dangling or not), and each
 path of a hard link as a file of its own. A path is relative to the
 directory, its parts joined by <code>/</code>, with no <code>./</code> before it and no <code>/</code> after
@@ -448,7 +528,8 @@ hostside's own proof yet; its comments say what it relies on.</li>
 from it builds and tests this workspace with no network.</p>
 <ul>
 <li>Its directory is built with the repository's <code>Cargo.toml</code> and <code>Cargo.lock</code>
-files under <code>deps/</code> in it, at the paths they have in the repository, and
+files under <code>deps/</code> in it (what an <code>include</code> of those files does without the
+copy: <code>include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]</code>), at the paths they have in the repository, and
 none of its sources (<code>recipe.toml</code> says how; the build is run on a copy of
 <code>.hostside/env</code> with <code>deps/</code> added, not on <code>.hostside/env</code> in place: its
 <code>setup.sh</code> stops at once, saying <code>deps/Cargo.lock</code> is not there). So its
@@ -487,6 +568,7 @@ proof.</li>
 <li class="toc-3"><a href="#anything-else-is-refused">Anything else is refused</a></li>
 <li class="toc-2"><a href="#what-is-checked-before-a-guest-boots">What is checked before a guest boots</a></li>
 <li class="toc-2"><a href="#the-setup-script">The setup script</a></li>
+<li class="toc-2"><a href="#files-of-the-repository-include">Files of the repository: include</a></li>
 <li class="toc-2"><a href="#built-on-another">Built on another</a></li>
 <li class="toc-2"><a href="#the-digest">The digest</a></li>
 <li class="toc-2"><a href="#examples">Examples</a></li>

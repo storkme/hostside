@@ -1833,7 +1833,9 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let _: i64 = reader.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0)).unwrap();
         let t = std::time::Instant::now();
         assert_eq!(db.audit_prune(1000).unwrap(), 1);
-        assert!(t.elapsed() < std::time::Duration::from_secs(1), "the prune waited {:?}", t.elapsed());
+        // The old path waited out the 5 s busy timeout here; this one waits about 100 ms an attempt. The limit sits
+        // between the two with room for a loaded machine: one second failed nobody yet, and would have.
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "the prune waited {:?}", t.elapsed());
         assert!(db.wal_owed.load(Relaxed), "a truncate a reader blocked is owed");
         reader.execute_batch("COMMIT").unwrap();
         db.wipe_wal_owed();

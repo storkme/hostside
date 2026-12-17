@@ -522,7 +522,13 @@ pub enum Commands {
                       says so in one line, and exits 130; a second Ctrl-C just exits. Any \
                       other way hostside ends (SIGTERM, a lost connection) leaves the command \
                       running: `hostside cmds BOX` finds it, and `hostside kill BOX ID` \
-                      stops it.",
+                      stops it.\n\
+                      \n\
+                      A program the sandbox does not have ends the run with the sandbox \
+                      agent's own line, `hostside-agent: exec nosuchprogram: 2`, and exit 127. \
+                      When that line is all the command printed, `run` adds one line on \
+                      stderr: `hostside: nosuchprogram was not found in the sandbox`. Not \
+                      with --json.",
         after_long_help = "Exit status: the command's own; 124 it reached its timeout and \
                           was killed; 127 it could not be started; 130 interrupted by Ctrl-C \
                           (the command was sent SIGTERM); 255 hostside, the broker or the stream \
@@ -539,7 +545,9 @@ pub enum Commands {
             long,
             help = "start it and print its id; read it later with logs",
             long_help = "Do not wait for the command or stream its output: print its id at \
-                         once. `hostside logs BOX ID` reads it later. A detached command's \
+                         once, and say on stderr how to follow it: `hostside: c-7 runs \
+                         detached; follow it with: hostside logs sw-dev-1 c-7` (not with \
+                         --json). `hostside logs BOX ID` reads it later. A detached command's \
                          refusal is exit 1, as for any other command."
         )]
         detach: bool,
@@ -586,6 +594,13 @@ pub enum Commands {
                       command that still runs. Past the output cap the broker ends the read with an error \
                       and leaves the command running, and it exits 255.\n\
                       \n\
+                      With no ID, it reads the newest command of the sandbox, the first one \
+                      `hostside cmds BOX` lists, exactly as if you had given its id, and says \
+                      which on stderr first: `hostside: the newest command is c-7`. A sandbox \
+                      that has run no command is `hostside: sw-dev-1 has run no command`, exit \
+                      255.\n\
+                      \n\
+                      hostside logs sw-dev-1\n\
                       hostside logs sw-dev-1 c-3 --tail 4K\n\
                       id=$(hostside run sw-dev-1 --detach -- make -j2); hostside logs sw-dev-1 \"$id\"",
         after_long_help = "Exit status: the command's own; 124 it reached its timeout and was \
@@ -595,8 +610,8 @@ pub enum Commands {
     Logs {
         #[arg(value_name = "BOX", help = "the sandbox")]
         name: String,
-        #[arg(value_name = "ID", help = "the command's id")]
-        id: String,
+        #[arg(value_name = "ID", help = "the command's id; the newest command of the sandbox when left out")]
+        id: Option<String>,
         #[arg(
             long,
             value_name = "SIZE",
@@ -949,9 +964,12 @@ pub enum Commands {
     #[command(
         about = "Stop the sandbox (a kept one keeps its workspace)",
         long_about = "Stops the sandbox and prints what its session used, as `sw-dev-1 \
-                      stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`. A kept sandbox \
-                      keeps its workspace until its expiry, and `hostside resume` boots it \
-                      again; one that is not kept is gone.\n\
+                      stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`. The two \
+                      net counts are the bytes the session sent through the host's network \
+                      proxy, in and out of the sandbox. A kept sandbox keeps its workspace \
+                      until its expiry (`; workspace kept`), and `hostside resume` boots it \
+                      again; for one that is not kept the line ends `; not kept: the host \
+                      will delete it`.\n\
                       \n\
                       hostside stop sw-dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
@@ -1643,7 +1661,7 @@ pub enum Cmd {
     New(New),
     Run(Run),
     Cmds { name: String, id: Option<String> },
-    Logs { name: String, id: String, tail: Option<u64>, no_follow: bool },
+    Logs { name: String, id: Option<String>, tail: Option<u64>, no_follow: bool },
     Console { name: String, tail: Option<u64> },
     Network { name: String },
     Kill { name: String, id: String, signal: Option<i64> },
@@ -2879,9 +2897,9 @@ mod tests {
         assert_eq!(cmd("show sw-a-1"), Cmd::Show { name: "sw-a-1".into() });
         assert_eq!(cmd("cmds sw-a-1"), Cmd::Cmds { name: "sw-a-1".into(), id: None });
         assert_eq!(cmd("cmds sw-a-1 c-2"), Cmd::Cmds { name: "sw-a-1".into(), id: Some("c-2".into()) });
-        assert_eq!(cmd("logs sw-a-1 c-2 --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096), no_follow: false });
-        assert_eq!(cmd("logs sw-a-1 c-2 --no-follow --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: Some(4096), no_follow: true });
-        assert_eq!(cmd("logs sw-a-1 c-2 --no-follow"), Cmd::Logs { name: "sw-a-1".into(), id: "c-2".into(), tail: None, no_follow: true });
+        assert_eq!(cmd("logs sw-a-1 c-2 --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: Some("c-2".into()), tail: Some(4096), no_follow: false });
+        assert_eq!(cmd("logs sw-a-1 c-2 --no-follow --tail 4K"), Cmd::Logs { name: "sw-a-1".into(), id: Some("c-2".into()), tail: Some(4096), no_follow: true });
+        assert_eq!(cmd("logs sw-a-1 c-2 --no-follow"), Cmd::Logs { name: "sw-a-1".into(), id: Some("c-2".into()), tail: None, no_follow: true });
         assert_eq!(cmd("console sw-a-1"), Cmd::Console { name: "sw-a-1".into(), tail: None });
         assert_eq!(cmd("console sw-a-1 --tail 1M"), Cmd::Console { name: "sw-a-1".into(), tail: Some(1 << 20) });
         assert_eq!(cmd("console sw-a-1 --tail 300"), Cmd::Console { name: "sw-a-1".into(), tail: Some(300) });

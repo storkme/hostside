@@ -333,6 +333,17 @@ async fn refused_connections(c: &Client, name: &str) -> Option<u64> {
     Some(names.values().filter_map(|n| n.get("refused")?.as_object()).flat_map(|r| r.values()).filter_map(Value::as_u64).sum())
 }
 
+/// The id of the newest command in a `GET …/commands` answer (newest first), the one
+/// `hostside cmds` lists first.
+fn newest_command(v: &Value) -> Option<String> {
+    Some(v.get("commands")?.as_array()?.first()?.get("id")?.as_str()?.to_string())
+}
+
+/// What `run --detach` says on stderr after the command's id.
+fn detached_hint(name: &str, id: &str) -> String {
+    format!("hostside: {id} runs detached; follow it with: hostside logs {name} {id}")
+}
+
 /// A line on stderr that may fail to be written (a closed or broken pipe) without anything else
 /// failing: for what is said after a side effect has already succeeded. (`eprintln!` panics on a
 /// broken pipe, which would turn a done `rm` into a panic status.)
@@ -545,6 +556,30 @@ async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool
 struct RunEnd {
     failed: bool,
     stderr_open: bool,
+    /// The command's exit code, when it ended with one and did not time out.
+    code: Option<i64>,
+    /// Bytes written to stdout, bytes written to stderr, and the first of those (at most
+    /// `HEAD_KEPT`): enough to tell whether the agent's exec line was all the command printed.
+    out_bytes: usize,
+    err_bytes: usize,
+    err_head: Vec<u8>,
+}
+
+/// More than the agent's exec line can be (it writes into a 1 KiB buffer).
+const HEAD_KEPT: usize = 1100;
+
+impl RunEnd {
+    /// Whether the run ended because `program` is not in the sandbox: it exited 127, and all it
+    /// printed is the agent's line `hostside-agent: exec <program>: 2` (2 is ENOENT). The agent
+    /// writes that line when `exec` fails, before the program runs, so the program has printed
+    /// nothing; a program that prints such a line itself prints it after starting and exits as it
+    /// likes, and one that printed anything else too is not taken for a missing one.
+    fn program_not_found(&self, program: &str) -> bool {
+        self.code == Some(127)
+            && self.out_bytes == 0
+            && self.err_bytes == self.err_head.len()
+            && self.err_head == format!("hostside-agent: exec {program}: {}\n", libc::ENOENT).as_bytes()
+    }
 }
 
 /// [`stream_out`], and what the stream ended with.
@@ -562,6 +597,13 @@ async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out
             if *stderr && !data.is_empty() {
                 run_end.stderr_open = !data.ends_with('\n');
             }
+            if *stderr {
+                run_end.err_bytes += data.len();
+                let room = HEAD_KEPT.saturating_sub(run_end.err_head.len());
+                run_end.err_head.extend_from_slice(&data.as_bytes()[..data.len().min(room)]);
+            } else {
+                run_end.out_bytes += data.len();
+            }
             let w: &mut dyn Write = if *stderr { &mut se } else { &mut so };
             let _ = w.write_all(data.as_bytes());
             let _ = w.flush();
@@ -569,6 +611,10 @@ async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out
     })
     .await;
     run_end.failed = matches!(end, ndjson::End::Exit { code: Some(c), timed_out: false, .. } if c != 0);
+    run_end.code = match end {
+        ndjson::End::Exit { code, timed_out: false, .. } => code,
+        _ => None,
+    };
     let (code, msg) = ndjson::outcome(&end);
     if let Some(m) = msg {
         if !json_out || !matches!(end, ndjson::End::Error { .. }) {
@@ -984,6 +1030,15 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             Ok(0)
         }
         Cmd::Logs { name, id, tail, no_follow } => {
+            let id = match id {
+                Some(id) => id,
+                None => {
+                    let (v, _) = c.json(Method::GET, &sb(&name, "/commands"), None).await?;
+                    let id = newest_command(&v).ok_or_else(|| Error::other(format!("{name} has run no command")))?;
+                    say(&format!("hostside: the newest command is {id}"));
+                    id
+                }
+            };
             let mut path = sb(&name, &format!("/commands/{}/logs", pct(&id, false)));
             path.push_str(&logs_query(tail, no_follow));
             let resp = c.open(Method::GET, &path, None).await?;
@@ -1013,9 +1068,15 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             if r.detach {
                 body["detach"] = json!(true);
-                return show!(Method::POST, sb(&r.name, "/commands"), Some(&body), |v: &Value| {
-                    format!("{}\n", v.get("id").and_then(Value::as_str).unwrap_or(""))
-                });
+                let (v, bytes) = c.json(Method::POST, &sb(&r.name, "/commands"), Some(&body)).await?;
+                if json_out {
+                    raw(&bytes);
+                } else {
+                    let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+                    out(&format!("{id}\n"));
+                    say(&detached_hint(&r.name, id));
+                }
+                return Ok(0);
             }
             // The hint reads the sandbox's refused connections before the command and after a
             // failed one; with --json nothing is read or said.
@@ -1025,6 +1086,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
             let mut end = RunEnd::default();
             let code = run_attached(&c, &r.name, &body, json_out, &mut end).await?;
+            if !json_out && end.program_not_found(&r.argv[0]) {
+                say(&format!("hostside: {} was not found in the sandbox", r.argv[0]));
+            }
             if end.failed {
                 if let Some(before) = before {
                     let after = tokio::select! {

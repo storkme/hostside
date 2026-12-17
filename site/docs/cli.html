@@ -339,7 +339,7 @@ not have is <code>broker_not_found</code>.</p>
 and stderr to yours as they come; exits with its exit status. Everything from
 the first word after <code>BOX</code> that is not an option belongs to the command (use
 <code>--</code> before a command that starts with <code>-</code>). <code>--cwd DIR</code>, <code>--env NAME=VALUE</code>, <code>--sudo</code>, <code>--timeout DURATION</code>, <code>--detach</code> (prints the
-command's id). At the output cap, <code>run</code> says on stderr that output past the cap was not kept, waits for the command, and exits with its status. A stream that ends in an error line or a timeout says so on stderr and exits non-zero. A refusal before the stream
+command's id, and says on stderr how to follow it, below). At the output cap, <code>run</code> says on stderr that output past the cap was not kept, waits for the command, and exits with its status. A stream that ends in an error line or a timeout says so on stderr and exits non-zero. A refusal before the stream
 (<code>broker_not_running</code>, as an HTTP error answer) is one line on stderr and
 exit 255.</p>
 <p>When the command itself ends with a non-zero exit and the sandbox's count of
@@ -351,6 +351,20 @@ time or is refused, nothing is said and the exit status is the command's, as
 always. Nothing is said for exit 0, for <code>--detach</code>, for a timeout, an
 interrupt or a command that could not start, or with <code>--json</code>, which reads
 nothing extra.</p>
+<p>A program the sandbox does not have ends the run with the sandbox agent's own
+line on stderr, <code>hostside-agent: exec nosuchprogram: 2</code> (2 is the system's
+"no such file"), and exit 127. When the run exited 127 and that line, for the
+very program named, is the whole of what the command printed (nothing on stdout
+and nothing else on stderr), <code>run</code> adds one line after it on stderr:
+<code>hostside: nosuchprogram was not found in the sandbox</code>. A program that prints
+such a line itself, or any other number after the colon, gets nothing added.
+It is <code>hostside run</code> only: <code>logs</code> reads the agent's line as any other output,
+and <code>shell</code> still reads it for its own check of the terminal helper. Nothing is
+added with <code>--json</code>.</p>
+<p>With <code>--detach</code>, stdout is the command's id and nothing else, so <code>id=$(hostside run BOX --detach -- CMD)</code> holds the id. One line on stderr follows it:
+<code>hostside: c-7 runs detached; follow it with: hostside logs sw-dev-1 c-7</code>.
+It is said whether or not stderr is a terminal, and not with <code>--json</code>, as the
+refused-connections line above.</p>
 <pre tabindex="0"><code class="language-sh">hostside run sw-dev-1 -- npm test
 hostside run sw-dev-1 --sudo --env DEBIAN_FRONTEND=noninteractive -- apt-get install -y jq
 </code></pre>
@@ -366,7 +380,7 @@ kill that fails, just exits. Any other way hostside ends (SIGTERM, a lost
 connection) leaves the command running, as every command is the guest's to
 keep (SPEC.md, <em>Commands</em>): <code>hostside cmds</code> finds it and <code>hostside kill</code>
 stops it.</p>
-<p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX ID [--tail SIZE] [--no-follow]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
+<p><strong><code>cmds BOX [ID]</code></strong>, <strong><code>logs BOX [ID] [--tail SIZE] [--no-follow]</code></strong>, <strong><code>kill BOX ID [--signal SIG]</code></strong>: the sandbox's commands (newest first), one of them, its
 output (followed while it runs; it exits with the command's status when the
 command ends, as <code>run</code> does), and a signal
 (<code>TERM</code> by default; a number or a name). When the agent cut the command log,
@@ -375,9 +389,17 @@ status; the logs read's own stream cap still ends the read with an error.
 <code>--no-follow</code> prints what there is now and exits without waiting: 0 for a
 command that is still running (with <code>--json</code>, the last line is
 <code>{"running": true}</code>), and for one that has ended exactly as without it. It
-works with <code>--tail</code>.</p>
+works with <code>--tail</code>. With no <code>ID</code>, <code>logs</code> reads the newest command of the
+sandbox, the first row <code>hostside cmds BOX</code> lists (the shell's helper and
+detached commands are in that list too), and does exactly what it does when
+that id is given: <code>--tail</code>, <code>--no-follow</code> and the exit status are the same.
+First it says one line on stderr, <code>hostside: the newest command is c-7</code> (the
+real id; also with <code>--json</code>, where it is the only place the id is said). A
+sandbox that has run no command is <code>hostside: sw-dev-1 has run no command</code>,
+exit 255.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run sw-dev-1 --detach -- make -j2<span class="hl-punct">)</span>
 hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --tail 4K
+hostside logs sw-dev-1
 hostside logs sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --no-follow
 hostside kill sw-dev-1 <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span> --signal INT
 </code></pre>
@@ -512,7 +534,9 @@ hostside profile sw-dev-1 github --allow api.example.com
 hostside extend sw-dev-1 15m
 </code></pre>
 <p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong> (also <code>start BOX</code>, its alias), <strong><code>rm BOX</code></strong>: stop it (it prints what the
-session used; a kept sandbox keeps its workspace, and a sandbox that is not
+session used, as <code>sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB</code>, where the two net counts are the bytes the session sent through the
+host's network proxy, into the sandbox and out of it, followed by <code>; workspace kept</code> for a sandbox that is kept, with <code>until DATE (TIME)</code> when it expires, or
+<code>; not kept: the host will delete it</code> for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is the broker's to delete once it has stopped: usually
 within seconds, with no time promised, and it stays listed until then; <code>hostside new</code> keeps a workspace for a day unless it is given <code>--no-keep</code>, when the client may keep), boot a kept one again (<code>--disk SIZE</code> grows it; <code>--timeout DURATION</code> sets
 how long the new session runs, as for <code>new</code>, and the sandbox keeps it for

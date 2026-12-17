@@ -320,7 +320,7 @@ and stderr to yours as they come; exits with its exit status. Everything from
 the first word after `BOX` that is not an option belongs to the command (use
 `--` before a command that starts with `-`). `--cwd DIR`, `--env
 NAME=VALUE`, `--sudo`, `--timeout DURATION`, `--detach` (prints the
-command's id). At the output cap, `run` says on stderr that output past the cap was not kept, waits for the command, and exits with its status. A stream that ends in an error line or a timeout says so on stderr and exits non-zero. A refusal before the stream
+command's id, and says on stderr how to follow it, below). At the output cap, `run` says on stderr that output past the cap was not kept, waits for the command, and exits with its status. A stream that ends in an error line or a timeout says so on stderr and exits non-zero. A refusal before the stream
 (`broker_not_running`, as an HTTP error answer) is one line on stderr and
 exit 255.
 
@@ -334,6 +334,23 @@ time or is refused, nothing is said and the exit status is the command's, as
 always. Nothing is said for exit 0, for `--detach`, for a timeout, an
 interrupt or a command that could not start, or with `--json`, which reads
 nothing extra.
+
+A program the sandbox does not have ends the run with the sandbox agent's own
+line on stderr, `hostside-agent: exec nosuchprogram: 2` (2 is the system's
+"no such file"), and exit 127. When the run exited 127 and that line, for the
+very program named, is the whole of what the command printed (nothing on stdout
+and nothing else on stderr), `run` adds one line after it on stderr:
+`hostside: nosuchprogram was not found in the sandbox`. A program that prints
+such a line itself, or any other number after the colon, gets nothing added.
+It is `hostside run` only: `logs` reads the agent's line as any other output,
+and `shell` still reads it for its own check of the terminal helper. Nothing is
+added with `--json`.
+
+With `--detach`, stdout is the command's id and nothing else, so `id=$(hostside
+run BOX --detach -- CMD)` holds the id. One line on stderr follows it:
+`hostside: c-7 runs detached; follow it with: hostside logs sw-dev-1 c-7`.
+It is said whether or not stderr is a terminal, and not with `--json`, as the
+refused-connections line above.
 
 ```sh
 hostside run sw-dev-1 -- npm test
@@ -353,7 +370,7 @@ connection) leaves the command running, as every command is the guest's to
 keep (SPEC.md, *Commands*): `hostside cmds` finds it and `hostside kill`
 stops it.
 
-**`cmds BOX [ID]`**, **`logs BOX ID [--tail SIZE] [--no-follow]`**, **`kill BOX ID
+**`cmds BOX [ID]`**, **`logs BOX [ID] [--tail SIZE] [--no-follow]`**, **`kill BOX ID
 [--signal SIG]`**: the sandbox's commands (newest first), one of them, its
 output (followed while it runs; it exits with the command's status when the
 command ends, as `run` does), and a signal
@@ -363,11 +380,19 @@ status; the logs read's own stream cap still ends the read with an error.
 `--no-follow` prints what there is now and exits without waiting: 0 for a
 command that is still running (with `--json`, the last line is
 `{"running": true}`), and for one that has ended exactly as without it. It
-works with `--tail`.
+works with `--tail`. With no `ID`, `logs` reads the newest command of the
+sandbox, the first row `hostside cmds BOX` lists (the shell's helper and
+detached commands are in that list too), and does exactly what it does when
+that id is given: `--tail`, `--no-follow` and the exit status are the same.
+First it says one line on stderr, `hostside: the newest command is c-7` (the
+real id; also with `--json`, where it is the only place the id is said). A
+sandbox that has run no command is `hostside: sw-dev-1 has run no command`,
+exit 255.
 
 ```sh
 id=$(hostside run sw-dev-1 --detach -- make -j2)
 hostside logs sw-dev-1 "$id" --tail 4K
+hostside logs sw-dev-1
 hostside logs sw-dev-1 "$id" --no-follow
 hostside kill sw-dev-1 "$id" --signal INT
 ```
@@ -522,7 +547,11 @@ hostside extend sw-dev-1 15m
 ```
 
 **`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the
-session used; a kept sandbox keeps its workspace, and a sandbox that is not
+session used, as `sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out
+7.4 KiB`, where the two net counts are the bytes the session sent through the
+host's network proxy, into the sandbox and out of it, followed by `; workspace
+kept` for a sandbox that is kept, with `until DATE (TIME)` when it expires, or
+`; not kept: the host will delete it` for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is the broker's to delete once it has stopped: usually
 within seconds, with no time promised, and it stays listed until then; `hostside new` keeps a workspace for a day unless it is given `--no-keep`, when the client may keep), boot a kept one again (`--disk SIZE` grows it; `--timeout DURATION` sets
 how long the new session runs, as for `new`, and the sandbox keeps it for

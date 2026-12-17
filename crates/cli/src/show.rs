@@ -356,11 +356,13 @@ pub fn sandbox(b: &Value) -> String {
     table(&rows)
 }
 
-/// A stop's `usage`: `ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`.
+/// A stop's `usage`: `ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`. The two byte counts
+/// are the session's network bytes through the proxy, the outside to the guest and the guest to
+/// the outside (`ingress_bytes`, `egress_bytes`).
 pub fn usage(us: &Value) -> String {
     let part = |k: &str, f: &dyn Fn(u64) -> String| u(us, k).map(f).unwrap_or_else(|| "-".into());
     format!(
-        "ran {}, cpu {}, in {}, out {}",
+        "ran {}, cpu {}, net in {}, net out {}",
         part("duration_ms", &fmt_ms),
         part("active_cpu_ms", &fmt_ms),
         part("ingress_bytes", &fmt_bytes),
@@ -379,6 +381,8 @@ pub fn stopped(b: &Value) -> String {
             Some(e) => out.push_str(&format!("; workspace kept until {e} ({})", when(e))),
             None => out.push_str("; workspace kept"),
         }
+    } else if b.get("persistent").and_then(Value::as_bool) == Some(false) {
+        out.push_str("; not kept: the host will delete it");
     }
     out.push('\n');
     out
@@ -772,7 +776,14 @@ mod tests {
     fn a_stop_and_commands() {
         let b = json!({"name": "sw-dev-1", "status": "stopped", "usage":
             {"active_cpu_ms": 1433, "duration_ms": 270_000, "egress_bytes": 7555, "ingress_bytes": 12360}});
-        assert_eq!(stopped(&b), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB\n");
+        assert_eq!(stopped(&b), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB\n", "no word on keeping when the answer does not say");
+        let mut not_kept = b.clone();
+        not_kept["persistent"] = json!(false);
+        assert_eq!(stopped(&not_kept), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB; not kept: the host will delete it\n");
+        let mut kept = b.clone();
+        kept["persistent"] = json!(true);
+        kept["snapshot"] = json!({"size_bytes": 1024, "expires_at": null});
+        assert_eq!(stopped(&kept), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB; workspace kept\n");
         let cs = json!({"commands": [
             {"id": "c-2", "status": "finished", "exit_code": 137, "signal": "SIGKILL", "timed_out": true,
              "capped": false, "log_full": false, "oom": false,

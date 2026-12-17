@@ -1417,6 +1417,7 @@ async fn new_from_an_environment_and_no_keep_over_a_keeping_default() {
     assert!(o.stdout.lines().any(|l| words(l) == "kept no"), "{o:?}");
     let o = hs(&sock, &["stop", &plain]).await;
     assert!(o.code == 0 && !o.stdout.contains("workspace kept"), "no workspace, so no expiry: {o:?}");
+    assert!(o.stdout.ends_with("; not kept: the host will delete it\n") && o.stdout.contains(", net in "), "{o:?}");
 
     // A duration on --keep overrides the environment's default.
     let o = hs(&sock, &["new", "--environment", "keepy", "--keep", "1d"]).await;
@@ -1873,6 +1874,95 @@ async fn run_while_refused(before: u64, after: u64, exit: i64, global: &[&str], 
     (runner.await.unwrap(), name)
 }
 
+/// A program the sandbox does not have: the agent's line stays, and when it is all the command
+/// printed and its number is 2, `run` adds one line. Nothing else is taken for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_program_is_said_to_be_missing() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let agent = "hostside-agent: exec nosuch: 2\n";
+    program(&h, "nosuch", Program::Instant { stderr: vec![agent.as_bytes().to_vec()], stdout: vec![], exit: 127 });
+    let o = hs(&sock, &["run", &name, "nosuch"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (127, ""), "{o:?}");
+    assert_eq!(o.stderr, format!("{agent}hostside: nosuch was not found in the sandbox\n"), "{o:?}");
+    // `logs` reads the same command as any other: the agent's line, nothing added.
+    let id = hs(&sock, &["cmds", &name]).await.stdout.lines().nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    let o = hs(&sock, &["logs", &name, &id]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (127, agent), "{o:?}");
+    // --json: the stream as it came, nothing added.
+    let o = hs(&sock, &["--json", "run", &name, "nosuch"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (127, ""), "{o:?}");
+
+    // Any other number: nothing added.
+    program(&h, "denied", Program::Instant { stderr: vec![b"hostside-agent: exec denied: 13\n".to_vec()], stdout: vec![], exit: 127 });
+    let o = hs(&sock, &["run", &name, "denied"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (127, "hostside-agent: exec denied: 13\n"), "{o:?}");
+
+    // A program that prints the line itself: another exit status, other output with it, the
+    // line for another program's name, or the line without its newline.
+    // (program, what it prints on stderr, on stdout, its exit status)
+    let cases: [(&str, &[&str], &[&str], i64); 5] = [
+        ("lookalike1", &["hostside-agent: exec lookalike1: 2\n"], &[], 1),
+        ("lookalike2", &["hostside-agent: exec lookalike2: 2\n"], &["out\n"], 127),
+        ("lookalike3", &["before\n", "hostside-agent: exec lookalike3: 2\n"], &[], 127),
+        ("lookalike4", &["hostside-agent: exec other: 2\n"], &[], 127),
+        ("lookalike5", &["hostside-agent: exec lookalike5: 2"], &[], 127),
+    ];
+    for (prog, stderr, stdout, exit) in cases {
+        let said = stderr.concat();
+        let bytes = |l: &[&str]| l.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+        program(&h, prog, Program::Instant { stderr: bytes(stderr), stdout: bytes(stdout), exit });
+        let o = hs(&sock, &["run", &name, prog]).await;
+        assert_eq!((o.code, o.stderr.as_str()), (exit as i32, said.as_str()), "{prog}: {o:?}");
+    }
+}
+
+/// `run --detach`: stdout is the id and nothing else; one line on stderr says how to follow it,
+/// said as the refused-connections line is: not with `--json`, and whether or not stderr is a
+/// terminal (these runs are pipes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_run_says_how_to_follow_it() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    program(&h, "prog", Program::detached());
+    let o = hs(&sock, &["run", &name, "--detach", "prog"]).await;
+    let id = o.stdout.trim().to_string();
+    assert!(id.starts_with("c-") && o.stdout == format!("{id}\n"), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {id} runs detached; follow it with: hostside logs {name} {id}\n"), "{o:?}");
+    let o = hs(&sock, &["--json", "run", &name, "--detach", "prog"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+    assert!(serde_json::from_str::<Value>(&o.stdout).is_ok_and(|v| v["id"].is_string()), "{o:?}");
+}
+
+/// `logs BOX` with no id reads the sandbox's newest command, as if its id were given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_with_no_id_reads_the_newest_command() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    // None yet.
+    let o = hs(&sock, &["logs", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (255, "", format!("hostside: {name} has run no command\n").as_str()), "{o:?}");
+    program(&h, "first", Program::Instant { stderr: vec![], stdout: vec![b"one\n".to_vec()], exit: 0 });
+    program(&h, "second", Program::Instant { stderr: vec![b"two\n".to_vec()], stdout: vec![b"2\n".to_vec()], exit: 3 });
+    hs(&sock, &["run", &name, "first"]).await;
+    let o = hs(&sock, &["run", &name, "second"]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    let list = hs(&sock, &["cmds", &name]).await;
+    let newest = list.stdout.lines().nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    // The newest one's output and exit status, and the id on stderr first.
+    let o = hs(&sock, &["logs", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (3, "2\n"), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: the newest command is {newest}\ntwo\n"), "{o:?}");
+    // The same as with its id given, --tail and --no-follow included.
+    let given = hs(&sock, &["logs", &name, &newest, "--no-follow", "--tail", "1"]).await;
+    let none = hs(&sock, &["logs", &name, "--no-follow", "--tail", "1"]).await;
+    assert_eq!((none.code, none.stdout.as_str()), (given.code, given.stdout.as_str()), "{none:?} {given:?}");
+    assert!(none.stderr.starts_with(&format!("hostside: the newest command is {newest}\n")), "{none:?}");
+}
+
 /// A failed attached `run` that met the wall says so, once, on stderr; nothing else does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_run_says_how_many_connections_were_refused() {
@@ -1895,7 +1985,8 @@ async fn a_failed_run_says_how_many_connections_were_refused() {
     assert!(o.stdout.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()), "{o:?}");
     // Detached: the command's own status is not this call's.
     let (o, _) = run_while_refused(0, 9, 3, &[], true).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: c-") && o.stderr.contains(" runs detached; follow it with: hostside logs "), "only the detach line: {o:?}");
 }
 
 /// A proxy to `upstream` that never answers a `GET` whose path ends in `suffix` once `skip` of

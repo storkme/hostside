@@ -229,7 +229,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "stop",
         Io {
-            human: "one line: `BOX stopped: ran 4m30s, cpu 1.4s, in 12 KiB, out 7.4 KiB`, and the workspace's keeping",
+            human: "one line: `BOX stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`, then `; workspace kept` or `; not kept: the host will delete it`",
             json: "the sandbox's JSON as the broker answered it, with `usage`",
             ends: ORDINARY,
         },

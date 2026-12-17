@@ -299,7 +299,7 @@ async fn network_reads_the_sandboxs_counts() {
         (o.code, o.stdout.as_str(), o.stderr.as_str()),
         (
             0,
-            "the running session, counted now\n\n\
+            "the running session, counted now: every count since it started, across any profile changes\n\n\
              NAME                GRANTED  REFUSED\n\
              (others)            0        not_allowed 12\n\
              registry.npmjs.org  41       -\n\n\
@@ -313,9 +313,10 @@ async fn network_reads_the_sandboxs_counts() {
     let v: Value = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!((o.code, v["live"].as_bool(), v["names"]["registry.npmjs.org"]["granted"].as_u64()), (0, Some(true), Some(41)), "{o:?}");
     // Deleted: the last session's, within its time.
-    assert_eq!(hs(&sock, &["rm", &name]).await.code, 0);
+    let o = hs(&sock, &["rm", &name]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", format!("deleted {name}\n").as_str()), "{o:?}");
     let o = hs(&sock, &["network", &name]).await;
-    assert!(o.code == 0 && o.stdout.starts_with("the last session\n\nNAME"), "{o:?}");
+    assert!(o.code == 0 && o.stdout.starts_with("the last session: every count since it started, across any profile changes\n\nNAME"), "{o:?}");
     let o = hs(&sock, &["network", "sw-assistant-404"]).await;
     assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: "), "{o:?}");
 }
@@ -730,25 +731,38 @@ async fn copies_in_and_out() {
     let f = files(&h);
     assert_eq!(f.get("/work/sandbox/tree/a.txt").map(Vec::as_slice), Some(&b"alpha\n"[..]), "{f:?}");
     assert_eq!(f.get("/work/sandbox/tree/sub/b.txt").map(Vec::as_slice), Some(&b"beta\n"[..]), "{f:?}");
+    assert_eq!((o.stdout.as_str(), o.stderr.as_str()), ("", format!("copied 2 files (11 B) to {name}:/work/sandbox/tree\n").as_str()), "{o:?}");
+    // --json: the same copy says nothing.
+    let o = hs(&sock, &["--json", "cp", local.join("tree").to_str().unwrap(), &format!("{name}:/work/sandbox/")]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "{o:?}");
+    // A directory of one file, under a new name by a relative path.
+    std::fs::create_dir_all(local.join("solo")).unwrap();
+    std::fs::write(local.join("solo/x.txt"), b"x").unwrap();
+    let o = hs(&sock, &["cp", local.join("solo").to_str().unwrap(), &format!("{name}:renamed")]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, format!("copied 1 file (1 B) to {name}:renamed\n").as_str()), "{o:?}");
     // A file under a new name, by a relative path.
     let o = hs(&sock, &["cp", local.join("one.txt").to_str().unwrap(), &format!("{name}:notes/renamed.txt")]).await;
-    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", format!("copied 1 file (4 B) to {name}:notes/renamed.txt\n").as_str()), "{o:?}");
     assert!(files(&h).contains_key("/work/sandbox/notes/renamed.txt"), "{:?}", files(&h).keys());
     // From stdin.
     let o = hs_in(&sock, &["cp", "-", &format!("{name}:/work/in.txt")], b"from stdin").await;
-    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!((o.code, o.stderr.as_str()), (0, format!("copied 1 file (10 B) to {name}:/work/in.txt\n").as_str()), "{o:?}");
     assert_eq!(files(&h).get("/work/in.txt").map(Vec::as_slice), Some(&b"from stdin"[..]));
 
     // Out: to a file, into a directory, to stdout.
     let back = local.join("back.txt");
     let o = hs(&sock, &["cp", &format!("{name}:tree/a.txt"), back.to_str().unwrap()]).await;
-    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", format!("copied 1 file (6 B) to {}\n", back.display()).as_str()), "{o:?}");
+    let o = hs(&sock, &["--json", "cp", &format!("{name}:tree/a.txt"), back.to_str().unwrap()]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "{o:?}");
     assert_eq!(std::fs::read(&back).unwrap(), b"alpha\n");
     let o = hs(&sock, &["cp", &format!("{name}:/work/sandbox/tree/sub/b.txt"), local.to_str().unwrap()]).await;
     assert_eq!(o.code, 0, "{o:?}");
     assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), b"beta\n");
     let o = hs(&sock, &["cp", &format!("{name}:/work/in.txt"), "-"]).await;
-    assert_eq!((o.code, o.stdout.as_str()), (0, "from stdin"), "{o:?}");
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "from stdin", "copied 1 file (10 B) to stdout\n"), "to stdout: {o:?}");
+    let o = hs(&sock, &["--json", "cp", &format!("{name}:/work/in.txt"), "-"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "from stdin", ""), "{o:?}");
     // A file that is not there: the broker's word, and no local file.
     let missing = local.join("missing.txt");
     let o = hs(&sock, &["cp", &format!("{name}:/work/nope.txt"), missing.to_str().unwrap()]).await;
@@ -1751,4 +1765,258 @@ async fn profile_and_grants_usage_names_the_sandbox_first() {
     // The usage error of a missing group prints the same line.
     let o = hs(&sock, &["grants", "sw-x"]).await;
     assert!(o.code == 2 && o.stderr.contains("Usage: hostside grants [OPTIONS] <BOX>"), "{o:?}");
+}
+
+/// `notices --box NAME` keeps the rows of that sandbox; `--wait` waits for one of its own while
+/// the notices of another are held, and the answer of `--json` is the same object with those rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notices_box_lists_one_sandboxs_rows() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let a = h.create("assistant", json!({})).await;
+    let b = h.create("assistant", json!({})).await;
+    program(&h, "prog", Program::detached());
+    let id_a = hs(&sock, &["run", &a, "--detach", "prog"]).await.stdout.trim().to_string();
+    h.until("a's notice", |h| h.sql::<i64>("SELECT COUNT(*) FROM notices WHERE acked IS NULL") == 1).await;
+    // Only a's rows; a name that has none prints nothing, as an empty list does.
+    let o = hs(&sock, &["notices", "--box", &a]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stdout.lines().count(), 2, "a header and one row: {o:?}");
+    assert!(o.stdout.contains(&a) && o.stdout.contains(&format!("cmd={id_a}")), "{o:?}");
+    let o = hs(&sock, &["notices", "--box", &b]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "{o:?}");
+    let o = hs(&sock, &["--json", "notices", "--box", &b]).await;
+    assert_eq!((o.code, serde_json::from_str::<Value>(&o.stdout).unwrap()), (0, json!({"notices": []})), "{o:?}");
+    let o = hs(&sock, &["--json", "notices", "--box", &a]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((v["notices"].as_array().unwrap().len(), v["notices"][0]["sandbox"].clone()), (1, json!(a)), "{o:?}");
+    // Not a sandbox name: a usage error, before any call.
+    let o = hs(&sock, &["notices", "--box", "no/such"]).await;
+    assert!(o.code == 2 && o.stderr.contains("is not a sandbox name"), "{o:?}");
+    // `--wait` for b, with a's notice held: it ends when its time is out, with nothing...
+    let t = std::time::Instant::now();
+    let o = hs(&sock, &["notices", "--box", &b, "--wait", "2s"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    assert!(t.elapsed() >= Duration::from_millis(1900) && t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    // ...and with b's own, as soon as it comes.
+    let waiter = {
+        let (sock, b) = (sock.clone(), b.clone());
+        tokio::spawn(async move { hs(&sock, &["notices", "--box", &b, "--wait", "100s"]).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let id_b = hs(&sock, &["run", &b, "--detach", "prog"]).await.stdout.trim().to_string();
+    let o = waiter.await.unwrap();
+    assert!(o.code == 0 && o.stdout.contains(&format!("cmd={id_b}")) && !o.stdout.contains(&format!("cmd={id_a}")), "{o:?}");
+    // `--wait` with none of the sandbox's own held and a notice already there: at once.
+    let o = hs(&sock, &["notices", "--box", &a, "--wait", "100s"]).await;
+    assert!(o.code == 0 && o.stdout.contains(&format!("cmd={id_a}")), "{o:?}");
+    // `ack` has no `--box`.
+    let o = hs(&sock, &["notices", "ack", "1", "--box", &a]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+}
+
+/// A held command that ends with `exit` while the sandbox's refused connections go from `before`
+/// to `after`: what `hostside RUN_ARGS...` prints. The command prints `hello`.
+async fn run_while_refused(before: u64, after: u64, exit: i64, global: &[&str], detach: bool) -> (Out, String) {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let names = |n: u64| json!({"pypi.org": {"granted": 1, "refused": if n == 0 { json!({}) } else { json!({"not_allowed": n}) }}});
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&name)).unwrap().next_names = names(before);
+    program(&h, "held", Program::Held { stdout: b"hello\n".to_vec(), exit });
+    let mut args: Vec<String> = global.iter().map(|s| s.to_string()).collect();
+    args.extend(["run".to_string(), name.clone()]);
+    if detach {
+        args.push("--detach".into());
+    }
+    args.push("held".into());
+    let execs = h.frames_to("exec").len();
+    let runner = {
+        let sock = sock.clone();
+        tokio::spawn(async move {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            hs(&sock, &a).await
+        })
+    };
+    h.until("the command", |h| h.frames_to("exec").len() > execs).await;
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&name)).unwrap().next_names = names(after);
+    h.fake.lock().unwrap().release = true;
+    (runner.await.unwrap(), name)
+}
+
+/// A failed attached `run` that met the wall says so, once, on stderr; nothing else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_run_says_how_many_connections_were_refused() {
+    let (o, name) = run_while_refused(2, 5, 3, &[], false).await;
+    assert_eq!((o.code, o.stdout.as_str()), (3, "hello\n"), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: 3 connections were refused while this ran; hostside network {name} lists them\n"), "{o:?}");
+    // One: singular.
+    let (o, name) = run_while_refused(0, 1, 1, &[], false).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: 1 connection was refused while this ran; hostside network {name} lists them\n"), "{o:?}");
+    // Refusals from before the run are not this run's.
+    let (o, _) = run_while_refused(4, 4, 3, &[], false).await;
+    assert_eq!((o.code, o.stderr.as_str()), (3, ""), "{o:?}");
+    // The command succeeded: no hint, whatever was refused.
+    let (o, _) = run_while_refused(0, 9, 0, &[], false).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "hello\n", ""), "{o:?}");
+    // --json: the stream as it came, nothing added.
+    let (o, _) = run_while_refused(0, 9, 3, &["--json"], false).await;
+    assert_eq!((o.code, o.stderr.as_str()), (3, ""), "{o:?}");
+    assert!(o.stdout.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()), "{o:?}");
+    // Detached: the command's own status is not this call's.
+    let (o, _) = run_while_refused(0, 9, 3, &[], true).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+}
+
+/// A proxy to `upstream` that never answers a `GET` whose path ends in `suffix` once `skip` of
+/// them have been let through: a broker that stalls on one call.
+fn stall_proxy(dir: &Path, upstream: PathBuf, suffix: &'static str, skip: usize) -> PathBuf {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let path = dir.join("stall.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind stall proxy");
+    let seen = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (upstream, seen) = (upstream.clone(), seen.clone());
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let (upstream, seen) = (upstream.clone(), seen.clone());
+                    async move {
+                        if req.method() == hyper::Method::GET && req.uri().path().ends_with(suffix) && seen.fetch_add(1, Ordering::SeqCst) >= skip {
+                            std::future::pending::<()>().await;
+                        }
+                        let up = tokio::net::UnixStream::connect(&upstream).await?;
+                        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(up)).await.map_err(std::io::Error::other)?;
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        tx.send_request(req).await.map_err(std::io::Error::other)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+    path
+}
+
+/// SIGINT to a child, as Ctrl-C does, by the `kill` program.
+async fn interrupt(child: &tokio::process::Child) {
+    let ok = tokio::process::Command::new("kill").args(["-INT", &child.id().unwrap().to_string()]).status().await.unwrap();
+    assert!(ok.success());
+}
+
+async fn spawn_hs(sock: &Path, args: &[&str]) -> tokio::process::Child {
+    tokio::process::Command::new(bin())
+        .arg("--sock")
+        .arg(sock)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// A Ctrl-C while the hint's second read of the counts stalls ends the run at once, with the
+/// command's status and no hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_during_the_hints_second_read_ends_it() {
+    let h = start().await;
+    let proxy = stall_proxy(&h.dir, h.sock("assistant"), "/network", 1);
+    let name = h.create("assistant", json!({})).await;
+    program(&h, "fails", Program::Instant { stderr: vec![], stdout: vec![b"x\n".to_vec()], exit: 3 });
+    let mut child = spawn_hs(&proxy, &["run", &name, "fails"]).await;
+    // The command is over at once; the second read of the counts then stalls (2 s at most).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = std::time::Instant::now();
+    interrupt(&child).await;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap();
+    assert!(t.elapsed() < Duration::from_millis(1000), "{:?}", t.elapsed());
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
+    assert_eq!((status.code(), err.as_str()), (Some(3), ""), "{err}");
+}
+
+/// The hint starts a line of its own when the command's stderr did not end one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hint_does_not_glue_to_the_commands_last_line() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let names = |n: u64| json!({"pypi.org": {"granted": 0, "refused": {"not_allowed": n}}});
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&name)).unwrap().next_names = names(0);
+    // `started` is held back, so the counts rise before the command's output comes.
+    h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
+    program(&h, "fails", Program::Instant { stderr: vec![b"error".to_vec()], stdout: vec![], exit: 3 });
+    let execs = h.frames_to("exec").len();
+    let run = {
+        let (sock, name) = (sock.clone(), name.clone());
+        tokio::spawn(async move { hs(&sock, &["run", &name, "fails"]).await })
+    };
+    h.until("the command", |h| h.frames_to("exec").len() > execs).await;
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&name)).unwrap().next_names = names(2);
+    let o = run.await.unwrap();
+    assert_eq!(o.code, 3, "{o:?}");
+    assert_eq!(o.stderr, format!("error\nhostside: 2 connections were refused while this ran; hostside network {name} lists them\n"), "{o:?}");
+}
+
+/// `notices --box --wait` keeps to its time: a short one ends soon, a stalled broker ends it at its
+/// time with nothing, and Ctrl-C ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notices_box_wait_keeps_to_its_time() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let t = std::time::Instant::now();
+    let o = hs(&sock, &["notices", "--box", &name, "--wait", "100ms"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    assert!(t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
+    let proxy = stall_proxy(&h.dir, sock.clone(), "/v1/notices", 0);
+    let t = std::time::Instant::now();
+    let o = hs(&proxy, &["--json", "notices", "--box", &name, "--wait", "1s"]).await;
+    assert_eq!((o.code, serde_json::from_str::<Value>(&o.stdout).unwrap()), (0, json!({"notices": []})), "{o:?}");
+    assert!(t.elapsed() >= Duration::from_millis(900) && t.elapsed() < Duration::from_millis(2500), "{:?}", t.elapsed());
+    let mut child = spawn_hs(&proxy, &["notices", "--box", &name, "--wait", "100s"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    interrupt(&child).await;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.expect("Ctrl-C ends it").unwrap();
+    assert_eq!(status.code(), None, "ended by the signal");
+}
+
+/// What is said after a side effect that succeeded is never a panic: with stderr closed, or a pipe
+/// nobody reads, `rm` and `cp` of a directory still exit 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_line_after_the_side_effect_survives_a_closed_stderr() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    let name = h.create("assistant", json!({})).await;
+    let tree = h.dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("a.txt"), b"a").unwrap();
+    // fd 2 closed.
+    let o = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg("exec \"$0\" --sock \"$1\" cp \"$2\" \"$3:/work/sandbox/\" 2>&-")
+        .args([bin(), sock.to_str().unwrap(), tree.to_str().unwrap(), &name])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    // A pipe whose reader is gone.
+    let mut child = spawn_hs(&sock, &["cp", tree.to_str().unwrap(), &format!("{name}:/work/other/")]).await;
+    drop(child.stderr.take());
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let mut child = spawn_hs(&sock, &["rm", &name]).await;
+    drop(child.stderr.take());
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(!hs(&sock, &["--json", "ls"]).await.stdout.contains(&name));
 }

@@ -703,9 +703,15 @@ pub enum Commands {
                       ack ID...` acks it, and you ack once the notice is durably recorded on \
                       your side, not when you have read it. `--wait DURATION` waits for one \
                       to come when there is none (at most 2m); `--json` prints the broker's \
-                      answer as it came.\n\
+                      answer as it came. `--box BOX` lists only the notices of that sandbox: \
+                      the broker is asked as before and the other rows are left out here \
+                      (with `--json`, the same object with only those rows). With `--box`, \
+                      `--wait` waits for a notice of that sandbox, up to its duration, even \
+                      while notices of other sandboxes are listed; hostside then asks the \
+                      broker once a second.\n\
                       \n\
                       hostside notices\n\
+                      hostside notices --box sw-dev-1\n\
                       hostside notices --wait 90s\n\
                       hostside notices ack 412 413",
         after_long_help = "Exit status: 0; 1 the broker refused (`ack` of an id that is not \
@@ -715,13 +721,22 @@ pub enum Commands {
     )]
     Notices {
         #[arg(
+            long = "box",
+            value_name = "BOX",
+            help = "only the notices of this sandbox",
+            long_help = "Only the notices of this sandbox: the rows of the others are left \
+                         out of what is printed. A name that no notice carries prints nothing."
+        )]
+        name: Option<String>,
+        #[arg(
             long = "wait",
             value_name = "DURATION",
             value_parser = notices_wait_ms,
             help = "wait for a notice if there is none: at most 2m",
             long_help = "If there is no notice, wait for one to come: a duration as for \
                          --timeout, at most 2m (the broker's longest wait). It returns at once \
-                         when there is one, and prints nothing if none came."
+                         when there is one, and prints nothing if none came. With --box it \
+                         waits for a notice of that sandbox, and not for any notice."
         )]
         wait_ms: Option<u64>,
         #[command(subcommand)]
@@ -744,6 +759,11 @@ pub enum Commands {
                       follows a symlink). LOCAL may be a directory to copy into. The file is \
                       written aside and renamed at the end, so a transfer that breaks leaves \
                       no short file behind.\n\
+                      \n\
+                      A copy that succeeds says one line on stderr: `copied 14 files (2.3 \
+                      MiB) to sw-dev-1:/work/sandbox/src`, or `copied 1 file (6 B) to \
+                      ./a.txt` for a file out, `copied 1 file (6 B) to stdout` for a copy out \
+                      to `-`. `--json` says nothing.\n\
                       \n\
                       hostside cp ./src sw-dev-1:/work/sandbox/\n\
                       hostside cp sw-dev-1:coverage/report.txt .\n\
@@ -774,8 +794,11 @@ pub enum Commands {
                       hosts of your own, beside the profiles or alone (then with deny-all). \
                       The change states the sandbox's whole network: with no `--allow` the \
                       sandbox keeps no hosts of its own. Your client's rule decides \
-                      which moves it allows; one it does not is a refusal, `hostside: \
-                      broker_widen: ...`, exit 1.\n\
+                      which moves it allows. A move it does not allow is a refusal, exit 1: \
+                      `hostside: broker_widen: ...` when the network would be wider than the \
+                      rule lets it become, and `hostside: broker_refused: ...` when `--allow` \
+                      names hosts and your client may not name its own (only a trusted client \
+                      may).\n\
                       \n\
                       hostside profile sw-dev-1 deny-all\n\
                       hostside profile sw-dev-1 github deps-rust\n\
@@ -1622,7 +1645,7 @@ pub enum Cmd {
     Console { name: String, tail: Option<u64> },
     Network { name: String },
     Kill { name: String, id: String, signal: Option<i64> },
-    Notices { wait_ms: Option<u64> },
+    Notices { wait_ms: Option<u64>, name: Option<String> },
     NoticesAck { ids: Vec<u64> },
     Cp { from: Loc, to: Loc },
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
@@ -1673,14 +1696,15 @@ fn notices_wait_ms(s: &str) -> Result<u64, String> {
     })
 }
 
-/// `wait_ms` is deliberately checked here as well as by the broker: an impossible wait is a
-/// usage error and never opens a request.
+/// `--wait` of `new`, `resume` and `environment build`: a duration from 1 ms to 1 h, checked here
+/// as well as by the broker (whose limit is `wait_ms`, in milliseconds): an impossible wait is a
+/// usage error in the words the user typed, and never opens a request.
 fn wait_ms(s: &str) -> Result<u64, String> {
     duration_ms(s).and_then(|ms| {
         if (1..=3_600_000).contains(&ms) {
             Ok(ms)
         } else {
-            Err("wait_ms must be a whole number from 1 to 3600000".into())
+            Err("a wait is at most 1h (3600 seconds)".into())
         }
     })
 }
@@ -1855,6 +1879,27 @@ pub fn command() -> Command {
     cmd
 }
 
+/// `-C PATH` of `git` sits before the verb. After it, clap's own refusal tells the user to write
+/// `-- -C`, which is not what they meant: say where it goes. Any other error is returned as it is.
+fn git_c_after_the_verb(root: &mut Command, words: &[OsString], e: clap::Error) -> clap::Error {
+    use clap::error::ContextKind;
+    let is_c = e.kind() == ErrorKind::UnknownArgument && e.get(ContextKind::InvalidArg).is_some_and(|a| a.to_string().starts_with("-C"));
+    if !is_c {
+        return e;
+    }
+    let words: Vec<&str> = words.iter().filter_map(|w| w.to_str()).collect();
+    let verb = words.iter().position(|w| *w == "git").and_then(|g| words[g + 1..].iter().find(|w| matches!(**w, "push" | "fetch")));
+    match verb {
+        Some(verb) => usage_at(
+            root,
+            &["git", if *verb == "push" { "push" } else { "fetch" }],
+            ErrorKind::UnknownArgument,
+            &format!("unexpected argument '-C' found\n\n  tip: -C PATH goes before the verb: hostside git -C PATH {verb} BOX"),
+        ),
+        None => e,
+    }
+}
+
 /// An option's value is the next word, whatever it looks like (`--task -WIP`, `--rev -foo`,
 /// `--sock --`), for every option, as the hand-written parser read them. A flag takes none, so
 /// it never swallows the word after it.
@@ -1894,7 +1939,10 @@ where
     if head(words).word.is_some_and(|i| words[i].as_os_str() == "--") {
         return Err(cmd.error(ErrorKind::UnknownArgument, "unexpected argument '--' found"));
     }
-    let m = cmd.try_get_matches_from_mut(argv)?;
+    let m = match cmd.try_get_matches_from_mut(argv.clone()) {
+        Ok(m) => m,
+        Err(e) => return Err(git_c_after_the_verb(cmd, words, e)),
+    };
     let cli = Cli::from_arg_matches(&m)?;
     let sub = match cli.cmd {
         Some(c) => {
@@ -1927,7 +1975,7 @@ impl Commands {
             Commands::Console { name, .. } => vec![box_of(&["console"], name)],
             Commands::Network { name } => vec![box_of(&["network"], name)],
             Commands::Kill { name, .. } => vec![box_of(&["kill"], name)],
-            Commands::Notices { .. } => Vec::new(),
+            Commands::Notices { name, .. } => name.iter().map(|n| box_of(&["notices"], n)).collect(),
             Commands::Cp { src, dst } => [src, dst]
                 .into_iter()
                 .filter_map(|s| match loc(s) {
@@ -1979,7 +2027,7 @@ impl Commands {
             Commands::Network { name } => Cmd::Network { name },
             Commands::Kill { name, id, signal } => Cmd::Kill { name, id, signal },
             Commands::Notices { cmd: Some(NoticesCommands::Ack { ids }), .. } => Cmd::NoticesAck { ids },
-            Commands::Notices { wait_ms, cmd: None } => Cmd::Notices { wait_ms },
+            Commands::Notices { wait_ms, name, cmd: None } => Cmd::Notices { wait_ms, name },
             Commands::Cp { src, dst } => {
                 let (from, to) = (loc(&src), loc(&dst));
                 let mut error = |msg: &str| usage(root, "cp", ErrorKind::InvalidValue, msg);
@@ -2643,7 +2691,10 @@ mod tests {
             }
         }
         assert!(err("new --wait 0").contains("a duration must be more than zero"));
-        assert!(err("new --wait 2h").contains("wait_ms must be a whole number from 1 to 3600000"));
+        assert!(err("new --wait 2h").contains("a wait is at most 1h"));
+        assert!(err("resume sw-a-1 --wait 2h").contains("a wait is at most 1h"));
+        assert!(err("environment build rust-web env --wait 61m").contains("a wait is at most 1h"));
+        assert!(!err("new --wait 2h").contains("wait_ms"));
         assert!(err("new --wait soon").contains("is not a duration"));
         assert!(err("new extra").contains("unexpected argument 'extra'"));
     }
@@ -2835,9 +2886,9 @@ mod tests {
         assert_eq!(cmd("network sw-a-1"), Cmd::Network { name: "sw-a-1".into() });
         assert_eq!(cmd("kill sw-a-1 c-2 --signal KILL"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: Some(9) });
         assert_eq!(cmd("kill sw-a-1 c-2"), Cmd::Kill { name: "sw-a-1".into(), id: "c-2".into(), signal: None });
-        assert_eq!(cmd("notices"), Cmd::Notices { wait_ms: None });
-        assert_eq!(cmd("notices --wait 90s"), Cmd::Notices { wait_ms: Some(90_000) });
-        assert_eq!(cmd("notices --wait 2m"), Cmd::Notices { wait_ms: Some(120_000) });
+        assert_eq!(cmd("notices"), Cmd::Notices { wait_ms: None, name: None });
+        assert_eq!(cmd("notices --wait 90s"), Cmd::Notices { wait_ms: Some(90_000), name: None });
+        assert_eq!(cmd("notices --wait 2m"), Cmd::Notices { wait_ms: Some(120_000), name: None });
         assert_eq!(cmd("notices ack 412"), Cmd::NoticesAck { ids: vec![412] });
         assert_eq!(cmd("notices ack 412 413 9"), Cmd::NoticesAck { ids: vec![412, 413, 9] });
         // A wait past the broker's 120 s is a usage error naming the most; so is none, a word, or an ack of nothing.
@@ -2845,6 +2896,16 @@ mod tests {
         assert!(err("notices --wait 3m").contains("at most 2m"));
         assert!(err("notices --wait soon").contains("not a duration"));
         assert!(err("notices --wait 0").contains("--wait"));
+        assert_eq!(cmd("notices --box sw-a-1"), Cmd::Notices { wait_ms: None, name: Some("sw-a-1".into()) });
+        assert_eq!(cmd("notices --box sw-a-1 --wait 5s"), Cmd::Notices { wait_ms: Some(5_000), name: Some("sw-a-1".into()) });
+        assert!(err("notices --box a/b").contains("is not a sandbox name"));
+        assert!(err("notices ack 1 --box sw-a-1").contains("--box"));
+        for verb in ["push", "fetch"] {
+            let e = err(&format!("git {verb} sw-a-1 -C /tmp/x"));
+            assert!(e.contains(&format!("tip: -C PATH goes before the verb: hostside git -C PATH {verb} BOX")), "{e}");
+            assert!(!e.contains("-- -C"), "{e}");
+        }
+        assert!(matches!(cmd("git -C /tmp/x push sw-a-1"), Cmd::GitPush(_)));
         assert!(err("notices ack").contains("<ID>"), "{}", err("notices ack"));
         assert!(err("notices ack x").contains("invalid value"), "{}", err("notices ack x"));
         assert!(err("notices ack 1 --wait 5s").contains("--wait"), "{}", err("notices ack 1 --wait 5s"));

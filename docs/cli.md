@@ -238,7 +238,8 @@ profile, the grants) comes from the broker's config for your client, or from
 the environment's defaults, and what
 you give the broker may clamp (SPEC.md, *Limits*).
 
-`--wait` has the same duration syntax as `--timeout` and asks the broker to
+`--wait` has the same duration syntax as `--timeout`, at most `1h` (a longer
+one is a usage error, exit 2, before anything is sent), and asks the broker to
 wait for running or host-capacity room. If no answer has come after two
 seconds, hostside writes `hostside: this call may be waiting for room;
 hostside status shows it` on stderr. It does not wait for any other refusal.
@@ -310,6 +311,17 @@ command's id). At the output cap, `run` says on stderr that output past the cap 
 (`broker_not_running`, as an HTTP error answer) is one line on stderr and
 exit 255.
 
+When the command itself ends with a non-zero exit and the sandbox's count of
+refused connections rose while it ran, `run` adds one line on stderr after
+the command's output: `hostside: 3 connections were refused while this ran;
+hostside network sw-dev-1 lists them` (`1 connection was refused` for one).
+It reads the counts `hostside network` shows once before the command starts
+and once after it fails, each read given 2 s: if either does not answer in
+time or is refused, nothing is said and the exit status is the command's, as
+always. Nothing is said for exit 0, for `--detach`, for a timeout, an
+interrupt or a command that could not start, or with `--json`, which reads
+nothing extra.
+
 ```sh
 hostside run sw-dev-1 -- npm test
 hostside run sw-dev-1 --sudo --env DEBIAN_FRONTEND=noninteractive -- apt-get install -y jq
@@ -374,7 +386,10 @@ has a `WARNED` column, by the same words (`tls_name`, …): the connection
 went through. While the
 sandbox runs, the running session's, read now; once it has stopped, its
 last session's; and, like the console, for a while after it ends and is
-deleted (until its `logs_until`). A first line says which, then the names
+deleted (until its `logs_until`). A first line says which and what the
+counts cover: every count since the session started, across any profile
+changes (a name refused before a move to a profile that allows it keeps its
+refusals in the count, beside the grants since). Then the names
 as columns, then the capabilities if any were called; `--json` prints the
 broker's `{"live", "names", "caps"}`. A sandbox past its time is
 `broker_not_found`; one whose end kept no counts (a guest the host lost, or
@@ -385,7 +400,7 @@ counts*).
 
 ```
 $ hostside network sw-dev-1
-the running session, counted now
+the running session, counted now: every count since it started, across any profile changes
 
 NAME                GRANTED  REFUSED
 (others)            0        not_allowed 12
@@ -396,7 +411,7 @@ CAPABILITY  GRANTED  REFUSED
 github.pr   2        too_large 1
 ```
 
-**`notices [--wait DURATION]`**, **`notices ack ID...`**: the notices the
+**`notices [--box BOX] [--wait DURATION]`**, **`notices ack ID...`**: the notices the
 broker holds for your client (a sandbox stopped, a command done, a warning
 before a cut or a delete: SPEC.md, *Notices*) that you have not acked,
 oldest first. One line each: `ID`, when, the kind (the notice's `type`), the
@@ -408,10 +423,19 @@ durably recorded on your side, not when you have read it. `ack` takes
 one or more ids and prints nothing; an id that is not one of yours is
 `broker_not_found`, and the ids before it were acked. `--wait DURATION` waits for a notice when there is none
 (at most `2m`, the broker's longest wait; a longer one is a usage error),
-and returns at once when there is one. Exit 0, or 1 for a refusal.
+and returns at once when there is one. `--box BOX` lists only the
+notices of that sandbox: hostside asks the broker as before and prints only
+the rows whose sandbox is `BOX` (judged as any `BOX` is: a bad name is a
+usage error, exit 2); with `--json`, the same `{"notices": [...]}` object
+with only those rows, and any other key as it came. A sandbox with no
+notices prints nothing, as an empty list does. With `--wait`, `--box` waits
+for a notice of that sandbox, up to the duration given: the broker's wait
+ends at the first notice of any sandbox, so while it holds others' notices
+hostside asks it once a second. `ack` takes no `--box`. Exit 0, or 1 for a refusal.
 
 ```sh
 hostside notices
+hostside notices --box sw-dev-1
 hostside notices --wait 90s
 hostside notices ack 412 413
 ```
@@ -435,6 +459,16 @@ hostside notices ack 412 413
   short file behind.
 - `-` is stdin (read whole) or stdout.
 
+A copy that succeeds says one line on stderr, in one form: `copied 14 files
+(2.3 MiB) to sw-dev-1:/work/sandbox/src` for a directory in (the files counted
+before compression), `copied 1 file (4 B) to sw-dev-1:/work/sandbox/a.txt` for
+a file or stdin in, and `copied 1 file (6 B) to ./a.txt` for a file out (the
+local path it was written to, or `copied 1 file (6 B) to stdout` for a copy
+out to `-`: the line is on stderr, so the bytes on stdout are untouched);
+`--json` prints no line for any. A line that cannot be written (stderr closed
+or a broken pipe) is dropped: it comes after the copy, the delete or the
+command, and never changes the exit status.
+
 ```sh
 hostside cp ./src sw-dev-1:/work/sandbox/
 hostside cp sw-dev-1:coverage/report.txt .
@@ -446,7 +480,9 @@ hostside cp sw-dev-1:out.json - | jq .
 client's rule decides which moves it allows, a list judged by every name any
 of its profiles allows: SPEC.md, *Profiles that compose*; as for `new`, one
 is sent as `profile` and several as `profiles`, and the broker judges them,
-exit 1 for a refusal), with hosts of your own as `new --allow` takes
+exit 1 for a refusal: `broker_widen` for a move the client's rule does not
+allow, `broker_refused` for `--allow` from a client that may not name its own
+hosts), with hosts of your own as `new --allow` takes
 them (at least one `PROFILE` or one `--allow`; `--allow` alone is `deny-all`
 and those hosts). A change states the sandbox's whole network: `profile` without
 `--allow` leaves it no hosts of its own, so `hostside profile BOX
@@ -480,7 +516,8 @@ how long the new session runs, as for `new`, and the sandbox keeps it for
 its later resumes; `--wait
 DURATION` waits for running or capacity room with the same syntax and
 two-second stderr line as `new --wait`; the grant
-options select among those it had), and delete it with its workspace.
+options select among those it had), and delete it with its workspace. A
+successful `rm` says `deleted sw-dev-1` on stderr (nothing with `--json`).
 
 ```sh
 hostside stop sw-dev-1 && hostside resume sw-dev-1
@@ -1021,7 +1058,8 @@ the git command of its name does, and where git refuses, it refuses with
 git's reason and says what to do instead; what git can do and these cannot
 (a forced push, a delete, a tag) is refused by name, never done another
 way, and nothing is accepted and then ignored. `-C PATH` sits on `git`, as
-`git -C PATH` does: the local repository, where its `.git` is or a
+`git -C PATH` does (`hostside git -C PATH push BOX`; after the verb it is a
+usage error, exit 2, which says so): the local repository, where its `.git` is or a
 directory under it (a linked worktree works, and a bare one); without it,
 the repository of the current directory, and a directory outside any
 repository is refused. The socket is looked for first, as for every

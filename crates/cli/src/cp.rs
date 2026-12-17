@@ -78,7 +78,7 @@ fn too_big(t: &Tar) -> bool {
 /// A tree, as entries under `name`: directories, regular files and symlinks
 /// (kept as links; the agent takes one only if it stays inside the copy).
 /// Anything else stops the copy, since the agent would refuse it.
-fn add_tree(t: &mut Tar, path: &Path, name: &str, follow: bool) -> Result<(), String> {
+fn add_tree(t: &mut Tar, path: &Path, name: &str, follow: bool, tally: &mut Tally) -> Result<(), String> {
     let meta = if follow { fs::metadata(path) } else { fs::symlink_metadata(path) }
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mtime = meta.mtime().max(0) as u64;
@@ -97,7 +97,7 @@ fn add_tree(t: &mut Tar, path: &Path, name: &str, follow: bool) -> Result<(), St
         kids.sort_by_key(|k| k.file_name());
         for k in kids {
             let kname = k.file_name().to_string_lossy().into_owned();
-            add_tree(t, &k.path(), &format!("{name}/{kname}"), false)?;
+            add_tree(t, &k.path(), &format!("{name}/{kname}"), false, tally)?;
             if too_big(t) {
                 return Err(format!("{} is too large to upload", path.display()));
             }
@@ -106,6 +106,8 @@ fn add_tree(t: &mut Tar, path: &Path, name: &str, follow: bool) -> Result<(), St
         let f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut h = header(tar::EntryType::Regular, meta.permissions().mode(), mtime, meta.len());
         t.append_data(&mut h, name, f.take(meta.len())).map_err(|e| format!("{}: {e}", path.display()))?;
+        tally.files += 1;
+        tally.bytes += meta.len();
     } else {
         return Err(format!(
             "{}: not a file, a directory or a symlink (the sandbox takes no other kind)",
@@ -115,8 +117,22 @@ fn add_tree(t: &mut Tar, path: &Path, name: &str, follow: bool) -> Result<(), St
     Ok(())
 }
 
+/// What an upload holds: its regular files, and their bytes before they are compressed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Tally {
+    pub files: u64,
+    pub bytes: u64,
+}
+
 /// The tar.gz of one upload.
+#[cfg(test)]
 pub fn archive(local: &str, entry: &str) -> Result<Vec<u8>, String> {
+    archive_counted(local, entry).map(|(gz, _)| gz)
+}
+
+/// The tar.gz of one upload, and what is in it.
+pub fn archive_counted(local: &str, entry: &str) -> Result<(Vec<u8>, Tally), String> {
+    let mut tally = Tally::default();
     let mut t = tar::Builder::new(GzEncoder::new(Vec::new(), flate2::Compression::default()));
     t.follow_symlinks(false);
     if local == "-" {
@@ -128,17 +144,19 @@ pub fn archive(local: &str, entry: &str) -> Result<Vec<u8>, String> {
         let now = crate::units::now_ms().max(0) as u64 / 1000;
         let mut h = header(tar::EntryType::Regular, 0o644, now, data.len() as u64);
         t.append_data(&mut h, entry, data.as_slice()).map_err(|e| format!("stdin: {e}"))?;
+        tally.files = 1;
+        tally.bytes = data.len() as u64;
     } else {
         // The path named is followed if it is a link, as cp does; links inside a directory are kept.
-        add_tree(&mut t, Path::new(local), entry, true)?;
+        add_tree(&mut t, Path::new(local), entry, true, &mut tally)?;
     }
     let gz = t.into_inner().map_err(|e| format!("the archive: {e}"))?;
-    gz.finish().map_err(|e| format!("the archive: {e}"))
+    gz.finish().map(|gz| (gz, tally)).map_err(|e| format!("the archive: {e}"))
 }
 
-pub async fn upload(c: &Client, local: &str, name: &str, remote: &str) -> Result<(), Error> {
+pub async fn upload(c: &Client, local: &str, name: &str, remote: &str) -> Result<Option<String>, Error> {
     let d = dest(remote, local).map_err(Error::other)?;
-    let body = archive(local, &d.entry).map_err(Error::other)?;
+    let (body, tally) = archive_counted(local, &d.entry).map_err(Error::other)?;
     let mut path = sb(name, "/files");
     if let Some(cwd) = &d.cwd {
         path.push_str(&format!("?cwd={}", pct(cwd, true)));
@@ -148,7 +166,12 @@ pub async fn upload(c: &Client, local: &str, name: &str, remote: &str) -> Result
     let status = resp.status();
     let bytes = crate::api::read_all(resp.into_body()).await?;
     if status.is_success() {
-        return Ok(());
+        let at = match &d.cwd {
+            Some(cwd) => format!("{}/{}", cwd.trim_end_matches('/'), d.entry),
+            None => d.entry.clone(),
+        };
+        let n = tally.files;
+        return Ok(Some(format!("copied {n} file{} ({}) to {name}:{at}", if n == 1 { "" } else { "s" }, crate::units::fmt_bytes(tally.bytes))));
     }
     let e = crate::api::refusal(status.as_u16(), bytes);
     // A file onto a directory is refused whole, with nothing written: say how to copy into it.
@@ -173,7 +196,7 @@ pub fn local_target(local: &str, remote: &str) -> Result<PathBuf, String> {
     Ok(Path::new(local).join(name))
 }
 
-pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Result<(), Error> {
+pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Result<Option<String>, Error> {
     if remote.is_empty() || remote.ends_with('/') {
         return Err(Error::other("a copy out is of one file: name it (BOX:PATH, not a directory)"));
     }
@@ -182,14 +205,16 @@ pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Resu
     let mut body = resp.into_body();
     if local == "-" {
         let mut out = std::io::stdout().lock();
+        let mut bytes = 0u64;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| Error::other(format!("the file's transfer broke off: {e}")))?;
             if let Ok(data) = frame.into_data() {
                 out.write_all(&data).map_err(|e| Error::other(format!("stdout: {e}")))?;
+                bytes += data.len() as u64;
             }
         }
         out.flush().map_err(|e| Error::other(format!("stdout: {e}")))?;
-        return Ok(());
+        return Ok(Some(format!("copied 1 file ({}) to stdout", crate::units::fmt_bytes(bytes))));
     }
     let target = local_target(local, remote).map_err(Error::other)?;
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -198,20 +223,24 @@ pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Resu
     let tmp = dir.join(format!(".{fname}.hostside-{}", std::process::id()));
     let result = async {
         let mut f = fs::File::create(&tmp).map_err(|e| Error::other(format!("{}: {e}", tmp.display())))?;
+        let mut bytes = 0u64;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| Error::other(format!("the file's transfer broke off (nothing was written): {e}")))?;
             if let Ok(data) = frame.into_data() {
                 f.write_all(&data).map_err(|e| Error::other(format!("{}: {e}", tmp.display())))?;
+                bytes += data.len() as u64;
             }
         }
         f.sync_all().map_err(|e| Error::other(format!("{}: {e}", tmp.display())))?;
-        fs::rename(&tmp, &target).map_err(|e| Error::other(format!("{}: {e}", target.display())))
+        fs::rename(&tmp, &target).map_err(|e| Error::other(format!("{}: {e}", target.display())))?;
+        Ok(bytes)
     }
     .await;
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result
+    let bytes = result?;
+    Ok(Some(format!("copied 1 file ({}) to {}", crate::units::fmt_bytes(bytes), target.display())))
 }
 
 #[cfg(test)]

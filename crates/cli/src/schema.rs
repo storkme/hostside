@@ -118,7 +118,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "run",
         Io {
-            human: "the command's stdout and stderr as they come; with --detach, its id, one line",
+            human: "the command's stdout and stderr as they come; with --detach, its id, one line; after a command that failed, when connections were refused while it ran, one more line on stderr: `hostside: N connections were refused while this ran; hostside network BOX lists them`",
             json: "the stream's ND-JSON lines as they came (the last one carries the exit code); with --detach, the command's JSON",
             ends: &[
                 OWN,
@@ -159,13 +159,13 @@ const TABLE: &[(&str, Io)] = &[
     (
         "network",
         Io {
-            human: "whose session the counts are (running, read now; or the last), then a table of names (name, granted, refused by word) and one of capabilities when any were called",
+            human: "whose session the counts are (running, read now; or the last) and that they are every count since it started, across any profile changes, then a table of names (name, granted, refused by word) and one of capabilities when any were called",
             json: "GET …/network: the broker's JSON as it came",
             ends: ORDINARY,
         },
     ),
     ("kill", Io { human: "nothing", json: "nothing (the call is the same)", ends: ORDINARY }),
-    ("cp", Io { human: "nothing (to a LOCAL of `-`: the file's bytes)", json: "nothing (the call is the same)", ends: ORDINARY }),
+    ("cp", Io { human: "to a LOCAL of `-`: the file's bytes on stdout; on stderr, one line when it succeeds: `copied N files (SIZE) to BOX:PATH`, `copied 1 file (SIZE) to LOCALPATH`, or `copied 1 file (SIZE) to stdout`", json: "nothing on stdout or stderr (to a LOCAL of `-`: the file's bytes)", ends: ORDINARY }),
     (
         "profile",
         Io {
@@ -185,8 +185,8 @@ const TABLE: &[(&str, Io)] = &[
     (
         "notices",
         Io {
-            human: "the broker's unacked notices for your client, oldest first, as a table (id, when, kind, sandbox, detail: the notice's action, then its other fields as key=value); nothing at all when there are none",
-            json: "GET /v1/notices: the broker's JSON as it came, {\"notices\": [...]}",
+            human: "the broker's unacked notices for your client (with --box, only that sandbox's), oldest first, as a table (id, when, kind, sandbox, detail: the notice's action, then its other fields as key=value); nothing at all when there are none",
+            json: "GET /v1/notices: the broker's JSON as it came, {\"notices\": [...]}; with --box, the same object with only that sandbox's rows",
             ends: ORDINARY,
         },
     ),
@@ -234,7 +234,7 @@ const TABLE: &[(&str, Io)] = &[
             ends: ORDINARY,
         },
     ),
-    ("rm", Io { human: "nothing", json: "nothing (a 204 has no body)", ends: ORDINARY }),
+    ("rm", Io { human: "nothing on stdout; on stderr, `deleted BOX`", json: "nothing (a 204 has no body)", ends: ORDINARY }),
     (
         "environment",
         Io {

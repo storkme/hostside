@@ -127,7 +127,10 @@ fn command_id(headers: &hyper::HeaderMap) -> Option<String> {
 /// the broker recorded while this run's request was on its way ([`own_command`]), and it is
 /// sent SIGTERM. One line says what was done, and hostside exits 130. A second Ctrl-C
 /// meanwhile, or a kill that fails, just exits.
-async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool) -> Result<i32, Error> {
+///
+/// `end.failed` is set when the stream ended with the command's own non-zero exit (not a timeout, an
+/// interrupt, a command that did not start, or hostside's own failure).
+async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool, end: &mut RunEnd) -> Result<i32, Error> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut int = signal(SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
     let again = |name: &str| format!("interrupted again; the command may still run: hostside cmds {name}");
@@ -176,7 +179,7 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool) -> R
         // never lost to a Ctrl-C at the same moment.
         let ended = tokio::select! {
             biased;
-            code = stream_out(resp, json_out) => Some(code),
+            code = stream_out_ended(resp, json_out, end) => Some(code),
             _ = int.recv() => None,
         };
         if let Some(code) = ended {
@@ -317,6 +320,73 @@ fn profile_body(profiles: &[String], allow: &[String]) -> Value {
         body["allow"] = json!(allow);
     }
     body
+}
+
+/// How many connections the sandbox's session has had refused, as `hostside network` counts them
+/// (every name's refusals, `(others)` too), or `None` when the read does not answer in 2 s or
+/// fails: the hint that uses it is then left out.
+async fn refused_connections(c: &Client, name: &str) -> Option<u64> {
+    let path = sb(name, "/network");
+    let read = c.json(Method::GET, &path, None);
+    let (v, _) = tokio::time::timeout(std::time::Duration::from_secs(2), read).await.ok()?.ok()?;
+    let names = v.get("names")?.as_object()?;
+    Some(names.values().filter_map(|n| n.get("refused")?.as_object()).flat_map(|r| r.values()).filter_map(Value::as_u64).sum())
+}
+
+/// A line on stderr that may fail to be written (a closed or broken pipe) without anything else
+/// failing: for what is said after a side effect has already succeeded. (`eprintln!` panics on a
+/// broken pipe, which would turn a done `rm` into a panic status.)
+fn say(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// The answer of `GET /v1/notices` with only the rows of sandbox `name`, any other top-level key
+/// as it came.
+fn only_sandbox(v: &Value, name: &str) -> Value {
+    let mut v = v.clone();
+    if let Some(list) = v.get_mut("notices").and_then(Value::as_array_mut) {
+        list.retain(|n| n.get("sandbox").and_then(Value::as_str) == Some(name));
+    }
+    v
+}
+
+/// `notices --box NAME`: the broker's list with the rows of `name` alone. With `--wait`, it asks
+/// again until a row of `name` is there or the time is out: the broker's wait returns at once
+/// while any notice is held, those of other sandboxes too, so a filter cannot hand its wait on.
+/// While the broker holds no notice at all it is asked to wait, for what is left of the time;
+/// while it holds some, once a second.
+async fn notices_of(c: &Client, name: &str, wait_ms: Option<u64>) -> Result<Value, Error> {
+    use std::time::{Duration, Instant};
+    let end = wait_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let empty = |v: &Value| v.get("notices").and_then(Value::as_array).is_none_or(|a| a.is_empty());
+    let mut last = json!({"notices": []});
+    loop {
+        // Every request is bounded by the time left, and none starts at or past the end.
+        let left = end.map(|e| e.saturating_duration_since(Instant::now()));
+        let path = match left {
+            Some(l) if l.is_zero() => return Ok(last),
+            Some(l) => format!("/v1/notices?wait={}", l.as_millis().div_ceil(1000).min(120)),
+            None => "/v1/notices".to_string(),
+        };
+        let call = c.json(Method::GET, &path, None);
+        let (v, _) = match left {
+            Some(l) => match tokio::time::timeout(l, call).await {
+                Ok(r) => r?,
+                Err(_) => return Ok(last),
+            },
+            None => call.await?,
+        };
+        let mine = only_sandbox(&v, name);
+        if end.is_none() || !empty(&mine) {
+            return Ok(mine);
+        }
+        last = mine;
+        // Others' notices are held, so the broker answered at once: do not ask in a loop.
+        if !empty(&v) {
+            let left = end.map_or(Duration::ZERO, |e| e.saturating_duration_since(Instant::now()));
+            tokio::time::sleep(Duration::from_secs(1).min(left)).await;
+        }
+    }
 }
 
 /// The host names of its own that a sandbox has now, or none when it has none or the read does
@@ -466,6 +536,19 @@ fn env_map(env: &[(String, String)]) -> Value {
 /// A command's stream, written out as it comes: the data to stdout and stderr
 /// (or the lines themselves, with --json). Its exit status for this program.
 async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool) -> i32 {
+    stream_out_ended(resp, json_out, &mut RunEnd::default()).await
+}
+
+/// What an attached run's stream left behind: whether it ended with the command's own non-zero
+/// exit code, and whether the last byte written to stderr for the command left a line open.
+#[derive(Default)]
+struct RunEnd {
+    failed: bool,
+    stderr_open: bool,
+}
+
+/// [`stream_out`], and what the stream ended with.
+async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out: bool, run_end: &mut RunEnd) -> i32 {
     let mut so = std::io::stdout();
     let mut se = std::io::stderr();
     let end = ndjson::follow(resp.into_body(), |l, bytes| {
@@ -476,12 +559,16 @@ async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool
             return;
         }
         if let Line::Out { stderr, data } = l {
+            if *stderr && !data.is_empty() {
+                run_end.stderr_open = !data.ends_with('\n');
+            }
             let w: &mut dyn Write = if *stderr { &mut se } else { &mut so };
             let _ = w.write_all(data.as_bytes());
             let _ = w.flush();
         }
     })
     .await;
+    run_end.failed = matches!(end, ndjson::End::Exit { code: Some(c), timed_out: false, .. } if c != 0);
     let (code, msg) = ndjson::outcome(&end);
     if let Some(m) = msg {
         if !json_out || !matches!(end, ndjson::End::Error { .. }) {
@@ -787,6 +874,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
         Cmd::Rm { name } => {
             c.call(Method::DELETE, &sb(&name, ""), None).await?;
+            if !json_out {
+                say(&format!("deleted {name}"));
+            }
             Ok(0)
         }
         Cmd::EnvironmentSave(e) => {
@@ -859,7 +949,16 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             Ok(0)
         }
-        Cmd::Notices { wait_ms } => {
+        Cmd::Notices { wait_ms, name: Some(name) } => {
+            let v = notices_of(&c, &name, wait_ms).await?;
+            if json_out {
+                raw(v.to_string().as_bytes());
+            } else {
+                out(&show::notices(&v));
+            }
+            Ok(0)
+        }
+        Cmd::Notices { wait_ms, name: None } => {
             // Whole seconds, as the API takes them: a part of one is a whole one.
             let path = match wait_ms {
                 Some(ms) => format!("/v1/notices?wait={}", ms.div_ceil(1000)),
@@ -918,12 +1017,52 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
                     format!("{}\n", v.get("id").and_then(Value::as_str).unwrap_or(""))
                 });
             }
-            run_attached(&c, &r.name, &body, json_out).await
+            // The hint reads the sandbox's refused connections before the command and after a
+            // failed one; with --json nothing is read or said.
+            let before = if json_out { None } else { refused_connections(&c, &r.name).await };
+            // Kept across the second read: tokio's handler is installed, so without a receiver a
+            // Ctrl-C there would be swallowed.
+            let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
+            let mut end = RunEnd::default();
+            let code = run_attached(&c, &r.name, &body, json_out, &mut end).await?;
+            if end.failed {
+                if let Some(before) = before {
+                    let after = tokio::select! {
+                        biased;
+                        a = refused_connections(&c, &r.name) => a,
+                        _ = int.recv() => None,
+                    };
+                    if let Some(n) = after.filter(|a| *a > before).map(|a| a - before) {
+                        // The command's last stderr byte may not end a line.
+                        let glue = if end.stderr_open { "\n" } else { "" };
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "{glue}hostside: {n} connection{} {} refused while this ran; hostside network {} lists them",
+                            if n == 1 { "" } else { "s" },
+                            if n == 1 { "was" } else { "were" },
+                            r.name
+                        );
+                    }
+                }
+            }
+            Ok(code)
         }
         Cmd::Cp { from, to } => {
             match (from, to) {
-                (Loc::Local(l), Loc::Remote { name, path }) => cp::upload(&c, &l, &name, &path).await?,
-                (Loc::Remote { name, path }, Loc::Local(l)) => cp::download(&c, &name, &path, &l).await?,
+                (Loc::Local(l), Loc::Remote { name, path }) => {
+                    if let Some(line) = cp::upload(&c, &l, &name, &path).await? {
+                        if !json_out {
+                            say(&line);
+                        }
+                    }
+                }
+                (Loc::Remote { name, path }, Loc::Local(l)) => {
+                    if let Some(line) = cp::download(&c, &name, &path, &l).await? {
+                        if !json_out {
+                            say(&line);
+                        }
+                    }
+                }
                 _ => unreachable!("the parser takes one side of each"),
             }
             Ok(0)

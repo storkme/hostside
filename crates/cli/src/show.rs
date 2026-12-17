@@ -35,9 +35,9 @@ pub fn table(rows: &[Vec<String>]) -> String {
 /// names are the guest's choosing and the broker keeps them name-shaped: printed as they came.
 pub fn network(v: &Value) -> String {
     let mut out = String::from(if v.get("live").and_then(Value::as_bool) == Some(true) {
-        "the running session, counted now\n"
+        "the running session, counted now: every count since it started, across any profile changes\n"
     } else {
-        "the last session\n"
+        "the last session: every count since it started, across any profile changes\n"
     });
     let rows_of = |head: &str, m: Option<&serde_json::Map<String, Value>>| -> Option<String> {
         let m = m.filter(|m| !m.is_empty())?;
@@ -660,7 +660,7 @@ mod tests {
             "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}}}});
         assert_eq!(
             network(&v),
-            "the running session, counted now\n\n\
+            "the running session, counted now: every count since it started, across any profile changes\n\n\
              NAME                  GRANTED  REFUSED\n\
              (others)              0        not_allowed 12, port 1\n\
              registry.npmjs.org    41       -\n\
@@ -668,14 +668,14 @@ mod tests {
              CAPABILITY  GRANTED  REFUSED\n\
              github.pr   2        too_large 1\n"
         );
-        assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session\n\nno names asked for\n");
+        assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session: every count since it started, across any profile changes\n\nno names asked for\n");
         // A name with warnings (the name check under `log`) adds a column.
         let v = serde_json::json!({"live": false, "names": {
             "registry.npmjs.org": {"granted": 4, "refused": {}, "warned": {"tls_name": 2}},
             "github.com": {"granted": 1, "refused": {}}}, "caps": {}});
         assert_eq!(
             network(&v),
-            "the last session\n\n\
+            "the last session: every count since it started, across any profile changes\n\n\
              NAME                GRANTED  REFUSED  WARNED\n\
              github.com          1        -        -\n\
              registry.npmjs.org  4        -        tls_name 2\n"

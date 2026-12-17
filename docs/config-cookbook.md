@@ -1,7 +1,7 @@
 # The config cookbook
 
-*Eight common setups, as the lines an operator adds to the files in
-[deploy/](../deploy/). Every snippet is taken from deploy/ or from the
+*Eight common setups: setups 1 to 7 are the lines an operator adds to the files in
+[deploy/](../deploy/), and [setup 8](#8-a-trusted-client-your-own-tool-on-your-own-machine) stands alone as a shorter config than deploy/'s client. Every snippet is taken from deploy/ or from the
 stacks `scripts/kvm_proof.sh` writes, with example names in place of the
 proof's. [config-map.md](config-map.md) says which values must agree across
 the files; [walkthroughs.md](walkthroughs.md) shows the calls a client makes;

@@ -30,7 +30,7 @@ listener*). `hostside` takes the first of:
 2. `$HOSTSIDE_SOCK`;
 3. `/run/hostside/$USER/api.sock`, if it exists;
 4. `/run/sandbox-broker/$USER/api.sock`, the old path, if it exists and the
-   third does not: it is used with a warning, and works until the next release.
+   third does not: it is read with a warning through 0.2.x and removed in 0.3.0.
 
 With none of them it says which to set, and exits 1 (an attached `run`, `logs` and
 `shell` exit 255 for it, as for any failure of theirs; `environment build`

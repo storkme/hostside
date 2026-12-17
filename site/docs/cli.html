@@ -115,7 +115,7 @@ listener</em>). <code>hostside</code> takes the first of:</p>
 <li><code>$HOSTSIDE_SOCK</code>;</li>
 <li><code>/run/hostside/$USER/api.sock</code>, if it exists;</li>
 <li><code>/run/sandbox-broker/$USER/api.sock</code>, the old path, if it exists and the
-third does not: it is used with a warning, and works until the next release.</li>
+third does not: it is read with a warning through 0.2.x and removed in 0.3.0.</li>
 </ol>
 <p>With none of them it says which to set, and exits 1 (an attached <code>run</code>, <code>logs</code> and
 <code>shell</code> exit 255 for it, as for any failure of theirs; <code>environment build</code>

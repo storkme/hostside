@@ -1714,6 +1714,63 @@ hand and the broker started again beside the stopped one, for the grant (so the
 stack's own checks were not run on this menu). The client's settings and the
 refusals are what the run shows.
 
+## Capabilities as MCP tools: `hostside-cap-mcp`
+
+An agent CLI that speaks MCP can be given a sandbox's capabilities as tools, with nothing to
+configure on the host. `hostside-cap-mcp` is a small static program of the guest's image
+(`/usr/local/bin/hostside-cap-mcp`, `crates/cap-mcp`, the standard library and `serde_json`
+alone) that the CLI starts as a **stdio MCP server**: newline-delimited JSON-RPC 2.0 on its
+standard input and output, nothing but protocol lines on the output, diagnostics on standard
+error. It answers `initialize` (with the protocol version the client names), `ping`,
+`tools/list` and `tools/call`, and a notification (`notifications/initialized`) with nothing; any
+other method gets the JSON-RPC error *method not found*. The CLI's entry is three lines:
+
+```json
+{ "mcpServers": {
+    "capabilities": { "command": "hostside-cap-mcp" } } }
+```
+
+(`mcp.json` for Claude Code; another CLI has its own file for the same entry.) The program finds
+the socket as `git-remote-cap` and `hostside-gateway-relay` do: `$HOSTSIDE_CAP_SOCK` if it is set
+and not empty, else the old `$SB_CAP_SOCK`, else `/run/hostside/cap.sock`; so a CLI that passes a
+server none of its environment still reaches a guest's socket. With no socket (neither variable
+names one and the default path is not a socket) or a sandbox with no grants, `initialize` still
+succeeds, `tools/list` is empty and the program says why once on standard error. The image does not register it in any CLI's configuration.
+
+**It adds no authority.** `tools/list` is `GET /_grants`, read at every list and every call (a grant
+that changes while the sandbox runs is seen at the next one), and a tool call is **one HTTP request**
+to `/call/<capability>/…` on the same socket any program of the guest can use, which the gateway
+judges as it judges every call: the menu, the grant, the scope, the ceilings, the audit row
+(*A call*). The program holds no credential, no state and no configuration, and decides nothing
+about what is allowed: a call the gateway refuses comes back as it refused it. All it refuses to
+send is a request the caller did not describe: arguments that do not fit the schema `tools/list`
+showed (a required one missing, an unknown one, a string or object of another type, a value outside
+an `enum`), or a path that is not one path. Those, and a tool name the current grants do not give,
+come back as an error naming the key, and no request is sent.
+
+What each kind makes (`GET /_grants` as `crates/cap-gateway/src/serve.rs` answers it):
+
+| the capability | the tool |
+|---|---|
+| `http_route` | one tool. Its name is the capability's with every character outside `[A-Za-z0-9_-]` made `_` (`github.pr.comment` is `github_pr_comment`), at most 64. Capabilities whose names come to the same one (`a.b`, `a_b`) take the suffixes `_1`, `_2`, … in the order of their capability names, and each still calls its own capability. The description is the menu's `description`, then `Calls: <method> <path>`, then `Allowed repositories: …` from `scope.repos`, then the branch prefix (`github_pull_head_prefix`, else `scope.branch_prefix`) in one sentence for what it holds |
+| its arguments | each `{placeholder}` of the path is a required string (an `enum` when the grant's scope lists values for it); each allowed query key is an optional string; each of `body_keys` is a top-level argument of the tool (no nested `body`), an `enum` where `body_values` lists its values, required where `body_require` has it, and a note where `no_mentions` has it. A body key whose name a placeholder or query key already has is offered as `body_<name>`, the description says so, and it is sent under its own name. A route that carries a body and lists no `body_keys` has one optional argument `body`, any JSON |
+| its request | the capability's **first** listed method; the path with each placeholder's value percent-encoded as one segment (a `/` in it is `%2F`, a space `%20`); the body, only if an argument for it was given, as JSON with `content-type: application/json` |
+| `backend`, `http_api` | one generic tool, with `method`, `path`, `query` (an object of string values) and `body` (any JSON): the description lists the methods, the path prefixes and what the query may be. A path with a space, a control character, a `?` or a `#`, or not starting with `/`, is refused by the program (the query has its own argument): it would not be one path. A capability that is itself an MCP server (`tools.mcp`) gets this tool like any backend |
+| `git_fetch`, `git_push` | no tool: git speaks them through `git-remote-cap` |
+| a capability named `model.…` | no tool, whatever its kind. The agent is already talking to its model; a tool that calls a model is a way to spend the budget twice. A fixed rule in the program, with no setting |
+
+A call answers with a text content, `HTTP <status>`, the gateway's refusal word when there is one
+(`HTTP 403 (gateway refusal: scope)`), a line break and the answer's body, cut at 256 KiB with a
+line saying it was cut. A status of 400 or more, a refusal, an answer that ended early and a call
+that did not reach the gateway come back with `isError: true`, so the model reads the word and the
+message. Two things follow from the gateway's own rules (*A call*, `crates/cap-gateway/src/path.rs`):
+the gateway takes no `%` in a path, so a placeholder value with anything but `A-Za-z0-9-._~` in it is
+refused as `bad_request` (the path is not plain), and a `..` is refused for the same reason. The program
+serves one request at a time: a long call answers a `ping` after it, not during it. One call is
+given up on after 3700 s in all, from before its connect to the end of its answer (its request's write included), and an answer that ends
+before its framing says (a stall, a reset, a body that stops short) is an error that says so; the
+text says the call may still have happened upstream.
+
 ## Counters, the audit, metrics, logs
 
 **Counters.** A slot's `clear` answers `{"<capability>":{"granted":n,

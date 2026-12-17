@@ -277,9 +277,10 @@ Build again (§1's three commands) and run `sudo scripts/install.sh` once
 more. `image/fetch-kernel.sh` fetches nothing while the cache holds the
 kernel and Firecracker: it downloads only what is missing or fails its
 check. `image/build.sh` can be skipped only while `image/` and the guest
-agent's and its two helpers' sources (`crates/agent`: `hostside-agent`,
-`git-remote-cap`, `hostside-gateway-relay`) are as they were when
-`image/out/sandbox-base.ext4` was built, for it compiles the three into
+agent's and its helpers' sources (`crates/agent`: `hostside-agent`,
+`git-remote-cap`, `hostside-gateway-relay`; and `crates/cap-mcp`:
+`hostside-cap-mcp`) are as they were when
+`image/out/sandbox-base.ext4` was built, for it compiles them into
 the image: an image kept across a change to them is installed as it is,
 and every new guest runs the old agent, or, if the agent now speaks
 another protocol version, is ended at its boot (docs/engine.md, *The

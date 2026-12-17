@@ -1,0 +1,305 @@
+[
+  {
+    "description": "Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls. Code host: the stack's stand-in.\nCalls: POST /repos/{owner}/{repo}/pulls\nAllowed repositories: test-org/test-repo (as owner/repo).\nThe head branch must start with bot/",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "description": "'base' in the request's JSON body"
+        },
+        "body": {
+          "description": "'body' in the request's JSON body"
+        },
+        "draft": {
+          "description": "'draft' in the request's JSON body"
+        },
+        "head": {
+          "description": "'head' in the request's JSON body"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/pulls",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/pulls",
+          "type": "string"
+        },
+        "title": {
+          "description": "'title' in the request's JSON body"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr"
+  },
+  {
+    "description": "Close it\nCalls: PATCH /repos/{owner}/{repo}/pulls/{number}\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "state": {
+          "description": "'state' in the request's JSON body",
+          "enum": [
+            "closed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_close"
+  },
+  {
+    "description": "Comment on it\nCalls: POST /repos/{owner}/{repo}/issues/{number}/comments\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "'body' in the request's JSON body"
+        },
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/issues/{number}/comments",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/issues/{number}/comments",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/issues/{number}/comments",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_comment"
+  },
+  {
+    "description": "List its conversation's comments\nCalls: GET /repos/{owner}/{repo}/issues/{number}/comments\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/issues/{number}/comments",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/issues/{number}/comments",
+          "type": "string"
+        },
+        "page": {
+          "description": "the query parameter page",
+          "type": "string"
+        },
+        "per_page": {
+          "description": "the query parameter per_page",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/issues/{number}/comments",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_comments"
+  },
+  {
+    "description": "Read a pull request of your own: GET /call/github.pr.read/repos/<owner>/<repo>/pulls/<number>\nCalls: GET /repos/{owner}/{repo}/pulls/{number}\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_read"
+  },
+  {
+    "description": "List its review comments\nCalls: GET /repos/{owner}/{repo}/pulls/{number}/comments\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/pulls/{number}/comments",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/pulls/{number}/comments",
+          "type": "string"
+        },
+        "page": {
+          "description": "the query parameter page",
+          "type": "string"
+        },
+        "per_page": {
+          "description": "the query parameter per_page",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/pulls/{number}/comments",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_review-comments"
+  },
+  {
+    "description": "List its reviews\nCalls: GET /repos/{owner}/{repo}/pulls/{number}/reviews\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/pulls/{number}/reviews",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/pulls/{number}/reviews",
+          "type": "string"
+        },
+        "page": {
+          "description": "the query parameter page",
+          "type": "string"
+        },
+        "per_page": {
+          "description": "the query parameter per_page",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/pulls/{number}/reviews",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_reviews"
+  },
+  {
+    "description": "Change its title or description: PATCH /call/github.pr.update/repos/<owner>/<repo>/pulls/<number>\nCalls: PATCH /repos/{owner}/{repo}/pulls/{number}\nAllowed repositories: test-org/test-repo (as owner/repo).\nOnly pull requests whose head branch starts with bot/ can be used.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "'body' in the request's JSON body"
+        },
+        "number": {
+          "description": "the {number} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "owner": {
+          "description": "the {owner} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "repo": {
+          "description": "the {repo} segment of the path /repos/{owner}/{repo}/pulls/{number}",
+          "type": "string"
+        },
+        "title": {
+          "description": "'title' in the request's JSON body"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "name": "github_pr_update"
+  },
+  {
+    "description": "The host's own MCP server: POST /call/tools.mcp/mcp, DELETE to end a session; GET is the server's to answer\nMethods: GET, POST, DELETE.\nPaths under: /mcp.\nQuery: none allowed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "the request's JSON body, if the method takes one"
+        },
+        "method": {
+          "description": "the HTTP method",
+          "enum": [
+            "GET",
+            "POST",
+            "DELETE"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "a path under one of: /mcp",
+          "type": "string"
+        },
+        "query": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "query parameters, name to string value (none allowed)",
+          "type": "object"
+        }
+      },
+      "required": [
+        "method",
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "tools_mcp"
+  }
+]

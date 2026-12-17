@@ -1514,6 +1514,47 @@ any other client or SDK, and the hold's own broker: its config was changed by
 hand and the broker started again beside the stopped one, for the grant (so the
 stack's own checks were not run on this menu). The client's settings and the
 refusals are what the run shows.</p>
+<h2 id="capabilities-as-mcp-tools-hostside-cap-mcp">Capabilities as MCP tools: <code>hostside-cap-mcp</code></h2>
+<p>An agent CLI that speaks MCP can be given a sandbox's capabilities as tools, with nothing to
+configure on the host. <code>hostside-cap-mcp</code> is a small static program of the guest's image
+(<code>/usr/local/bin/hostside-cap-mcp</code>, <code>crates/cap-mcp</code>, the standard library and <code>serde_json</code>
+alone) that the CLI starts as a <strong>stdio MCP server</strong>: newline-delimited JSON-RPC 2.0 on its
+standard input and output, nothing but protocol lines on the output, diagnostics on standard
+error. It answers <code>initialize</code> (with the protocol version the client names), <code>ping</code>,
+<code>tools/list</code> and <code>tools/call</code>, and a notification (<code>notifications/initialized</code>) with nothing; any
+other method gets the JSON-RPC error <em>method not found</em>. The CLI's entry is three lines:</p>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span> <span class="hl-key">"mcpServers"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span>
+    <span class="hl-key">"capabilities"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span> <span class="hl-key">"command"</span><span class="hl-punct">:</span> <span class="hl-string">"hostside-cap-mcp"</span> <span class="hl-punct">}</span> <span class="hl-punct">}</span> <span class="hl-punct">}</span>
+</code></pre>
+<p>(<code>mcp.json</code> for Claude Code; another CLI has its own file for the same entry.) The program finds
+the socket as <code>git-remote-cap</code> and <code>hostside-gateway-relay</code> do: <code>$HOSTSIDE_CAP_SOCK</code> if it is set
+and not empty, else the old <code>$SB_CAP_SOCK</code>, else <code>/run/hostside/cap.sock</code>; so a CLI that passes a
+server none of its environment still reaches a guest's socket. With no socket (neither variable
+names one and the default path is not a socket) or a sandbox with no grants, <code>initialize</code> still
+succeeds, <code>tools/list</code> is empty and the program says why once on standard error. The image does not register it in any CLI's configuration.</p>
+<p><strong>It adds no authority.</strong> <code>tools/list</code> is <code>GET /_grants</code>, read at every list and every call (a grant
+that changes while the sandbox runs is seen at the next one), and a tool call is <strong>one HTTP request</strong>
+to <code>/call/&lt;capability&gt;/…</code> on the same socket any program of the guest can use, which the gateway
+judges as it judges every call: the menu, the grant, the scope, the ceilings, the audit row
+(<em>A call</em>). The program holds no credential, no state and no configuration, and decides nothing
+about what is allowed: a call the gateway refuses comes back as it refused it. All it refuses to
+send is a request the caller did not describe: arguments that do not fit the schema <code>tools/list</code>
+showed (a required one missing, an unknown one, a string or object of another type, a value outside
+an <code>enum</code>), or a path that is not one path. Those, and a tool name the current grants do not give,
+come back as an error naming the key, and no request is sent.</p>
+<p>What each kind makes (<code>GET /_grants</code> as <code>crates/cap-gateway/src/serve.rs</code> answers it):</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>the capability</th><th>the tool</th></tr></thead><tbody><tr><td><code>http_route</code></td><td>one tool. Its name is the capability's with every character outside <code>[A-Za-z0-9_-]</code> made <code>_</code> (<code>github.pr.comment</code> is <code>github_pr_comment</code>), at most 64. Capabilities whose names come to the same one (<code>a.b</code>, <code>a_b</code>) take the suffixes <code>_1</code>, <code>_2</code>, … in the order of their capability names, and each still calls its own capability. The description is the menu's <code>description</code>, then <code>Calls: &lt;method&gt; &lt;path&gt;</code>, then <code>Allowed repositories: …</code> from <code>scope.repos</code>, then the branch prefix (<code>github_pull_head_prefix</code>, else <code>scope.branch_prefix</code>) in one sentence for what it holds</td></tr><tr><td>its arguments</td><td>each <code>{placeholder}</code> of the path is a required string (an <code>enum</code> when the grant's scope lists values for it); each allowed query key is an optional string; each of <code>body_keys</code> is a top-level argument of the tool (no nested <code>body</code>), an <code>enum</code> where <code>body_values</code> lists its values, required where <code>body_require</code> has it, and a note where <code>no_mentions</code> has it. A body key whose name a placeholder or query key already has is offered as <code>body_&lt;name&gt;</code>, the description says so, and it is sent under its own name. A route that carries a body and lists no <code>body_keys</code> has one optional argument <code>body</code>, any JSON</td></tr><tr><td>its request</td><td>the capability's <strong>first</strong> listed method; the path with each placeholder's value percent-encoded as one segment (a <code>/</code> in it is <code>%2F</code>, a space <code>%20</code>); the body, only if an argument for it was given, as JSON with <code>content-type: application/json</code></td></tr><tr><td><code>backend</code>, <code>http_api</code></td><td>one generic tool, with <code>method</code>, <code>path</code>, <code>query</code> (an object of string values) and <code>body</code> (any JSON): the description lists the methods, the path prefixes and what the query may be. A path with a space, a control character, a <code>?</code> or a <code>#</code>, or not starting with <code>/</code>, is refused by the program (the query has its own argument): it would not be one path. A capability that is itself an MCP server (<code>tools.mcp</code>) gets this tool like any backend</td></tr><tr><td><code>git_fetch</code>, <code>git_push</code></td><td>no tool: git speaks them through <code>git-remote-cap</code></td></tr><tr><td>a capability named <code>model.…</code></td><td>no tool, whatever its kind. The agent is already talking to its model; a tool that calls a model is a way to spend the budget twice. A fixed rule in the program, with no setting</td></tr></tbody></table></div>
+<p>A call answers with a text content, <code>HTTP &lt;status&gt;</code>, the gateway's refusal word when there is one
+(<code>HTTP 403 (gateway refusal: scope)</code>), a line break and the answer's body, cut at 256 KiB with a
+line saying it was cut. A status of 400 or more, a refusal, an answer that ended early and a call
+that did not reach the gateway come back with <code>isError: true</code>, so the model reads the word and the
+message. Two things follow from the gateway's own rules (<em>A call</em>, <code>crates/cap-gateway/src/path.rs</code>):
+the gateway takes no <code>%</code> in a path, so a placeholder value with anything but <code>A-Za-z0-9-._~</code> in it is
+refused as <code>bad_request</code> (the path is not plain), and a <code>..</code> is refused for the same reason. The program
+serves one request at a time: a long call answers a <code>ping</code> after it, not during it. One call is
+given up on after 3700 s in all, from before its connect to the end of its answer (its request's write included), and an answer that ends
+before its framing says (a stall, a reset, a body that stops short) is an error that says so; the
+text says the call may still have happened upstream.</p>
 <h2 id="counters-the-audit-metrics-logs">Counters, the audit, metrics, logs</h2>
 <p><strong>Counters.</strong> A slot's <code>clear</code> answers <code>{"&lt;capability&gt;":{"granted":n, "refused":{"&lt;word&gt;":n}}}</code>, which the runner carries to the broker's
 private audit as the session's <code>usage.caps</code>; <code>counts</code> answers the same
@@ -2565,6 +2606,7 @@ cannot have body rules at all, and is then not read at all.</li>
 <li class="toc-3"><a href="#a-header-the-capability-does-not-list-is-dropped-not-refused">A header the capability does not list is dropped, not refused</a></li>
 <li class="toc-3"><a href="#a-worked-example-an-openai-compatible-chat-api">A worked example: an OpenAI-compatible chat API</a></li>
 <li class="toc-3"><a href="#what-was-proven-for-the-chat-example">What was proven for the chat example</a></li>
+<li class="toc-2"><a href="#capabilities-as-mcp-tools-hostside-cap-mcp">Capabilities as MCP tools: hostside-cap-mcp</a></li>
 <li class="toc-2"><a href="#counters-the-audit-metrics-logs">Counters, the audit, metrics, logs</a></li>
 <li class="toc-2"><a href="#running-it">Running it</a></li>
 <li class="toc-2"><a href="#what-was-proven">What was proven</a></li>

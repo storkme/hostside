@@ -30,8 +30,8 @@
 #
 # Prerequisites:
 #   image/fetch-kernel.sh
-#   image/build.sh       (the guest's image: it holds git-remote-cap and
-#                         hostside-gateway-relay, so it is built again whenever a helper changes)
+#   image/build.sh       (the guest's image: it holds git-remote-cap, hostside-gateway-relay and
+#                         hostside-cap-mcp, so it is built again whenever a helper changes)
 #   cargo build --release --locked
 #                        (the whole workspace, as in the README: a build of named packages,
 #                         -p, turns one shared crate's features on differently, so the

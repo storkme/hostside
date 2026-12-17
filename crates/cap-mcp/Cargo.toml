@@ -1,0 +1,22 @@
+[package]
+name = "hostside-cap-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A sandbox's granted capabilities as MCP tools over stdio: the guest program an agent CLI starts, reading GET /_grants on $HOSTSIDE_CAP_SOCK (docs/cap.md, *Capabilities as MCP tools*)"
+publish.workspace = true
+
+[lib]
+name = "hostside_cap_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hostside-cap-mcp"
+path = "src/main.rs"
+
+# Standard library and serde_json alone, as the guest's other programs: a static binary on
+# plain threads, no async runtime.
+[dependencies]
+serde_json.workspace = true
+socket2 = "0.6"

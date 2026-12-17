@@ -297,9 +297,10 @@ script's error names the directory it looked in.</p>
 more. <code>image/fetch-kernel.sh</code> fetches nothing while the cache holds the
 kernel and Firecracker: it downloads only what is missing or fails its
 check. <code>image/build.sh</code> can be skipped only while <code>image/</code> and the guest
-agent's and its two helpers' sources (<code>crates/agent</code>: <code>hostside-agent</code>,
-<code>git-remote-cap</code>, <code>hostside-gateway-relay</code>) are as they were when
-<code>image/out/sandbox-base.ext4</code> was built, for it compiles the three into
+agent's and its helpers' sources (<code>crates/agent</code>: <code>hostside-agent</code>,
+<code>git-remote-cap</code>, <code>hostside-gateway-relay</code>; and <code>crates/cap-mcp</code>:
+<code>hostside-cap-mcp</code>) are as they were when
+<code>image/out/sandbox-base.ext4</code> was built, for it compiles them into
 the image: an image kept across a change to them is installed as it is,
 and every new guest runs the old agent, or, if the agent now speaks
 another protocol version, is ended at its boot (docs/engine.md, <em>The

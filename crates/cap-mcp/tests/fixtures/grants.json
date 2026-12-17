@@ -1,0 +1,412 @@
+{
+    "caller": "vm",
+    "capabilities": {
+        "git.fetch": {
+            "call": "/call/git.fetch",
+            "description": "Clone and fetch: git clone cap::github/<owner>/<repo>. Code host: the stack's stand-in.",
+            "kind": "git_fetch",
+            "limits": {
+                "body_max_bytes": 2097152,
+                "concurrent": 4,
+                "max_secs": 600,
+                "per_day": 500,
+                "response_max_bytes": 268435456
+            },
+            "remote": "cap::github/<owner>/<repo>",
+            "scope": {
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "git.push": {
+            "call": "/call/git.push",
+            "description": "Push a branch under bot/",
+            "kind": "git_push",
+            "limits": {
+                "body_max_bytes": 16777216,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 200,
+                "response_max_bytes": 1048576
+            },
+            "push": {
+                "allow_delete": false,
+                "allow_tags": false,
+                "allow_update_existing": true,
+                "branch_prefix": "bot/",
+                "protected_refs": [
+                    "refs/heads/main",
+                    "refs/heads/master"
+                ],
+                "tag_prefix": null
+            },
+            "remote": "cap::github/<owner>/<repo>",
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr": {
+            "body_keys": [
+                "title",
+                "body",
+                "head",
+                "base",
+                "draft"
+            ],
+            "call": "/call/github.pr",
+            "description": "Open a pull request: POST /call/github.pr/repos/<owner>/<repo>/pulls. Code host: the stack's stand-in.",
+            "github_pull_head_key": "head",
+            "github_pull_head_prefix": "bot/",
+            "headers": [
+                "content-type",
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 65536,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "POST"
+            ],
+            "path": "/repos/{owner}/{repo}/pulls",
+            "query": false,
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.close": {
+            "body_keys": [
+                "state"
+            ],
+            "body_values": {
+                "state": [
+                    "closed"
+                ]
+            },
+            "call": "/call/github.pr.close",
+            "description": "Close it",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "content-type",
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 4096,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "PATCH"
+            ],
+            "path": "/repos/{owner}/{repo}/pulls/{number}",
+            "query": false,
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.comment": {
+            "body_keys": [
+                "body"
+            ],
+            "call": "/call/github.pr.comment",
+            "description": "Comment on it",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "content-type",
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 65536,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "POST"
+            ],
+            "path": "/repos/{owner}/{repo}/issues/{number}/comments",
+            "query": false,
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.comments": {
+            "call": "/call/github.pr.comments",
+            "description": "List its conversation's comments",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 1,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "GET"
+            ],
+            "path": "/repos/{owner}/{repo}/issues/{number}/comments",
+            "query": [
+                "per_page",
+                "page"
+            ],
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.read": {
+            "call": "/call/github.pr.read",
+            "description": "Read a pull request of your own: GET /call/github.pr.read/repos/<owner>/<repo>/pulls/<number>",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 1,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "GET"
+            ],
+            "path": "/repos/{owner}/{repo}/pulls/{number}",
+            "query": false,
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.review-comments": {
+            "call": "/call/github.pr.review-comments",
+            "description": "List its review comments",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 1,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "GET"
+            ],
+            "path": "/repos/{owner}/{repo}/pulls/{number}/comments",
+            "query": [
+                "per_page",
+                "page"
+            ],
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.reviews": {
+            "call": "/call/github.pr.reviews",
+            "description": "List its reviews",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 1,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "GET"
+            ],
+            "path": "/repos/{owner}/{repo}/pulls/{number}/reviews",
+            "query": [
+                "per_page",
+                "page"
+            ],
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "github.pr.update": {
+            "body_keys": [
+                "title",
+                "body"
+            ],
+            "call": "/call/github.pr.update",
+            "description": "Change its title or description: PATCH /call/github.pr.update/repos/<owner>/<repo>/pulls/<number>",
+            "github_pull_head_prefix": "bot/",
+            "github_pull_placeholder": "number",
+            "headers": [
+                "content-type",
+                "accept"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 65536,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 100,
+                "per_minute": 60,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "PATCH"
+            ],
+            "path": "/repos/{owner}/{repo}/pulls/{number}",
+            "query": false,
+            "scope": {
+                "branch_prefix": "bot/",
+                "repos": [
+                    "test-org/test-repo"
+                ]
+            },
+            "used_today": 0
+        },
+        "model.count_tokens": {
+            "call": "/call/model.count_tokens",
+            "description": "Count a prompt's tokens: POST /call/model.count_tokens/v1/messages/count_tokens. Model: a service (HOSTSIDE_HOLD_MODEL_BASE).",
+            "headers": [
+                "content-type",
+                "accept",
+                "anthropic-version",
+                "anthropic-beta"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 65536,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 1500,
+                "per_minute": 20,
+                "response_max_bytes": 65536
+            },
+            "methods": [
+                "POST"
+            ],
+            "path": "/v1/messages/count_tokens",
+            "query": [
+                "beta"
+            ],
+            "scope": {},
+            "used_today": 0
+        },
+        "model.messages": {
+            "call": "/call/model.messages",
+            "description": "A model call: POST /call/model.messages/v1/messages. Model: a service (HOSTSIDE_HOLD_MODEL_BASE).",
+            "headers": [
+                "content-type",
+                "accept",
+                "anthropic-version",
+                "anthropic-beta"
+            ],
+            "kind": "http_route",
+            "limits": {
+                "body_max_bytes": 4194304,
+                "concurrent": 2,
+                "max_secs": 600,
+                "per_day": 1500,
+                "per_minute": 20,
+                "response_max_bytes": 4194304
+            },
+            "methods": [
+                "POST"
+            ],
+            "path": "/v1/messages",
+            "query": [
+                "beta"
+            ],
+            "scope": {},
+            "used_today": 56
+        },
+        "tools.mcp": {
+            "call": "/call/tools.mcp",
+            "description": "The host's own MCP server: POST /call/tools.mcp/mcp, DELETE to end a session; GET is the server's to answer",
+            "kind": "backend",
+            "limits": {
+                "body_max_bytes": 4194304,
+                "concurrent": 4,
+                "max_secs": 600,
+                "per_day": 10000,
+                "per_minute": 600,
+                "response_max_bytes": 8388608
+            },
+            "methods": [
+                "GET",
+                "POST",
+                "DELETE"
+            ],
+            "paths": [
+                "/mcp"
+            ],
+            "query": false,
+            "scope": {},
+            "used_today": 0
+        }
+    },
+    "client": "dev",
+    "sandbox": "sw-dev-8",
+    "session": "s-17"
+}

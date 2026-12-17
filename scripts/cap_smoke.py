@@ -95,6 +95,16 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           pass arriving byte for byte, a mention with it unless the menu
           entry says no mentions; the audit's rows, and the broker keeping
           the word `content`.
+  Phase 5c (the same arguments; HS-166): `hostside-cap-mcp` in a guest that holds
+          github.pr, github.pr.read, git.fetch and model.messages, driven over
+          stdio as an agent CLI drives it: the protocol version and tools of
+          initialize, a tool list of github_pr and github_pr_read (no git_ or
+          model_ tool), a call that opens a pull request and one that reads it,
+          a call the gateway refuses coming back as an error with its word, an
+          argument that does not fit and a name that is no tool sent nothing, the
+          code host seeing only what was asked, and the audit one row for each
+          call sent; and in a guest with no capabilities, an empty list and one
+          line on stderr.
 
   Phase 6 (--model-url, against the real hostside-gateway with scripts/mock_model_api.py as
           its model API): from inside a guest at deny-all, hostside-gateway-relay on
@@ -3460,6 +3470,157 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit, gw_metrics=None
             safe_delete(cap_sock_path, name)
 
 
+# --- Phase 5c: a guest's capabilities as MCP tools (HS-166, docs/cap.md, "Capabilities as MCP tools") ---
+
+# The guest's side: `hostside-cap-mcp` as an agent CLI starts it, driven over its stdin and stdout by a
+# small client. Every line it writes must be JSON (the client reads them one by one), and what it did
+# is printed as one JSON document. `@ORG@` and `@REPO@` are filled in by the proof.
+MCP_DRIVER = r"""
+import json, subprocess
+p = subprocess.Popen(["hostside-cap-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+n = 0
+raw = []
+def send(m):
+    p.stdin.write(json.dumps(m) + "\n")
+    p.stdin.flush()
+def rpc(method, params=None):
+    global n
+    n += 1
+    send({"jsonrpc": "2.0", "id": n, "method": method, "params": params or {}})
+    line = p.stdout.readline()
+    raw.append(line)
+    return json.loads(line)
+def call(name, args):
+    return rpc("tools/call", {"name": name, "arguments": args})
+out = {}
+out["init"] = rpc("initialize", {"protocolVersion": "2025-06-18"})
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+out["list"] = rpc("tools/list")
+out["ping"] = rpc("ping")
+if "github_pr" in [t["name"] for t in out["list"]["result"]["tools"]]:
+    out["open"] = call("github_pr", {"owner": "@ORG@", "repo": "@REPO@", "title": "opened as a tool", "head": "bot/mcp", "base": "trunk"})
+    text = out["open"]["result"]["content"][0]["text"]
+    number = str(json.loads(text.split("\n", 1)[1]).get("number")) if text.startswith("HTTP 201") else "0"
+    out["read"] = call("github_pr_read", {"owner": "@ORG@", "repo": "@REPO@", "number": number})
+    out["refused"] = call("github_pr_read", {"owner": "@ORG@", "repo": "other-repo", "number": number})
+    out["unfit"] = call("github_pr_read", {"owner": "@ORG@", "repo": "@REPO@"})
+    out["not_a_tool"] = call("model_messages", {})
+p.stdin.close()
+out["stderr"] = p.stderr.read()
+out["exit"] = p.wait()
+out["lines"] = len(raw)
+print(json.dumps(out))
+"""
+
+
+def mcp_session(g):
+    """The driver's document from a guest, or None."""
+    script = MCP_DRIVER.replace("@ORG@", ORG).replace("@REPO@", REPO)
+    code, out, err = g(f"echo {b64(script)} | base64 -d | python3 -", timeout_ms=120000)
+    try:
+        return json.loads(out)
+    except ValueError:
+        print(f"      driver: exit={code} out={out[-300:]!r} err={err[-300:]!r}")
+        return None
+
+
+def mcp_text(answer):
+    return answer.get("result", {}).get("content", [{}])[0].get("text", "")
+
+
+def smoke_cap_mcp(cap_sock_path, bare_sock_path, mock, gw_audit):
+    print(f"\n=== Phase 5c: a guest's capabilities as MCP tools (HS-166) ({cap_sock_path}) ===", flush=True)
+    name = bare = None
+    try:
+        before = mock.log()
+        seen0 = len(before["requests"])
+        grants = ["github.pr", "github.pr.read", "git.fetch", "model.messages"]
+        st, sb = call(cap_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-cap-mcp", "vcpus": 1, "timeout_ms": 300000, "grants": grants})
+        if not check("create a sandbox holding github.pr, github.pr.read, git.fetch and model.messages", st == 201 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        g = lambda script, **kw: guest(cap_sock_path, name, script, **kw)
+        doc = mcp_session(g)
+        if not check("guest: hostside-cap-mcp answers a whole session over stdio, every line of its output JSON", doc is not None and doc.get("exit") == 0 and doc.get("lines") == 8, f"doc={doc!r}"):
+            return
+        tools = [t["name"] for t in doc["list"]["result"]["tools"]]
+        check(
+            "guest: initialize gives the client's protocol version and tools; tools/list names github_pr and github_pr_read and no git_ or model_ tool (git speaks git, and the agent already has its model); ping answers",
+            doc["init"]["result"]["protocolVersion"] == "2025-06-18"
+            and doc["init"]["result"]["capabilities"] == {"tools": {}}
+            and tools == ["github_pr", "github_pr_read"]
+            and doc["ping"]["result"] == {},
+            f"tools={tools} init={doc['init']}",
+        )
+        opened, read = doc["open"]["result"], doc["read"]["result"]
+        check(
+            "guest: a tools/call is one request on the capability: github_pr opens a pull request from bot/mcp (HTTP 201), and github_pr_read reads it (HTTP 200), neither an error",
+            opened["isError"] is False and mcp_text(doc["open"]).startswith("HTTP 201\n") and read["isError"] is False and mcp_text(doc["read"]).startswith("HTTP 200\n"),
+            f"open={mcp_text(doc['open'])[:200]!r} read={mcp_text(doc['read'])[:200]!r}",
+        )
+        refused = doc["refused"]["result"]
+        check(
+            "guest: a call the gateway refuses (another repository) comes back as an error with the gateway's own word: HTTP 403 (gateway refusal: scope)",
+            refused["isError"] is True and mcp_text(doc["refused"]).startswith("HTTP 403 (gateway refusal: scope)\n"),
+            f"refused={mcp_text(doc['refused'])[:200]!r}",
+        )
+        unfit, nothing = doc["unfit"]["result"], doc["not_a_tool"]["result"]
+        check(
+            "guest: arguments that do not fit (a missing number) and a name the grants do not give (model_messages) are errors the model reads, naming the key or the name, and sent nothing",
+            unfit["isError"] is True and '"number"' in mcp_text(doc["unfit"]) and "no request was sent" in mcp_text(doc["unfit"]) and nothing["isError"] is True and 'no tool named "model_messages"' in mcp_text(doc["not_a_tool"]),
+            f"unfit={mcp_text(doc['unfit'])!r} nothing={mcp_text(doc['not_a_tool'])!r}",
+        )
+        check("guest: nothing on stderr for a session with grants", doc["stderr"] == "", f"stderr={doc['stderr']!r}")
+        new = [r for r in mock.requests(kind="api") if r["n"] > seen0]
+        created = [r for r in new if r.get("route") == "pulls.create"]
+        sent = json.loads(created[0].get("body") or "{}") if created else None
+        check(
+            "the code host heard what the tool calls asked and no more: one pull request created, with the keys the tool was given, and nothing about the other repository",
+            len(created) == 1 and sent == {"title": "opened as a tool", "head": "bot/mcp", "base": "trunk"} and not [r for r in new if r.get("repo") == "other-repo"],
+            f"created={[r.get('body') for r in created]} routes={[(r.get('route'), r.get('repo')) for r in new]}",
+        )
+        st, _ = call(cap_sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        check("clean stop of the sandbox", st == 200, f"HTTP {st}")
+        stopped, name = name, None
+        want = collections.Counter({("github.pr", "granted"): 1, ("github.pr.read", "granted"): 1, ("github.pr.read", "refused:scope"): 1})
+        rows = collections.Counter()
+        for _ in range(50):
+            r = subprocess.run([gw_audit, "--sandbox", stopped, "--limit", "1000"], capture_output=True, text=True, timeout=30)
+            rows = collections.Counter()
+            for line in r.stdout.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 8:
+                    rows[(cols[5], cols[7])] += 1
+            if rows == want or r.returncode != 0:
+                break
+            time.sleep(0.1)
+        check(
+            "hostside-gateway audit: one row for each of the three calls that were sent, the gateway's own refusal among them, and none for the call that did not fit or the name that is no tool: the program adds no authority and no call of its own",
+            r.returncode == 0 and rows == want,
+            f"rc={r.returncode} rows={dict(rows)} want={dict(want)} err={r.stderr[:200]!r}",
+        )
+
+        # A guest with no capabilities: no socket, so no tools, and one line on stderr.
+        st, sb = call(bare_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-cap-mcp-bare", "vcpus": 1, "timeout_ms": 120000})
+        if not check("create a sandbox with no capabilities", st == 201 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}"):
+            return
+        bare = sb["name"]
+        doc = mcp_session(lambda script, **kw: guest(bare_sock_path, bare, script, **kw))
+        check(
+            "guest with no capabilities: hostside-cap-mcp initializes and lists no tools, and says once on stderr that there is no socket",
+            doc is not None
+            and doc.get("exit") == 0
+            and doc["list"]["result"] == {"tools": []}
+            and doc["stderr"].count("HOSTSIDE_CAP_SOCK is not set") == 1
+            and len(doc["stderr"].splitlines()) == 1,
+            f"doc={doc!r}",
+        )
+    finally:
+        for sock, n in ((cap_sock_path, name), (bare_sock_path, bare)):
+            if n:
+                safe_delete(sock, n)
+
+
 # --- Phase 6: a model API behind the gateway (docs/cap.md, "A model API behind the gateway") ---
 
 # The proof's menu for it (scripts/kvm_proof.sh): an `http` upstream whose `x-api-key` is the
@@ -6044,6 +6205,7 @@ def main():
         mock = Mock(args.mock_url, args.mock_root, args.mock_uid, args.mock_tokens)
         smoke_credential_kinds(args.cap_client_sock, args.control_sock, mock, args.hostside_gateway_log, args.hostside_gateway_metrics, args.hostside_gateway_audit, args.broker_audit)
         smoke_own_pulls(args.cap_client_sock, mock, args.hostside_gateway_audit, args.broker_audit, args.hostside_gateway_metrics)
+        smoke_cap_mcp(args.cap_client_sock, args.sock, mock, args.hostside_gateway_audit)
         smoke_narrowed_push(args.cap_client_sock, mock)
     if args.model_url:
         needed = ["cap_client_sock", "control_sock", "model_key_file", "hostside_gateway_log", "hostside_gateway_metrics", "hostside_gateway_audit"]

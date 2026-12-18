@@ -11,7 +11,7 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; the last four include
+# scripts/cap_smoke.py across its phases (Phase 15 checks own capabilities and searches for their secrets; the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; the last four include
 # environments (HS-90), the command-line client's build and waiting for room (HS-129): the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
@@ -480,7 +480,7 @@ run_inner() {
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
-             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/auditbot /run/hostside/trustbot /run/hostside/trustcap /run/hostside/control
+             /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/auditbot /run/hostside/trustbot /run/hostside/trustcap /run/hostside/ownclient /run/hostside/control
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 
@@ -975,6 +975,10 @@ trusted = true
 [clients.trustcap]
 listen = { kind = "unix", uid = "root" }
 trusted = true
+[clients.ownclient]
+listen = { kind = "unix", uid = "root" }
+trusted = true
+
 [clients.trustcap.grants.daycount]
 [clients.trustcap.grants.echo]
 scope = { note = "from the broker's config" }
@@ -1454,6 +1458,15 @@ allow_prefixes = ["/hello"]
 ceiling = { per_minute = 600, concurrent = 4 }
 EOF
     if [ -z "${HOSTSIDE_HOLD:-}" ]; then
+        # Phase 15 uses a loopback HTTP stand-in for its own upstream. Keep this
+        # proof-only gateway setting out of a held stack.
+        cat >> /etc/hostside-gateway/config.toml <<'EOF'
+
+[own]
+allow_private = true
+EOF
+    fi
+    if [ -z "${HOSTSIDE_HOLD:-}" ]; then
         cat >> /etc/hostside-gateway/config.toml <<'EOF'
 
 [capabilities."model.messages.short"]
@@ -1802,6 +1815,7 @@ SHEOF
     fi
     wait_ready hostsided "$BROKER_PID" 50 /run/hostside/trustbot/api.sock
     wait_ready hostsided "$BROKER_PID" 50 /run/hostside/trustcap/api.sock
+    wait_ready hostsided "$BROKER_PID" 50 /run/hostside/ownclient/api.sock
     claude_arg=()
     proof_long_arg=()
     [ "${HOSTSIDE_PROOF_LONG_CALL:-}" != 1 ] || proof_long_arg=(--long-call)
@@ -1821,6 +1835,10 @@ SHEOF
         --audit-client-sock /run/hostside/auditbot/api.sock \
         --trusted-client-sock /run/hostside/trustbot/api.sock \
         --trusted-cap-client-sock /run/hostside/trustcap/api.sock \
+        --own-client-sock /run/hostside/ownclient/api.sock \
+        --own-broker-state /var/lib/hostside \
+        --own-runner-state /var/lib/hostside-runner \
+        --own-gateway-state /var/lib/hostside-gateway \
         --hostside-bin /opt/hostside/hostside \
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \

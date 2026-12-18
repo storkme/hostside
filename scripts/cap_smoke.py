@@ -169,7 +169,8 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           create from it stating no network gets the [sandbox] names, one stating profile deny-all none; --if-changed after
           an edit to allow builds again; the recipe from a client without the key refused before a guest, naming the hosts;
           `environment save --allow` by hand from it refused. Phase 10's checks take hostside's recipe_hosts key in.
-  Phase 15 (--hostside-bin; HS-169): four shapes for people who script the CLI, on a real guest: `timed_out` false on an ended
+  Phase 15 (--own-client-sock): own-capability sessions, refusals, revoke and H-56 searches.
+  Phase 16 (--hostside-bin; HS-169): four shapes for people who script the CLI, on a real guest: `timed_out` false on an ended
           command's stream, logs, object and list; `logs --no-follow` of a command still running (what the agent had at the
           attach, exit 0, `{"running": true}` with --json, --tail, the command still running after it) and of one that has ended
           (its exit status); `resume --timeout` (the new session's length on the runner's deadline, kept for the next resume,
@@ -190,6 +191,8 @@ import base64
 import collections
 import gzip
 import http.client
+import http.server
+import secrets
 import json
 import os
 import re
@@ -4767,6 +4770,460 @@ def smoke_sandbox_limits(trusted_sock, plain_sock, broker_audit):
             safe_delete(sock, n)
 
 
+
+
+def phase15_search(sock, name, other, keys, base, template, broker_state, runner_state, gateway_state, logs, check, remember):
+    """Search bytes without placing the needles in the guest command or its audit."""
+    import stat
+    hostport = base.removeprefix("http://")
+    needles = [(label, value.encode()) for label, value in zip(["key1", "key2", "key3", "base", "template"], keys + [hostport, template])]
+
+    # The command passes each value in pieces: neither the broker's command
+    # audit nor /proc's command line contains any whole needle. The guest joins
+    # them only inside the scanning process's memory.
+    pieces = [[s[:len(s)//2], s[len(s)//2:]] for s in keys + [hostport]]
+    guest_program = r'''
+import json, os, stat
+needles = list(zip(['key1', 'key2', 'key3', 'base'], [bytes(a + b, 'utf-8') for a, b in PIECES]))
+counts = {'files': 0, 'bytes': 0, 'environs': 0, 'environ_bytes': 0, 'cmdline_proc_bytes': 0, 'cmdline_bytes': 0}
+errors, hits = [], []
+def error(where, exc):
+    errors.append(where + ': ' + str(exc))
+def scan(path, group):
+    try:
+        with open(path, 'rb', buffering=0) as f:
+            old = b''
+            while True:
+                buf = f.read(1048576)
+                if not buf: break
+                counts[group] += len(buf)
+                chunk = old + buf
+                for label, value in needles:
+                    hit = [label, path]
+                    if value in chunk and hit not in hits: hits.append(hit)
+                old = chunk[-max(len(value) for _, value in needles):]
+    except OSError as e:
+        # A kernel thread, or a process that ended since the listing, has no environment or
+        # command line: ESRCH (3) is expected. Anything else that cannot be read is an error.
+        if group in ('environ_bytes', 'cmdline_proc_bytes') and e.errno in (2, 3): return
+        error(path, e)
+def onerror(e): error('walk', e)
+# Use the mount table to prune pseudo-filesystems, including nested mounts.
+# /proc has separate, bounded searches below.
+pseudo = {'sysfs', 'proc', 'devtmpfs', 'devpts', 'debugfs', 'tracefs',
+          'securityfs', 'bpf', 'pstore', 'hugetlbfs', 'mqueue'}
+mounts = {}
+try:
+    with open('/proc/mounts') as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) >= 3:
+                path = fields[1].replace('\\040', ' ').replace('\\011', '\t').replace('\\134', '\\')
+                mounts[path] = fields[2]
+except OSError as e: error('/proc/mounts', e)
+def skip(fs): return fs in pseudo or fs.startswith('cgroup')
+def mount_path(path): return mounts.get(path)
+def walk_root(root):
+    for current, dirs, files in os.walk(root, topdown=True, onerror=onerror, followlinks=False):
+        # Stop at every mount: each scannable mount is walked separately, while a skipped
+        # mount is pruned. This also reaches a scannable mount nested below a skipped one.
+        dirs[:] = [d for d in dirs if mount_path(os.path.join(current, d)) is None]
+        for entry in files:
+            path = os.path.join(current, entry)
+            try:
+                mode = os.lstat(path).st_mode
+                if not stat.S_ISREG(mode): continue
+                counts['files'] += 1
+                scan(path, 'bytes')
+            except OSError as e: error(path, e)
+scannable = sorted(path for path, fs in mounts.items() if not skip(fs))
+scanned = sorted(path + ' (' + mounts[path] + ')' for path in scannable)
+skipped = sorted(path + ' (' + fs + ')' for path, fs in mounts.items() if skip(fs))
+roots = ['/'] + [path for path in scannable if path != '/']
+for root in roots:
+    walk_root(root)
+try:
+    pids = [x for x in os.listdir('/proc') if x.isdigit()]
+    for pid in pids:
+        path = '/proc/' + pid + '/environ'
+        # Processes may exit between listdir and open. A surviving unreadable
+        # process is an error; a vanished process has no environment left.
+        if not os.path.exists(path): continue
+        counts['environs'] += 1
+        scan(path, 'environ_bytes')
+        cmdline = '/proc/' + pid + '/cmdline'
+        scan(cmdline, 'cmdline_proc_bytes')
+except OSError as e: error('/proc', e)
+scan('/proc/cmdline', 'cmdline_bytes')
+report = json.dumps({'counts': counts, 'errors': errors[:10], 'error_count': len(errors), 'hits': hits, 'scanned': scanned, 'skipped': skipped})
+for label, value in needles:
+    report = report.replace(value.decode('utf-8'), '<' + label + '>')
+print(report)
+'''.replace('PIECES', repr(pieces))
+    cmd = "python3 - <<'PHASE15_SEARCH'\n" + guest_program + "\nPHASE15_SEARCH"
+    for guest_name in [name, other]:
+        if not guest_name:
+            check("15.9 guest exists for the search", False)
+            continue
+        st, out, err, last = run_cmd(sock, guest_name, cmd, sudo=True, timeout_ms=50000, http_timeout=65)
+        remember(st, out, err, last)
+        try:
+            report = json.loads(out)
+        except ValueError:
+            report = {}
+        counts = report.get("counts", {})
+        print(f"  guest {guest_name} scanned mounts: {report.get('scanned')}; skipped mounts: {report.get('skipped')}", flush=True)
+        for label, path in report.get("hits", []):
+            print(f"  guest hit {label}: {path}", flush=True)
+        print(f"  guest {guest_name} files: {counts.get('files', 0)} files, {counts.get('bytes', 0)} bytes; "
+              f"process environments: {counts.get('environs', 0)} files, {counts.get('environ_bytes', 0)} bytes; "
+              f"process command lines: {counts.get('cmdline_proc_bytes', 0)} bytes; "
+              f"kernel command line: {counts.get('cmdline_bytes', 0)} bytes", flush=True)
+        check("15.9 guest " + str(guest_name) + " files, environments and kernel command line contain no keys or base",
+              st == 200 and isinstance(last, dict) and last.get("exit_code") == 0 and counts.get("files", 0) > 0
+              and counts.get("environs", 0) > 0 and counts.get("cmdline_bytes", 0) > 0
+              and counts.get("cmdline_proc_bytes", 0) > 0
+              and report.get("error_count") == 0 and not report.get("hits"),
+              f"errors={report.get('errors')} hits={report.get('hits')} guest_st={st} exit={last.get('exit_code') if isinstance(last, dict) else None} stderr={err[:300]!r}")
+
+    def scan_place(label, paths, tree=False):
+        files, size, errors, hits = 0, 0, [], []
+        def visit(path):
+            nonlocal files, size
+            try:
+                if not stat.S_ISREG(os.stat(path, follow_symlinks=False).st_mode):
+                    return
+                files += 1
+                with open(path, 'rb', buffering=0) as f:
+                    old = b''
+                    while True:
+                        buf = f.read(1048576)
+                        if not buf: break
+                        size += len(buf)
+                        chunk = old + buf
+                        for needle_label, value in needles:
+                            # Guest disk images can contain the documented /_grants answer.
+                            disk_image = path.endswith(".ext4")
+                            hit = (needle_label, path)
+                            if not (disk_image and needle_label == "template") and value in chunk and hit not in hits:
+                                hits.append(hit)
+                        old = chunk[-max(len(value) for _, value in needles):]
+            except OSError as e:
+                errors.append(f"{path}: {e}")
+        for path in paths:
+            if tree:
+                if not os.path.isdir(path):
+                    errors.append(f"missing directory {path}")
+                    continue
+                for root, dirs, entries in os.walk(path, onerror=lambda e: errors.append(str(e)), followlinks=False):
+                    for entry in entries:
+                        visit(os.path.join(root, entry))
+            else:
+                visit(path)
+        print(f"  {label}: {files} files, {size} bytes", flush=True)
+        for needle_label, path in hits:
+            for safe_label, value in needles:
+                path = path.replace(value.decode(), f"<{safe_label}>")
+            print(f"  {label} hit {needle_label}: {path}", flush=True)
+        check("15.9 " + label + " is readable and contains no searched strings", files > 0 and not errors and not hits,
+              f"errors={errors[:5]} hits={hits[:5]}")
+
+    def host_search(when):
+        print("  Search scope: keys and base everywhere; template on the host except guest disk images, and not inside guests (/_grants exposes it).", flush=True)
+        scan_place("broker state " + when, [broker_state], tree=True)
+        scan_place("runner state " + when, [runner_state], tree=True)
+        scan_place("gateway state " + when, [gateway_state], tree=True)
+        for label, path in logs:
+            scan_place(label + " " + when, [path])
+
+    return host_search
+
+
+def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit,
+                                   broker_state, runner_state, gateway_state, logs):
+    """Phase 15: session-local own capabilities and their non-persistence (0013)."""
+    print("\n=== Phase 15: a trusted client's own capabilities (0013) ===", flush=True)
+    print("  Proxy stderr is drained and counted by the runner, never retained; no proxy log exists to search.", flush=True)
+    print("  Host capability counts: not checked; this client has no host grants from which to observe them.", flush=True)
+    start_checks = len(results)
+    requests = []
+
+    class Recorder(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def record(self):
+            requests.append((self.command, self.path, dict(self.headers)))
+            body = b'own recorder'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        do_GET = record
+        do_POST = record
+        def log_message(self, fmt, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    base = "http://127.0.0.1:%d" % server.server_port
+    keys = ["own-proof-" + secrets.token_hex(32) for _ in range(3)]
+    template = "/phase15/items/{id}"
+    def part(key, cap="own.echo"):
+        return {"upstreams": {"api": {"kind": "http", "base": base, "auth": {"kind": "bearer"}}},
+                "capabilities": {cap: {"kind": "http_route", "upstream": "api", "methods": ["GET", "POST"],
+                                       "path_template": template, "ceiling": {"per_minute": 3}}},
+                "keys": {"api": key}}
+    names = []
+    last_command = [None, "", "", None]
+    def remember(status, out, err, last):
+        last_command[:] = [status, out, err, last]
+    original_check = globals()["check"]
+    def redact(value):
+        value = str(value)
+        for i, key in enumerate(keys, 1):
+            value = value.replace(key, f"<key{i}>")
+        value = value.replace(base.removeprefix("http://"), "<base>").replace(template, "<template>")
+        return value
+    def check(label, passed, detail=""):
+        status, out, err, last = last_command
+        row = requests[-1] if requests else None
+        if row:
+            auth = next((v for k, v in row[2].items() if k.lower() == "authorization"), None)
+            auth_label = next((f"Bearer <key{i}>" for i, key in enumerate(keys, 1) if auth == "Bearer " + key), "other")
+            recorder = (row[0], row[1], auth_label)
+        else:
+            recorder = None
+        exit_code = last.get("exit_code") if isinstance(last, dict) else None
+        info = f"{detail} command_status={status} exit={exit_code} stdout={redact(out).encode()[:300].decode('utf-8', 'replace')!r} stderr={redact(err).encode()[:300].decode('utf-8', 'replace')!r} recorder={redact(recorder)}"
+        return original_check(label, passed, redact(info))
+    def create(client, body):
+        status, answer = call(client, "POST", "/v1/sandboxes", body)
+        name = answer.get("name") if isinstance(answer, dict) else None
+        if name:
+            names.append((client, name))
+        return status, answer, name
+    def guest(name, command):
+        result = run_cmd(sock, name, command)
+        remember(*result)
+        return result
+    def capcall(name, cap, method="GET"):
+        cmd = ('curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" -X ' + method +
+               ' http://localhost/call/' + cap + '/phase15/items/hello')
+        status, out, err, last = guest(name, cmd)
+        return status, out, err, last
+    def call_until_success(name, key, method="GET"):
+        waited = 0
+        first = None
+        while True:
+            status, out, err, last = capcall(name, "own.echo", method)
+            if first is None:
+                first = (status, out, err, last)
+            if '"error":"rate_limit"' not in out and '"error": "rate_limit"' not in out:
+                print(f"  Phase 15 own.echo retry wait: {waited}s", flush=True)
+                return status, out, err, last, waited, first
+            if waited >= 75:
+                print("  Phase 15 own.echo retry wait: exceeded 75s", flush=True)
+                return status, out, err, last, waited, first
+            time.sleep(5)
+            waited += 5
+    def ok_command(status, last):
+        return status == 200 and isinstance(last, dict) and last.get("exit_code") == 0
+    def answer_error(answer):
+        return answer.get("error", {}) if isinstance(answer, dict) else {}
+    def object_at(name):
+        return call(sock, "GET", "/v1/sandboxes/" + name)
+    def stop(name):
+        return call(sock, "POST", f"/v1/sandboxes/{name}/stop")
+    def resume(name, body):
+        return call(sock, "POST", f"/v1/sandboxes/{name}/resume", body)
+    def recorder_key(row):
+        return next((v for k, v in row[2].items() if k.lower() == "authorization"), None)
+    def saw(row, key, method="GET"):
+        return row[0:2] == (method, "/phase15/items/hello") and recorder_key(row) == "Bearer " + key
+    try:
+        st, sb, name = create(sock, {"task": "own-proof", "vcpus": 1, "timeout_ms": 600000,
+                                     "persistent": True, "own": part(keys[0])})
+        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["own.echo"], f"HTTP {st}"):
+            return
+        st, out, err, last = guest(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
+        try:
+            page = json.loads(out)
+        except ValueError:
+            page = {}
+        held = page.get("capabilities", {}).get("own.echo", {})
+        check("15.2 /_grants shows methods, template and limit without base or key",
+              ok_command(st, last) and set(held.get("methods", [])) == {"GET", "POST"} and held.get("path") == template
+              and held.get("limits", {}).get("per_minute") == 3 and base.removeprefix("http://") not in out and keys[0] not in out)
+        st, out, err, last = capcall(name, "own.echo")
+        check("15.2 first call reaches the upstream with the first bearer key and rendered path; answer contains no key",
+              ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]) and "own recorder" in out and keys[0] not in out)
+
+        # Let the first call age out, then keep all four calls in one command on a
+        # fresh window. The command line still contains only halves of each needle.
+        time.sleep(61)
+        burst = ('for i in 1 2 3 4; do curl -sS -i -w \'\\nSTATUS %{http_code}\\n\' '
+                 '--unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.echo/phase15/items/hello; done')
+        burst_requests = len(requests)
+        st, out, err, last = guest(name, burst)
+        burst_finished = time.monotonic()
+        check("15.3 fourth call is refused rate_limit", ok_command(st, last) and len(re.findall(r"^STATUS 200$", out, re.MULTILINE)) == 3 and len(re.findall(r"^STATUS 429$", out, re.MULTILINE)) == 1 and re.search(r'"error"\s*:\s*"rate_limit"', out) is not None)
+        check("15.3 recorder saw exactly three calls with the first key", len(requests) - burst_requests == 3 and all(saw(row, keys[0]) for row in requests[burst_requests:]))
+        st, ans = stop(name)
+        st2, ans2 = resume(name, {"own": part(keys[0])})
+        elapsed = time.monotonic() - burst_finished
+        st3, out, err, last, waited, first = call_until_success(name, keys[0])
+        first_status, first_out, _, first_last = first
+        check("15.3 fresh session keeps the minute window across stop and resume, then eventually uses own.echo",
+              st == 200 and st2 == 200 and elapsed < 45 and ok_command(first_status, first_last)
+              and re.search(r"HTTP/\d(?:\.\d)? 429(?:\s|$)", first_out) is not None
+              and "rate_limit" in first_out and ok_command(st3, last)
+              and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]),
+              f"stop={st} resume={st2} elapsed_since_burst={elapsed:.1f}s first_status={first_status} first_exit={first_last.get('exit_code') if isinstance(first_last, dict) else None} waited={waited}s")
+
+        # Each sandbox has a separate own set, even for one client and one upstream name.
+        st, sb2, other = create(sock, {"task": "own-proof-other", "vcpus": 1, "timeout_ms": 600000, "own": part(keys[2], "own.other")})
+        if check("15.4 second sandbox has own.other", st == 201 and other and sb2.get("own") == ["own.other"], f"HTTP {st}"):
+            st, out, err, last = capcall(other, "own.echo")
+            check("15.4 second sandbox cannot call own.echo", ok_command(st, last) and "not_granted" in out)
+            st, out, err, last = capcall(other, "own.other", "POST")
+            check("15.4 own.other reaches the upstream with the third key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[2], "POST") and keys[2] not in out)
+            st, out, err, last = capcall(name, "own.other")
+            check("15.4 first sandbox cannot call own.other", ok_command(st, last) and "not_granted" in out)
+            st, out, err, last, waited, _ = call_until_success(name, keys[0])
+            check("15.4 first sandbox still uses the first key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
+        st, out, err, last = capcall(name, "echo")
+        check("15.4 ungranted host capability is refused", ok_command(st, last) and "not_granted" in out)
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": []})
+        st2, out, err, last, waited, _ = call_until_success(name, keys[0])
+        check("15.5 empty grants change leaves own.echo working", st == 200 and ok_command(st2, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
+        st, ans = stop(name)
+        check("15.6 stop first session", st == 200, f"HTTP {st}")
+        st, ans = resume(name, {})
+        check("15.6 resume without own has no own names", st == 200 and isinstance(ans, dict) and "own" not in ans, f"HTTP {st}")
+        st, out, err, last = guest(name, "echo cap_url=${HOSTSIDE_CAP_URL-unset}; echo cap_sock=${HOSTSIDE_CAP_SOCK-unset}; "
+                                    "echo listen=$(awk 'NR>1 && $4==\"0A\" && index($2, \":4963\") {print $2}' /proc/net/tcp | tr '\\n' ' ')")
+        got = fields(out)
+        check("15.6 resumed guest has no capability socket or relay", ok_command(st, last) and got.get("cap_url") == "unset" and got.get("cap_sock") == "unset" and got.get("listen", "") == "")
+        st, ans = stop(name)
+        check("15.6 stop session without own", st == 200, f"HTTP {st}")
+        st, ans = resume(name, {"own": part(keys[1])})
+        check("15.6 resume with second key restores own.echo", st == 200 and isinstance(ans, dict) and ans.get("own") == ["own.echo"], f"HTTP {st}")
+        before_second = len(requests)
+        st, out, err, last, waited, _ = call_until_success(name, keys[1])
+        check("15.6 new session forwards the second key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[1]) and keys[1] not in out)
+        # Not a fixed list of requests (how many calls a step makes is that step's business): what
+        # must hold is whose key each request carried. Before the resume with the second key every
+        # request carries the first key (the first sandbox) or the third (the other sandbox), and
+        # never the second; from that resume on, the first sandbox's requests carry the second key
+        # and never the first.
+        bearer = lambda k: "Bearer " + k
+        earlier, later = requests[:before_second], requests[before_second:]
+        check("15.6 recorder's keys belong to the correct session",
+              bool(earlier) and bool(later)
+              and all(recorder_key(row) in (bearer(keys[0]), bearer(keys[2])) for row in earlier)
+              and all(recorder_key(row) == bearer(keys[1]) for row in later),
+              f"earlier={len(earlier)} later={len(later)}")
+
+        def listing(client):
+            st, doc = call(client, "GET", "/v1/sandboxes")
+            return sorted(x["name"] for x in doc.get("sandboxes", [])) if st == 200 and isinstance(doc, dict) else None
+        before_own, before_plain = listing(sock), listing(plain_sock)
+        st, ans, _ = create(plain_sock, {"vcpus": 1, "own": part(keys[0])})
+        e = answer_error(ans)
+        check("15.7 untrusted create refuses own with fixed sentence", st == 403 and e.get("code") == "broker_refused" and e.get("message") == "only a trusted client may send its own capabilities (own); a grant from the operator's menu would do")
+        daily = part(keys[0]); daily["capabilities"]["own.echo"]["ceiling"]["per_day"] = 1
+        private = part(keys[0]); private["upstreams"]["api"]["allow_private"] = True
+        badname = part(keys[0], "echo")
+        for label, body, where, word in [
+            ("per_day", {"own": daily}, "capability own.echo", "per_day"),
+            ("allow_private", {"own": private}, "upstream api", "not_allowed"),
+        ]:
+            st, ans, _ = create(sock, dict({"vcpus": 1}, **body))
+            e = answer_error(ans)
+            check("15.7 " + label + " is refused", st == 422 and e.get("code") == "broker_own_refused" and e.get("where") == where and e.get("word") == word, f"HTTP {st} code={e.get('code')} where={e.get('where')} word={e.get('word')}")
+        st, ans, _ = create(sock, {"vcpus": 1, "own": badname})
+        e = answer_error(ans)
+        check("15.7 name without own prefix is refused", st == 400 and e.get("code") == "broker_bad_request", f"HTTP {st} answer={ans}")
+        st, ans, _ = create(sock, {"vcpus": 1, "grants": ["own.echo"]})
+        check("15.7 own.echo cannot be named as a grant", st in (400, 403, 409) and answer_error(ans).get("code") in ("broker_bad_request", "broker_refused", "broker_grant_refused", "broker_widen"), f"HTTP {st} code={answer_error(ans).get('code')}")
+        check("15.7 refused creates leave no sandbox", before_own is not None and before_plain is not None and before_own == listing(sock) and before_plain == listing(plain_sock))
+
+        st, ans = call(control_sock, "POST", f"/control/v1/sandboxes/{name}/revoke")
+        check("15.8 operator revoke succeeds", st == 200, f"HTTP {st}")
+        st, out, err, last = guest(name, 'if [ -S "${HOSTSIDE_CAP_SOCK:-/nonexistent}" ]; then '
+                                   'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" '
+                                   'http://localhost/call/own.echo/phase15/items/hello; else echo NO_SOCKET; fi')
+        check("15.8 own.echo is refused or its socket is gone immediately after revoke",
+              ok_command(st, last) and ("not_granted" in out or "NO_SOCKET" in out))
+        st, ans = object_at(name)
+        check("15.8 revoked object has no own", st == 200 and isinstance(ans, dict) and "own" not in ans)
+        st, ans = stop(name)
+        check("15.8 stop revoked sandbox", st == 200, f"HTTP {st}")
+        st, ans = resume(name, {"own": part(keys[1])})
+        e = answer_error(ans)
+        check("15.8 revoked sandbox cannot resume with own", st == 403 and e.get("code") == "broker_widen" and "revoked by an operator" in e.get("message", ""), f"HTTP {st} code={e.get('code')}")
+        # Boot without own for the final guest search; this does not undo the revoke.
+        st, ans = resume(name, {})
+        if not check("15.9 resume revoked sandbox without own for the search", st == 200, f"HTTP {st}"):
+            return
+
+        # The gateway's audit is checked before the search, so its own reads and all
+        # preceding operations have happened before the host files are examined.
+        for _ in range(50):
+            audit = subprocess.run([gateway_audit, "--sandbox", name, "--limit", "1000"], capture_output=True, text=True, timeout=30)
+            rows = [line.split("\t") for line in audit.stdout.splitlines()]
+            if any(len(r) >= 9 and r[5] == "own.echo" and "/phase15/items/hello" in r[6] for r in rows) or audit.returncode:
+                break
+            time.sleep(0.1)
+        other_audit = subprocess.run([gateway_audit, "--sandbox", other or "missing", "--limit", "1000"], capture_output=True, text=True, timeout=30)
+        other_rows = [line.split("\t") for line in other_audit.stdout.splitlines()]
+        echo_rows = [r for r in rows if len(r) >= 9 and r[5] == "own.echo"]
+        other_cap_rows = [r for r in other_rows if len(r) >= 9 and r[5] == "own.other"]
+        check("15.9 gateway audit names both capabilities and their request target without any key",
+              audit.returncode == 0 and other_audit.returncode == 0 and bool(echo_rows) and bool(other_cap_rows)
+              and all(r[6].partition(" ")[2] == "/phase15/items/hello" for r in echo_rows + other_cap_rows if r[7] == "granted") and any(r[7] == "granted" for r in echo_rows) and any(r[7] == "granted" for r in other_cap_rows)
+              and all(k not in audit.stdout + audit.stderr + other_audit.stdout + other_audit.stderr for k in keys),
+              f"own.echo rows={len(echo_rows)} own.other rows={len(other_cap_rows)} rc={audit.returncode}/{other_audit.returncode} first_rows={rows[:2]} other_first_rows={other_rows[:2]}")
+        host_search = phase15_search(sock, name, other, keys, base, template, broker_state, runner_state, gateway_state, logs, check, remember)
+        # Search the complete host state while both phase sandboxes still exist.
+        host_search("before delete")
+        # Then stop and delete both phase sandboxes.
+        stop_statuses = []
+        for client, sandbox in list(names):
+            try:
+                stop_statuses.append((sandbox, call(client, "POST", f"/v1/sandboxes/{sandbox}/stop")[0]))
+            except Exception:
+                stop_statuses.append((sandbox, 0))
+        delete_statuses = []
+        for client, sandbox in list(names):
+            try:
+                delete_statuses.append((sandbox, call(client, "DELETE", f"/v1/sandboxes/{sandbox}")[0]))
+            except Exception:
+                delete_statuses.append((sandbox, 0))
+        phase_targets = {sandbox for sandbox in (name, other) if isinstance(sandbox, str)}
+        deleted_status = len(phase_targets) == 2 and set(sandbox for sandbox, _ in delete_statuses) == phase_targets \
+            and all(status in (200, 204) for _, status in delete_statuses)
+        saw_both_gone = False
+        for _ in range(100):
+            st_list, listed = call(sock, "GET", "/v1/sandboxes")
+            left = {row.get("name") for row in listed.get("sandboxes", [])} if st_list == 200 and isinstance(listed, dict) else None
+            if left is not None and phase_targets == {name, other} and not (phase_targets & left):
+                saw_both_gone = True
+                break
+            time.sleep(0.1)
+        check("15.9 both sandboxes are deleted before the second search", deleted_status and saw_both_gone,
+              f"stop={stop_statuses} delete={delete_statuses} saw_both_gone={saw_both_gone}")
+        if deleted_status and saw_both_gone:
+            host_search("after delete")
+    finally:
+        for client, name in names:
+            safe_delete(client, name)
+        server.shutdown()
+        server.server_close()
+        worker.join()
+        print(f"  Phase 15: {len(results) - start_checks} checks recorded", flush=True)
+
+
 def smoke_waiting_for_room(sock_path, fill_sock_path):
     """Phase 11: the waiting queue is observable only while real guests hold room."""
     print(f"\n=== Phase 11: waiting for room, on real guests (HS-129) ({sock_path}) ===", flush=True)
@@ -6145,9 +6602,9 @@ def find_key(doc, key):
 
 
 def smoke_cli_shapes(sock_path, hostside_bin):
-    """Phase 15 (HS-169): `timed_out` always on an ended command, `logs --no-follow`, `resume --timeout`, `notices`: on a real guest, with the
+    """Phase 16 (HS-169): `timed_out` always on an ended command, `logs --no-follow`, `resume --timeout`, `notices`: on a real guest, with the
     real CLI. The client's one kept place is this sandbox's (Phase 1c has deleted its own). Each check says what it would catch."""
-    print(f"\n=== Phase 15: four shapes for scripts (HS-169) ({sock_path}) ===", flush=True)
+    print(f"\n=== Phase 16: four shapes for scripts (HS-169) ({sock_path}) ===", flush=True)
     name = None
 
     def hs(args, timeout=120):
@@ -6321,6 +6778,10 @@ def main():
     ap.add_argument("--audit-client-sock", help="Client broker Unix socket whose client has audit_connections on and the `github` profile (Phase 1g, HS-111): proves the connection audit's rows, and none for --sock's client; needs --broker-audit")
     ap.add_argument("--trusted-client-sock", help="Client broker Unix socket whose client is `trusted = true` with no limit written (Phase 12, HS-153); uses --broker-audit and --broker-log")
     ap.add_argument("--trusted-cap-client-sock", help="Client broker Unix socket whose client is `trusted = true` and holds grants `daycount` and `echo` (Phase 13, HS-159); needs --cap-client-sock and --broker-audit")
+    ap.add_argument("--own-client-sock", help="Trusted client with no grants, for Phase 15 own capabilities")
+    ap.add_argument("--own-broker-state", help="Phase 15 broker state directory")
+    ap.add_argument("--own-runner-state", help="Phase 15 runner state directory")
+    ap.add_argument("--own-gateway-state", help="Phase 15 gateway state directory")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
     ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
     ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
@@ -6395,6 +6856,15 @@ def main():
         smoke_sandbox_limits(args.trusted_cap_client_sock, args.cap_client_sock, args.broker_audit)
     if args.trusted_client_sock and args.hostside_bin:
         smoke_own_names(args.trusted_client_sock, args.sock, args.hostside_bin, args.broker_audit)
+    if args.own_client_sock:
+        needed = ["control_sock", "hostside_gateway_audit", "broker_log", "runner_log", "hostside_gateway_log", "own_broker_state", "own_runner_state", "own_gateway_state"]
+        missing = [n for n in needed if getattr(args, n) is None]
+        if missing:
+            print("ERROR: --own-client-sock also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
+            sys.exit(2)
+        smoke_own_capabilities_phase15(args.own_client_sock, args.sock, args.control_sock, args.hostside_gateway_audit,
+            args.own_broker_state, args.own_runner_state, args.own_gateway_state,
+            [("broker log", args.broker_log), ("runner log", args.runner_log), ("gateway log", args.hostside_gateway_log)])
     if args.hostside_bin:
         smoke_cli_shapes(args.sock, args.hostside_bin)
     if args.env_client_sock:

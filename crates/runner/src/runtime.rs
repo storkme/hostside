@@ -30,10 +30,14 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest an end takes, past its halt's ack and grace: what a network read that finds a
 /// session ending waits for before it gives up (HS-59). Each part is a step's own limit, in
-/// the end's order. Before the halt: the slot's `clear` (a reconnect, its `sync` and the
-/// clear: three registry replies) and the front's `revoke` (a line written, its answer). The
-/// halt's connection, and a SIGKILL's wait once the grace is out. `finish`: the proxy's and the
-/// front's shutdowns (each a line written, its last counters, its exit, its exit after
+/// the end's order. Before the halt: the slot's `clear` (a reconnect and the clear, counted as
+/// three registry replies, the connection, the claim and the clear: a reconnect is in truth
+/// `1 + slots` round trips, a `set` a slot still running and a `clear` more a set the gateway
+/// refuses, each under the reply timeout, with no bound of its own, so an end that reconnects
+/// with other slots running to a slow gateway can outlast this count, and the read answers
+/// `internal` while the end goes on) and the front's `revoke` (a line written, its answer).
+/// The halt's connection, and a SIGKILL's wait once the grace is out. `finish`: the proxy's
+/// and the front's shutdowns (each a line written, its last counters, its exit, its exit after
 /// SIGKILL), their cgroups' kills, the console's task, the guest's cgroup's kill. A `clear`
 /// again when the first was not acked. And 10 s for the rest (the record, the disk).
 fn end_beyond_the_halt() -> Duration {

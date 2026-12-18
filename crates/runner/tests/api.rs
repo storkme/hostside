@@ -1810,6 +1810,11 @@ async fn bundle_and_entrypoint_are_validated_and_forwarded() {
 struct StandInCapState {
     slots: std::collections::BTreeMap<u16, serde_json::Value>,
     ops: Vec<String>,
+    /// The `instance` of every claim, as it came: the registry's own, the same on every one.
+    claim_instances: Vec<u64>,
+    /// For each held slot, the `instance` its `set` was made under, as the gateway keeps it: a
+    /// `claim` keeps a slot only under the same one.
+    set_under: std::collections::BTreeMap<u16, u64>,
     /// A `set` whose grants hold this name is refused.
     reject_cap: Option<String>,
     /// The name the refusal names instead of `reject_cap` (a gateway that names a grant the call did not send).
@@ -1845,6 +1850,8 @@ fn spawn_standin_cap_server(
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
                 let mut line = String::new();
+                // This connection's `instance`, as its `claim` named it: what its `set`s are set under.
+                let mut instance: Option<u64> = None;
                 loop {
                     line.clear();
                     let n = tokio::select! {
@@ -1855,6 +1862,7 @@ fn spawn_standin_cap_server(
                         // EOF from hostside-runner clears all slots fail-closed.
                         let mut s = st.lock().unwrap();
                         s.slots.clear();
+                        s.set_under.clear();
                         s.ended += 1;
                         break;
                     }
@@ -1864,13 +1872,30 @@ fn spawn_standin_cap_server(
                         let mut s = st.lock().unwrap();
                         s.ops.push(op.clone());
                         match op.as_str() {
-                            "sync" => {
-                                s.slots.clear();
-                                for entry in v["slots"].as_array().unwrap() {
-                                    let slot = entry["slot"].as_u64().unwrap() as u16;
-                                    s.slots.insert(slot, entry.clone());
+                            "claim" => {
+                                // As the gateway (crates/cap-gateway/src/register.rs, table.rs): a
+                                // claim without an unsigned `instance` is refused whole; else the
+                                // slots named are kept, each as it is, if set under that same
+                                // instance, and no other; the runner's sets follow.
+                                match v["instance"].as_u64() {
+                                    None => serde_json::json!({ "ok": false, "error": "claim: instance: not an unsigned integer" }),
+                                    Some(i) => {
+                                        instance = Some(i);
+                                        s.claim_instances.push(i);
+                                        let kept: Vec<(u64, u64)> = v["slots"]
+                                            .as_array()
+                                            .unwrap()
+                                            .iter()
+                                            .map(|p| (p[0].as_u64().unwrap(), p[1].as_u64().unwrap()))
+                                            .collect();
+                                        let state = &mut *s;
+                                        state.slots.retain(|slot, entry| {
+                                            state.set_under.get(slot) == Some(&i) && kept.contains(&(*slot as u64, entry["generation"].as_u64().unwrap()))
+                                        });
+                                        state.set_under.retain(|slot, _| state.slots.contains_key(slot));
+                                        serde_json::json!({ "ok": true })
+                                    }
                                 }
-                                serde_json::json!({ "ok": true })
                             }
                             "set" => {
                                 if let Some(bad) = &s.reject_cap {
@@ -1882,11 +1907,13 @@ fn spawn_standin_cap_server(
                                     } else {
                                         let slot = v["slot"].as_u64().unwrap() as u16;
                                         s.slots.insert(slot, v);
+                                        s.set_under.insert(slot, instance.expect("a set follows a claim on its connection"));
                                         serde_json::json!({ "ok": true })
                                     }
                                 } else {
                                     let slot = v["slot"].as_u64().unwrap() as u16;
                                     s.slots.insert(slot, v);
+                                    s.set_under.insert(slot, instance.expect("a set follows a claim on its connection"));
                                     serde_json::json!({ "ok": true })
                                 }
                             }
@@ -1897,6 +1924,7 @@ fn spawn_standin_cap_server(
                             "clear" => {
                                 let slot = v["slot"].as_u64().unwrap() as u16;
                                 s.slots.remove(&slot);
+                                s.set_under.remove(&slot);
                                 serde_json::json!({ "ok": true, "caps": s.clear_caps })
                             }
                             _ => serde_json::json!({ "error": "bad op" }),
@@ -1948,7 +1976,7 @@ fn setup_with_cap(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
+async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
     let cap_dir = tempfile::tempdir().unwrap();
     let reg_sock = cap_dir.path().join("register.sock");
     let front_sock = cap_dir.path().join("front.sock");
@@ -2012,7 +2040,8 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
     let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-fast/grants", Some(r#"{"grants":{}}"#), &[]);
     assert_eq!(status, 409);
 
-    // Capability service restart triggers sync replay of active slot 1.
+    // Capability service restart: the runner's reconnect claims slot 1 (generation 2, as the
+    // grants change left it) and sets it again, the line it sends at a create.
     let _ = stop1.send(true);
     t1.await.unwrap();
     st.lock().unwrap().slots.clear();
@@ -2023,10 +2052,21 @@ async fn cap_lifecycle_grants_swap_restart_sync_eof_and_usage_caps() {
         if st.lock().unwrap().slots.contains_key(&1) {
             break;
         }
-        assert!(t0.elapsed() < Duration::from_secs(3), "did not sync after cap restart");
+        assert!(t0.elapsed() < Duration::from_secs(3), "did not register its slots again after cap restart");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(st.lock().unwrap().ops.contains(&"sync".to_string()));
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.ops.first().map(String::as_str), Some("claim"), "{:?}", s.ops);
+        assert!(s.ops.contains(&"set".to_string()) && !s.ops.contains(&"sync".to_string()), "{:?}", s.ops);
+        assert_eq!(s.slots[&1]["generation"], 2, "the set after the claim carries the slot's generation, not a new one");
+        assert_eq!(s.slots[&1]["grants"], serde_json::json!({}), "as the grants change left it");
+        // Each claim carries the registry's `instance`: the same one before the restart and after
+        // it, a number any JSON reader takes exactly.
+        let instances = s.claim_instances.clone();
+        assert!(instances.len() >= 2, "a claim a connection: {instances:?}");
+        assert!(instances.iter().all(|i| *i == instances[0] && *i < 1 << 53), "{instances:?}");
+    }
 
     // Stop v-cap -> clear(1) returns caps into last_end.usage.caps.
     let (status, _, body) = http(&sock, "POST", "/v1/vms/v-cap/stop", None, &[]);

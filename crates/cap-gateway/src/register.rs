@@ -5,19 +5,37 @@
 //! before a byte is read. It sends JSON lines and gets one line back for
 //! each:
 //!
-//! - `{"op":"sync","slots":[…]}` → `{"ok":true}`
+//! - `{"op":"claim","instance":n,"slots":[[slot,generation],…]}` → `{"ok":true}` or
+//!   `{"ok":false,"error":"claim: another runner holds the registration"}`:
+//!   the table keeps the slots named, each as it is, and no other; the
+//!   connection becomes the one whose words count. `instance` is the runner
+//!   process's own number, and a slot is kept only when the record was set
+//!   under it (docs/cap.md, *`register.sock`*). One that is not a list of
+//!   such pairs, names a slot twice, or comes without an unsigned `instance`,
+//!   is refused whole and changes nothing. So is one under another
+//!   `instance` while a connection that has claimed and not ended stands:
+//!   one runner process holds the registration at a time (`table.rs`), and
+//!   that connection's end lets the next one's claim in
 //! - `{"op":"set","slot":…,"uid":…,"generation":…,"principal":{…},"grants":{…}}`
 //!   → `{"ok":true}` or `{"ok":false,"error":"…"}`
 //! - `{"op":"clear","slot":…}` → `{"ok":true,"caps":{…}}`
 //! - `{"op":"counts","slot":…}` → `{"ok":true,"caps":{…}}`: the counters so far, as `clear`
 //!   would answer them, the slot left held (HS-59: a running session's, for its own client)
 //!
+//! A line is at most [`LINE_MAX`]; on a longer one the connection ends, with
+//! no answer. The runner bounds what it writes, and after a `claim` sends one
+//! `set` a slot: a line a sandbox, never the whole table in one (docs/cap.md).
+//!
 //! The connection's end is the runner's end, as far as this side can know:
-//! every slot it wrote is removed and every call under them ends.
+//! every slot it owns, the ones it wrote and the ones a `claim` handed to
+//! it, is removed and every call under them ends, and its claim is forgotten:
+//! that is what lets the next runner process's claim in.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -121,25 +139,57 @@ fn no(error: &str) -> Value {
     json!({ "ok": false, "error": error })
 }
 
+/// The `claim` op as the runner sends it: every slot it holds, each with the
+/// generation it last set it with. `instance` is read apart, before this, so
+/// that its refusal is named as its own ([`answer`]). Read before anything is
+/// touched, so a list that is not `[slot, generation]` pairs is refused whole
+/// (`deny_unknown_fields` and the tuple together: a pair of another length, a
+/// float, a negative number, a slot over `u16` or a key beside `slots`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    slots: Vec<(u16, u64)>,
+}
+
+impl Claim {
+    /// Each slot once: a list naming one twice is refused whole too.
+    fn once_each(&self) -> bool {
+        let mut seen = HashSet::with_capacity(self.slots.len());
+        self.slots.iter().all(|(slot, _)| seen.insert(*slot))
+    }
+}
+
 fn answer(gw: &Gateway, conn: u64, line: &[u8]) -> Value {
     let Ok(Value::Object(mut msg)) = serde_json::from_slice::<Value>(line) else {
         return no("not a JSON object");
     };
     let op = msg.remove("op");
     match op.as_ref().and_then(Value::as_str) {
-        Some("sync") => {
-            let slots = match msg.remove("slots") {
-                Some(Value::Array(slots)) => slots,
-                None => Vec::new(),
-                Some(_) => return no("slots: not a list"),
+        Some("claim") => {
+            // `instance` apart, and first: a claim without it, or with one that is not an unsigned
+            // integer (a string, a negative number, a float), is refused whole, as a malformed
+            // list is, and nothing is touched.
+            let Some(instance) = msg.remove("instance").and_then(|v| v.as_u64()) else {
+                return no("claim: instance: not an unsigned integer");
             };
-            let asked = slots.len();
-            let rejected = gw.table.sync(conn, slots, &gw.menu);
-            if rejected > 0 {
-                gw.metrics.sync_rejected.fetch_add(rejected, Ordering::Relaxed);
-                tracing::error!(conn, rejected, "sync: slots or grants the menu does not allow were left out");
+            let claim: Claim = match serde_json::from_value(Value::Object(msg)) {
+                Ok(claim) => claim,
+                Err(_) => return no("claim: slots: not [slot, generation] pairs"),
+            };
+            if !claim.once_each() {
+                return no("claim: a slot twice");
             }
-            tracing::info!(conn, asked, held = gw.table.len(), "sync");
+            let asked = claim.slots.len();
+            let removed = match gw.table.claim(conn, instance, &claim.slots) {
+                Ok(removed) => removed,
+                Err(reason) => {
+                    // Another runner process holds the registration: nothing changed (`table.rs`). The
+                    // reason is the gateway's closed phrase, and no instance with it.
+                    tracing::warn!(conn, asked, reason, "claim refused");
+                    return no(&format!("claim: {reason}"));
+                }
+            };
+            tracing::info!(conn, asked, removed, held = gw.table.len(), "claim");
             json!({ "ok": true })
         }
         Some("set") => {
@@ -183,5 +233,128 @@ fn answer(gw: &Gateway, conn: u64, line: &[u8]) -> Value {
             }
         }
         _ => no("unknown op"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::Gateway;
+    use crate::table::Lookup;
+    use std::collections::BTreeMap;
+
+    /// A gateway with an empty menu: enough to answer `register.sock`'s lines, as `set` with no
+    /// grant asks nothing of the menu.
+    fn gateway() -> (tempfile::TempDir, Arc<Gateway>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("audit.db"), 30).unwrap();
+        let net = crate::net::Net::build(&BTreeMap::new()).unwrap();
+        (dir, Gateway::new(crate::table::Menu::new(), BTreeMap::new(), net, store))
+    }
+
+    fn line(v: Value) -> Vec<u8> {
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// Every claim names its runner process (`instance`: docs/cap.md, *`register.sock`*): the
+    /// runner process of the tests here.
+    const RUNNER: u64 = 1;
+
+    #[test]
+    fn a_malformed_claim_is_refused_and_changes_nothing_and_sync_is_unknown() {
+        let (_dir, gw) = gateway();
+        let set = json!({"op":"set","slot":7,"uid":920007,"generation":1,"principal":{"client":"a","sandbox":"s","session":"1"},"grants":{}});
+        // As the runner does: a claim, then its sets.
+        assert_eq!(answer(&gw, 1, &line(json!({"op":"claim","instance":RUNNER,"slots":[]}))), json!({ "ok": true }));
+        assert_eq!(answer(&gw, 1, &line(set.clone())), json!({ "ok": true }));
+        let held = || matches!(gw.table.lookup(920007, "a.read"), Lookup::NotGranted(_)) && gw.table.generation(7) == Some(1);
+        assert!(held());
+        for bad in [
+            json!({"op":"claim"}),
+            json!({"op":"claim","instance":RUNNER,"slots":{}}),
+            json!({"op":"claim","instance":RUNNER,"slots":[7]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[7]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[7,1,1]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[["7",1]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[7,-1]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[7,1.5]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[65536,1]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[7,1],[7,1]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[[7,1],[7,2]]}),
+            json!({"op":"claim","instance":RUNNER,"slots":[],"extra":1}),
+            // No `instance`, or one that is not an unsigned integer: refused whole, as a malformed
+            // list is, naming the field.
+            json!({"op":"claim","slots":[[7,1]]}),
+            json!({"op":"claim","instance":null,"slots":[]}),
+            json!({"op":"claim","instance":"1","slots":[]}),
+            json!({"op":"claim","instance":-1,"slots":[]}),
+            json!({"op":"claim","instance":1.0,"slots":[]}),
+            json!({"op":"claim","instance":true,"slots":[]}),
+            json!({"op":"claim","instance":[1],"slots":[]}),
+        ] {
+            let reply = answer(&gw, 2, &line(bad.clone()));
+            assert_eq!(reply["ok"], json!(false), "{bad}: {reply}");
+            assert!(reply["error"].as_str().is_some_and(|e| e.starts_with("claim: ")), "{bad}: {reply}");
+            if bad.get("instance").is_none_or(|v| !v.is_u64()) {
+                assert_eq!(reply["error"], "claim: instance: not an unsigned integer", "{bad}");
+            }
+            assert!(held() && gw.table.len() == 1, "{bad}: the table is unchanged");
+            // Connection 2 did not become the one whose words count.
+            assert_eq!(answer(&gw, 2, &line(json!({"op":"clear","slot":7}))), json!({ "ok": false, "error": "stale connection" }), "{bad}");
+        }
+        // `sync` is gone: an old runner's line is an unknown op, and registers nothing.
+        assert_eq!(answer(&gw, 2, &line(json!({"op":"sync","slots":[set]}))), json!({ "ok": false, "error": "unknown op" }));
+        assert!(held());
+    }
+
+    /// One runner process at a time (docs/cap.md, *`register.sock`*; `table.rs`). While
+    /// connection 1, which has claimed, has not ended, a claim from connection 2 under another
+    /// `instance` is refused whole, in the decided words, and nothing changes: connection 1's
+    /// slot stands, connection 1 still has the say and connection 2 has none. Connection 1's
+    /// end lets connection 2's claim in, and from there the list judges the table as ever.
+    #[test]
+    fn a_claim_under_another_instance_is_refused_until_the_holder_connection_has_ended() {
+        let (_dir, gw) = gateway();
+        let set = json!({"op":"set","slot":7,"uid":920007,"generation":1,"principal":{"client":"a","sandbox":"s","session":"1"},"grants":{}});
+        let held = || matches!(gw.table.lookup(920007, "a.read"), Lookup::NotGranted(_)) && gw.table.generation(7) == Some(1);
+        let stale = json!({ "ok": false, "error": "stale connection" });
+        let other = |slots: Value| json!({"op":"claim","instance":RUNNER + 1,"slots":slots});
+        let refused = json!({ "ok": false, "error": "claim: another runner holds the registration" });
+
+        // Runner A: connection 1, a claim, then its set.
+        assert_eq!(answer(&gw, 1, &line(json!({"op":"claim","instance":RUNNER,"slots":[]}))), json!({ "ok": true }));
+        assert_eq!(answer(&gw, 1, &line(set.clone())), json!({ "ok": true }));
+        assert!(held());
+
+        // Runner B: connection 2, while connection 1 has not ended. Refused whole, and nothing changes.
+        assert_eq!(answer(&gw, 2, &line(other(json!([[7,1]])))), refused);
+        assert_eq!(answer(&gw, 2, &line(other(json!([])))), refused, "an empty list would clear A's table");
+        assert!(held() && gw.table.len() == 1, "nothing changed");
+        // A still has the say, and B none: B's set and clear are a stale connection's.
+        assert_eq!(answer(&gw, 1, &line(set.clone())), json!({ "ok": true }));
+        assert_eq!(answer(&gw, 2, &line(json!({"op":"set","slot":8,"uid":920008,"generation":1,"principal":{"client":"b","sandbox":"t","session":"2"},"grants":{}}))), stale);
+        assert_eq!(answer(&gw, 2, &line(json!({"op":"clear","slot":7}))), stale);
+        assert!(held() && gw.table.len() == 1, "and B's words registered nothing");
+
+        // Connection 1's end: its slot and its claim with it. B's claim is taken, and keeps
+        // nothing of A's slot, which went with A's connection; B's own set under the uid A had
+        // registered is what stands from here.
+        assert_eq!(gw.table.drop_conn(1), 1);
+        assert!(!held());
+        assert_eq!(answer(&gw, 2, &line(other(json!([[7,1]])))), json!({ "ok": true }));
+        assert!(!held());
+        assert_eq!(answer(&gw, 2, &line(set.clone())), json!({ "ok": true }));
+        assert!(held());
+
+        // The same process on its next connection keeps what it set, at the generation it set it;
+        // at another generation the slot goes.
+        assert_eq!(answer(&gw, 3, &line(other(json!([[7,1]])))), json!({ "ok": true }));
+        assert!(held(), "kept as it was");
+        assert_eq!(answer(&gw, 3, &line(other(json!([[7,2]])))), json!({ "ok": true }));
+        assert!(matches!(gw.table.lookup(920007, "a.read"), Lookup::Nobody));
+        // And an empty one clears it.
+        assert_eq!(answer(&gw, 3, &line(set)), json!({ "ok": true }));
+        assert_eq!(answer(&gw, 4, &line(other(json!([])))), json!({ "ok": true }));
+        assert!(gw.table.is_empty());
     }
 }

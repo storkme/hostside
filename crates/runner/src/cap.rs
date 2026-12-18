@@ -7,13 +7,17 @@
 //! stdin/stdout (`ready`, `revoke`, `counters`, `shutdown`).
 //!
 //! `CapRegistry` maintains a persistent Unix connection to `cap_register_sock`,
-//! re-syncing all active slots on initial connect or capability-service
-//! restart, registering slots (`set`) before `hostside-gateway-front` starts, bumping
-//! `generation` on live `PUT /v1/vms/{id}/grants`, and clearing slots (`clear`)
-//! unconditionally in `end()` (returning per-capability `{granted, refused}`
-//! counters for `last_end.usage.caps`). A `set` the gateway refuses for one
-//! grant comes back as `SetError::Grant`, the grant and its closed word, for
-//! the runtime to answer a create with (`error::ApiError::grant_refused`).
+//! claiming its active slots again on initial connect or capability-service
+//! restart (a `claim`, then one `set` a slot), registering slots (`set`) before
+//! `hostside-gateway-front` starts, bumping `generation` on live `PUT /v1/vms/{id}/grants`, and
+//! clearing slots (`clear`) unconditionally in `end()` (returning per-capability `{granted, refused}`
+//! counters for `last_end.usage.caps`). A `set` the gateway refuses for one grant comes back as
+//! `SetError::Grant`, the grant and its closed word, for the runtime to answer a create with
+//! (`error::ApiError::grant_refused`). Every `claim` carries the registry's `instance`
+//! (`new_instance`): the gateway keeps a claimed slot only if this process set it, and one
+//! runner process holds the registration at a time: a claim under another `instance` while the
+//! holder's connection stands is refused, and this registry takes that as any refused claim
+//! (`claim_then_set`).
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -412,6 +416,50 @@ pub fn end_the_guest_with_its_cap_front(
 
 // ------------------------------------------------------------------ slot registration
 
+/// The longest line the gateway takes on `register.sock`: a copy of its `register.rs`,
+/// `LINE_MAX`, pointed at its source. On a longer one the gateway ends the connection and
+/// answers nothing, so the runner bounds what it writes ([`RegConn::roundtrip`]): a line over
+/// it is not sent.
+const LINE_MAX: usize = 256 << 10;
+
+/// A line over [`LINE_MAX`]: not written, and the connection stands.
+#[derive(Debug)]
+struct TooLong(usize);
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a line of {} bytes is over the gateway's 256 KiB: not sent", self.0)
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// Whether a round trip failed with [`TooLong`]: nothing was written.
+fn not_sent(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<TooLong>())
+}
+
+/// The runner's error line for a slot refused in a reconnect's sequence, the line an operator
+/// matches on now that `hostside_gateway_sync_rejected_total` is gone (docs/cap.md, *Metrics*):
+/// one fixed text, and two fields alone, `slot` and `word`. Pinned by test; change it only as
+/// an operator-visible change.
+pub const SLOT_REFUSED_AFTER_CLAIM: &str = "capability register.sock: a slot's registration was refused after the claim; the slot is cleared, and asked for again at the next reconnect";
+
+/// The `word` of [`SLOT_REFUSED_AFTER_CLAIM`] for a `set` the runner did not send for its
+/// length: the runner's own closed word, where there is no gateway's.
+pub const WORD_LINE_TOO_LONG: &str = "line_too_long";
+
+/// The `word` of [`SLOT_REFUSED_AFTER_CLAIM`] for a refused `set`: one of [`GRANT_WORDS`] when
+/// the gateway's refusal is or ends with one, else `refused`. A closed set: whatever else a
+/// reply's `error` holds, none of it reaches the line (an operator matches on the word, and a
+/// reply is not ours to journal).
+fn refused_word(e: &SetError) -> &'static str {
+    match e {
+        SetError::Grant { word, .. } => word,
+        SetError::Other(s) => s.strip_prefix("the gateway refused the registration: ").and_then(grant_word).unwrap_or("refused"),
+    }
+}
+
 /// Maximum length in bytes for each `Principal` field (`client`, `sandbox`, `session`).
 pub const PRINCIPAL_FIELD_MAX: usize = 128;
 
@@ -460,6 +508,21 @@ struct SlotReg {
     grants: serde_json::Value,
 }
 
+impl SlotReg {
+    /// The `set` line the runner sends for the slot: the same at a create, at a grants change
+    /// and after a reconnect, where it carries the generation the slot was last set with.
+    fn line(&self) -> serde_json::Value {
+        serde_json::json!({
+            "op": "set",
+            "slot": self.slot,
+            "uid": self.uid,
+            "generation": self.generation,
+            "principal": self.principal,
+            "grants": self.grants,
+        })
+    }
+}
+
 enum RegCmd {
     Set {
         slot: u16,
@@ -481,9 +544,9 @@ enum RegCmd {
 /// Persistent registration client for `/run/hostside-gateway/register.sock`.
 ///
 /// Protocol contract (`F-10` / `Q-3`): the capability service must scope its EOF wipe
-/// to the specific `register.sock` connection that registered those slots, so that
-/// closing an old connection after a new connection's `sync` never wipes the newer
-/// connection's slots.
+/// to the slots the specific `register.sock` connection that registered them owns, so that
+/// closing an old connection after a new connection's `claim` never wipes the newer
+/// connection's slots: a `claim` moves the slots it keeps to the connection that claimed.
 pub struct CapRegistry {
     register_sock: PathBuf,
     service_uid: Option<u32>,
@@ -598,9 +661,13 @@ impl RegConn {
         Ok(RegConn { reader: BufReader::new(r), writer: w })
     }
 
+    /// One line written and one read. A line over [`LINE_MAX`] is not written: the error is
+    /// [`TooLong`] ([`not_sent`]), and the connection stands.
     async fn roundtrip(&mut self, msg: &serde_json::Value) -> io::Result<serde_json::Value> {
-        let mut line = serde_json::to_vec(msg)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut line = serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if line.len() > LINE_MAX {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, TooLong(line.len())));
+        }
         line.push(b'\n');
         tokio::time::timeout(REG_REPLY_TIMEOUT, async {
             self.writer.write_all(&line).await?;
@@ -618,21 +685,108 @@ impl RegConn {
     }
 }
 
-async fn connect_and_sync(
+/// The gateway's refusal of a `claim` or of the `clear` after a refused `set`, in its own words
+/// where they are plain ones (`unknown op`, from a gateway from before the op; `claim: a slot
+/// twice`; `claim: another runner holds the registration`, while another runner process holds
+/// the registration): neither names a grant, so nothing there is not ours to log. Anything
+/// else is `refused`, as [`refusal_word`] would have it.
+fn refused(what: &str, reply: &serde_json::Value) -> SetError {
+    let phrase = reply
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|e| !e.is_empty() && e.len() <= 80 && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ' || b == b':' || b == b'_'))
+        .unwrap_or("refused");
+    SetError::Other(format!("the gateway refused the {what}: {phrase}"))
+}
+
+/// Connects, and on that connection registers every active slot again: a `claim` naming each
+/// by its slot and the generation it was last set with, and the runner process by its
+/// `instance`, then one `set` for each, in slot order, each a round trip, each the line the
+/// runner sends it today ([`SlotReg::line`]). The connection counts as established only when
+/// the claim and every set have been answered.
+///
+/// A `set` the gateway refuses, or one over the line's limit (not sent), is that slot's
+/// affair alone: logged by slot and word, cleared at the gateway so nothing stale stays
+/// registered under the slot, kept in `active` and asked for again at the next reconnect, while
+/// the next slot goes on. Anything else (the connection, a timeout, a refused `claim`, a
+/// refused `clear`) fails the sequence whole, and the caller drops the connection: the
+/// reconnect loop starts it again from the `claim`, and a prefix is never taken for a finished
+/// one.
+///
+/// Each round trip has [`REG_REPLY_TIMEOUT`] as its bound, and the sequence has no bound of
+/// its own: it takes a reply's worst case a slot, so a gateway that answers every line in
+/// time is let finish however many slots there are (one that answers late fails it, at any
+/// slot). A caller that waits for a reconnect waits for that: a `counts` behind a policy swap
+/// (runner.md), the `clear` of an end (runtime.rs).
+async fn connect_and_claim(
     path: &PathBuf,
     service_uid: Option<u32>,
+    instance: u64,
     active: &BTreeMap<u16, SlotReg>,
 ) -> Result<RegConn, SetError> {
     let mut conn = RegConn::connect(path, service_uid)
         .await
         .map_err(|e| SetError::Other(format!("register.sock connect {}: {e}", path.display())))?;
-    let slots: Vec<&SlotReg> = active.values().collect();
-    let reply = conn
-        .roundtrip(&serde_json::json!({ "op": "sync", "slots": slots }))
-        .await
-        .map_err(|e| SetError::Other(format!("register.sock sync: {e}")))?;
-    check_ok(&reply)?;
+    claim_then_set(&mut conn, instance, active).await?;
     Ok(conn)
+}
+
+/// The sequence of a connection: the `claim`, then a `set` a slot ([`connect_and_claim`]). The
+/// claim names the runner process ([`new_instance`]) beside its slots: the gateway keeps a named
+/// slot only if this process set it, so a slot another runner process on the host set (the same
+/// slot and generation by chance: each counts its generations from zero) is removed, with its
+/// calls, and never served to this process's guests under that process's grants.
+///
+/// One runner process holds the registration at a time, and the gateway holds that rule: a
+/// claim under another `instance` is refused while the connection that holds it has not ended
+/// (`claim: another runner holds the registration`). A refused claim is taken as any is
+/// ([`refused`]): the line below, with the gateway's words alone in `error`; nothing
+/// registered, since no `set` follows a refused claim; and the sequence failed whole, so the
+/// caller drops the connection and the reconnect loop, every [`REG_RECONNECT_INTERVAL`], tries
+/// again from the claim. After a restart of this runner that is what the gateway sees first:
+/// the new process's claim a moment before the old connection's end. A claim or two refused,
+/// then taken, with every slot set as after any reconnect.
+async fn claim_then_set(conn: &mut RegConn, instance: u64, active: &BTreeMap<u16, SlotReg>) -> Result<(), SetError> {
+    let claimed: Vec<(u16, u64)> = active.values().map(|s| (s.slot, s.generation)).collect();
+    let reply = conn
+        .roundtrip(&serde_json::json!({ "op": "claim", "instance": instance, "slots": claimed }))
+        .await
+        .map_err(|e| SetError::Other(format!("register.sock claim: {e}")))?;
+    if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let e = refused("claim", &reply);
+        tracing::warn!(error = %e, "capability register.sock: the claim was refused; registering nothing");
+        return Err(e);
+    }
+    for entry in active.values() {
+        let (refusal, word) = match conn.roundtrip(&entry.line()).await {
+            Ok(r) => match check_ok(&r) {
+                Ok(()) => (None, String::new()),
+                Err(e) => {
+                    let word = refused_word(&e).to_string();
+                    (Some(e), word)
+                }
+            },
+            Err(e) if not_sent(&e) => (Some(SetError::Other(e.to_string())), WORD_LINE_TOO_LONG.to_string()),
+            Err(e) => {
+                let e = SetError::Other(format!("register.sock set: {e}"));
+                tracing::warn!(error = %e, "capability register.sock: registering the slots again failed half-way; reconnecting");
+                return Err(e);
+            }
+        };
+        if refusal.is_some() {
+            tracing::error!(slot = entry.slot, word, "{SLOT_REFUSED_AFTER_CLAIM}");
+            let reply = conn
+                .roundtrip(&serde_json::json!({ "op": "clear", "slot": entry.slot }))
+                .await
+                .map_err(|e| SetError::Other(format!("register.sock clear: {e}")))?;
+            if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let e = refused("clear after a refused set", &reply);
+                tracing::warn!(error = %e, "capability register.sock: registering the slots again failed half-way; reconnecting");
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The gateway's reason for a refusal, cut to its last word, as the gateway
@@ -716,24 +870,41 @@ fn check_ok(reply: &serde_json::Value) -> Result<(), SetError> {
     Err(SetError::Other("register.sock unexpected reply".to_string()))
 }
 
+/// This runner process's own number, sent as `instance` in every `claim` of its registry: the
+/// gateway keeps a claimed slot only when the record was set under the same number, so the slot
+/// of another runner process on the host (two live runners is a fault already; each counts its
+/// generations from zero, so both can have slot 0 at generation 1) is never handed to this one's
+/// connection with the other's principal and grants; and it lets the gateway tell this
+/// process's reconnect from another process's claim, which it refuses while this one's
+/// connection stands (`claim_then_set`). Picked once, when the registry starts, and the same on
+/// every connection after. With no new dependency: the hasher's keys are the OS's
+/// randomness, a process's own, and `finish` with nothing hashed is a function of them alone;
+/// the 53 bits left are exact in any JSON reader.
+fn new_instance() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    RandomState::new().build_hasher().finish() >> 11
+}
+
 async fn run_registry(
     register_sock: PathBuf,
     service_uid: Option<u32>,
     mut cmd_rx: mpsc::Receiver<RegCmd>,
 ) {
+    let instance = new_instance();
     let mut active: BTreeMap<u16, SlotReg> = BTreeMap::new();
     let mut generation: u64 = 0;
-    let mut conn: Option<RegConn> = connect_and_sync(&register_sock, service_uid, &active).await.ok();
+    let mut conn: Option<RegConn> = connect_and_claim(&register_sock, service_uid, instance, &active).await.ok();
 
     loop {
         if let Some(c) = conn.as_mut() {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { return; };
-                    handle_reg_cmd(&register_sock, service_uid, &mut conn, &mut active, &mut generation, cmd).await;
+                    handle_reg_cmd(&register_sock, service_uid, instance, &mut conn, &mut active, &mut generation, cmd).await;
                     if conn.is_none() && !active.is_empty() {
-                        if let Ok(fresh) = connect_and_sync(&register_sock, service_uid, &active).await {
-                            tracing::info!(slots = active.len(), "capability register.sock reconnected and synced immediately");
+                        if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                            tracing::info!(slots = active.len(), "capability register.sock reconnected and registered its slots again immediately");
                             conn = Some(fresh);
                         }
                     }
@@ -745,8 +916,8 @@ async fn run_registry(
                         Err(e) => tracing::warn!(error = %e, "capability register.sock read failed; reconnecting"),
                     }
                     conn = None;
-                    if let Ok(fresh) = connect_and_sync(&register_sock, service_uid, &active).await {
-                        tracing::info!(slots = active.len(), "capability register.sock reconnected and synced");
+                    if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                        tracing::info!(slots = active.len(), "capability register.sock reconnected and registered its slots again");
                         conn = Some(fresh);
                     }
                 }
@@ -755,17 +926,17 @@ async fn run_registry(
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { return; };
-                    handle_reg_cmd(&register_sock, service_uid, &mut conn, &mut active, &mut generation, cmd).await;
+                    handle_reg_cmd(&register_sock, service_uid, instance, &mut conn, &mut active, &mut generation, cmd).await;
                     if conn.is_none() && !active.is_empty() {
-                        if let Ok(fresh) = connect_and_sync(&register_sock, service_uid, &active).await {
-                            tracing::info!(slots = active.len(), "capability register.sock reconnected and synced immediately");
+                        if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                            tracing::info!(slots = active.len(), "capability register.sock reconnected and registered its slots again immediately");
                             conn = Some(fresh);
                         }
                     }
                 }
                 _ = tokio::time::sleep(REG_RECONNECT_INTERVAL) => {
-                    if let Ok(fresh) = connect_and_sync(&register_sock, service_uid, &active).await {
-                        tracing::info!(slots = active.len(), "capability register.sock connected and synced");
+                    if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                        tracing::info!(slots = active.len(), "capability register.sock connected and registered its slots again");
                         conn = Some(fresh);
                     }
                 }
@@ -777,6 +948,7 @@ async fn run_registry(
 async fn handle_reg_cmd(
     register_sock: &PathBuf,
     service_uid: Option<u32>,
+    instance: u64,
     conn: &mut Option<RegConn>,
     active: &mut BTreeMap<u16, SlotReg>,
     generation: &mut u64,
@@ -787,6 +959,7 @@ async fn handle_reg_cmd(
             let res = handle_set(
                 register_sock,
                 service_uid,
+                instance,
                 conn,
                 active,
                 generation,
@@ -799,11 +972,11 @@ async fn handle_reg_cmd(
             let _ = reply.send(res);
         }
         RegCmd::Clear { slot, reply } => {
-            let res = handle_clear(register_sock, service_uid, conn, active, slot).await;
+            let res = handle_clear(register_sock, service_uid, instance, conn, active, slot).await;
             let _ = reply.send(res);
         }
         RegCmd::Counts { slot, reply } => {
-            let res = handle_counts(register_sock, service_uid, conn, active, slot).await;
+            let res = handle_counts(register_sock, service_uid, instance, conn, active, slot).await;
             let _ = reply.send(res);
         }
     }
@@ -813,6 +986,7 @@ async fn handle_reg_cmd(
 async fn handle_set(
     register_sock: &PathBuf,
     service_uid: Option<u32>,
+    instance: u64,
     conn: &mut Option<RegConn>,
     active: &mut BTreeMap<u16, SlotReg>,
     generation: &mut u64,
@@ -822,7 +996,7 @@ async fn handle_set(
     grants: serde_json::Value,
 ) -> Result<u64, SetError> {
     if conn.is_none() {
-        match connect_and_sync(register_sock, service_uid, active).await {
+        match connect_and_claim(register_sock, service_uid, instance, active).await {
             Ok(c) => *conn = Some(c),
             Err(e) => {
                 // F-5(a): fail closed if a set (potentially narrowing/revoke) fails while disconnected.
@@ -833,21 +1007,18 @@ async fn handle_set(
     }
     *generation += 1;
     let gen = *generation;
-    let msg = serde_json::json!({
-        "op": "set",
-        "slot": slot,
-        "uid": uid,
-        "generation": gen,
-        "principal": principal,
-        "grants": grants,
-    });
+    let entry = SlotReg { slot, uid, generation: gen, principal, grants };
+    let msg = entry.line();
     let mut retried = false;
     let resp = match conn.as_mut().unwrap().roundtrip(&msg).await {
         Ok(r) => r,
+        // Over the limit: not sent, so nothing changed and the connection stands. The create
+        // or the grants change fails, as for any registration the gateway did not take.
+        Err(e) if not_sent(&e) => return Err(SetError::Other(format!("register.sock set: {e}"))),
         Err(first_err) => {
             // F-5(a): `set` may already have been applied by the service before the error/timeout.
-            // Remove `slot` from `active` immediately so neither a retry `sync` nor the reconnect
-            // loop ever restores old, wider grants.
+            // Remove `slot` from `active` immediately so neither the claim and sets of a
+            // reconnect nor the reconnect loop ever restore old, wider grants.
             active.remove(&slot);
             *conn = None;
             if first_err.kind() == io::ErrorKind::TimedOut {
@@ -855,8 +1026,8 @@ async fn handle_set(
                 return Err(SetError::Other(format!("register.sock set: {first_err}")));
             }
             // Connection dropped just before/during write (e.g. capability service restart):
-            // reconnect, sync remaining active slots, and retry once.
-            let mut fresh = connect_and_sync(register_sock, service_uid, active)
+            // reconnect, register the remaining active slots again, and retry once.
+            let mut fresh = connect_and_claim(register_sock, service_uid, instance, active)
                 .await
                 .map_err(|e| SetError::Other(format!("register.sock write: {first_err}; reconnect: {e}")))?;
             let r = fresh
@@ -878,21 +1049,22 @@ async fn handle_set(
         }
         Err(e) => return Err(e),
     }
-    active.insert(slot, SlotReg { slot, uid, generation: gen, principal, grants });
+    active.insert(slot, entry);
     Ok(gen)
 }
 
 async fn handle_clear(
     register_sock: &PathBuf,
     service_uid: Option<u32>,
+    instance: u64,
     conn: &mut Option<RegConn>,
     active: &mut BTreeMap<u16, SlotReg>,
     slot: u16,
 ) -> (BTreeMap<String, CapCounts>, bool) {
-    // Remove from local active table immediately so any subsequent sync never re-exports this slot.
+    // Remove from local active table immediately so the claim of a reconnect never registers this slot again.
     active.remove(&slot);
     if conn.is_none() {
-        match connect_and_sync(register_sock, service_uid, active).await {
+        match connect_and_claim(register_sock, service_uid, instance, active).await {
             Ok(c) => *conn = Some(c),
             Err(_) => {
                 tracing::warn!(slot, "cap register.sock unreachable during clear");
@@ -910,7 +1082,7 @@ async fn handle_clear(
         }
     };
     if check_ok(&resp).is_err() {
-        // F-13: drop the connection on a refused clear so reconnect/resync clears stale grants
+        // F-13: drop the connection on a refused clear so the reconnect's claim clears stale grants
         // instead of leaving them registered on the capability service.
         tracing::warn!(slot, "cap register.sock clear refused; dropping connection");
         *conn = None;
@@ -937,6 +1109,7 @@ fn caps_of(resp: &serde_json::Value) -> BTreeMap<String, CapCounts> {
 async fn handle_counts(
     register_sock: &PathBuf,
     service_uid: Option<u32>,
+    instance: u64,
     conn: &mut Option<RegConn>,
     active: &BTreeMap<u16, SlotReg>,
     slot: u16,
@@ -945,7 +1118,7 @@ async fn handle_counts(
         return Some(BTreeMap::new());
     }
     if conn.is_none() {
-        match connect_and_sync(register_sock, service_uid, active).await {
+        match connect_and_claim(register_sock, service_uid, instance, active).await {
             Ok(c) => *conn = Some(c),
             Err(_) => {
                 tracing::warn!(slot, "cap register.sock unreachable for counts");
@@ -996,8 +1169,29 @@ mod tests {
     use super::*;
     use tokio::net::UnixListener;
 
+    /// As the gateway (`register.rs`): a `claim` without an unsigned `instance` is refused whole
+    /// and changes nothing. Whether the line is one, and the answer to give it.
+    fn claim_needs_instance(v: &serde_json::Value) -> bool {
+        v["op"] == "claim" && v["instance"].as_u64().is_none()
+    }
+
+    fn claim_without_instance() -> serde_json::Value {
+        serde_json::json!({ "ok": false, "error": "claim: instance: not an unsigned integer" })
+    }
+
+    /// The gateway's refusal of a claim while another runner process holds the registration, as
+    /// its code words it (cap-gateway/src/register.rs and table.rs, `ANOTHER_RUNNER`): the runner
+    /// has no dependency on the gateway, so a copy here, and in [`ANOTHER_RUNNER`] without `claim: `.
+    fn claim_refused_for_another_runner() -> serde_json::Value {
+        serde_json::json!({ "ok": false, "error": format!("claim: {ANOTHER_RUNNER}") })
+    }
+
+    /// The words of that refusal after `claim: `, as the gateway's `error` ends and the runner's
+    /// line carries them.
+    const ANOTHER_RUNNER: &str = "another runner holds the registration";
+
     #[tokio::test]
-    async fn registry_set_sync_on_restart_and_clear_fail_closed() {
+    async fn registry_set_claim_on_restart_and_clear_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let reg_sock = dir.path().join("register.sock");
 
@@ -1005,6 +1199,8 @@ mod tests {
         struct ServerState {
             slots: BTreeMap<u16, serde_json::Value>,
             ops: Vec<String>,
+            /// The `instance` of every claim, as it came: the registry's own, the same on every one.
+            instances: Vec<u64>,
             reject_unknown: bool,
         }
         let state = Arc::new(Mutex::new(ServerState::default()));
@@ -1043,13 +1239,23 @@ mod tests {
                                 let mut s = st.lock().unwrap();
                                 s.ops.push(op.clone());
                                 match op.as_str() {
-                                    "sync" => {
-                                        s.slots.clear();
-                                        for entry in v["slots"].as_array().unwrap() {
-                                            let slot = entry["slot"].as_u64().unwrap() as u16;
-                                            s.slots.insert(slot, entry.clone());
+                                    "claim" => {
+                                        // As the gateway: a claim without its `instance` is refused; the
+                                        // slots named, as they are, and no other (which process set an
+                                        // entry is not kept apart here: every restart empties this table).
+                                        if claim_needs_instance(&v) {
+                                            claim_without_instance()
+                                        } else {
+                                            s.instances.push(v["instance"].as_u64().unwrap());
+                                            let kept: Vec<(u64, u64)> = v["slots"]
+                                                .as_array()
+                                                .unwrap()
+                                                .iter()
+                                                .map(|p| (p[0].as_u64().unwrap(), p[1].as_u64().unwrap()))
+                                                .collect();
+                                            s.slots.retain(|slot, entry| kept.contains(&(*slot as u64, entry["generation"].as_u64().unwrap())));
+                                            serde_json::json!({ "ok": true })
                                         }
-                                        serde_json::json!({ "ok": true })
                                     }
                                     "set" => {
                                         if s.reject_unknown && v["grants"].get("bogus.cap").is_some() {
@@ -1125,10 +1331,20 @@ mod tests {
             if state.lock().unwrap().slots.contains_key(&0) {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "did not sync after restart");
+            assert!(tokio::time::Instant::now() < deadline, "did not register its slots again after restart");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(state.lock().unwrap().ops.contains(&"sync".to_string()));
+        // The claim first, then one set for slot 0, carrying the generation it was set with.
+        let ops = state.lock().unwrap().ops.clone();
+        assert_eq!(ops.first().map(String::as_str), Some("claim"), "{ops:?}");
+        assert!(ops.contains(&"set".to_string()), "{ops:?}");
+        assert!(!ops.contains(&"sync".to_string()), "{ops:?}");
+        assert_eq!(state.lock().unwrap().slots[&0]["generation"], 1);
+        // Each connection's claim carries the registry's `instance`: the same one before the restart
+        // and after it, and a number any JSON reader takes exactly.
+        let instances = state.lock().unwrap().instances.clone();
+        assert!(instances.len() >= 2, "a claim a connection: {instances:?}");
+        assert!(instances.iter().all(|i| *i == instances[0] && *i < 1 << 53), "{instances:?}");
 
         // Clear returns caps counters and removes slot.
         let caps = reg.clear(0).await;
@@ -1183,6 +1399,7 @@ mod tests {
                             }
                             let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
                             let reply = match v["op"].as_str().unwrap() {
+                                "claim" if claim_needs_instance(&v) => claim_without_instance(),
                                 // The first connection dies on its first set, unanswered.
                                 "set" if drop_first && n == 0 => break,
                                 "set" => serde_json::json!({ "error": "grant git.push: bad_scope" }),
@@ -1228,7 +1445,7 @@ mod tests {
         });
 
         let mut conn = RegConn::connect(&sock, None).await.unwrap();
-        let err = conn.roundtrip(&serde_json::json!({ "op": "sync", "slots": [] })).await.unwrap_err();
+        let err = conn.roundtrip(&serde_json::json!({ "op": "claim", "slots": [] })).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         srv.await.unwrap();
     }
@@ -1253,7 +1470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_narrowing_set_that_times_out_fails_closed_on_resync() {
+    async fn a_narrowing_set_that_times_out_fails_closed_on_reconnect() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("reg-timeout.sock");
@@ -1261,12 +1478,12 @@ mod tests {
 
         let slots: Arc<Mutex<BTreeMap<u16, serde_json::Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let stall_next_set = Arc::new(AtomicBool::new(false));
-        let sync_seen = Arc::new(tokio::sync::Notify::new());
+        let claim_seen = Arc::new(tokio::sync::Notify::new());
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let slots_srv = Arc::clone(&slots);
         let stall_srv = Arc::clone(&stall_next_set);
-        let sync_srv = Arc::clone(&sync_seen);
+        let claim_srv = Arc::clone(&claim_seen);
         let srv = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -1276,7 +1493,7 @@ mod tests {
                 let Ok((stream, _)) = accepted else { break };
                 let slots = Arc::clone(&slots_srv);
                 let stall = Arc::clone(&stall_srv);
-                let notify = Arc::clone(&sync_srv);
+                let notify = Arc::clone(&claim_srv);
                 let mut stop = stop_rx.clone();
                 tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
@@ -1301,15 +1518,23 @@ mod tests {
                             break;
                         }
                         let reply = match op.as_str() {
-                            "sync" => {
-                                let mut s = slots.lock().unwrap();
-                                s.clear();
-                                for entry in v["slots"].as_array().unwrap() {
-                                    let slot = entry["slot"].as_u64().unwrap() as u16;
-                                    s.insert(slot, entry.clone());
+                            "claim" => {
+                                // As the gateway: the slots named, as they are, and no other; a
+                                // claim without its `instance` is refused (which process set an
+                                // entry is not kept apart here: every restart empties this table).
+                                if claim_needs_instance(&v) {
+                                    claim_without_instance()
+                                } else {
+                                    let kept: Vec<(u64, u64)> = v["slots"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|p| (p[0].as_u64().unwrap(), p[1].as_u64().unwrap()))
+                                        .collect();
+                                    slots.lock().unwrap().retain(|slot, entry| kept.contains(&(*slot as u64, entry["generation"].as_u64().unwrap())));
+                                    notify.notify_waiters();
+                                    serde_json::json!({ "ok": true })
                                 }
-                                notify.notify_waiters();
-                                serde_json::json!({ "ok": true })
                             }
                             "set" => {
                                 let slot = v["slot"].as_u64().unwrap() as u16;
@@ -1349,13 +1574,15 @@ mod tests {
         let err = err.to_string();
         assert!(err.contains("timed out"), "{err}");
 
-        // Wait for the registry's reconnect + sync; slot 0 must NOT be restored with wider grants.
-        tokio::time::timeout(Duration::from_secs(3), sync_seen.notified())
+        // Wait for the registry's reconnect; its claim names no slot, so slot 0 is NOT restored
+        // with wider grants, and no set follows for it.
+        tokio::time::timeout(Duration::from_secs(3), claim_seen.notified())
             .await
-            .expect("registry reconnected and synced");
+            .expect("registry reconnected and claimed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !slots.lock().unwrap().contains_key(&0),
-            "sync must fail closed and never restore wider grants after a timed-out narrowing set"
+            "the claim must fail closed and never restore wider grants after a timed-out narrowing set"
         );
 
         drop(reg);
@@ -1364,20 +1591,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_clear_drops_connection_and_resyncs_without_slot() {
+    async fn refused_clear_drops_connection_and_reconnects_without_slot() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("reg-clear-refuse.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
 
         let slots: Arc<Mutex<BTreeMap<u16, serde_json::Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
-        let sync_count = Arc::new(AtomicUsize::new(0));
-        let sync_seen = Arc::new(tokio::sync::Notify::new());
+        let claim_count = Arc::new(AtomicUsize::new(0));
+        let claim_seen = Arc::new(tokio::sync::Notify::new());
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let slots_srv = Arc::clone(&slots);
-        let sync_count_srv = Arc::clone(&sync_count);
-        let sync_notify = Arc::clone(&sync_seen);
+        let claim_count_srv = Arc::clone(&claim_count);
+        let claim_notify = Arc::clone(&claim_seen);
         let srv = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -1386,8 +1613,8 @@ mod tests {
                 };
                 let Ok((stream, _)) = accepted else { break };
                 let slots = Arc::clone(&slots_srv);
-                let sync_count = Arc::clone(&sync_count_srv);
-                let notify = Arc::clone(&sync_notify);
+                let claim_count = Arc::clone(&claim_count_srv);
+                let notify = Arc::clone(&claim_notify);
                 let mut stop = stop_rx.clone();
                 tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
@@ -1405,16 +1632,24 @@ mod tests {
                         let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
                         let op = v["op"].as_str().unwrap().to_string();
                         let reply = match op.as_str() {
-                            "sync" => {
-                                let mut s = slots.lock().unwrap();
-                                s.clear();
-                                for entry in v["slots"].as_array().unwrap() {
-                                    let slot = entry["slot"].as_u64().unwrap() as u16;
-                                    s.insert(slot, entry.clone());
+                            "claim" => {
+                                // As the gateway: the slots named, as they are, and no other; a
+                                // claim without its `instance` is refused (which process set an
+                                // entry is not kept apart here: every restart empties this table).
+                                if claim_needs_instance(&v) {
+                                    claim_without_instance()
+                                } else {
+                                    let kept: Vec<(u64, u64)> = v["slots"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|p| (p[0].as_u64().unwrap(), p[1].as_u64().unwrap()))
+                                        .collect();
+                                    slots.lock().unwrap().retain(|slot, entry| kept.contains(&(*slot as u64, entry["generation"].as_u64().unwrap())));
+                                    claim_count.fetch_add(1, Ordering::SeqCst);
+                                    notify.notify_waiters();
+                                    serde_json::json!({ "ok": true })
                                 }
-                                sync_count.fetch_add(1, Ordering::SeqCst);
-                                notify.notify_waiters();
-                                serde_json::json!({ "ok": true })
                             }
                             "set" => {
                                 let slot = v["slot"].as_u64().unwrap() as u16;
@@ -1448,19 +1683,20 @@ mod tests {
             .await
             .unwrap();
         assert!(slots.lock().unwrap().contains_key(&0));
-        let before_syncs = sync_count.load(Ordering::SeqCst);
+        let before_claims = claim_count.load(Ordering::SeqCst);
 
         let (caps, acked) = reg.clear_status(0).await;
         assert!(!acked);
         assert!(caps.is_empty());
 
-        // Refused clear must drop the connection and trigger a reconnect `sync` without slot 0.
+        // Refused clear must drop the connection and trigger a reconnect whose claim leaves
+        // slot 0 out (it left `active` at the clear), so nothing stale stays under it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while sync_count.load(Ordering::SeqCst) <= before_syncs {
-            assert!(tokio::time::Instant::now() < deadline, "did not reconnect and sync after refused clear");
-            let _ = tokio::time::timeout(Duration::from_millis(50), sync_seen.notified()).await;
+        while claim_count.load(Ordering::SeqCst) <= before_claims {
+            assert!(tokio::time::Instant::now() < deadline, "did not reconnect and claim after refused clear");
+            let _ = tokio::time::timeout(Duration::from_millis(50), claim_seen.notified()).await;
         }
-        assert!(!slots.lock().unwrap().contains_key(&0), "resync after refused clear must drop slot 0");
+        assert!(!slots.lock().unwrap().contains_key(&0), "the claim after a refused clear must drop slot 0");
 
         drop(reg);
         let _ = stop_tx.send(true);
@@ -1490,6 +1726,758 @@ mod tests {
         let reg = CapRegistry::new(sock.clone(), Some(me + 1));
         let e = reg.set(0, 920000, principal, serde_json::json!({})).await.unwrap_err().to_string();
         assert!(e.contains(&format!("peer uid {me} does not match expected {}", me + 1)), "{e}");
+    }
+
+    // ---------------------------------------------------------------- the stand-in gateway
+
+    /// A stand-in for the gateway on `register.sock` (crates/cap-gateway/src/register.rs and
+    /// table.rs). It judges nothing, but it keeps the table's rules: a connection owns the slots
+    /// it set and those a `claim` hands to it, a `claim` keeps a slot only when its slot, its
+    /// generation and the `instance` that set it are the claim's own, one without an `instance`
+    /// is refused, and one runner process holds the registration at a time ([`standin`]); a
+    /// connection's end takes its slots and only those, and a line over the limit ends the
+    /// connection unanswered. It writes down every line's op, a connection at a time, and every
+    /// claim's line.
+    #[derive(Default)]
+    struct StandIn {
+        /// slot → what is held for it.
+        slots: BTreeMap<u16, Entry>,
+        /// The `instance` of the connection whose `claim` came last, as the gateway keeps it
+        /// beside its active connection: what every `set` it takes is set under.
+        active_instance: u64,
+        /// The ops of each connection, numbered from 0 and never reset, in the order they came.
+        conns: Vec<Vec<String>>,
+        /// The claim lines as they came.
+        claims: Vec<serde_json::Value>,
+        /// The answers written to each connection, in `conns`' order: a reply is an answer
+        /// written, after any `slow_from` wait.
+        answered: Vec<usize>,
+        /// A `claim` is answered with this error in place of ok (a gateway from before the op).
+        claim_error: Option<&'static str>,
+        /// This many claims are answered as the gateway answers one under another `instance`
+        /// while the connection holding the registration has not ended ([`ANOTHER_RUNNER`]): a
+        /// restarted runner's first claim, seen before the old process's connection has ended.
+        /// Then the rule in [`standin_answer`] alone decides.
+        refuse_claims: usize,
+        /// A `set` for this slot is refused, with this error.
+        refuse_set: Option<(u16, &'static str)>,
+        /// On the connection of this number (counted from 0), the line of this number and every
+        /// one after it are left unanswered and the connection closes: a drop half-way.
+        drop_after: Option<(usize, usize)>,
+        /// From the connection of this number (counted from 0) on, every answer waits this
+        /// long: a slow gateway, under the reply's own bound.
+        slow_from: Option<(usize, Duration)>,
+        /// The lines over the limit: the runner must send none.
+        over_limit: usize,
+        /// The longest line taken.
+        longest: usize,
+    }
+
+    /// A slot as the stand-in holds it: as the gateway's record.
+    struct Entry {
+        generation: u64,
+        /// The connection that owns it.
+        owner: usize,
+        /// The runner process whose `set` wrote it.
+        instance: u64,
+        /// The line as sent.
+        line: serde_json::Value,
+    }
+
+    impl StandIn {
+        fn held(s: &StandIn) -> Vec<(u16, u64, usize)> {
+            s.slots.iter().map(|(slot, e)| (*slot, e.generation, e.owner)).collect()
+        }
+
+        /// The `instance` of every claim as it came: an unsigned integer under 2^53, as the
+        /// runner sends it.
+        fn instances(s: &StandIn) -> Vec<u64> {
+            s.claims.iter().map(|c| c["instance"].as_u64().filter(|i| *i < 1 << 53).expect("every claim carries an unsigned integer under 2^53")).collect()
+        }
+    }
+
+    fn standin_answer(
+        s: &mut StandIn,
+        holders: &Mutex<BTreeMap<usize, u64>>,
+        conn: usize,
+        op: &str,
+        v: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        if s.drop_after.is_some_and(|(on, at)| conn == on && s.conns[conn].len() >= at) {
+            return None;
+        }
+        match op {
+            "claim" => {
+                s.claims.push(v.clone());
+                if let Some(e) = s.claim_error {
+                    return Some(serde_json::json!({ "ok": false, "error": e }));
+                }
+                if s.refuse_claims > 0 {
+                    s.refuse_claims -= 1;
+                    return Some(claim_refused_for_another_runner());
+                }
+                let Some(instance) = v["instance"].as_u64() else {
+                    return Some(claim_without_instance());
+                };
+                // One runner process at a time: while a connection that has claimed has not ended
+                // holds under another instance, a claim is refused whole and changes nothing. The
+                // same instance on a second connection is taken: a runner reconnecting.
+                if holders.lock().unwrap().values().any(|under| *under != instance) {
+                    return Some(claim_refused_for_another_runner());
+                }
+                // As the gateway: the slots named, as they are, and no other; a slot another
+                // instance set goes too, whatever slot and generation it is named by.
+                let kept: Vec<(u16, u64)> = v["slots"].as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap() as u16, p[1].as_u64().unwrap())).collect();
+                s.slots.retain(|slot, e| e.instance == instance && kept.contains(&(*slot, e.generation)));
+                for e in s.slots.values_mut() {
+                    e.owner = conn;
+                }
+                s.active_instance = instance;
+                holders.lock().unwrap().insert(conn, instance);
+                Some(serde_json::json!({ "ok": true }))
+            }
+            "set" => {
+                let slot = v["slot"].as_u64().unwrap() as u16;
+                if let Some((bad, e)) = &s.refuse_set {
+                    if *bad == slot {
+                        return Some(serde_json::json!({ "ok": false, "error": e }));
+                    }
+                }
+                s.slots.insert(slot, Entry { generation: v["generation"].as_u64().unwrap(), owner: conn, instance: s.active_instance, line: v.clone() });
+                Some(serde_json::json!({ "ok": true }))
+            }
+            "clear" => {
+                s.slots.remove(&(v["slot"].as_u64().unwrap() as u16));
+                Some(serde_json::json!({ "ok": true, "caps": {} }))
+            }
+            "counts" => Some(serde_json::json!({ "ok": true, "caps": {} })),
+            _ => Some(serde_json::json!({ "ok": false, "error": "unknown op" })),
+        }
+    }
+
+    /// Serves `sock` as the stand-in until `stop` is set, then ends every connection.
+    fn standin(sock: &std::path::Path, st: &Arc<Mutex<StandIn>>) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let _ = std::fs::remove_file(sock);
+        let listener = UnixListener::bind(sock).unwrap();
+        let st = Arc::clone(st);
+        // This listener's connections that have claimed and not ended, each with the `instance` of
+        // its claim: one runner process at a time, as the gateway keeps it per process, here per
+        // listener (two stand-ins may share one `StandIn`, on two sockets).
+        let holders = Arc::new(Mutex::new(BTreeMap::<usize, u64>::new()));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                let st = Arc::clone(&st);
+                let holders = Arc::clone(&holders);
+                let mut stop = stop_rx.clone();
+                tokio::spawn(async move {
+                    let conn = {
+                        let mut s = st.lock().unwrap();
+                        s.conns.push(Vec::new());
+                        s.answered.push(0);
+                        s.conns.len() - 1
+                    };
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let n = tokio::select! {
+                            _ = stop.changed() => break,
+                            r = reader.read_line(&mut line) => r.unwrap_or(0),
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let reply = {
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { break };
+                            let op = v["op"].as_str().unwrap().to_string();
+                            let mut s = st.lock().unwrap();
+                            if line.len() > LINE_MAX {
+                                // As the gateway: the connection ends, and nothing is answered.
+                                s.over_limit += 1;
+                                break;
+                            }
+                            s.longest = s.longest.max(line.len());
+                            s.conns[conn].push(op.clone());
+                            standin_answer(&mut s, &holders, conn, &op, &v)
+                        };
+                        let Some(reply) = reply else { break };
+                        let slow = st.lock().unwrap().slow_from;
+                        if let Some((from, each)) = slow {
+                            if conn >= from {
+                                tokio::time::sleep(each).await;
+                            }
+                        }
+                        let mut out = serde_json::to_vec(&reply).unwrap();
+                        out.push(b'\n');
+                        if w.write_all(&out).await.is_err() {
+                            break;
+                        }
+                        st.lock().unwrap().answered[conn] += 1;
+                    }
+                    // The connection's end: its claim, which held the registration, and the slots it
+                    // owned, and only those.
+                    holders.lock().unwrap().remove(&conn);
+                    st.lock().unwrap().slots.retain(|_, e| e.owner != conn);
+                });
+            }
+        });
+        (stop_tx, task)
+    }
+
+    async fn wait_for(what: &str, ok: impl FnMut() -> bool) {
+        wait_for_as_long_as(what, Duration::from_secs(5), ok).await;
+    }
+
+    async fn wait_for_as_long_as(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !ok() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the registry logs while `f` runs: a default subscriber for this thread, so the
+    /// runtime must be a current-thread one, which polls the registry's task on it.
+    async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&out);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || Sink(Arc::clone(&sink)))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let result = f.await;
+        drop(guard);
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        (result, text)
+    }
+
+    fn principal(sandbox: &str) -> Principal {
+        Principal { client: "agent-a".into(), sandbox: sandbox.into(), session: "s-1".into(), trusted: false }
+    }
+
+    /// After a reconnect the runner sends `claim`, naming each active slot by its slot and the
+    /// generation it was last set with, and itself by its `instance` (the same number on the
+    /// first connection and on the one after the reconnect: a slot the gateway still holds is
+    /// kept only under it), then one `set` a slot in slot order, each the line it sends at a
+    /// create; and no line is over the limit.
+    #[tokio::test]
+    async fn after_a_reconnect_it_claims_then_sets_each_slot_once_in_slot_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        // Set out of order, so the order of the sets after the claim is the slots', not the calls'.
+        reg.set(2, 920002, principal("sw-2"), serde_json::json!({ "git.push": {} })).await.unwrap();
+        reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": { "limits": { "per_day": 3 } } })).await.unwrap();
+        reg.set(1, 920001, principal("sw-1"), serde_json::json!({ "web.fetch": {} })).await.unwrap();
+        // A grants change bumps slot 1's generation: the claim names the new one.
+        reg.set(1, 920001, principal("sw-1"), serde_json::json!({ "web.fetch": {}, "git.push": {} })).await.unwrap();
+        let lines = |s: &StandIn| s.slots.iter().map(|(slot, e)| (*slot, e.line["op"].as_str().unwrap().to_string(), e.line.clone())).collect::<Vec<_>>();
+        let (before_held, before_lines) = { let s = st.lock().unwrap(); (StandIn::held(&s), lines(&s)) };
+        // The generation is the registry's own count, bumped by every set: 1 for slot 2, 2 for
+        // slot 0, 3 then 4 for slot 1's two.
+        assert_eq!(before_held, vec![(0, 2, 0), (1, 4, 0), (2, 1, 0)]);
+        // The first connection claimed an empty table, then took the four sets.
+        assert_eq!(st.lock().unwrap().conns, vec![vec!["claim", "set", "set", "set", "set"]]);
+
+        // The gateway goes away and comes back: a new connection, the claim first, then one set a slot.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let first = st.lock().unwrap().conns.len();
+        let (stop_tx, task) = standin(&sock, &st);
+        wait_for("the slots were registered again", || st.lock().unwrap().slots.len() == 3).await;
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[first..], vec![vec!["claim", "set", "set", "set"]], "one connection: the claim, then a set a slot in slot order");
+            assert_eq!(s.claims.last().unwrap()["slots"], serde_json::json!([[0, 2], [1, 4], [2, 1]]), "each active slot, with its generation");
+            let instances = StandIn::instances(&s);
+            assert_eq!(instances.len(), 2, "a claim a connection: the first and the reconnect's");
+            assert_eq!(instances[0], instances[1], "the registry's own instance, on both");
+            assert_eq!(lines(&s), before_lines, "each the line the runner sends today, generation included");
+            assert_eq!(StandIn::held(&s), vec![(0, 2, first), (1, 4, first), (2, 1, first)]);
+            assert_eq!(s.over_limit, 0);
+            assert!(s.longest <= LINE_MAX);
+        }
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// The `instance` is the registry's own, picked when it starts: every claim of one registry
+    /// carries the same number, on its first connection and on each one after a reconnect, and two
+    /// registries (what two runner processes on one host are) carry different ones. Never a value:
+    /// it is random, and only that it is an unsigned integer under 2^53, exact in any JSON reader,
+    /// is asserted of it.
+    #[tokio::test]
+    async fn every_claim_of_one_registry_carries_its_own_instance_and_two_registries_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (sock_a, sock_b) = (dir.path().join("register-a.sock"), dir.path().join("register-b.sock"));
+        let (stop_a, task_a) = standin(&sock_a, &st);
+        let (stop_b, task_b) = standin(&sock_b, &st);
+        let a = CapRegistry::new(sock_a.clone(), Some(crate::linux::euid()));
+        let b = CapRegistry::new(sock_b.clone(), Some(crate::linux::euid()));
+        a.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
+        b.set(0, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} })).await.unwrap();
+        wait_for("both registries claimed", || st.lock().unwrap().claims.len() == 2).await;
+        let (a_instance, b_instance) = { let s = st.lock().unwrap(); (s.claims[0]["instance"].as_u64().unwrap(), s.claims[1]["instance"].as_u64().unwrap()) };
+        assert_ne!(a_instance, b_instance, "two registries, two instances");
+        // A reconnects: its claim carries its own again, and is answered, so its slot is set again.
+        let _ = stop_a.send(true);
+        task_a.await.unwrap();
+        let reconnect = st.lock().unwrap().conns.len();
+        let (stop_a, task_a) = standin(&sock_a, &st);
+        wait_for("a's slot registered again", || StandIn::held(&st.lock().unwrap()).contains(&(0, 1, reconnect))).await;
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.claims.len(), 3, "a claim a connection: {:?}, {:?}, {:?}", s.conns[0], s.conns[1], s.conns[2]);
+            let instances = StandIn::instances(&s);
+            assert_eq!((instances[0], instances[1], instances[2]), (a_instance, b_instance, a_instance), "each registry's own, the same across its reconnect");
+        }
+        drop((a, b));
+        let _ = stop_a.send(true);
+        let _ = stop_b.send(true);
+        let _ = task_a.await;
+        let _ = task_b.await;
+    }
+
+    /// The fault this replaces `sync` for: a slot's grants grow (a feature coming makes one up to
+    /// about 48 KiB), and one line holding every running sandbox's slot goes past the gateway's
+    /// 256 KiB. The gateway ended the connection and answered nothing; the runner, bounding
+    /// nothing, wrote the same line again every 100 ms for ever, and no sandbox was registered.
+    /// Six such slots register now: a claim, and a line a sandbox.
+    #[tokio::test]
+    async fn six_slots_of_48_kib_of_grants_each_all_register_after_a_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let grants = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(48 * 1024))] } } });
+        let one = SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: grants.clone() }.line();
+        let one = serde_json::to_vec(&one).unwrap().len();
+        assert!((47 * 1024..=49 * 1024).contains(&one), "one slot is about 48 KiB: {one}");
+        assert!(one * 6 > LINE_MAX, "six of them cannot go in one line: the old `sync` could not have carried them");
+        for slot in 0..6u16 {
+            reg.set(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), grants.clone()).await.unwrap();
+        }
+        assert_eq!(st.lock().unwrap().slots.len(), 6, "a line a sandbox fits the first time");
+
+        // The gateway restarts: the whole table must come back, six slots of it.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let first = st.lock().unwrap().conns.len();
+        let (stop_tx, task) = standin(&sock, &st);
+        wait_for("all six registered again", || st.lock().unwrap().slots.len() == 6).await;
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[first..], vec![vec!["claim", "set", "set", "set", "set", "set", "set"]], "one connection, and nothing over the limit");
+            assert_eq!(s.claims.last().unwrap()["slots"].as_array().unwrap().len(), 6);
+            assert_eq!(s.over_limit, 0, "no line over the limit was written");
+            assert!(s.longest <= LINE_MAX);
+            assert!(s.slots.keys().copied().eq(0..6));
+        }
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// A `set` the gateway refuses after the claim is that slot's affair alone: logged by slot and
+    /// the gateway's word (never the grants' values), cleared at the gateway so nothing stale
+    /// stays under the slot, kept in the runner's map (the next reconnect asks for it again), and
+    /// the other slots' sets go on.
+    #[tokio::test]
+    async fn a_refused_set_after_the_claim_is_logged_cleared_and_stops_no_other_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let grants = serde_json::json!({ "git.push": { "scope": { "repos": ["acme/secret-scope-value"] } } });
+        for slot in 0..3u16 {
+            reg.set(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), grants.clone()).await.unwrap();
+        }
+        assert_eq!(st.lock().unwrap().slots.len(), 3);
+
+        // The gateway restarts with its menu tightened: slot 1's set is refused whole this time.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        st.lock().unwrap().refuse_set = Some((1, "grant git.push: over_ceiling"));
+        let first = st.lock().unwrap().conns.len();
+        let (stop_tx, task) = standin(&sock, &st);
+        let ((), log) = logged(async {
+            wait_for("slots 0 and 2 registered again, 1 cleared", || StandIn::held(&st.lock().unwrap()) == vec![(0, 1, first), (2, 3, first)]).await;
+        })
+        .await;
+        // Slot 0's set, slot 1's (refused) and its clear, slot 2's set.
+        assert_eq!(&st.lock().unwrap().conns[first..], vec![vec!["claim", "set", "set", "clear", "set"]], "the refused slot is cleared, and the next goes on");
+        assert_eq!(st.lock().unwrap().claims.last().unwrap()["slots"], serde_json::json!([[0, 1], [1, 2], [2, 3]]));
+        // The operator's line, pinned whole: the fixed text, the slot and the gateway's closed
+        // word, and no other field (not the grant's name, scope or value).
+        assert_eq!(refused_slot_lines(&log), vec![refused_slot_line(1, "over_ceiling")], "{log}");
+        assert!(!log.contains("secret-scope-value") && !log.contains("acme"), "never a grant's value: {log}");
+
+        // The entry stayed in the runner's map: the next reconnect claims it again, and its set is
+        // refused and cleared again, the others registering.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let second = st.lock().unwrap().conns.len();
+        let (stop_tx, task) = standin(&sock, &st);
+        let ((), log) = logged(async {
+            wait_for("registered again", || StandIn::held(&st.lock().unwrap()) == vec![(0, 1, second), (2, 3, second)]).await;
+        })
+        .await;
+        assert_eq!(&st.lock().unwrap().conns[second..], vec![vec!["claim", "set", "set", "clear", "set"]]);
+        assert_eq!(refused_slot_lines(&log), vec![refused_slot_line(1, "over_ceiling")], "the same line again: {log}");
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// The operator's line for a slot refused after the claim, among the log's lines.
+    fn refused_slot_lines(log: &str) -> Vec<String> {
+        log.lines().filter(|l| l.contains(SLOT_REFUSED_AFTER_CLAIM)).map(str::to_owned).collect()
+    }
+
+    /// What the runner's `fmt` layer writes for it (the test's subscriber without time and
+    /// target): level, text, and the two fields and no other.
+    fn refused_slot_line(slot: u16, word: &str) -> String {
+        format!("ERROR {SLOT_REFUSED_AFTER_CLAIM} slot={slot} word={word:?}")
+    }
+
+    /// The line's text and fields are fixed, and the word is closed whatever the gateway said
+    /// or the runner did not send.
+    #[test]
+    fn the_refused_slot_line_is_one_text_two_fields_and_a_closed_word() {
+        assert_eq!(SLOT_REFUSED_AFTER_CLAIM, "capability register.sock: a slot's registration was refused after the claim; the slot is cleared, and asked for again at the next reconnect");
+        let word = |e: &SetError| refused_word(e).to_string();
+        for w in GRANT_WORDS {
+            assert_eq!(word(&SetError::Grant { grant: "git.push".into(), word: w }), *w);
+            assert_eq!(word(&SetError::Other(format!("the gateway refused the registration: {w}"))), *w);
+        }
+        assert_eq!(word(&SetError::Other("the gateway refused the registration: refused".into())), "refused");
+        // A plain word that is not one of the closed set is not passed on, whatever it is:
+        // the gateway's other refusals (`stale connection`, `principal`, `uid`, `unknown op`)
+        // and anything a reply's `error` might hold.
+        for other in ["connection", "principal", "uid", "op", "secretvalue", "s3cr3t_token_abc"] {
+            assert_eq!(word(&SetError::Other(format!("the gateway refused the registration: {other}"))), "refused", "{other}");
+        }
+        assert_eq!(word(&SetError::Other("register.sock unexpected reply".into())), "refused");
+        assert_eq!(word(&SetError::Other("register.sock set: timed out".into())), "refused", "nothing of any other error is quoted");
+        assert_eq!(WORD_LINE_TOO_LONG, "line_too_long");
+        for w in GRANT_WORDS.iter().copied().chain(["refused", WORD_LINE_TOO_LONG]) {
+            assert!(w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'), "{w}");
+        }
+    }
+
+    /// A connection that drops half-way through the sequence fails it whole: the runner starts
+    /// again from the claim on a new connection, and never takes a prefix for a finished one.
+    #[tokio::test]
+    async fn a_drop_half_way_through_the_sequence_starts_again_from_the_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        for slot in 0..2u16 {
+            reg.set(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), serde_json::json!({ "git.push": {} })).await.unwrap();
+        }
+
+        // The gateway restarts, and the first connection that claims it drops after the claim is
+        // answered: the first set is left unanswered.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let first = st.lock().unwrap().conns.len();
+        st.lock().unwrap().drop_after = Some((first, 2));
+        let (stop_tx, task) = standin(&sock, &st);
+        wait_for("both slots registered again on a connection of their own", || StandIn::held(&st.lock().unwrap()) == vec![(0, 1, first + 1), (1, 2, first + 1)]).await;
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[first..], vec![vec!["claim", "set"], vec!["claim", "set", "set"]], "the dropped one is not taken as done: the next starts from the claim");
+            assert_eq!(s.claims.last().unwrap()["slots"], serde_json::json!([[0, 1], [1, 2]]));
+            assert_eq!(s.over_limit, 0);
+        }
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// The sequence has no bound of its own, only each round trip's: a gateway that answers
+    /// every line in time, a second where the bound is five, is let finish however many slots
+    /// there are. Six slots and a claim are seven seconds together, over the bound a round trip
+    /// has, and all six register on the one connection (no reconnect, nothing failed). Takes
+    /// the seven seconds it measures.
+    #[tokio::test]
+    async fn timely_replies_that_take_long_over_all_still_complete_the_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        for slot in 0..6u16 {
+            reg.set(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), serde_json::json!({ "git.push": {} })).await.unwrap();
+        }
+
+        // The gateway restarts, and from then on answers every line a second after it came:
+        // timely (under REG_REPLY_TIMEOUT each), and seven seconds for the claim and six sets.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let first = st.lock().unwrap().conns.len();
+        st.lock().unwrap().slow_from = Some((first, Duration::from_secs(1)));
+        let (stop_tx, task) = standin(&sock, &st);
+        let started = std::time::Instant::now();
+        let ((), log) = logged(async {
+            // The stand-in records a set as it reads it, a second before it answers: the sixth
+            // comes six seconds in, where a bound of five over the whole would have cut the
+            // sequence; its answer is the seventh, and then the connection counts as made.
+            wait_for_as_long_as("all six slots registered again", Duration::from_secs(12), || {
+                StandIn::held(&st.lock().unwrap()) == (0..6u16).map(|slot| (slot, u64::from(slot) + 1, first)).collect::<Vec<_>>()
+            })
+            .await;
+            assert!(started.elapsed() >= Duration::from_secs(6), "the sequence went on past five seconds: {:?}", started.elapsed());
+            wait_for_as_long_as("the sixth set answered", Duration::from_secs(12), || st.lock().unwrap().answered[first] == 7).await;
+        })
+        .await;
+        assert!(!log.contains("failed half-way"), "{log}");
+        // The runner took that connection as made: the next registry operation goes out on it,
+        // and no other connection is opened.
+        let counts = reg.counts(0).await;
+        assert!(counts.is_some(), "answered on the established connection");
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[first..], vec![vec!["claim", "set", "set", "set", "set", "set", "set", "counts"]], "one connection: the claim, six sets and the counts, each answered");
+            assert_eq!(s.answered[first], 8);
+            assert_eq!(s.claims.last().unwrap()["slots"], serde_json::json!([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6]]));
+        }
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// A gateway from before the op answers `unknown op` to the claim: the runner logs it,
+    /// registers nothing, and keeps retrying from the claim. (The two are deployed together; a
+    /// mixed pair fails closed, and is visible.)
+    #[tokio::test]
+    async fn an_unknown_op_for_the_claim_registers_nothing_and_keeps_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn { claim_error: Some("unknown op"), ..Default::default() }));
+        let (_stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let (err, log) = logged(async {
+            reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap_err()
+        })
+        .await;
+        assert!(err.to_string().contains("unknown op"), "{err}");
+        assert!(log.contains("the gateway refused the claim: unknown op"), "{log}");
+        // It keeps retrying, every REG_RECONNECT_INTERVAL, and never a set.
+        wait_for("kept retrying the claim", || st.lock().unwrap().conns.len() >= 4).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let s = st.lock().unwrap();
+        assert!(s.conns.iter().all(|ops| ops == &vec!["claim"]), "a claim alone on every connection: {:?}", s.conns);
+        assert!(s.slots.is_empty(), "nothing is registered");
+        drop(reg);
+        task.abort();
+    }
+
+    /// The runner's line for a refused claim: one text, and one field, `error`.
+    const CLAIM_REFUSED: &str = "capability register.sock: the claim was refused; registering nothing";
+
+    /// The runner's lines for a refused claim, among the log's lines.
+    fn refused_claim_lines(log: &str) -> Vec<String> {
+        log.lines().filter(|l| l.contains(CLAIM_REFUSED)).map(str::to_owned).collect()
+    }
+
+    /// What the runner's `fmt` layer writes for it (the test's subscriber, without time and
+    /// target): the level, the text, and `error`, the gateway's words whole and nothing else of
+    /// the reply. No list in the runner narrows those words ([`refused`] passes on the gateway's
+    /// own when they are plain ones); this refusal's are, and they are the gateway's closed
+    /// phrase. Pinned: changing the line is an operator-visible change. (The layer writes the
+    /// level right-aligned in five characters, so a space comes before `WARN`.)
+    fn refused_claim_line() -> String {
+        format!(" WARN {CLAIM_REFUSED} error=the gateway refused the claim: claim: {ANOTHER_RUNNER}")
+    }
+
+    /// Two registries on one gateway, which is two runner processes (a fault already). Every
+    /// runner numbers its slots from the same base, so the gateway holds one runner at a time
+    /// (docs/cap.md, *One runner at a time*), and the stand-in keeps that rule: while A's
+    /// connection stands, B's claim is refused. The runner takes it as any refused claim: the
+    /// line is logged, with the gateway's words alone and never a grant's value or a principal's
+    /// field; B's `set` (a create) fails as any registration the gateway did not take, and no
+    /// `set` follows a refused claim, so nothing of B's is registered while B's loop tries again,
+    /// a connection a try. A's process ends: its connection's end frees the registration, B's
+    /// next claim is taken, and B's `set` then sets its slot.
+    #[tokio::test]
+    async fn a_second_registry_registers_nothing_until_the_first_has_ended_and_is_then_let_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (_stop_tx, task) = standin(&sock, &st);
+        let grants = serde_json::json!({ "git.push": { "scope": { "repos": ["acme/secret-scope-value"] } } });
+        // Runner A holds the registration, a slot of its own registered.
+        let mut a = Some(CapRegistry::new(sock.clone(), Some(crate::linux::euid())));
+        a.as_ref().unwrap().set(0, 920000, principal("sw-a"), grants.clone()).await.unwrap();
+        assert_eq!(StandIn::held(&st.lock().unwrap()), vec![(0, 1, 0)]);
+        // Runner B: another registry, which is another process as far as the gateway can tell.
+        let b = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let ((first, second), log) = logged(async {
+            let first = b.set(0, 920001, principal("sw-b"), grants.clone()).await.map(|_| ());
+            // B's loop keeps trying: a connection a try, every one refused.
+            wait_for("B tried again and again", || st.lock().unwrap().conns.len() >= 5).await;
+            // A's process ends: its connection's end is seen, and with it B's claim is taken.
+            drop(a.take());
+            wait_for("A's slot went with its connection", || st.lock().unwrap().slots.is_empty()).await;
+            let second = b.set(0, 920001, principal("sw-b"), grants).await;
+            (first, second)
+        })
+        .await;
+        assert_eq!(first.unwrap_err().to_string(), format!("the gateway refused the claim: claim: {ANOTHER_RUNNER}"), "the create fails, as for any registration the gateway did not take");
+        assert_eq!(second.unwrap(), 1, "taken: the first set B ever had");
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.conns[0], vec!["claim", "set"], "A's connection");
+            let last = s.conns.len() - 1;
+            assert!(s.conns[1..last].iter().all(|ops| ops == &vec!["claim"]), "a claim alone on each of B's refused connections, no set among them: {:?}", s.conns);
+            assert_eq!(&s.conns[last][..2], &["claim", "set"], "the claim taken, then B's set, on one connection");
+            assert_eq!(StandIn::held(&s), vec![(0, 1, last)], "A's slot went with A's connection, and B's is set under B's");
+            let instances = StandIn::instances(&s);
+            assert_ne!(instances[0], instances[1], "two registries, two instances");
+            assert!(instances[1..].iter().all(|i| *i == instances[1]), "B's own instance on every try: {instances:?}");
+        }
+        // Every refused try logged the one line, the gateway's closed phrase in `error` and
+        // nothing else of the reply; never a grant's value, never a principal's field, and no
+        // slot refused (none was set before the claim was taken).
+        let lines = refused_claim_lines(&log);
+        assert!(lines.len() >= 2, "the registry's first try and the set's, at least: {log}");
+        assert!(lines.iter().all(|l| l == &refused_claim_line()), "{log}");
+        assert!(!log.contains("secret-scope-value") && !log.contains("acme") && !log.contains("sw-b"), "never a grant's value or a principal's field: {log}");
+        assert_eq!(refused_slot_lines(&log), Vec::<String>::new(), "{log}");
+        drop((a, b));
+        task.abort();
+    }
+
+    /// What a runner restart looks like (docs/cap.md, *One runner at a time*): the gateway may
+    /// see the new process's first claim before the old connection's end. Two slots are
+    /// registered; the gateway comes back and refuses two claims as for another runner. On each
+    /// the runner logs the line and sets nothing; the third connection's claim is taken, and
+    /// both slots are set, each the line the runner sends at a create. A refused claim or two,
+    /// then taken.
+    #[tokio::test]
+    async fn after_a_restart_a_refused_claim_or_two_then_the_claim_is_taken_and_the_slots_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        for slot in 0..2u16 {
+            reg.set(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), serde_json::json!({ "git.push": {} })).await.unwrap();
+        }
+        assert_eq!(StandIn::held(&st.lock().unwrap()), vec![(0, 1, 0), (1, 2, 0)]);
+
+        // The gateway goes away and comes back; its first two claims are answered as the gateway
+        // answers one while the old connection has not ended.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let first = st.lock().unwrap().conns.len();
+        st.lock().unwrap().refuse_claims = 2;
+        let (stop_tx, task) = standin(&sock, &st);
+        let ((), log) = logged(async {
+            wait_for("both slots registered again", || StandIn::held(&st.lock().unwrap()) == vec![(0, 1, first + 2), (1, 2, first + 2)]).await;
+        })
+        .await;
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[first..], vec![vec!["claim"], vec!["claim"], vec!["claim", "set", "set"]], "a refused claim or two, a connection each and no set on them; then the claim taken, and a set a slot");
+            assert_eq!(s.claims.last().unwrap()["slots"], serde_json::json!([[0, 1], [1, 2]]), "each active slot, with its generation, as after any reconnect");
+            assert_eq!(s.over_limit, 0);
+        }
+        assert_eq!(refused_claim_lines(&log), vec![refused_claim_line(), refused_claim_line()], "{log}");
+        assert_eq!(refused_slot_lines(&log), Vec::<String>::new(), "no slot was refused: none was set before the claim was taken: {log}");
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// An ordinary `set` over the limit is not sent, and the caller is told: the create or the
+    /// grants change fails. The connection stands, and nothing changed at the gateway.
+    #[tokio::test]
+    async fn an_ordinary_set_over_the_limit_is_not_sent_and_fails_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (_stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
+        let huge = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(LINE_MAX))] } } });
+        let err = reg.set(0, 920000, principal("sw-0"), huge).await.unwrap_err();
+        assert!(matches!(err, SetError::Other(_)), "{err:?}");
+        assert!(err.to_string().contains("not sent") && err.to_string().contains("256 KiB"), "{err}");
+        // The connection stands: the next set goes out on it, and the refused one was never written.
+        reg.set(1, 920001, principal("sw-1"), serde_json::json!({})).await.unwrap();
+        let s = st.lock().unwrap();
+        assert_eq!(s.conns, vec![vec!["claim", "set", "set"]]);
+        assert_eq!(StandIn::held(&s), vec![(0, 1, 0), (1, 3, 0)], "slot 0 as it was, and the new one (the unsent set took a generation of its own, as any set)");
+        assert_eq!(s.over_limit, 0);
+        drop(reg);
+        task.abort();
+    }
+
+    /// A `set` of the sequence over the limit (an entry the limit no longer takes) is treated as
+    /// a refused one: logged, cleared, and the sequence goes on.
+    #[tokio::test]
+    async fn a_set_of_the_sequence_over_the_limit_is_cleared_and_the_sequence_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (_stop_tx, task) = standin(&sock, &st);
+        let huge = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(LINE_MAX))] } } });
+        let mut active = BTreeMap::new();
+        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: huge });
+        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 4, principal: principal("sw-1"), grants: serde_json::json!({ "git.push": {} }) });
+        let (res, log) = logged(async { connect_and_claim(&sock, Some(crate::linux::euid()), 7, &active).await }).await;
+        assert!(res.is_ok(), "the sequence finished");
+        let s = st.lock().unwrap();
+        assert_eq!(s.conns, vec![vec!["claim", "clear", "set"]], "the oversized set is not sent; its slot is cleared, and the next goes on");
+        assert_eq!(s.claims[0]["slots"], serde_json::json!([[0, 1], [1, 4]]));
+        assert_eq!(s.claims[0]["instance"], 7, "the instance it was given");
+        assert_eq!(StandIn::held(&s), vec![(1, 4, 0)]);
+        assert_eq!(s.over_limit, 0);
+        // The same line, with the runner's own word in the gateway's place: no byte count in it.
+        assert_eq!(refused_slot_lines(&log), vec![refused_slot_line(0, WORD_LINE_TOO_LONG)], "{log}");
+        drop(res);
+        task.abort();
     }
 
     /// The gateway's refusal of one grant is kept apart (its name and its

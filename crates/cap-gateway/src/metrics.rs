@@ -15,7 +15,6 @@ pub struct Metrics {
     requests: Mutex<BTreeMap<(String, String, &'static str), u64>>,
     /// Calls from a uid no slot has: nobody's, so no client to count them under.
     pub unknown_callers: AtomicU64,
-    pub sync_rejected: AtomicU64,
     pub register_connections: AtomicU64,
 }
 
@@ -49,7 +48,6 @@ impl Metrics {
             let _ = writeln!(out, "hostside_gateway_refusals_total{{client=\"{}\",word=\"{word}\"}} {n}", esc(client));
         }
         let _ = writeln!(out, "# TYPE hostside_gateway_unknown_callers_total counter\nhostside_gateway_unknown_callers_total {}", self.unknown_callers.load(Ordering::Relaxed));
-        let _ = writeln!(out, "# TYPE hostside_gateway_sync_rejected_total counter\nhostside_gateway_sync_rejected_total {}", self.sync_rejected.load(Ordering::Relaxed));
         let _ = writeln!(
             out,
             "# TYPE hostside_gateway_github_token_mints_total counter\nhostside_gateway_github_token_mints_total{{outcome=\"ok\"}} {}\nhostside_gateway_github_token_mints_total{{outcome=\"failed\"}} {}",
@@ -82,11 +80,9 @@ mod tests {
         m.count("agent-a", "a.read", "granted");
         m.count("agent-a", "a.read", "quota");
         m.count("agent-a", "(others)", "quota");
-        m.sync_rejected.fetch_add(3, Ordering::Relaxed);
         let text = m.render(2, 1, (3, 0), 4);
         assert!(text.contains("hostside_gateway_requests_total{client=\"agent-a\",capability=\"a.read\",outcome=\"granted\"} 2"));
         assert!(text.contains("hostside_gateway_refusals_total{client=\"agent-a\",word=\"quota\"} 2"));
-        assert!(text.contains("hostside_gateway_sync_rejected_total 3"));
         assert!(text.contains("hostside_gateway_active_slots 2"));
         assert!(text.contains("hostside_gateway_inflight_requests 1"));
         assert!(text.contains("hostside_gateway_register_connected 0"));

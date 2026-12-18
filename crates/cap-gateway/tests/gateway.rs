@@ -670,12 +670,13 @@ async fn the_day_is_the_clients_and_outlives_a_restart() {
     assert_eq!(rig.get("/call/tool.small/b").await.status, 200);
 
     // The gateway goes away and comes back: the minute is forgotten (K-22),
-    // the day is not, and the runner's sync gives the slot its grants again.
+    // the day is not, and the runner's reconnect (a claim, then a set) gives
+    // the slot its grants again.
     drop(rig.running.take());
     let register = rig.dir.path().join("register.sock");
     until("the gateway's listeners are closed", || std::os::unix::net::UnixStream::connect(&register).is_err()).await;
     rig.running = Some(start(&rig.cfg).await.unwrap());
-    until("the runner has synced again", || rig.gateway().table.len() == 1).await;
+    until("the runner has registered its slot again", || rig.gateway().table.len() == 1).await;
     assert_eq!(rig.get("/call/tool.small/c").await.status, 200);
     assert_eq!(rig.get("/call/tool.small/d").await.refusal(), (429, "quota"));
     assert_eq!(rig.get("/_grants").await.json()["capabilities"]["tool.small"]["used_today"], 3);
@@ -724,6 +725,43 @@ async fn the_runners_end_is_the_end_of_its_slots() {
     let _ = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut rest)).await.expect("the stream outlived the runner");
     until("the table is empty", || rig.gateway().table.is_empty()).await;
     assert!(raw(&rig.front(), &request("GET", "/call/tool.slow/slow", &[], b"")).await.is_empty());
+}
+
+/// One runner process at a time (docs/cap.md, *`register.sock`*). Every runner numbers its
+/// slots from the same base, so a second runner process on the gateway would register its
+/// grants under the uids the first's guests run as, and a sandbox of the first would be served
+/// them. While the first's registration connection stands, the second's claim is refused: the
+/// first's slot is served as it was, the first can still change its grants, and nothing of the
+/// second's is registered. The first's connection ends (its process is gone, as far as the
+/// gateway can know), and the second's claim is taken: its slot is set, and the uid the first
+/// had registered is served the second's grants alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_runner_process_is_refused_until_the_firsts_connection_has_ended() {
+    let mut rig = Rig::new().await;
+    // Runner A: the rig's registry, whose claim was taken when it connected.
+    rig.grant(json!({"tool.echo": {}})).await.unwrap();
+    assert_eq!(rig.get("/call/tool.echo/echo/a").await.status, 200);
+
+    // Runner B: another registry, which is another process as far as the gateway can tell.
+    let b = CapRegistry::new(rig.dir.path().join("register.sock"), Some(uid()));
+    let e = b.set(3, uid(), Rig::principal(), json!({"tool.small": {}})).await.unwrap_err();
+    assert_eq!(e.to_string(), "the gateway refused the claim: claim: another runner holds the registration");
+    assert_eq!(rig.gateway().table.len(), 1, "nothing of B's is registered");
+    assert_eq!(rig.get("/call/tool.small/x").await.refusal(), (403, "not_granted"), "A holds tool.echo alone");
+    assert_eq!(rig.get("/call/tool.echo/echo/b").await.status, 200, "A's call is served as it was");
+    // A still holds the registration: its set is taken.
+    rig.grant(json!({"tool.echo": {}, "tool.small": {}})).await.unwrap();
+    assert_eq!(rig.get("/call/tool.small/x").await.status, 200);
+
+    // A's process ends. Its connection's end, seen by the gateway, takes its slot and its
+    // claim, and B's next claim is taken: its set under the uid A had registered stands.
+    drop(rig.reg.take());
+    until("A's slot went with its connection", || rig.gateway().table.is_empty()).await;
+    b.set(3, uid(), Rig::principal(), json!({"tool.small": {}})).await.unwrap();
+    assert_eq!(rig.gateway().table.len(), 1);
+    assert_eq!(rig.get("/call/tool.small/y").await.status, 200, "B's grant is served under the uid A had registered");
+    assert_eq!(rig.get("/call/tool.echo/echo/c").await.refusal(), (403, "not_granted"), "and A's grant is gone");
+    drop(b);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

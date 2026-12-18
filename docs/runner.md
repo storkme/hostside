@@ -525,23 +525,53 @@ close-delimited upstream responses. Writes and guest close linger are timed
 at 30 s. `revoke` resets active tunnels and cancels upstream requests.
 
 The runner's persistent registration client uses `register.sock`. It checks
-the peer uid, synchronises active slots on connect and reconnect, and sends
+the peer uid, and on connect and on reconnect claims its active slots and
+sets each again ([cap.md](cap.md), *`register.sock`*: a `claim` naming the
+runner process by its `instance` and each slot by its generation, which
+keeps a slot the gateway still holds as this process set it, calls and
+counters included, never one another runner process set, then one `set` a
+slot in slot order, each a round trip; the connection counts as made only
+when every one is answered, and the sequence has no bound of its own: it is
+`1 + slots` round trips, each under the reply timeout, 5 s, and a `clear`
+more for each set the gateway refuses). It sends
 `set` before the front starts. Each update carries a generation. It sends
-`clear` before halt and again before the slot is freed. A failed `set` is a
-failed start (`grant_refused` when the gateway's answer names a grant of the
-call's own `grants` and ends in one of its closed words, `boot_failed`
-otherwise; a change of grants is `internal` as before); a failed `clear`
-drops the registration connection and retries
-the clear before freeing the slot. A reconnect synchronises active slots.
-A network read (`GET /v1/vms/{id}/network`) sends `counts`, which reads the
-slot's counters and changes nothing; a failed one drops the connection (the
-next call reconnects and synchronises) and the read fails, and a refused one
-fails the read alone.
+`clear` before halt and again before the slot is freed. A failed `set` is a failed start
+(`grant_refused` when the gateway's answer names a grant of the call's own
+`grants` and ends in one of its closed words, `boot_failed` otherwise; a
+change of grants is `internal` as before); a failed `clear` drops the
+registration connection and retries the clear before freeing the slot. A
+line of a `set` over 256 KiB (the gateway's limit) is not sent, and the
+call fails as a refused one (`boot_failed`, no word). A `set` of a
+reconnect's sequence the gateway refuses (or that is over the limit) is
+that slot's alone: logged by slot and word, cleared at the gateway, kept by
+the runner, and asked for again at the next reconnect; the other slots'
+sets go on. A network read (`GET /v1/vms/{id}/network`) sends `counts`,
+which reads the slot's counters and changes nothing; a failed one drops the
+connection (the next call reconnects, claims and sets again) and the read
+fails, and a refused one fails the read alone.
 An unacknowledged `clear` does not hold the slot: a slot's uid is of use only
 to a front the runner started, and it starts one only after a `set` the
 gateway acknowledged, which replaces whatever the slot's record was. What the
 runner expects of the gateway is that a registration connection's end wipes
 the slots that connection wrote, and those alone (proposal 0005, H-16).
+The gateway holds one runner process at a time ([cap.md](cap.md), *One
+runner at a time*): a `claim` under another `instance`, while the
+connection that holds the registration has not ended, is refused, and the
+runner takes that as any refused `claim`: one line at `WARN` with the
+gateway's words alone (`capability register.sock: the claim was refused;
+registering nothing error=the gateway refused the claim: claim: another
+runner holds the registration`), nothing registered, the connection
+dropped and the claim asked again a tenth of a second later. After a
+restart of the runner this is what its first claim or two meets, the old
+process's connection not yet ended at the gateway; then the claim is taken
+and every slot set, as after any reconnect. A create in that moment fails
+`boot_failed`, as above. Two live runner processes on one host is a fault
+already (the second cannot bind the API socket while the first answers
+there). The gateway's rule narrows what that fault can do and does not
+close it: a claim keeps no record another process set, and a second
+process's claim is refused while the first one's connection is open, but
+two runners over one range of uids are not kept apart once that connection
+has ended ([cap.md](cap.md), *`register.sock`*, *One runner at a time*).
 
 ## The runner (`hostside-runner`)
 
@@ -778,20 +808,29 @@ capability-enabled guest, its slot's counts from the gateway (`counts` on
 written (5 s at most, for a proxy that stops reading), never across its
 answer, so a read holds up a policy swap or an end no longer than that; a
 read behind a policy swap waits for the client, 35 s at most (*The proxy's
-process*). A guest whose end is under way is waited for, up to the end's own
-worst case: its halt's ack and grace, and every step past them at its limit
-(the slot's `clear` before the halt and again after, three registry replies
-each; the front's `revoke`; the halt's connection and a SIGKILL's wait;
-`finish`'s shutdowns of the proxy and the front, their cgroups, the
-console's task and the guest's cgroup), and 10 s more: 123 s at the
-defaults. No swap is ever under way in an end (both hold the guest's turn),
-so the swap's 35 s is not in that wait but before it: a read behind a swap
-at its bound, its own steps each at their limit (its line and its answer,
-10 s; the gateway's counts, a reconnect, its `sync` and the count, 15 s),
-then an end that begins just as they finish and takes its whole 123 s, is
-183 s. Its end's counts are answered; an end that outlasts the wait is
-`internal` (the broker's `broker_upstream`), as is a read past the broker's
-own 180 s.
+process*). A guest whose end is under way is waited for, for a fixed time,
+the end's worst case as the runner counts it (`runtime.rs`,
+`end_beyond_the_halt`): its halt's ack and grace, and every step past them
+at its limit (the slot's `clear` before the halt and again after, each a
+reconnect and the clear when there is no connection, counted as three
+registry replies, 5 s each; the front's `revoke`; the halt's connection and
+a SIGKILL's wait; `finish`'s shutdowns of the proxy and the front, their
+cgroups, the console's task and the guest's cgroup), and 10 s more: 123 s
+at the defaults. The count takes a reconnect as having no slot to set; a
+reconnect is `1 + slots` round trips, each under the reply timeout (5 s),
+and a `clear` more for each set the gateway refuses, so an end that
+reconnects with other slots running, to a slow gateway, can take 5 s more
+a slot than the read waits. The read's wait does not stretch with it: an
+end that is over within the wait has its end's counts answered; one that
+outlasts it is `internal` (the broker's `broker_upstream`), and the end
+goes on to its end. No swap is ever under way in an end (both hold
+the guest's turn), so the swap's 35 s is not in that wait but before it: a
+read behind a swap at its bound, its own steps each at their limit (its
+line and its answer, 10 s; the gateway's counts, a reconnect (its claim
+and a `set` a slot) and the count: 15 s, and 5 s more a slot), then an end
+that begins just as they finish and is waited for through its whole 123 s,
+is 183 s, and 5 s more a slot for the counts' reconnect. A read past the
+broker's own 180 s is `internal` too.
 Otherwise they are its record's `last_end.usage` (`live: false`; empty
 before its first end). An end that a runner's restart made (`runner_restart`)
 read nothing, one whose proxy never gave its counters (or that took up an end

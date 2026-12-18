@@ -468,21 +468,116 @@ config is.</li>
 <p>Mode <code>0600</code>, and the peer's uid must be <code>runner_uid</code>: any other peer is
 closed unread. JSON lines, 256 KiB at most each, one answer a line. The
 runner's client is <a href="runner.html">runner.md</a>, <em>The capability front</em>.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"sync","slots":[slot…]}</code></td><td><code>{"ok":true}</code></td><td>the whole table, as a connection that has just arrived gives it. The connection becomes the one whose words count. A slot or a grant that does not pass is <strong>left out</strong> and counted (<code>hostside_gateway_sync_rejected_total</code>, and an error in the log), and the rest stands: one stale guest after the menu tightened does not take the others' grants with it</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"&lt;capability&gt;":{…}}}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes. A refused grant's <code>error</code> is <code>grant &lt;name&gt;: &lt;word&gt;</code>: the name as the runner sent it, and why in one closed word (<code>unknown_capability</code>, not on the menu; <code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>, <code>over_ceiling</code>: <em>Grants</em> above). The runner answers a create with the two (<a href="runner.html">runner.md</a>, <em>The API</em>) and the broker hands them to the client (SPEC.md, <em>Capabilities</em>); the gateway's own log keeps the word alone</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr><tr><td><code>{"op":"counts","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's counters so far, the same shape as <code>clear</code>'s; <code>{}</code> for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md <em>The network counts</em>). A connection that is not the latest is refused, as for <code>clear</code>. Not logged</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"claim","instance":n,"slots":[[slot,generation],…]}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>what the runner holds, each slot with the generation it last set it with, and which runner process it is: <code>instance</code> is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's <code>instance</code>, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number <strong>and</strong> generation <strong>and</strong> <code>instance</code>, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not <code>[slot, generation]</code> pairs, names a slot twice, or comes without <code>instance</code> or with one that is not an unsigned integer, is refused whole (<code>claim: slots: not [slot, generation] pairs</code>, <code>claim: a slot twice</code>, <code>claim: instance: not an unsigned integer</code>) and changes nothing. So is a claim under an <code>instance</code> other than the one the connection holding the registration claimed with, while that connection has not ended (<code>claim: another runner holds the registration</code>: <em>One runner at a time</em>, below). The runner's <code>set</code> for each claimed slot follows (<em>A reconnect</em>, below)</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"&lt;capability&gt;":{…}}}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes. A refused grant's <code>error</code> is <code>grant &lt;name&gt;: &lt;word&gt;</code>: the name as the runner sent it, and why in one closed word (<code>unknown_capability</code>, not on the menu; <code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>, <code>over_ceiling</code>: <em>Grants</em> above). The runner answers a create with the two (<a href="runner.html">runner.md</a>, <em>The API</em>) and the broker hands them to the client (SPEC.md, <em>Capabilities</em>); the gateway's own log keeps the word alone</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr><tr><td><code>{"op":"counts","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's counters so far, the same shape as <code>clear</code>'s; <code>{}</code> for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md <em>The network counts</em>). A connection that is not the latest is refused, as for <code>clear</code>. Not logged</td></tr></tbody></table></div>
 <ul>
 <li><strong>A connection owns what it wrote.</strong> Its end removes the slots it wrote,
-and ends their calls: a runner that died holds no grants. A connection
-that is no longer the latest to have synced is refused its <code>set</code> and
-<code>clear</code>, and its end takes nothing of the newer one's (<code>H-16</code>).</li>
+and those a <code>claim</code> handed to it, and ends their calls: a runner that
+died holds no grants. A connection that is no longer the latest to have
+claimed is refused its <code>set</code> and <code>clear</code>, and its end takes nothing of
+the newer one's (<code>H-16</code>).</li>
 <li><strong>A uid is one slot's.</strong> A <code>set</code> naming a uid another slot holds is
 refused. Uid 0 is refused. A principal's fields are 1 to 128 printable
 ASCII bytes with no space.</li>
 <li><strong>A change ends what it touches.</strong> A grant that is removed, or whose
 scope or limits change, ends every call in flight under it; so does its
 slot's <code>clear</code> and its connection's end. A grant that comes through a
-<code>set</code> or a <code>sync</code> unchanged is not touched, and its calls go on.</li>
+<code>set</code> unchanged is not touched, and its calls go on; a slot a <code>claim</code>
+names keeps its grants, its counters and its calls as they are, and the
+runner's unchanged <code>set</code> after the claim keeps them too.</li>
 <li><strong>A new session is a new holder.</strong> A <code>set</code> whose principal differs from
 the slot's record starts its counters again and ends the old one's calls.</li>
+<li><strong>One runner at a time.</strong> The gateway keeps, for each connection that
+has made a successful <code>claim</code> and has not ended, the <code>instance</code> of that
+claim; and while one such connection stands, a <code>claim</code> under another
+<code>instance</code> is refused whole, changing nothing:
+<code>{"ok":false,"error":"claim: another runner holds the registration"}</code>.
+The holder's slots stay as they are, calls and counters included, and
+its <code>set</code> and <code>clear</code> are still taken; the refused connection's words
+count for nothing, and its end takes nothing. A claim under the
+<strong>same</strong> <code>instance</code> as the holder's, on a second connection, is taken
+as it always was: that is the runner reconnecting before the old
+connection's end has been seen, the newer connection is the one whose
+words count (<code>H-16</code>), and the gateway cannot tell it from a second
+process that guessed the number, which is why <code>instance</code> is random.
+What frees the registration is the holder's connection ending: the
+next claim, under whichever <code>instance</code>, is taken. <strong>A restart of the
+runner</strong> therefore looks like a claim or two refused: the new process
+picks a new <code>instance</code>, and its first <code>claim</code> can reach the gateway
+before the old process's connection has ended, and is answered with
+the refusal above. The runner takes it as any refused <code>claim</code>: one
+line in its log (below, under <em>Metrics</em>), nothing registered, and the
+next try a tenth of a second later; the first claim after the old
+connection's end is taken, and every slot is set as after any
+reconnect. A create that arrives in that moment fails as a create
+during any reconnect does, <code>boot_failed</code>, its cause in the runner's
+log alone (<a href="runner.html">runner.md</a>, <em>The API</em>). The gateway's own log has
+the refusal too, at <code>WARN</code> (<code>claim refused</code>): the connection's number,
+how many slots the claim named, and <code>reason</code>, the closed phrase, as the
+answer worded it.
+<strong>What this does not do.</strong> It holds while the holder's connection is
+open, and no longer. The gateway knows a caller by its uid, and a
+guest's front runs as its slot's uid whichever runner started it; so if
+an operator runs two runner processes over one range of uids and one
+gateway, and the first one's connection ends while its guests live on
+(or the gateway restarts and both reconnect), the second can register
+under uids the first one's guests still run as, and such a guest is then
+served the second runner's grants. No registration can close that: the
+gateway cannot see which runner a front belongs to. It was as true of
+the single <code>sync</code> line this sequence replaced. The rule an operator must
+keep is <strong>one runner for one range of uids</strong>; a runner refuses to start
+when another answers on its own API socket (<a href="runner.html">runner.md</a>),
+which catches the same configuration started twice and not two
+configurations that share a range.</li>
+</ul>
+<p><strong>A reconnect</strong> (<em>proposal 0013</em>, stage 1). The runner keeps one connection
+open; when the gateway restarts or the connection drops, the runner
+connects again and, on that connection, sends <code>claim</code> with its <code>instance</code>
+and the <code>(slot, generation)</code> of every sandbox it is running, then one <code>set</code>
+for each, in slot order, each the line it sends at a create and each a round
+trip. The <code>instance</code> is the runner process's own, picked at random once at
+its start and the same on every connection: the gateway keeps a claimed slot
+only if this process set it, so a claim never carries over a record that
+another runner process set (the same slot and generation by chance): that
+record is removed. (That is all it does; <em>One runner at a time</em>, above,
+says what two runners over one range of uids can still do.) The connection counts as established only when the
+claim and every <code>set</code> have been answered: a connection error, a timeout or
+a refused <code>claim</code> at any point fails the whole sequence, and the runner
+drops the connection and starts again from the <code>claim</code> (every tenth of a
+second until one succeeds; a refused <code>claim</code> is one line in its log, under
+<em>Metrics</em> below, with the gateway's words); a prefix is never taken for a
+finished one.
+The sequence has no bound of its own: it is <code>1 + slots</code> round trips, each
+under the reply timeout (5 s), and a <code>clear</code> more for each <code>set</code> the
+gateway refuses, so a gateway that answers every line in time is let
+finish however many slots there are, and a slow one holds a reconnect for
+as long as it is slow. A <code>set</code> the gateway refuses in the sequence is that
+slot's affair alone: the runner logs one error line (below, under
+<em>Metrics</em>, the line an operator matches on) naming the slot and the
+gateway's word, sends <code>clear</code> for the slot so nothing stale stays
+registered under it, keeps the slot in its own map (it is claimed and
+asked for again at the next reconnect), and goes on with the next slot, so
+one stale guest after the menu tightened does not take the others' grants
+with it. The entry's generation is the one it was set with, so a slot the
+gateway still holds as it was, set by this process, is kept, not made
+anew, and its calls and counters survive the reconnect.</p>
+<p><strong>The line limit.</strong> Both sides take a line of at most 256 KiB. The gateway,
+on a longer one, ends the connection and answers nothing. The runner bounds
+what it writes: a line over the limit is not sent. A <code>set</code> of the sequence
+over it is treated as a refused one (logged, cleared, the next slot goes
+on); an ordinary <code>set</code> over it is refused to the caller, so the create or
+the grants change fails and the connection stands; a <code>claim</code> cannot reach
+the limit in practice (some 20 bytes a sandbox), and if one ever did the
+sequence would fail with a clear error. Before this, the runner sent the
+whole table in one <code>sync</code> line, unbounded: with a slot near 48 KiB (a
+feature coming) six running sandboxes were enough for the gateway to close
+the connection on every attempt, and nothing on the host was registered.</p>
+<p><strong>The version mismatch.</strong> The binaries are deployed together, and <code>sync</code>
+is gone: there is no pair in which an old runner's line is understood. An
+old runner meeting this gateway sends
+<code>sync</code> and is answered <code>unknown op</code>, so it registers nothing; this runner
+meeting an old gateway sends <code>claim</code>, is answered <code>unknown op</code>, logs it and
+retries. Both fail closed, and both are visible in the runner's log.</p>
+<ul>
 <li><strong><code>trusted</code></strong> (HS-159). The principal may carry <code>"trusted": true</code>, which
 the broker sets for a client with <code>trusted = true</code> in its config and the
 runner passes on as it passes on the client's name. It is sent only when
@@ -498,10 +593,10 @@ every slot is judged as before, the kind's default <code>per_day</code> included
 with a key it does not know. A trusted client's <code>set</code> is refused whole
 (<code>set: not a slot</code>), so its create or resume from stopped with
 capabilities fails as a runner failure (<code>boot_failed</code>, the broker's
-<code>broker_upstream</code> 502), and a <code>sync</code> leaves its slots out (counted in
-<code>hostside_gateway_sync_rejected_total</code>, an error in the log), so a
-running sandbox of it loses its grants at the runner's next
-reconnection. A grants change of such a running sandbox, or a resume of
+<code>broker_upstream</code> 502), and its <code>set</code> after a reconnect is refused as
+well (the runner logs the word and clears the slot), so a running
+sandbox of it loses its grants at the runner's next reconnection. A
+grants change of such a running sandbox, or a resume of
 it while it runs that changes its grants, scopes or limits, is the
 runner's <code>internal</code>: the broker stops the guest (fail closed, as for any
 failed change of grants) and answers <code>broker_upstream</code> 502,
@@ -1621,13 +1716,43 @@ an error in the log, <code>audit rows were not kept</code>, with a closed <code>
 seconds; there is no metric for it yet. <strong>A day's count that could not be taken</strong> (the store's queue full, the database refusing the write, or the store's thread gone) refuses the call with <code>quota</code>, the answer a used-up day gets, so the caller cannot tell the two apart. The log can: an error line, <code>a day's count could not be taken, and the call was refused as if its day were used up</code>, with a closed <code>reason</code> (<code>queue_full</code>, <code>write_failed</code>, <code>store_gone</code>), the <code>client</code> and <code>capability</code> of the call that made the line due (names from the config), and how many since the last line and since the start, at most one line every ten seconds for each reason. A day that is used up writes no such line. <code>hostside-gateway audit --config PATH [--client A] [--sandbox S] [--hours N] [--limit N]</code> prints
 the rows, control characters escaped.</p>
 <p><strong>Metrics</strong> (<code>metrics_listen</code>): <code>hostside_gateway_requests_total{client,capability, outcome}</code>, <code>hostside_gateway_refusals_total{client,word}</code>,
-<code>hostside_gateway_unknown_callers_total</code>, <code>hostside_gateway_sync_rejected_total</code>,
-<code>hostside_gateway_active_slots</code>, <code>hostside_gateway_inflight_requests</code>,
+<code>hostside_gateway_unknown_callers_total</code>, <code>hostside_gateway_active_slots</code>,
+<code>hostside_gateway_inflight_requests</code>,
 <code>hostside_gateway_register_connected</code>, <code>hostside_gateway_github_token_mints_total{outcome}</code>,
 <code>hostside_gateway_github_new_token_retries_total</code> (requests made again because a
 token minted less than five seconds ago was answered <code>401</code>, <code>403</code> or
 <code>404</code>; counted when the wait is over and the request goes out, so a call
 that ended during its wait is not counted).
+<code>hostside_gateway_sync_rejected_total</code> is gone (2026-12-18, <strong>breaking</strong> for
+a dashboard or an alert on it, as is its older name <code>sb_cap_sync_rejected_total</code>,
+which an installed build from before the renaming still emits): it counted
+the slots and grants a <code>sync</code> left out, and <code>sync</code> is, and a <code>claim</code> judges
+nothing, so a counter in its place could only read zero. What tells an
+operator the same thing now is the runner's log line for a slot refused in
+a reconnect's sequence, one line a slot and a reconnect, which an alert
+matches on. It is exactly (the runner's log format: time, level, target,
+text, fields):
+<code>ERROR hostside_runner::cap: capability register.sock: a slot's registration was refused after the claim; the slot is cleared, and asked for again at the next reconnect slot=&lt;slot&gt; word="&lt;word&gt;"</code>
+with no other field: <code>slot</code> is the slot's number, and <code>word</code> the gateway's
+closed word for a refused grant (<code>over_ceiling</code>, <code>unknown_capability</code>,
+<code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>), <code>refused</code> for
+any other refusal, or <code>line_too_long</code> when the runner did not send the <code>set</code>
+for its length. Those eight words are all it can be.
+Never the grant's name, scope or value. The text and the two fields are
+pinned by the runner's tests; changing them is an operator-visible change.
+<strong>A <code>claim</code> the gateway refuses</strong> is a line of the runner's too, at
+<code>WARN</code>, one a refused claim (so two or three in a row after a runner's
+restart, <em>One runner at a time</em> above), and the one to match on for a
+runner that cannot get its registration back:
+<code>WARN hostside_runner::cap: capability register.sock: the claim was refused; registering nothing error=the gateway refused the claim: &lt;words&gt;</code>
+(the level is written right-aligned in five characters, so a space comes
+before <code>WARN</code>, two before <code>INFO</code>), with no other field: <code>error</code> is the
+gateway's own <code>error</code>, whole, when its characters are plain ones, and
+<code>refused</code> in place of any other. A <code>claim</code> names no grant, so the <code>&lt;words&gt;</code>
+are one of the gateway's closed phrases for a claim (<code>unknown op</code>,
+<code>claim: slots: not [slot, generation] pairs</code>, <code>claim: a slot twice</code>,
+<code>claim: instance: not an unsigned integer</code>, <code>claim: another runner holds the registration</code>) and nothing a caller sent. The text and the field are
+pinned by the runner's tests; changing them is an operator-visible change.
 Every label is the operator's own word: a client (a host caller as
 <code>host:&lt;name&gt;</code>), a menu name or <code>(others)</code>, a closed outcome. The listener
 serves 16 connections at once, each for 5 seconds at most; one over the
@@ -1663,8 +1788,8 @@ as its user's name or as a number; the two sockets default to these paths unless
 <code>hostside-gateway-front</code> beside the running <code>hostside-runner</code>, and <code>cap_uid_base</code> to 920000, the base every
 example gives the fronts (<a href="runner.html">runner.md</a>, <em>Config</em>).</li>
 <li><strong>A restart</strong> drops calls in flight. The runner reconnects within a
-tenth of a second and syncs, and running guests have their grants
-again, their counters starting from nothing.</li>
+tenth of a second, claims its slots and sets them again, and running
+guests have their grants again, their counters starting from nothing.</li>
 </ul>
 <h2 id="what-was-proven">What was proven</h2>
 <ul>

@@ -9,15 +9,32 @@
 //! for identity, and a record changed or removed under a connection is
 //! changed or removed for that connection's next request.
 //!
-//! Each registration connection owns the slots it wrote. Its end removes
-//! them (a runner that died holds no grants), and only them: a connection
-//! that ends after a newer one has synced takes nothing of the newer one's.
+//! Each registration connection owns the slots it wrote, and those a `claim`
+//! handed to it. Its end removes them (a runner that died holds no grants),
+//! and only them: a connection that ends after a newer one has claimed takes
+//! nothing of the newer one's. A `claim` keeps a slot only when the record
+//! was set under the claiming runner process's own `instance`: a generation
+//! is one process's count from zero, so two processes can name the same slot
+//! and generation, and one's grants are never handed to the other's
+//! connection (`crate::register`).
+//!
+//! **One runner process holds the registration at a time.** The gateway knows
+//! a caller by its uid, and every runner numbers its slots from the same base,
+//! so with two runner processes alive on one gateway the second's `set`s would
+//! register its grants under uids the first's guests still run as, and the
+//! first's sandbox would be served the second's grants. So the table keeps,
+//! for each connection that has claimed and not ended, the `instance` of its
+//! claim ([`SlotTable::claim`]), and refuses a claim under another `instance`
+//! while one such connection stands. Under the same `instance` the claim is
+//! taken as always: that is a runner reconnecting before the gateway has seen
+//! its old connection end. A connection's end forgets its claim, and the next
+//! runner's is taken.
 //!
 //! Every grant carries a cancel signal. It fires when the grant is removed
 //! or changed, when its slot is cleared, and when its connection ends, and
 //! every call in flight under the grant ends with it (`P-19`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -82,7 +99,7 @@ impl Principal {
     }
 }
 
-/// A slot as the runner sends it, in `set` and in each entry of `sync`.
+/// A slot as the runner sends it in `set`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawSlot {
@@ -147,6 +164,9 @@ pub struct Counts {
 
 struct Record {
     conn: u64,
+    /// The runner process whose `set` wrote it, as its `claim` named itself
+    /// (`instance`): a claim from another process keeps nothing of it.
+    instance: u64,
     uid: u32,
     generation: u64,
     principal: Arc<Principal>,
@@ -158,10 +178,21 @@ struct Record {
 struct Inner {
     slots: BTreeMap<u16, Record>,
     by_uid: HashMap<u32, u16>,
-    /// The registration connection whose `sync` came last: the one whose
-    /// `set` and `clear` are taken.
+    /// The registration connection whose `claim` came last: the one whose
+    /// `set` and `clear` are taken, and the `instance` it claimed under, which
+    /// every record its `set` writes carries.
     active_conn: u64,
+    active_instance: u64,
+    /// Each registration connection that has made a successful claim and has
+    /// not ended, with the `instance` it claimed under: while one stands, a
+    /// claim under another `instance` is refused ([`ANOTHER_RUNNER`]).
+    claims: HashMap<u64, u64>,
 }
+
+/// The words of a refused `claim` while another runner process holds the
+/// registration ([`SlotTable::claim`]): what `register.rs` answers after
+/// `claim: `. Closed, and all a log line or an answer carries of it.
+pub const ANOTHER_RUNNER: &str = "another runner holds the registration";
 
 /// A caller's grants by name, as one request sees them.
 pub type Holds = Vec<(String, Arc<Held>)>;
@@ -192,56 +223,53 @@ impl SlotTable {
         SlotTable::default()
     }
 
-    /// The whole table, as a connection that has just arrived gives it.
-    /// The connection becomes the one whose words count. A slot or a grant
-    /// that does not pass is **left out** and counted, and the rest stands:
-    /// one stale guest after the menu tightened must not take every other
-    /// guest's grants with it, nor keep the runner from ever syncing.
-    /// Returns how many slots and grants were left out.
-    pub fn sync(&self, conn: u64, slots: Vec<Value>, menu: &Menu) -> u64 {
-        let mut rejected = 0u64;
+    /// A connection's `claim`, under the runner process's own `instance`: the
+    /// table keeps what the runner says it holds, and nothing else, in one
+    /// step. The connection becomes the one whose words count. A slot named
+    /// by its number **and** its generation is kept exactly as it is: its
+    /// grants, so a call in flight under them goes on, and its counters; the
+    /// runner's next `set` for it, unchanged, keeps them too. Every other slot
+    /// (not named, named with another generation, or set under another
+    /// `instance`: another runner process's, whatever slot and generation it
+    /// names) is removed and every call under it ends. The kept slots become
+    /// this connection's, so the one they were takes nothing at its end. The
+    /// list is whole and well formed, and `instance` an unsigned integer, or
+    /// refused before this is called (`register.rs`): a claim never leaves the
+    /// table with more than it had.
+    ///
+    /// **One runner process at a time.** Refused whole, [`ANOTHER_RUNNER`],
+    /// while another connection that has not ended holds a claim under
+    /// another `instance`: nothing changes, not the table, not whose words
+    /// count, and the holder's slots, grants and calls in flight are as they
+    /// were. (Every runner numbers its slots from the same base, so a second
+    /// runner's `set`s would register its grants under the uids the first's
+    /// guests run as.) Under the same `instance` the claim is taken as
+    /// always: a runner's new connection, before the gateway has seen its old
+    /// one end. The claim is remembered with this connection until the
+    /// connection's end ([`SlotTable::drop_conn`]), which is what lets the
+    /// next runner process's claim in.
+    ///
+    /// Returns how many slots were removed.
+    pub fn claim(&self, conn: u64, instance: u64, claimed: &[(u16, u64)]) -> Result<usize, &'static str> {
         let mut inner = self.inner.lock().unwrap();
-        let mut old = std::mem::take(&mut inner.slots);
-        inner.by_uid.clear();
+        if inner.claims.iter().any(|(&other, &under)| other != conn && under != instance) {
+            return Err(ANOTHER_RUNNER);
+        }
+        let claimed: HashSet<(u16, u64)> = claimed.iter().copied().collect();
+        let gone: Vec<u16> = inner.slots.iter().filter(|(slot, r)| r.instance != instance || !claimed.contains(&(**slot, r.generation))).map(|(slot, _)| *slot).collect();
+        for slot in &gone {
+            if let Some(rec) = inner.slots.remove(slot) {
+                inner.by_uid.remove(&rec.uid);
+                end_all_but(&rec.grants, &BTreeMap::new());
+            }
+        }
+        for rec in inner.slots.values_mut() {
+            rec.conn = conn;
+        }
         inner.active_conn = conn;
-        for raw in slots {
-            let Ok(raw) = serde_json::from_value::<RawSlot>(raw) else {
-                rejected += 1;
-                continue;
-            };
-            if !raw.principal.is_valid() || raw.uid == 0 || inner.slots.contains_key(&raw.slot) || inner.by_uid.contains_key(&raw.uid) {
-                rejected += 1;
-                continue;
-            }
-            let before = old.remove(&raw.slot);
-            let same = before.as_ref().is_some_and(|b| b.uid == raw.uid && *b.principal == raw.principal);
-            let mut grants = BTreeMap::new();
-            for (name, value) in &raw.grants {
-                match judge(menu, name, value, raw.principal.trusted) {
-                    Ok(grant) => {
-                        let kept = before.as_ref().filter(|_| same).and_then(|b| b.grants.get(name)).filter(|h| h.raw == *value && h.grant == grant);
-                        grants.insert(name.clone(), kept.cloned().unwrap_or_else(|| Held::new(grant, value.clone())));
-                    }
-                    Err(_) => rejected += 1,
-                }
-            }
-            let mut counters = BTreeMap::new();
-            if let Some(b) = before {
-                end_all_but(&b.grants, &grants);
-                if same {
-                    counters = b.counters;
-                }
-            }
-            inner.by_uid.insert(raw.uid, raw.slot);
-            inner.slots.insert(
-                raw.slot,
-                Record { conn, uid: raw.uid, generation: raw.generation, principal: Arc::new(raw.principal), grants, counters },
-            );
-        }
-        for gone in old.values() {
-            end_all_but(&gone.grants, &BTreeMap::new());
-        }
-        rejected
+        inner.active_instance = instance;
+        inner.claims.insert(conn, instance);
+        Ok(gone.len())
     }
 
     /// One slot, registered or changed. Refused whole, and loudly, if any
@@ -288,10 +316,11 @@ impl SlotTable {
                 counters = b.counters;
             }
         }
+        let instance = inner.active_instance;
         inner.by_uid.insert(raw.uid, raw.slot);
         inner.slots.insert(
             raw.slot,
-            Record { conn, uid: raw.uid, generation: raw.generation, principal: Arc::new(raw.principal), grants, counters },
+            Record { conn, instance, uid: raw.uid, generation: raw.generation, principal: Arc::new(raw.principal), grants, counters },
         );
         Ok(())
     }
@@ -322,9 +351,12 @@ impl SlotTable {
         Ok(inner.slots.get(&slot).map_or_else(|| json!({}), |rec| counters_json(&rec.counters)))
     }
 
-    /// A registration connection's end: what it owned is gone. How many.
+    /// A registration connection's end: what it owned is gone, and so is its
+    /// claim, which held the registration to its runner process: the next
+    /// runner process's claim is taken. How many slots went.
     pub fn drop_conn(&self, conn: u64) -> usize {
         let mut inner = self.inner.lock().unwrap();
+        inner.claims.remove(&conn);
         let gone: Vec<u16> = inner.slots.iter().filter(|(_, r)| r.conn == conn).map(|(s, _)| *s).collect();
         for slot in &gone {
             if let Some(rec) = inner.slots.remove(slot) {
@@ -432,6 +464,11 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
+    /// The runner process's `instance` in the tests with one registry: every connection of it,
+    /// the first and each one after a reconnect, claims under the same number. The test with
+    /// two processes names its own.
+    const ONE_RUNNER: u64 = 1;
+
     /// compat(HS-86): a runner not yet redeployed registers the principal with the old `agent` key.
     #[test]
     fn a_principal_under_the_old_agent_key_is_read_and_both_keys_are_refused() {
@@ -473,7 +510,7 @@ mod tests {
         let m = trust_menu();
         let day = |trusted: bool, grants: Value| {
             let t = SlotTable::new();
-            t.sync(1, vec![], &m);
+            t.claim(1, ONE_RUNNER, &[]).unwrap();
             let r = t.set(1, raw(trusted_slot(trusted, grants)), &m);
             r.map(|_| {
                 
@@ -496,16 +533,24 @@ mod tests {
         assert_eq!((l.per_minute, l.concurrent), (Some(10), 2));
     }
 
+    /// A claim judges nothing: the `set` the runner sends after it is judged as any set is,
+    /// trusted or not, and the held grant is judged again at the next registration.
     #[test]
-    fn a_trusted_sync_is_judged_the_same_way_and_a_change_of_trust_is_a_new_holder() {
+    fn a_set_after_a_claim_is_judged_the_same_way_and_a_change_of_trust_is_a_new_holder() {
         let m = trust_menu();
         let t = SlotTable::new();
         let grants = json!({"none.written": {"limits": {"per_day": 500}}});
-        assert_eq!(t.sync(1, vec![trusted_slot(false, grants.clone())], &m), 1, "over the default: left out");
-        assert_eq!(t.sync(2, vec![trusted_slot(true, grants.clone())], &m), 0);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        assert!(t.set(1, raw(trusted_slot(false, grants.clone())), &m).unwrap_err().contains("over_ceiling"), "over the default: refused whole");
+        assert!(t.set(1, raw(trusted_slot(true, grants.clone())), &m).is_ok());
+        assert_eq!(granted(&t, 920000, "none.written").unwrap().grant.limits.per_day, Some(500));
+        // A new connection claims the slot as it is, and the same line is taken again unchanged.
+        t.claim(2, ONE_RUNNER, &[(0, 1)]).unwrap();
+        t.set(2, raw(trusted_slot(true, grants.clone())), &m).unwrap();
         assert_eq!(granted(&t, 920000, "none.written").unwrap().grant.limits.per_day, Some(500));
         // Trust withdrawn at the next registration: the held grant is judged again, and refused.
         assert!(t.set(2, raw(trusted_slot(false, grants)), &m).is_err());
+        assert!(granted(&t, 920000, "none.written").is_some(), "and the refused set changed nothing");
     }
 
     #[test]
@@ -515,12 +560,14 @@ mod tests {
         assert_eq!(serde_json::to_value(&old).unwrap(), json!({"client": "a", "sandbox": "s", "session": "1"}), "no key for false");
         let new: Principal = serde_json::from_value(json!({"client": "a", "sandbox": "s", "session": "1", "trusted": true})).unwrap();
         assert_eq!(serde_json::to_value(&new).unwrap()["trusted"], true);
-        // A principal with another extra key is still refused: a set whole, a sync leaves the slot out.
+        // A principal with another extra key is still refused: a set whole, at the parse; after a
+        // claim, the one with no extra key stands.
         let odd = |v: Value| json!({"slot": 0, "uid": 920000, "principal": v, "grants": {}});
         assert!(serde_json::from_value::<RawSlot>(odd(json!({"client": "a", "sandbox": "s", "session": "1", "extra": 1}))).is_err());
         let t = SlotTable::new();
         let m = trust_menu();
-        assert_eq!(t.sync(1, vec![odd(json!({"client": "a", "sandbox": "s", "session": "1", "extra": 1})), odd(json!({"client": "a", "sandbox": "s", "session": "1"}))], &m), 1);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        t.set(1, raw(odd(json!({"client": "a", "sandbox": "s", "session": "1"}))), &m).unwrap();
         assert!(matches!(t.lookup(920000, "none.written"), Lookup::NotGranted(_)), "the one with no extra key stands");
     }
 
@@ -534,7 +581,7 @@ mod tests {
     #[test]
     fn a_uid_holds_its_own_slots_grants_and_no_others() {
         let (t, m) = (SlotTable::new(), menu());
-        assert_eq!(t.sync(1, vec![], &m), 0);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         t.set(1, raw(slot(1, 920001, "s-2", json!({"a.write": {}}))), &m).unwrap();
         assert!(granted(&t, 920000, "a.read").is_some());
@@ -554,7 +601,7 @@ mod tests {
     #[test]
     fn a_set_is_refused_whole_and_changes_nothing() {
         let (t, m) = (SlotTable::new(), menu());
-        t.sync(1, vec![], &m);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         let before = granted(&t, 920000, "a.read").unwrap();
         for bad in [
@@ -577,7 +624,7 @@ mod tests {
     #[test]
     fn a_change_ends_the_calls_it_touches_and_no_others() {
         let (t, m) = (SlotTable::new(), menu());
-        t.sync(1, vec![], &m);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {}}))), &m).unwrap();
         let read = granted(&t, 920000, "a.read").unwrap();
         let write = granted(&t, 920000, "a.write").unwrap();
@@ -608,7 +655,7 @@ mod tests {
     #[test]
     fn a_new_session_on_a_slot_is_a_new_holder() {
         let (t, m) = (SlotTable::new(), menu());
-        t.sync(1, vec![], &m);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         let p1 = raw(slot(0, 920000, "s-1", json!({}))).principal;
         t.count(920000, &p1, "a.read", None);
@@ -624,7 +671,7 @@ mod tests {
     #[test]
     fn counters_keep_to_the_session_and_come_back_on_clear() {
         let (t, m) = (SlotTable::new(), menu());
-        t.sync(1, vec![], &m);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         let p = raw(slot(0, 920000, "s-1", json!({}))).principal;
         t.count(920000, &p, "a.read", None);
@@ -647,10 +694,14 @@ mod tests {
         assert_eq!(t.clear(1, 0).unwrap(), json!({}), "a second clear is empty, not an error");
     }
 
+    /// What a `sync` did in one line is the runner's `claim` and then a `set` a slot: the slot
+    /// it names as it was stands with its counts, the one it leaves out ends, and what the menu
+    /// no longer allows is refused at that slot's `set` alone (whole, as any set), so one stale
+    /// guest does not take the others with it.
     #[test]
-    fn a_sync_keeps_what_passes_and_drops_what_does_not() {
+    fn a_claim_keeps_what_it_names_and_drops_what_it_does_not() {
         let (t, m) = (SlotTable::new(), menu());
-        t.sync(1, vec![], &m);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         t.set(1, raw(slot(1, 920001, "s-2", json!({"a.read": {}}))), &m).unwrap();
         let p0 = raw(slot(0, 920000, "s-1", json!({}))).principal;
@@ -658,42 +709,218 @@ mod tests {
         let kept = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();
         let dropped = granted(&t, 920001, "a.read").unwrap().cancel.subscribe();
 
-        // A new connection: slot 0 as it was; slot 1 gone; slot 2 with one
-        // grant the menu no longer allows and one it does; a slot that does
-        // not parse; and a second claim on slot 0's uid.
-        let rejected = t.sync(
-            2,
-            vec![
-                slot(0, 920000, "s-1", json!({"a.read": {}})),
-                slot(2, 920002, "s-3", json!({"a.read": {}, "a.write": {"limits": {"per_day": 11}}, "gone.cap": {}})),
-                json!({"slot": "x"}),
-                slot(3, 920000, "s-4", json!({})),
-            ],
-            &m,
-        );
-        assert_eq!(rejected, 4);
-        assert!(!*kept.borrow(), "an unchanged grant's calls go on across a sync");
-        assert!(*dropped.borrow(), "a slot the sync leaves out ends");
+        // A new connection of the same runner: slot 0 as it was; slot 1 gone. Then the runner's
+        // sets: slot 2 with one grant the menu no longer allows and one it does, which is refused
+        // whole and leaves nothing under slot 2; and a second claim on slot 0's uid, refused too.
+        assert_eq!(t.claim(2, ONE_RUNNER, &[(0, 1)]), Ok(1));
+        assert!(!*kept.borrow(), "an unchanged grant's calls go on across a claim");
+        assert!(*dropped.borrow(), "a slot the claim leaves out ends");
         assert!(matches!(t.lookup(920001, "a.read"), Lookup::Nobody));
-        assert!(granted(&t, 920002, "a.read").is_some());
-        assert!(granted(&t, 920002, "a.write").is_none(), "over its ceiling: left out, not clamped");
-        assert_eq!(t.len(), 2);
+        let refused = t.set(2, raw(slot(2, 920002, "s-3", json!({"a.read": {}, "a.write": {"limits": {"per_day": 11}}, "gone.cap": {}}))), &m).unwrap_err();
+        assert!(refused.starts_with("grant "), "over its ceiling: refused, not clamped: {refused}");
+        assert!(matches!(t.lookup(920002, "a.read"), Lookup::Nobody), "a set is whole: nothing of the refused one is held");
+        assert!(t.set(2, raw(slot(3, 920000, "s-4", json!({}))), &m).is_err(), "a second claim on slot 0's uid");
+        assert_eq!(t.len(), 1);
+        assert!(granted(&t, 920000, "a.read").is_some(), "and the others' refusals changed nothing");
         assert_eq!(t.clear(2, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}}}), "and its counts came across");
+    }
+
+    /// A claim keeps a named slot with the same `Held` records and its counters (a call in
+    /// flight under it does not end), removes an unnamed slot and ends its calls, removes a slot
+    /// named with another generation, and moves ownership: after it, the old connection's
+    /// `drop_conn` removes nothing and the new one's removes the kept slots. The runner is one
+    /// process throughout, reconnecting: every connection claims under its one `instance`.
+    #[test]
+    fn a_claim_keeps_a_slot_as_it_is_drops_the_others_and_moves_ownership() {
+        let (t, m) = (SlotTable::new(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        for (s, uid) in [(0, 920000), (1, 920001), (2, 920002), (3, 920003)] {
+            t.set(1, raw(slot(s, uid, "s-1", json!({"a.read": {}}))), &m).unwrap();
+        }
+        let p0 = raw(slot(0, 920000, "s-1", json!({}))).principal;
+        t.count(920000, &p0, "a.read", None);
+        t.count(920000, &p0, "a.read", Some("rate_limit"));
+        let held: Vec<Arc<Held>> = (920000..920004).map(|uid| granted(&t, uid, "a.read").unwrap()).collect();
+        let fires: Vec<_> = held.iter().map(|h| h.cancel.subscribe()).collect();
+
+        // Connection 2 claims slot 0 and slot 3 as they are (generation 1), slot 1 with another
+        // generation, and slot 2 not at all.
+        assert_eq!(t.claim(2, ONE_RUNNER, &[(3, 1), (1, 2), (0, 1)]), Ok(2));
+        assert!(Arc::ptr_eq(&held[0], &granted(&t, 920000, "a.read").unwrap()), "the same Held");
+        assert!(Arc::ptr_eq(&held[3], &granted(&t, 920003, "a.read").unwrap()), "the same Held");
+        assert!(!*fires[0].borrow() && !*fires[3].borrow(), "a call in flight under a kept slot goes on");
+        assert!(*fires[1].borrow() && *fires[2].borrow(), "the others' calls end");
+        assert!(matches!(t.lookup(920001, "a.read"), Lookup::Nobody));
+        assert!(matches!(t.lookup(920002, "a.read"), Lookup::Nobody));
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            t.counts(2, 0).unwrap(),
+            json!({"a.read": {"granted": 1, "refused": {"rate_limit": 1}}}),
+            "the kept slot's counters came across"
+        );
+        assert_eq!(t.counts(1, 0).unwrap_err(), "stale connection", "and the old connection's words count no more");
+
+        // Ownership moved: connection 1's end takes nothing; connection 2's takes both, and ends them.
+        assert_eq!(t.drop_conn(1), 0);
+        assert!(granted(&t, 920000, "a.read").is_some() && granted(&t, 920003, "a.read").is_some());
+        assert!(!*fires[0].borrow() && !*fires[3].borrow());
+        assert_eq!(t.drop_conn(2), 2);
+        assert!(*fires[0].borrow() && *fires[3].borrow());
+        assert!(t.is_empty());
+        assert!(matches!(t.lookup(920000, "a.read"), Lookup::Nobody));
+
+        // An empty list is valid, and clears the table.
+        t.claim(3, ONE_RUNNER, &[]).unwrap();
+        t.set(3, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
+        assert_eq!(t.claim(4, ONE_RUNNER, &[]), Ok(1));
+        assert!(t.is_empty());
+        assert!(matches!(t.lookup(920000, "a.read"), Lookup::Nobody));
+    }
+
+    /// One runner process at a time ([`ANOTHER_RUNNER`]). The gateway knows a caller by its
+    /// uid, and every runner numbers its slots from the same base: with two live runners on one
+    /// gateway, B's `set` would register B's grants under the uid A's guest runs as, and A's
+    /// sandbox would be served them. So while A's connection stands with its claim, B's claim
+    /// (another `instance`) is refused whole: A's record is the same object, A's call in flight
+    /// goes on, A's `set` is still taken, and B has no say, its `set` and `clear` a stale
+    /// connection's. An empty list is refused too: it would clear A's table. B's claim is taken
+    /// once A's connection has ended, which took A's slot with it; then, and only then, does
+    /// B's `set` under the uid A had registered serve B's grants.
+    #[test]
+    fn a_claim_is_refused_while_another_runner_process_holds_the_registration() {
+        let (t, m) = (SlotTable::new(), menu());
+        const A: u64 = 3;
+        const B: u64 = 4;
+        let of = |client: &str, session: &str, grants: Value| {
+            json!({"slot": 0, "uid": 920000, "generation": 1, "principal": {"client": client, "sandbox": format!("sw-{client}-0"), "session": session}, "grants": grants})
+        };
+        // Runner A: connection 1, the slot as it set it, a call in flight under it.
+        assert_eq!(t.claim(1, A, &[]), Ok(0));
+        t.set(1, raw(of("agent-a", "s-a", json!({"a.read": {}}))), &m).unwrap();
+        let a_read = granted(&t, 920000, "a.read").unwrap();
+        let a_call = a_read.cancel.subscribe();
+
+        // Runner B: connection 2, the same slot and generation under its own instance, while A's
+        // connection is open. Refused whole, in the decided words, and nothing changes.
+        assert_eq!(t.claim(2, B, &[(0, 1)]), Err(ANOTHER_RUNNER));
+        assert!(Arc::ptr_eq(&a_read, &granted(&t, 920000, "a.read").unwrap()), "A's record as it was");
+        assert!(!*a_call.borrow(), "A's call in flight goes on");
+        assert_eq!((t.len(), t.generation(0)), (1, Some(1)));
+        assert_eq!(t.claim(2, B, &[]), Err(ANOTHER_RUNNER), "an empty list too: it would clear A's table");
+        assert!(Arc::ptr_eq(&a_read, &granted(&t, 920000, "a.read").unwrap()) && t.len() == 1, "and it changed nothing either");
+        // B has no say: its words are a stale connection's, and its set registers nothing.
+        assert_eq!(t.set(2, raw(of("agent-b", "s-b", json!({"a.write": {}}))), &m).unwrap_err(), "stale connection");
+        assert_eq!(t.clear(2, 0).unwrap_err(), "stale connection");
+        assert_eq!(t.counts(2, 0).unwrap_err(), "stale connection");
+        assert!(granted(&t, 920000, "a.read").is_some() && granted(&t, 920000, "a.write").is_none());
+        // A still holds the registration: its set and clear are taken.
+        t.set(1, raw(of("agent-a", "s-a", json!({"a.read": {}, "a.write": {}}))), &m).unwrap();
+        assert!(granted(&t, 920000, "a.write").is_some());
+
+        // A's connection ends: its slot and its call go with it, and with its claim gone B's is taken.
+        assert_eq!(t.drop_conn(1), 1);
+        assert!(*a_call.borrow());
+        assert!(t.is_empty());
+        assert_eq!(t.claim(2, B, &[(0, 1)]), Ok(0));
+        // B's set, under the uid A had registered, serves B's grants from here on, and never A's.
+        t.set(2, raw(of("agent-b", "s-b", json!({"a.write": {"limits": {"per_day": 1}}}))), &m).unwrap();
+        assert!(matches!(t.lookup(920000, "a.read"), Lookup::NotGranted(p) if p.client == "agent-b"), "A's read grant is not B's");
+        assert_eq!(granted(&t, 920000, "a.write").unwrap().grant.limits.per_day, Some(1), "B's own grant, as B asked it");
+    }
+
+    /// A record's `instance` is still what a claim judges a slot by: a connection that claims
+    /// again under another `instance` than before (no runner does: a process picks its number
+    /// once) keeps nothing it set under the first, and the call in flight under it ends.
+    #[test]
+    fn a_claim_under_another_instance_keeps_no_slot_set_under_the_first() {
+        let (t, m) = (SlotTable::new(), menu());
+        assert_eq!(t.claim(1, 5, &[]), Ok(0));
+        t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
+        let call = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();
+        assert_eq!(t.claim(1, 6, &[(0, 1)]), Ok(1));
+        assert!(*call.borrow());
+        assert!(t.is_empty());
+    }
+
+    /// The reconnect case, and what each end forgets. A runner's new connection claims under the
+    /// same `instance` while its old one is still open: taken as always, the kept slot becomes
+    /// the new connection's, and the old connection's end takes nothing of it. That end forgets
+    /// the old connection's claim alone: the new one's stands, so another runner process is
+    /// still refused until the new connection's end too. A refused claim is not remembered: the
+    /// connection refused has no claim standing once the holder has gone, and holds nothing
+    /// against the one that comes after it.
+    #[test]
+    fn the_same_instance_on_a_second_connection_is_taken_and_each_end_forgets_its_own_claim() {
+        let (t, m) = (SlotTable::new(), menu());
+        const OTHER: u64 = ONE_RUNNER + 1;
+        assert_eq!(t.claim(1, ONE_RUNNER, &[]), Ok(0));
+        t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
+        let read = granted(&t, 920000, "a.read").unwrap();
+        let call = read.cancel.subscribe();
+        // The reconnect: connection 2, the same instance, the first still open.
+        assert_eq!(t.claim(2, ONE_RUNNER, &[(0, 1)]), Ok(0));
+        assert!(Arc::ptr_eq(&read, &granted(&t, 920000, "a.read").unwrap()) && !*call.borrow());
+        // Another runner process is refused for as long as either stands, and has no say.
+        assert_eq!(t.claim(3, OTHER, &[]), Err(ANOTHER_RUNNER));
+        assert_eq!(t.claim(3, OTHER, &[(0, 1)]), Err(ANOTHER_RUNNER));
+        assert_eq!(t.set(3, raw(slot(1, 920001, "s-2", json!({}))), &m).unwrap_err(), "stale connection");
+        // The old connection's end: nothing of the second's, and not the second's claim.
+        assert_eq!(t.drop_conn(1), 0);
+        assert!(Arc::ptr_eq(&read, &granted(&t, 920000, "a.read").unwrap()) && !*call.borrow());
+        assert_eq!(t.claim(3, OTHER, &[]), Err(ANOTHER_RUNNER), "connection 2 stands");
+        // The second's end: its slot and its call, and the registration with it. The connection
+        // refused before has no claim standing: the next runner's is taken, and holds it.
+        assert_eq!(t.drop_conn(2), 1);
+        assert!(*call.borrow());
+        assert_eq!(t.claim(3, OTHER, &[]), Ok(0));
+        t.set(3, raw(slot(1, 920001, "s-2", json!({"a.write": {}}))), &m).unwrap();
+        assert!(granted(&t, 920001, "a.write").is_some());
+        assert_eq!(t.claim(2, ONE_RUNNER, &[]), Err(ANOTHER_RUNNER), "connection 3 holds it now");
+    }
+
+    /// A `set` after a `claim` on an unchanged slot keeps its `Held` and its counters; on a
+    /// changed grant it ends that grant's calls only.
+    #[test]
+    fn a_set_after_a_claim_keeps_an_unchanged_slot_and_ends_only_what_changed() {
+        let (t, m) = (SlotTable::new(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {}}))), &m).unwrap();
+        let p = raw(slot(0, 920000, "s-1", json!({}))).principal;
+        t.count(920000, &p, "a.read", None);
+        let read = granted(&t, 920000, "a.read").unwrap();
+        let write = granted(&t, 920000, "a.write").unwrap();
+        let (r, w) = (read.cancel.subscribe(), write.cancel.subscribe());
+
+        // The runner reconnects: connection 2 claims slot 0 as it is, then sets the same line again.
+        t.claim(2, ONE_RUNNER, &[(0, 1)]).unwrap();
+        t.set(2, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {}}))), &m).unwrap();
+        assert!(Arc::ptr_eq(&read, &granted(&t, 920000, "a.read").unwrap()));
+        assert!(Arc::ptr_eq(&write, &granted(&t, 920000, "a.write").unwrap()));
+        assert!(!*r.borrow() && !*w.borrow());
+        assert_eq!(t.counts(2, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}}}), "the counters came across");
+
+        // One narrowed: its calls end, the other's go on, and the counts stay.
+        t.set(2, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {"limits": {"per_day": 1}}}))), &m).unwrap();
+        assert!(!*r.borrow() && *w.borrow());
+        assert!(Arc::ptr_eq(&read, &granted(&t, 920000, "a.read").unwrap()));
+        assert_eq!(granted(&t, 920000, "a.write").unwrap().grant.limits.per_day, Some(1));
+        assert_eq!(t.counts(2, 0).unwrap()["a.read"]["granted"], 1);
     }
 
     #[test]
     fn a_connection_owns_what_it_wrote() {
         let (t, m) = (SlotTable::new(), menu());
-        t.sync(1, vec![], &m);
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
-        // The runner reconnects: connection 2 syncs the same slot.
-        t.sync(2, vec![slot(0, 920000, "s-1", json!({"a.read": {}}))], &m);
+        // The runner reconnects: connection 2 claims the same slot.
+        t.claim(2, ONE_RUNNER, &[(0, 1)]).unwrap();
+        t.set(2, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         // Connection 1 is stale: its words are refused, and its end takes nothing.
         assert_eq!(t.set(1, raw(slot(1, 920001, "s-2", json!({}))), &m).unwrap_err(), "stale connection");
         assert_eq!(t.clear(1, 0).unwrap_err(), "stale connection");
         assert_eq!(t.drop_conn(1), 0);
         assert!(granted(&t, 920000, "a.read").is_some());
-        // A connection that never synced has no say either.
+        // A connection that never claimed has no say either.
         assert_eq!(t.set(3, raw(slot(1, 920001, "s-2", json!({}))), &m).unwrap_err(), "stale connection");
         // Connection 2's end is the runner's end: everything goes, and ends.
         let live = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();

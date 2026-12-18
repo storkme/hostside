@@ -1,0 +1,38 @@
+use std::{os::unix::ffi::OsStrExt, path::Path};
+
+/// Print only ASCII 0x20 through 0x7e literally except backslash, escaping backslash, newline, carriage return and tab by name, other ASCII as \xNN and all non-ASCII as \u{HEX}.
+pub fn escape_display(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if !c.is_ascii() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+pub fn escaped_path(path: &Path) -> String {
+    let mut bytes = path.as_os_str().as_bytes();
+    let mut out = String::new();
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => { out.push_str(&escape_display(valid)); break; }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                out.push_str(&escape_display(std::str::from_utf8(&bytes[..valid]).unwrap()));
+                let invalid = error.error_len().unwrap_or(bytes.len() - valid);
+                for byte in &bytes[valid..valid + invalid] {
+                    out.push_str(&format!("\\x{byte:02X}"));
+                }
+                bytes = &bytes[valid + invalid..];
+            }
+        }
+    }
+    out
+}
+

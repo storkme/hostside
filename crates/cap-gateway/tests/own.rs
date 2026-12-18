@@ -570,7 +570,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     let mut too_many = held.clone();
     many(&mut too_many);
     let mut bad_kind = held.clone();
-    bad_kind["upstreams"]["engine"]["kind"] = json!("github_app");
+    bad_kind["upstreams"]["engine"]["kind"] = json!("unix");
     let mut no_prefix = held.clone();
     no_prefix["capabilities"] = json!({ "search.query": held["capabilities"]["own.search.query"].clone() });
     let mut nowhere = held.clone();

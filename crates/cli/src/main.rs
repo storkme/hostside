@@ -1301,11 +1301,11 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     };
     let env_dir = top.join(".hostside").join("env");
     if !env_dir.join("recipe.toml").is_file() {
-        eprintln!("hostside: no .hostside/env/recipe.toml in {}; docs/recipes.md says how to write one", top.display());
+        eprintln!("hostside: no .hostside/env/recipe.toml in {}; docs/recipes.md says how to write one", own::escaped_path(&top));
         return Ok(2);
     }
     let own_path = top.join(".hostside/capabilities.toml");
-    let prepared = if own_path.try_exists().map_err(|e| Error::other(format!("{}: {e}", own_path.display())))? {
+    let prepared = if own_path.try_exists().map_err(|e| Error::other(format!("{}: {e}", own::escaped_path(&own_path))))? {
         Some(own::Own::load(&own_path, trust, allow_open_key_file).map_err(Error::other)?)
     } else {
         if trust.is_some() || allow_open_key_file {
@@ -1322,7 +1322,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
             if recipe::is_environment_name(&dir) {
                 dir
             } else {
-                eprintln!("hostside: the checkout's directory name {dir:?} is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = \"...\" to .hostside/env/recipe.toml");
+                eprintln!("hostside: the checkout's directory name \"{}\" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = \"...\" to .hostside/env/recipe.toml", top.file_name().map(|n| own::escaped_path(std::path::Path::new(n))).unwrap_or_default());
                 return Ok(2);
             }
         }

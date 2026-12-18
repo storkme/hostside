@@ -1,4 +1,4 @@
-//! `git-remote-cap`: pure-std Git remote helper for `cap::github/<owner>/<repo>`.
+//! `git-remote-cap`: pure-std Git remote helper for `cap::github/<owner>/<repo>` and `cap::own.<stem>/<owner>/<repo>`.
 //!
 //! Reads `HOSTSIDE_CAP_SOCK` (default `/run/hostside/cap.sock`), validates the remote URL,
 //! and speaks the Git remote-helper protocol (`capabilities`, `option`, `list`,
@@ -11,6 +11,9 @@
 //!   then `POST /call/git.fetch/<owner>/<repo>/git-upload-pack`;
 //! * push: `GET /call/git.push/<owner>/<repo>/info/refs?service=git-receive-pack`
 //!   then `POST /call/git.push/<owner>/<repo>/git-receive-pack`.
+//!
+//! An `own.<stem>` remote uses `own.<stem>.fetch` and `own.<stem>.push`
+//! in the same routes, with no fallback to the menu names.
 //!
 //! A push's pack is thin (deltas against objects the server has) unless the server's
 //! receive-pack advertisement carries `no-thin`: gitprotocol-capabilities(5), section
@@ -135,38 +138,43 @@ fn run() -> Result<(), String> {
 /// without its `.git`.
 #[derive(Debug, PartialEq, Eq)]
 struct Remote {
+    stem: Option<String>,
     owner: String,
     repo: String,
 }
 
 impl Remote {
-    /// The `git.fetch` capability's route for this repository.
-    fn fetch_base(&self) -> String {
-        format!("/call/git.fetch/{}/{}", self.owner, self.repo)
+    fn base(&self, operation: &str) -> Result<String, String> {
+        let capability = self.stem.as_ref().map_or_else(|| format!("git.{operation}"), |s| format!("{s}.{operation}"));
+        if capability.len() > 64 {
+            return Err(format!("{operation} capability name exceeds 64 bytes"));
+        }
+        Ok(format!("/call/{capability}/{}/{}", self.owner, self.repo))
     }
-
-    /// The `git.push` capability's route for this repository.
-    fn push_base(&self) -> String {
-        format!("/call/git.push/{}/{}", self.owner, self.repo)
-    }
+    fn fetch_base(&self) -> Result<String, String> { self.base("fetch") }
+    fn push_base(&self) -> Result<String, String> { self.base("push") }
 }
 
 /// Validates `github/<owner>/<repo>` (with optional `cap::` prefix). At most
 /// one trailing `.git` is stripped from `<repo>`, so `repo` and `repo.git`
 /// name the same thing and the gateway is always sent the stripped form.
 fn parse_github_url(raw: &str) -> Result<Remote, String> {
+    const INVALID: &str = "invalid url: expected cap::github/<owner>/<repo> or cap::own.<stem>/<owner>/<repo>";
     let stripped = raw.strip_prefix("cap::").unwrap_or(raw);
     let mut parts = stripped.split('/');
     let host = parts.next().unwrap_or("");
-    let owner = parts.next().ok_or_else(|| format!("invalid url: {raw:?}"))?;
-    let repo = parts.next().ok_or_else(|| format!("invalid url: {raw:?}"))?;
-    if parts.next().is_some() || host != "github" {
-        return Err(format!("invalid url (expected github/<owner>/<repo>): {raw:?}"));
+    let owner = parts.next().ok_or(INVALID)?;
+    let repo = parts.next().ok_or(INVALID)?;
+    let own = host.strip_prefix("own.").is_some_and(|suffix| !suffix.is_empty())
+        && host.len() + ".push".len() <= 64
+        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    if parts.next().is_some() || (host != "github" && !own) {
+        return Err(INVALID.into());
     }
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    validate_segment(owner, "owner")?;
-    validate_segment(repo, "repo")?;
-    Ok(Remote { owner: owner.to_string(), repo: repo.to_string() })
+    validate_segment(owner, "owner").map_err(|_| INVALID)?;
+    validate_segment(repo, "repo").map_err(|_| INVALID)?;
+    Ok(Remote { stem: own.then(|| host.to_string()), owner: owner.to_string(), repo: repo.to_string() })
 }
 
 /// `[A-Za-z0-9._-]{1,128}`, and neither `.` nor `..`: what the gateway takes.
@@ -426,7 +434,7 @@ struct UploadAdvert {
 }
 
 fn list_for_fetch(sock_path: &Path, remote: &Remote) -> Result<UploadAdvert, String> {
-    let target = format!("{}/info/refs?service=git-upload-pack", remote.fetch_base());
+    let target = format!("{}/info/refs?service=git-upload-pack", remote.fetch_base()?);
     let resp = http_open(sock_path, "GET", &target, &[], None)?;
     if resp.status != 200 {
         return Err(http_failure("git.fetch info/refs", resp));
@@ -597,7 +605,7 @@ fn receive_pack_caps(body: &[u8]) -> Vec<String> {
 }
 
 fn list_for_push(sock_path: &Path, remote: &Remote) -> Result<PushAdvert, String> {
-    let target = format!("{}/info/refs?service=git-receive-pack", remote.push_base());
+    let target = format!("{}/info/refs?service=git-receive-pack", remote.push_base()?);
     let mut resp = http_open(sock_path, "GET", &target, &[], None)?;
     if resp.status != 200 {
         return Err(http_failure("git.push info/refs", resp));
@@ -669,7 +677,7 @@ fn fetch_batch(
     let haves = local_haves(&session.fetched, MAX_HAVES)?;
     let body = build_upload_request(wants, &want_caps, &local_shallow, session.depth, &haves, FETCH_REQUEST_MAX)?;
 
-    let target = format!("{}/git-upload-pack", remote.fetch_base());
+    let target = format!("{}/git-upload-pack", remote.fetch_base()?);
     let headers = [
         ("Content-Type", "application/x-git-upload-pack-request"),
         ("Accept", "application/x-git-upload-pack-result"),
@@ -1335,7 +1343,7 @@ fn push_batch(
         ));
     }
 
-    let target = format!("{}/git-receive-pack", remote.push_base());
+    let target = format!("{}/git-receive-pack", remote.push_base()?);
     let headers = [
         ("Content-Type", "application/x-git-receive-pack-request"),
         ("Accept", "application/x-git-receive-pack-result"),
@@ -2124,7 +2132,7 @@ mod tests {
     const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     fn remote(owner: &str, repo: &str) -> Remote {
-        Remote { owner: owner.into(), repo: repo.into() }
+        Remote { stem: None, owner: owner.into(), repo: repo.into() }
     }
 
     fn pkts(lines: &[&[u8]]) -> Vec<u8> {
@@ -2166,8 +2174,8 @@ mod tests {
         assert_eq!(parse_github_url(&format!("github/octo/{long}.git")).unwrap(), remote("octo", &long));
 
         let r = remote("octo", "repo");
-        assert_eq!(r.fetch_base(), "/call/git.fetch/octo/repo");
-        assert_eq!(r.push_base(), "/call/git.push/octo/repo");
+        assert_eq!(r.fetch_base().unwrap(), "/call/git.fetch/octo/repo");
+        assert_eq!(r.push_base().unwrap(), "/call/git.push/octo/repo");
 
         let too_long = format!("github/octo/{}", "r".repeat(129));
         let owner_too_long = format!("github/{}/repo", "o".repeat(129));
@@ -2202,6 +2210,28 @@ mod tests {
         ] {
             assert!(parse_github_url(bad).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn own_remote_routes_and_invalid_forms() {
+        let r = parse_github_url("cap::own.repo/example-org/app.git").unwrap();
+        assert_eq!(r.stem.as_deref(), Some("own.repo"));
+        assert_eq!(r.fetch_base().unwrap(), "/call/own.repo.fetch/example-org/app");
+        assert_eq!(r.push_base().unwrap(), "/call/own.repo.push/example-org/app");
+        for url in ["cap::repo/o/r", "cap::own.X/o/r", "cap::own./o/r", "cap::own.x/o"] {
+            assert_eq!(parse_github_url(url).unwrap_err(), "invalid url: expected cap::github/<owner>/<repo> or cap::own.<stem>/<owner>/<repo>");
+        }
+        let valid = format!("own.{}/o/r", "x".repeat(54));
+        assert!(parse_github_url(&valid).is_ok());
+        let push_only = parse_github_url(&format!("own.{}/o/r", "x".repeat(55))).unwrap();
+        assert_eq!(push_only.push_base().unwrap().split('/').nth(2).unwrap().len(), 64);
+        assert_eq!(push_only.fetch_base().unwrap_err(), "fetch capability name exceeds 64 bytes");
+        assert_eq!(list_for_fetch(Path::new("/no-such-socket"), &push_only).unwrap_err(), "fetch capability name exceeds 64 bytes");
+        assert_ne!(list_for_push(Path::new("/no-such-socket"), &push_only).err().unwrap(), "fetch capability name exceeds 64 bytes");
+        assert!(parse_github_url(&format!("own.{}/o/r", "x".repeat(56))).is_err());
+        let github = parse_github_url("cap::github/o/r").unwrap();
+        assert_eq!(github.fetch_base().unwrap(), "/call/git.fetch/o/r");
+        assert_eq!(github.push_base().unwrap(), "/call/git.push/o/r");
     }
 
     #[test]

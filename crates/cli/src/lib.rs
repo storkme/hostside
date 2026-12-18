@@ -11,6 +11,7 @@ pub mod build_stamp;
 /// The line a call that may be waiting for room prints on stderr after 2 s (with `hostside: `).
 pub const WAITING_FOR_ROOM: &str = "this call may be waiting for room; hostside status shows it";
 
+pub mod display;
 pub mod api;
 pub mod cp;
 pub mod ndjson;

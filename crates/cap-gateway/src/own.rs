@@ -1,5 +1,5 @@
-//! A trusted client's own capabilities (proposal 0013, stage 1: the gateway's
-//! part). `http` upstreams and `http_route` or `http_api` capabilities that come with a
+//! A trusted client's own capabilities (proposal 0013): HTTP and GitHub App
+//! upstreams, HTTP and Git capabilities that come with a
 //! sandbox's registration, as the `own` part of its `set` on `register.sock`
 //! (`crate::register`), each call made with a key of the client's own, and
 //! resolved in **that sandbox's slot alone** (`H-57`).
@@ -37,7 +37,8 @@ use hyper::header::HeaderValue;
 use serde_json::Value;
 
 use crate::config::{self, Capability, Upstream};
-use crate::net::{Credential, HttpUp, Net};
+use crate::net::{AppUp, Credential, HttpUp, Net};
+use crate::github::AppKey;
 use crate::outbound::{Base, Own, Resolver, Target};
 use crate::scope;
 use crate::table::Held;
@@ -73,15 +74,18 @@ pub const UNTRUSTED: &str = "untrusted";
 pub const WORDS: [&str; 13] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, PER_DAY, PREFIX_WORD, TOO_MANY, UNTRUSTED, UPSTREAM];
 
 /// The keys an own upstream's definition, its `auth`, an own capability's and
-/// its `ceiling` may hold. Every other key is [`NOT_ALLOWED`]: `allow_private`
-/// and `ca_file` (`H-60`), which are the operator's alone; the GitHub keys,
-/// which belong to a App's upstream; and `per_day` ([`PER_DAY`]), which no own
-/// capability has.
+/// its `ceiling` may hold. Other keys are [`NOT_ALLOWED`], including
+/// `allow_private`, `ca_file` and host file paths. `per_day` has its own
+/// refusal word ([`PER_DAY`]); no own capability has a daily limit.
 const UPSTREAM_KEYS: [&str; 4] = ["kind", "base", "auth", "timeout_secs"];
+const APP_KEYS: [&str; 6] = ["kind", "app_id", "installations", "api_base", "git_base", "timeout_secs"];
+const APP_KEY_MAX: usize = 8192;
 const AUTH_KEYS: [&str; 2] = ["kind", "header"];
 const CAPABILITY_KEYS: [&str; 12] = ["kind", "description", "upstream", "methods", "path_template", "allow_headers", "allow_query_keys", "ceiling", "body_keys", "no_mentions", "body_values", "body_require"];
 const API_KEYS: [&str; 9] = ["kind", "description", "upstream", "methods", "allow_prefixes", "allow_query", "allow_query_keys", "allow_headers", "ceiling"];
-const CEILING_KEYS: [&str; 5] = ["per_minute", "concurrent", "body_max_bytes", "response_max_bytes", "max_secs"];
+const FETCH_KEYS: [&str; 6] = ["kind", "description", "upstream", "permissions", "repos", "ceiling"];
+const PUSH_KEYS: [&str; 12] = ["kind", "description", "upstream", "permissions", "repos", "branch_prefix", "allow_tags", "tag_prefix", "allow_delete", "allow_update_existing", "protected_refs", "ceiling"];
+const CEILING_KEYS: [&str; 6] = ["per_minute", "concurrent", "body_max_bytes", "pack_max_bytes", "response_max_bytes", "max_secs"];
 
 /// Why a part was refused: `own: <where>: <word>`, as the runner's `set` is
 /// answered. Nothing of the definition is in it.
@@ -195,9 +199,9 @@ impl fmt::Debug for OwnUpstreams {
     }
 }
 
-/// The net of one slot's own set: its `http` upstreams alone ([`Net`]), each
-/// carrying a base, a host, its credential's header name and the client's
-/// key. Behind a `Debug` that says nothing of them. It derefs to the net where
+/// The net of one slot's own set: its upstreams alone ([`Net`]), each
+/// carrying its targets and credentials, including App keys and its own
+/// token cache. Behind a `Debug` that says nothing of them. It derefs to the net where
 /// the shared call path takes it, at the point of use; what a net holds of the
 /// menu's types prints nothing of a base or a host either (a `Target`'s
 /// `Debug` says its two switches alone, and nothing else in a net implements
@@ -250,14 +254,30 @@ impl OwnAuth {
     }
 }
 
-/// One own upstream, judged: ready to be connected to, and as the menu's
-/// shape of it, which its capabilities are checked against.
+/// One own upstream, judged: an HTTP menu shape or a path-free App record.
 struct JudgedUpstream {
-    target: Target,
+    target: Option<Target>,
     timeout: Duration,
     auth: Option<OwnAuth>,
-    menu: Upstream,
+    menu: Option<Upstream>,
+    app: Option<OwnApp>,
 }
+
+/// An own App has no file path or per-upstream address-rule switch.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnApp {
+    app_id: u64,
+    installations: BTreeMap<String, u64>,
+    #[serde(default = "config::github_api")]
+    api_base: String,
+    #[serde(default = "config::github_git")]
+    git_base: String,
+    #[serde(default = "own_timeout")]
+    timeout_secs: u64,
+}
+
+fn own_timeout() -> u64 { 60 }
 
 /// One slot's own set, as it stands: what was built of its part. Its calls go
 /// by its own [`Net`], with the key sent for each upstream; nothing of the
@@ -265,8 +285,8 @@ struct JudgedUpstream {
 /// holds in the menu's types is behind wrappers whose `Debug` say nothing
 /// (`H-60`): [`OwnCapability`], [`OwnUpstreams`] and [`OwnNet`].
 pub struct OwnSet {
-    /// The part's upstreams in the menu's shape: what `plan::plan` is given
-    /// beside the net (an `http_route` reads its upstream from the net alone).
+    /// HTTP upstreams in the menu's shape. The planner reads HTTP and App
+    /// destinations from this set's net; own capabilities never name a socket.
     pub(crate) upstreams: OwnUpstreams,
     /// The net its calls go by.
     pub(crate) net: OwnNet,
@@ -370,21 +390,28 @@ pub fn judge(part: &Value, setting: &Setting) -> Result<Arc<OwnSet>, Refused> {
     }
     // The part is a closed set: a capability's upstream is one of the part's,
     // so the menu it is checked against is the part's upstreams alone.
-    let menu: BTreeMap<String, Upstream> = ups.iter().map(|(name, up)| (name.clone(), up.menu.clone())).collect();
+    let menu: BTreeMap<String, Upstream> = ups.iter().filter_map(|(name, up)| up.menu.as_ref().map(|u| (name.clone(), u.clone()))).collect();
     let mut caps = BTreeMap::new();
     for (name, def) in capabilities {
-        caps.insert(name.clone(), judge_capability(name, def, &menu, &ups)?);
+        caps.insert(name.clone(), judge_capability(name, def, &ups)?);
     }
     // Keys: one for each upstream that sends one, and for no other. A key for an upstream the part
     // does not name is `no_upstream`; one for an upstream that has no `auth` is `key`, as no key
     // is sent for it and none belongs: it is not dropped, the part is refused.
     let mut creds: BTreeMap<String, Credential> = BTreeMap::new();
+    let mut app_keys: BTreeMap<String, AppKey> = BTreeMap::new();
     for (name, key) in keys {
         let plain = config::valid_plain_name(name);
         if !plain {
             return Err(Refused::of("key", "", false, BAD_DEFINITION));
         }
         let Some(up) = ups.get(name) else { return Err(Refused::of("key", name, true, NO_UPSTREAM)) };
+        if up.app.is_some() {
+            let pem = key.as_str().filter(|k| (1..=APP_KEY_MAX).contains(&k.len())).ok_or_else(|| Refused::of("key", name, true, KEY))?;
+            let parsed = AppKey::from_pem(pem.as_bytes()).map_err(|_| Refused::of("key", name, true, KEY))?;
+            app_keys.insert(name.clone(), parsed);
+            continue;
+        }
         let Some(auth) = &up.auth else { return Err(Refused::of("key", name, true, KEY)) };
         let Some(key) = key.as_str().filter(|k| (1..=KEY_MAX).contains(&k.len()) && HeaderValue::from_str(k).is_ok()) else {
             return Err(Refused::of("key", name, true, KEY));
@@ -392,17 +419,30 @@ pub fn judge(part: &Value, setting: &Setting) -> Result<Arc<OwnSet>, Refused> {
         creds.insert(name.clone(), auth.credential(key).map_err(|_| Refused::of("key", name, true, KEY))?);
     }
     for (name, up) in &ups {
-        if up.auth.is_some() && !creds.contains_key(name) {
+        if (up.auth.is_some() && !creds.contains_key(name)) || (up.app.is_some() && !app_keys.contains_key(name)) {
             return Err(Refused::of("upstream", name, true, NO_KEY));
         }
     }
 
     // Built: the net of the part's upstreams alone, on the host's own address list.
     let mut http = BTreeMap::new();
-    for (name, JudgedUpstream { target, timeout, auth: _, menu: _ }) in ups {
-        http.insert(name.clone(), Arc::new(HttpUp::own(&name, target, timeout, creds.remove(&name))));
+    let mut apps = BTreeMap::new();
+    for (name, JudgedUpstream { target, timeout, auth: _, menu: _, app }) in ups {
+        if let Some(target) = target {
+            http.insert(name.clone(), Arc::new(HttpUp::own(&name, target, timeout, creds.remove(&name))));
+        } else if let Some(OwnApp { app_id, installations, api_base, git_base, timeout_secs }) = app {
+            let target = |base: &str| -> Result<Target, Refused> {
+                let base = Base::parse(base).map_err(|_| Refused::of("upstream", &name, true, BAD_DEFINITION))?;
+                let target = Target::new(base, setting.allow_private, None).map_err(|_| Refused::of("upstream", &name, true, BAD_DEFINITION))?;
+                Ok(match setting.resolver.clone() { Some(resolver) => target.with_resolver(resolver), None => target })
+            };
+            let api = target(&api_base)?;
+            let git = target(&git_base)?;
+            let key = app_keys.remove(&name).expect("app key was checked");
+            apps.insert(name.clone(), Arc::new(AppUp::own(name, app_id, api, git, installations, Duration::from_secs(timeout_secs), key)));
+        }
     }
-    Ok(Arc::new(OwnSet { upstreams: OwnUpstreams(menu), net: OwnNet(Net::with_http(http, Arc::clone(&setting.addrs))), caps }))
+    Ok(Arc::new(OwnSet { upstreams: OwnUpstreams(menu), net: OwnNet(Net::with_own(http, apps, Arc::clone(&setting.addrs))), caps }))
 }
 
 /// One own upstream: an `http` one, with nothing the operator alone may set,
@@ -413,6 +453,20 @@ fn judge_upstream(name: &str, def: &Value, setting: &Setting) -> Result<JudgedUp
     let plain = config::valid_plain_name(name);
     let no = |word: &str| Refused::of("upstream", name, plain, word);
     let Some(def) = def.as_object() else { return Err(no(NOT_A_PART)) };
+    if def.get("kind").and_then(Value::as_str) == Some("github_app") {
+        if def.keys().any(|k| !APP_KEYS.contains(&k.as_str())) { return Err(no(NOT_ALLOWED)); }
+        let mut value = def.clone();
+        value.remove("kind");
+        let app: OwnApp = serde_json::from_value(Value::Object(value)).map_err(|_| no(BAD_DEFINITION))?;
+        let mut faults = Vec::new();
+        config::check_github_app_upstream(&mut faults, name, config::GithubAppUpstream {
+            app_id: app.app_id, installations: &app.installations, api_base: &app.api_base,
+            git_base: &app.git_base, timeout_secs: app.timeout_secs, allow_private: setting.allow_private,
+            private_key_file: None, ca_file: None,
+        });
+        if let Some(word) = first_word(&faults) { return Err(no(word)); }
+        return Ok(JudgedUpstream { target: None, timeout: Duration::from_secs(app.timeout_secs), auth: None, menu: None, app: Some(app) });
+    }
     if def.keys().any(|k| !UPSTREAM_KEYS.contains(&k.as_str())) {
         return Err(no(NOT_ALLOWED));
     }
@@ -466,13 +520,13 @@ fn judge_upstream(name: &str, def: &Value, setting: &Setting) -> Result<JudgedUp
         Some(resolver) => target.with_resolver(resolver),
         None => target,
     };
-    Ok(JudgedUpstream { target, timeout: Duration::from_secs(timeout_secs), auth, menu })
+    Ok(JudgedUpstream { target: Some(target), timeout: Duration::from_secs(timeout_secs), auth, menu: Some(menu), app: None })
 }
 
 /// One own capability: an HTTP route or API under the `own.` prefix, by the menu's
 /// own check against the part's upstreams; its grant is its ceiling's, with
 /// no scope, and no day. Its definition is kept behind [`OwnCapability`].
-fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, ups: &BTreeMap<String, JudgedUpstream>) -> Result<(OwnCapability, Arc<Held>), Refused> {
+fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstream>) -> Result<(OwnCapability, Arc<Held>), Refused> {
     let plain = config::valid_cap_name(name);
     let no = |word: &str| Refused::of("capability", name, plain, word);
     if !plain {
@@ -485,6 +539,8 @@ fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, 
     let keys: &[&str] = match def.get("kind").and_then(Value::as_str) {
         Some("http_route") => &CAPABILITY_KEYS,
         Some("http_api") => &API_KEYS,
+        Some("git_fetch") => &FETCH_KEYS,
+        Some("git_push") => &PUSH_KEYS,
         _ => return Err(no(KIND)),
     };
     if def.keys().any(|k| !keys.contains(&k.as_str())) {
@@ -497,7 +553,7 @@ fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, 
             if c.contains_key("per_day") {
                 return Err(no(PER_DAY));
             }
-            if c.keys().any(|k| !CEILING_KEYS.contains(&k.as_str())) {
+            if c.keys().any(|k| !CEILING_KEYS.contains(&k.as_str()) || (k == "pack_max_bytes" && def.get("kind").and_then(Value::as_str) != Some("git_push"))) {
                 return Err(no(NOT_ALLOWED));
             }
         }
@@ -505,9 +561,33 @@ fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, 
     // The rest is the menu's reading of the capability, and the menu's rules for it: a fault's
     // message may quote the definition, so the word alone is taken, and the fault kept nowhere.
     let cap: Capability = serde_json::from_value(Value::Object(def.clone())).map_err(|_| no(BAD_DEFINITION))?;
-    let faults = config::check_capability(menu, name, &cap);
+    let up = ups.get(cap.upstream());
+    if let Some(up) = up {
+        let is_git = matches!(cap, Capability::GitFetch { .. } | Capability::GitPush { .. });
+        if is_git != up.app.is_some() {
+            return Err(no(KIND));
+        }
+    }
+    let check_up = up.map(|up| match &up.app {
+        Some(app) => config::CapabilityUpstream::GithubApp(&app.installations),
+        None => config::CapabilityUpstream::Http(None),
+    });
+    let faults = config::check_capability_on(name, &cap, check_up);
     if let Some(word) = first_word(&faults) {
         return Err(Refused::of("capability", name, plain, word));
+    }
+    if let Capability::GitFetch { upstream, repos, .. } | Capability::GitPush { upstream, repos, .. } = &cap {
+        let Some(app) = ups.get(upstream).and_then(|up| up.app.as_ref()) else { return Err(no(KIND)) };
+        let installations = &app.installations;
+        // A missing repos ceiling means every installed owner, including when there are more
+        // owners than a single menu grant's list can carry. Each pattern has already been
+        // checked against the installations by the menu's validation above.
+        let patterns = repos.clone().unwrap_or_else(|| installations.keys().map(|owner| format!("{owner}/*")).collect());
+        let repos = scope::RepoSet(patterns.iter().map(|p| scope::RepoPat::parse(p).expect("validated repository pattern")).collect());
+        let mut grant = cap.ceiling().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        grant.scope = serde_json::json!({"repos": patterns});
+        grant.rules = scope::Rules::Git { repos, push: cap.push_policy() };
+        return Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))));
     }
     let (allow_headers, upstream, names) = match &cap {
         Capability::HttpRoute { allow_headers, path_template, upstream, .. } => (allow_headers, upstream, crate::route::Template::parse(path_template).map(|t| t.placeholders()).unwrap_or_default()),
@@ -620,7 +700,8 @@ mod tests {
             (json!({ "upstreams": [], "capabilities": {}, "keys": {} }), "part", NOT_A_PART),
             (json!({ "capabilities": {}, "other": {} }), "part", NOT_A_PART),
             (json!({ "upstreams": { "a": {"kind":"http","base":"https://a.example"}, "b": {"kind":"http","base":"https://b.example"}, "c": {"kind":"http","base":"https://c.example"}, "d": {"kind":"http","base":"https://d.example"}, "e": {"kind":"http","base":"https://e.example"}, "f": {"kind":"http","base":"https://f.example"}, "g": {"kind":"http","base":"https://g.example"}, "h": {"kind":"http","base":"https://h.example"}, "i": {"kind":"http","base":"https://i.example"} }, "capabilities": {}, "keys": {} }), "part", TOO_MANY),
-            (json!({ "upstreams": { "search": { "kind": "github_app" } }, "capabilities": {}, "keys": {} }), "upstream search", KIND),
+            (json!({ "upstreams": { "search": { "kind": "unix" } }, "capabilities": {}, "keys": {} }), "upstream search", KIND),
+            (json!({ "upstreams": { "search": { "kind": "github_app" } }, "capabilities": {}, "keys": {} }), "upstream search", BAD_DEFINITION),
             (json!({ "upstreams": { "search": "https://x" }, "capabilities": {}, "keys": {} }), "upstream search", NOT_A_PART),
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "allow_private": true } }, "capabilities": {}, "keys": {} }), "upstream search", NOT_ALLOWED),
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "ca_file": "/etc/ca.pem" } }, "capabilities": {}, "keys": {} }), "upstream search", NOT_ALLOWED),
@@ -823,7 +904,7 @@ mod tests {
                 p["capabilities"][format!("own.c{i}")] = json!({ "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/x" });
             }
         });
-        break_it("upstream: kind", &|p| p["upstreams"]["search"]["kind"] = json!("github_app"));
+        break_it("upstream: kind", &|p| p["upstreams"]["search"]["kind"] = json!("unix"));
         break_it("upstream: not allowed", &|p| p["upstreams"]["search"]["ca_file"] = json!("/etc/own-ca.pem"));
         break_it("upstream: bad definition (timeout)", &|p| p["upstreams"]["search"]["timeout_secs"] = json!(0));
         // The invalid credential header: the menu's message quotes it, and the refusal may not.

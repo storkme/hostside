@@ -107,7 +107,7 @@ pub(super) fn peek(root: &fs::File) -> Peek {
 
 /// The top of the git checkout that holds `dir` (`git rev-parse --show-toplevel`), or why not.
 pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
-    let shown = dir.display();
+    let shown = crate::display::escaped_path(dir);
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -132,7 +132,7 @@ pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
     if line.contains("not a git repository") {
         Err(format!("{shown} is not in a git checkout"))
     } else {
-        Err(format!("git could not find the checkout of {shown}: {line}"))
+        Err(format!("git could not find the checkout of {shown}: {}", crate::display::escape_display(line)))
     }
 }
 

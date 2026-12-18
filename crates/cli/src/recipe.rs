@@ -619,7 +619,7 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
 /// the whole directory and judges the rest. The line (without `hostside: `) when it cannot say.
 pub fn declared_name(dir: &Path) -> Result<Option<String>, String> {
     let path = dir.join("recipe.toml");
-    let shown = path.display();
+    let shown = crate::display::escaped_path(&path);
     let file = fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
     let mut bytes = Vec::new();
     file.take(TOML_MAX as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{shown}: {e}"))?;

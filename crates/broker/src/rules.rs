@@ -2979,6 +2979,20 @@ mod tests {
     }
 
     #[test]
+    fn own_multiline_key_is_carried_and_part_limit_remains() {
+        let config = Config::parse(OWN).unwrap();
+        let key = format!("{}\n{}", "a".repeat(4095), "b".repeat(4096));
+        assert_eq!(key.len(), 8192);
+        let part = json!({"upstreams": {"gh": {"kind": "github_app"}}, "capabilities": {}, "keys": {"gh": key}});
+        let mut body = json!({"own": part}).as_object().unwrap().clone();
+        let held = take_own(&config.clients["maker"], &mut body).unwrap().unwrap();
+        assert_eq!(held.get()["keys"]["gh"].as_str().unwrap().as_bytes(), key.as_bytes());
+        let oversized = json!({"upstreams": {"gh": {}}, "keys": {"gh": "x".repeat(OWN_MAX)}});
+        let error = check_own(&oversized).unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), ("broker_too_large", OWN_TOO_BIG));
+    }
+
+    #[test]
     fn own_names_are_sorted_and_nothing_else() {
         let v = json!({"upstreams": {"z": {}, "a": {}}, "capabilities": {"own.z": {}, "own.a": {}, "own.m": {}}, "keys": {}});
         assert_eq!(own_names(&v), ["own.a", "own.m", "own.z"]);

@@ -189,6 +189,7 @@ Run via `scripts/kvm_proof.sh` locally, or directly against a live broker:
 import argparse
 import base64
 import collections
+import errno
 import gzip
 import http.client
 import http.server
@@ -4772,19 +4773,20 @@ def smoke_sandbox_limits(trusted_sock, plain_sock, broker_audit):
 
 
 
-def phase15_search(sock, name, other, keys, base, template, broker_state, runner_state, gateway_state, logs, check, remember):
+def phase15_search(sock, name, other, keys, base, template, broker_state, runner_state, gateway_state, logs, check, remember, extra=(), guest_names=None):
     """Search bytes without placing the needles in the guest command or its audit."""
     import stat
     hostport = base.removeprefix("http://")
-    needles = [(label, value.encode()) for label, value in zip(["key1", "key2", "key3", "base", "template"], keys + [hostport, template])]
+    needles = [(label, value.encode()) for label, value in zip(["key1", "key2", "key3", "base", "template"], keys + [hostport, template])] + [(label, value.encode()) for label, value in extra]
 
     # The command passes each value in pieces: neither the broker's command
     # audit nor /proc's command line contains any whole needle. The guest joins
     # them only inside the scanning process's memory.
-    pieces = [[s[:len(s)//2], s[len(s)//2:]] for s in keys + [hostport]]
+    guest_values = [("key1", keys[0]), ("key2", keys[1]), ("key3", keys[2]), ("base", hostport)] + list(extra)
+    pieces = [(label, value[:len(value)//2], value[len(value)//2:]) for label, value in guest_values]
     guest_program = r'''
 import json, os, stat
-needles = list(zip(['key1', 'key2', 'key3', 'base'], [bytes(a + b, 'utf-8') for a, b in PIECES]))
+needles = [(label, bytes(a + b, 'utf-8')) for label, a, b in PIECES]
 counts = {'files': 0, 'bytes': 0, 'environs': 0, 'environ_bytes': 0, 'cmdline_proc_bytes': 0, 'cmdline_bytes': 0}
 errors, hits = [], []
 def error(where, exc):
@@ -4861,7 +4863,7 @@ for label, value in needles:
 print(report)
 '''.replace('PIECES', repr(pieces))
     cmd = "python3 - <<'PHASE15_SEARCH'\n" + guest_program + "\nPHASE15_SEARCH"
-    for guest_name in [name, other]:
+    for guest_name in guest_names if guest_names is not None else [name, other]:
         if not guest_name:
             check("15.9 guest exists for the search", False)
             continue
@@ -4886,7 +4888,7 @@ print(report)
               and report.get("error_count") == 0 and not report.get("hits"),
               f"errors={report.get('errors')} hits={report.get('hits')} guest_st={st} exit={last.get('exit_code') if isinstance(last, dict) else None} stderr={err[:300]!r}")
 
-    def scan_place(label, paths, tree=False):
+    def scan_place(label, paths, tree=False, allow_empty=False):
         files, size, errors, hits = 0, 0, [], []
         def visit(path):
             nonlocal files, size
@@ -4925,7 +4927,7 @@ print(report)
             for safe_label, value in needles:
                 path = path.replace(value.decode(), f"<{safe_label}>")
             print(f"  {label} hit {needle_label}: {path}", flush=True)
-        check("15.9 " + label + " is readable and contains no searched strings", files > 0 and not errors and not hits,
+        check("15.9 " + label + " is readable and contains no searched strings", (files > 0 or allow_empty) and not errors and not hits,
               f"errors={errors[:5]} hits={hits[:5]}")
 
     def host_search(when):
@@ -4935,6 +4937,51 @@ print(report)
         scan_place("gateway state " + when, [gateway_state], tree=True)
         for label, path in logs:
             scan_place(label + " " + when, [path])
+        if extra:
+            for path in ("/run/hostside", "/run/hostside-runner", "/run/hostside-gateway", "/dev/shm"):
+                if os.path.isdir(path):
+                    scan_place("memory-backed " + path + " " + when, [path], tree=True, allow_empty=True)
+            hits, errors, cmdlines, live_programs = [], [], [], []
+            unreadable = {kind: [] for kind in ("broker", "runner", "gateway", "front", "proxy")}
+            kinds = {b"hostsided": "broker", b"hostside-runner": "runner",
+                     b"hostside-gateway": "gateway", b"hostside-gateway-front": "front",
+                     b"hostside-proxy": "proxy"}
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                cmdline_path = "/proc/" + pid + "/cmdline"
+                try:
+                    with open(cmdline_path, "rb") as stream:
+                        cmdline = stream.read()
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                        errors.append(f"pid {pid} cmdline: {exc}")
+                    continue
+                executable = os.path.basename(cmdline.split(b"\0", 1)[0])
+                kind = kinds.get(executable)
+                if kind is None:
+                    continue
+                program = f"{os.fsdecode(executable)} (pid {pid})"
+                path = "/proc/" + pid + "/environ"
+                try:
+                    with open(path, "rb") as stream:
+                        environment = stream.read()
+                    hits.extend((label, path) for label, value in needles if value in environment)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ESRCH):
+                        continue
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        unreadable[kind].append(program)
+                    else:
+                        errors.append(f"{program} environ: {exc}")
+                hits.extend((label, cmdline_path) for label, value in needles if value in cmdline)
+                live_programs.append(program)
+                cmdlines.append((program, kind))
+            print(f"  15b scope {when}: unreadable environments by kind={unreadable}; the broker, runner and gateway daemons started before this phase sent any key, and a process's environment is what it was given at its start; the runner starts each front with env_clear() and a fixed --front argument (crates/runner/src/cap.rs:148-152); the runner starts each proxy with env_clear() and only RES_OPTIONS in its environment (crates/runner/src/proxy.rs:364-372); the command lines of every broker, runner, gateway, front and proxy process are searched; process memory is not searchable by this proof.", flush=True)
+            print(f"  15b host programs {when}: command lines searched={len(cmdlines)}/{len(live_programs)} {cmdlines}", flush=True)
+            check("15b host program environments and command lines " + when,
+                  {"broker", "runner", "gateway"}.issubset(kind for _, kind in cmdlines) and len(cmdlines) == len(live_programs) and not hits and not errors,
+                  f"command lines searched={len(cmdlines)}/{len(live_programs)} {cmdlines} unreadable environments={unreadable} hits={hits} errors={errors}")
 
     return host_search
 
@@ -5238,6 +5285,126 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
         server.server_close()
         worker.join()
         print(f"  Phase 15: {len(results) - start_checks} checks recorded", flush=True)
+
+
+def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, runner_state, gateway_state, logs):
+    """Own App git calls, separation, and searches while the sessions exist and after deletion."""
+    import hashlib
+    print("\n=== Phase 15b: own GitHub App and git ===", flush=True)
+    pem = open(key_path, encoding="utf-8").read()
+    body_lines = [line for line in pem.splitlines() if line and not line.startswith("-----")]
+    if not check("15b generated PEM has three body lines", len(body_lines) >= 3):
+        return
+    part = {
+        "upstreams": {"gh": {"kind": "github_app", "app_id": 5252,
+                              "installations": {ORG: 7}, "api_base": mock.url, "git_base": mock.url}},
+        "capabilities": {
+            "own.repo.fetch": {"kind": "git_fetch", "upstream": "gh", "repos": [f"{ORG}/{REPO}"], "permissions": {"contents": "read"}},
+            "own.repo.push": {"kind": "git_push", "upstream": "gh", "repos": [f"{ORG}/{REPO}"], "permissions": {"contents": "write"}, "branch_prefix": "bot/own-proof/"},
+        },
+        "keys": {"gh": pem},
+    }
+    names = []
+    last_command = [None, "", "", None]
+    def remember(*args):
+        last_command[:] = args
+    def create(body):
+        status, answer = call(sock, "POST", "/v1/sandboxes", body, timeout=240)
+        name = answer.get("name") if isinstance(answer, dict) else None
+        if name:
+            names.append(name)
+        return status, answer, name
+    def g(name, command, timeout_ms=120000):
+        result = run_cmd(sock, name, command, timeout_ms=timeout_ms, http_timeout=timeout_ms / 1000 + 30)
+        remember(*result)
+        return result
+    def ok(status, last):
+        return status == 200 and isinstance(last, dict) and last.get("exit_code") == 0
+    try:
+        st, answer, name = create({"task": "own-git-proof", "vcpus": 1, "timeout_ms": 900000, "own": part})
+        if not check("15b own App sandbox created", st == 201 and answer.get("own") == ["own.repo.fetch", "own.repo.push"]):
+            return
+        st, answer2, other = create({"task": "own-git-other", "vcpus": 1, "timeout_ms": 900000, "own": {"upstreams": {"other": {"kind": "http", "base": mock.url}}, "capabilities": {"own.other": {"kind": "http_route", "upstream": "other", "methods": ["GET"], "path_template": "/other"}}, "keys": {}}})
+        if not check("15b second sandbox created", st == 201 and bool(other)):
+            return
+        st, out, err, last = g(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
+        try:
+            grants = json.loads(out).get("capabilities", {})
+        except ValueError:
+            grants = {}
+        check("15b grants show both kinds and no App identity or key", ok(st, last)
+              and grants.get("own.repo.fetch", {}).get("kind") == "git_fetch"
+              and grants.get("own.repo.push", {}).get("kind") == "git_push"
+              and '5252' not in out and 'installations' not in out and all(line not in out for line in body_lines))
+        url = f"cap::own.repo/{ORG}/{REPO}"
+        st, out, err, last = g(name, GUEST_GIT + f"git clone -q {url} own-git && cd own-git && git rev-parse HEAD")
+        check("15b clone through own fetch", ok(st, last) and re.fullmatch(r"[0-9a-f]{40}", out) is not None)
+        st, out, err, last = g(name, GUEST_GIT + 'cd own-git && git config user.name Proof && git config user.email proof@example.org && '
+                               'git checkout -q -b bot/own-proof/branch && echo proof > own-proof.txt && git add own-proof.txt && '
+                               'git commit -q -m proof && git push -q origin bot/own-proof/branch && git rev-parse HEAD')
+        check("15b allowed push lands", ok(st, last) and mock.ref(REPO, "refs/heads/bot/own-proof/branch") == out)
+        def receive_posts():
+            return mock.requests(kind="git", service="git-receive-pack", method="POST")
+        check("15b stand-in received a permitted push", any(r.get("credential") == "valid" and r.get("status") == 200 for r in receive_posts()))
+        before = len(receive_posts())
+        st, out, err, last = g(name, GUEST_GIT + 'cd own-git && git push origin HEAD:refs/heads/outside-own-proof; echo push_rc=$?')
+        check("15b outside push is refused by gateway before receive-pack", ok(st, last)
+              and fields(out).get("push_rc") not in (None, "0") and REFUSED + "scope" in err and "HTTP 403 scope" in err
+              and len(receive_posts()) == before and not mock.ref(REPO, "refs/heads/outside-own-proof"))
+        st, out, err, last = g(other, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.repo.fetch/test-org/test-repo/info/refs?service=git-upload-pack')
+        check("15b other sandbox cannot call own fetch", ok(st, last) and "not_granted" in out)
+        st, out, err, last = g(other, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.repo.push/test-org/test-repo/info/refs?service=git-receive-pack')
+        check("15b other sandbox cannot call own push", ok(st, last) and "not_granted" in out)
+        mints = mock.requests(kind="mint")
+        check("15b token requests use own issuer and verify own signature", bool(mints)
+              and all(str(m.get("jwt", {}).get("iss")) == "5252" and m.get("jwt", {}).get("signature_verified") is True for m in mints))
+        tokens = mock.tokens().get("tokens", [])
+        if not check("15b stand-in minted a recognisable token", bool(tokens) and tokens[0].get("token", "").startswith("tok-")):
+            return
+        # The real client reads a mode-0600 file and trusts the digest of the exact TOML bytes.
+        with tempfile.TemporaryDirectory(prefix="own-git-client-") as tmp:
+            caps = os.path.join(tmp, "capabilities.toml")
+            text = (f'[upstreams.gh]\nkind="github_app"\napp_id=5252\ninstallations={{"{ORG}"=7}}\n'
+                    f'api_base="{mock.url}"\ngit_base="{mock.url}"\nprivate_key={{file="{key_path}"}}\n'
+                    f'[capabilities."own.repo.fetch"]\nkind="git_fetch"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="read"}}\n'
+                    f'[capabilities."own.repo.push"]\nkind="git_push"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="write"}}\nbranch_prefix="bot/own-proof/"\n')
+            with open(caps, "w", encoding="utf-8") as f:
+                f.write(text)
+            digest = "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+            proc = subprocess.run([hostside_bin, "--sock", sock, "--json", "new", "--own", caps, "--trust", digest], capture_output=True, text=True, timeout=300)
+            try:
+                cli_box = json.loads(proc.stdout)
+            except ValueError:
+                cli_box = {}
+            cli_name = cli_box.get("name")
+            if cli_name:
+                names.append(cli_name)
+            check("15b hostside new sends the App file and lists both own names", proc.returncode == 0
+                  and cli_box.get("own") == ["own.repo.fetch", "own.repo.push"] and bool(cli_name), f"exit={proc.returncode}")
+        extra = [("pem1", body_lines[0]), ("pem2", body_lines[1]), ("pem3", body_lines[2]), ("token", tokens[0]["token"])]
+        dummy = ["unused-search-" + secrets.token_hex(32) for _ in range(3)]
+        search = phase15_search(sock, name, other, dummy, "http://unused-search-" + secrets.token_hex(16),
+                                "/unused-search-" + secrets.token_hex(16), broker_state, runner_state, gateway_state, logs,
+                                check, remember, extra=extra, guest_names=list(names))
+        search("before stop")
+        deleted = []
+        for box in names:
+            call(sock, "POST", f"/v1/sandboxes/{box}/stop")
+            status, _ = call(sock, "DELETE", f"/v1/sandboxes/{box}")
+            deleted.append(status in (200, 204))
+        gone = False
+        for _ in range(100):
+            status, listing = call(sock, "GET", "/v1/sandboxes")
+            if status == 200 and isinstance(listing, dict) and not (set(names) & {row.get("name") for row in listing.get("sandboxes", [])}):
+                gone = True
+                break
+            time.sleep(0.1)
+        check("15b all sandboxes deleted", len(deleted) == 3 and all(deleted) and gone)
+        if gone:
+            search("after delete")
+    finally:
+        for box in names:
+            safe_delete(sock, box)
 
 
 def smoke_waiting_for_room(sock_path, fill_sock_path):
@@ -6794,6 +6961,9 @@ def main():
     ap.add_argument("--audit-client-sock", help="Client broker Unix socket whose client has audit_connections on and the `github` profile (Phase 1g, HS-111): proves the connection audit's rows, and none for --sock's client; needs --broker-audit")
     ap.add_argument("--trusted-client-sock", help="Client broker Unix socket whose client is `trusted = true` with no limit written (Phase 12, HS-153); uses --broker-audit and --broker-log")
     ap.add_argument("--trusted-cap-client-sock", help="Client broker Unix socket whose client is `trusted = true` and holds grants `daycount` and `echo` (Phase 13, HS-159); needs --cap-client-sock and --broker-audit")
+    ap.add_argument("--own-mock-url", help="Phase 15b separate App stand-in URL")
+    ap.add_argument("--own-app-key", help="Phase 15b generated private key file")
+    ap.add_argument("--own-mock-tokens", help="Phase 15b stand-in token file")
     ap.add_argument("--own-client-sock", help="Trusted client with no grants, for Phase 15 own capabilities")
     ap.add_argument("--own-broker-state", help="Phase 15 broker state directory")
     ap.add_argument("--own-runner-state", help="Phase 15 runner state directory")
@@ -6881,6 +7051,16 @@ def main():
         smoke_own_capabilities_phase15(args.own_client_sock, args.sock, args.control_sock, args.hostside_gateway_audit,
             args.own_broker_state, args.own_runner_state, args.own_gateway_state,
             [("broker log", args.broker_log), ("runner log", args.runner_log), ("gateway log", args.hostside_gateway_log)])
+        if args.own_mock_url:
+            needed = ["own_app_key", "own_mock_tokens", "mock_root", "mock_uid", "hostside_bin"]
+            missing = [n for n in needed if getattr(args, n) is None]
+            if missing:
+                print("ERROR: --own-mock-url also needs --" + ", --".join(n.replace("_", "-") for n in missing), file=sys.stderr)
+                sys.exit(2)
+            own_mock = Mock(args.own_mock_url, args.mock_root, args.mock_uid, args.own_mock_tokens)
+            smoke_own_git_phase15b(args.own_client_sock, own_mock, args.own_app_key, args.hostside_bin,
+                args.own_broker_state, args.own_runner_state, args.own_gateway_state,
+                [("broker log", args.broker_log), ("runner log", args.runner_log), ("gateway log", args.hostside_gateway_log)])
     if args.hostside_bin:
         smoke_cli_shapes(args.sock, args.hostside_bin)
     if args.env_client_sock:

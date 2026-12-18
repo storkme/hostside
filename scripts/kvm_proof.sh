@@ -502,6 +502,7 @@ run_inner() {
     HOSTSIDE_MOCK_UID=930002
     MOCK_PORT=19475
     MODEL_PORT=19476
+    OWN_MOCK_PORT=19478
     MOCK_HOME=/var/lib/mock-github
     chown "$HOSTSIDE_CAP_UID:$HOSTSIDE_CAP_UID" /run/hostside-gateway /var/lib/hostside-gateway /etc/hostside-gateway/keys
     chmod 0755 /run/hostside-gateway
@@ -546,6 +547,11 @@ PYEOF
     chmod 0400 /etc/hostside-gateway/keys/app.pem
     [ -z "${HOSTSIDE_HOLD:-}" ] || gh_standin_sum=$(sha256sum < /etc/hostside-gateway/keys/app.pem)
     chown "$HOSTSIDE_MOCK_UID:$HOSTSIDE_MOCK_UID" "$MOCK_HOME/app.pub.pem"
+    # A separate App and stand-in verify the project's own signing key and issuer.
+    openssl genrsa -out /tmp/own-app.pem 2048 2>/dev/null
+    chmod 0600 /tmp/own-app.pem
+    openssl rsa -in /tmp/own-app.pem -pubout -out "$MOCK_HOME/own-app.pub.pem" 2>/dev/null
+    chown "$HOSTSIDE_MOCK_UID:$HOSTSIDE_MOCK_UID" "$MOCK_HOME/own-app.pub.pem"
 
     # The stand-in model API's key: the gateway's alone (0400, its x-api-key) and the stand-in's
     # copy to check it against. Made here, gone with the container. Its `sk-mock-` is what the
@@ -1646,6 +1652,7 @@ EOF
 
     TOOL_PID=""
     MOCK_PID=""
+    OWN_MOCK_PID=""
     MODEL_PID=""
     MCP_PID=""
     RUNNER_PID=""
@@ -1670,7 +1677,7 @@ EOF
         cat /tmp/runner.log 2>/dev/null || true
         echo "=== BROKER LOG ==="
         cat /tmp/broker.log 2>/dev/null || true
-        for p in "$BROKER_PID" "$RUNNER_PID" "$(cat /tmp/hostside-gateway.pid 2>/dev/null)" "$TOOL_PID" "$MOCK_PID" "$MODEL_PID" "$MCP_PID"; do
+        for p in "$BROKER_PID" "$RUNNER_PID" "$(cat /tmp/hostside-gateway.pid 2>/dev/null)" "$TOOL_PID" "$MOCK_PID" "$OWN_MOCK_PID" "$MODEL_PID" "$MCP_PID"; do
             [ -n "$p" ] && kill "$p" 2>/dev/null || true
         done
         wait 2>/dev/null || true
@@ -1729,6 +1736,18 @@ EOF
         sleep 0.1
     done
     curl -sf -o /dev/null "http://127.0.0.1:$MOCK_PORT/_mock/log"
+
+    as-uid "$HOSTSIDE_MOCK_UID" /usr/bin/python3 -I /host/scripts/mock_github.py \
+        --listen "127.0.0.1:$OWN_MOCK_PORT" --root "$MOCK_HOME/repos" \
+        --app-id 5252 --installation test-org=7 --app-public-key "$MOCK_HOME/own-app.pub.pem" \
+        --token-file "$MOCK_HOME/own-tokens.json" > /tmp/own-mock.log 2>&1 &
+    OWN_MOCK_PID=$!
+    for _ in $(seq 1 50); do
+        curl -sf -o /dev/null "http://127.0.0.1:$OWN_MOCK_PORT/_mock/log" && break
+        kill -0 "$OWN_MOCK_PID" 2>/dev/null || exit 1
+        sleep 0.1
+    done
+    curl -sf -o /dev/null "http://127.0.0.1:$OWN_MOCK_PORT/_mock/log"
 
     # HOSTSIDE_HOLD with the CLI: the stand-in's second behaviour, a tool_use for a tool named *whoami and then
     # an echo of the tool_result (the plain proof's run does not have it: it is off unless asked for).
@@ -1844,6 +1863,9 @@ SHEOF
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \
         --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \
+        --own-mock-url "http://127.0.0.1:$OWN_MOCK_PORT" \
+        --own-app-key /tmp/own-app.pem \
+        --own-mock-tokens "$MOCK_HOME/own-tokens.json" \
         --mock-root "$MOCK_HOME/repos" \
         --mock-uid "$HOSTSIDE_MOCK_UID" \
         --mock-tokens "$MOCK_HOME/tokens.json" \

@@ -1766,14 +1766,14 @@ shows them, takes them back at a revoke and refuses `own.…` as a grant's
 name; the design is the proposal's, and [docs/cap.md](docs/cap.md), *A
 trusted client's own capabilities*, gives the part and the gateway's rules).*
 A **trusted** client may send capabilities **of its own** for one sandbox:
-HTTP APIs it holds the keys of, each an `http` upstream and an
-`http_route` or `http_api` capability reached through the gateway with that key. They are
+HTTP APIs it holds the keys of, and Git capabilities over its GitHub App,
+reached through the gateway with those keys. They are
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (`H-55`). An own
 capability is not a grant (`NG-70`). The field is `own`, on a create and on
 a resume that boots, and its shape is docs/cap.md's: `upstreams` (at most 8),
 `capabilities` (at most 8, each named `own.<name>`) and `keys` (one for each
-upstream that has an `auth`, and for no other). No client of the repo's own
+authenticated HTTP upstream or GitHub App, and for no other). No client of the repo's own
 sends it yet: the CLI's `--own` is a later part.
 
 **Who may send it:** a client with `trusted = true` whose config writes

@@ -132,11 +132,11 @@ fn sixty() -> u64 {
     60
 }
 
-fn github_api() -> String {
+pub(crate) fn github_api() -> String {
     "https://api.github.com".into()
 }
 
-fn github_git() -> String {
+pub(crate) fn github_git() -> String {
     "https://github.com".into()
 }
 
@@ -1334,52 +1334,87 @@ pub(crate) fn check_upstream(name: &str, up: &Upstream, listeners: &BTreeSet<&Pa
             }
         }
         Upstream::GithubApp { app_id, installations, private_key_file, api_base, git_base, allow_private, ca_file, timeout_secs } => {
-            check_upstream_name(&mut bad, name);
-            if *app_id == 0 {
-                bad.push(Fault::menu(format!("upstreams.{name}.app_id: the App's id")));
-            }
-            if installations.is_empty() {
-                bad.push(Fault::menu(format!("upstreams.{name}.installations: at least one owner = installation id")));
-            }
-            let mut ids = std::collections::BTreeSet::new();
-            for id in installations.values() {
-                if !ids.insert(*id) {
-                    bad.push(Fault::menu(format!("upstreams.{name}.installations: installation {id} is named for two owners; an installation is one owner's")));
-                }
-            }
-            for (owner, id) in installations {
-                if scope::owner_name(owner).as_deref() != Some(owner.as_str()) {
-                    bad.push(Fault::menu(format!("upstreams.{name}.installations: {owner:?} is not a lowercase owner name")));
-                }
-                if *id == 0 {
-                    bad.push(Fault::menu(format!("upstreams.{name}.installations.{owner}: the installation's id")));
-                }
-            }
-            if !private_key_file.is_absolute() {
-                bad.push(Fault::menu(format!("upstreams.{name}.private_key_file: not an absolute path")));
-            }
-            check_base(&mut bad, &format!("upstreams.{name}.api_base"), api_base, *allow_private);
-            check_base(&mut bad, &format!("upstreams.{name}.git_base"), git_base, *allow_private);
-            if ca_file.as_ref().is_some_and(|p| !p.is_absolute()) {
-                bad.push(Fault::menu(format!("upstreams.{name}.ca_file: not an absolute path")));
-            }
-            if !(1..=300).contains(timeout_secs) {
-                bad.push(Fault::menu(format!("upstreams.{name}.timeout_secs: 1 to 300")));
-            }
+            check_github_app_upstream(&mut bad, name, GithubAppUpstream {
+                app_id: *app_id, installations, api_base, git_base, timeout_secs: *timeout_secs,
+                allow_private: *allow_private, private_key_file: Some(private_key_file), ca_file: ca_file.as_deref(),
+            });
         }
     }
     bad
 }
 
+/// The App fields shared by menu and own upstreams. File checks belong to the menu alone.
+pub(crate) struct GithubAppUpstream<'a> {
+    pub app_id: u64,
+    pub installations: &'a BTreeMap<String, u64>,
+    pub api_base: &'a str,
+    pub git_base: &'a str,
+    pub timeout_secs: u64,
+    pub allow_private: bool,
+    pub private_key_file: Option<&'a Path>,
+    pub ca_file: Option<&'a Path>,
+}
+
+pub(crate) fn check_github_app_upstream(bad: &mut Vec<Fault>, name: &str, app: GithubAppUpstream<'_>) {
+    check_upstream_name(bad, name);
+    if app.app_id == 0 {
+        bad.push(Fault::menu(format!("upstreams.{name}.app_id: the App's id")));
+    }
+    if app.installations.is_empty() {
+        bad.push(Fault::menu(format!("upstreams.{name}.installations: at least one owner = installation id")));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for id in app.installations.values() {
+        if !ids.insert(*id) {
+            bad.push(Fault::menu(format!("upstreams.{name}.installations: installation {id} is named for two owners; an installation is one owner's")));
+        }
+    }
+    for (owner, id) in app.installations {
+        if scope::owner_name(owner).as_deref() != Some(owner.as_str()) {
+            bad.push(Fault::menu(format!("upstreams.{name}.installations: {owner:?} is not a lowercase owner name")));
+        }
+        if *id == 0 {
+            bad.push(Fault::menu(format!("upstreams.{name}.installations.{owner}: the installation's id")));
+        }
+    }
+    if app.private_key_file.is_some_and(|p| !p.is_absolute()) {
+        bad.push(Fault::menu(format!("upstreams.{name}.private_key_file: not an absolute path")));
+    }
+    check_base(bad, &format!("upstreams.{name}.api_base"), app.api_base, app.allow_private);
+    check_base(bad, &format!("upstreams.{name}.git_base"), app.git_base, app.allow_private);
+    if app.ca_file.is_some_and(|p| !p.is_absolute()) {
+        bad.push(Fault::menu(format!("upstreams.{name}.ca_file: not an absolute path")));
+    }
+    if !(1..=300).contains(&app.timeout_secs) {
+        bad.push(Fault::menu(format!("upstreams.{name}.timeout_secs: 1 to 300")));
+    }
+}
+
+/// Only what capability validation needs from an upstream.
+#[derive(Clone, Copy)]
+pub(crate) enum CapabilityUpstream<'a> {
+    Unix,
+    Http(Option<&'a str>),
+    GithubApp(&'a BTreeMap<String, u64>),
+}
+
 /// Every rule one capability is held to against the upstreams it may name: a
 /// menu's, and an own part's, whose menu is its own upstreams alone ([`own`]).
 pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &str, cap: &Capability) -> Vec<Fault> {
+    let upstream = upstreams.get(cap.upstream()).map(|up| match up {
+        Upstream::Unix { .. } => CapabilityUpstream::Unix,
+        Upstream::Http { auth, .. } => CapabilityUpstream::Http(auth.as_ref().and_then(Auth::header)),
+        Upstream::GithubApp { installations, .. } => CapabilityUpstream::GithubApp(installations),
+    });
+    check_capability_on(name, cap, upstream)
+}
+
+pub(crate) fn check_capability_on(name: &str, cap: &Capability, upstream: Option<CapabilityUpstream<'_>>) -> Vec<Fault> {
     let mut bad = Vec::new();
     let at = format!("capabilities.{name:?}");
     if !valid_cap_name(name) {
         bad.push(Fault::menu(format!("{at}: a name is ^[a-z0-9][a-z0-9._-]{{0,63}}$")));
     }
-    let upstream = upstreams.get(cap.upstream());
     if upstream.is_none() {
         bad.push(Fault::with(format!("{at}.upstream: no upstream {:?}", cap.upstream()), own::UPSTREAM));
     }
@@ -1410,9 +1445,9 @@ pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &st
     match cap {
         Capability::HttpApi { methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
             match upstream {
-                Some(Upstream::Http { auth, .. }) => check_header_not_credential(&mut bad, &at, allow_headers, auth.as_ref().and_then(Auth::header)),
-                Some(Upstream::GithubApp { .. }) => bad.push(Fault::with(format!("{at}.upstream: an http_api's upstream is of kind \"http\": the gateway mints a github_app's token itself, for one repository at a time, so it is reached by an http_route"), own::KIND)),
-                Some(Upstream::Unix { .. }) => bad.push(Fault::with(format!("{at}.upstream: an http_api's upstream is of kind \"http\": a tool on this host is a backend"), own::KIND)),
+                Some(CapabilityUpstream::Http(header)) => check_header_not_credential(&mut bad, &at, allow_headers, header),
+                Some(CapabilityUpstream::GithubApp(_)) => bad.push(Fault::with(format!("{at}.upstream: an http_api's upstream is of kind \"http\": the gateway mints a github_app's token itself, for one repository at a time, so it is reached by an http_route"), own::KIND)),
+                Some(CapabilityUpstream::Unix) => bad.push(Fault::with(format!("{at}.upstream: an http_api's upstream is of kind \"http\": a tool on this host is a backend"), own::KIND)),
                 None => {}
             }
             check_methods(&mut bad, &at, methods);
@@ -1423,7 +1458,7 @@ pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &st
             // A tool is believed because its socket admits the gateway's uid alone
             // (`A-16`). Nothing reached over TCP can check that, so a tool is a
             // Unix socket and nothing else.
-            if upstream.is_some_and(|u| !matches!(u, Upstream::Unix { .. })) {
+            if upstream.is_some_and(|u| !matches!(u, CapabilityUpstream::Unix)) {
                 bad.push(Fault::with(format!("{at}.upstream: a backend's upstream is of kind \"unix\""), own::KIND));
             }
             check_methods(&mut bad, &at, methods);
@@ -1470,7 +1505,7 @@ pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &st
                 }
             }
             match upstream {
-                Some(Upstream::GithubApp { installations, .. }) => {
+                Some(CapabilityUpstream::GithubApp(installations)) => {
                     if github_owner_placeholder.is_none() || github_repo_placeholder.is_none() {
                         bad.push(Fault::menu(format!("{at}: on a github_app upstream, github_owner_placeholder and github_repo_placeholder say which repository a token is for")));
                     }
@@ -1531,7 +1566,7 @@ pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &st
                         }
                     }
                 }
-                Some(Upstream::Http { auth, .. }) => {
+                Some(CapabilityUpstream::Http(header)) => {
                     if github_owner_placeholder.is_some() || github_repo_placeholder.is_some() || !permissions.is_empty() || repos.is_some() {
                         bad.push(Fault::with(format!("{at}: github_*_placeholder, permissions and repos belong to a github_app upstream"), own::NOT_ALLOWED));
                     }
@@ -1540,51 +1575,25 @@ pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &st
                     }
                     // The gateway's value would win at the send, so this is safe; it is
                     // also a menu that says a caller may set the credential's own header.
-                    check_header_not_credential(&mut bad, &at, allow_headers, auth.as_ref().and_then(Auth::header));
+                    check_header_not_credential(&mut bad, &at, allow_headers, header);
                 }
-                Some(Upstream::Unix { .. }) => bad.push(Fault::with(format!("{at}.upstream: an http_route's upstream is of kind \"http\" or \"github_app\""), own::KIND)),
+                Some(CapabilityUpstream::Unix) => bad.push(Fault::with(format!("{at}.upstream: an http_route's upstream is of kind \"http\" or \"github_app\""), own::KIND)),
                 None => {}
             }
         }
-        Capability::GitPush { permissions, repos, branch_prefix, tag_prefix, allow_tags, allow_delete, allow_update_existing, protected_refs, .. } => {
+        Capability::GitPush { permissions, repos, .. } => {
             match upstream {
-                Some(Upstream::GithubApp { installations, .. }) => {
+                Some(CapabilityUpstream::GithubApp(installations)) => {
                     check_permissions(&mut bad, &at, permissions, Some("write"));
                     check_repos(&mut bad, &at, repos, installations);
                 }
                 Some(_) => bad.push(Fault::with(format!("{at}.upstream: a git_push's upstream is of kind \"github_app\""), own::KIND)),
                 None => {}
             }
-            // A push says which branches it may write. Without a prefix a guest
-            // could write every branch but the protected ones, and only `main`
-            // and `master` are protected unless the menu names more: a release
-            // branch, `gh-pages` or a default branch of another name would be
-            // open (owner's decision, 2026-12-02).
-            if branch_prefix.is_none() {
-                bad.push(Fault::menu(format!("{at}.branch_prefix: required; a push names the branches it may write, e.g. \"bot/\"")));
-            }
-            for (key, value) in [("branch_prefix", branch_prefix), ("tag_prefix", tag_prefix)] {
-                if value.as_ref().is_some_and(|v| !scope::valid_ref_prefix(v)) {
-                    bad.push(Fault::menu(format!("{at}.{key}: what may follow refs/heads/ or refs/tags/, e.g. \"bot/\"")));
-                }
-            }
-            if tag_prefix.is_some() && !allow_tags {
-                bad.push(Fault::menu(format!("{at}.tag_prefix: set, and allow_tags is not")));
-            }
-            // A delete followed by a create moves a ref anywhere: a policy that
-            // deletes is a policy that updates, and must say so (owner's decision,
-            // 2026-12-02).
-            if *allow_delete && !allow_update_existing {
-                bad.push(Fault::menu(format!("{at}.allow_delete: a deleted ref can be created again anywhere, so allow_delete needs allow_update_existing = true")));
-            }
-            for r in protected_refs {
-                if !gitpkt::check_ref_format(r) {
-                    bad.push(Fault::menu(format!("{at}.protected_refs: {r:?} is not a full ref name (refs/heads/…)")));
-                }
-            }
+            check_push_policy(&mut bad, &at, cap);
         }
         Capability::GitFetch { permissions, repos, .. } => match upstream {
-            Some(Upstream::GithubApp { installations, .. }) => {
+            Some(CapabilityUpstream::GithubApp(installations)) => {
                 check_permissions(&mut bad, &at, permissions, Some("read"));
                 check_repos(&mut bad, &at, repos, installations);
             }
@@ -1593,6 +1602,38 @@ pub(crate) fn check_capability(upstreams: &BTreeMap<String, Upstream>, name: &st
         },
     }
     bad
+}
+
+/// The same push policy validation is used for every git capability.
+fn check_push_policy(bad: &mut Vec<Fault>, at: &str, cap: &Capability) {
+    let Capability::GitPush { branch_prefix, tag_prefix, allow_tags, allow_delete, allow_update_existing, protected_refs, .. } = cap else { return };
+    // A push says which branches it may write. Without a prefix a guest
+    // could write every branch but the protected ones, and only `main`
+    // and `master` are protected unless the menu names more: a release
+    // branch, `gh-pages` or a default branch of another name would be
+    // open (owner's decision, 2026-12-02).
+    if branch_prefix.is_none() {
+        bad.push(Fault::menu(format!("{at}.branch_prefix: required; a push names the branches it may write, e.g. \"bot/\"")));
+    }
+    for (key, value) in [("branch_prefix", branch_prefix), ("tag_prefix", tag_prefix)] {
+        if value.as_ref().is_some_and(|v| !scope::valid_ref_prefix(v)) {
+            bad.push(Fault::menu(format!("{at}.{key}: what may follow refs/heads/ or refs/tags/, e.g. \"bot/\"")));
+        }
+    }
+    if tag_prefix.is_some() && !allow_tags {
+        bad.push(Fault::menu(format!("{at}.tag_prefix: set, and allow_tags is not")));
+    }
+    // A delete followed by a create moves a ref anywhere: a policy that
+    // deletes is a policy that updates, and must say so (owner's decision,
+    // 2026-12-02).
+    if *allow_delete && !allow_update_existing {
+        bad.push(Fault::menu(format!("{at}.allow_delete: a deleted ref can be created again anywhere, so allow_delete needs allow_update_existing = true")));
+    }
+    for r in protected_refs {
+        if !gitpkt::check_ref_format(r) {
+            bad.push(Fault::menu(format!("{at}.protected_refs: {r:?} is not a full ref name (refs/heads/…)")));
+        }
+    }
 }
 
 /// An `http` upstream as the rules read one, in the menu and in an own part
@@ -1949,6 +1990,21 @@ fn owner_writable_only(p: &Path, owner_uid: u32) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn github_app_faults_keep_field_order_even_with_field_names_in_owners() {
+        let up: Upstream = serde_json::from_value(json!({
+            "kind": "github_app", "app_id": 0,
+            "installations": {"bad.api_base:": 0, "bad.timeout_secs:": 0},
+            "private_key_file": "relative", "api_base": "bad", "git_base": "bad",
+            "ca_file": "relative", "timeout_secs": 0
+        })).unwrap();
+        let messages: Vec<_> = check_upstream("gh", &up, &BTreeSet::new()).into_iter().map(|f| f.message).collect();
+        assert_eq!(messages.len(), 11, "{messages:?}");
+        for (message, field) in messages.iter().zip([".app_id:", ".installations:", ".installations:", ".installations.bad.api_base::", ".installations:", ".installations.bad.timeout_secs::", ".private_key_file:", ".api_base:", ".git_base:", ".ca_file:", ".timeout_secs:"]) {
+            assert!(message.starts_with(&format!("upstreams.gh{field}")), "{message}");
+        }
+    }
 
     const BASE: &str = r#"
 db_path = "/var/lib/hostside-gateway/audit.db"

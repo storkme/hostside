@@ -2,7 +2,7 @@
 
 A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put `.hostside/capabilities.toml` at the checkout root, alongside `.hostside/env/`. `hostside up` reads it before building; `hostside new --own FILE` and `hostside resume BOX --own FILE` read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.
 
-The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP upstream, HTTP route and HTTP API keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes and APIs are supported; git, socket tools and `per_day` are not. Upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
+The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP and GitHub App upstream, HTTP route, HTTP API and git capability keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs and git are supported; socket tools and `per_day` are not. Upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
 
 An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (the latter also needs `header`) and exactly one key source:
 
@@ -17,7 +17,36 @@ An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (
 
   The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. A helper's short-lived token is not refreshed in a running sandbox: stop and resume with `--own` to send a fresh one.
 
-Keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.
+HTTP keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.
+
+## GitHub Apps
+
+```toml
+[upstreams.gh]
+kind = "github_app"
+app_id = 123456
+installations = { "example-org" = 7654321 }
+private_key = { file = "~/.config/keys/example-app.private-key.pem" }
+
+[capabilities."own.repo.fetch"]
+kind = "git_fetch"
+upstream = "gh"
+permissions = { contents = "read" }
+repos = ["example-org/example-repo"]
+
+[capabilities."own.repo.push"]
+kind = "git_push"
+upstream = "gh"
+permissions = { contents = "write" }
+repos = ["example-org/example-repo"]
+branch_prefix = "bot/"
+```
+
+`private_key` is required and has exactly one of `env`, `file`, or `helper`, with the same source and file permission rules above. It is not part of the upstream definition sent to the host. The PEM must be 1–8192 UTF-8 bytes, with no control bytes except line feeds and carriage returns, and a line beginning `-----BEGIN `. It is sent as read, including trailing newlines. The gateway parses one RSA PEM block and tolerates surrounding whitespace and CRLF.
+
+Omitting `repos` permits every repository of every owner in `installations`; the approval and sending tables show those owners as `all repos of …`. An empty `repos` list is shown as `(empty: the host refuses it)`; omit the key to grant all installed owners. Anything outside printable ASCII is shown escaped, so two different values never look alike. The tables also show fetch or push, push branch prefix and enabled tag, delete and update permissions, and the key source, App ID and installed owners. The host column shows `api_base` (default `https://api.github.com`) because the key signs a token request sent there; it also shows `git_base` when supplied. Inspect both before approving. A push requires a nonempty branch prefix; tags, deletes and updates default to false.
+
+The App key can do everything its installation permits; the sandbox gets only what its capabilities allow. The host's programs hold the key in memory while the sandbox runs and write it nowhere. The gateway mints short-lived tokens that never enter the guest. Name a pair `own.<stem>.fetch` and `own.<stem>.push`, then clone with `git clone cap::own.<stem>/<owner>/<repo>`. A fetch capability alone is fine; a push without its matching capability is `not_granted`. See the [git capability guide](cap.md#git).
 
 ## Approval and refusals
 

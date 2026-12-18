@@ -82,6 +82,8 @@ impl Seen {
 #[derive(Debug, Clone)]
 pub struct Issued {
     pub token: String,
+    /// The App JWT used for the mint that issued it.
+    pub jwt: String,
     pub installation: u64,
     pub repo: String,
     pub permissions: Value,
@@ -121,6 +123,10 @@ pub struct Knobs {
     pub stall: Option<Duration>,
     /// A mint waits this long for its answer.
     pub stall_mint: Option<Duration>,
+    /// Hold mint replies until a test releases one permit.
+    pub mint_gate: Option<Arc<tokio::sync::Notify>>,
+    /// Hold upload-pack replies until released.
+    pub upload_gate: Option<Arc<tokio::sync::Notify>>,
     /// A Git answer's body goes out in pieces of this size, this far apart.
     pub trickle: Option<(usize, Duration)>,
     /// An API answer carries this many more bytes, and says its length.
@@ -221,7 +227,7 @@ impl State {
         };
         let mut issued = self.issued.lock().unwrap();
         let token = format!("tok-{}-{}", issued.len() + 1, self.salt);
-        issued.push(Issued { token: token.clone(), installation, repo: repo.to_string(), permissions: ask["permissions"].clone() });
+        issued.push(Issued { token: token.clone(), jwt: jwt.to_string(), installation, repo: repo.to_string(), permissions: ask["permissions"].clone() });
         let answer = json!({
             "token": token,
             "expires_at": rfc3339(now() + 3600),
@@ -271,17 +277,24 @@ impl State {
         self.seen.lock().unwrap().push(seen.clone());
         let path = seen.path.clone();
         if let Some(id) = path.strip_prefix("/app/installations/").and_then(|r| r.strip_suffix("/access_tokens")) {
-            let wait = self.knobs.lock().unwrap().stall_mint;
+            let (wait, gate) = {
+                let knobs = self.knobs.lock().unwrap();
+                (knobs.stall_mint, knobs.mint_gate.clone())
+            };
+            if let Some(gate) = gate { gate.notified().await; }
             if let Some(wait) = wait {
                 tokio::time::sleep(wait).await;
             }
             return Ok(self.mint(&seen, id));
         }
 
-        let (stall, redirect) = {
+        let (stall, redirect, gate) = {
             let knobs = self.knobs.lock().unwrap();
-            (knobs.stall, knobs.redirect.clone())
+            (knobs.stall, knobs.redirect.clone(), knobs.upload_gate.clone())
         };
+        if seen.method == "POST" && path.ends_with("/git-upload-pack") {
+            if let Some(gate) = gate { gate.notified().await; }
+        }
         if let Some(wait) = stall {
             tokio::time::sleep(wait).await;
         }

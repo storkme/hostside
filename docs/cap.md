@@ -649,12 +649,12 @@ retries. Both fail closed, and both are visible in the runner's log.
 
 ## A trusted client's own capabilities
 
-*Proposal 0013, stages 1 and 2: own HTTP routes and APIs.*
+*Proposal 0013, stages 1 and 2: own HTTP routes, APIs and Git.*
 
 A **trusted** client (`"trusted": true` in the principal, above) may send,
 beside a sandbox's grants, capabilities **of its own**: HTTP APIs the client
-holds the keys of, each reached by the gateway with that key and by the
-menu's own rules for an `http` upstream and an `http_route` or `http_api`. They are the
+holds the keys of, and Git capabilities over its own GitHub App. The
+gateway applies the menu's rules to each. They are the
 client's, not the operator's: the operator names none in a table and
 judges none, and each is held for one sandbox's session alone. An
 own capability is not a grant (`NG-70`): no grant names one, no scope
@@ -676,9 +676,15 @@ ceiling is its definition's own.
 
 | | |
 |---|---|
-| `upstreams` | at most 8, each `{"kind":"http","base":…,"auth":…,"timeout_secs":…}`. `kind` is `http` and nothing else. `base` is the menu's: `https://host[:port][/prefix]`. `auth`, optional, is `{"kind":"bearer"}` or `{"kind":"header","header":"X-Custom-Token"}`, the header by the menu's rule for a credential's (a token of at most 64 letters, digits and `-`, and never one the gateway strips from a caller's request: `authorization` alone of those is taken). `timeout_secs` is 1 to 300, 60 when left out. **No other key**: `allow_private` and `ca_file` are the operator's alone (`H-60`), and a file of the host's (`bearer_file` and the rest) is not a source here: a key's source is the client (`NG-67`) |
-| `capabilities` | at most 8, each an `http_route` or `http_api` by the menu's rules (*`kind = "http_route"`* and *`kind = "http_api"`*, above), with these differences. Its name **begins `own.`** and is `own.` never alone (`H-58`); the rest is the menu's rule for a name. Its `upstream` is one of **this part's** upstreams (`H-57`). `ceiling.per_day` is refused (`NG-71`); the other five keys are the kind's, and a key left out is its default, `per_minute = 5` among them. The header its upstream's `auth` names is not one of its `allow_headers`. A `github_*` key, `permissions` and `repos` are refused as on an `http` upstream of the menu's |
-| `keys` | a string for each upstream that has an `auth`, and for **no other**: 1 to 4096 bytes, and a value a header carries. A key for any other upstream refuses the part whole: `no_upstream` for one the part does not name, `key` for one that has no `auth` (no key is sent for it, so none belongs: it is not dropped and the part kept) |
+| `upstreams` | At most 8 in all. An `http` upstream takes `kind`, `base`, optional `auth` (`bearer` or `header` with `header`), and optional `timeout_secs`. A `github_app` takes exactly `kind`, `app_id`, `installations`, and optionally `api_base`, `git_base`, `timeout_secs`: the menu's defaults and checks apply. Both bases follow the same address rule as an own HTTP `base`. No `private_key_file`, `allow_private`, `ca_file`, or other key is accepted. The operator's `[own] allow_private` alone can lift the address rule. |
+| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Names start `own.` and are never `own.` alone. Each upstream must be in the same part. `ceiling.per_day` is refused; other ceiling keys take the kind's defaults. GitHub route keys, including pull request keys, are refused on own routes. |
+| `keys` | For each authenticated HTTP upstream, a header value of 1 to 4096 bytes. For each GitHub App, required PEM text of 1 to 8192 bytes, an RSA private key in PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`) form. The gateway parses the same bytes as the menu's key loader; no host file is named or read. A key for an unknown upstream is `no_upstream`; a key for an HTTP upstream with no auth is `key`. |
+
+An own `git_fetch` takes `kind`, `description`, `upstream`, `permissions`,
+`repos` and `ceiling`; an own `git_push` also takes `branch_prefix`,
+`allow_tags`, `tag_prefix`, `allow_delete`, `allow_update_existing` and
+`protected_refs`. The menu's Git rules above define each key. A missing
+`repos` allows repositories under the owners in `installations`.
 
 An own `http_api` takes exactly `kind`, `upstream`, `description`, `methods`,
 `allow_prefixes`, `allow_query`, `allow_query_keys`, `allow_headers`, and
@@ -690,10 +696,8 @@ MCP needs no separate kind: use a route or API with `content-type`, `accept`,
 [MCP servers example](capabilities-file.md#mcp-servers).
 
 **Judged as the menu is.** Each upstream goes through the gateway's own
-check for an `http` upstream, by the one function the menu's own load goes
-through (`config::check_http_upstream`: the name, the base, the timeout,
-the credential's header), and each capability through its check for an
-`http_route` or `http_api` (`config::check_capability`, with `check_header_not_credential`:
+check for its kind, including the GitHub App installations and the address rule, and each capability through its menu check for an
+`http_route`, `http_api`, `git_fetch` or `git_push` (`config::check_capability`, with `check_header_not_credential`:
 the path form, the six methods, a template's placeholders, the body rules,
 a credential's header) (`crates/cap-gateway/src/own.rs`), so a rule the
 menu holds an own definition to holds it too, and a rule added to the menu's
@@ -718,14 +722,14 @@ never echoed as it came: where the name is off the rule, the literal
 | `not_a_part` | `own` is not an object; a key other than `upstreams`, `capabilities` and `keys`; one of the three that is not an object (`null` and absent are the same, none); a definition (an upstream's, an `auth`'s, a capability's, a `ceiling`'s) that is not an object |
 | `too_many` | more than 8 upstreams, or more than 8 capabilities |
 | `bad_definition` | a name off the menu's rule (an upstream's `^[a-z0-9][a-z0-9_-]{0,63}$`, a capability's `^[a-z0-9][a-z0-9._-]{0,63}$`); a `base` that does not parse; an `auth` of another shape; a `timeout_secs` out of 1 to 300; and anything the menu's own check refuses, in its words: a key missing, `methods` empty or not one of the six, a `path_template` that does not parse, a `description` over 512 bytes or with a control character, a ceiling's key out of its range, an `allow_headers` entry that is not a lowercase header a caller may send on, an `allow_query_keys` entry off its form, body rules on a method that carries no body |
-| `kind` | an upstream's `kind` is not `http`; a capability's `kind` is neither `http_route` nor `http_api` |
+| `kind` | an unsupported upstream or capability kind; an own HTTP route or API on a GitHub App; or an own Git capability on an HTTP upstream |
 | `prefix` | a capability's name that does not begin `own.`, or is `own.` alone |
-| `not_allowed` | a key a definition does not take: `allow_private`, `ca_file`, a file of the host's in `auth`, the GitHub keys, `permissions`, `repos`; and the header its upstream's key goes in, written among a capability's `allow_headers` |
+| `not_allowed` | a key a definition does not take, including `allow_private`, `ca_file`, `private_key_file`, and GitHub route keys on an own route; or the credential header in `allow_headers` |
 | `address` | a `base` that is not `https` and a name, while `[own] allow_private` is off |
 | `per_day` | `ceiling.per_day`, written |
 | `upstream` | a capability whose `upstream` the part does not hold |
-| `no_key` | an upstream with an `auth` and no key in `keys` |
-| `key` | a key that is not a string of 1 to 4096 bytes, or not a value a header carries; or a key for an upstream that has no `auth` (no key is its own, so none belongs) |
+| `no_key` | an authenticated HTTP upstream or GitHub App without a key in `keys` |
+| `key` | an HTTP key outside 1 to 4096 bytes or not a header value; an App key outside 1 to 8192 bytes or not a supported PEM key; or a key for an HTTP upstream without `auth` |
 | `no_upstream` | a key for an upstream the part does not name |
 
 Those thirteen are every word a refusal of a part ends with (`own::WORDS`;
@@ -758,7 +762,7 @@ capabilities cannot be called from another** (`H-59`), as its grants
 cannot. The call is made as the menu's capability of its kind: an
 `http_route` follows its method, template, query, header and body rules; an
 `http_api` follows its method, prefix, query and header rules, with no body
-rules. The gateway
+rules. For those two kinds the gateway
 attaches **the client's key** in the `auth`'s header (`Authorization: Bearer
 …` or the header's own), and **a caller's `Authorization`, its own header
 of that name, and every header the gateway strips are never sent on**
@@ -773,6 +777,8 @@ a name that passes it and then fails the address rule, or does not resolve,
 is the caller's `502` `upstream_error`, as for any menu upstream, with the
 reason in the log alone (`address_refused`, `lookup_failed`).
 
+An own Git call uses the menu's smart HTTP exchange and push ref policy. Its token is minted for one repository with the capability's permissions. Each own set has its own App objects and token cache, separate from the host's and every other sandbox's. Replacing the part or clearing the slot cancels its calls and drops that set and its cached tokens. If a token request is already in flight, the gateway stops waiting for it; the upstream may still finish that request, but its answer cannot be used by the cancelled call. When `repos` is absent, the capability covers repositories under the App's installed owners. The shared pull-request memo cannot be reached by an own capability: own routes refuse the GitHub pull keys, and Git calls do not use it.
+
 **Counts.** `per_minute` and `concurrent` are kept as the menu's are: in
 memory, per sandbox and name (*Limits*); a slot's `clear` and `counts`
 answer an own name's counters under its name. **No unit
@@ -783,10 +789,11 @@ there. Both counts start again when the gateway restarts, as the menu's do.
 
 **`GET /_grants`** lists an own capability beside the menu's, by the same
 words (`K-151`): its `kind`, `description`, `call`, `methods`, `headers`,
-`query`, `scope` (`{}`) and `limits` with no `per_day`. An `http_route`
-shows `path` and the body rules it sets; an `http_api` shows `paths`. There
-is no `used_today`, since nothing is counted. The
-upstream's name, its base and its key are in nothing a caller reads.
+`query`, `scope` and `limits` with no `per_day`. An `http_route`
+shows `path` and the body rules it sets; an `http_api` shows `paths`; a git
+entry shows its remote, repository scope and push policy as a menu entry
+does. There is no `used_today`, since nothing is counted. The
+upstream's name, bases, App id, installation ids and key are in nothing a caller reads.
 
 **The audit and the metrics.** A call to an own name is a row as any
 call's: who, the capability's **name**, the method, the path under it, the
@@ -1029,7 +1036,7 @@ broker's clients, and may share a name with one.
 `git_fetch` and `git_push` carry Git's smart HTTP (protocol v0) for one
 repository, and nothing else of the code host. In a guest, Git reaches
 them through its remote helper: `git clone cap::github/<owner>/<repo>`
-([engine.md](engine.md); `crates/agent/src/bin/git_remote_cap.rs`).
+([engine.md](engine.md); `crates/agent/src/bin/git_remote_cap.rs`). For a pair named `own.<stem>.fetch` and `own.<stem>.push`, use `git clone cap::own.<stem>/<owner>/<repo>`. A fetch capability alone permits cloning; a push without the matching capability is `not_granted`. The helper never falls back between the menu and own names.
 
 **The creator's hint.** When the gateway refuses a call of `git.fetch` or
 `git.push` with `scope` or `not_granted` (403; not `revoked`, a rate limit, an

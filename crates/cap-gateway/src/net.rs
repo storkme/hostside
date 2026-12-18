@@ -110,7 +110,14 @@ pub struct AppUp {
     pub git: Target,
     pub installations: BTreeMap<String, u64>,
     pub timeout: Duration,
-    key_file: PathBuf,
+    key_file: Option<PathBuf>,
+}
+
+impl AppUp {
+    /// A client's App, whose key is already in memory and is never reloaded from a file.
+    pub(crate) fn own(name: String, app_id: u64, api: Target, git: Target, installations: BTreeMap<String, u64>, timeout: Duration, key: AppKey) -> AppUp {
+        AppUp { app: App::new(name, app_id, api, timeout, key), git, installations, timeout, key_file: None }
+    }
 }
 
 pub struct Net {
@@ -174,7 +181,7 @@ impl Net {
                                 git,
                                 installations: installations.clone(),
                                 timeout,
-                                key_file: private_key_file.clone(),
+                                key_file: Some(private_key_file.clone()),
                             }),
                         );
                     }
@@ -194,11 +201,9 @@ impl Net {
         }
     }
 
-    /// The net of one slot's own set (proposal 0013): its `http` upstreams
-    /// alone, each with the key sent for it; the host's own address list,
-    /// shared; no GitHub App, and a minter nothing uses.
-    pub(crate) fn with_http(http: BTreeMap<String, Arc<HttpUp>>, own: Arc<Own>) -> Net {
-        Net { own, minter: Minter::new(), http, apps: BTreeMap::new() }
+    /// One slot’s own upstreams and minter, sharing only the host address list.
+    pub(crate) fn with_own(http: BTreeMap<String, Arc<HttpUp>>, apps: BTreeMap<String, Arc<AppUp>>, own: Arc<Own>) -> Net {
+        Net { own, minter: Minter::new(), http, apps }
     }
 
     /// The upstreams the address rule does not guard, for a warning at the start.
@@ -224,7 +229,8 @@ impl Net {
             }
         }
         for (name, up) in &self.apps {
-            match key(&up.key_file) {
+            let Some(file) = &up.key_file else { continue };
+            match key(file) {
                 Ok(k) => up.app.set_key(k),
                 Err(_) => failed.push(name.clone()),
             }

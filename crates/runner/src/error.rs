@@ -1,7 +1,8 @@
 //! The API's errors: `{"error":{"code","message"}}` with a closed `code`
 //! (docs/runner.md, *The API*). A message says the cause in the host's
-//! words: never a name a guest asked for, never a byte of a body. One code
-//! adds fields: `grant_refused`, with `grant` and `word`.
+//! words: never a name a guest asked for, never a byte of a body. Two codes
+//! add fields: `grant_refused`, with `grant` and `word`, and `own_refused`,
+//! with `where` and `word` ([`Refused`], one of the two and never both).
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -12,9 +13,9 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
-    /// `grant` and `word`, for `grant_refused`: a grant of the call's own
-    /// `grants`, and the gateway's closed word for why it refused it.
-    pub grant: Option<RefusedGrant>,
+    /// What a refused registration adds to the body: the grant refused, with
+    /// its word, or the own part refused, with where and its word.
+    pub refused: Option<Refused>,
 }
 
 /// A grant the gateway refused at a registration: its name, as the call's
@@ -26,9 +27,27 @@ pub struct RefusedGrant {
     pub word: &'static str,
 }
 
+/// An own part the gateway refused at a registration (proposal 0013): where,
+/// as the gateway says it (`part`, or `upstream <name>`, `capability <name>`
+/// or `key <name>`, the literal `(name)` where the name is off the menu's
+/// rule: a name, never a definition's text), and one of its closed words
+/// ([`crate::cap::OWN_WORDS`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedOwn {
+    pub r#where: String,
+    pub word: &'static str,
+}
+
+/// The fields of the two refusal codes: one of the two, never both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    Grant(RefusedGrant),
+    Own(RefusedOwn),
+}
+
 impl ApiError {
     fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> ApiError {
-        ApiError { status, code, message: message.into(), grant: None }
+        ApiError { status, code, message: message.into(), refused: None }
     }
     pub fn bad_request(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
@@ -38,10 +57,10 @@ impl ApiError {
     /// after the session's start", and the broker answers from its N (`lifetime_secs_in`,
     /// crates/broker/src/runner.rs): the words keep that shape.
     pub fn too_long(message: impl Into<String>) -> ApiError {
-        ApiError { status: StatusCode::BAD_REQUEST, code: "too_long", message: message.into(), grant: None }
+        Self::new(StatusCode::BAD_REQUEST, "too_long", message)
     }
     pub fn too_big(message: impl Into<String>) -> ApiError {
-        ApiError { status: StatusCode::BAD_REQUEST, code: "too_big", message: message.into(), grant: None }
+        Self::new(StatusCode::BAD_REQUEST, "too_big", message)
     }
     pub fn not_found(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
@@ -64,7 +83,15 @@ impl ApiError {
     /// `boot_failed`, as before.
     pub fn grant_refused(grant: String, word: &'static str) -> ApiError {
         let mut e = Self::new(StatusCode::BAD_REQUEST, "grant_refused", "capability registration failed: the gateway refused a grant");
-        e.grant = Some(RefusedGrant { grant, word });
+        e.refused = Some(Refused::Grant(RefusedGrant { grant, word }));
+        e
+    }
+    /// The gateway refused the own part the call sent (proposal 0013): where and its closed
+    /// word travel as fields, as a refused grant's name and word do. Only where the runner
+    /// sent a part, and both are the gateway's closed forms (`cap.rs`, `SetError::Own`).
+    pub fn own_refused(r#where: String, word: &'static str) -> ApiError {
+        let mut e = Self::new(StatusCode::BAD_REQUEST, "own_refused", "capability registration failed: the gateway refused the sandbox's own capabilities");
+        e.refused = Some(Refused::Own(RefusedOwn { r#where, word }));
         e
     }
     /// `cap_enabled` was asked of a runner that has no capability setup: its
@@ -91,9 +118,16 @@ impl std::fmt::Display for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut error = serde_json::json!({"code": self.code, "message": self.message});
-        if let Some(RefusedGrant { grant, word }) = self.grant {
-            error["grant"] = serde_json::json!(grant);
-            error["word"] = serde_json::json!(word);
+        match self.refused {
+            Some(Refused::Grant(RefusedGrant { grant, word })) => {
+                error["grant"] = serde_json::json!(grant);
+                error["word"] = serde_json::json!(word);
+            }
+            Some(Refused::Own(RefusedOwn { r#where, word })) => {
+                error["where"] = serde_json::json!(r#where);
+                error["word"] = serde_json::json!(word);
+            }
+            None => {}
         }
         let body = serde_json::json!({"error": error});
         (self.status, Json(body)).into_response()
@@ -134,6 +168,20 @@ mod tests {
                 "word": "unknown_capability",
             }})
         );
+        // A refused own part: `where` and `word`, and the two codes never mix.
+        let r = ApiError::own_refused("capability own.x".into(), "per_day").into_response();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"error": {
+                "code": "own_refused",
+                "message": "capability registration failed: the gateway refused the sandbox's own capabilities",
+                "where": "capability own.x",
+                "word": "per_day",
+            }})
+        );
+        assert_eq!(ApiError::grant_refused("g".into(), "kind").refused, Some(Refused::Grant(RefusedGrant { grant: "g".into(), word: "kind" })));
         // The other codes' bodies are as before: no empty fields.
         let r = ApiError::no_capabilities().into_response();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
@@ -148,5 +196,7 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             serde_json::json!({"error": {"code": "boot_failed", "message": "capability registration failed"}})
         );
+        // Small enough that no caller's `Result` grows a clippy lint for it.
+        assert_eq!(std::mem::size_of::<ApiError>(), 96, "as before the own part: one refusal beside the rest, and no clippy lint for a large Err");
     }
 }

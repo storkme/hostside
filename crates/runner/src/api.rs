@@ -21,7 +21,7 @@ use tokio::net::unix::SocketAddr;
 use tokio::net::{UnixListener, UnixStream};
 use tracing::Instrument;
 
-use crate::cap::Principal;
+use crate::cap::{OwnPart, Principal};
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::runtime::DiskSpec;
@@ -59,6 +59,14 @@ pub struct CreateBody {
     /// `GET /v1/vms/{id}/connections` once it has ended. Off unless asked.
     #[serde(default)]
     pub audit_connections: bool,
+    /// A trusted client's own capabilities (proposal 0013): an object the runner carries to
+    /// the gateway with the slot's registration and reads nowhere (`cap.rs`, `OwnPart`). Absent
+    /// is none. Anything else given is `bad_request` in a fixed sentence that quotes nothing
+    /// of the body: a string, an array, and a JSON `null` too. Which is why this is a `Value`
+    /// under [`given`] and not an `OwnPart`: serde's own refusal would quote the body's value,
+    /// and serde's own `Option` reads `null` as absent.
+    #[serde(default, deserialize_with = "given")]
+    pub own: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +101,9 @@ pub struct StartBody {
     /// As `CreateBody::audit_connections`.
     #[serde(default)]
     pub audit_connections: bool,
+    /// As `CreateBody::own`, read the same way ([`given`]): absent is none, a `null` given is refused.
+    #[serde(default, deserialize_with = "given")]
+    pub own: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -120,10 +131,42 @@ pub struct NamesBody {
 #[serde(deny_unknown_fields)]
 pub struct GrantsBody {
     pub grants: serde_json::Value,
+    /// A change of grants: `{"grants":{…}}`. A revoke (proposal 0013, `H-63`) is
+    /// `"revoke": true` beside empty grants: the grants go empty, and the sandbox's own
+    /// capabilities go with them. Only `true` is taken. Absent is no revoke; `false`, `null`
+    /// and any other type are `bad_request` in a fixed sentence (a `Value` for the same
+    /// reason as `CreateBody::own`).
+    #[serde(default, deserialize_with = "given")]
+    pub revoke: Option<serde_json::Value>,
 }
 
 type R = Result<Response, ApiError>;
 type JR<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+
+/// A field that may be absent or given, read so that the two are apart: absent is `None`, and
+/// a JSON `null` is `Some(Null)`, a value given and not an absent one. Serde's own `Option`
+/// makes no difference between the two (`null` and a missing field both read `None`); the
+/// API's rules do: `own` is an object or absent, `revoke` is `true` or absent.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
+/// The `own` of a create's or a start's body: an object, carried unread; absent, none;
+/// anything else given (`null` included) `bad_request`, in a fixed sentence that quotes
+/// nothing of the body.
+fn own_part(v: Option<serde_json::Value>) -> Result<Option<OwnPart>, ApiError> {
+    OwnPart::of_body(v).map_err(|_| ApiError::bad_request("own must be a JSON object"))
+}
+
+/// The `revoke` of a change of grants: `true`, or absent: not a revoke. `false`, `null` and
+/// any other type are `bad_request`, in a fixed sentence.
+fn revoke(v: Option<serde_json::Value>) -> Result<bool, ApiError> {
+    match v {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(true)) => Ok(true),
+        Some(_) => Err(ApiError::bad_request("revoke must be true, or left out")),
+    }
+}
 
 fn policy(names: Vec<String>, any_name: bool) -> Policy {
     Policy { names, any_name }
@@ -268,6 +311,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         principal: b.principal,
         grants: b.grants,
         audit_connections: b.audit_connections,
+        own: own_part(b.own)?,
     };
     to_its_end(async move { created(rt.create(req).await?) }).await
 }
@@ -285,6 +329,7 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         principal: b.principal,
         grants: b.grants,
         audit_connections: b.audit_connections,
+        own: own_part(b.own)?,
     };
     to_its_end(async move { ok(rt.start(&id, req).await?) }).await
 }
@@ -322,7 +367,8 @@ async fn names(State(rt): State<Shared>, Path(id): Path<String>, body: JR<NamesB
 
 async fn grants(State(rt): State<Shared>, Path(id): Path<String>, body: JR<GrantsBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
-    to_its_end(async move { ok(rt.set_grants(&id, b.grants).await?) }).await
+    let revoke = revoke(b.revoke)?;
+    to_its_end(async move { ok(rt.set_grants(&id, b.grants, revoke).await?) }).await
 }
 
 /// A query of `name=value` pairs, every name one of `known` and given once, every value a

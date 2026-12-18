@@ -497,7 +497,7 @@ runner's client is [runner.md](runner.md), *The capability front*.
 | line | answer | |
 |---|---|---|
 | `{"op":"claim","instance":n,"slots":[[slot,generation],…]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | what the runner holds, each slot with the generation it last set it with, and which runner process it is: `instance` is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's `instance`, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number **and** generation **and** `instance`, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not `[slot, generation]` pairs, names a slot twice, or comes without `instance` or with one that is not an unsigned integer, is refused whole (`claim: slots: not [slot, generation] pairs`, `claim: a slot twice`, `claim: instance: not an unsigned integer`) and changes nothing. So is a claim under an `instance` other than the one the connection holding the registration claimed with, while that connection has not ended (`claim: another runner holds the registration`: *One runner at a time*, below). The runner's `set` for each claimed slot follows (*A reconnect*, below) |
-| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}}[,"own":{…}\|null]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). The runner answers a create with the two ([runner.md](runner.md), *The API*) and the broker hands them to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
+| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}}[,"own":{…}\|null]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands a grant's on to the client (SPEC.md, *Capabilities*), and a part's when its stage is built; the gateway's own log keeps the word alone |
 | `{"op":"clear","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's end; `caps` is its counters (*Counters*) |
 | `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
 
@@ -649,10 +649,12 @@ retries. Both fail closed, and both are visible in the runner's log.
 
 ## A trusted client's own capabilities
 
-*Proposal 0013, stage 1: the gateway's part, and only that. The design is
-the proposal's; this says what is built. The broker's checks, the runner's
-pass-through and the CLI are later stages, so today the part reaches the
-gateway only by a `set` a test writes (`tests/own.rs`).*
+*Proposal 0013, stage 1: the gateway's part, and the runner's. The design
+is the proposal's; this says what is built. The broker's checks and the CLI
+are later stages, so today the part reaches the gateway by a `set` a test
+writes (`tests/own.rs`) and by the runner when a caller of its API sends
+`own` ([runner.md](runner.md), *A client's own capabilities*), which no
+broker does yet.*
 
 A **trusted** client (`"trusted": true` in the principal, above) may send,
 beside a sandbox's grants, capabilities **of its own**: HTTP APIs the client
@@ -2361,10 +2363,12 @@ was is in the audit, by the time.
 
 **Not shown by a test:**
 
-- **A trusted client's own capabilities from a real guest.** No runner
-  sends the part yet (the later stages of proposal 0013), so `tests/own.rs`
-  writes the `set` itself: what the guest's front does with an own call is
-  what it does with any `http_route`'s, shown above for the menu's.
+- **A trusted client's own capabilities from a real guest.** The runner
+  passes the part through, and its own tests show that
+  ([runner.md](runner.md), *A client's own capabilities*), but no broker
+  sends it yet (a later stage of proposal 0013), so `tests/own.rs` writes
+  the `set` itself: what the guest's front does with an own call is what it
+  does with any `http_route`'s, shown above for the menu's.
 
 - **That GitHub knows a new token within the three seconds the gateway
   waits.** The request made again is shown against stand-ins that answer

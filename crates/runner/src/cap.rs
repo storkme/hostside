@@ -13,7 +13,13 @@
 //! clearing slots (`clear`) unconditionally in `end()` (returning per-capability `{granted, refused}`
 //! counters for `last_end.usage.caps`). A `set` the gateway refuses for one grant comes back as
 //! `SetError::Grant`, the grant and its closed word, for the runtime to answer a create with
-//! (`error::ApiError::grant_refused`). Every `claim` carries the registry's `instance`
+//! (`error::ApiError::grant_refused`). A trusted client's own capabilities (proposal 0013)
+//! travel the same way as the `own` of the slot's `set` ([`OwnPart`]), carried and never read:
+//! sent at a create or a start and at every reconnect, left alone by a change of grants, and
+//! dropped from the runner's memory first at a revoke; a part the gateway refuses comes back as
+//! `SetError::Own`, where and its closed word, in the gateway's closed forms alone: any other
+//! answer about a part is one fixed refusal, carrying nothing of the reply (`check_ok`). Every
+//! `claim` carries the registry's `instance`
 //! (`new_instance`): the gateway keeps a claimed slot only if this process set it, and one
 //! runner process holds the registration at a time: a claim under another `instance` while the
 //! holder's connection stands is refused, and this registry takes that as any refused claim
@@ -449,13 +455,15 @@ pub const SLOT_REFUSED_AFTER_CLAIM: &str = "capability register.sock: a slot's r
 /// length: the runner's own closed word, where there is no gateway's.
 pub const WORD_LINE_TOO_LONG: &str = "line_too_long";
 
-/// The `word` of [`SLOT_REFUSED_AFTER_CLAIM`] for a refused `set`: one of [`GRANT_WORDS`] when
-/// the gateway's refusal is or ends with one, else `refused`. A closed set: whatever else a
-/// reply's `error` holds, none of it reaches the line (an operator matches on the word, and a
-/// reply is not ours to journal).
+/// The `word` of [`SLOT_REFUSED_AFTER_CLAIM`] for a refused `set`: one of [`GRANT_WORDS`]
+/// or [`OWN_WORDS`] when the gateway's refusal is or ends with one, else `refused`. A closed
+/// set: whatever else a reply's `error` holds, none of it reaches the line (an operator matches
+/// on the word, and a reply is not ours to journal). An answer about a part outside the
+/// gateway's closed forms is [`REFUSED`] ([`check_ok`]), so its word is `refused`, never a
+/// last word of the reply's.
 fn refused_word(e: &SetError) -> &'static str {
     match e {
-        SetError::Grant { word, .. } => word,
+        SetError::Grant { word, .. } | SetError::Own { word, .. } => word,
         SetError::Other(s) => s.strip_prefix("the gateway refused the registration: ").and_then(grant_word).unwrap_or("refused"),
     }
 }
@@ -499,27 +507,129 @@ impl Principal {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+// ------------------------------------------------------- a sandbox's own capabilities
+
+/// A trusted client's own capabilities (proposal 0013, stage 1): the `own` object of a create's
+/// or a start's body, carried to the gateway as the `own` of the slot's `set` and read by the
+/// runner nowhere. It holds keys (`H-56`): no file, record, log line or error gets a byte of
+/// it, so its `Debug` prints a fixed word, and every struct that holds one (the API's request,
+/// [`SlotReg`], a [`RegCmd`]) prints no more of it than that.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub struct OwnPart(serde_json::Value);
+
+impl std::fmt::Debug for OwnPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnPart(..)")
+    }
+}
+
+/// An `own` that is given and is not an object (`null`, a string, an array, a number, a
+/// boolean): the API answers `bad_request`, in a fixed sentence that quotes nothing of the
+/// body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotAnObject;
+
+impl OwnPart {
+    /// The `own` field of a create's or a start's body, as the API reads it ([`crate::api`]):
+    /// `None` is the field absent, which is no part; `Some(v)` is a value given, of which an
+    /// object alone is the part. Anything else given is [`NotAnObject`], a JSON `null` as much
+    /// as a string or an array: absent and `null` are two things to the API, and only the
+    /// first is no part. (Not so on the line to the gateway, where `"own": null` is what a
+    /// revoke sends.) Nothing of the object is read.
+    pub fn of_body(v: Option<serde_json::Value>) -> Result<Option<OwnPart>, NotAnObject> {
+        match v {
+            None => Ok(None),
+            Some(v @ serde_json::Value::Object(_)) => Ok(Some(OwnPart(v))),
+            Some(_) => Err(NotAnObject),
+        }
+    }
+}
+
+/// What a `set` does to the own part of its slot (docs/cap.md, *What a `set` does to the
+/// part*).
+#[derive(Clone)]
+pub enum OwnArg {
+    /// A change of grants: the line carries no `own` key, and the gateway keeps the slot's
+    /// part; the runner keeps its copy of it too, for the sets of a reconnect.
+    Keep,
+    /// A create or a start: the line carries the part, or no `own` key; from then the slot
+    /// holds it (or none: nothing is restored from the session before).
+    Replace(Option<OwnPart>),
+    /// A revoke (`H-63`): the part leaves the runner's memory first, so no reconnect and no
+    /// retry can send it again, and then the line carries `"own": null`.
+    Revoke,
+}
+
+impl std::fmt::Debug for OwnArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OwnArg::Keep => f.write_str("Keep"),
+            OwnArg::Replace(own) => f.debug_tuple("Replace").field(own).finish(),
+            OwnArg::Revoke => f.write_str("Revoke"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
 struct SlotReg {
     slot: u16,
     uid: u32,
     generation: u64,
     principal: Principal,
     grants: serde_json::Value,
+    /// The part the slot holds, where it holds one: on every line the runner sends for it
+    /// (a create's, a start's, a reconnect's) and never on a change of grants'. Its `Debug`
+    /// is the fixed word alone ([`OwnPart`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own: Option<OwnPart>,
+}
+
+/// By hand, not derived: the part is printed as [`OwnPart`] prints, the fixed word alone.
+impl std::fmt::Debug for SlotReg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotReg")
+            .field("slot", &self.slot)
+            .field("uid", &self.uid)
+            .field("generation", &self.generation)
+            .field("principal", &self.principal)
+            .field("grants", &self.grants)
+            .field("own", &self.own)
+            .finish()
+    }
+}
+
+/// The `own` of a `set` line: the slot's part (no key where it holds none), no key at all,
+/// or `null`.
+#[derive(Clone, Copy)]
+enum LineOwn {
+    Slot,
+    Omit,
+    Null,
 }
 
 impl SlotReg {
     /// The `set` line the runner sends for the slot: the same at a create, at a grants change
     /// and after a reconnect, where it carries the generation the slot was last set with.
-    fn line(&self) -> serde_json::Value {
-        serde_json::json!({
+    fn line(&self, own: LineOwn) -> serde_json::Value {
+        let mut line = serde_json::json!({
             "op": "set",
             "slot": self.slot,
             "uid": self.uid,
             "generation": self.generation,
             "principal": self.principal,
             "grants": self.grants,
-        })
+        });
+        match own {
+            LineOwn::Slot => {
+                if let Some(part) = &self.own {
+                    line["own"] = serde_json::json!(part);
+                }
+            }
+            LineOwn::Omit => {}
+            LineOwn::Null => line["own"] = serde_json::Value::Null,
+        }
+        line
     }
 }
 
@@ -529,6 +639,7 @@ enum RegCmd {
         uid: u32,
         principal: Principal,
         grants: serde_json::Value,
+        own: OwnArg,
         reply: oneshot::Sender<Result<u64, SetError>>,
     },
     Clear {
@@ -579,7 +690,8 @@ impl CapRegistry {
         }
     }
 
-    /// Registers or updates active grants for `slot`, bumping `generation`.
+    /// Registers or updates active grants for `slot`, bumping `generation`, leaving the
+    /// slot's own part as it is (no `own` key on the line): the change of grants' call.
     /// A grant the gateway refused comes back as [`SetError::Grant`], named
     /// with its closed word; anything else is [`SetError::Other`].
     pub async fn set(
@@ -589,13 +701,28 @@ impl CapRegistry {
         principal: Principal,
         grants: serde_json::Value,
     ) -> Result<u64, SetError> {
+        self.set_with_own(slot, uid, principal, grants, OwnArg::Keep).await
+    }
+
+    /// As [`CapRegistry::set`], saying what the line does to the slot's own part ([`OwnArg`]):
+    /// a create or a start sends the part it was given, a revoke clears it first and sends
+    /// `null`. A part the gateway refused comes back as [`SetError::Own`], with where and its
+    /// closed word when both are the gateway's closed forms.
+    pub async fn set_with_own(
+        &self,
+        slot: u16,
+        uid: u32,
+        principal: Principal,
+        grants: serde_json::Value,
+        own: OwnArg,
+    ) -> Result<u64, SetError> {
         if !principal.is_valid() {
             return Err(SetError::Other("invalid principal".to_string()));
         }
         self.ensure_started();
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(RegCmd::Set { slot, uid, principal, grants, reply: tx })
+            .send(RegCmd::Set { slot, uid, principal, grants, own, reply: tx })
             .await
             .map_err(|_| SetError::Other("capability registry stopped".to_string()))?;
         rx.await.map_err(|_| SetError::Other("capability registry dropped reply".to_string()))?
@@ -689,12 +816,16 @@ impl RegConn {
 /// where they are plain ones (`unknown op`, from a gateway from before the op; `claim: a slot
 /// twice`; `claim: another runner holds the registration`, while another runner process holds
 /// the registration): neither names a grant, so nothing there is not ours to log. Anything
-/// else is `refused`, as [`refusal_word`] would have it.
+/// else is `refused`, as [`refusal_word`] would have it; and a reply that speaks of a part
+/// (`own: …`) is never the gateway's answer to these, so it is [`REFUSED`] here too, whatever
+/// it says ([`check_ok`]).
 fn refused(what: &str, reply: &serde_json::Value) -> SetError {
     let phrase = reply
         .get("error")
         .and_then(|v| v.as_str())
-        .filter(|e| !e.is_empty() && e.len() <= 80 && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ' || b == b':' || b == b'_'))
+        .filter(|e| {
+            !e.starts_with(OWN_PREFIX) && !e.is_empty() && e.len() <= 80 && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b' ' || b == b':' || b == b'_')
+        })
         .unwrap_or("refused");
     SetError::Other(format!("the gateway refused the {what}: {phrase}"))
 }
@@ -758,7 +889,7 @@ async fn claim_then_set(conn: &mut RegConn, instance: u64, active: &BTreeMap<u16
         return Err(e);
     }
     for entry in active.values() {
-        let (refusal, word) = match conn.roundtrip(&entry.line()).await {
+        let (refusal, word) = match conn.roundtrip(&entry.line(LineOwn::Slot)).await {
             Ok(r) => match check_ok(&r) {
                 Ok(()) => (None, String::new()),
                 Err(e) => {
@@ -788,6 +919,15 @@ async fn claim_then_set(conn: &mut RegConn, instance: u64, active: &BTreeMap<u16
     }
     Ok(())
 }
+
+/// How the gateway's refusal of a part begins (`own.rs`, `Refused`: `own: <where>: <word>`).
+const OWN_PREFIX: &str = "own:";
+
+/// The one refusal for a reply that speaks of a part and is not in the gateway's closed forms
+/// ([`own_refused`]): it carries nothing of the reply, to a caller or to the log. The last
+/// word of such a reply is not always a word: a where or a word off the forms may be text of
+/// the definition itself.
+const REFUSED: &str = "the gateway refused the registration: refused";
 
 /// The gateway's reason for a refusal, cut to its last word, as the gateway
 /// logs it itself (`register.rs`: closed, and no name with it). A word that
@@ -819,14 +959,74 @@ fn grant_word(w: &str) -> Option<&'static str> {
     GRANT_WORDS.iter().copied().find(|x| *x == w)
 }
 
-/// Why a `set` failed. The gateway's refusal of one named grant is kept
-/// apart: a create that asked for that grant by name is answered with it.
-/// Everything else is said in the host's words alone, and stays in the log.
+/// The gateway's closed words for a refused own part (`own::WORDS`, in
+/// crates/cap-gateway/src/own.rs, and docs/cap.md, *A trusted client's own capabilities*):
+/// what its `own: <where>: <word>` ends with. The runner has no dependency on the gateway: a
+/// copy, pointed at its source, and a test reads that source and holds the two together.
+pub const OWN_WORDS: &[&str] = &[
+    "address",
+    "bad_definition",
+    "key",
+    "kind",
+    "no_key",
+    "no_upstream",
+    "not_a_part",
+    "not_allowed",
+    "per_day",
+    "prefix",
+    "too_many",
+    "untrusted",
+    "upstream",
+];
+
+fn own_word(w: &str) -> Option<&'static str> {
+    OWN_WORDS.iter().copied().find(|x| *x == w)
+}
+
+/// A name as the gateway's menu takes an upstream's or a credential's (`valid_plain_name`, in
+/// crates/cap-gateway/src/config.rs): `^[a-z0-9][a-z0-9_-]{0,63}$`.
+fn plain_name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b"_-".contains(&b))
+        })
+}
+
+/// The `<where>` of a refused part, as the gateway says it (docs/cap.md): `part`, or
+/// `upstream <name>`, `capability <name>` or `key <name>`, the name as the menu's rule takes
+/// it (`(name)` standing in where it does not: a sender's string is never echoed as it came).
+/// Only these forms are passed on to a caller; the refusal's name is a capability's own, never
+/// a definition's text.
+fn own_place_ok(place: &str) -> bool {
+    if place == "part" {
+        return true;
+    }
+    let Some((kind, name)) = place.split_once(' ') else { return false };
+    let name_ok = |rule: fn(&str) -> bool| name == "(name)" || rule(name);
+    match kind {
+        "upstream" | "key" => name_ok(plain_name_ok),
+        "capability" => name_ok(grant_name_ok),
+        _ => false,
+    }
+}
+
+/// Why a `set` failed. The gateway's refusal of one named grant, and of the own part, are
+/// kept apart: a create that asked for that grant, or that sent that part, is answered with
+/// where and the word. Everything else is said in the host's words alone, and stays in the
+/// log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetError {
     /// The gateway refused `grant` with `word`, one of [`GRANT_WORDS`].
     Grant { grant: String, word: &'static str },
-    /// Anything else: the socket, a timeout, a reply that does not read, a refusal of another kind.
+    /// The gateway refused the own part of the `set` at `place` (`own: <where>: <word>`: one
+    /// of the forms [`own_place_ok`] takes, nothing of a definition in it) with `word`, one of
+    /// [`OWN_WORDS`].
+    Own { place: String, word: &'static str },
+    /// Anything else: the socket, a timeout, a reply that does not read, a refusal of another
+    /// kind. An answer about a part that is not in the gateway's closed forms is [`REFUSED`],
+    /// the one text that carries nothing of the reply; a grant's refusal that is not in its
+    /// forms is its last word alone, as before.
     Other(String),
 }
 
@@ -834,7 +1034,9 @@ impl std::fmt::Display for SetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             // The word alone, as the gateway logs it: no name with it.
-            SetError::Grant { word, .. } => write!(f, "the gateway refused the registration: {word}"),
+            SetError::Grant { word, .. } | SetError::Own { word, .. } => {
+                write!(f, "the gateway refused the registration: {word}")
+            }
             SetError::Other(s) => f.write_str(s),
         }
     }
@@ -848,6 +1050,17 @@ fn grant_name_ok(s: &str) -> bool {
         && s.bytes().enumerate().all(|(i, b)| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b"._-".contains(&b))
         })
+}
+
+/// The gateway's refusal of a part as the runner passes it on: `own: <where>: <word>`
+/// (`own.rs`, `Refused`) with the where in one of its closed forms ([`own_place_ok`]) and the
+/// word one of its closed words ([`OWN_WORDS`]); `None` for any other text, whatever it says.
+fn own_refused(err: &str) -> Option<SetError> {
+    let (place, word) = err.strip_prefix("own: ")?.rsplit_once(": ")?;
+    if !own_place_ok(place) {
+        return None;
+    }
+    own_word(word).map(|word| SetError::Own { place: place.to_string(), word })
 }
 
 fn check_ok(reply: &serde_json::Value) -> Result<(), SetError> {
@@ -864,6 +1077,13 @@ fn check_ok(reply: &serde_json::Value) -> Result<(), SetError> {
                     return Err(SetError::Grant { grant: name.to_string(), word });
                 }
             }
+        }
+        // A refused own part: `own: <where>: <word>`, kept apart in its closed forms alone.
+        // Any other answer that begins so is [`REFUSED`], and nothing of it goes on: a reply
+        // is not ours to journal or to pass on, and a where or a word off the forms may be
+        // text of the definition itself (a name, a key).
+        if err.starts_with(OWN_PREFIX) {
+            return Err(own_refused(err).unwrap_or_else(|| SetError::Other(REFUSED.to_string())));
         }
         return Err(SetError::Other(format!("the gateway refused the registration: {}", refusal_word(err))));
     }
@@ -955,7 +1175,7 @@ async fn handle_reg_cmd(
     cmd: RegCmd,
 ) {
     match cmd {
-        RegCmd::Set { slot, uid, principal, grants, reply } => {
+        RegCmd::Set { slot, uid, principal, grants, own, reply } => {
             let res = handle_set(
                 register_sock,
                 service_uid,
@@ -967,6 +1187,7 @@ async fn handle_reg_cmd(
                 uid,
                 principal,
                 grants,
+                own,
             )
             .await;
             let _ = reply.send(res);
@@ -994,7 +1215,16 @@ async fn handle_set(
     uid: u32,
     principal: Principal,
     grants: serde_json::Value,
+    own: OwnArg,
 ) -> Result<u64, SetError> {
+    // A revoke drops the part from the runner's memory before anything else in this call: a
+    // reconnect below (the claim and the sets of one), the retry after a dropped write, and the
+    // reconnect loop from now on all find the slot without it (`H-63`).
+    if matches!(own, OwnArg::Revoke) {
+        if let Some(entry) = active.get_mut(&slot) {
+            entry.own = None;
+        }
+    }
     if conn.is_none() {
         match connect_and_claim(register_sock, service_uid, instance, active).await {
             Ok(c) => *conn = Some(c),
@@ -1007,8 +1237,20 @@ async fn handle_set(
     }
     *generation += 1;
     let gen = *generation;
-    let entry = SlotReg { slot, uid, generation: gen, principal, grants };
-    let msg = entry.line();
+    // Whether the call sends a part (a create's or a start's): the one refusal of a retry
+    // that is still answered as the gateway's own (below).
+    let sent_own = matches!(&own, OwnArg::Replace(Some(_)));
+    // What the slot holds from this set on, and what the line says of it: a change of grants
+    // keeps the part and says nothing (no `own` key: the gateway keeps it too, docs/cap.md);
+    // a create or a start holds what it was given and sends it; a revoke holds none and
+    // sends `null`.
+    let (held, line_own) = match own {
+        OwnArg::Keep => (active.get(&slot).and_then(|e| e.own.clone()), LineOwn::Omit),
+        OwnArg::Replace(part) => (part, LineOwn::Slot),
+        OwnArg::Revoke => (None, LineOwn::Null),
+    };
+    let entry = SlotReg { slot, uid, generation: gen, principal, grants, own: held };
+    let msg = entry.line(line_own);
     let mut retried = false;
     let resp = match conn.as_mut().unwrap().roundtrip(&msg).await {
         Ok(r) => r,
@@ -1042,10 +1284,18 @@ async fn handle_set(
     match check_ok(&resp) {
         Ok(()) => {}
         // A refusal of the retry: the slot has left `active` and the service holds nothing for
-        // it, so the change is not "nothing changed". Not `Grant`, which callers answer as a
-        // refused change that leaves the guest as it was: the caller fails closed.
+        // it, so the change is not "nothing changed". Not `Grant` or `Own`, which callers
+        // answer as a refused change that leaves the guest as it was: the caller fails closed.
+        // The part of a create or a start that sent one is the exception. The gateway judges
+        // a `set` whole and touches nothing of a refused one, before or after a retry, so the
+        // line that went again was refused as cleanly as the first would have been: nothing is
+        // registered, and the call fails either way, with nothing of the guest left running.
+        // Its caller is told where and why, as it would have been the first time.
         Err(SetError::Grant { word, .. }) if retried => {
             return Err(SetError::Other(format!("the gateway refused the retried registration: {word}")));
+        }
+        Err(e @ SetError::Own { .. }) if retried && !sent_own => {
+            return Err(SetError::Other(format!("the gateway refused the retried registration: {}", refused_word(&e))));
         }
         Err(e) => return Err(e),
     }
@@ -2080,7 +2330,7 @@ mod tests {
         let (stop_tx, task) = standin(&sock, &st);
         let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
         let grants = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(48 * 1024))] } } });
-        let one = SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: grants.clone() }.line();
+        let one = SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: grants.clone(), own: None }.line(LineOwn::Slot);
         let one = serde_json::to_vec(&one).unwrap().len();
         assert!((47 * 1024..=49 * 1024).contains(&one), "one slot is about 48 KiB: {one}");
         assert!(one * 6 > LINE_MAX, "six of them cannot go in one line: the old `sync` could not have carried them");
@@ -2464,8 +2714,8 @@ mod tests {
         let (_stop_tx, task) = standin(&sock, &st);
         let huge = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(LINE_MAX))] } } });
         let mut active = BTreeMap::new();
-        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: huge });
-        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 4, principal: principal("sw-1"), grants: serde_json::json!({ "git.push": {} }) });
+        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: huge, own: None });
+        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 4, principal: principal("sw-1"), grants: serde_json::json!({ "git.push": {} }), own: None });
         let (res, log) = logged(async { connect_and_claim(&sock, Some(crate::linux::euid()), 7, &active).await }).await;
         assert!(res.is_ok(), "the sequence finished");
         let s = st.lock().unwrap();
@@ -2507,5 +2757,483 @@ mod tests {
         assert!(matches!(refused("principal"), SetError::Other(_)));
         assert!(matches!(refused("uid: another slot's"), SetError::Other(_)));
         assert_eq!(check_ok(&serde_json::json!({})).unwrap_err().to_string(), "register.sock unexpected reply");
+    }
+
+    /// The runner has no dependency on the gateway crate: its closed words for a refused own part
+    /// are a copy ([`OWN_WORDS`]), and this reads the gateway's source and holds the two together,
+    /// with the three shapes its `Refused` is worded in and the menu's rule for a plain name (a
+    /// capability's name is the broker's rule, as [`grant_name_ok`] copies it). When the gateway
+    /// changes any of them, this fails before the runner passes on a form of its own invention.
+    #[test]
+    fn own_words_and_forms_are_the_gateway_s_own() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/cap-gateway/src/own.rs")).expect("the gateway's source is in the workspace");
+        let mut consts = std::collections::BTreeMap::new();
+        for line in src.lines() {
+            let line = line.trim();
+            if let Some((name, value)) = line.strip_prefix("pub const ").and_then(|l| l.split_once(": &str = ")) {
+                let value = value.trim().trim_end_matches(';').trim_matches('"');
+                consts.insert(name.trim().to_string(), value.to_string());
+            }
+        }
+        let words_line = src.lines().map(str::trim).find(|l| l.starts_with("pub const WORDS: ")).expect("the gateway's WORDS");
+        let list = words_line.rsplit_once('[').unwrap().1.trim_end_matches("];");
+        let gateway: Vec<&str> = list.split(',').map(|w| consts[w.trim()].as_str()).collect();
+        let mut mine = OWN_WORDS.to_vec();
+        mine.sort();
+        let mut theirs = gateway.clone();
+        theirs.sort();
+        assert_eq!(mine, theirs, "OWN_WORDS is a copy of the gateway's own::WORDS");
+        for shape in ["own: part: {word}", "own: {kind} {name}: {word}", "own: {kind} (name): {word}"] {
+            assert!(src.contains(&format!("\"{shape}\"")), "the gateway words a refusal as `{shape}` no more");
+        }
+        assert!(src.contains("Refused::of(\"key\", \"\", false, BAD_DEFINITION)"), "an unnamed key's refusal is `(name)`'s");
+        let plain = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/cap-gateway/src/config.rs")).unwrap();
+        assert!(plain.contains("pub(crate) fn valid_plain_name(") && plain.contains("matches!(c, b'_' | b'-')"), "the menu's rule for a plain name is copied as plain_name_ok");
+        for (s, ok) in [("search", true), ("a-b_2", true), ("", false), ("Search", false), ("own.x", false), ("a.b", false), ("-a", false), ("-", false), ("(name)", false), (&"a".repeat(64), true), (&"a".repeat(65), false)] {
+            assert_eq!(plain_name_ok(s), ok, "{s:?}");
+        }
+        for (s, ok) in [("part", true), ("upstream search", true), ("key (name)", true), ("upstream (name)", true), ("capability own.x", true), ("capability (name)", true), ("capability own.x.y", true), ("key search", true),
+            ("", false), ("Part", false), ("part ", false), ("part: untrusted", false), ("upstream", false), ("upstream ", false), ("upstream Search", false), ("upstream own.x", false), ("key a.b", false), ("capability git.push", true), ("capability Own.X", false), ("capability (name): x", false), ("principal", false), ("upstream (name)", true), ("credential search", false), ("upstream  search", false), ("part part", false)] {
+            assert_eq!(own_place_ok(s), ok, "{s:?}");
+        }
+    }
+
+    /// The gateway's refusal of a part is kept apart (where and its closed word) only in its
+    /// closed forms; any other answer that speaks of a part is the one fixed refusal
+    /// ([`REFUSED`]); and `Display` and the refused-slot line carry the word alone, never the
+    /// place with a name in it on a line of the runner's own (the place is the caller's alone).
+    #[test]
+    fn a_gateway_refusal_of_a_part_is_kept_apart_only_in_its_closed_forms() {
+        let refused = |e: &str| check_ok(&serde_json::json!({ "ok": false, "error": e })).unwrap_err();
+        for w in OWN_WORDS {
+            let e = refused(&format!("own: capability own.x: {w}"));
+            assert_eq!(e, SetError::Own { place: "capability own.x".into(), word: w }, "{w}");
+            assert_eq!(e.to_string(), format!("the gateway refused the registration: {w}"), "the word alone");
+            assert_eq!(refused_word(&e), *w);
+            assert_eq!(refused(&format!("own: part: {w}")), SetError::Own { place: "part".into(), word: w });
+            assert_eq!(refused(&format!("own: upstream search: {w}")), SetError::Own { place: "upstream search".into(), word: w });
+            assert_eq!(refused(&format!("own: key (name): {w}")), SetError::Own { place: "key (name)".into(), word: w });
+        }
+        // Outside the forms: the one fixed refusal, the same for all of them. Nothing of the
+        // place is passed on, and nothing of the word either: a last word that is merely plain
+        // (`s3cr3t`) is not the gateway's closed word, and may be a definition's own text.
+        for odd in [
+            "own: capability own.x: s3cr3t",
+            "own: weird",
+            "own: capability Own.X: per_day",
+            "own: upstream Search: no_key",
+            "own: capability own.x: bad: per_day",
+            "own: capability : per_day",
+            "own: capability own.x: ",
+            "own: ",
+            "own:",
+            "own: part: Sec-ret",
+            "own: key (name): ",
+            "own:capability own.x: per_day",
+        ] {
+            let e = refused(odd);
+            assert_eq!(e, SetError::Other(REFUSED.to_string()), "{odd:?}");
+            assert_eq!(refused_word(&e), "refused", "{odd:?}");
+            assert_eq!(refused(odd).to_string(), REFUSED, "{odd:?}");
+        }
+        // A grant's refusal is as before: a plain last word that is no closed one is the word.
+        assert_eq!(refused("grant x: not_a_word").to_string(), "the gateway refused the registration: not_a_word");
+        assert_eq!(REFUSED, "the gateway refused the registration: refused");
+        // The word alone on the runner's own lines.
+        let e = SetError::Own { place: "capability own.search.query".into(), word: "per_day" };
+        assert_eq!(WORD_LINE_TOO_LONG, "line_too_long");
+        assert!(refused_slot_line(0, WORD_LINE_TOO_LONG).ends_with("line_too_long\""), "the slot and the word alone");
+        assert_eq!(e.to_string(), "the gateway refused the registration: per_day");
+    }
+
+    /// A reply that speaks of a part (`own: …`) is never the gateway's answer to a `claim` or
+    /// to a `clear`, and is not passed on as one: `refused`, where its plain words would have
+    /// gone ([`refused`]).
+    #[test]
+    fn a_claim_or_clear_answer_that_speaks_of_a_part_is_not_passed_on() {
+        for what in ["claim", "clear after a refused set"] {
+            for e in ["own: capability own.x: s3cr3t", "own: weird", "own: capability own.x: per_day", "own: ", "own:"] {
+                let e = refused(what, &serde_json::json!({ "ok": false, "error": e }));
+                assert_eq!(e.to_string(), format!("the gateway refused the {what}: refused"), "{e:?}");
+                assert_eq!(refused_word(&e), "refused");
+            }
+            assert_eq!(refused(what, &serde_json::json!({ "ok": false, "error": "unknown op" })).to_string(), format!("the gateway refused the {what}: unknown op"), "its plain words still go on");
+        }
+    }
+
+    /// An answer about a part outside the gateway's closed forms is the one fixed refusal, and
+    /// it leaves nothing of itself anywhere: not in the error's `Display`, nor its `Debug`, nor
+    /// in a log. A last word that is plain (`s3cr3t`) is not passed on as the word, as it was,
+    /// and no other text is either, a line break in it. In the sequence of a reconnect the
+    /// operator's line carries the slot and `refused` alone.
+    #[tokio::test]
+    async fn a_refusal_of_a_part_outside_the_forms_leaves_nothing_of_itself_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let part = own_part_for_test("k9");
+        // What no line of the runner's may hold: the word that is merely plain, the part's own
+        // marks, a place's text, a forged line, a quote and a character out of ASCII.
+        const MARKS: [&str; 10] = ["s3cr3t", "OWNPART-KEY-k9", "k9.ownpart.test", "own.x", "weird", "forged line", "Sec-ret", "quoted", "\u{1f511}", "capability Own.X"];
+        let replies = [
+            "own: capability own.x: s3cr3t",
+            "own: part: OWNPART-KEY-k9",
+            "own: upstream k9.ownpart.test: no_key",
+            "own: weird",
+            "own: capability Own.X: per_day",
+            "own: capability own.x: bad: per_day",
+            "own: capability own.x: ",
+            "own: ",
+            "own:",
+            "own:capability own.x: per_day",
+            "own: part: Sec-ret",
+            "own: part: \"quoted\" \u{1f511}",
+            "own: part: a\nERROR forged line of the runner's own",
+        ];
+        for reply in replies {
+            st.lock().unwrap().refuse_set = Some((0, reply));
+            let (e, log) = logged(async {
+                reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Replace(Some(part.clone()))).await.unwrap_err()
+            })
+            .await;
+            assert_eq!(e, SetError::Other(REFUSED.to_string()), "{reply:?}");
+            assert_eq!(refused_word(&e), "refused", "{reply:?}");
+            for text in [e.to_string(), format!("{e:?}"), log.clone()] {
+                for mark in MARKS {
+                    assert!(!text.contains(mark), "{reply:?} left \"{mark}\" in: {text}");
+                }
+            }
+        }
+
+        // The same answer to the `set` of a reconnect: the line is the slot's and the word's.
+        st.lock().unwrap().refuse_set = None;
+        reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(Some(part.clone()))).await.unwrap();
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let first = st.lock().unwrap().conns.len();
+        st.lock().unwrap().refuse_set = Some((0, "own: capability own.x: s3cr3t"));
+        let (stop_tx, task) = standin(&sock, &st);
+        let ((), log) = logged(async {
+            wait_for("slot 0's set refused again and cleared", || st.lock().unwrap().conns.get(first).is_some_and(|ops| ops.len() >= 3)).await;
+        })
+        .await;
+        assert_eq!(st.lock().unwrap().conns[first], vec!["claim", "set", "clear"], "the claim, the set refused, its clear");
+        assert_eq!(refused_slot_lines(&log), vec![refused_slot_line(0, "refused")], "{log}");
+        for mark in MARKS {
+            assert!(!log.contains(mark), "the log holds \"{mark}\": {log}");
+        }
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// The stand-in drops the connection on the `set` of the call, and refuses the line that
+    /// goes again with `reply`. `setup` is what slot 0 was registered with before, where it
+    /// was. What comes back, and every connection's ops.
+    async fn refused_after_a_retry(setup: Option<OwnArg>, own: OwnArg, reply: &'static str) -> (SetError, Vec<Vec<String>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (_stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        // A `clear` answered: the registry's connection is made and claimed before the line
+        // to drop is counted, whatever the stand-in has seen first.
+        assert!(reg.clear_status(2).await.1);
+        if let Some(first) = setup {
+            reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), first).await.unwrap();
+        }
+        {
+            let mut s = st.lock().unwrap();
+            let conn = s.conns.len() - 1;
+            s.drop_after = Some((conn, s.conns[conn].len()));
+            s.refuse_set = Some((0, reply));
+        }
+        let e = reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({}), own).await.unwrap_err();
+        let conns = st.lock().unwrap().conns.clone();
+        drop(reg);
+        task.abort();
+        (e, conns)
+    }
+
+    /// A create's or a start's `set`, sent again because the connection dropped on the first,
+    /// and refused then for the part it sent: the refusal is still the gateway's own, with the
+    /// place and the word. A `set` is judged whole and a refused one registers nothing, the
+    /// second time as the first, and the call fails either way; so its caller is told where
+    /// and why, as it would have been had the first line been answered. Every other refusal of
+    /// a retry is as before, the fail-closed `Other`: a grant's, and a part's where the call
+    /// sent none (a create without one, a change of grants, a revoke).
+    #[tokio::test]
+    async fn a_part_s_refusal_of_a_retried_set_is_still_the_gateway_s_own_when_the_call_sent_one() {
+        let part = own_part_for_test("k7");
+        let refusal = "own: capability own.x: per_day";
+        let own = SetError::Own { place: "capability own.x".into(), word: "per_day" };
+        let not = |w: &str| SetError::Other(format!("the gateway refused the retried registration: {w}"));
+        // (the call, what slot 0 held before it, what the call sends, the retry's answer, what comes back)
+        for (what, setup, own_arg, reply, want) in [
+            ("a create with a part", None, OwnArg::Replace(Some(part.clone())), refusal, own.clone()),
+            ("a start with a part", None, OwnArg::Replace(Some(part.clone())), refusal, own.clone()),
+            ("a create without a part", None, OwnArg::Replace(None), refusal, not("per_day")),
+            ("a change of grants", Some(OwnArg::Replace(Some(part.clone()))), OwnArg::Keep, refusal, not("per_day")),
+            ("a revoke", Some(OwnArg::Replace(Some(part.clone()))), OwnArg::Revoke, refusal, not("per_day")),
+            ("a create with a part, a grant refused", None, OwnArg::Replace(Some(part.clone())), "grant git.push: bad_scope", not("bad_scope")),
+        ] {
+            let sets_before = usize::from(setup.is_some());
+            let (e, conns) = refused_after_a_retry(setup, own_arg, reply).await;
+            assert_eq!(e, want, "{what}");
+            assert_eq!(conns.len(), 2, "{what}: the connection that dropped, and one of its own for the retry: {conns:?}");
+            assert_eq!(conns[0].iter().filter(|op| *op == "set").count(), sets_before + 1, "{what}: the first connection read the set and answered nothing: {conns:?}");
+            assert_eq!(conns[1], vec!["claim", "set"], "{what}: the claim, then the line that went again: {conns:?}");
+        }
+        // What comes back prints as the first line's refusal does: the word alone, the place nowhere.
+        assert_eq!(own.to_string(), "the gateway refused the registration: per_day");
+        assert_eq!(refused_word(&own), "per_day");
+    }
+
+    /// `H-56`: the `{:?}` of every type that holds a part says a fixed word, and the line a
+    /// `set` carries the part as it came, byte for byte, or no key, or `null`.
+    #[test]
+    fn a_part_s_debug_is_a_fixed_word_and_its_line_is_as_it_came() {
+        let part = OwnPart::of_body(Some(serde_json::json!({ "upstreams": { "search": { "kind": "http", "base": "https://own-debug.example" } }, "keys": { "search": "OWN-DEBUG-KEY-7b1e" } }))).unwrap().unwrap();
+        for text in [
+            format!("{part:?}"),
+            format!("{part:?}"),
+            format!("{:?}", Some(part.clone())),
+            format!("{:?}", vec![part.clone()]),
+            format!("{:?}", OwnArg::Replace(Some(part.clone()))),
+            format!("{:?}", OwnArg::Replace(None)),
+            format!("{:?}", OwnArg::Keep),
+            format!("{:?}", OwnArg::Revoke),
+        ] {
+            assert!(text.contains("OwnPart(..)") || !text.contains("OwnPart"), "{text}");
+            assert!(!text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example") && !text.contains("search"), "{text}");
+        }
+        let reg = SlotReg { slot: 3, uid: 920003, generation: 2, principal: principal("sw-3"), grants: serde_json::json!({ "git.push": {} }), own: Some(part.clone()) };
+        let text = format!("{reg:?}");
+        assert!(text.contains("OwnPart(..)") && !text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example"), "{text}");
+        // The line: the part as it came, no key, or null.
+        let line = reg.line(LineOwn::Slot);
+        assert_eq!(line["own"], serde_json::json!({ "upstreams": { "search": { "kind": "http", "base": "https://own-debug.example" } }, "keys": { "search": "OWN-DEBUG-KEY-7b1e" } }));
+        assert_eq!(line["own"].to_string(), own_text(&part), "the same bytes");
+        assert_eq!(line["grants"], serde_json::json!({ "git.push": {} }));
+        assert_eq!(line["generation"], 2);
+        let omitted = reg.line(LineOwn::Omit);
+        assert!(omitted.get("own").is_none(), "{omitted}");
+        assert_eq!(omitted.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), line.as_object().unwrap().keys().map(String::as_str).filter(|k| *k != "own").collect::<Vec<_>>(), "no other difference");
+        assert_eq!(reg.line(LineOwn::Null)["own"], serde_json::Value::Null);
+        let bare = SlotReg { own: None, ..reg };
+        assert!(bare.line(LineOwn::Slot).get("own").is_none(), "no part, no key");
+        assert!(bare.line(LineOwn::Omit).get("own").is_none());
+        assert_eq!(bare.line(LineOwn::Null)["own"], serde_json::Value::Null, "a revoke says null, with or without a part");
+        // `of_body`: absent is no part, an object is one, and any other value given is not
+        // one: a JSON `null` as much as a string or an array (the two are apart to the API).
+        assert!(OwnPart::of_body(None).unwrap().is_none());
+        assert_eq!(OwnPart::of_body(Some(serde_json::json!({}))).unwrap().map(|p| own_text(&p)), Some("{}".to_string()));
+        for odd in [serde_json::Value::Null, serde_json::json!("x"), serde_json::json!([]), serde_json::json!(1), serde_json::json!(true)] {
+            assert_eq!(OwnPart::of_body(Some(odd)).err(), Some(NotAnObject), "not an object");
+        }
+        assert_eq!(serde_json::to_string(&part).unwrap(), own_text(&part), "serialized transparently");
+    }
+
+    /// A part as the wire carries it: its serialization, never a `Display` (it has none).
+    fn own_text(p: &OwnPart) -> String {
+        serde_json::to_string(p).unwrap()
+    }
+
+    fn own_part_for_test(marker: &str) -> OwnPart {
+        OwnPart::of_body(Some(serde_json::json!({
+            "upstreams": { "search": { "kind": "http", "base": format!("https://{marker}.ownpart.test/v1"), "auth": { "kind": "bearer" } } },
+            "capabilities": { "own.search.query": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}" } },
+            "keys": { "search": format!("OWNPART-KEY-{marker}") }
+        })))
+        .unwrap()
+        .unwrap()
+    }
+
+    fn own_of(s: &StandIn, slot: u16) -> Option<serde_json::Value> {
+        s.slots[&slot].line.get("own").cloned()
+    }
+
+    /// Proposal 0013: a `set` with a part carries it as it came, byte for byte; a slot without one
+    /// has no key; a change of grants sends none (the gateway keeps the part); a reconnect re-sends
+    /// it, and a partless slot still has no key; a revoke sends `null` with the grants, and from
+    /// then on nothing of it is sent again, not on a reconnect, not on a change of grants.
+    #[tokio::test]
+    async fn an_own_part_rides_the_set_line_alone_and_leaves_at_a_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let part = own_part_for_test("k1");
+
+        // 1. The create's set: the part as it came, beside the grants; a partless slot: no key.
+        reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(Some(part.clone()))).await.unwrap();
+        reg.set_with_own(1, 920001, principal("sw-1"), serde_json::json!({}), OwnArg::Replace(None)).await.unwrap();
+        assert_eq!(own_of(&st.lock().unwrap(), 0), Some(serde_json::to_value(&part).unwrap()));
+        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap().to_string(), own_text(&part), "the same bytes");
+        assert!(own_of(&st.lock().unwrap(), 1).is_none(), "no key without a part");
+
+        // 2. A change of grants: no `own` key, and the generation moves (one counter for every set).
+        reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": { "scope": { "repo": "a/b" } } })).await.unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert!(own_of(&s, 0).is_none(), "a change of grants sends no `own` key");
+            assert_eq!(s.slots[&0].generation, 3);
+        }
+
+        // 3. The gateway restarts: the claim and sets of a reconnect carry the part again, the same
+        //    bytes, for its slot alone.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let (stop_tx, task) = standin(&sock, &st);
+        wait_for("both slots registered again", || StandIn::held(&st.lock().unwrap()) == vec![(0, 3, 1), (1, 2, 1)]).await;
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.conns[1], vec!["claim", "set", "set"], "the claim first, then a line a slot");
+            assert_eq!(own_of(&s, 0).unwrap().to_string(), own_text(&part), "the same bytes again");
+            assert!(own_of(&s, 1).is_none(), "a partless slot: no key");
+        }
+
+        // 4. The revoke: `null` with empty grants, a new generation.
+        reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Revoke).await.unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(own_of(&s, 0), Some(serde_json::Value::Null), "the part is taken: null, not an absent key");
+            assert_eq!(s.slots[&0].generation, 4);
+            assert_eq!(s.slots[&0].line["grants"], serde_json::json!({}));
+        }
+
+        // 5. A reconnect and a change of grants from then on: no key, nothing of the part.
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let (stop_tx, task) = standin(&sock, &st);
+        wait_for("both slots registered again", || StandIn::held(&st.lock().unwrap()) == vec![(0, 4, 2), (1, 2, 2)]).await;
+        assert!(own_of(&st.lock().unwrap(), 0).is_none(), "nothing of the part is sent again after a reconnect");
+        reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
+        assert!(own_of(&st.lock().unwrap(), 0).is_none(), "nor on a change of grants");
+        assert_eq!(st.lock().unwrap().slots[&0].generation, 5);
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// `H-63`: a revoke drops the part from the registry's memory before anything else in its
+    /// call. A line dropped mid-set goes again on a fresh connection, with `null`; a line that
+    /// goes again and is refused fails the call as today's failed change does, and the part is
+    /// gone all the same: nothing of it is ever sent again.
+    #[tokio::test]
+    async fn a_revoke_whose_line_is_dropped_or_refused_leaves_no_part_in_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let part = own_part_for_test("k2");
+
+        // 1. Slot 0 holds a part; the connection drops on the revoke's line (the third of connection
+        //    0: claim, set, set). The registry reconnects, claims, and the line goes again, with `null`.
+        reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(Some(part.clone()))).await.unwrap();
+        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap().to_string(), own_text(&part));
+        st.lock().unwrap().drop_after = Some((0, 2));
+        let gen = reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Revoke).await;
+        assert_eq!(gen, Ok(2), "the revoke went through on the fresh connection");
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[0..], vec![vec!["claim", "set", "set"], vec!["claim", "set"]], "connection 0: the claim, the set, the dropped line; connection 1: a claim that names no slot (the part was dropped before it, with its entry), and the line again");
+            assert_eq!(s.claims[1]["slots"], serde_json::json!([]));
+            assert_eq!(own_of(&s, 0), Some(serde_json::Value::Null), "the line that went again carries null");
+            assert_eq!(s.slots[&0].line["grants"], serde_json::json!({}));
+        }
+
+        // 2. Slot 1 holds a part; the connection drops on the revoke's line (the fourth of
+        //    connection 1: claim, set, set, set) and the line that goes again is refused: the call
+        //    fails as a failed change, not as a refused one, and the part is gone all the same.
+        reg.set_with_own(1, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(Some(part.clone()))).await.unwrap();
+        assert_eq!(own_of(&st.lock().unwrap(), 1).unwrap().to_string(), own_text(&part));
+        st.lock().unwrap().drop_after = Some((1, 3));
+        st.lock().unwrap().refuse_set = Some((1, "stale connection"));
+        let err = reg.set_with_own(1, 920001, principal("sw-1"), serde_json::json!({}), OwnArg::Revoke).await.unwrap_err();
+        assert_eq!(err, SetError::Other("the gateway refused the registration: connection".into()), "a refused retry is today's failed change: the gateway's last word alone, not a `Grant` or `Own` a caller would answer as a clean refusal");
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(&s.conns[1..], vec![vec!["claim", "set", "set", "set"], vec!["claim", "set", "set"]], "connection 1: the claim, slot 0's set, slot 1's set, the dropped line; connection 2: the claim, slot 0 again, slot 1 again (refused)");
+            assert_eq!(s.claims[2]["slots"], serde_json::json!([[0, 2]]), "slot 1 had left the registry's memory with the drop, its part gone before that");
+            assert!(s.slots.contains_key(&0) && !s.slots.contains_key(&1), "the refused line is held by no one");
+        }
+
+        // 3. From now on nothing of slot 1's part is sent: a reconnect claims slot 0 alone, and
+        //    the next change of grants of slot 1 carries no key.
+        st.lock().unwrap().drop_after = None;
+        st.lock().unwrap().refuse_set = None;
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let (stop_tx, task) = standin(&sock, &st);
+        wait_for("slot 0 registered again, alone", || StandIn::held(&st.lock().unwrap()) == vec![(0, 2, 3)]).await;
+        assert!(own_of(&st.lock().unwrap(), 0).is_none(), "nothing of slot 0's part after the revoke");
+        reg.set(1, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} })).await.unwrap();
+        assert!(own_of(&st.lock().unwrap(), 1).is_none(), "nothing of slot 1's part is sent again");
+        assert_eq!(StandIn::held(&st.lock().unwrap()), vec![(0, 2, 3), (1, 5, 3)]);
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    /// The limit holds for a part as for grants: a `set` whose line is over it is not sent (the
+    /// create fails, the connection stands), and in the sequence of a reconnect such an entry is
+    /// cleared and the sequence goes on, the runner's own word on its line and no byte of the part.
+    #[tokio::test]
+    async fn a_line_over_the_limit_with_a_part_is_not_sent_and_cleared_in_the_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop_tx, task) = standin(&sock, &st);
+        let huge = OwnPart::of_body(Some(serde_json::json!({ "upstreams": { "search": { "kind": "http", "base": format!("https://{}.", "h".repeat(LINE_MAX)) } } }))).unwrap().unwrap();
+        let line = SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: serde_json::json!({}), own: Some(huge.clone()) }.line(LineOwn::Slot);
+        assert!(serde_json::to_vec(&line).unwrap().len() > LINE_MAX);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+
+        // 1. A create's set over the limit: not sent, and the call fails as any registration the
+        //    gateway did not take; nothing is written.
+        let (err, log) = logged(async {
+            reg.set_with_own(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Replace(Some(huge.clone()))).await.unwrap_err()
+        })
+        .await;
+        assert!(matches!(err, SetError::Other(_)) && err.to_string().contains("register.sock set"), "{err}");
+        assert!(!log.contains("hhhh"), "{log}");
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.conns, vec![vec!["claim"]], "the claim, and no line over the limit");
+            assert_eq!(s.over_limit, 0);
+            assert!(s.slots.is_empty());
+        }
+
+        // 2. In the sequence of a reconnect: cleared at the gateway, the next slot's set goes on,
+        //    and the runner's line names the slot and its word alone. (A stand-in of its own: the
+        //    registry above still holds the first one's registration, as one runner process would.)
+        drop(reg);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        let sock2 = dir.path().join("register2.sock");
+        let st2 = Arc::new(Mutex::new(StandIn::default()));
+        let (_stop_tx, task) = standin(&sock2, &st2);
+        let mut active = BTreeMap::new();
+        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), grants: serde_json::json!({}), own: Some(huge) });
+        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 1, principal: principal("sw-1"), grants: serde_json::json!({ "git.push": {} }), own: None });
+        let (res, log) = logged(async { connect_and_claim(&sock2, Some(crate::linux::euid()), 7, &active).await }).await;
+        let e = res.as_ref().err().map(ToString::to_string);
+        assert!(res.is_ok(), "{e:?}");
+        let s = st2.lock().unwrap();
+        assert_eq!(s.conns[0], vec!["claim", "clear", "set"], "the oversized set is not sent; its slot is cleared, and the next goes on");
+        assert_eq!(s.over_limit, 0);
+        assert_eq!(refused_slot_lines(&log), vec![refused_slot_line(0, WORD_LINE_TOO_LONG)], "{log}");
+        assert!(!log.contains("hhhh"), "{log}");
+        drop(res);
+        task.abort();
     }
 }

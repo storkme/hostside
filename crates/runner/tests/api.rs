@@ -1827,6 +1827,12 @@ struct StandInCapState {
     withhold_clears: usize,
     /// How many connections have ended: each end clears every slot.
     ended: usize,
+    /// Every `set` is answered with this error in place of ok (a gateway that refuses the
+    /// line: a refused own part, `own: <where>: <word>`, as its `table.rs` words it).
+    refuse_set: Option<String>,
+    /// This many `set`s are read and never answered, and the connection closes on each: a
+    /// connection dropped mid-set.
+    drop_sets: usize,
 }
 
 fn spawn_standin_cap_server(
@@ -1868,6 +1874,10 @@ fn spawn_standin_cap_server(
                     }
                     let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
                     let op = v["op"].as_str().unwrap().to_string();
+                    if op == "set" && st.lock().unwrap().drop_sets > 0 {
+                        st.lock().unwrap().drop_sets -= 1;
+                        break;
+                    }
                     let reply = {
                         let mut s = st.lock().unwrap();
                         s.ops.push(op.clone());
@@ -1898,7 +1908,9 @@ fn spawn_standin_cap_server(
                                 }
                             }
                             "set" => {
-                                if let Some(bad) = &s.reject_cap {
+                                if let Some(e) = &s.refuse_set {
+                                    serde_json::json!({ "ok": false, "error": e })
+                                } else if let Some(bad) = &s.reject_cap {
                                     if v["grants"].get(bad).is_some() {
                                         // As the gateway words it (cap-gateway/src/table.rs): `grant <name>: <word>`.
                                         let name = s.reject_as.as_deref().unwrap_or(bad);
@@ -2677,6 +2689,7 @@ fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
         principal: None,
         grants: serde_json::Value::Null,
         audit_connections: false,
+        own: None,
     }
 }
 
@@ -2747,6 +2760,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
                 principal: None,
                 grants: serde_json::Value::Null,
                 audit_connections: false,
+                own: None,
             };
             rt.start("v-1", req).await
         }
@@ -4193,4 +4207,517 @@ async fn a_proxy_from_before_the_records_is_never_asked() {
     assert_eq!(c.names.len(), 0);
     let s = p.shutdown_collecting().await;
     assert!(s.exited && !s.connections.lost() && s.connections.is_empty(), "off: nothing kept, nothing lost");
+}
+
+// ---------------------------------------------------------------- a sandbox's own capabilities (proposal 0013)
+
+/// A part as a trusted client sends it: an upstream with its base and auth, a capability on it,
+/// and its key. Nothing in it is the runner's to read (`H-56`): the test's marks are the key and
+/// the upstream's host, which must appear in no file, no log and no `{:?}`.
+fn own_part(marker: &str) -> serde_json::Value {
+    serde_json::json!({
+        "upstreams": {
+            "search": { "kind": "http", "base": format!("https://{marker}.ownpart.test/v1"), "auth": { "kind": "bearer" } }
+        },
+        "capabilities": {
+            "own.search.query": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}" }
+        },
+        "keys": { "search": format!("OWNPART-KEY-{marker}") }
+    })
+}
+
+/// Every byte under `root`, as text where it is text: all the runner wrote.
+fn everything_under(root: &Path) -> String {
+    fn walk(p: &Path, out: &mut Vec<u8>) {
+        for e in std::fs::read_dir(p).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), out);
+            } else if e.file_type().unwrap().is_file() {
+                out.extend_from_slice(&std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn assert_no_trace(text: &str, marker: &str, what: &str) {
+    assert!(
+        !text.contains(&format!("OWNPART-KEY-{marker}")) && !text.contains(&format!("{marker}.ownpart.test")),
+        "{what} holds the part's key or host"
+    );
+}
+
+async fn restart_standin(
+    st: &Arc<std::sync::Mutex<StandInCapState>>,
+    reg_sock: &Path,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+    want: &[u16],
+) -> (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let _ = stop.send(true);
+    task.await.unwrap();
+    {
+        let mut s = st.lock().unwrap();
+        s.slots.clear();
+        s.set_under.clear();
+        s.ops.clear();
+    }
+    let (stop, task) = spawn_standin_cap_server(reg_sock, Arc::clone(st));
+    let t0 = Instant::now();
+    while !want.iter().all(|slot| st.lock().unwrap().slots.contains_key(slot)) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "did not register its slots again after a gateway restart: {:?}", st.lock().unwrap().ops);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(st.lock().unwrap().ops.first().map(String::as_str), Some("claim"), "a reconnect claims first");
+    (stop, task)
+}
+
+/// Proposal 0013: a create (and a start) carries a trusted client's own capabilities to the
+/// gateway with the slot's registration, unread, as the bytes that came; a registration without
+/// a part has no `own` key; a grants change sends none (the gateway keeps the part); a reconnect
+/// re-sends it; a later session starts from what its own call sends, restoring nothing; and no
+/// file under the state directory ever holds a byte of it (`H-56`). A part with no grants at all
+/// is registered the same and gets the front: the registration is made for `cap_enabled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_part_is_carried_to_the_registration_unread_and_written_nowhere() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup_with_cap("own-part", limits, 3, reg_sock.clone(), front_sock);
+    let dl = now_ms() + 60_000;
+    let principal = r#""principal":{"client":"a","sandbox":"s","session":"1"}"#;
+    let part = own_part("k1");
+    let own = |o: Option<&serde_json::Value>| o.map(|o| format!(r#","own":{o}"#)).unwrap_or_default();
+    let create = |id: &str, grants: &str, o: Option<&serde_json::Value>| {
+        format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{grants}{}}}"#, own(o))
+    };
+
+    // 1. A create with a part and a grant: the line carries the part as it came, beside the grants.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-own", r#"{"git.push":{}}"#, Some(&part))), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert!(fake.state.boots.lock().unwrap()[0].cap_enabled, "the guest has the front");
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.slots[&0]["own"], part, "carried as it came");
+        assert_eq!(s.slots[&0]["own"].to_string(), part.to_string(), "the same bytes");
+        assert_eq!(s.slots[&0]["grants"], serde_json::json!({"git.push":{}}));
+    }
+
+    // 2. A create with a part and no grants: registered the same, with the front.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-bare", "{}", Some(&part))), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert!(fake.state.boots.lock().unwrap()[1].cap_enabled, "the grants are not what the registration is made for");
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.slots[&1]["own"], part);
+        assert_eq!(s.slots[&1]["grants"], serde_json::json!({}));
+    }
+
+    // 3. A create without a part: no `own` key at all.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-plain", "{}", None)), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert!(st.lock().unwrap().slots[&2].get("own").is_none(), "no key without a part");
+
+    // 4. Nothing of the part is on disk, and `{:?}` of its holder is a fixed word.
+    assert_no_trace(&everything_under(dir.path()), "k1", "the state directory");
+    let holder = hostside_runner::cap::OwnPart::of_body(Some(part.clone())).unwrap().unwrap();
+    assert_eq!(format!("{holder:?}"), "OwnPart(..)");
+
+    // 5. Three grants changes: no `own` key on any (the gateway keeps the part), the generation moves,
+    //    and the front is revoked when a grant shrinks or changes, as before.
+    for (i, grants) in [r#"{"git.push":{"scope":{"repo":"a/b"}}}"#, r#"{"git.push":{}}"#, r#"{"web.fetch":{}}"#].iter().enumerate() {
+        let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-own/grants", Some(&format!(r#"{{"grants":{grants}}}"#)), &[]);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let s = st.lock().unwrap();
+        // One counter for every set of the registry: the three creates took 1 to 3.
+        assert_eq!(s.slots[&0]["generation"], 4 + i as u64);
+        assert_eq!(s.slots[&0]["grants"], serde_json::from_str::<serde_json::Value>(grants).unwrap());
+        assert!(s.slots[&0].get("own").is_none(), "a grants change sends no `own` key");
+    }
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 3);
+    assert_no_trace(&everything_under(dir.path()), "k1", "the state directory");
+
+    // 6. The gateway restarts: the reconnect claims and sets each slot again, v-own's with the same
+    //    bytes of the part, v-plain's with no key.
+    let (stop, task) = restart_standin(&st, &reg_sock, stop, task, &[0, 1, 2]).await;
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.slots[&0]["own"].to_string(), part.to_string(), "the same bytes re-sent");
+        assert_eq!(s.slots[&1]["own"], part);
+        assert!(s.slots[&2].get("own").is_none(), "a slot without a part: no key");
+    }
+
+    // 7. Stop v-own and start it with the part: the set carries it (what a start sends is what
+    //    the session holds; nothing is restored from the session before). Stop and start without
+    //    a part: no key.
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-own/stop", None, &[]).0, 200);
+    assert_eq!(rt.slots_free(), 1);
+    let start = |o: Option<&serde_json::Value>| format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}}{}}}"#, own(o));
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-own/start", Some(&start(Some(&part))), &[]).0, 200, "{}", "a start with a part");
+    assert_eq!(st.lock().unwrap().slots[&0]["own"], part, "a start's set carries the part");
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-own/stop", None, &[]).0, 200);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-own/start", Some(&start(None)), &[]).0, 200, "a start without a part");
+    assert!(st.lock().unwrap().slots[&0].get("own").is_none(), "a start without a part: no key, and nothing restored");
+
+    // 8. Still nothing on disk.
+    assert_no_trace(&everything_under(dir.path()), "k1", "the state directory");
+    let _ = stop.send(true);
+    task.await.unwrap();
+    server.abort();
+}
+
+/// Proposal 0013, §5.2: `revoke: true` with empty grants takes a sandbox's own capabilities back
+/// with its grants. The registry drops the part from its memory first, then sends `"own": null`
+/// beside the empty grants, and the front is revoked whatever the grants were. A revoke the
+/// gateway refuses, or whose line is dropped mid-set, leaves no part behind either: the first is
+/// today's failed change (`internal`, which the broker fails closed on), the second goes again on
+/// a fresh connection without the part, and succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_takes_the_own_part_first_and_sends_null_with_empty_grants() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, _rt, fake, server, sock) = setup_with_cap("own-revoke", limits, 4, reg_sock.clone(), front_sock);
+    let dl = now_ms() + 60_000;
+    let principal = r#""principal":{"client":"a","sandbox":"s","session":"1"}"#;
+    let part = own_part("k2");
+    let create = |id: &str| format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}},"own":{part}}}"#);
+    let put = |id: &str, body: &str| http(&sock, "PUT", &format!("/v1/vms/{id}/grants"), Some(body), &[]);
+
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&create("v-one")), &[]).0, 201);
+    assert_eq!(st.lock().unwrap().slots[&0]["own"], part);
+
+    // 1. A revoke with grants is not a revoke: refused before anything is sent.
+    let (status, _, body) = put("v-one", r#"{"grants":{"git.push":{}},"revoke":true}"#);
+    let e = json(&body)["error"].clone();
+    assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "bad_request", "a revoke takes empty grants"), "{e}");
+    assert_eq!(st.lock().unwrap().slots[&0]["generation"], 1, "nothing was sent");
+
+    // 2. The revoke: `"own": null` with empty grants, a new generation, the front revoked.
+    let revokes = fake.state.cap_revokes.load(Ordering::SeqCst);
+    let (status, _, body) = put("v-one", r#"{"grants":{},"revoke":true}"#);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), revokes + 1, "the front is revoked for the revoke itself");
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.slots[&0]["generation"], 2);
+        assert_eq!(s.slots[&0]["grants"], serde_json::json!({}));
+        assert_eq!(s.slots[&0]["own"], serde_json::Value::Null, "the part is taken: null, not an absent key");
+    }
+
+    // 3. After a gateway restart the reconnect's set carries no `own` key and the empty grants; a
+    //    later grants change sends no part either.
+    let (stop, task) = restart_standin(&st, &reg_sock, stop, task, &[0]).await;
+    {
+        let s = st.lock().unwrap();
+        assert!(s.slots[&0].get("own").is_none(), "nothing of the part is sent again: {:?}", s.slots[&0]);
+        assert_eq!(s.slots[&0]["grants"], serde_json::json!({}));
+    }
+    assert_eq!(put("v-one", r#"{"grants":{"git.push":{}}}"#).0, 200);
+    assert!(st.lock().unwrap().slots[&0].get("own").is_none(), "nothing brings the part back");
+
+    // 4. A revoke the gateway refuses: the registry dropped the part first, so nothing of it is left
+    //    to re-send; the call fails as today's failed change, with no fields.
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&create("v-two")), &[]).0, 201);
+    assert_eq!(st.lock().unwrap().slots[&1]["own"], part);
+    st.lock().unwrap().refuse_set = Some("stale connection".into());
+    let (status, _, body) = put("v-two", r#"{"grants":{},"revoke":true}"#);
+    let e = json(&body)["error"].clone();
+    assert_eq!((status, e["code"].as_str().unwrap()), (500, "internal"), "{e}");
+    assert_eq!(e.as_object().unwrap().len(), 2, "{e}");
+    assert_eq!(e["message"].as_str().unwrap(), "capability registration failed");
+    st.lock().unwrap().refuse_set = None;
+    let (stop, task) = restart_standin(&st, &reg_sock, stop, task, &[0, 1]).await;
+    {
+        let s = st.lock().unwrap();
+        assert!(s.slots[&1].get("own").is_none(), "the refused revoke leaves no part in the registry's memory: {:?}", s.slots[&1]);
+        assert_eq!(s.slots[&1]["grants"], serde_json::json!({"git.push":{}}), "the refusal changed nothing else");
+    }
+
+    // 5. A line dropped mid-set: the connection ends, the registry reconnects and sets every slot
+    //    again, the revoke's line with `"own": null`; the call succeeds.
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&create("v-three")), &[]).0, 201);
+    assert_eq!(st.lock().unwrap().slots[&2]["own"], part);
+    st.lock().unwrap().drop_sets = 1;
+    let (status, _, body) = put("v-three", r#"{"grants":{},"revoke":true}"#);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.ops.iter().filter(|o| o.as_str() == "claim").count(), 2, "claimed again on a fresh connection: {:?}", s.ops);
+        assert_eq!(s.slots[&2]["own"], serde_json::Value::Null, "the line that went again carries null");
+        assert_eq!(s.slots[&2]["grants"], serde_json::json!({}));
+        assert!(s.slots.len() == 3, "every slot is set again: {:?}", s.slots);
+    }
+
+    // 6. The same, with the line that goes again refused too: the call fails as today's, and the
+    //    part is gone all the same.
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&create("v-four")), &[]).0, 201);
+    assert_eq!(st.lock().unwrap().slots[&3]["own"], part);
+    st.lock().unwrap().drop_sets = 1;
+    st.lock().unwrap().refuse_set = Some("stale connection".into());
+    let (status, _, body) = put("v-four", r#"{"grants":{},"revoke":true}"#);
+    let e = json(&body)["error"].clone();
+    assert_eq!((status, e["code"].as_str().unwrap()), (500, "internal"), "{e}");
+    assert_eq!(e.as_object().unwrap().len(), 2, "{e}");
+    st.lock().unwrap().refuse_set = None;
+    let (stop, task) = restart_standin(&st, &reg_sock, stop, task, &[0, 1, 2]).await;
+    {
+        let s = st.lock().unwrap();
+        assert_eq!(s.slots.len(), 3, "nothing is left of v-four's slot in the registry's memory: {:?}", s.slots);
+        assert!(s.slots.values().all(|line| line.get("own").is_none()), "{:?}", s.slots);
+    }
+
+    // 7. Nothing of the part was ever written.
+    assert_no_trace(&everything_under(dir.path()), "k2", "the state directory");
+    let _ = stop.send(true);
+    task.await.unwrap();
+    server.abort();
+}
+
+/// The two fields are judged by hand, never by serde: a `Value` comes in and the refusal is a
+/// fixed sentence quoting nothing (axum's own refusal echoes serde's message, which can quote the
+/// body). `own` is a JSON object or absent, and `revoke` is `true` or absent: a JSON `null` is a
+/// value given, refused as a string or an array is (the two are read apart, where serde's own
+/// `Option` makes them one); a revoke takes empty grants; a part has no registration to travel
+/// with without `cap_enabled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_and_revoke_are_judged_in_fixed_sentences_that_quote_nothing() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup_with_cap("own-bodies", limits, 4, reg_sock, front_sock);
+    let dl = now_ms() + 60_000;
+    let principal = r#""principal":{"client":"a","sandbox":"s","session":"1"}"#;
+    let cap = |id: &str, tail: &str| format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{}}{tail}}}"#);
+    let error = |body: &[u8]| json(body)["error"].clone();
+    let put = |id: &str, body: &str| http(&sock, "PUT", &format!("/v1/vms/{id}/grants"), Some(body), &[]);
+
+    // 1. `own` not an object: refused in one sentence, with nothing of the body in it; no guest,
+    //    no slot, nothing sent. A JSON `null` is a value given, and is refused the same: absent
+    //    alone is no part.
+    for bad in [r#""own":"OWNPART-QUOTED-1""#, r#""own":["OWNPART-QUOTED-2"]"#, r#""own":1"#, r#""own":true"#, r#""own":null"#] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cap("v-bad", &format!(",{bad}"))), &[]);
+        let e = error(&body);
+        assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "bad_request", "own must be a JSON object"), "{e}");
+        assert_eq!(e.as_object().unwrap().len(), 2, "{e}");
+        assert!(!String::from_utf8_lossy(&body).contains("OWNPART-QUOTED"), "nothing of the body is in the answer");
+    }
+    assert!(!dir.path().join("state/vms/v-bad").exists());
+    assert_eq!(rt.slots_free(), 4);
+    assert!(!st.lock().unwrap().ops.iter().any(|o| o == "set"), "nothing was sent to the gateway: {:?}", st.lock().unwrap().ops);
+    assert!(fake.state.boots.lock().unwrap().is_empty(), "nothing was booted");
+
+    // 2. The field absent: no part, accepted, and the line has no key.
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap("v-null", "")), &[]).0, 201);
+    assert!(st.lock().unwrap().slots[&0].get("own").is_none());
+
+    // 3. A part without `cap_enabled`: there is no registration to carry it.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&format!(r#"{{"id":"v-nocap","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"own":{{"keys":{{"a":"OWNPART-NOCAP"}}}}}}"#)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "bad_request", "own requires cap_enabled"), "{e}");
+    assert!(!dir.path().join("state/vms/v-nocap").exists());
+
+    // 4. A start: the same sentence, and the guest stays stopped.
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap("v-start", "")), &[]).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-start/stop", None, &[]).0, 200);
+    let start = |tail: &str| format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{}}{tail}}}"#);
+    for bad in [r#","own":"OWNPART-QUOTED-3""#, r#","own":null"#] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms/v-start/start", Some(&start(bad)), &[]);
+        let e = error(&body);
+        assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "bad_request", "own must be a JSON object"), "{e}");
+        assert!(rt.get("v-start").unwrap().state() == hostside_runner::meta::State::Stopped, "the guest stays stopped");
+        assert!(!String::from_utf8_lossy(&body).contains("OWNPART-QUOTED"), "nothing of the body is in the answer");
+    }
+    assert_eq!(st.lock().unwrap().slots[&0]["generation"], 1, "nothing was sent for the starts");
+
+    // 5. `revoke` other than `true`: one sentence, quoting nothing; nothing sent. `null` too: it is
+    //    a value given, and only an absent field is no revoke.
+    for bad in [r#""revoke":false"#, r#""revoke":"yes""#, r#""revoke":1"#, r#""revoke":"OWNPART-QUOTED-4""#, r#""revoke":null"#] {
+        let (status, _, body) = put("v-null", &format!(r#"{{"grants":{{}},{bad}}}"#));
+        let e = error(&body);
+        assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "bad_request", "revoke must be true, or left out"), "{e}");
+        assert_eq!(e.as_object().unwrap().len(), 2, "{e}");
+        assert!(!String::from_utf8_lossy(&body).contains("OWNPART-QUOTED"), "nothing of the body is in the answer");
+    }
+    assert_eq!(st.lock().unwrap().slots[&0]["generation"], 1, "nothing was sent");
+    // The field absent: no revoke, and the change is made (the registry's counter is one for
+    // every set: v-start's create took 2).
+    assert_eq!(put("v-null", r#"{"grants":{}}"#).0, 200);
+    assert_eq!(st.lock().unwrap().slots[&0]["generation"], 3);
+    // A revoke with grants: refused before anything is sent.
+    let (status, _, body) = put("v-null", r#"{"grants":{"git.push":{}},"revoke":true}"#);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e["message"].as_str().unwrap()), (400, "bad_request", "a revoke takes empty grants"), "{e}");
+    assert_eq!(st.lock().unwrap().slots[&0]["generation"], 3, "nothing was sent");
+
+    // 6. A body over the API's limit, holding a part: the limit's own plain answer, with nothing
+    //    of the part in it, and nothing made.
+    let filler = "x".repeat(70_000);
+    let big = format!(r#"{{"id":"v-big","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{}},"own":{{"upstreams":{{"search":{{"kind":"http","base":"https://OWNPART-BIG.ownpart.test/{filler}"}}}}}}}}"#);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&big), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "over the body limit, as for any body: {}", String::from_utf8_lossy(&body));
+    assert!(!String::from_utf8_lossy(&body).contains("OWNPART-BIG") && !body.windows(100).any(|w| w.iter().all(|&b| b == b'x')), "nothing of the body: {}", String::from_utf8_lossy(&body));
+    assert!(!dir.path().join("state/vms/v-big").exists());
+    assert_eq!(rt.slots_free(), 3);
+
+    assert_no_trace(&everything_under(dir.path()), "QUOTED", "the state directory");
+    let _ = stop.send(true);
+    task.await.unwrap();
+    server.abort();
+}
+
+/// Proposal 0013: the gateway's refusal of a part, `own: <where>: <word>`, is answered as
+/// `own_refused` with where and the word, in the gateway's closed forms alone (`part`,
+/// `upstream|key <name>`, `capability <name>`, the literal `(name)`; a word of its closed list).
+/// A place or a word outside them is the plain refusal of today: `boot_failed`, nothing passed
+/// on. Only a call that sent a part is told of one; a grant of the call's refused beside it is
+/// answered as a grant (HS-9), as before. A `set` sent again because the connection dropped on
+/// the first, and refused then for the part, is answered the same: the gateway judges a line
+/// whole, so the one that went again registered nothing, as the first would not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_own_part_is_answered_with_where_and_word_only_in_the_gateway_s_closed_forms() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let front_sock = cap_dir.path().join("front.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (dir, rt, fake, server, sock) = setup_with_cap("own-refused", limits, 2, reg_sock, front_sock);
+    let dl = now_ms() + 60_000;
+    let principal = r#""principal":{"client":"a","sandbox":"s","session":"1"}"#;
+    let part = own_part("k3");
+    let create = |id: &str, own: bool| format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}}{}}}"#, if own { format!(r#","own":{part}"#) } else { String::new() });
+    let error = |body: &[u8]| json(body)["error"].clone();
+    let refuse = |r: &str| st.lock().unwrap().refuse_set = Some(r.to_string());
+
+    // 1. A capability refused for its per-day quota: its name and the word, as fields; nothing
+    //    of the part in the answer; no guest, no slot, nothing kept.
+    refuse("own: capability own.search.query: per_day");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-one", true)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap()), (400, "own_refused"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!((e["where"].as_str().unwrap(), e["word"].as_str().unwrap()), ("capability own.search.query", "per_day"), "{e}");
+    assert_eq!(e["message"].as_str().unwrap(), "capability registration failed: the gateway refused the sandbox's own capabilities");
+    assert_eq!(e.as_object().unwrap().len(), 4, "code, message, where and word alone: {e}");
+    assert_no_trace(&String::from_utf8_lossy(&body), "k3", "the answer");
+    assert!(!dir.path().join("state/vms/v-one").exists());
+    assert_eq!(rt.slots_free(), 2);
+    assert!(fake.state.boots.lock().unwrap().is_empty(), "nothing was booted");
+    assert!(st.lock().unwrap().slots.is_empty());
+
+    // 2. The other places the gateway words: the part as a whole, an upstream, a key, a name off
+    //    the menu's rule as the literal `(name)`.
+    for (r, r#where, word) in [
+        ("own: part: untrusted", "part", "untrusted"),
+        ("own: upstream search: no_key", "upstream search", "no_key"),
+        ("own: upstream (name): bad_definition", "upstream (name)", "bad_definition"),
+        ("own: key search: key", "key search", "key"),
+        ("own: key (name): too_many", "key (name)", "too_many"),
+        ("own: capability own.x: not_allowed", "capability own.x", "not_allowed"),
+    ] {
+        refuse(r);
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-one", true)), &[]);
+        let e = error(&body);
+        assert_eq!((status, e["code"].as_str().unwrap(), e["where"].as_str().unwrap(), e["word"].as_str().unwrap()), (400, "own_refused", r#where, word), "{r}: {e}");
+    }
+
+    // 3. Outside the forms: a word of no closed list, a place of no form, a name off the rule
+    //    (not as `(name)`): the plain refusal, `boot_failed` with two fields, as before.
+    for r in [
+        "own: capability own.x: s3cr3t",
+        "own: weird",
+        "own: capability Own.X: per_day",
+        "own: upstream Search: no_key",
+        "own: capability own.x: bad: per_day",
+        "own: capability : per_day",
+    ] {
+        refuse(r);
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-one", true)), &[]);
+        let e = error(&body);
+        assert_eq!((status, e["code"].as_str().unwrap()), (502, "boot_failed"), "{r}: {e}");
+        assert_eq!(e.as_object().unwrap().len(), 2, "{r}: {e}");
+        assert_eq!(e["message"].as_str().unwrap(), "capability registration failed", "{r}");
+    }
+
+    // 4. A grant of the call's refused beside the part: a refused grant, as before (HS-9).
+    st.lock().unwrap().refuse_set = None;
+    st.lock().unwrap().reject_cap = Some("git.push".into());
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-one", true)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e["grant"].as_str().unwrap(), e["word"].as_str().unwrap()), (400, "grant_refused", "git.push", "unknown_capability"), "{e}");
+    st.lock().unwrap().reject_cap = None;
+
+    // 5. A call without a part that hears `own: ...`: not its own to be told of: `boot_failed`.
+    refuse("own: part: untrusted");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-bare", false)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e.as_object().unwrap().len()), (502, "boot_failed", 2), "{e}");
+
+    // 6. A start with the part: the same answer, and the guest stays stopped.
+    st.lock().unwrap().refuse_set = None;
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&create("v-start", false)), &[]).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-start/stop", None, &[]).0, 200);
+    refuse("own: capability own.search.query: per_day");
+    let start = format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}},"own":{part}}}"#);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-start/start", Some(&start), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e["where"].as_str().unwrap(), e["word"].as_str().unwrap()), (400, "own_refused", "capability own.search.query", "per_day"), "{e}");
+    assert!(rt.get("v-start").unwrap().state() == hostside_runner::meta::State::Stopped, "the guest stays stopped");
+    assert_eq!(rt.slots_free(), 2, "its slot is given back");
+    assert_eq!(fake.state.boots.lock().unwrap().len(), 1, "no second boot");
+
+    // 7. The connection drops on the create's first set, and the line that goes again is refused
+    //    for the part: the same answer, the place and the word, and nothing made.
+    st.lock().unwrap().drop_sets = 1;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create("v-retried", true)), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e["where"].as_str().unwrap(), e["word"].as_str().unwrap()), (400, "own_refused", "capability own.search.query", "per_day"), "{e}");
+    assert_eq!(e.as_object().unwrap().len(), 4, "code, message, where and word alone: {e}");
+    assert_no_trace(&String::from_utf8_lossy(&body), "k3", "the answer");
+    assert!(!dir.path().join("state/vms/v-retried").exists());
+    assert_eq!(rt.slots_free(), 2);
+    assert_eq!(fake.state.boots.lock().unwrap().len(), 1, "no boot but v-start's first");
+    assert_eq!(st.lock().unwrap().ops.iter().filter(|o| o.as_str() == "claim").count(), 2, "the line went again on a connection of its own, claimed first: {:?}", st.lock().unwrap().ops);
+    // And on a start's: the guest stays stopped.
+    st.lock().unwrap().drop_sets = 1;
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-start/start", Some(&start), &[]);
+    let e = error(&body);
+    assert_eq!((status, e["code"].as_str().unwrap(), e["where"].as_str().unwrap(), e["word"].as_str().unwrap()), (400, "own_refused", "capability own.search.query", "per_day"), "{e}");
+    assert!(rt.get("v-start").unwrap().state() == hostside_runner::meta::State::Stopped, "the guest stays stopped");
+    assert_eq!(rt.slots_free(), 2, "its slot is given back");
+    assert_eq!(fake.state.boots.lock().unwrap().len(), 1, "no second boot");
+
+    // 8. Nothing of the part was ever written.
+    assert_no_trace(&everything_under(dir.path()), "k3", "the state directory");
+    let _ = stop.send(true);
+    task.await.unwrap();
+    server.abort();
 }

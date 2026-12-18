@@ -531,14 +531,13 @@ hostside's own proof yet; its comments say what it relies on.</li>
 <p><a href="https://github.com/storkme/hostside/blob/main/.hostside/env/">.hostside/env/</a> is this repository's own: a sandbox made
 from it builds and tests this workspace with no network.</p>
 <ul>
-<li>Its directory is built with the repository's <code>Cargo.toml</code> and <code>Cargo.lock</code>
-files under <code>deps/</code> in it (what an <code>include</code> of those files does without the
-copy: <code>include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]</code>), at the paths they have in the repository, and
-none of its sources (<code>recipe.toml</code> says how; the build is run on a copy of
-<code>.hostside/env</code> with <code>deps/</code> added, not on <code>.hostside/env</code> in place: its
-<code>setup.sh</code> stops at once, saying <code>deps/Cargo.lock</code> is not there). So its
-digest, and with <code>--if-changed</code> its build, changes when a dependency does
-and not at every commit.</li>
+<li>Its <code>include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]</code> puts
+the repository's manifests under <code>deps/</code> in the build, at the paths they
+have in the repository, and none of its sources. So its digest, and with
+<code>--if-changed</code> its build, changes when a dependency does and not at every
+commit. <code>hostside up</code> in a checkout builds it, makes a sandbox from it and
+pushes the commit in. (Until 2026-12-17 the build was run on a copy of the
+directory with the manifests copied in by hand.)</li>
 <li><code>setup.sh</code> fetches every crate the lock file names, builds them through a
 skeleton of the workspace, and leaves Cargo's settings in Cargo's own
 config. <code>cargo test --workspace --locked</code> in a sandbox made from it then

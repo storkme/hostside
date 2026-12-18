@@ -568,14 +568,13 @@ holds two:
 [.hostside/env/](../.hostside/env/) is this repository's own: a sandbox made
 from it builds and tests this workspace with no network.
 
-- Its directory is built with the repository's `Cargo.toml` and `Cargo.lock`
-  files under `deps/` in it (what an `include` of those files does without the
-  copy: `include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]`), at the paths they have in the repository, and
-  none of its sources (`recipe.toml` says how; the build is run on a copy of
-  `.hostside/env` with `deps/` added, not on `.hostside/env` in place: its
-  `setup.sh` stops at once, saying `deps/Cargo.lock` is not there). So its
-  digest, and with `--if-changed` its build, changes when a dependency does
-  and not at every commit.
+- Its `include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]` puts
+  the repository's manifests under `deps/` in the build, at the paths they
+  have in the repository, and none of its sources. So its digest, and with
+  `--if-changed` its build, changes when a dependency does and not at every
+  commit. `hostside up` in a checkout builds it, makes a sandbox from it and
+  pushes the commit in. (Until 2026-12-17 the build was run on a copy of the
+  directory with the manifests copied in by hand.)
 - `setup.sh` fetches every crate the lock file names, builds them through a
   skeleton of the workspace, and leaves Cargo's settings in Cargo's own
   config. `cargo test --workspace --locked` in a sandbox made from it then

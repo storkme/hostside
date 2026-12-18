@@ -48,7 +48,7 @@ export CARGO_HOME=/work/.cargo
 target=/work/target
 
 if [ ! -f "$recipe/deps/Cargo.lock" ]; then
-    echo "setup: $recipe/deps/Cargo.lock is not there: build this directory with deps/ beside recipe.toml (recipe.toml says how)" >&2
+    echo "setup: $recipe/deps/Cargo.lock is not there: the recipe's include puts the repository's manifests under deps/ (recipe.toml says how)" >&2
     exit 1
 fi
 if [ -e "$target" ]; then

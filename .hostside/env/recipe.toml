@@ -1,21 +1,22 @@
 # This repository's build environment (docs/recipes.md is the format): a
 # sandbox made from it builds and tests the workspace with no network.
 #
-# The directory to build is this one plus `deps/`: every Cargo.toml and
-# Cargo.lock of the repository, at the paths they have in it. The setup
-# script builds the dependencies from those manifests alone, so the
-# environment changes when a dependency does and not with every commit:
+# The build takes this directory plus the files `include` names: every
+# Cargo.toml and the Cargo.lock of the repository, under `deps/` at the paths
+# they have in it. The setup script builds the dependencies from those
+# manifests alone, so the environment changes when a dependency does and not
+# with every commit.
 #
-#   d=$(mktemp -d) && cp -R .hostside/env/. "$d" && mkdir "$d/deps" &&
-#   git ls-files -z -- Cargo.toml Cargo.lock '*/Cargo.toml' '*/Cargo.lock' |
-#     xargs -0 cp --parents -t "$d/deps" -- &&
-#   hostside environment build hostside "$d" --if-changed
-#
-# (from the top of a checkout, with GNU cp).
+#   hostside up                      (anywhere in a checkout: the environment,
+#                                     a sandbox, the commit in it)
+#   hostside environment build hostside .hostside/env --if-changed
+#                                    (from the top of a checkout)
 #
 # The build needs a profile that reaches crates.io's index and its downloads
 # (index.crates.io and static.crates.io) and nothing else. setup.sh says what
 # the build leaves on the disk and why.
+name        = "hostside"
+include     = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]
 setup       = "setup.sh"
 profile     = "deps-rust"
 vcpus       = 2

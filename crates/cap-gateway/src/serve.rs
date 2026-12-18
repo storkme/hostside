@@ -10,7 +10,12 @@
 //!    is refused, not ignored: a guest's front strips them, so one that
 //!    arrives means something upstream of here is not what it should be.
 //! 3. **The path**, in the one plain form (`crate::path`).
-//! 4. **The menu**, then **the grant**.
+//! 4. **The menu**, then **the grant**; or **the sandbox's own set**. The
+//!    prefix decides first: a name under `own.` (which the menu refuses,
+//!    `H-58`; proposal 0013, `crate::own`) is looked up in the caller's
+//!    slot's own set alone, whoever the caller is, and nowhere else; any
+//!    other name in the menu alone. Found in an own set, a capability goes
+//!    by that set's upstreams and keys.
 //! 5. **What this kind of capability takes**: method, path, query, and for
 //!    the kinds whose scope the gateway enforces, the scope (`crate::plan`).
 //!    Then the size.
@@ -59,6 +64,7 @@ use crate::config::{Capability, Upstream};
 use crate::gitpkt::{self, PushError};
 use crate::metrics::Metrics;
 use crate::net::Net;
+use crate::own::{self, OwnSet};
 use crate::path::{self, PathError};
 use crate::plan::{self, Asked, Payload};
 use crate::pull;
@@ -168,11 +174,23 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(menu: Menu, upstreams: BTreeMap<String, Upstream>, net: Net, store: Store) -> Arc<Gateway> {
+        Gateway::with_own(menu, upstreams, net, store, own::Setting::default())
+    }
+
+    /// Every connection's watchdog ends: the gateway is stopping ([`crate::Running`]'s end).
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+
+    /// As [`Gateway::new`], with what the slots' own parts are judged and reached
+    /// by (proposal 0013): the host's own address list, and the operator's
+    /// `[own] allow_private`.
+    pub fn with_own(menu: Menu, upstreams: BTreeMap<String, Upstream>, net: Net, store: Store, own: own::Setting) -> Arc<Gateway> {
         Arc::new(Gateway {
             menu,
             upstreams,
             net,
-            table: SlotTable::new(),
+            table: SlotTable::with_own(own),
             quotas: Quotas::new(),
             store,
             metrics: Metrics::default(),
@@ -191,7 +209,12 @@ impl Gateway {
 /// Who a request is from, once looked up.
 #[derive(Clone)]
 enum Who {
-    Vm { uid: u32, principal: Arc<Principal> },
+    Vm {
+        uid: u32,
+        principal: Arc<Principal>,
+        /// The sandbox's own capabilities (proposal 0013), where it holds any.
+        own: Option<Arc<OwnSet>>,
+    },
     Host(Arc<HostCaller>),
 }
 
@@ -296,7 +319,7 @@ impl Gateway {
     }
 
     fn count(&self, who: &Who, key: &str, refused: Option<&'static str>) {
-        if let Who::Vm { uid, principal } = who {
+        if let Who::Vm { uid, principal, .. } = &who {
             self.table.count(*uid, principal, key, refused);
         }
         self.metrics.count(&who.account(), key, refused.unwrap_or("granted"));
@@ -333,93 +356,118 @@ impl Gateway {
         let used = self.store.used_today(&who.account()).await;
         let mut caps = serde_json::Map::new();
         for (name, held) in holds {
-            let Some(entry) = self.menu.get(name) else { continue };
-            let mut cap = json!({
-                "kind": entry.kind().name(),
-                "description": entry.description(),
-                "call": format!("/call/{name}"),
-                "limits": held.grant.limits,
-                "used_today": used.get(name).copied().unwrap_or(0),
-                "scope": held.grant.scope,
-            });
-            match entry {
-                Capability::Backend { methods, allow_prefixes, allow_query, allow_query_keys, .. } => {
-                    cap["methods"] = json!(methods);
-                    cap["paths"] = json!(allow_prefixes);
-                    cap["query"] = if *allow_query { json!(true) } else if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
-                }
-                Capability::HttpApi { methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
-                    cap["methods"] = json!(methods);
-                    cap["paths"] = json!(allow_prefixes);
-                    cap["headers"] = json!(allow_headers);
-                    cap["query"] = if *allow_query { json!(true) } else if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
-                }
-                Capability::HttpRoute {
-                    methods,
-                    path_template,
-                    allow_headers,
-                    allow_query_keys,
-                    github_pull_placeholder,
-                    github_pull_head_key,
-                    body_keys,
-                    no_mentions,
-                    body_values,
-                    body_require,
-                    ..
-                } => {
-                    cap["methods"] = json!(methods);
-                    cap["path"] = json!(path_template);
-                    cap["headers"] = json!(allow_headers);
-                    cap["query"] = if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
-                    // The rules a call is held to beyond its path, by the menu's own
-                    // names for them, each only where it is set: a caller can see why
-                    // a pull request is not its own, and what a body may say. The head
-                    // prefix is this grant's: the capability's, or its own narrower one.
-                    if let crate::scope::Rules::Route { head_prefix: Some(prefix), .. } = &held.grant.rules {
-                        cap["github_pull_head_prefix"] = json!(prefix);
-                    }
-                    if let Some(placeholder) = github_pull_placeholder {
-                        cap["github_pull_placeholder"] = json!(placeholder);
-                    }
-                    if let Some(key) = github_pull_head_key {
-                        cap["github_pull_head_key"] = json!(key);
-                    }
-                    if let Some(keys) = body_keys {
-                        cap["body_keys"] = json!(keys);
-                    }
-                    if let Some(keys) = no_mentions {
-                        cap["no_mentions"] = json!(keys);
-                    }
-                    if !body_values.is_empty() {
-                        cap["body_values"] = json!(body_values);
-                    }
-                    if let Some(keys) = body_require {
-                        cap["body_require"] = json!(keys);
-                    }
-                }
-                Capability::GitPush { .. } | Capability::GitFetch { .. } => {
-                    cap["remote"] = json!("cap::github/<owner>/<repo>");
-                    if let crate::scope::Rules::Git { push: Some(p), .. } = &held.grant.rules {
-                        cap["push"] = json!({
-                            "branch_prefix": p.branch_prefix,
-                            "allow_tags": p.allow_tags,
-                            "tag_prefix": p.tag_prefix,
-                            "allow_delete": p.allow_delete,
-                            "allow_update_existing": p.allow_update_existing,
-                            "protected_refs": p.protected_refs,
-                        });
-                    }
-                }
+            // A name under `own.` is never looked up in the menu (`H-58`), whatever holds
+            // it: a grant cannot (the loader refuses the name), and a slot's own
+            // capabilities are listed from its own set, below.
+            if name.starts_with(own::PREFIX) {
+                continue;
             }
-            caps.insert(name.clone(), cap);
+            let Some(entry) = self.menu.get(name) else { continue };
+            caps.insert(name.clone(), capability_json(entry, name, held, Some(used.get(name).copied().unwrap_or(0))));
+        }
+        // The sandbox's own capabilities (proposal 0013) show as a menu's do, by the same
+        // words; a call of their own takes no unit of a day, so there is no count to show.
+        let own = match who {
+            Who::Vm { own, .. } => own.as_deref(),
+            Who::Host(_) => None,
+        };
+        if let Some(own) = own {
+            for (name, (entry, held)) in own.caps() {
+                caps.insert(name.to_string(), capability_json(entry, name, held, None));
+            }
         }
         let mut page = json!({ "caller": who.kind(), "client": who.client(), "capabilities": caps });
-        if let Who::Vm { principal, .. } = who {
+        if let Who::Vm { principal, .. } = &who {
             page["sandbox"] = json!(principal.sandbox);
             page["session"] = json!(principal.session);
         }
         json_ok(page)
     }
+}
+
+/// One capability of `GET /_grants`: what a menu's entry says of itself, as its
+/// kind shows it. `used_today` is `None` for one that counts no day.
+fn capability_json(entry: &Capability, name: &str, held: &Held, used_today: Option<u64>) -> Value {
+    let mut cap = json!({
+        "kind": entry.kind().name(),
+        "description": entry.description(),
+        "call": format!("/call/{name}"),
+        "limits": held.grant.limits,
+        "scope": held.grant.scope,
+    });
+    if let Some(n) = used_today {
+        cap["used_today"] = json!(n);
+    }
+    match entry {
+        Capability::Backend { methods, allow_prefixes, allow_query, allow_query_keys, .. } => {
+            cap["methods"] = json!(methods);
+            cap["paths"] = json!(allow_prefixes);
+            cap["query"] = if *allow_query { json!(true) } else if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
+        }
+        Capability::HttpApi { methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
+            cap["methods"] = json!(methods);
+            cap["paths"] = json!(allow_prefixes);
+            cap["headers"] = json!(allow_headers);
+            cap["query"] = if *allow_query { json!(true) } else if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
+        }
+        Capability::HttpRoute {
+            methods,
+            path_template,
+            allow_headers,
+            allow_query_keys,
+            github_pull_placeholder,
+            github_pull_head_key,
+            body_keys,
+            no_mentions,
+            body_values,
+            body_require,
+            ..
+        } => {
+            cap["methods"] = json!(methods);
+            cap["path"] = json!(path_template);
+            cap["headers"] = json!(allow_headers);
+            cap["query"] = if allow_query_keys.is_empty() { json!(false) } else { json!(allow_query_keys) };
+            // The rules a call is held to beyond its path, by the menu's own
+            // names for them, each only where it is set: a caller can see why
+            // a pull request is not its own, and what a body may say. The head
+            // prefix is this grant's: the capability's, or its own narrower one.
+            if let crate::scope::Rules::Route { head_prefix: Some(prefix), .. } = &held.grant.rules {
+                cap["github_pull_head_prefix"] = json!(prefix);
+            }
+            if let Some(placeholder) = github_pull_placeholder {
+                cap["github_pull_placeholder"] = json!(placeholder);
+            }
+            if let Some(key) = github_pull_head_key {
+                cap["github_pull_head_key"] = json!(key);
+            }
+            if let Some(keys) = body_keys {
+                cap["body_keys"] = json!(keys);
+            }
+            if let Some(keys) = no_mentions {
+                cap["no_mentions"] = json!(keys);
+            }
+            if !body_values.is_empty() {
+                cap["body_values"] = json!(body_values);
+            }
+            if let Some(keys) = body_require {
+                cap["body_require"] = json!(keys);
+            }
+        }
+        Capability::GitPush { .. } | Capability::GitFetch { .. } => {
+            cap["remote"] = json!("cap::github/<owner>/<repo>");
+            if let crate::scope::Rules::Git { push: Some(p), .. } = &held.grant.rules {
+                cap["push"] = json!({
+                    "branch_prefix": p.branch_prefix,
+                    "allow_tags": p.allow_tags,
+                    "tag_prefix": p.tag_prefix,
+                    "allow_delete": p.allow_delete,
+                    "allow_update_existing": p.allow_update_existing,
+                    "protected_refs": p.protected_refs,
+                });
+            }
+        }
+    }
+    cap
 }
 
 /// Judges one request and answers it.
@@ -431,7 +479,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     // 1. Who.
     let (who, holds): (Who, Holds) = match caller {
         Caller::Front(uid) => match gw.table.held_by(uid) {
-            Some((principal, holds)) => (Who::Vm { uid, principal }, holds),
+            Some(held) => (Who::Vm { uid, principal: held.principal, own: held.own }, held.grants),
             None => {
                 gw.metrics.unknown_callers.fetch_add(1, Ordering::Relaxed);
                 return refuse(refusal("not_granted", StatusCode::FORBIDDEN, "no sandbox is registered for this connection"));
@@ -471,13 +519,34 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Err(PathError::NotACall) => return early(refusal("bad_request", StatusCode::NOT_FOUND, "calls are /call/<capability>/…; GET /_grants lists what you hold")),
     };
 
-    // 4. The menu, then the grant.
-    let Some(entry) = gw.menu.get(call.cap) else {
-        return early(not_granted(call.cap, matches!(who, Who::Host(_))));
-    };
+    // 4. The menu, then the grant; or the sandbox's own set. The prefix decides
+    // first, and each is looked up in its own place alone. A name under `own.`
+    // (`H-58`: the menu refuses it, so it is never there) is looked up in the
+    // caller's slot's own set, and nowhere else, whoever the caller is: a host
+    // caller has no own set, and a slot whose set lacks the name is refused.
+    // Any other name is looked up in the menu, and never in an own set.
+    // What the set holds is behind wrappers that print nothing of it (a client's
+    // definition, `H-60`): the menu's types are taken here, by the deref, at the
+    // point of use, and are stored and formatted nowhere.
     let cap = call.cap;
-    let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
-        return gw.refused(&who, cap, &method, "", not_granted(call.cap, matches!(who, Who::Host(_))), started, 0, false);
+    let host_caller = matches!(who, Who::Host(_));
+    let is_own = cap.starts_with(own::PREFIX);
+    let (entry, held, net, upstreams): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>) = if is_own {
+        let own = match &who {
+            Who::Vm { own, .. } => own.as_deref(),
+            Who::Host(_) => None,
+        };
+        let found = own.and_then(|set| set.lookup(cap).map(|(entry, held)| (entry, held, set)));
+        match found {
+            Some((entry, held, set)) => (entry, Arc::clone(held), &set.net, &set.upstreams),
+            None => return early(not_granted(cap, host_caller)),
+        }
+    } else {
+        let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
+        let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
+            return gw.refused(&who, cap, &method, "", not_granted(cap, host_caller), started, 0, false);
+        };
+        (entry, held, &gw.net, &gw.upstreams)
     };
 
     // 5. What this kind of capability takes, then the size.
@@ -494,7 +563,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         stamps.push(("capability-scope", scope.clone()));
     }
     let asked = Asked { method: &method, rest: call.rest, query: uri.query(), headers: req.headers() };
-    let planned = match plan::plan(&gw.net, &gw.upstreams, entry, &held.grant, &asked, &stamps) {
+    let planned = match plan::plan(net, upstreams, entry, &held.grant, &asked, &stamps) {
         Ok(p) => p,
         Err(r) => return gw.refused(&who, cap, &method, call.rest, r, started, 0, false),
     };
@@ -641,7 +710,9 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     // cannot tell one the gateway remembers (the repository's own, from
     // another branch) from one it does not (a fork's, a plain issue, nothing).
     let writes = method != Method::GET && method != Method::HEAD;
-    if !gw.store.take(&who.account(), cap, limits.per_day.unwrap_or(u64::MAX)).await {
+    // A capability of the sandbox's own takes no unit of a day (proposal 0013, `NG-71`): the
+    // store is not asked, and nothing of it is written there.
+    if !is_own && !gw.store.take(&who.account(), cap, limits.per_day.unwrap_or(u64::MAX)).await {
         return refused_after(refusal("quota", StatusCode::TOO_MANY_REQUESTS, "this capability's calls for today are used up (the count starts again at 00:00 UTC) or could not be counted just now"));
     }
 
@@ -698,7 +769,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
                     // remembered of the pull request is forgotten.
                     let ticket = gw.pulls.begin(std::time::Instant::now());
                     let mut guard = ForgetUnlessLearned { gw: &gw, pull, ticket, armed: true };
-                    let head = plan::pull_head(&gw.net, &planned, &mut cancel).await?.ok_or(plan::NOT_OWN)?;
+                    let head = plan::pull_head(net, &planned, &mut cancel).await?.ok_or(plan::NOT_OWN)?;
                     gw.pulls.learn(pull, &head, ticket);
                     guard.armed = false;
                     head
@@ -708,7 +779,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
                 return Err(plan::NOT_OWN);
             }
         }
-        plan::send(&gw.net, &planned, &method, payload, &mut cancel).await
+        plan::send(net, &planned, &method, payload, &mut cancel).await
     };
     let fwd = match tokio::time::timeout_at(deadline, asked_and_sent).await {
         Ok(Ok(f)) => f,

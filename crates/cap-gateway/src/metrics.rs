@@ -2,12 +2,18 @@
 //!
 //! Every label is the operator's own word: a client's name, a capability
 //! of the menu or `(others)`, a closed outcome. Nothing a caller sent is a
-//! label, so a caller cannot grow the series.
+//! label, so a caller cannot grow the series. A trusted client's own
+//! capabilities (proposal 0013) are a client's own names, unbounded in number,
+//! so every one of them is one label, [`OWN_LABEL`].
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// The capability label of every own capability (proposal 0013): a client's own
+/// names are not the operator's words, so none of them is a label.
+pub const OWN_LABEL: &str = "own.*";
 
 #[derive(Default)]
 pub struct Metrics {
@@ -20,6 +26,7 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn count(&self, client: &str, capability: &str, outcome: &'static str) {
+        let capability = if capability.starts_with(crate::own::PREFIX) { OWN_LABEL } else { capability };
         *self.requests.lock().unwrap().entry((client.to_string(), capability.to_string(), outcome)).or_default() += 1;
     }
 

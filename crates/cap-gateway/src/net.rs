@@ -65,6 +65,20 @@ impl Credential {
     pub fn git(token: &Token) -> Option<Credential> {
         sensitive(&basic(&format!("x-access-token:{}", token.as_str()))).ok().map(|value| Credential { name: AUTHORIZATION, value })
     }
+
+    /// A key of a trusted client's own, sent as `Authorization: Bearer <key>`
+    /// (proposal 0013). Read from no file and reloaded never: an error says
+    /// why, and never the key.
+    pub(crate) fn bearer_value(key: &str) -> Result<Credential, String> {
+        sensitive(&format!("Bearer {key}")).map(|value| Credential { name: AUTHORIZATION, value })
+    }
+
+    /// A key of a trusted client's own, sent as `<header>: <key>`. The header
+    /// is the menu's rule's to check ([`crate::config::credential_header_ok`]).
+    pub(crate) fn header_value(header: &str, key: &str) -> Result<Credential, String> {
+        let name = HeaderName::from_bytes(header.to_ascii_lowercase().as_bytes()).map_err(|_| "not a header's name".to_string())?;
+        sensitive(key).map(|value| Credential { name, value })
+    }
 }
 
 /// An `http` upstream.
@@ -80,6 +94,13 @@ impl HttpUp {
     pub fn credential(&self) -> Option<Arc<Credential>> {
         self.credential.read().unwrap().clone()
     }
+
+    /// An own part's upstream (proposal 0013): its key in hand, read from no
+    /// file and never reloaded, and its certificate verified by the public
+    /// roots alone.
+    pub(crate) fn own(name: &str, target: Target, timeout: Duration, credential: Option<Credential>) -> HttpUp {
+        HttpUp { name: name.to_string(), target, timeout, from: None, credential: RwLock::new(credential.map(Arc::new)) }
+    }
 }
 
 /// A `github_app` upstream.
@@ -94,7 +115,9 @@ pub struct AppUp {
 
 pub struct Net {
     /// This host's own addresses, which no upstream's name may resolve to.
-    pub own: Own,
+    /// Shared with every own set's net (proposal 0013): one list, refreshed
+    /// by the gateway's sweep.
+    pub own: Arc<Own>,
     pub minter: Minter,
     pub http: BTreeMap<String, Arc<HttpUp>>,
     pub apps: BTreeMap<String, Arc<AppUp>>,
@@ -166,9 +189,16 @@ impl Net {
             }
         };
         match own {
-            Some(own) if bad.is_empty() => Ok(Net { own, minter: Minter::new(), http, apps }),
+            Some(own) if bad.is_empty() => Ok(Net { own: Arc::new(own), minter: Minter::new(), http, apps }),
             _ => Err(bad),
         }
+    }
+
+    /// The net of one slot's own set (proposal 0013): its `http` upstreams
+    /// alone, each with the key sent for it; the host's own address list,
+    /// shared; no GitHub App, and a minter nothing uses.
+    pub(crate) fn with_http(http: BTreeMap<String, Arc<HttpUp>>, own: Arc<Own>) -> Net {
+        Net { own, minter: Minter::new(), http, apps: BTreeMap::new() }
     }
 
     /// The upstreams the address rule does not guard, for a warning at the start.

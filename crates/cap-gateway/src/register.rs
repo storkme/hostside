@@ -16,8 +16,12 @@
 //!   `instance` while a connection that has claimed and not ended stands:
 //!   one runner process holds the registration at a time (`table.rs`), and
 //!   that connection's end lets the next one's claim in
-//! - `{"op":"set","slot":…,"uid":…,"generation":…,"principal":{…},"grants":{…}}`
-//!   → `{"ok":true}` or `{"ok":false,"error":"…"}`
+//! - `{"op":"set","slot":…,"uid":…,"generation":…,"principal":{…},"grants":{…}[,"own":{…}|null]}`
+//!   → `{"ok":true}` or `{"ok":false,"error":"…"}`. The `own` part is a trusted
+//!   client's own capabilities (proposal 0013, `crate::own`): judged whole
+//!   before anything is touched, refused whole in closed words
+//!   (`own: <where>: <word>`), absent keeps what the slot held and `null`
+//!   removes it
 //! - `{"op":"clear","slot":…}` → `{"ok":true,"caps":{…}}`
 //! - `{"op":"counts","slot":…}` → `{"ok":true,"caps":{…}}`: the counters so far, as `clear`
 //!   would answer them, the slot left held (HS-59: a running session's, for its own client)

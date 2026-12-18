@@ -33,8 +33,16 @@
 //! Every grant carries a cancel signal. It fires when the grant is removed
 //! or changed, when its slot is cleared, and when its connection ends, and
 //! every call in flight under the grant ends with it (`P-19`).
+//!
+//! A slot may also hold a trusted client's **own capabilities** (proposal
+//! 0013, `crate::own`): the `own` part of its `set`, judged whole before
+//! anything is touched, as its grants are, and kept as the grants are: a `set`
+//! without the part keeps what the slot held, an equal part keeps it as it is
+//! (its calls go on), `null` removes it and ends its calls, and so does the
+//! slot's end.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -42,6 +50,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::config::{Capability, Grant, GrantError};
+use crate::own::{self, Kept, OwnSet, Setting};
 
 /// The words a refusal is counted under: the broker's closed list
 /// (`crates/broker/src/audit.rs`, `CAP_WORDS`), which keeps no other. `budget` is the
@@ -110,6 +119,45 @@ pub struct RawSlot {
     pub principal: Principal,
     #[serde(default)]
     pub grants: BTreeMap<String, Value>,
+    /// The trusted client's own capabilities (proposal 0013): absent, the slot
+    /// keeps what it holds; `null`, they are removed; an object, it replaces
+    /// them. Judged by [`SlotTable::set`] before anything is touched.
+    #[serde(default)]
+    pub own: OwnField,
+}
+
+/// The `own` part of a `set` as it stands (proposal 0013): absent keeps what
+/// the slot holds, `null` removes it, and anything else is a part, judged
+/// whole ([`own::judge`]) or refused whole. A part holds keys, so it prints
+/// nothing of itself.
+#[derive(Clone, Default)]
+pub enum OwnField {
+    #[default]
+    Keep,
+    Remove,
+    Part(Value),
+}
+
+impl<'de> Deserialize<'de> for OwnField {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        // Not an object and not `null` is a part that does not read: refused by
+        // `set` as `own: part: not_a_part`, not as a slot that does not read.
+        Ok(match v {
+            Value::Null => OwnField::Remove,
+            v => OwnField::Part(v),
+        })
+    }
+}
+
+impl fmt::Debug for OwnField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            OwnField::Keep => "Keep",
+            OwnField::Remove => "Remove",
+            OwnField::Part(_) => "Part(..)",
+        })
+    }
 }
 
 /// Ends the calls made under one grant. Cloned into each call as a receiver.
@@ -172,6 +220,8 @@ struct Record {
     principal: Arc<Principal>,
     grants: BTreeMap<String, Arc<Held>>,
     counters: BTreeMap<String, Counts>,
+    /// The slot's own capabilities, where it holds any (proposal 0013).
+    own: Option<Kept>,
 }
 
 #[derive(Default)]
@@ -197,6 +247,16 @@ pub const ANOTHER_RUNNER: &str = "another runner holds the registration";
 /// A caller's grants by name, as one request sees them.
 pub type Holds = Vec<(String, Arc<Held>)>;
 
+/// Who a uid is and everything it holds, as of now: what each request is
+/// judged by.
+pub struct HeldBy {
+    pub principal: Arc<Principal>,
+    pub grants: Holds,
+    /// Its own capabilities (proposal 0013), where it holds any: each call to
+    /// one is judged against this set alone.
+    pub own: Option<Arc<OwnSet>>,
+}
+
 /// What `front.sock` learns of a caller's uid.
 pub enum Lookup {
     /// No slot has this uid.
@@ -209,18 +269,32 @@ pub enum Lookup {
 #[derive(Default)]
 pub struct SlotTable {
     inner: Mutex<Inner>,
+    /// What own parts are judged and reached by (proposal 0013).
+    own: Setting,
 }
 
 /// The menu as the table needs it: a name's ceiling, to judge a grant.
 pub type Menu = BTreeMap<String, Capability>;
 
+/// A grant's name is looked up in the menu alone, and a name under the own
+/// prefix (`H-58`) in nothing: the menu refuses it, and a slot's own
+/// capabilities come by the `own` field of `set`, not by a grant.
 fn judge(menu: &Menu, name: &str, raw: &Value, trusted: bool) -> Result<Grant, GrantError> {
+    if name.starts_with(crate::own::PREFIX) {
+        return Err(GrantError::UnknownCapability);
+    }
     menu.get(name).ok_or(GrantError::UnknownCapability)?.judge_for(raw, trusted)
 }
 
 impl SlotTable {
     pub fn new() -> SlotTable {
         SlotTable::default()
+    }
+
+    /// With what own parts are judged and reached by (proposal 0013): the
+    /// host's own addresses, and the operator's `[own] allow_private`.
+    pub fn with_own(own: Setting) -> SlotTable {
+        SlotTable { inner: Mutex::new(Inner::default()), own }
     }
 
     /// A connection's `claim`, under the runner process's own `instance`: the
@@ -260,9 +334,11 @@ impl SlotTable {
         for slot in &gone {
             if let Some(rec) = inner.slots.remove(slot) {
                 inner.by_uid.remove(&rec.uid);
-                end_all_but(&rec.grants, &BTreeMap::new());
+                end_record(&rec);
             }
         }
+        // A slot kept by the claim is kept whole: its grants, its counters, and its own
+        // capabilities (proposal 0013), calls in flight under them included.
         for rec in inner.slots.values_mut() {
             rec.conn = conn;
         }
@@ -298,20 +374,49 @@ impl SlotTable {
                 Err(e) => return Err(format!("grant {name}: {e}")),
             }
         }
+        // The own part (proposal 0013), judged whole before anything is touched, as the
+        // grants are: one that does not pass refuses the set whole, grants included, and
+        // nothing of it is kept.
+        let part: Option<Option<Kept>> = match &raw.own {
+            OwnField::Keep => None,
+            OwnField::Remove => Some(None),
+            // Only a trusted client's (`NG-66`, `H-62`): from any other sender the field is refused,
+            // as a part that does not pass, and the set with it.
+            OwnField::Part(v) if !raw.principal.trusted => return Err(own::Refused::part(own::UNTRUSTED).to_string()),
+            OwnField::Part(v) => match own::judge(v, &self.own) {
+                Ok(set) => Some(Some(Kept::new(v.clone(), set))),
+                Err(e) => return Err(e.to_string()),
+            },
+        };
         let before = inner.slots.remove(&raw.slot);
         if let Some(b) = &before {
             inner.by_uid.remove(&b.uid);
         }
         let same = before.as_ref().is_some_and(|b| b.uid == raw.uid && *b.principal == raw.principal);
+        let kept = before.as_ref().filter(|_| same);
         let mut grants = BTreeMap::new();
         for (name, grant, value) in judged {
-            let kept = before.as_ref().filter(|_| same).and_then(|b| b.grants.get(&name)).filter(|h| h.raw == value && h.grant == grant);
+            let kept = kept.and_then(|b| b.grants.get(&name)).filter(|h| h.raw == value && h.grant == grant);
             let held = kept.cloned().unwrap_or_else(|| Held::new(grant, value));
             grants.insert(name, held);
         }
+        // What the slot holds of its own: the part it sent, as built, unless it is the same
+        // part the slot held (then that one is kept, and its calls go on); a `set` without
+        // the part keeps what the slot held; `null`, or a new holder, holds none.
+        let own = match part {
+            Some(None) => None,
+            Some(Some(built)) => Some(kept.and_then(|b| b.own.as_ref()).filter(|k| k.same_part(&built)).cloned().unwrap_or(built)),
+            None => kept.and_then(|b| b.own.clone()),
+        };
         let mut counters = BTreeMap::new();
         if let Some(b) = before {
             end_all_but(&b.grants, &grants);
+            // A part that went, or was replaced by another, ends its calls; one kept is not touched.
+            if let Some(old) = &b.own {
+                if !own.as_ref().is_some_and(|n| Arc::ptr_eq(&n.set, &old.set)) {
+                    old.set.end();
+                }
+            }
             if same {
                 counters = b.counters;
             }
@@ -320,7 +425,7 @@ impl SlotTable {
         inner.by_uid.insert(raw.uid, raw.slot);
         inner.slots.insert(
             raw.slot,
-            Record { conn, instance, uid: raw.uid, generation: raw.generation, principal: Arc::new(raw.principal), grants, counters },
+            Record { conn, instance, uid: raw.uid, generation: raw.generation, principal: Arc::new(raw.principal), grants, counters, own },
         );
         Ok(())
     }
@@ -336,7 +441,7 @@ impl SlotTable {
             return Ok(json!({}));
         };
         inner.by_uid.remove(&rec.uid);
-        end_all_but(&rec.grants, &BTreeMap::new());
+        end_record(&rec);
         Ok(counters_json(&rec.counters))
     }
 
@@ -361,7 +466,7 @@ impl SlotTable {
         for slot in &gone {
             if let Some(rec) = inner.slots.remove(slot) {
                 inner.by_uid.remove(&rec.uid);
-                end_all_but(&rec.grants, &BTreeMap::new());
+                end_record(&rec);
             }
         }
         gone.len()
@@ -379,10 +484,14 @@ impl SlotTable {
     }
 
     /// Who a uid is and everything it holds, as of now: what each request is judged by.
-    pub fn held_by(&self, uid: u32) -> Option<(Arc<Principal>, Holds)> {
+    pub fn held_by(&self, uid: u32) -> Option<HeldBy> {
         let inner = self.inner.lock().unwrap();
         let rec = inner.by_uid.get(&uid).and_then(|slot| inner.slots.get(slot))?;
-        Some((Arc::clone(&rec.principal), rec.grants.iter().map(|(n, h)| (n.clone(), Arc::clone(h))).collect()))
+        Some(HeldBy {
+            principal: Arc::clone(&rec.principal),
+            grants: rec.grants.iter().map(|(n, h)| (n.clone(), Arc::clone(h))).collect(),
+            own: rec.own.as_ref().map(|k| Arc::clone(&k.set)),
+        })
     }
 
     /// Whether any slot is registered under `uid`.
@@ -418,6 +527,15 @@ impl SlotTable {
     /// A slot's generation, as the runner last set it.
     pub fn generation(&self, slot: u16) -> Option<u64> {
         self.inner.lock().unwrap().slots.get(&slot).map(|r| r.generation)
+    }
+}
+
+/// A slot's end: every call under its grants ends, and every call under its own
+/// capabilities (proposal 0013).
+fn end_record(rec: &Record) {
+    end_all_but(&rec.grants, &BTreeMap::new());
+    if let Some(own) = &rec.own {
+        own.set.end();
     }
 }
 
@@ -927,5 +1045,108 @@ mod tests {
         assert_eq!(t.drop_conn(2), 1);
         assert!(*live.borrow());
         assert!(matches!(t.lookup(920000, "a.read"), Lookup::Nobody));
+    }
+
+    // ---- own capabilities (proposal 0013) ----
+
+    fn own_table() -> SlotTable {
+        SlotTable::with_own(own::Setting { allow_private: true, ..own::Setting::default() })
+    }
+
+    fn part(key: &str) -> Value {
+        json!({
+            "upstreams": { "search": { "kind": "http", "base": "http://127.0.0.1:8080", "auth": { "kind": "bearer" } } },
+            "capabilities": { "own.search.query": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}" } },
+            "keys": { "search": key },
+        })
+    }
+
+    fn own_of(t: &SlotTable, uid: u32) -> Option<Arc<own::OwnSet>> {
+        t.held_by(uid).and_then(|h| h.own)
+    }
+
+    /// A trusted client's slot (`own` is its own part, `null` to remove it): only a trusted
+    /// client's is taken (`NG-66`).
+    fn own_slot(n: u16, uid: u32, own: Value) -> Value {
+        let mut v = slot(n, uid, "s-1", json!({"a.read": {}}));
+        v["principal"]["trusted"] = json!(true);
+        v["own"] = own;
+        v
+    }
+
+    #[test]
+    fn an_own_part_is_kept_replaced_and_removed_as_the_grants_are() {
+        let (t, m) = (own_table(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        t.set(1, raw(own_slot(0, 920000, part("k1"))), &m).unwrap();
+        let first = own_of(&t, 920000).unwrap();
+        let cancel = first.lookup("own.search.query").unwrap().1.cancel.subscribe();
+        // What the table holds of its own prints nothing of the definition, and neither does what it hands out for a call.
+        assert_eq!(format!("{first:?} {first:#?}"), "OwnSet(..) OwnSet(..)");
+        let (cap, _) = first.lookup("own.search.query").unwrap();
+        assert_eq!(format!("{cap:?} {cap:#?}"), "OwnCapability(..) OwnCapability(..)");
+        // A set without the part keeps it, as it is: the same set, its calls go on.
+        t.set(1, raw(trusted_slot(true, json!({"a.read": {}}))), &m).unwrap();
+        assert!(Arc::ptr_eq(&first, &own_of(&t, 920000).unwrap()));
+        assert!(!*cancel.borrow());
+        // An equal part keeps it too; another part replaces it, and ends the old one's calls.
+        t.set(1, raw(own_slot(0, 920000, part("k1"))), &m).unwrap();
+        assert!(Arc::ptr_eq(&first, &own_of(&t, 920000).unwrap()));
+        t.set(1, raw(own_slot(0, 920000, part("k2"))), &m).unwrap();
+        let second = own_of(&t, 920000).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second) && *cancel.borrow());
+        let cancel = second.lookup("own.search.query").unwrap().1.cancel.subscribe();
+        // `null` removes it and ends its calls; the grants are kept as they were.
+        t.set(1, raw(own_slot(0, 920000, Value::Null)), &m).unwrap();
+        assert!(own_of(&t, 920000).is_none() && *cancel.borrow());
+        assert!(granted(&t, 920000, "a.read").is_some());
+        // A part that does not pass refuses the whole set, grants included: nothing changes.
+        let mut refused = own_slot(0, 920000, part("k3"));
+        refused["grants"] = json!({"a.write": {}});
+        refused["own"]["capabilities"]["own.search.query"]["upstream"] = json!("nowhere");
+        let e = t.set(1, raw(refused), &m).unwrap_err();
+        assert_eq!(e, "own: capability own.search.query: upstream");
+        assert!(own_of(&t, 920000).is_none() && granted(&t, 920000, "a.write").is_none());
+        // A claim keeps a slot whole, own part and all; a slot it does not name loses it, calls ended.
+        t.set(1, raw(own_slot(0, 920000, part("k3"))), &m).unwrap();
+        t.set(1, raw(own_slot(1, 920001, part("k4"))), &m).unwrap();
+        let (kept, gone) = (own_of(&t, 920000).unwrap(), own_of(&t, 920001).unwrap());
+        let cancel = gone.lookup("own.search.query").unwrap().1.cancel.subscribe();
+        t.claim(2, ONE_RUNNER, &[(0, 1)]).unwrap();
+        assert!(Arc::ptr_eq(&kept, &own_of(&t, 920000).unwrap()) && own_of(&t, 920001).is_none() && *cancel.borrow());
+        // A clear, and a connection's end, end the rest.
+        let cancel = kept.lookup("own.search.query").unwrap().1.cancel.subscribe();
+        t.clear(2, 0).unwrap();
+        assert!(own_of(&t, 920000).is_none() && *cancel.borrow());
+        t.set(2, raw(own_slot(0, 920000, part("k3"))), &m).unwrap();
+        let cancel = own_of(&t, 920000).unwrap().lookup("own.search.query").unwrap().1.cancel.subscribe();
+        assert_eq!(t.drop_conn(2), 1);
+        assert!(*cancel.borrow() && t.held_by(920000).is_none());
+        // What a slot holds of its own prints nothing, and a refused part's error ends with its word.
+        assert_eq!(format!("{:?}", raw(own_slot(0, 920000, part("k3"))).own), "Part(..)");
+    }
+
+    #[test]
+    fn an_own_part_with_a_new_holder_is_not_kept() {
+        let (t, m) = (own_table(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        t.set(1, raw(own_slot(0, 920000, part("k1"))), &m).unwrap();
+        let first = own_of(&t, 920000).unwrap();
+        let cancel = first.lookup("own.search.query").unwrap().1.cancel.subscribe();
+        // Another session on the slot: a new holder, with nothing of the old one's own.
+        let mut new = own_slot(0, 920000, Value::Null);
+        new["principal"]["session"] = json!("s-2");
+        t.set(1, raw(new), &m).unwrap();
+        assert!(own_of(&t, 920000).is_none() && *cancel.borrow());
+
+        // A sender that is not trusted (`NG-66`): the field is refused, the set with it, and
+        // nothing changes.
+        t.set(1, raw(own_slot(0, 920000, part("k2"))), &m).unwrap();
+        let (kept, cancel) = (own_of(&t, 920000).unwrap(), own_of(&t, 920000).unwrap().lookup("own.search.query").unwrap().1.cancel.subscribe());
+        let mut untrusted = own_slot(0, 920000, part("k3"));
+        untrusted["principal"]["trusted"] = json!(false);
+        untrusted["grants"] = json!({"a.write": {}});
+        assert_eq!(t.set(1, raw(untrusted), &m).unwrap_err(), "own: part: untrusted");
+        assert!(Arc::ptr_eq(&kept, &own_of(&t, 920000).unwrap()) && !*cancel.borrow() && granted(&t, 920000, "a.write").is_none());
     }
 }

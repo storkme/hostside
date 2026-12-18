@@ -1,0 +1,1104 @@
+//! A trusted client's own capabilities, end to end (proposal 0013, stage 1; `H-57` to
+//! `H-62`, `NG-66`, `NG-69`, `NG-71`): a real `hostside-gateway` built as `start` builds
+//! it, on sockets in a temporary directory, with the runner's own words on `register.sock`
+//! (raw JSON lines: the runner's client does not carry the `own` part yet), two guests'
+//! fronts, a client on the host, and behind the gateway an API of the test's own
+//! (`common::hub`), which keeps every request it is ever sent.
+//!
+//! What is asserted is what that API was sent: which key, under which header, on which path,
+//! and "nothing was sent" is a count of zero.
+
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinHandle;
+
+use hostside_gateway::config::Config;
+use hostside_gateway::net::Net;
+use hostside_gateway::outbound::Resolver;
+use hostside_gateway::own;
+use hostside_gateway::serve::{serve_conn, Caller, Gateway, HostCaller};
+use hostside_gateway::store::{self, Store};
+use hostside_gateway::{register, table::Held};
+
+mod common;
+use common::hub::Hub;
+use common::{call, parse, request, until, Reply};
+
+// ------------------------------------------------------------------ the log
+
+/// Everything any gateway in this test binary logged.
+static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOG.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_logs() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt().with_writer(|| Capture).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+        tracing::subscriber::set_global_default(subscriber).expect("this test binary has one subscriber");
+    });
+}
+
+fn logged() -> String {
+    String::from_utf8_lossy(&LOG.lock().unwrap()).to_string()
+}
+
+// ------------------------------------------------------------------ the secrets
+
+/// The host's key for its own upstream, and two clients' keys for theirs of the same name.
+const HOST_KEY: &str = "static-bearer-of-the-host-0f3a9c71d2";
+const KEY_A: &str = "own-key-of-agent-a-sandbox-1-7f3e9c";
+const KEY_B: &str = "own-key-of-agent-a-sandbox-2-b4d82160";
+/// What a guest sends as its own credential, which must never go on.
+const CALLERS_OWN: &str = "the-guests-own-credential-5d2e8f";
+
+/// Two uids no process has: the fronts are labeled with them by the test, as the kernel
+/// labels a guest's front with its slot's uid.
+const UID_A: u32 = 920_101;
+const UID_B: u32 = 920_102;
+const SLOT_A: u16 = 1;
+const SLOT_B: u16 = 2;
+const GENERATION: u64 = 1;
+/// The runner process's `instance`.
+const INSTANCE: u64 = 7;
+
+// ------------------------------------------------------------------ the rig
+
+struct Rig {
+    dir: tempfile::TempDir,
+    cfg: Config,
+    gw: Arc<Gateway>,
+    hub: Hub,
+    front_a: PathBuf,
+    front_b: PathBuf,
+    host: PathBuf,
+    reg: PathBuf,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+        self.gw.stop();
+    }
+}
+
+/// A menu with one upstream, `engine`, and one capability over it; a client on the host
+/// holding the capability. The two guests' own parts name an upstream `engine` too, and a
+/// capability `own.search.query`: the same names, three keys.
+fn config_text(dir: &Path, authority: &str) -> String {
+    let d = dir.to_str().unwrap();
+    let uid = common::uid();
+    format!(
+        r#"
+db_path = "{d}/audit.db"
+[listen]
+front_sock = "{d}/front.sock"
+register_sock = "{d}/register.sock"
+runner_uid = {uid}
+[upstreams.engine]
+kind = "http"
+base = "http://{authority}"
+auth = {{ kind = "bearer_file", file = "{d}/host-bearer" }}
+allow_private = true
+[capabilities."hub.search"]
+kind = "http_route"
+upstream = "engine"
+methods = ["GET"]
+path_template = "/static/host/{{id}}"
+ceiling = {{ per_day = 1000, per_minute = 1000, concurrent = 64 }}
+[host_callers.agent-h]
+listen = {{ path = "{d}/agent-h.sock", uid = {uid} }}
+[host_callers.agent-h.grants."hub.search"]
+"#
+    )
+}
+
+fn bind(path: &Path, mode: u32) -> UnixListener {
+    let l = UnixListener::bind(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    l
+}
+
+impl Rig {
+    async fn new(allow_private: bool, resolver: Option<Resolver>) -> Rig {
+        Rig::with_menu(allow_private, resolver, &[]).await
+    }
+
+    /// As [`Rig::new`], with `hub.search` also in the menu under each name of `aliases`,
+    /// held by the client on the host as a grant too: a menu built past the loader, which
+    /// refuses some names (`H-58`), for the rules that must hold even then.
+    async fn with_menu(allow_private: bool, resolver: Option<Resolver>, aliases: &[&str]) -> Rig {
+        capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host-bearer"), format!("{HOST_KEY}\n")).unwrap();
+        std::fs::set_permissions(dir.path().join("host-bearer"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let hub = Hub::start(None, None, &[]).await;
+        let cfg = Config::parse(&config_text(dir.path(), &hub.authority())).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut menu = cfg.capabilities.clone();
+        for alias in aliases {
+            menu.insert((*alias).to_string(), cfg.capabilities["hub.search"].clone());
+        }
+        let net = Net::build(&cfg.upstreams).unwrap();
+        let store = Store::open(&cfg.db_path, 30).unwrap();
+        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, resolver };
+        let gw = Gateway::with_own(menu.clone(), cfg.upstreams.clone(), net, store, own);
+        let mut tasks = Vec::new();
+
+        // A front per guest: the test says whose connection it is, where `start` asks the kernel.
+        let mut fronts = Vec::new();
+        for (uid, name) in [(UID_A, "front-a.sock"), (UID_B, "front-b.sock")] {
+            let listener = bind(&dir.path().join(name), 0o666);
+            let gw = Arc::clone(&gw);
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let gw = Arc::clone(&gw);
+                    tokio::spawn(async move {
+                        serve_conn(gw, stream, Caller::Front(uid)).await;
+                    });
+                }
+            }));
+            fronts.push(dir.path().join(name));
+        }
+
+        // The client on the host, as `start` wires it: its socket, its uid checked at the accept;
+        // it holds every capability of the menu, granted as the config grants `hub.search`.
+        let (name, a) = cfg.host_callers.iter().next().unwrap();
+        let grants = menu.iter().map(|(n, entry)| (n.clone(), Held::new(entry.judge(&json!({})).unwrap(), json!({})))).collect();
+        let client = Arc::new(HostCaller { name: name.clone(), grants });
+        let host = dir.path().join("agent-h.sock");
+        let listener = bind(&host, 0o660);
+        let uid = a.listen.uid.resolve().unwrap();
+        let (gateway, client) = (Arc::clone(&gw), client);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == uid => {}
+                    _ => continue,
+                }
+                let (g, c) = (Arc::clone(&gateway), Arc::clone(&client));
+                tokio::spawn(async move {
+                    serve_conn(g, stream, Caller::Host(c)).await;
+                });
+            }
+        }));
+
+        let reg = dir.path().join("register.sock");
+        let register = bind(&reg, 0o600);
+        tasks.push(tokio::spawn(register::serve(Arc::clone(&gw), register, common::uid())));
+
+        let [front_a, front_b] = [fronts[0].clone(), fronts[1].clone()];
+        Rig { dir, cfg, gw, hub, front_a, front_b, host, reg, tasks }
+    }
+
+    /// A GET on `front`, read to the connection's end: a client on the host keeps its
+    /// connections alive, so its asks say `Connection: close`.
+    async fn send(&self, front: &Path, path: &str, headers: &[(&str, &str)]) -> Reply {
+        let mut headers = headers.to_vec();
+        if front == self.host {
+            headers.push(("Connection", "close"));
+        }
+        call(front, &request("GET", path, &headers, b"")).await
+    }
+
+    async fn get(&self, front: &Path, path: &str) -> Reply {
+        self.send(front, path, &[]).await
+    }
+
+    /// The audit's rows, once `n` of them are written.
+    async fn audit(&self, n: usize) -> Vec<store::AuditRow> {
+        let all = || store::read(&self.cfg.db_path, &store::Query { limit: 1000, ..Default::default() }).unwrap_or_default();
+        until("the audit's rows are written", || all().len() >= n).await;
+        self.gw.store.flush().await;
+        all()
+    }
+
+    fn metrics(&self) -> String {
+        let gw = &self.gw;
+        gw.metrics.render(gw.table.len(), gw.quotas.inflight(), gw.net.minter.counts(), gw.net.minter.repeats())
+    }
+
+    /// What a slot holds of its own, as the table keeps it.
+    fn own_of(&self, uid: u32) -> Option<Arc<own::OwnSet>> {
+        self.gw.table.held_by(uid)?.own
+    }
+}
+
+// ------------------------------------------------------------------ the runner's words
+
+/// A connection on `register.sock`, as the runner's: JSON lines, one answer each.
+struct Runner {
+    writer: tokio::net::unix::OwnedWriteHalf,
+    reader: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+}
+
+impl Runner {
+    /// Connects and claims under `instance`, keeping `slots` as they are.
+    async fn claim(rig: &Rig, instance: u64, slots: Value) -> Runner {
+        let stream = UnixStream::connect(&rig.reg).await.unwrap();
+        let (r, w) = stream.into_split();
+        let mut runner = Runner { writer: w, reader: tokio::io::BufReader::new(r) };
+        assert_eq!(runner.say(json!({"op": "claim", "instance": instance, "slots": slots})).await, json!({"ok": true}));
+        runner
+    }
+
+    async fn say(&mut self, msg: Value) -> Value {
+        let mut line = serde_json::to_vec(&msg).unwrap();
+        line.push(b'\n');
+        self.writer.write_all(&line).await.unwrap();
+        let mut out = String::new();
+        self.reader.read_line(&mut out).await.unwrap();
+        serde_json::from_str(out.trim()).unwrap()
+    }
+
+    /// A `set` for `slot` under `uid`: `sandbox`'s session, the grants, and the own part
+    /// (`None` absent, `Some(json!(null))` to remove, `Some(part)` to set).
+    async fn set(&mut self, slot: u16, uid: u32, sandbox: &str, trusted: bool, grants: Value, own: Option<Value>) -> Value {
+        let mut msg = json!({
+            "op": "set", "slot": slot, "uid": uid, "generation": GENERATION,
+            "principal": {"client": "agent-a", "sandbox": sandbox, "session": "s-1", "trusted": trusted},
+            "grants": grants,
+        });
+        if let Some(own) = own {
+            msg["own"] = own;
+        }
+        self.say(msg).await
+    }
+
+    async fn clear(&mut self, slot: u16) -> Value {
+        self.say(json!({"op": "clear", "slot": slot})).await
+    }
+}
+
+// ------------------------------------------------------------------ the parts
+
+/// An own part with one bearer upstream `engine` and one capability `own.search.query`: a
+/// route `path/{id}` under it.
+fn part(base: &str, path: &str, key: &str) -> Value {
+    json!({
+        "upstreams": { "engine": { "kind": "http", "base": base, "auth": { "kind": "bearer" } } },
+        "capabilities": { "own.search.query": { "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": format!("{path}/{{id}}") } },
+        "keys": { "engine": key },
+    })
+}
+
+/// As [`part`], with the key in a header of the client's own naming.
+fn header_part(base: &str, path: &str, header: &str, key: &str) -> Value {
+    let mut p = part(base, path, key);
+    p["upstreams"]["engine"]["auth"] = json!({ "kind": "header", "header": header });
+    p
+}
+
+/// The template a part of [`part`] routes on.
+fn template(path: &str) -> String {
+    format!("{path}/{{id}}")
+}
+
+/// A call under the own capability, to its route `path/{id}`.
+fn own_call(path: &str, id: u32) -> String {
+    format!("/call/own.search.query{path}/{id}")
+}
+
+/// A call to the menu's capability over the host's upstream, on its route.
+fn host_call(id: u32) -> String {
+    format!("/call/hub.search/static/host/{id}")
+}
+
+/// A caller's credential of its own, which must never go on.
+const CALLERS_HEADERS: [(&str, &str); 2] = [("authorization", "Bearer the-guests-own-credential-5d2e8f"), ("x-api-key", "the-guests-own-credential-5d2e8f")];
+
+/// A `set` of slot A with one own part: the bearer upstream `engine` at `base`, and nothing else.
+async fn set_part(runner: &mut Runner, base: &str) -> Value {
+    runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(base, "/static/a", KEY_A))).await
+}
+
+// ------------------------------------------------------------------ the calls
+
+/// A GET on `front` with a caller's own credential, as [`Rig::send`] makes it, for a task
+/// of its own: owned, so many may be sent at once.
+async fn get(front: PathBuf, host: PathBuf, path: String) -> Reply {
+    let mut headers = CALLERS_HEADERS.to_vec();
+    if front == host {
+        headers.push(("Connection", "close"));
+    }
+    call(&front, &request("GET", &path, &headers, b"")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_guests_and_the_host_reach_three_engines_of_the_same_name_by_their_own_keys() {
+    // Three stand-ins, observed apart: the host's (`rig.hub`), and one per guest, the base of its own part.
+    let rig = Rig::new(true, None).await;
+    let (hub_a, hub_b) = (Hub::start(None, None, &[]).await, Hub::start(None, None, &[]).await);
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let (base_a, base_b) = (format!("http://{}", hub_a.authority()), format!("http://{}", hub_b.authority()));
+    let (a, b) = (part(&base_a, "/static/a", KEY_A), header_part(&base_b, "/static/b", "X-Internal-Key", KEY_B));
+    for p in [&a, &b] {
+        assert_eq!(p["capabilities"]["own.search.query"]["ceiling"], json!(null));
+    }
+    let mut a = a;
+    let mut b = b;
+    for p in [&mut a, &mut b] {
+        p["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000, "concurrent": 64});
+    }
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(a)).await, json!({"ok": true}));
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(b)).await, json!({"ok": true}));
+    assert_eq!(runner.set(SLOT_A + 10, UID_A + 10, "sw-a-3", true, json!({"hub.search": {}}), None).await, json!({"ok": true}));
+
+    // Sixty calls at once, spawned together before any is awaited: the guests' forty, alternating
+    // the two slots, and the host's twenty among them. What the API was sent is whose key, under
+    // which header, on which path.
+    let mut at_once = Vec::new();
+    for i in 0..40u32 {
+        let (front, path) = if i % 2 == 0 { (&rig.front_a, own_call("/static/a", i)) } else { (&rig.front_b, own_call("/static/b", i)) };
+        at_once.push(tokio::spawn(get(front.clone(), rig.host.clone(), path)));
+    }
+    for i in 0..20u32 {
+        at_once.push(tokio::spawn(get(rig.host.clone(), rig.host.clone(), host_call(i))));
+    }
+    let mut replies = Vec::new();
+    for t in at_once {
+        replies.push(t.await.unwrap());
+    }
+    assert_eq!(replies.len(), 60);
+    for r in &replies {
+        assert_eq!(r.status, 200, "{}", r.text());
+        for h in ["authorization", "proxy-authorization", "x-internal-key"] {
+            assert!(r.header(h).is_none(), "an answer carries {h}: {:?}", r.headers);
+        }
+    }
+    // Each stand-in saw its own caller's calls alone, twenty, each with that caller's key under
+    // its header and a caller's own credential on none: the host's upstream saw the host's.
+    let (seen_a, seen_b, seen_h) = (hub_a.calls(), hub_b.calls(), rig.hub.calls());
+    assert_eq!((seen_a.len(), seen_b.len(), seen_h.len()), (20, 20, 20));
+    let paths = |seen: &[common::hub::Seen]| {
+        let mut p: Vec<String> = seen.iter().map(|s| s.path.clone()).collect();
+        p.sort();
+        p
+    };
+    fn want(path: &str, ids: impl Iterator<Item = u32>) -> Vec<String> {
+        let mut p: Vec<String> = ids.map(|i| format!("{path}/{i}")).collect();
+        p.sort();
+        p
+    }
+    assert_eq!(paths(&seen_a), want("/static/a", (0..40u32).filter(|i| i % 2 == 0)));
+    assert_eq!(paths(&seen_b), want("/static/b", (0..40u32).filter(|i| i % 2 == 1)));
+    assert_eq!(paths(&seen_h), want("/static/host", 0..20u32));
+    for seen in seen_a.iter().chain(&seen_h) {
+        assert_eq!(seen.header("authorization"), Some(format!("Bearer {}", if seen.path.starts_with("/static/a/") { KEY_A } else { HOST_KEY }).as_str()), "{seen:?}");
+        assert!(seen.header("x-internal-key").is_none(), "{seen:?}");
+    }
+    for seen in &seen_b {
+        assert_eq!(seen.header("x-internal-key"), Some(KEY_B), "{seen:?}");
+        assert!(seen.header("authorization").is_none(), "{seen:?}");
+    }
+    for seen in seen_a.iter().chain(&seen_b).chain(&seen_h) {
+        assert!(!seen.names().contains(&"x-api-key"), "a caller's own header went on: {seen:?}");
+        assert_eq!(seen.method, "GET");
+    }
+
+    // What each holds: the guests' own capabilities show as a menu's do, and nothing of the key, the
+    // address or the upstream's name is in it.
+    for (front, path) in [(&rig.front_a, "/static/a"), (&rig.front_b, "/static/b")] {
+        let holds = rig.get(front, "/_grants").await.json();
+        let cap = &holds["capabilities"]["own.search.query"];
+        assert_eq!(cap["kind"], "http_route");
+        assert_eq!(cap["call"], "/call/own.search.query");
+        assert_eq!(cap["path"], template(path));
+        assert_eq!(cap["methods"], json!(["GET"]));
+        assert_eq!(cap["limits"]["per_minute"], 1000, "the ceiling the part wrote: {cap}");
+        assert!(cap["limits"].get("per_day").is_none(), "no day: {cap}");
+        assert!(cap.get("used_today").is_none(), "no day is counted: {cap}");
+        assert!(cap.get("headers").is_none() || cap["headers"] == json!([]), "{cap}");
+        assert!(holds["capabilities"].get("hub.search").is_none(), "a guest holds nothing of the menu: {holds}");
+        let text = holds.to_string();
+        for s in [KEY_A, KEY_B, HOST_KEY, rig.hub.authority().as_str(), base_a.as_str(), base_b.as_str(), "x-internal-key", "engine"] {
+            assert!(!text.contains(s), "the page says {s:?}: {text}");
+        }
+    }
+    let holds = rig.get(&rig.host, "/_grants").await.json();
+    assert!(holds["capabilities"].get("own.search.query").is_none(), "the host holds no own capability: {holds}");
+    assert!(holds["capabilities"]["hub.search"].get("used_today").is_some(), "a menu's counts its day: {holds}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_name_is_granted_to_its_slot_alone() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&base, "/static/a", KEY_A))).await, json!({"ok": true}));
+    // A grant of the menu under an own name is the menu's refusal, and nothing of the own part's.
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"own.search.query": {}}), None).await["error"], "grant own.search.query: unknown_capability");
+
+    // The other guest, the client on the host: not granted, and nothing is sent.
+    let sent = rig.hub.calls().len();
+    assert_eq!(rig.get(&rig.front_b, &own_call("/static/a", 1)).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.get(&rig.host, &own_call("/static/a", 1)).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.hub.calls().len(), sent);
+    assert!(rig.own_of(UID_B).is_none());
+
+    // The slot cleared and set again for another sandbox: the same uid, nothing of the old one's own.
+    assert_eq!(runner.clear(SLOT_A).await["ok"], json!(true));
+    assert!(rig.own_of(UID_A).is_none());
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-9", true, json!({}), None).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.hub.calls().len(), sent, "nothing reached the API");
+
+    // With a new key, for the new sandbox: its key is the one sent, and the old one never again.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-9", true, json!({}), Some(part(&base, "/static/a", KEY_B))).await, json!({"ok": true}));
+    let r = rig.get(&rig.front_a, &own_call("/static/a", 3)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let calls = rig.hub.calls();
+    assert_eq!(calls.last().unwrap().header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_under_the_prefix_is_never_looked_up_in_the_menu_however_it_is_built() {
+    // A menu built past the loader, which refuses a name under `own.` (`H-58`): it holds `own.x`, a
+    // route on the host's upstream, and the client on the host holds it as a grant. No caller may
+    // reach it by that name: the prefix is looked at first, and such a name is resolved in the
+    // caller's slot's own set alone.
+    let rig = Rig::with_menu(true, None, &["own.x"]).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let path = "/call/own.x/static/host/1";
+    let sent = rig.hub.calls().len();
+    // A slot with no own set, a uid no slot has, and the client on the host (the grant in hand):
+    // not granted, and the host's upstream is not reached.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), None).await, json!({"ok": true}));
+    for front in [&rig.front_a, &rig.front_b, &rig.host] {
+        assert_eq!(rig.get(front, path).await.refusal(), (403, "not_granted"), "{}", front.display());
+    }
+    assert_eq!(rig.hub.calls().len(), sent, "the host's upstream was reached");
+    // A slot with an own set that lacks `own.x`: the same, and its own capability still answers.
+    let base = format!("http://{}", rig.hub.authority());
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&base, "/static/a", KEY_A))).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, path).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 0)).await.status, 200);
+    // A grant of it is the menu's refusal, as ever: the table looks the name up in nothing.
+    let reply = runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"own.x": {}}), None).await;
+    assert_eq!(reply["error"], "grant own.x: unknown_capability");
+    // `/_grants` lists the name for no one: the client on the host has the menu's other entry alone.
+    let holds = rig.get(&rig.host, "/_grants").await.json();
+    assert!(holds["capabilities"].get("own.x").is_none() && holds["capabilities"].get("hub.search").is_some(), "{holds}");
+    let holds = rig.get(&rig.front_b, "/_grants").await.json();
+    assert!(holds["capabilities"].get("own.x").is_none(), "{holds}");
+    // The one call the stand-in was sent is the slot's own, with its own key.
+    let calls = rig.hub.calls();
+    assert_eq!(calls.len(), sent + 1, "{calls:?}");
+    assert_eq!(calls.last().unwrap().path, "/static/a/0");
+    assert_eq!(calls.last().unwrap().header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_own_names_are_one_label_in_the_metrics_and_neither_name_is_in_them() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut two = part(&base, "/static/a", KEY_A);
+    two["capabilities"]["own.search.items"] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/static/items/{id}" });
+    for name in ["own.search.query", "own.search.items"] {
+        two["capabilities"][name]["ceiling"] = json!({"per_minute": 1000});
+    }
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(two)).await, json!({"ok": true}));
+    // Two own names, called: two and three times; and a third the slot does not hold.
+    for i in 0..2 {
+        assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", i)).await.status, 200);
+    }
+    for i in 0..3 {
+        assert_eq!(rig.get(&rig.front_a, &format!("/call/own.search.items/static/items/{i}")).await.status, 200);
+    }
+    assert_eq!(rig.get(&rig.front_a, "/call/own.search.none/x").await.refusal(), (403, "not_granted"));
+    // The metrics: the five under one label, and none of the names anywhere in the text.
+    let metrics = rig.metrics();
+    assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 5"), "{metrics}");
+    assert!(metrics.contains("capability=\"(others)\",outcome=\"not_granted\"} 1"), "{metrics}");
+    for name in ["own.search.query", "own.search.items", "own.search.none"] {
+        assert!(!metrics.contains(name), "the metrics say {name:?}: {metrics}");
+    }
+    // The slot's counters, by the runner's `clear`, do answer each name under itself.
+    let caps = runner.clear(SLOT_A).await["caps"].clone();
+    assert_eq!(caps["own.search.query"]["granted"], 2, "{caps}");
+    assert_eq!(caps["own.search.items"]["granted"], 3, "{caps}");
+    assert!(caps.get("own.search.none").is_none(), "{caps}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/held", KEY_A);
+    held["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/held", 0)).await.status, 200);
+
+    let nine: Vec<String> = (0..9).map(|i| format!("u{i}")).collect();
+    let many = |part: &mut Value| {
+        part["upstreams"] = json!({});
+        for n in &nine {
+            part["upstreams"][n] = json!({ "kind": "http", "base": "https://x.example" });
+        }
+    };
+    let mut too_many = held.clone();
+    many(&mut too_many);
+    let mut bad_kind = held.clone();
+    bad_kind["upstreams"]["engine"]["kind"] = json!("github_app");
+    let mut no_prefix = held.clone();
+    no_prefix["capabilities"] = json!({ "search.query": held["capabilities"]["own.search.query"].clone() });
+    let mut nowhere = held.clone();
+    nowhere["capabilities"]["own.search.query"]["upstream"] = json!("nowhere");
+    let mut key_nowhere = held.clone();
+    key_nowhere["keys"]["elsewhere"] = json!(KEY_B);
+    // A key for an upstream that has no `auth`: no key is its own, so none belongs.
+    let mut stray_key = held.clone();
+    stray_key["upstreams"]["plain"] = json!({ "kind": "http", "base": "https://plain.example" });
+    stray_key["keys"]["plain"] = json!(KEY_B);
+    let mut nine_caps = held.clone();
+    nine_caps["capabilities"] = json!({});
+    for i in 0..9 {
+        nine_caps["capabilities"][format!("own.c{i}")] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/x/{id}" });
+    }
+    let mut roots = held.clone();
+    roots["upstreams"]["engine"]["ca_file"] = json!("/etc/hostside-gateway/own-ca.pem");
+    let mut backend = held.clone();
+    backend["capabilities"]["own.search.query"]["kind"] = json!("backend");
+    let mut no_key = held.clone();
+    no_key["keys"] = json!({});
+    let mut long_key = held.clone();
+    long_key["keys"]["engine"] = json!(format!("{}{}", KEY_A, "x".repeat(4096)));
+    let mut per_day = held.clone();
+    per_day["capabilities"]["own.search.query"]["ceiling"] = json!({"per_day": 5});
+    let mut not_allowed = held.clone();
+    not_allowed["upstreams"]["engine"]["allow_private"] = json!(true);
+    let mut credential_header = header_part(&base, "/static/held", "X-Internal-Key", KEY_A);
+    credential_header["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000});
+    credential_header["capabilities"]["own.search.query"]["allow_headers"] = json!(["x-internal-key"]);
+
+    let cases: Vec<(&str, Value)> = vec![
+        ("not_a_part", json!(5)),
+        ("not_a_part", json!({"upstreams": [], "capabilities": {}, "keys": {}})),
+        ("too_many", too_many),
+        ("too_many", nine_caps),
+        ("kind", bad_kind),
+        ("kind", backend),
+        ("prefix", no_prefix),
+        ("upstream", nowhere),
+        ("no_upstream", key_nowhere),
+        ("key", stray_key),
+        ("no_key", no_key),
+        ("key", long_key),
+        ("per_day", per_day),
+        ("not_allowed", not_allowed),
+        ("not_allowed", roots),
+        ("not_allowed", credential_header),
+        ("bad_definition", json!({"upstreams": {"engine": {"kind": "http", "base": base, "timeout_secs": 0}}, "capabilities": {}, "keys": {}})),
+    ];
+    // Nothing of a definition is in the error: not an address, a key, an upstream's name, a path.
+    let secrets = [base.as_str(), KEY_A, KEY_B, "own-ca.pem", "plain.example", "x.example", "static/held"];
+    let kept = rig.own_of(UID_A).unwrap();
+    for (word, part) in &cases {
+        // The grants of the refused set: a tightening of the menu's grant, which must not land either.
+        let grants = json!({"hub.search": {"limits": {"per_day": 5}}});
+        let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, grants, Some(part.clone())).await;
+        assert_eq!(reply["ok"], json!(false), "{word}: {part}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.starts_with("own: ") && error.ends_with(&format!(": {word}")), "{word}: {error}");
+        assert!(!secrets.iter().any(|s| error.contains(s)), "{word}: the error says something of the definition: {error}");
+        // Nothing changed: the grants as they were, the own set the very one it was, and its calls go on.
+        let holds = rig.get(&rig.front_a, "/_grants").await.json();
+        assert_eq!(holds["capabilities"]["hub.search"]["limits"]["per_day"], json!(1000), "{word}: the refused set's grants landed: {holds}");
+        assert!(rig.own_of(UID_A).is_some_and(|s| Arc::ptr_eq(&s, &kept)), "{word}: the own set was replaced");
+        assert_eq!(rig.get(&rig.front_a, &own_call("/static/held", 1)).await.status, 200, "{word}");
+    }
+    // A sender that is not trusted: the field is refused, and the set with it.
+    let reply = runner.set(SLOT_A, UID_A, "sw-a-1", false, json!({}), Some(held.clone())).await;
+    assert_eq!(reply, json!({"ok": false, "error": "own: part: untrusted"}));
+    assert!(rig.own_of(UID_A).is_some());
+    // Where a name does not pass the menu's rule, no name is said: the literal `(name)` stands in.
+    let mut odd = held.clone();
+    odd["upstreams"] = json!({ "Engine!": { "kind": "http", "base": "https://x.example" } });
+    let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(odd)).await;
+    assert_eq!(reply["error"], "own: upstream (name): bad_definition");
+    let mut odd = held.clone();
+    odd["capabilities"] = json!({ "Own.x": held["capabilities"]["own.search.query"].clone() });
+    let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(odd)).await;
+    assert_eq!(reply["error"], "own: capability (name): bad_definition");
+    let mut odd = held.clone();
+    odd["keys"] = json!({ "Engine!": KEY_A });
+    let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(odd)).await;
+    assert_eq!(reply["error"], "own: key (name): bad_definition");
+    assert!(rig.own_of(UID_A).is_some_and(|s| Arc::ptr_eq(&s, &kept)));
+
+    // Every word the gateway may say is one of the closed list, and the log's line ends with it.
+    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "prefix", "too_many", "untrusted", "upstream"];
+    assert_eq!(own::WORDS, words);
+    let log = logged();
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("set refused"))
+        .filter_map(|l| l.split("reason=").nth(1))
+        .map(|r| r.split(' ').next().unwrap().trim_matches('"'))
+        .collect();
+    // (The log is every test's in this binary: a line of another's may say a grant's word.)
+    for (word, _) in &cases {
+        assert!(said.contains(word), "the log never said {word:?}: {said:?}");
+    }
+    assert!(said.contains(&"untrusted"), "{said:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics_or_the_database() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let authority = rig.hub.authority();
+    let (key, header, prefix) = ("own-key-of-agent-a-sandbox-1-7f3e9c", "x-internal-key", "private-path");
+    let base = format!("http://{authority}");
+    let held = header_part(&base, &format!("/static/{prefix}"), header, key);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    let mut refused = held.clone();
+    refused["capabilities"]["own.search.query"]["allow_headers"] = json!([header]);
+    let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(refused)).await;
+    assert_eq!(reply["error"], "own: capability own.search.query: not_allowed");
+
+    let mut heard = Vec::new();
+    for i in 0..3 {
+        heard.push(rig.send(&rig.front_a, &own_call(&format!("/static/{prefix}"), i), &CALLERS_HEADERS).await);
+        assert_eq!(heard.last().unwrap().status, 200);
+    }
+    heard.push(rig.get(&rig.front_a, "/_grants").await);
+    heard.push(rig.get(&rig.front_b, &own_call("/static/private-path", 0)).await);
+    heard.push(rig.get(&rig.host, &own_call("/static/private-path", 0)).await);
+    // A call the API refuses, and one it does not answer: the upstream's words are not the caller's either.
+    rig.hub.knob(|k| k.redirect = Some((302, "/static/elsewhere".to_string())));
+    heard.push(rig.get(&rig.front_a, &own_call("/static/private-path", 3)).await);
+    assert_eq!(heard.last().unwrap().status, 302);
+    rig.hub.knob(|k| k.redirect = None);
+    assert_eq!(rig.hub.calls().len(), 4, "a redirect is not followed");
+
+    let secrets = [key.to_string(), header.to_string(), format!("{authority}/static"), authority.clone(), CALLERS_OWN.to_string()];
+    let clean = |what: &str, text: &str| {
+        for s in &secrets {
+            assert!(!text.contains(s.as_str()), "{what} holds {}…", &s[..8.min(s.len())]);
+        }
+    };
+    for r in &heard {
+        clean("an answer", &r.text());
+        assert!(r.header("x-internal-key").is_none() && r.header("authorization").is_none());
+    }
+    // The audit: a row per call, under the own name, with the target it asked for.
+    let rows = rig.audit(5).await;
+    let audit = format!("{rows:?}");
+    clean("the audit", &audit);
+    let own: Vec<&store::AuditRow> = rows.iter().filter(|r| r.capability == "own.search.query").collect();
+    assert_eq!(own.len(), 4, "{rows:?}");
+    assert!(own.iter().all(|r| r.caller == "vm" && r.client == "agent-a" && r.sandbox == "sw-a-1"), "{own:?}");
+    assert_eq!(own.iter().filter(|r| r.outcome == "granted" && r.target == "/static/private-path/0").count(), 1, "{own:?}");
+    // The metrics: every own name is one label, and the name is nowhere else.
+    let metrics = rig.metrics();
+    clean("the metrics", &metrics);
+    assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 4"), "three answers and the redirect: {metrics}");
+    assert!(!metrics.contains("own.search.query"), "{metrics}");
+    // The log: the gateway's lines say closed words and counts.
+    let log = logged();
+    clean("the log", &log);
+    for line in log.lines().filter(|l| l.contains("hostside_gateway")) {
+        for s in ["own.search.query", "://", "/call/", "/items/", "engine", "set refused own"] {
+            assert!(!line.contains(s), "the log says {s:?}: {line}");
+        }
+    }
+    assert!(log.contains("set refused"), "the log was captured");
+    // The database as it lies on the disk, WAL and all.
+    for file in ["audit.db", "audit.db-wal", "audit.db-shm"] {
+        let Ok(bytes) = std::fs::read(rig.dir.path().join(file)) else { continue };
+        clean(file, &String::from_utf8_lossy(&bytes));
+    }
+    // What the table holds prints nothing of it either, nor what the set hands out for a call.
+    let own = rig.gw.table.held_by(UID_A).unwrap().own;
+    assert_eq!(own.as_deref().and_then(|s| s.lookup("own.search.query")).map(|(c, _)| format!("{c:?} {c:#?}")), Some("OwnCapability(..) OwnCapability(..)".to_string()));
+    let debug = format!("{own:?} {own:#?} {:?}", own.as_deref().and_then(|s| s.lookup("own.search.query")));
+    clean("the table's Debug", &debug);
+    assert_eq!(format!("{own:?}"), "Some(OwnSet(..))");
+    assert_eq!(format!("{own:#?}"), "Some(\n    OwnSet(..),\n)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_address_rule_holds_for_an_own_upstream_unless_the_operator_lifts_it() {
+    // A lookup seam, as `Target::with_resolver` takes one: a name of the client's own that
+    // resolves to the loopback, and one nobody knows.
+    let resolver: Resolver = Arc::new(|name: &str| match name.trim_end_matches('.') {
+        "loopback.internal.example" => Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+        "nx.internal.example" => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no answer")),
+        _ => Err(std::io::Error::other("a name the seam does not know")),
+    });
+    let rig = Rig::new(false, Some(Arc::clone(&resolver))).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let port = rig.hub.port;
+
+    // `https`, a name, a public address: nothing else, by the menu's own rule for a base. An
+    // address written out is for an upstream marked `allow_private`, which no own one is.
+    for base in [format!("http://127.0.0.1:{port}/x"), format!("https://127.0.0.1:{port}/x"), format!("https://[::1]:{port}/x"), "https://192.0.2.7/x".to_string()] {
+        let reply = set_part(&mut runner, &base).await;
+        assert_eq!(reply, json!({"ok": false, "error": "own: upstream engine: address"}), "{base}");
+        assert!(rig.own_of(UID_A).is_none(), "{base}");
+    }
+
+    // A name is taken at the set, and judged at the call: one that resolves to the loopback is refused
+    // before any connection, and nothing is sent. One that resolves to nothing is refused too.
+    assert_eq!(set_part(&mut runner, "https://loopback.internal.example").await, json!({"ok": true}));
+    // (The caller is told `upstream_error`, as for any upstream that cannot be reached: which
+    // name, which address, is not for a caller. The log has the word.)
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 0)).await.refusal(), (502, "upstream_error"));
+    assert_eq!(set_part(&mut runner, "https://nx.internal.example").await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.refusal(), (502, "upstream_error"));
+    assert_eq!(rig.hub.conns(), 0, "nothing was connected to");
+    let log = logged();
+    let reasons: Vec<&str> = log.lines().filter(|l| l.contains("an upstream could not be connected to")).filter_map(|l| l.split("reason=").nth(1)).map(|r| r.split(' ').next().unwrap().trim_matches('"')).collect();
+    assert_eq!(reasons, ["address_refused", "lookup_failed"], "{log}");
+
+    // The operator's provisional setting: the rule is lifted for every own upstream, and the
+    // loopback is reached over plain `http`, by an address and by a name.
+    let rig = Rig::new(true, Some(resolver)).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let plain = format!("http://{}/static", rig.hub.authority());
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&plain, "/plain", KEY_A))).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/plain", 2)).await.status, 200);
+    let by_name = format!("http://loopback.internal.example:{}/static", rig.hub.port);
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(part(&by_name, "/by-name", KEY_B))).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_b, &own_call("/by-name", 3)).await.status, 200);
+    assert_eq!(rig.hub.conns(), 2, "reached by the name, once");
+    let calls = rig.hub.calls();
+    assert_eq!(calls.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), ["/static/plain/2", "/static/by-name/3"]);
+    assert_eq!(calls[0].header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
+    assert_eq!(calls[1].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let held = part(&base, "/static/a", KEY_A);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
+    let set = rig.own_of(UID_A).unwrap();
+
+    // A call waiting on the API, and a `set` that changes the grants and says nothing of the part: the
+    // same set is kept, and the call goes on.
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 1).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), None).await, json!({"ok": true}));
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.expect("the kept call did not end");
+    assert_eq!(parse(&raw).status, 200);
+    assert!(Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
+    assert!(rig.get(&rig.front_a, "/_grants").await.json()["capabilities"].get("hub.search").is_none(), "the grants changed");
+
+    // The same part sent again: kept as it is, and a call in flight under it goes on.
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 1), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 2).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.expect("the kept call did not end");
+    assert_eq!(parse(&raw).status, 200);
+    assert!(Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
+
+    // Another part replaces it, and ends the calls of the old one.
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 2), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 3).await;
+    let cut = Instant::now();
+    let mut other = held.clone();
+    other["keys"]["engine"] = json!(KEY_B);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(other)).await, json!({"ok": true}));
+    assert!(ended(&mut waiting, cut).await);
+    assert!(!Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
+
+    // `null` removes it, and ends its calls; the slot and its grants stay.
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 3), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 4).await;
+    let cut = Instant::now();
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(json!(null))).await, json!({"ok": true}));
+    assert!(ended(&mut waiting, cut).await);
+    assert!(rig.own_of(UID_A).is_none());
+    rig.hub.knob(|k| k.stall = None);
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 4)).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.get(&rig.front_a, &host_call(4)).await.status, 200);
+    until("the ended calls free their places", || rig.gw.quotas.inflight() == 0).await;
+    let rows = rig.audit(6).await;
+    assert_eq!(rows.iter().filter(|r| r.outcome == "refused:revoked" && r.capability == "own.search.query").count(), 2, "{rows:?}");
+}
+
+/// A call cut by its set's end: over in under a second, `403 revoked`.
+async fn ended(waiting: &mut UnixStream, cut: Instant) -> bool {
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), waiting.read_to_end(&mut raw)).await.expect("the call went on waiting");
+    assert!(cut.elapsed() < Duration::from_secs(1), "the cut took {:?}", cut.elapsed());
+    parse(&raw).refusal() == (403, "revoked")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_keeps_a_slots_own_set_and_the_runners_end_clears_it() {
+    let rig = Rig::new(true, None).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let held = part(&base, "/static/a", KEY_A);
+    let mut first = Runner::claim(&rig, INSTANCE, json!([])).await;
+    assert_eq!(first.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    let set = rig.own_of(UID_A).unwrap();
+
+    // A call in flight, and the runner's next connection claiming the slot by number and generation:
+    // kept whole, the call goes on.
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 1).await;
+    let mut second = Runner::claim(&rig, INSTANCE, json!([[SLOT_A, GENERATION]])).await;
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.expect("the kept call did not end");
+    assert_eq!(parse(&raw).status, 200);
+    assert!(Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.status, 200);
+    drop(first);
+
+    // Another runner process, while this one's connection stands: refused, nothing changes.
+    let other = UnixStream::connect(&rig.reg).await.unwrap();
+    let (r, w) = other.into_split();
+    let mut other = Runner { writer: w, reader: tokio::io::BufReader::new(r) };
+    assert_eq!(other.say(json!({"op": "claim", "instance": INSTANCE + 1, "slots": [[SLOT_A, GENERATION]]})).await["ok"], json!(false));
+    assert!(Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
+
+    // A claim under another generation: the slot is not kept, and its calls end.
+    let cut = Instant::now();
+    assert_eq!(second.say(json!({"op": "claim", "instance": INSTANCE, "slots": [[SLOT_A, GENERATION + 1]]})).await, json!({"ok": true}));
+    assert!(rig.own_of(UID_A).is_none() && cut.elapsed() < Duration::from_secs(1));
+
+    // Set again, and the connection's end: gone.
+    assert_eq!(second.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    assert!(rig.own_of(UID_A).is_some());
+    drop(second);
+    until("the connection's end is seen", || rig.own_of(UID_A).is_none()).await;
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.refusal(), (403, "not_granted"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_call_counts_no_day_and_holds_its_minute_and_its_concurrency() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/a", KEY_A);
+    held["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000, "concurrent": 8});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
+    // Sixty calls: more than any kind's day, and the day store is never asked.
+    for i in 0..60 {
+        assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", i)).await.status, 200);
+    }
+    assert_eq!(rig.get(&rig.front_a, &host_call(0)).await.status, 200);
+    let rows = rig.audit(61).await;
+    assert_eq!(rows.iter().filter(|r| r.capability == "own.search.query" && r.outcome == "granted").count(), 60);
+    let days = rig.gw.store.used_today("agent-a").await;
+    assert_eq!(days.get("hub.search"), Some(&1), "a menu's call counts its day: {days:?}");
+    assert!(!days.contains_key("own.search.query"), "an own call counts no day: {days:?}");
+    let holds = rig.get(&rig.front_a, "/_grants").await.json();
+    assert!(holds["capabilities"]["own.search.query"].get("used_today").is_none());
+
+    // The minute's and the concurrency's are the kind's, held per sandbox and name as a menu's are.
+    let mut tight = part(&base, "/static/t", KEY_A);
+    tight["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 1});
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(tight)).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_b).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/t", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() >= 62).await;
+    assert_eq!(rig.get(&rig.front_b, &own_call("/static/t", 1)).await.refusal(), (429, "concurrency"));
+    // The other sandbox's own call, of the same name, is not held against it.
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 100)).await.status, 200);
+    rig.hub.knob(|k| k.stall = None);
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.expect("the call did not end");
+    assert_eq!(parse(&raw).status, 200);
+    assert_eq!(rig.get(&rig.front_b, &own_call("/static/t", 2)).await.status, 200);
+    assert_eq!(rig.get(&rig.front_b, &own_call("/static/t", 3)).await.refusal(), (429, "rate_limit"));
+    // The counters answer a `clear` under the own name, as a menu's do.
+    let caps = runner.clear(SLOT_B).await["caps"].clone();
+    assert!(caps.get("own.search.query").is_some(), "{caps}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headers_name_is_the_clients_own_and_its_credential_header_is_no_callers() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    // The key in a header of the client's naming: sent under that name alone, in the case it was given.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(header_part(&base, "/static/a", "X-Custom-Token", KEY_A))).await, json!({"ok": true}));
+    let r = rig.send(&rig.front_a, &own_call("/static/a", 0), &[("X-Custom-Token", CALLERS_OWN), ("authorization", "Bearer the-guests-own")]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let calls = rig.hub.calls();
+    let seen = calls.last().unwrap();
+    assert_eq!(seen.header("x-custom-token"), Some(KEY_A));
+    assert!(seen.header("authorization").is_none() && seen.header("x-api-key").is_none(), "{seen:?}");
+    assert!(r.header("x-custom-token").is_none(), "the key comes not back: {:?}", r.headers);
+
+    // A header that is not a credential's: one a request is rerouted or hidden by, or no token.
+    for header in ["Capability-Client", "Host", "Cookie", "Proxy-Authorization", "X-Forwarded-For", "Content-Length", "x_token!", "x token", ""] {
+        let reply = runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(header_part(&base, "/static/b", header, KEY_B))).await;
+        assert_eq!(reply["error"], "own: upstream engine: bad_definition", "{header:?}");
+        assert!(rig.own_of(UID_B).is_none());
+    }
+    // `authorization` is taken, as a bearer's is: the key goes there, and a caller's own never does.
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(header_part(&base, "/static/b", "Authorization", KEY_B))).await, json!({"ok": true}));
+    let r = rig.send(&rig.front_b, &own_call("/static/b", 0), &[("Authorization", "Bearer the-guests-own"), ("X-Custom-Token", CALLERS_OWN)]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let calls = rig.hub.calls();
+    let seen = calls.last().unwrap();
+    assert_eq!(seen.header("authorization"), Some(KEY_B));
+    assert!(seen.header("x-custom-token").is_none(), "{seen:?}");
+    assert!(r.header("authorization").is_none(), "the key comes not back: {:?}", r.headers);
+    // A key that is not a header's value: refused, and the set held before is kept as it was.
+    let kept = rig.own_of(UID_B).unwrap();
+    let mut control = header_part(&base, "/static/b", "X-Custom-Token", "a\u{1}b");
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(control.clone())).await["error"], "own: key engine: key");
+    control["keys"]["engine"] = json!("");
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(control)).await["error"], "own: key engine: key");
+    assert!(Arc::ptr_eq(&kept, &rig.own_of(UID_B).unwrap()));
+}
+
+// ------------------------------------------------------------------ the menu, the check and the start
+
+const BIN: &str = env!("CARGO_BIN_EXE_hostside-gateway");
+const OWN_WARNING: &str = "own.allow_private sets allow_private: every own upstream is reached without the address rule, and may be reached without TLS";
+
+fn written(dir: &Path, text: &str) -> PathBuf {
+    let file = dir.join("config.toml");
+    std::fs::write(&file, text).unwrap();
+    file
+}
+
+fn lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).lines().map(String::from).collect()
+}
+
+fn check(file: &Path) -> Output {
+    Command::new(BIN).arg("--check-config").arg(file).output().unwrap()
+}
+
+fn logged_at_start(file: &Path) -> Vec<String> {
+    let mut child = Command::new(BIN).arg("--config").arg(file).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let reader = BufReader::new(child.stderr.take().unwrap());
+    let sink = Arc::clone(&logged);
+    let thread = std::thread::spawn(move || {
+        for line in reader.lines() {
+            sink.lock().unwrap().push(line.unwrap());
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !logged.lock().unwrap().iter().any(|l| l.contains("serving")) {
+        assert!(Instant::now() < deadline, "the gateway did not start: {:?}", logged.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    thread.join().unwrap();
+    Arc::try_unwrap(logged).ok().unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn the_menu_refuses_a_name_under_the_prefix_at_the_load_and_at_the_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let text = |cap: &str| {
+        format!(
+            r#"
+db_path = "{d}/audit.db"
+[listen]
+front_sock = "{d}/front.sock"
+register_sock = "{d}/register.sock"
+[upstreams.engine]
+kind = "http"
+base = "https://x.example"
+[capabilities.{cap}]
+kind = "http_route"
+upstream = "engine"
+methods = ["GET"]
+path_template = "/x"
+"#
+        )
+    };
+    let own = written(dir.path(), &text("\"own.x\""));
+    let problems = Config::load(&own).unwrap_err();
+    let said = problems.iter().any(|p| p == "capabilities.\"own.x\": a name may not begin \"own.\": the prefix is a trusted client's own capabilities', sent with its sandbox's registration and held there alone");
+    assert!(said, "{problems:?}");
+    let out = check(&own);
+    assert!(!out.status.success());
+    assert!(lines(&out.stderr).iter().any(|l| l.starts_with("hostside-gateway: capabilities.\"own.x\": a name may not begin \"own.\":")), "{}", String::from_utf8_lossy(&out.stderr));
+    // The same name without the prefix is the menu's, as before.
+    let fine = written(dir.path(), &text("\"search.x\""));
+    assert_eq!(Config::load(&fine).unwrap().warnings, Vec::<String>::new());
+    assert!(check(&fine).status.success());
+}
+
+#[test]
+fn the_operators_provisional_setting_is_warned_of_at_the_check_and_once_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let text = |own: &str| {
+        format!(
+            r#"
+db_path = "{d}/audit.db"
+[listen]
+front_sock = "{d}/front.sock"
+register_sock = "{d}/register.sock"
+{own}
+"#
+        )
+    };
+    let on = written(dir.path(), &text("[own]\nallow_private = true\n"));
+    let out = check(&on);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: WARNING: {OWN_WARNING}")]);
+    let logged = logged_at_start(&on);
+    let said: Vec<&String> = logged.iter().filter(|l| l.contains(OWN_WARNING)).collect();
+    assert_eq!(said.len(), 1, "once at the start");
+    assert!(said[0].contains("WARN"), "{}", said[0]);
+    // Off, the default: nothing is said.
+    let off = written(dir.path(), &text(""));
+    assert_eq!(lines(&check(&off).stderr), Vec::<String>::new());
+    assert!(!logged_at_start(&off).iter().any(|l| l.contains("allow_private")));
+    // The key is the operator's alone: nothing else is read under `[own]`.
+    let odd = written(dir.path(), &text("[own]\nallow_private = true\nallow_http = true\n"));
+    assert!(!check(&odd).status.success());
+    let said = String::from_utf8_lossy(&check(&odd).stderr).to_string();
+    assert!(said.contains("unknown field `allow_http`") && said.contains("in `own`"), "an unknown key is refused: {said}");
+    assert!(!Config::parse(&text("[own]\nallow_private = \"yes\"\n")).is_ok());
+}
+

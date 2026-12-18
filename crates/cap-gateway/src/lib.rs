@@ -30,6 +30,7 @@ pub mod gitpkt;
 pub mod metrics;
 pub mod net;
 pub mod outbound;
+pub mod own;
 pub mod path;
 pub mod plan;
 pub mod pull;
@@ -89,7 +90,7 @@ impl Drop for Running {
         for t in &self.tasks {
             t.abort();
         }
-        self.gateway.stop.send_replace(true);
+        self.gateway.stop();
     }
 }
 
@@ -103,6 +104,9 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
     for name in net::Net::private(&cfg.upstreams) {
         tracing::warn!(upstream = name, "allow_private: this upstream is reached without the address rule, and may be reached without TLS");
     }
+    if cfg.own.allow_private {
+        tracing::warn!("own.allow_private sets allow_private: every own upstream is reached without the address rule, and may be reached without TLS");
+    }
     for name in cfg.pulls_without_head_key() {
         tracing::warn!(capability = name, "opens pull requests without github_pull_head_key: a caller may open one from any branch of the repository");
     }
@@ -111,7 +115,10 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
         tracing::warn!("{w}");
     }
     let store = store::Store::open(&cfg.db_path, cfg.audit.retention_days)?;
-    let gw = Gateway::new(cfg.capabilities.clone(), cfg.upstreams.clone(), net, store);
+    // What the slots' own parts are judged and reached by (proposal 0013): the host's own
+    // address list, shared with the menu's upstreams, and the operator's `allow_private`.
+    let own = own::Setting { addrs: Arc::clone(&net.own), allow_private: cfg.own.allow_private, resolver: None };
+    let gw = Gateway::with_own(cfg.capabilities.clone(), cfg.upstreams.clone(), net, store, own);
     let mut tasks = Vec::new();
 
     let front = bind(&cfg.listen.front_sock, 0o666)?;

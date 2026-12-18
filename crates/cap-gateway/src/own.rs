@@ -1,5 +1,5 @@
-//! A trusted client's own capabilities (proposal 0013): HTTP and GitHub App
-//! upstreams, HTTP and Git capabilities that come with a
+//! A trusted client's own capabilities (proposal 0013): HTTP, GitHub App and
+//! Unix upstreams, HTTP, Git and backend capabilities that come with a
 //! sandbox's registration, as the `own` part of its `set` on `register.sock`
 //! (`crate::register`), each call made with a key of the client's own, and
 //! resolved in **that sandbox's slot alone** (`H-57`).
@@ -30,6 +30,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,24 +67,27 @@ pub const PER_DAY: &str = "per_day";
 pub const NOT_ALLOWED: &str = "not_allowed";
 pub const ADDRESS: &str = "address";
 pub const BAD_DEFINITION: &str = "bad_definition";
+pub const SOCKET: &str = "socket";
 /// The sender is not a trusted client (`NG-66`, `H-62`): from any other, the field is refused.
 pub const UNTRUSTED: &str = "untrusted";
 
 /// Every word a refusal of an own part ends with (docs/cap.md, *Own
 /// capabilities*). A closed list: the runner's log may carry the gateway's
 /// `error` whole, and a client reads it, so nothing a sender wrote is in it.
-pub const WORDS: [&str; 13] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, PER_DAY, PREFIX_WORD, TOO_MANY, UNTRUSTED, UPSTREAM];
+pub const WORDS: [&str; 14] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, PER_DAY, PREFIX_WORD, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
 
 /// The keys an own upstream's definition, its `auth`, an own capability's and
 /// its `ceiling` may hold. Other keys are [`NOT_ALLOWED`], including
 /// `allow_private`, `ca_file` and host file paths. `per_day` has its own
 /// refusal word ([`PER_DAY`]); no own capability has a daily limit.
 const UPSTREAM_KEYS: [&str; 4] = ["kind", "base", "auth", "timeout_secs"];
+const UNIX_KEYS: [&str; 3] = ["kind", "socket", "timeout_secs"];
 const APP_KEYS: [&str; 6] = ["kind", "app_id", "installations", "api_base", "git_base", "timeout_secs"];
 const APP_KEY_MAX: usize = 8192;
 const AUTH_KEYS: [&str; 2] = ["kind", "header"];
 const CAPABILITY_KEYS: [&str; 12] = ["kind", "description", "upstream", "methods", "path_template", "allow_headers", "allow_query_keys", "ceiling", "body_keys", "no_mentions", "body_values", "body_require"];
 const API_KEYS: [&str; 9] = ["kind", "description", "upstream", "methods", "allow_prefixes", "allow_query", "allow_query_keys", "allow_headers", "ceiling"];
+const BACKEND_KEYS: [&str; 8] = ["kind", "description", "upstream", "methods", "allow_prefixes", "allow_query", "allow_query_keys", "ceiling"];
 const FETCH_KEYS: [&str; 6] = ["kind", "description", "upstream", "permissions", "repos", "ceiling"];
 const PUSH_KEYS: [&str; 12] = ["kind", "description", "upstream", "permissions", "repos", "branch_prefix", "allow_tags", "tag_prefix", "allow_delete", "allow_update_existing", "protected_refs", "ceiling"];
 const CEILING_KEYS: [&str; 6] = ["per_minute", "concurrent", "body_max_bytes", "pack_max_bytes", "response_max_bytes", "max_secs"];
@@ -130,15 +135,19 @@ pub struct Setting {
     /// host or its network. Off, it is `https`, to a name, at public addresses
     /// only, as a menu's upstream is without `allow_private`.
     pub allow_private: bool,
+    /// Operator's root for per-client socket directories.
+    pub sockets: Option<PathBuf>,
     /// A seam for tests, as `Target::with_resolver`: the addresses an own
     /// upstream's name resolves to come from here, and nothing else changes.
     pub resolver: Option<Resolver>,
+    /// UID excluded from owning a client directory; defaults to the gateway UID.
+    pub gateway_uid: u32,
 }
 
 impl Default for Setting {
     /// Nothing private, and the system's own answers.
     fn default() -> Setting {
-        Setting { addrs: Arc::new(Own::fixed(Vec::new())), allow_private: false, resolver: None }
+        Setting { addrs: Arc::new(Own::fixed(Vec::new())), allow_private: false, sockets: None, resolver: None, gateway_uid: config::euid() }
     }
 }
 
@@ -285,11 +294,13 @@ fn own_timeout() -> u64 { 60 }
 /// holds in the menu's types is behind wrappers whose `Debug` say nothing
 /// (`H-60`): [`OwnCapability`], [`OwnUpstreams`] and [`OwnNet`].
 pub struct OwnSet {
-    /// HTTP upstreams in the menu's shape. The planner reads HTTP and App
-    /// destinations from this set's net; own capabilities never name a socket.
+    /// Upstreams in the menu's shape. Unix sockets are names here, resolved
+    /// against this slot's directory before the call goes out.
     pub(crate) upstreams: OwnUpstreams,
     /// The net its calls go by.
     pub(crate) net: OwnNet,
+    /// Validated at registration; its owner is deliberately not cached.
+    pub(crate) socket_dir: Option<(PathBuf, u32)>,
     caps: BTreeMap<String, (OwnCapability, Arc<Held>)>,
 }
 
@@ -442,7 +453,38 @@ pub fn judge(part: &Value, setting: &Setting) -> Result<Arc<OwnSet>, Refused> {
             apps.insert(name.clone(), Arc::new(AppUp::own(name, app_id, api, git, installations, Duration::from_secs(timeout_secs), key)));
         }
     }
-    Ok(Arc::new(OwnSet { upstreams: OwnUpstreams(menu), net: OwnNet(Net::with_own(http, apps, Arc::clone(&setting.addrs))), caps }))
+    Ok(Arc::new(OwnSet { upstreams: OwnUpstreams(menu), net: OwnNet(Net::with_own(http, apps, Arc::clone(&setting.addrs))), socket_dir: None, caps }))
+}
+
+/// Judge a registration using the slot principal, including the operator's
+/// per-client directory. Only the directory, never its current owner, is kept.
+pub(crate) fn judge_for_client(part: &Value, setting: &Setting, client: &str) -> Result<Arc<OwnSet>, Refused> {
+    let mut set = judge(part, setting)?;
+    let unix = set.upstreams.iter().find(|(_, up)| matches!(up, Upstream::Unix { .. })).map(|(name, _)| name.clone());
+    if let Some(name) = unix {
+        let no = || Refused::of("upstream", &name, true, SOCKET);
+        if client.is_empty() || matches!(client, "." | "..") || client.contains('/') || client.contains('\0') {
+            return Err(no());
+        }
+        let dir = setting.sockets.as_ref().ok_or_else(no)?.join(client);
+        open_client_dir(&dir, setting.gateway_uid).map_err(|_| no())?;
+        Arc::get_mut(&mut set).expect("new own set has one owner").socket_dir = Some((dir, setting.gateway_uid));
+    }
+    Ok(set)
+}
+
+pub(crate) fn allowed_client_owner(owner: u32, gateway_uid: u32) -> bool {
+    owner != 0 && owner != gateway_uid
+}
+
+pub(crate) fn open_client_dir(dir: &Path, gateway_uid: u32) -> Result<std::fs::File, ()> {
+    let root_path = dir.parent().ok_or(())?;
+    let name = dir.file_name().ok_or(())?;
+    let root = config::open_own_root(root_path, config::euid()).map_err(|_| ())?;
+    let fd = rustix::fs::openat(&root, name, rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).map_err(|_| ())?;
+    let file = std::fs::File::from(fd);
+    if !allowed_client_owner(file.metadata().map_err(|_| ())?.uid(), gateway_uid) { return Err(()); }
+    Ok(file)
 }
 
 /// One own upstream: an `http` one, with nothing the operator alone may set,
@@ -453,6 +495,18 @@ fn judge_upstream(name: &str, def: &Value, setting: &Setting) -> Result<JudgedUp
     let plain = config::valid_plain_name(name);
     let no = |word: &str| Refused::of("upstream", name, plain, word);
     let Some(def) = def.as_object() else { return Err(no(NOT_A_PART)) };
+    if def.get("kind").and_then(Value::as_str) == Some("unix") {
+        if def.keys().any(|k| !UNIX_KEYS.contains(&k.as_str())) { return Err(no(NOT_ALLOWED)); }
+        let socket = def.get("socket").and_then(Value::as_str).ok_or_else(|| no(BAD_DEFINITION))?;
+        if !plain_socket_name(socket) || !plain { return Err(no(BAD_DEFINITION)); }
+        let timeout_secs = match def.get("timeout_secs") {
+            None => 60,
+            Some(v) => v.as_u64().ok_or_else(|| no(BAD_DEFINITION))?,
+        };
+        if !(1..=300).contains(&timeout_secs) { return Err(no(BAD_DEFINITION)); }
+        let menu = Upstream::Unix { socket: socket.into(), timeout_secs };
+        return Ok(JudgedUpstream { target: None, timeout: Duration::from_secs(timeout_secs), auth: None, menu: Some(menu), app: None });
+    }
     if def.get("kind").and_then(Value::as_str) == Some("github_app") {
         if def.keys().any(|k| !APP_KEYS.contains(&k.as_str())) { return Err(no(NOT_ALLOWED)); }
         let mut value = def.clone();
@@ -523,6 +577,11 @@ fn judge_upstream(name: &str, def: &Value, setting: &Setting) -> Result<JudgedUp
     Ok(JudgedUpstream { target: Some(target), timeout: Duration::from_secs(timeout_secs), auth, menu: Some(menu), app: None })
 }
 
+fn plain_socket_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// One own capability: an HTTP route or API under the `own.` prefix, by the menu's
 /// own check against the part's upstreams; its grant is its ceiling's, with
 /// no scope, and no day. Its definition is kept behind [`OwnCapability`].
@@ -539,6 +598,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
     let keys: &[&str] = match def.get("kind").and_then(Value::as_str) {
         Some("http_route") => &CAPABILITY_KEYS,
         Some("http_api") => &API_KEYS,
+        Some("backend") => &BACKEND_KEYS,
         Some("git_fetch") => &FETCH_KEYS,
         Some("git_push") => &PUSH_KEYS,
         _ => return Err(no(KIND)),
@@ -563,6 +623,10 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
     let cap: Capability = serde_json::from_value(Value::Object(def.clone())).map_err(|_| no(BAD_DEFINITION))?;
     let up = ups.get(cap.upstream());
     if let Some(up) = up {
+        let is_unix = matches!(up.menu, Some(Upstream::Unix { .. }));
+        if matches!(cap, Capability::Backend { .. }) != is_unix {
+            return Err(no(KIND));
+        }
         let is_git = matches!(cap, Capability::GitFetch { .. } | Capability::GitPush { .. });
         if is_git != up.app.is_some() {
             return Err(no(KIND));
@@ -570,11 +634,16 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
     }
     let check_up = up.map(|up| match &up.app {
         Some(app) => config::CapabilityUpstream::GithubApp(&app.installations),
+        None if matches!(up.menu, Some(Upstream::Unix { .. })) => config::CapabilityUpstream::Unix,
         None => config::CapabilityUpstream::Http(None),
     });
     let faults = config::check_capability_on(name, &cap, check_up);
     if let Some(word) = first_word(&faults) {
         return Err(Refused::of("capability", name, plain, word));
+    }
+    if matches!(cap, Capability::Backend { .. }) {
+        let grant = cap.ceiling().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        return Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))));
     }
     if let Capability::GitFetch { upstream, repos, .. } | Capability::GitPush { upstream, repos, .. } = &cap {
         let Some(app) = ups.get(upstream).and_then(|up| up.app.as_ref()) else { return Err(no(KIND)) };
@@ -610,8 +679,55 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_directory_owner_excludes_root_and_gateway() {
+        assert!(!allowed_client_owner(0, 1000));
+        assert!(!allowed_client_owner(1000, 1000));
+        assert!(allowed_client_owner(1001, 1000));
+    }
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn unix_and_backend_definitions_are_closed_and_use_menu_rules() {
+        let part = json!({"upstreams":{"tool":{"kind":"unix","socket":"notes.sock"}},
+            "capabilities":{"own.notes":{"kind":"backend","upstream":"tool","methods":["GET"],"allow_prefixes":["/"]}}});
+        let setting = Setting::default();
+        assert!(judge(&part, &setting).is_ok());
+        for socket in ["", ".", "..", ".hidden", "a/b", "a\\b", "x y", &"a".repeat(65)] {
+            let mut bad = part.clone(); bad["upstreams"]["tool"]["socket"] = json!(socket);
+            assert_eq!(refused(&bad, &setting), "own: upstream tool: bad_definition", "{socket}");
+        }
+        for timeout in [json!(0), json!(301), json!(null), json!("1")] {
+            let mut bad = part.clone(); bad["upstreams"]["tool"]["timeout_secs"] = timeout;
+            assert_eq!(refused(&bad, &setting), "own: upstream tool: bad_definition");
+        }
+        let mut bad = part.clone(); bad["upstreams"]["tool"]["auth"] = json!({});
+        assert_eq!(refused(&bad, &setting), "own: upstream tool: not_allowed");
+        let mut bad = part.clone(); bad["keys"] = json!({"tool":"secret"});
+        assert_eq!(refused(&bad, &setting), "own: key tool: key");
+        let mut bad = part.clone(); bad["capabilities"]["own.notes"]["ceiling"] = json!({"per_day":1});
+        assert_eq!(refused(&bad, &setting), "own: capability own.notes: per_day");
+        let mut bad = part.clone(); bad["capabilities"]["own.notes"]["allow_headers"] = json!([]);
+        assert_eq!(refused(&bad, &setting), "own: capability own.notes: not_allowed");
+        let mut bad = part.clone(); bad["capabilities"]["own.notes"]["methods"] = json!(["BOGUS"]);
+        assert_eq!(refused(&bad, &setting), "own: capability own.notes: bad_definition");
+        for kind in ["http_api", "http_route", "git_fetch", "git_push"] {
+            let mut bad = part.clone();
+            bad["capabilities"]["own.notes"] = match kind {
+                "http_api" => json!({"kind":kind,"upstream":"tool","methods":["GET"],"allow_prefixes":["/"]}),
+                "http_route" => json!({"kind":kind,"upstream":"tool","methods":["GET"],"path_template":"/"}),
+                "git_fetch" => json!({"kind":kind,"upstream":"tool","permissions":{"contents":"read"}}),
+                _ => json!({"kind":kind,"upstream":"tool","permissions":{"contents":"write"},"branch_prefix":"bot/"}),
+            };
+            assert_eq!(refused(&bad, &setting), "own: capability own.notes: kind", "{kind}");
+        }
+        for upstream in [json!({"kind":"http","base":"https://x.example"}), json!({"kind":"github_app","app_id":1,"installations":{"example":1}})] {
+            let mut bad = part.clone(); bad["upstreams"]["tool"] = upstream;
+            assert_eq!(refused(&bad, &setting), "own: capability own.notes: kind");
+        }
+    }
 
     /// What the recognisable definition (`recognisable`) holds, in every place one can.
     const SECRET_HOST: &str = "search.internal.example";
@@ -700,7 +816,8 @@ mod tests {
             (json!({ "upstreams": [], "capabilities": {}, "keys": {} }), "part", NOT_A_PART),
             (json!({ "capabilities": {}, "other": {} }), "part", NOT_A_PART),
             (json!({ "upstreams": { "a": {"kind":"http","base":"https://a.example"}, "b": {"kind":"http","base":"https://b.example"}, "c": {"kind":"http","base":"https://c.example"}, "d": {"kind":"http","base":"https://d.example"}, "e": {"kind":"http","base":"https://e.example"}, "f": {"kind":"http","base":"https://f.example"}, "g": {"kind":"http","base":"https://g.example"}, "h": {"kind":"http","base":"https://h.example"}, "i": {"kind":"http","base":"https://i.example"} }, "capabilities": {}, "keys": {} }), "part", TOO_MANY),
-            (json!({ "upstreams": { "search": { "kind": "unix" } }, "capabilities": {}, "keys": {} }), "upstream search", KIND),
+            (json!({ "upstreams": { "search": { "kind": "unix" } }, "capabilities": {}, "keys": {} }), "upstream search", BAD_DEFINITION),
+            (json!({ "upstreams": { "search": { "kind": "unknown" } }, "capabilities": {}, "keys": {} }), "upstream search", KIND),
             (json!({ "upstreams": { "search": { "kind": "github_app" } }, "capabilities": {}, "keys": {} }), "upstream search", BAD_DEFINITION),
             (json!({ "upstreams": { "search": "https://x" }, "capabilities": {}, "keys": {} }), "upstream search", NOT_A_PART),
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "allow_private": true } }, "capabilities": {}, "keys": {} }), "upstream search", NOT_ALLOWED),
@@ -715,7 +832,7 @@ mod tests {
             // Capabilities.
             (json!({ "upstreams": {}, "capabilities": { "search": {} }, "keys": {} }), "capability search", PREFIX_WORD),
             (json!({ "upstreams": {}, "capabilities": { "own.": {} }, "keys": {} }), "capability own.", PREFIX_WORD),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "backend" } }, "keys": {} }), "capability own.x", KIND),
+            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "backend" } }, "keys": {} }), "capability own.x", BAD_DEFINITION),
             (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "permissions": {} } }, "keys": {} }), "capability own.x", NOT_ALLOWED),
             (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "github_pull_head_key": "head" } }, "keys": {} }), "capability own.x", NOT_ALLOWED),
             (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "ceiling": { "per_day": 5 } } }, "keys": {} }), "capability own.x", PER_DAY),
@@ -739,8 +856,12 @@ mod tests {
             assert_eq!(e, format!("own: {where}: {word}"), "of {part}");
             said.insert(word);
         }
-        // Every word but two is said here: `upstream` by the test above, and `untrusted` by the
-        // table's (`table::tests`), which alone knows the sender.
+        // A socket needs the registration's principal and operator setting.
+        let socket_part = json!({"upstreams":{"tool":{"kind":"unix","socket":"tool.sock"}},"capabilities":{}});
+        assert_eq!(judge_for_client(&socket_part, &Setting::default(), "alpha").unwrap_err().to_string(), "own: upstream tool: socket");
+        said.insert(SOCKET);
+        // `upstream` is said by the test above, and `untrusted` by the table's,
+        // which alone knows the sender.
         for word in WORDS {
             assert!(said.contains(word) || matches!(word, UPSTREAM | UNTRUSTED), "{word} is never said by a case");
         }
@@ -904,7 +1025,7 @@ mod tests {
                 p["capabilities"][format!("own.c{i}")] = json!({ "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/x" });
             }
         });
-        break_it("upstream: kind", &|p| p["upstreams"]["search"]["kind"] = json!("unix"));
+        break_it("upstream: kind", &|p| p["upstreams"]["search"]["kind"] = json!("unknown"));
         break_it("upstream: not allowed", &|p| p["upstreams"]["search"]["ca_file"] = json!("/etc/own-ca.pem"));
         break_it("upstream: bad definition (timeout)", &|p| p["upstreams"]["search"]["timeout_secs"] = json!(0));
         // The invalid credential header: the menu's message quotes it, and the refusal may not.
@@ -916,7 +1037,7 @@ mod tests {
         break_it("upstream: address", &|p| p["upstreams"]["search"]["base"] = json!(format!("http://{SECRET_HOST}:8443/base-prefix")));
         break_it("upstream: no key", &|p| p["keys"] = json!({}));
         break_it("capability: upstream", &|p| p["capabilities"]["own.search.query"]["upstream"] = json!("nowhere"));
-        break_it("capability: kind", &|p| p["capabilities"]["own.search.query"]["kind"] = json!("backend"));
+        break_it("capability: kind", &|p| p["capabilities"]["own.search.query"] = json!({"kind":"backend", "upstream":"search", "methods":["GET"], "allow_prefixes":["/"]}));
         break_it("capability: prefix", &|p| {
             let caps = p["capabilities"].as_object_mut().unwrap();
             let c = caps.remove("own.search.query").unwrap();
@@ -950,7 +1071,7 @@ mod tests {
             assert_eq!(format!("{err:?}"), format!("Refused({:?})", err.to_string()), "{what}");
             said.insert(err.0.rsplit(' ').next().unwrap().to_string());
         }
-        assert_eq!(said, WORDS.iter().filter(|w| **w != UNTRUSTED).map(|w| w.to_string()).collect(), "every other word is said by a broken recognisable definition");
+        assert_eq!(said, WORDS.iter().filter(|w| **w != UNTRUSTED && **w != SOCKET).map(|w| w.to_string()).collect(), "every other word is said by a broken recognisable definition");
 
         // Through the table, as the runner is answered: the `set`'s error for a part, and for a
         // sender that is not trusted, the one word the table alone says.

@@ -2,7 +2,7 @@
 
 A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put `.hostside/capabilities.toml` at the checkout root, alongside `.hostside/env/`. `hostside up` reads it before building; `hostside new --own FILE` and `hostside resume BOX --own FILE` read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.
 
-The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP and GitHub App upstream, HTTP route, HTTP API and git capability keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs and git are supported; socket tools and `per_day` are not. Upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
+The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP, GitHub App and Unix upstream, HTTP route, HTTP API, git and backend capability keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs, git and socket tools are supported; `per_day` is not. HTTP upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
 
 An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (the latter also needs `header`) and exactly one key source:
 
@@ -18,6 +18,31 @@ An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (
   The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. A helper's short-lived token is not refreshed in a running sandbox: stop and resume with `--own` to send a fresh one.
 
 HTTP keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.
+
+## A tool of your own on this host
+
+The operator must enable `[own] sockets` and make your client directory,
+owned by your user and accessible to the gateway's group. Run your tool as
+that user. It creates the socket there and makes it group writable, for example
+`chmod 660 notes.sock`; the directory's setgid bit gives the socket the gateway
+group. The socket is a name, not a path, and no key or auth is supplied.
+
+```toml
+[upstreams.notes]
+kind = "unix"
+socket = "notes.sock"
+
+[capabilities."own.notes"]
+kind = "backend"
+upstream = "notes"
+methods = ["GET"]
+allow_prefixes = ["/notes"]
+```
+
+The gateway checks that the tool's peer UID matches the directory owner before
+sending a request. Your tool must check the gateway's peer UID and the stamped
+`Capability-*` identity headers, and follow the full [tool contract](cap.md#writing-a-tool),
+including its request and response rules.
 
 ## GitHub Apps
 

@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Status** | **Accepted; no work is scheduled** (2026-12-17, the owner: "go on 0013"). A design. Every question in section 9 has the owner's answer. **Stage 0, the spike, is done** (2026-12-17, section 8): the design held, and it found three things stage 1 must include. Nothing is built to keep; stage 1 and each later stage need the owner's word. Every key, field, file and name marked *proposed* is not real. |
+| **Status** | **Accepted** (2026-12-17, the owner: "go on 0013"), **and built in three stages.** Stage 0, the spike, was done and thrown away (2026-12-17, section 8). Stage 1 (own `http_route`) merged on 2026-12-18. Stages 2 (own `http_api`, MCP over own routes, git over a project's own GitHub App key) and 3 (a tool of one's own on a socket) were built the same day at the owner's word ("1-3 yes"; section 10 has each decision). What the stages built differs from this text in places: this is a design record, and the specifications say what is built. |
 | **Owner** | the repository owner |
 | **Author** | Claude (a Claude Code session), 2026-12-17, at the owner's ask |
 | **Baseline** | `a7e46ad8` on `origin/main` |
@@ -200,6 +200,7 @@ What it does not weaken: hostile code in a guest (`ADV-2`) cannot change a defin
 
 | Date | Change | Why |
 |---|---|---|
+| 2026-12-18 | Stage 3 adds own Unix socket backends and a directory-owner peer UID check. | The owner requires a client-owned directory and a peer check. |
 | 2026-12-18 | Own git over a project’s own App key; the owner decided that the App key travels as other own keys do. | Each own set has its own token cache. |
 | 2026-12-18 | Stage 2 begun: own `http_api` capabilities; the owner decided MCP needs no separate kind. | HTTP routes and APIs carry MCP headers. |
 | 2026-12-18 | Stage 1 built: registration, gateway, runner, broker, client and a proof phase. The owner added gateway `[own] allow_private` (2026-12-18), a `helper` key source (2026-12-18), and requires stages 2 and 3 to be planned again before they are built (2026-12-18). | Stage 1 implementation and owner decisions. |

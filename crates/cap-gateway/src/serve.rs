@@ -563,10 +563,24 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         stamps.push(("capability-scope", scope.clone()));
     }
     let asked = Asked { method: &method, rest: call.rest, query: uri.query(), headers: req.headers() };
-    let planned = match plan::plan(net, upstreams, entry, &held.grant, &asked, &stamps) {
+    let mut planned = match plan::plan(net, upstreams, entry, &held.grant, &asked, &stamps) {
         Ok(p) => p,
         Err(r) => return gw.refused(&who, cap, &method, call.rest, r, started, 0, false),
     };
+    if is_own {
+        if let plan::Dest::Unix { socket, timeout } = &planned.dest {
+            let Who::Vm { principal, own: Some(set), .. } = &who else {
+                return gw.refused(&who, cap, &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
+            };
+            let Some((directory, gateway_uid)) = &set.socket_dir else {
+                return gw.refused(&who, cap, &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
+            };
+            planned.dest = plan::Dest::OwnUnix {
+                directory: directory.clone(), gateway_uid: *gateway_uid, socket: socket.clone(), timeout: *timeout,
+                capability: cap.to_string(), sandbox: principal.sandbox.clone(),
+            };
+        }
+    }
     // From here the audit's target is the plan's: a path, or a repository.
     let target = planned.target.clone();
     let no = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, 0, false);

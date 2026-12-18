@@ -1766,15 +1766,19 @@ shows them, takes them back at a revoke and refuses `own.…` as a grant's
 name; the design is the proposal's, and [docs/cap.md](docs/cap.md), *A
 trusted client's own capabilities*, gives the part and the gateway's rules).*
 A **trusted** client may send capabilities **of its own** for one sandbox:
-HTTP APIs it holds the keys of, and Git capabilities over its GitHub App,
-reached through the gateway with those keys. They are
+HTTP routes and APIs it holds the keys of, Git capabilities over its GitHub App,
+and socket tools, reached through the gateway. Own definitions support `http`,
+`github_app` and `unix` upstreams and `http_route`, `http_api`, `git_fetch`,
+`git_push` and `backend` capabilities. A `unix` upstream names a socket in the
+client's directory under the operator's `[own] sockets`; the gateway checks the
+peer's uid against the directory owner before writing (see [docs/cap.md](docs/cap.md),
+*Socket tools*). They are
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (`H-55`). An own
 capability is not a grant (`NG-70`). The field is `own`, on a create and on
 a resume that boots, and its shape is docs/cap.md's: `upstreams` (at most 8),
 `capabilities` (at most 8, each named `own.<name>`) and `keys` (one for each
-authenticated HTTP upstream or GitHub App, and for no other). No client of the repo's own
-sends it yet: the CLI's `--own` is a later part.
+authenticated HTTP upstream or GitHub App, and for no other). The CLI can send it from a project capabilities file.
 
 **Who may send it:** a client with `trusted = true` whose config writes
 neither `profiles` nor `widen` for it, which is a trusted client as it is
@@ -1859,7 +1863,7 @@ upstream, a key or a capability: `capability own.search.query` names the
 one refused) and `word`, one of the closed list docs/cap.md gives
 (`untrusted`, `not_a_part`, `too_many`, `bad_definition`, `kind`, `prefix`,
 `not_allowed`, `address`, `no_key`, `no_upstream`, `upstream`, `key`,
-`per_day`), which quotes nothing of a definition. Both reach the client
+`per_day`, `socket`), which quotes nothing of a definition. Both reach the client
 only in the gateway's own forms; anything else the runner says of a part is
 `broker_upstream`, as any other runner failure. Nothing boots: a create
 that fails is deleted, and a resume leaves its sandbox stopped and kept,

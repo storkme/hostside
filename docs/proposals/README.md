@@ -9,7 +9,9 @@ The specifications ([SPEC.md](../../SPEC.md), [docs/runner.md](../runner.md),
 (2026-12-16) and built.
 
 [0013, A trusted client's own capabilities](0013-a-trusted-clients-own-capabilities.md)
-is accepted (2026-12-17). Nothing of it is built, and no work is scheduled.
+is accepted (2026-12-17) and was built in three stages on 2026-12-18:
+own HTTP routes and APIs, Git over a project's own GitHub App key, and a
+tool of one's own on a socket.
 
 Proposals 0001 and 0002 are not published here. Later documents cite some of
 their ids, so the definitions are carried below, condensed. Stable ids, and

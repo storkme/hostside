@@ -1635,15 +1635,19 @@ shows them, takes them back at a revoke and refuses <code>own.…</code> as a gr
 name; the design is the proposal's, and <a href="cap.html">docs/cap.md</a>, <em>A
 trusted client's own capabilities</em>, gives the part and the gateway's rules).</em>
 A <strong>trusted</strong> client may send capabilities <strong>of its own</strong> for one sandbox:
-HTTP APIs it holds the keys of, and Git capabilities over its GitHub App,
-reached through the gateway with those keys. They are
+HTTP routes and APIs it holds the keys of, Git capabilities over its GitHub App,
+and socket tools, reached through the gateway. Own definitions support <code>http</code>,
+<code>github_app</code> and <code>unix</code> upstreams and <code>http_route</code>, <code>http_api</code>, <code>git_fetch</code>,
+<code>git_push</code> and <code>backend</code> capabilities. A <code>unix</code> upstream names a socket in the
+client's directory under the operator's <code>[own] sockets</code>; the gateway checks the
+peer's uid against the directory owner before writing (see <a href="cap.html">docs/cap.md</a>,
+<em>Socket tools</em>). They are
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (<code>H-55</code>). An own
 capability is not a grant (<code>NG-70</code>). The field is <code>own</code>, on a create and on
 a resume that boots, and its shape is docs/cap.md's: <code>upstreams</code> (at most 8),
 <code>capabilities</code> (at most 8, each named <code>own.&lt;name&gt;</code>) and <code>keys</code> (one for each
-authenticated HTTP upstream or GitHub App, and for no other). No client of the repo's own
-sends it yet: the CLI's <code>--own</code> is a later part.</p>
+authenticated HTTP upstream or GitHub App, and for no other). The CLI can send it from a project capabilities file.</p>
 <p><strong>Who may send it:</strong> a client with <code>trusted = true</code> whose config writes
 neither <code>profiles</code> nor <code>widen</code> for it, which is a trusted client as it is
 first set up (the owner's decision, <code>Q-172</code>: an operator who wrote either
@@ -1712,7 +1716,7 @@ upstream, a key or a capability: <code>capability own.search.query</code> names 
 one refused) and <code>word</code>, one of the closed list docs/cap.md gives
 (<code>untrusted</code>, <code>not_a_part</code>, <code>too_many</code>, <code>bad_definition</code>, <code>kind</code>, <code>prefix</code>,
 <code>not_allowed</code>, <code>address</code>, <code>no_key</code>, <code>no_upstream</code>, <code>upstream</code>, <code>key</code>,
-<code>per_day</code>), which quotes nothing of a definition. Both reach the client
+<code>per_day</code>, <code>socket</code>), which quotes nothing of a definition. Both reach the client
 only in the gateway's own forms; anything else the runner says of a part is
 <code>broker_upstream</code>, as any other runner failure. Nothing boots: a create
 that fails is deleted, and a resume leaves its sandbox stopped and kept,

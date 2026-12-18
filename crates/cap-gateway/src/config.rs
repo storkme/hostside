@@ -90,6 +90,9 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnCfg {
+    /// Root of operator-created per-client socket directories, if enabled.
+    #[serde(default)]
+    pub sockets: Option<PathBuf>,
     /// Off: every own upstream is `https`, to a name, at public addresses only,
     /// as the menu's are without `allow_private`. On: an own upstream may be plain
     /// `http` and on this host or its network. For a service of the operator's own,
@@ -640,7 +643,7 @@ impl UidSpec {
 }
 
 /// The effective uid of this process.
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: `geteuid` takes no argument, touches no memory and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -1034,10 +1037,12 @@ impl Config {
             owner_writable_only(&dir, owner_uid).map_err(one)?;
             fold_fragments(&mut root, &dir, &mut false, &|file| read_owned(file, owner_uid)).map_err(one)?;
         }
-        Self::from_table(root, path, &host_user)
+        let cfg = Self::from_table(root, path, &host_user)?;
+        if let Some(dir) = &cfg.own.sockets { open_own_root(dir, owner_uid).map_err(one)?; }
+        Ok(cfg)
     }
 
-    /// [`Config::load_for`] for a machine that is not the gateway's (`hostside-check --off-host`),
+    /// [`Config::load_for`]  for a machine that is not the gateway's (`hostside-check --off-host`),
     /// for a file with no `conf_dir` (its menu is then whole): the file is read as it is, nobody's
     /// owner or mode is judged, and `user` looks a name up (the host's users are not asked). Every
     /// rule inside the file is the same. A file with a `conf_dir` is not for this: its menu is the
@@ -1212,6 +1217,14 @@ impl Config {
             }
             if !paths.insert(p) {
                 bad.push(format!("{what}: {} is another listener's path", p.display()));
+            }
+        }
+        if let Some(dir) = &self.own.sockets {
+            if !dir.is_absolute() {
+                bad.push("own.sockets: not an absolute path".into());
+            }
+            if listeners.iter().any(|(_, p)| p.starts_with(dir) || dir.starts_with(p)) {
+                bad.push("own.sockets: overlaps a gateway listener's path or directory".into());
             }
         }
         for (name, up) in &self.upstreams {
@@ -1975,6 +1988,16 @@ fn judge_owner(p: &Path, md: &std::fs::Metadata, owner_uid: u32) -> Result<(), S
     Ok(())
 }
 
+pub(crate) fn open_own_root(p: &Path, owner_uid: u32) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(p).map_err(|e| format!("own.sockets {}: {}", p.display(), access_error(&e)))?;
+    let md = file.metadata().map_err(|e| format!("own.sockets {}: {}", p.display(), access_error(&e)))?;
+    judge_owner(p, &md, owner_uid)?;
+    Ok(file)
+}
+
 fn owner_writable_only(p: &Path, owner_uid: u32) -> Result<(), String> {
     // A link is judged as well as what it leads to: whoever may replace the
     // link decides which file is read.
@@ -1989,6 +2012,15 @@ fn owner_writable_only(p: &Path, owner_uid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_root_rejects_another_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = std::fs::metadata(dir.path()).unwrap();
+        assert_ne!(md.uid(), 0);
+        assert!(judge_owner(dir.path(), &md, md.uid() + 1).is_err());
+        assert!(judge_owner(dir.path(), &md, md.uid()).is_ok());
+    }
     use serde_json::json;
 
     #[test]
@@ -2088,6 +2120,14 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
             problems("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.a.grants.\"notes.read\"]\nlimits = { per_day = 100 }"),
             ""
         );
+    }
+
+    #[test]
+    fn own_socket_root_must_be_absolute_and_not_contain_a_listener() {
+        for path in ["relative", "/run/hostside-gateway", "/run/hostside-gateway/front.sock"] {
+            assert!(problems(&format!("[own]\nsockets = \"{path}\"")).contains("own.sockets"));
+        }
+        assert_eq!(problems("[own]\nsockets = \"/run/hostside-own\""), "");
     }
 
     #[test]

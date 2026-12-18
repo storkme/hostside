@@ -12,6 +12,10 @@ metrics_listen = "127.0.0.1:9474"        # loopback only; leave out for none
 # repository's ships its own menu entry. A fragment may add and never replace.
 conf_dir = "/etc/hostside-gateway/conf.d"
 
+# For trusted clients' own socket tools, create per-client directories first.
+# [own]
+# sockets = "/run/hostside-own"
+
 [listen]
 front_sock = "/run/hostside-gateway/front.sock"
 register_sock = "/run/hostside-gateway/register.sock"

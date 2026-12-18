@@ -383,7 +383,7 @@ impl SlotTable {
             // Only a trusted client's (`NG-66`, `H-62`): from any other sender the field is refused,
             // as a part that does not pass, and the set with it.
             OwnField::Part(v) if !raw.principal.trusted => return Err(own::Refused::part(own::UNTRUSTED).to_string()),
-            OwnField::Part(v) => match own::judge(v, &self.own) {
+            OwnField::Part(v) => match own::judge_for_client(v, &self.own, &raw.principal.client) {
                 Ok(set) => Some(Some(Kept::new(v.clone(), set))),
                 Err(e) => return Err(e.to_string()),
             },

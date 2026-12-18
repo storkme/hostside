@@ -974,6 +974,7 @@ pub const OWN_WORDS: &[&str] = &[
     "not_allowed",
     "per_day",
     "prefix",
+    "socket",
     "too_many",
     "untrusted",
     "upstream",
@@ -2783,6 +2784,7 @@ mod tests {
         let mut theirs = gateway.clone();
         theirs.sort();
         assert_eq!(mine, theirs, "OWN_WORDS is a copy of the gateway's own::WORDS");
+        assert!(OWN_WORDS.contains(&"socket"));
         for shape in ["own: part: {word}", "own: {kind} {name}: {word}", "own: {kind} (name): {word}"] {
             assert!(src.contains(&format!("\"{shape}\"")), "the gateway words a refusal as `{shape}` no more");
         }

@@ -85,6 +85,17 @@ const PULL_WARNING: &str = "hostside-gateway: WARNING: capabilities.hub.pr creat
 const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host callers";
 
 #[test]
+fn check_config_reports_own_socket_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("own");
+    std::fs::create_dir(&root).unwrap();
+    let text = format!("{}\n[own]\nsockets = \"{}\"\n", config(dir.path(), "host_callers", ""), root.display());
+    let out = check(&written(dir.path(), &text));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(lines(&out.stdout).iter().any(|line| line == &format!("own.sockets: {}", root.display())));
+}
+
+#[test]
 fn check_config_prints_each_ceiling_in_force_and_its_defaulted_keys() {
     let dir = tempfile::tempdir().unwrap();
     let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
@@ -365,4 +376,23 @@ permissions = {{ pull_requests = "write", contents = "read" }}
     assert_eq!(out.stderr, b"", "with the ownership rule on its head, nothing to say");
     let keyed_file = written(dir.path(), &keyed);
     assert!(!logged_at_start(&keyed_file).iter().any(|l| l.contains("github_pull_head_key")), "the start is silent too");
+}
+
+#[test]
+fn check_config_refuses_unsafe_own_roots() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("own");
+    std::fs::create_dir(&root).unwrap();
+    let text = format!("{}\n[own]\nsockets = \"{}\"\n", config(dir.path(), "host_callers", ""), root.display());
+    let file = written(dir.path(), &text);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let out = check(&file);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("writable"));
+    std::fs::remove_dir(&root).unwrap();
+    symlink(dir.path(), &root).unwrap();
+    let out = check(&file);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("own.sockets"));
 }

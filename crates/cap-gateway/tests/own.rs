@@ -162,7 +162,7 @@ impl Rig {
         }
         let net = Net::build(&cfg.upstreams).unwrap();
         let store = Store::open(&cfg.db_path, 30).unwrap();
-        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, resolver };
+        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, sockets: None, resolver, ..own::Setting::default() };
         let gw = Gateway::with_own(menu.clone(), cfg.upstreams.clone(), net, store, own);
         let mut tasks = Vec::new();
 
@@ -570,7 +570,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     let mut too_many = held.clone();
     many(&mut too_many);
     let mut bad_kind = held.clone();
-    bad_kind["upstreams"]["engine"]["kind"] = json!("unix");
+    bad_kind["upstreams"]["engine"]["kind"] = json!("unknown");
     let mut no_prefix = held.clone();
     no_prefix["capabilities"] = json!({ "search.query": held["capabilities"]["own.search.query"].clone() });
     let mut nowhere = held.clone();
@@ -589,7 +589,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     let mut roots = held.clone();
     roots["upstreams"]["engine"]["ca_file"] = json!("/etc/hostside-gateway/own-ca.pem");
     let mut backend = held.clone();
-    backend["capabilities"]["own.search.query"]["kind"] = json!("backend");
+    backend["capabilities"]["own.search.query"] = json!({"kind":"backend", "upstream":"engine", "methods":["GET"], "allow_prefixes":["/"]});
     let mut no_key = held.clone();
     no_key["keys"] = json!({});
     let mut long_key = held.clone();
@@ -658,7 +658,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     assert!(rig.own_of(UID_A).is_some_and(|s| Arc::ptr_eq(&s, &kept)));
 
     // Every word the gateway may say is one of the closed list, and the log's line ends with it.
-    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "prefix", "too_many", "untrusted", "upstream"];
+    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "prefix", "socket", "too_many", "untrusted", "upstream"];
     assert_eq!(own::WORDS, words);
     let log = logged();
     let said: Vec<&str> = log

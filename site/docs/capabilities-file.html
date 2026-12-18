@@ -94,7 +94,7 @@
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="project-capabilities">Project capabilities</h1>
 <p>A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put <code>.hostside/capabilities.toml</code> at the checkout root, alongside <code>.hostside/env/</code>. <code>hostside up</code> reads it before building; <code>hostside new --own FILE</code> and <code>hostside resume BOX --own FILE</code> read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.</p>
-<p>The <code>[upstreams.NAME]</code> and <code>[capabilities."own.NAME"]</code> tables use the HTTP and GitHub App upstream, HTTP route, HTTP API and git capability keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs and git are supported; socket tools and <code>per_day</code> are not. Upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities.</p>
+<p>The <code>[upstreams.NAME]</code> and <code>[capabilities."own.NAME"]</code> tables use the HTTP, GitHub App and Unix upstream, HTTP route, HTTP API, git and backend capability keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs, git and socket tools are supported; <code>per_day</code> is not. HTTP upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities.</p>
 <p>An upstream may omit <code>auth</code>, or specify <code>kind = "bearer"</code> or <code>kind = "header"</code> (the latter also needs <code>header</code>) and exactly one key source:</p>
 <ul>
 <li><p><code>env = "VARIABLE"</code> reads a nonempty environment variable.</p></li>
@@ -106,6 +106,26 @@
 <p>The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. A helper's short-lived token is not refreshed in a running sandbox: stop and resume with <code>--own</code> to send a fresh one.</p></li>
 </ul>
 <p>HTTP keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.</p>
+<h2 id="a-tool-of-your-own-on-this-host">A tool of your own on this host</h2>
+<p>The operator must enable <code>[own] sockets</code> and make your client directory,
+owned by your user and accessible to the gateway's group. Run your tool as
+that user. It creates the socket there and makes it group writable, for example
+<code>chmod 660 notes.sock</code>; the directory's setgid bit gives the socket the gateway
+group. The socket is a name, not a path, and no key or auth is supplied.</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.notes]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"unix"</span>
+<span class="hl-key">socket</span> <span class="hl-punct">=</span> <span class="hl-string">"notes.sock"</span>
+
+<span class="hl-section">[capabilities."own.notes"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"backend"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"notes"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
+<span class="hl-key">allow_prefixes</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/notes"</span><span class="hl-punct">]</span>
+</code></pre>
+<p>The gateway checks that the tool's peer UID matches the directory owner before
+sending a request. Your tool must check the gateway's peer UID and the stamped
+<code>Capability-*</code> identity headers, and follow the full <a href="cap.html#writing-a-tool">tool contract</a>,
+including its request and response rules.</p>
 <h2 id="github-apps">GitHub Apps</h2>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.gh]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"github_app"</span>
@@ -229,6 +249,7 @@ public name unless the operator set <code>[own] allow_private</code>.</p>
   <aside class="toc" aria-label="On this page">
 <h2>On this page</h2>
 <ul>
+<li class="toc-2"><a href="#a-tool-of-your-own-on-this-host">A tool of your own on this host</a></li>
 <li class="toc-2"><a href="#github-apps">GitHub Apps</a></li>
 <li class="toc-2"><a href="#approval-and-refusals">Approval and refusals</a></li>
 <li class="toc-2"><a href="#example">Example</a></li>

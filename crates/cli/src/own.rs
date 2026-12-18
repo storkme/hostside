@@ -131,6 +131,12 @@ impl Own {
                 .as_table_mut()
                 .ok_or_else(|| format!("{file}: [upstreams.{shown_name}] must be a table"))?;
             let app = u.get("kind").and_then(toml::Value::as_str) == Some("github_app");
+            if u.get("kind").and_then(toml::Value::as_str) == Some("unix") && u.contains_key("auth")
+            {
+                return Err(format!(
+                    "{file}: [upstreams.{shown_name}] unix cannot have auth"
+                ));
+            }
             if app && u.contains_key("auth") {
                 return Err(format!(
                     "{file}: [upstreams.{shown_name}] github_app cannot have auth"
@@ -245,13 +251,16 @@ impl Own {
             let shown_name = escape_display(name);
             let app = self.definitions["upstreams"][name]["kind"] == "github_app";
             let bytes = match source {
-                Source::Env(var) => { let shown_var = escape_display(var); std::env::var_os(var)
+                Source::Env(var) => {
+                    let shown_var = escape_display(var);
+                    std::env::var_os(var)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| {
                         format!("upstream {shown_name}: environment variable {shown_var} is unset or empty")
                     })?
                     .as_encoded_bytes()
-                    .to_vec() },
+                    .to_vec()
+                }
                 Source::File(path) => {
                     let shown_path = escape_display(path);
                     let p = expand(path)?;
@@ -262,11 +271,14 @@ impl Own {
                             .custom_flags(libc::O_NONBLOCK)
                             .open(&p)
                     }
-                    .map_err(|_| format!("upstream {shown_name}: cannot open key file {shown_path}"))?;
+                    .map_err(|_| {
+                        format!("upstream {shown_name}: cannot open key file {shown_path}")
+                    })?;
                     check_file(&f, &p, 0o077, allow_open)?;
                     let mut b = Vec::new();
-                    f.read_to_end(&mut b)
-                        .map_err(|_| format!("upstream {shown_name}: cannot read key file {shown_path}"))?;
+                    f.read_to_end(&mut b).map_err(|_| {
+                        format!("upstream {shown_name}: cannot read key file {shown_path}")
+                    })?;
                     if !app {
                         trim_newline(&mut b);
                     }
@@ -384,8 +396,12 @@ fn helper_command_at(
 ) -> Result<Vec<String>, String> {
     let shown_name = escape_display(name);
     if cache.borrow().is_none() {
-        let mut file = File::open(path)
-            .map_err(|_| format!("helper {shown_name} is not defined in {}", escaped_path(path)))?;
+        let mut file = File::open(path).map_err(|_| {
+            format!(
+                "helper {shown_name} is not defined in {}",
+                escaped_path(path)
+            )
+        })?;
         check_file(&file, path, 0o022, false)?;
         let mut text = String::new();
         file.read_to_string(&mut text)
@@ -403,7 +419,12 @@ fn helper_command_at(
         .and_then(|v| v.get(name))
         .and_then(|v| v.get("command"))
         .and_then(toml::Value::as_array)
-        .ok_or_else(|| format!("helper {shown_name} is not defined in {}", escaped_path(path)))?;
+        .ok_or_else(|| {
+            format!(
+                "helper {shown_name} is not defined in {}",
+                escaped_path(path)
+            )
+        })?;
     let args: Vec<&str> = args
         .iter()
         .map(toml::Value::as_str)
@@ -546,7 +567,8 @@ fn trust_file(path: &Path) -> Result<File, String> {
         .mode(0o700)
         .create(dir)
         .map_err(|_| format!("cannot create {}", escaped_path(dir)))?;
-    let metadata = fs::metadata(dir).map_err(|_| format!("cannot inspect {}", escaped_path(dir)))?;
+    let metadata =
+        fs::metadata(dir).map_err(|_| format!("cannot inspect {}", escaped_path(dir)))?;
     if !metadata.is_dir() || metadata.uid() != uid()? || metadata.mode() & 0o022 != 0 {
         return Err(format!(
             "{} must be a directory owned by the caller and not writable by group or others",
@@ -599,30 +621,44 @@ impl Own {
                 } else {
                     methods
                 };
-                let owners = u["installations"].as_object().filter(|o| !o.is_empty()).map(|o| {
-                    let mut names = o.keys().map(String::as_str).collect::<Vec<_>>();
-                    names.sort_unstable();
-                    names.join(", ")
-                });
+                let owners = u["installations"]
+                    .as_object()
+                    .filter(|o| !o.is_empty())
+                    .map(|o| {
+                        let mut names = o.keys().map(String::as_str).collect::<Vec<_>>();
+                        names.sort_unstable();
+                        names.join(", ")
+                    });
                 let paths = if git {
-                    let all = || owners.as_ref().map(|o| format!("all repos of {o}")).unwrap_or_else(|| "(none given)".into());
+                    let all = || {
+                        owners
+                            .as_ref()
+                            .map(|o| format!("all repos of {o}"))
+                            .unwrap_or_else(|| "(none given)".into())
+                    };
                     let mut repos = if cap.get("repos").is_none() {
                         all()
                     } else if cap["repos"].as_array().is_some_and(Vec::is_empty) {
                         "(empty: the host refuses it)".into()
-                    } else { cap["repos"]
-                        .as_array()
-                        .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_else(|| "(none given)".into()) };
+                    } else {
+                        cap["repos"]
+                            .as_array()
+                            .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_else(|| "(none given)".into())
+                    };
                     if cap["kind"] == "git_push" {
                         let prefix = cap["branch_prefix"].as_str().unwrap_or("");
-                        if prefix.is_empty() { repos.push_str(" branches (none given)"); } else { repos.push_str(&format!(" branches {prefix}*")); }
+                        if prefix.is_empty() {
+                            repos.push_str(" branches (none given)");
+                        } else {
+                            repos.push_str(&format!(" branches {prefix}*"));
+                        }
                         for (key, label) in [
                             ("allow_tags", "tags"),
                             ("allow_delete", "deletes"),
@@ -634,7 +670,7 @@ impl Own {
                         }
                     }
                     repos
-                } else if cap["kind"] == "http_api" {
+                } else if cap["kind"] == "http_api" || cap["kind"] == "backend" {
                     cap["allow_prefixes"]
                         .as_array()
                         .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
@@ -664,6 +700,11 @@ impl Own {
                         base.push_str(&format!(", git {git}"));
                     }
                     base
+                } else if u["kind"] == "unix" {
+                    format!(
+                        "socket {} (a program of yours on this host)",
+                        u["socket"].as_str().unwrap_or("")
+                    )
                 } else {
                     u["base"].as_str().unwrap_or("").to_string()
                 };
@@ -686,11 +727,20 @@ impl Own {
                         .as_u64()
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "?".into());
-                    format!("{source} (GitHub App {id}; installed for {})", owners.as_deref().unwrap_or("(none given)"))
+                    format!(
+                        "{source} (GitHub App {id}; installed for {})",
+                        owners.as_deref().unwrap_or("(none given)")
+                    )
                 } else {
                     source
                 };
-                rows.push((escape_display(name), escape_display(&methods), escape_display(&paths), escape_display(&base), escape_display(&source)));
+                rows.push((
+                    escape_display(name),
+                    escape_display(&methods),
+                    escape_display(&paths),
+                    escape_display(&base),
+                    escape_display(&source),
+                ));
             }
         }
         let width = |column: usize| {
@@ -1200,7 +1250,10 @@ branch_prefix = "bot/\r"
         let own = Own::parse(Path::new("caps"), input.as_bytes()).unwrap();
         let row = "  own.repo\\nfetch  push  org/re\\npo, org/\\u{202e}repo branches bot/\\r*  https://api\\x1B.example  key: env VAR\\nNAME (GitHub App ?; installed for (none given))\n";
         assert_eq!(own.report(false).unwrap(), row);
-        assert_eq!(own.resolve(false, Duration::from_secs(1)).unwrap_err(), "upstream g\\n h: environment variable VAR\\nNAME is unset or empty");
+        assert_eq!(
+            own.resolve(false, Duration::from_secs(1)).unwrap_err(),
+            "upstream g\\n h: environment variable VAR\\nNAME is unset or empty"
+        );
         let http = r#"
 [upstreams.h]
 base = "https://host\nrow"
@@ -1212,17 +1265,38 @@ methods = ["GET\tBAD"]
 path_template = "/a\nb"
 "#;
         let own = Own::parse(Path::new("caps"), http.as_bytes()).unwrap();
-        assert_eq!(own.report(false).unwrap(), "  own.http  GET\\tBAD  /a\\nb  https://host\\nrow  key: file /tmp/key\\nfile\n");
-        assert_eq!(own.resolve(false, Duration::from_secs(1)).unwrap_err(), "upstream h: cannot open key file /tmp/key\\nfile");
-        assert_eq!(Own::parse(Path::new("caps\nfile"), b"[upstreams.\"a\\nb\"]\n").unwrap_err(), "caps\\nfile: upstream \"a\\nb\" is used by no capability");
-        assert_eq!(Own::parse(Path::new("caps"), b"[capabilities.\"bad\\nname\"]\n").unwrap_err(), "caps: [capabilities.bad\\nname] name must start with own.");
-        assert_eq!(escape_display("\\\n\r\t\u{1b}\u{7f}\u{85}\u{200f}"), "\\\\\\n\\r\\t\\x1B\\x7F\\u{85}\\u{200f}");
+        assert_eq!(
+            own.report(false).unwrap(),
+            "  own.http  GET\\tBAD  /a\\nb  https://host\\nrow  key: file /tmp/key\\nfile\n"
+        );
+        assert_eq!(
+            own.resolve(false, Duration::from_secs(1)).unwrap_err(),
+            "upstream h: cannot open key file /tmp/key\\nfile"
+        );
+        assert_eq!(
+            Own::parse(Path::new("caps\nfile"), b"[upstreams.\"a\\nb\"]\n").unwrap_err(),
+            "caps\\nfile: upstream \"a\\nb\" is used by no capability"
+        );
+        assert_eq!(
+            Own::parse(Path::new("caps"), b"[capabilities.\"bad\\nname\"]\n").unwrap_err(),
+            "caps: [capabilities.bad\\nname] name must start with own."
+        );
+        assert_eq!(
+            escape_display("\\\n\r\t\u{1b}\u{7f}\u{85}\u{200f}"),
+            "\\\\\\n\\r\\t\\x1B\\x7F\\u{85}\\u{200f}"
+        );
     }
 
     #[test]
     fn display_escapes_format_characters_and_ordinary_accented_letters() {
-        assert_eq!(escape_display("\u{200b}\u{61c}\u{2028}é"), "\\u{200b}\\u{61c}\\u{2028}\\u{e9}");
-        assert_ne!(escape_display("API_TOKEN"), escape_display("API_TOKEN\u{200b}"));
+        assert_eq!(
+            escape_display("\u{200b}\u{61c}\u{2028}é"),
+            "\\u{200b}\\u{61c}\\u{2028}\\u{e9}"
+        );
+        assert_ne!(
+            escape_display("API_TOKEN"),
+            escape_display("API_TOKEN\u{200b}")
+        );
     }
 
     #[test]
@@ -1254,9 +1328,23 @@ methods = ["GET"]
 allow_prefixes = ["/x\ny"]
 "#;
         let own = Own::parse(Path::new("caps"), input.as_bytes()).unwrap();
-        *own.helpers.borrow_mut() = Some(toml::from_str("[helpers.\"h\\nname\"]\ncommand=['printf', \"x\\ty\"]\n").unwrap());
-        assert_eq!(own.report(true).unwrap(), "  own.api  GET  /x\\ny*  https://a  key: helper h\\nname (printf 'x\\ty')\n");
-        assert_eq!(run_command_raw("h\nname", &["/no-such-command".into()], Duration::from_secs(1), false).unwrap_err(), "helper h\\nname could not start");
+        *own.helpers.borrow_mut() = Some(
+            toml::from_str("[helpers.\"h\\nname\"]\ncommand=['printf', \"x\\ty\"]\n").unwrap(),
+        );
+        assert_eq!(
+            own.report(true).unwrap(),
+            "  own.api  GET  /x\\ny*  https://a  key: helper h\\nname (printf 'x\\ty')\n"
+        );
+        assert_eq!(
+            run_command_raw(
+                "h\nname",
+                &["/no-such-command".into()],
+                Duration::from_secs(1),
+                false
+            )
+            .unwrap_err(),
+            "helper h\\nname could not start"
+        );
     }
 
     #[test]
@@ -1265,7 +1353,10 @@ allow_prefixes = ["/x\ny"]
         let dir = std::env::temp_dir().join(format!("own-app-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let key = dir.join("key.pem");
-        let pem = format!("-----BEGIN {}-----\nbody\n-----END {}-----\n", "TEST", "TEST");
+        let pem = format!(
+            "-----BEGIN {}-----\nbody\n-----END {}-----\n",
+            "TEST", "TEST"
+        );
         fs::write(&key, &pem).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         let input = format!("[upstreams.gh]\nkind='github_app'\napp_id=123456\ninstallations={{example=7}}\napi_base='https://api.example.com'\ngit_base='https://git.example.com'\nprivate_key={{file='{}'}}\n[capabilities.'own.repo.fetch']\nkind='git_fetch'\nupstream='gh'\nrepos=['example/repo']\n[capabilities.'own.repo.push']\nkind='git_push'\nupstream='gh'\nrepos=['example/repo']\nbranch_prefix='bot/'\nallow_tags=true\nallow_delete=true\nallow_update_existing=true\n", key.display());
@@ -1281,7 +1372,10 @@ allow_prefixes = ["/x\ny"]
         fs::write(&key, &pem).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(own.resolve(false, Duration::from_secs(1)).is_err());
-        assert_eq!(own.resolve(true, Duration::from_secs(1)).unwrap().0["keys"]["gh"], pem);
+        assert_eq!(
+            own.resolve(true, Duration::from_secs(1)).unwrap().0["keys"]["gh"],
+            pem
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1292,15 +1386,25 @@ allow_prefixes = ["/x\ny"]
         let expected = "  own.repo.fetch  fetch  all repos of a, z  https://api.github.com  key: env APP (GitHub App 42; installed for a, z)\n";
         assert_eq!(own.report(false).unwrap(), expected);
         own.definitions["capabilities"]["own.repo.fetch"]["repos"] = serde_json::json!([]);
-        assert!(own.report(false).unwrap().contains("(empty: the host refuses it)"));
-        for invalid in [serde_json::json!(null), serde_json::json!("bad"), serde_json::json!(["a", 1])] {
+        assert!(own
+            .report(false)
+            .unwrap()
+            .contains("(empty: the host refuses it)"));
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("bad"),
+            serde_json::json!(["a", 1]),
+        ] {
             own.definitions["capabilities"]["own.repo.fetch"]["repos"] = invalid;
             assert!(own.report(false).unwrap().contains("(none given)"));
         }
         own.definitions["capabilities"]["own.repo.fetch"]["repos"] = serde_json::json!(["a/repo"]);
         assert_eq!(own.report(false).unwrap(), "  own.repo.fetch  fetch  a/repo  https://api.github.com  key: env APP (GitHub App 42; installed for a, z)\n");
         own.definitions["upstreams"]["gh"]["installations"] = serde_json::json!("bad");
-        own.definitions["capabilities"]["own.repo.fetch"].as_object_mut().unwrap().remove("repos");
+        own.definitions["capabilities"]["own.repo.fetch"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repos");
         assert_eq!(own.report(false).unwrap(), "  own.repo.fetch  fetch  (none given)  https://api.github.com  key: env APP (GitHub App 42; installed for (none given))\n");
     }
 
@@ -1315,35 +1419,82 @@ allow_prefixes = ["/x\ny"]
         let own = Own::parse(&path, input.as_bytes()).unwrap();
         assert_eq!(own.report(false).unwrap(), "  own.push  push  (none given) branches (none given)  https://api.github.com  key: env UNUSED (GitHub App ?; installed for (none given))\n");
         let digest = format!("sha256:{:x}", Sha256::digest(input.as_bytes()));
-        let error = Own::load_with_reader(&path, Some("sha256:wrong"), false, false, &mut &b""[..], Some(&dir.join("state"))).unwrap_err();
-        assert_eq!(error, format!("{} has other contents; its digest is now {digest}", path.display()));
+        let error = Own::load_with_reader(
+            &path,
+            Some("sha256:wrong"),
+            false,
+            false,
+            &mut &b""[..],
+            Some(&dir.join("state")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{} has other contents; its digest is now {digest}",
+                path.display()
+            )
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn app_env_and_helper_preserve_newlines() {
-        let pem = format!("-----BEGIN {}-----\nbody\n-----END {}-----\n", "TEST", "TEST");
+        let pem = format!(
+            "-----BEGIN {}-----\nbody\n-----END {}-----\n",
+            "TEST", "TEST"
+        );
         let var = format!("HOSTSIDE_APP_TEST_{}", std::process::id());
         std::env::set_var(&var, &pem);
-        let file = |source: &str| format!("[upstreams.gh]\nkind='github_app'\nprivate_key={{{source}}}\n[capabilities.'own.fetch']\nupstream='gh'\n");
+        let file = |source: &str| {
+            format!("[upstreams.gh]\nkind='github_app'\nprivate_key={{{source}}}\n[capabilities.'own.fetch']\nupstream='gh'\n")
+        };
         let env = Own::parse(Path::new("caps"), file(&format!("env='{var}'")).as_bytes()).unwrap();
-        assert_eq!(env.resolve(false, Duration::from_secs(1)).unwrap().0["keys"]["gh"], pem);
+        assert_eq!(
+            env.resolve(false, Duration::from_secs(1)).unwrap().0["keys"]["gh"],
+            pem
+        );
         std::env::remove_var(var);
         let helper = Own::parse(Path::new("caps"), file("helper='test'").as_bytes()).unwrap();
-        *helper.helpers.borrow_mut() = Some(toml::from_str(&format!("[helpers.test]\ncommand=['printf', '{}']\n", pem.replace('\n', "\\n"))).unwrap());
-        assert_eq!(helper.resolve(false, Duration::from_secs(1)).unwrap().0["keys"]["gh"], pem);
+        *helper.helpers.borrow_mut() = Some(
+            toml::from_str(&format!(
+                "[helpers.test]\ncommand=['printf', '{}']\n",
+                pem.replace('\n', "\\n")
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            helper.resolve(false, Duration::from_secs(1)).unwrap().0["keys"]["gh"],
+            pem
+        );
         let no_begin = Own::parse(Path::new("caps"), file("helper='test'").as_bytes()).unwrap();
-        *no_begin.helpers.borrow_mut() = Some(toml::from_str("[helpers.test]\ncommand=['printf','plain']\n").unwrap());
-        assert_eq!(no_begin.resolve(false, Duration::from_secs(1)).unwrap_err(), "the key for upstream \"gh\" is not a PEM private key");
+        *no_begin.helpers.borrow_mut() =
+            Some(toml::from_str("[helpers.test]\ncommand=['printf','plain']\n").unwrap());
+        assert_eq!(
+            no_begin.resolve(false, Duration::from_secs(1)).unwrap_err(),
+            "the key for upstream \"gh\" is not a PEM private key"
+        );
     }
 
     #[test]
     fn app_source_refusals() {
         let err = |s: &str| Own::parse(Path::new("caps"), s.as_bytes()).unwrap_err();
-        assert_eq!(err("[upstreams.gh]\nkind='github_app'"), "caps: [upstreams.gh] github_app requires private_key");
-        assert_eq!(err("[upstreams.gh]\nkind='github_app'\nprivate_key={env='A',helper='b'}"), "caps: [upstreams.gh] private_key must have exactly one of env, file or helper");
-        assert_eq!(err("[upstreams.gh]\nkind='github_app'\nauth={env='A'}"), "caps: [upstreams.gh] github_app cannot have auth");
-        assert_eq!(err("[upstreams.gh]\nkind='http'\nprivate_key={env='A'}"), "caps: [upstreams.gh] private_key is only for github_app");
+        assert_eq!(
+            err("[upstreams.gh]\nkind='github_app'"),
+            "caps: [upstreams.gh] github_app requires private_key"
+        );
+        assert_eq!(
+            err("[upstreams.gh]\nkind='github_app'\nprivate_key={env='A',helper='b'}"),
+            "caps: [upstreams.gh] private_key must have exactly one of env, file or helper"
+        );
+        assert_eq!(
+            err("[upstreams.gh]\nkind='github_app'\nauth={env='A'}"),
+            "caps: [upstreams.gh] github_app cannot have auth"
+        );
+        assert_eq!(
+            err("[upstreams.gh]\nkind='http'\nprivate_key={env='A'}"),
+            "caps: [upstreams.gh] private_key is only for github_app"
+        );
     }
 
     #[test]
@@ -1351,6 +1502,22 @@ allow_prefixes = ["/x\ny"]
         let input = b"[upstreams.a]\nbase='https://example.com/this/path/is/much/longer/than/thirty'\n[upstreams.b]\nbase='https://b'\n[capabilities.'own.long-name']\nupstream='a'\nmethods=['GET']\n[capabilities.'own.b']\nupstream='b'\nmethods=['POST','GET']\n";
         let own = Own::parse(Path::new("caps"), input).unwrap();
         assert_eq!(own.report(false).unwrap(), "  own.b          POST, GET    https://b                                                 no key\n  own.long-name  GET          https://example.com/this/path/is/much/longer/than/thirty  no key\n");
+    }
+
+    #[test]
+    fn backend_report_and_definition() {
+        let input = b"[upstreams.tool]\nkind='unix'\nsocket='notes.sock'\n[capabilities.'own.notes']\nkind='backend'\nupstream='tool'\nmethods=['GET','POST']\nallow_prefixes=['/','/v1']\n";
+        let own = Own::parse(Path::new("caps"), input).unwrap();
+        assert_eq!(own.definitions["upstreams"]["tool"]["socket"], "notes.sock");
+        assert_eq!(
+            own.definitions["capabilities"]["own.notes"]["kind"],
+            "backend"
+        );
+        assert_eq!(own.report(false).unwrap(), "  own.notes  GET, POST  (any path), /v1*  socket notes.sock (a program of yours on this host)  no key\n");
+        for extra in ["auth={kind='bearer',env='KEY'}", "private_key={env='KEY'}"] {
+            let text = format!("[upstreams.tool]\nkind='unix'\n{extra}\n[capabilities.'own.notes']\nupstream='tool'\n");
+            assert!(Own::parse(Path::new("caps"), text.as_bytes()).is_err());
+        }
     }
 
     #[test]
@@ -1399,7 +1566,7 @@ allow_prefixes = ["/x\ny"]
             ("not_allowed", "a definition contains a field that is not allowed"),
             ("address", "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private"),
             ("too_many", "at most 8 upstreams and 8 capabilities are allowed"),
-            ("kind", "upstreams must be http or github_app and capabilities http_route, http_api, git_fetch or git_push"),
+            ("kind", "upstreams must be http, github_app or unix and capabilities http_route, http_api, git_fetch, git_push or backend"),
             ("prefix", "capability names must start with own. and have a suffix"),
             ("key", "HTTP keys must be header values of 1 to 4096 bytes; GitHub App keys must be RSA PEMs of 1 to 8192 bytes"),
             ("no_key", "an authenticated upstream needs a key"),

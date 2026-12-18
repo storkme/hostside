@@ -1547,9 +1547,9 @@ part: <word>`, `own: <kind> <name>: <word>` and `own: <kind> (name):
 name the runner's copy of the menu's rule takes (at most 64 bytes of
 lower-case letters and digits, then `_` and `-` too, a `.` for a
 capability; the literal `(name)` where the name is off it) and `<word>`
-one of the gateway's thirteen: `address`, `bad_definition`, `key`, `kind`,
+one of the gateway's fourteen: `address`, `bad_definition`, `key`, `kind`,
 `no_key`, `no_upstream`, `not_a_part`, `not_allowed`, `per_day`, `prefix`,
-`too_many`, `untrusted`, `upstream`. The runner answers a create or a start
+`socket`, `too_many`, `untrusted`, `upstream`. The runner answers a create or a start
 that sent a part with `own_refused` (400), `{"code","message","where",
 "word"}`: the place as the gateway named it (`capability own.search.query`,
 `upstream search`, `key (name)`, `part`) and the word, nothing of the part
@@ -1558,7 +1558,7 @@ itself. The list is the gateway's: a test parses `hostside-gateway`'s
 
 **Malformed answers, and what is not passed on.** A reply that speaks of a
 part (`own: …`) and is in none of those forms (a place that is not a
-kind's, a word that is not one of the thirteen, a form that is not the
+kind's, a word that is not one of the fourteen, a form that is not the
 line's) is one fixed refusal, `the gateway refused the registration:
 refused`, and nothing of the reply goes on: not the place, not a last word
 that is merely plain (a definition's own text could be there), not any

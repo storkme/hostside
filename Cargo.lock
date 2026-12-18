@@ -529,6 +529,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",

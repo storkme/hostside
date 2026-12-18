@@ -497,6 +497,11 @@ run_inner() {
     # The gateway, its tool and its code host run as uids of their own: the gateway refuses
     # root, the runner checks the gateway's uid on register.sock, the tool admits the gateway's
     # alone, and the code host's repositories and the tokens it issues are nobody else's.
+    if [ -z "${HOSTSIDE_HOLD:-}" ]; then
+        install -d -o 0 -g 0 -m 0755 /run/hostside-own
+        install -d -o 930005 -g 930000 -m 2750 /run/hostside-own/ownclient /run/hostside-own/outside
+        install -d -o 930004 -g 930000 -m 2750 /run/hostside-own/mismatch
+    fi
     HOSTSIDE_CAP_UID=930000
     HOSTSIDE_TOOL_UID=930001
     HOSTSIDE_MOCK_UID=930002
@@ -1470,6 +1475,7 @@ EOF
 
 [own]
 allow_private = true
+sockets = "/run/hostside-own"
 EOF
     fi
     if [ -z "${HOSTSIDE_HOLD:-}" ]; then
@@ -1811,6 +1817,52 @@ SHEOF
     chmod 0755 /tmp/hostside-gateway-start.sh
     /tmp/hostside-gateway-start.sh
     wait_ready hostside-gateway "$(cat /tmp/hostside-gateway.pid)" 50 /run/hostside-gateway/front.sock /run/hostside-gateway/register.sock
+
+    # Before the runner claims registration, use one registration path for both
+    # checks. A claim precedes each set, as in the gateway's own tests.
+    python3 - "${HOSTSIDE_HOLD:-}" <<'PYOWN'
+import json
+import os
+import select
+import socket
+import sys
+
+held = bool(sys.argv[1])
+path = "/run/hostside-own/rootcheck"
+listener = None
+try:
+    if not held:
+        os.mkdir(path, 0o755)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(path + "/notes.sock")
+        listener.listen()
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect("/run/hostside-gateway/register.sock")
+        stream = conn.makefile("rwb")
+        messages = [
+            {"op": "claim", "instance": 1, "slots": []},
+            {"op": "set", "slot": 1, "uid": 123456, "generation": 1,
+             "principal": {"client": "dev" if held else "rootcheck", "sandbox": "socket-check", "session": "socket-check", "trusted": True},
+             "grants": {}, "own": {"upstreams": {"tool": {"kind": "unix", "socket": "notes.sock"}},
+                                      "capabilities": {"own.notes": {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/"]}}}},
+        ]
+        answers = []
+        for message in messages:
+            stream.write(json.dumps(message).encode() + b"\n")
+            stream.flush()
+            answers.append(json.loads(stream.readline()))
+        assert answers == [{"ok": True}, {"ok": False, "error": "own: upstream tool: socket"}], answers
+        if listener:
+            assert not select.select([listener], [], [], 0.2)[0], "root-owned tool received a connection"
+            print("root-owned client directory: set refused with socket; tool saw no bytes", flush=True)
+        else:
+            print("held stack: own socket refused with socket", flush=True)
+finally:
+    if listener:
+        listener.close()
+        os.unlink(path + "/notes.sock")
+        os.rmdir(path)
+PYOWN
 
     (echo $BASHPID > /sys/fs/cgroup/runner/cgroup.procs; exec env RUST_LOG=info /opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml) > /tmp/runner.log 2>&1 &
     RUNNER_PID=$!

@@ -78,8 +78,9 @@ impl fmt::Display for Error {
                         "per_day" => "per_day is not allowed on an own capability",
                         "not_allowed" => "a definition contains a field that is not allowed",
                         "address" => "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private",
+                        "socket" => "the operator has not set [own] sockets, or this client has no directory there",
                         "too_many" => "at most 8 upstreams and 8 capabilities are allowed",
-                        "kind" => "upstreams must be http or github_app and capabilities http_route, http_api, git_fetch or git_push",
+                        "kind" => "upstreams must be http, github_app or unix and capabilities http_route, http_api, git_fetch, git_push or backend",
                         "prefix" => "capability names must start with own. and have a suffix",
                         "key" => "HTTP keys must be header values of 1 to 4096 bytes; GitHub App keys must be RSA PEMs of 1 to 8192 bytes",
                         "no_key" => "an authenticated upstream needs a key",
@@ -331,6 +332,12 @@ pub mod fields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_socket_refusal_explains_the_operator_setting() {
+        let body = Bytes::from_static(br#"{"error":{"code":"broker_own_refused","message":"refused","where":"upstream tool","word":"socket"}}"#);
+        assert_eq!(refusal(409, body).to_string(), "broker_own_refused: refused (where: upstream tool, word: socket) [HTTP 409]\n  upstream tool: socket (the operator has not set [own] sockets, or this client has no directory there)");
+    }
 
     #[test]
     fn refusals_read_as_one_line() {

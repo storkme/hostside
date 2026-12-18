@@ -5009,6 +5009,45 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
         def log_message(self, fmt, *args):
             pass
 
+    # Each tool drops privileges before bind and records even empty connections.
+    socket_rows = []
+    socket_servers = []
+    def listen(path):
+        program = r'''
+import json, os, socket, sys
+os.setgroups([])
+os.setgid(930000)
+os.setuid(930005)
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sys.argv[1])
+os.chmod(sys.argv[1], 0o660)
+listener.listen()
+print("ready", flush=True)
+while True:
+    conn, _ = listener.accept()
+    with conn:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        print(json.dumps(data.hex()), flush=True)
+        if data:
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nown tool!")
+'''
+        proc = subprocess.Popen([sys.executable, "-c", program, path], stdout=subprocess.PIPE, text=True)
+        socket_servers.append(proc)
+        if proc.stdout.readline().strip() != "ready":
+            raise RuntimeError("own socket listener failed to start: " + path)
+        def collect():
+            for line in proc.stdout:
+                socket_rows.append((path, bytes.fromhex(json.loads(line))))
+        threading.Thread(target=collect, daemon=True).start()
+    listen("/run/hostside-own/ownclient/notes.sock")
+    listen("/run/hostside-own/outside/mismatch.sock")
+    os.rename("/run/hostside-own/outside/mismatch.sock", "/run/hostside-own/mismatch/notes.sock")
+    listen("/run/hostside-own/outside/link-target.sock")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -5089,11 +5128,55 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
         return row[0:2] == (method, "/phase15/items/hello") and recorder_key(row) == "Bearer " + key
     try:
         first_part = part(keys[0])
+        first_part["upstreams"]["tool"] = {"kind": "unix", "socket": "notes.sock"}
+        first_part["capabilities"]["own.notes"] = {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/phase15"]}
         first_part["capabilities"]["own.api"] = {"kind": "http_api", "upstream": "api", "methods": ["GET"], "allow_prefixes": ["/phase15/api"]}
         st, sb, name = create(sock, {"task": "own-proof", "vcpus": 1, "timeout_ms": 600000,
                                      "persistent": True, "own": first_part})
-        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["own.api", "own.echo"], f"HTTP {st}"):
+        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["own.api", "own.echo", "own.notes"], f"HTTP {st}"):
             return
+        st, out, err, last = capcall(name, "own.notes")
+        for _ in range(50):
+            if socket_rows:
+                break
+            time.sleep(0.1)
+        data = socket_rows[-1][1].lower() if socket_rows else b""
+        check("15 socket backend reaches the tool with sandbox identity", ok_command(st, last)
+              and "own tool!" in out and b"capability-name: own.notes" in data
+              and ("capability-sandbox: " + name).encode() in data
+              and b"capability-client: ownclient" in data and b"capability-caller: vm" in data)
+        # The replacement directory is owned by 930004; its tool runs as 930005.
+        os.rename("/run/hostside-own/ownclient", "/run/hostside-own/good")
+        os.rename("/run/hostside-own/mismatch", "/run/hostside-own/ownclient")
+        before = len(socket_rows)
+        try:
+            st, out, err, last = capcall(name, "own.notes")
+            for _ in range(50):
+                if len(socket_rows) > before:
+                    break
+                time.sleep(0.1)
+            log = open("/tmp/cap.log", encoding="utf-8").read()
+            check("15 socket peer mismatch is refused before any bytes", ok_command(st, last)
+                  and "upstream" in out and len(socket_rows) == before + 1
+                  and socket_rows[-1][1] == b"" and "own socket peer uid mismatch" in log
+                  and "directory_uid=930004" in log and "peer_uid=930005" in log
+                  and "own.notes" in log and name in log)
+        finally:
+            os.rename("/run/hostside-own/ownclient", "/run/hostside-own/mismatch")
+            os.rename("/run/hostside-own/good", "/run/hostside-own/ownclient")
+        # The target is a live listener of the directory owner's uid.
+        socket_path = "/run/hostside-own/ownclient/notes.sock"
+        os.rename(socket_path, socket_path + ".saved")
+        os.symlink("/run/hostside-own/outside/link-target.sock", socket_path)
+        before = len(socket_rows)
+        try:
+            st, out, err, last = capcall(name, "own.notes")
+            time.sleep(0.5)
+            check("15 socket symlink is refused before any bytes", ok_command(st, last)
+                  and "upstream" in out and len(socket_rows) == before)
+        finally:
+            os.unlink(socket_path)
+            os.rename(socket_path + ".saved", socket_path)
         st, out, err, last = guest(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
         try:
             page = json.loads(out)
@@ -5146,6 +5229,8 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
         # Each sandbox has a separate own set, even for one client and one upstream name.
         st, sb2, other = create(sock, {"task": "own-proof-other", "vcpus": 1, "timeout_ms": 600000, "own": part(keys[2], "own.other")})
         if check("15.4 second sandbox has own.other", st == 201 and other and sb2.get("own") == ["own.other"], f"HTTP {st}"):
+            st, out, err, last = capcall(other, "own.notes")
+            check("15 socket backend is private to its sandbox", ok_command(st, last) and "not_granted" in out)
             st, out, err, last = capcall(other, "own.echo")
             check("15.4 second sandbox cannot call own.echo", ok_command(st, last) and "not_granted" in out)
             st, out, err, last = capcall(other, "own.other", "POST")
@@ -5281,6 +5366,9 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
     finally:
         for client, name in names:
             safe_delete(client, name)
+        for listener in socket_servers:
+            listener.terminate()
+            listener.wait()
         server.shutdown()
         server.server_close()
         worker.join()

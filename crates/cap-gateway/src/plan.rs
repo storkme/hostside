@@ -77,6 +77,7 @@ const GIT_TYPE: Refusal = refusal("bad_request", StatusCode::UNSUPPORTED_MEDIA_T
 /// Where a call goes, and whose credential goes with it.
 pub enum Dest {
     Unix { socket: PathBuf, timeout: Duration },
+    OwnUnix { directory: PathBuf, gateway_uid: u32, socket: PathBuf, timeout: Duration, capability: String, sandbox: String },
     Http(Arc<HttpUp>),
     App {
         up: Arc<AppUp>,
@@ -648,6 +649,10 @@ pub async fn send(net: &Net, plan: &Plan, method: &Method, payload: Payload, can
     match &plan.dest {
         Dest::Unix { socket, timeout } => {
             let io = backend::connect_unix(socket, cancel).await?;
+            backend::exchange(io, *timeout, outgoing(plan.headers.clone(), "hostside-gateway".into())?, cancel).await
+        }
+        Dest::OwnUnix { directory, gateway_uid, socket, timeout, capability, sandbox } => {
+            let io = backend::connect_own_unix(directory, *gateway_uid, socket, capability, sandbox, cancel).await?;
             backend::exchange(io, *timeout, outgoing(plan.headers.clone(), "hostside-gateway".into())?, cancel).await
         }
         Dest::Http(up) => {

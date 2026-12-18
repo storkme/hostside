@@ -69,6 +69,9 @@ fn run(args: Vec<String>) -> i32 {
                 if cfg.own.allow_private {
                     eprintln!("hostside-gateway: WARNING: own.allow_private sets allow_private: every own upstream is reached without the address rule, and may be reached without TLS");
                 }
+                if let Some(dir) = &cfg.own.sockets {
+                    println!("own.sockets: {}", dir.display());
+                }
                 for name in cfg.pulls_without_head_key() {
                     eprintln!("hostside-gateway: WARNING: capabilities.{name} creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository");
                 }

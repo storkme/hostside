@@ -13,6 +13,8 @@
 //! No credential is attached: a tool holds its own.
 
 use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -252,6 +254,43 @@ pub async fn connect_unix(socket: &Path, cancel: &mut watch::Receiver<bool>) -> 
     }
 }
 
+/// Open a client's directory without following a link, and pin it while
+/// connecting. The descriptor path avoids following a replacement made
+/// between the directory check and connect. Nothing is sent before peer_cred.
+pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capability: &str, sandbox: &str, cancel: &mut watch::Receiver<bool>) -> Result<BoxIo, Refusal> {
+    let unavailable = || {
+        tracing::warn!(%capability, %sandbox, "own socket unavailable");
+        UPSTREAM_ERROR
+    };
+    let pinned = crate::own::open_client_dir(dir, gateway_uid).map_err(|_| unavailable())?;
+    let md = pinned.metadata().map_err(|_| unavailable())?;
+    let socket_fd = rustix::fs::openat(&pinned, socket, rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).map_err(|_| unavailable())?;
+    let stat = rustix::fs::fstat(&socket_fd).map_err(|_| unavailable())?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Socket { return Err(unavailable()); }
+    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", socket_fd.as_raw_fd()));
+    let stream = tokio::select! {
+        _ = cancelled(cancel) => return Err(REVOKED),
+        r = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)) => match r {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) => return Err(unavailable()),
+            Err(_) => {
+                tracing::warn!(%capability, %sandbox, "own socket connection timed out");
+                return Err(UPSTREAM_TIMEOUT);
+            }
+        },
+    };
+    let peer = stream.peer_cred().map_err(|_| unavailable())?;
+    if !same_uid(md.uid(), peer.uid()) {
+        tracing::warn!(%capability, %sandbox, directory_uid = md.uid(), peer_uid = peer.uid(), "own socket peer uid mismatch");
+        return Err(UPSTREAM_ERROR);
+    }
+    Ok(Box::new(stream))
+}
+
+fn same_uid(directory_uid: u32, peer_uid: u32) -> bool {
+    directory_uid == peer_uid
+}
+
 /// Sends one call on a connection made for it and waits for the response's
 /// head. One connection carries one exchange.
 pub async fn exchange(io: BoxIo, head_timeout: Duration, call: Outgoing, cancel: &mut watch::Receiver<bool>) -> Result<Forwarded, Refusal> {
@@ -303,6 +342,13 @@ pub async fn exchange(io: BoxIo, head_timeout: Duration, call: Outgoing, cancel:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_socket_requires_the_directory_owners_uid() {
+        assert!(same_uid(1000, 1000));
+        assert!(!same_uid(1000, 1001));
+        assert!(!same_uid(0, 1000));
+    }
 
     fn name(s: &str) -> HeaderName {
         HeaderName::from_bytes(s.as_bytes()).unwrap()

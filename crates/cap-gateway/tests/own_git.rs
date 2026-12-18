@@ -187,7 +187,7 @@ permissions = {{ contents = "read" }}
 "#, common::uid(), hub.authority(), hub.authority());
         let cfg = Config::parse(&config).unwrap();
         let net = Net::build(&cfg.upstreams).unwrap();
-        let own = Setting { addrs: Arc::clone(&net.own), allow_private: true, resolver: None };
+        let own = Setting { addrs: Arc::clone(&net.own), allow_private: true, sockets: None, resolver: None, ..Setting::default() };
         let store = Store::open(&cfg.db_path, 30).unwrap();
         let gw = Gateway::with_own(cfg.capabilities.clone(), cfg.upstreams.clone(), net, store, own);
         gw.table.claim(1, 1, &[]).unwrap();

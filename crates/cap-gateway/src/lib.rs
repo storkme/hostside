@@ -117,7 +117,7 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
     let store = store::Store::open(&cfg.db_path, cfg.audit.retention_days)?;
     // What the slots' own parts are judged and reached by (proposal 0013): the host's own
     // address list, shared with the menu's upstreams, and the operator's `allow_private`.
-    let own = own::Setting { addrs: Arc::clone(&net.own), allow_private: cfg.own.allow_private, resolver: None };
+    let own = own::Setting { addrs: Arc::clone(&net.own), allow_private: cfg.own.allow_private, sockets: cfg.own.sockets.clone(), resolver: None, gateway_uid: config::euid() };
     let gw = Gateway::with_own(cfg.capabilities.clone(), cfg.upstreams.clone(), net, store, own);
     let mut tasks = Vec::new();
 

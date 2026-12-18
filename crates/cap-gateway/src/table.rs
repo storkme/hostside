@@ -403,9 +403,20 @@ impl SlotTable {
         // What the slot holds of its own: the part it sent, as built, unless it is the same
         // part the slot held (then that one is kept, and its calls go on); a `set` without
         // the part keeps what the slot held; `null`, or a new holder, holds none.
+        let mut keys_only = false;
         let own = match part {
             Some(None) => None,
-            Some(Some(built)) => Some(kept.and_then(|b| b.own.as_ref()).filter(|k| k.same_part(&built)).cloned().unwrap_or(built)),
+            Some(Some(mut built)) => {
+                if let Some(old) = kept.and_then(|b| b.own.as_ref()) {
+                    if old.same_part(&built) {
+                        built = old.clone();
+                    } else if old.same_definitions(&built) {
+                        built.carry_calls_from(old);
+                        keys_only = true;
+                    }
+                }
+                Some(built)
+            },
             None => kept.and_then(|b| b.own.clone()),
         };
         let mut counters = BTreeMap::new();
@@ -413,7 +424,7 @@ impl SlotTable {
             end_all_but(&b.grants, &grants);
             // A part that went, or was replaced by another, ends its calls; one kept is not touched.
             if let Some(old) = &b.own {
-                if !own.as_ref().is_some_and(|n| Arc::ptr_eq(&n.set, &old.set)) {
+                if !keys_only && !own.as_ref().is_some_and(|n| Arc::ptr_eq(&n.set, &old.set)) {
                     old.set.end();
                 }
             }
@@ -1089,12 +1100,12 @@ mod tests {
         t.set(1, raw(trusted_slot(true, json!({"a.read": {}}))), &m).unwrap();
         assert!(Arc::ptr_eq(&first, &own_of(&t, 920000).unwrap()));
         assert!(!*cancel.borrow());
-        // An equal part keeps it too; another part replaces it, and ends the old one's calls.
+        // An equal part keeps it too; changing keys preserves calls.
         t.set(1, raw(own_slot(0, 920000, part("k1"))), &m).unwrap();
         assert!(Arc::ptr_eq(&first, &own_of(&t, 920000).unwrap()));
         t.set(1, raw(own_slot(0, 920000, part("k2"))), &m).unwrap();
         let second = own_of(&t, 920000).unwrap();
-        assert!(!Arc::ptr_eq(&first, &second) && *cancel.borrow());
+        assert!(!Arc::ptr_eq(&first, &second) && !*cancel.borrow());
         let cancel = second.lookup("own.search.query").unwrap().1.cancel.subscribe();
         // `null` removes it and ends its calls; the grants are kept as they were.
         t.set(1, raw(own_slot(0, 920000, Value::Null)), &m).unwrap();

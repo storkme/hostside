@@ -9,6 +9,7 @@
 //! first assertions are that it captured the broker's lines at all.
 
 mod common;
+use common::fake_runner::Own;
 use common::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -72,8 +73,8 @@ fn own() -> Value {
 
 /// What nothing of the broker's may hold: the key, the host and the path template. The names
 /// are the audit rows' alone.
-fn secrets() -> [String; 3] {
-    [key(), HOST.to_string(), PATH.to_string()]
+fn secrets() -> [String; 4] {
+    [key(), HOST.to_string(), PATH.to_string(), "OWN-RENEW-KEY-a1".to_string()]
 }
 
 fn holds(hay: &[u8], needle: &str) -> bool {
@@ -143,6 +144,8 @@ async fn the_part_reaches_the_runner_on_every_attempt_and_is_in_no_log_no_file_a
 
     // A create with the part, a resume with it, one without.
     let first = h.create(ME, json!({"own": part, "persistent": true})).await;
+    let renewed = h.call(ME, "PUT", &format!("/v1/sandboxes/{first}/own/keys"), Some(json!({"keys": {"search": "OWN-RENEW-KEY-a1"}}))).await;
+    assert_eq!(renewed.status, 204);
     h.stop(ME, &first).await;
     let r = h.call(ME, "POST", &format!("/v1/sandboxes/{first}/resume"), Some(json!({"own": part}))).await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -228,6 +231,94 @@ async fn the_part_reaches_the_runner_on_every_attempt_and_is_in_no_log_no_file_a
             assert!(!d.to_string().contains(&n), "a {kind} row holds {n:?}");
         }
     }
+}
+
+/// A refused renewal: the keys of it are in no log line, no file under the broker's directory,
+/// and no row. Each of the four refusals is checked as it happens: an unknown upstream and a bad
+/// key, which the gateway refuses through the runner; the oversize body, which the broker
+/// refuses before the runner is asked; and a runner that answers 5xx, answered `broker_upstream`
+/// with the guest left running.
+#[tokio::test]
+async fn a_refused_renewal_leaves_its_keys_in_no_log_no_file_and_no_row() {
+    let logs = Logs::default();
+    let w = logs.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || w.clone())
+        .finish();
+    let _on_this_thread = tracing::subscriber::set_default(sub);
+    let h = start_with(may).await;
+    let name = h.create(ME, json!({"own": own(), "persistent": true})).await;
+    let path = format!("/v1/sandboxes/{name}/own/keys");
+
+    // The keys of the refused renewals, none of which may survive anywhere the broker keeps.
+    let unknown = "OWN-RENEW-KEY-a1".to_string();
+    let bad_key = format!("OWN-RENEW-KEY-b2{}", "x".repeat(4096));
+    let oversize = format!("OWN-RENEW-KEY-c3{}", "y".repeat(65536));
+    let five02 = "OWN-RENEW-KEY-d4".to_string();
+    // The needles: a whole short key, and a window of a long one (a leak would hold it too).
+    let window = |s: &str| s[..64].to_string();
+
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "key unknown".into(), word: "no_upstream".into() };
+    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"unknown": unknown}}))).await;
+    assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()));
+    assert_eq!(r.json()["error"]["word"], "no_upstream");
+    assert!(!text_of(&r).contains(&unknown));
+    nothing_of_the_renewal(&h, &logs, &name, std::slice::from_ref(&unknown));
+
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "key search".into(), word: "key".into() };
+    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": bad_key}}))).await;
+    assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()));
+    assert_eq!(r.json()["error"]["word"], "key");
+    nothing_of_the_renewal(&h, &logs, &name, &[unknown.clone(), window(&bad_key)]);
+
+    // The oversize body: refused by the broker before anything is sent (the runner's 64 KiB).
+    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": oversize}}))).await;
+    assert_eq!((r.status, r.code()), (400, "broker_bad_request".into()));
+    assert_eq!(r.json()["error"]["message"], "this request is too big for the host's runner once its keys are written out");
+    nothing_of_the_renewal(&h, &logs, &name, &[unknown.clone(), window(&bad_key), window(&oversize)]);
+
+    // A runner that answers 5xx with the key in its message: the broker's answer and log say
+    // the broker's words alone, and the guest is left running (either set of keys is one the
+    // client sent).
+    h.fake.lock().unwrap().own = Own::Take;
+    h.fake.lock().unwrap().fail_next = Some((500, json!({"error": {"code": "internal", "message": five02}})));
+    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": five02}}))).await;
+    assert_eq!((r.status, r.code()), (502, "broker_upstream".into()));
+    assert_eq!(h.status_of(&name), "running");
+    nothing_of_the_renewal(&h, &logs, &name, &[unknown, window(&bad_key), window(&oversize), five02]);
+}
+
+/// After a refused renewal: the database's files, the sandbox row, every audit row, and every
+/// captured log line hold none of `needles`; the capture saw the broker's `own_keys` lines.
+fn nothing_of_the_renewal(h: &H, logs: &Logs, name: &str, needles: &[String]) {
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+    assert!(text.contains("own_keys"), "the capture saw the broker's renewal lines:\n{text}");
+    assert!(text.contains(name), "the capture saw the sandbox's lines:\n{text}");
+    for n in needles {
+        assert!(!holds(&logs.0.lock().unwrap(), n), "the log holds {n:?}");
+    }
+    let mut files = Vec::new();
+    files_under(&h.dir, &mut files);
+    assert!(files.iter().any(|(p, _)| p.file_name().unwrap().to_string_lossy() == "broker.db"), "the database's files were read");
+    for (path, bytes) in &files {
+        for n in needles {
+            assert!(!holds(bytes, n), "{} holds {n:?}", path.display());
+        }
+    }
+    let rows = h.db().prepare("SELECT details FROM audit").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    for d in &rows {
+        for n in needles {
+            assert!(!d.contains(n.as_str()), "an audit row holds {n:?}");
+        }
+    }
+    let own_col: Option<String> = h.db().query_row("SELECT own FROM sandboxes WHERE name = ?1", [name], |r| r.get(0)).unwrap();
+    assert_eq!(own_col.as_deref(), Some("[\"own.search\"]"), "the row keeps the capability names alone");
+}
+
+fn text_of(r: &Resp) -> String {
+    String::from_utf8_lossy(&r.body).into_owned()
 }
 
 /// The broker's fixed sentence in place of a failed runner call's message, for a call that

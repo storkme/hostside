@@ -15,7 +15,9 @@ An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (
   command = ["/usr/local/bin/my-token-helper", "search"]
   ```
 
-  The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. A helper's short-lived token is not refreshed in a running sandbox: stop and resume with `--own` to send a fresh one.
+  The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. Run `hostside renew BOX --own FILE` to resolve the sources again and send fresh keys to a running sandbox. Hostside does not refresh them automatically.
+
+Renewal replaces all of the sandbox's keys, so the file must provide every key its running upstreams need. Its definitions are not sent: the keys go to the hosts the sandbox was started with, even if the file now names different hosts. Check the sending table and the running sandbox's original definitions before renewing. The usual digest approval, `--trust DIGEST` and `--allow-open-key-file` apply. A stopped sandbox gets its own capabilities and keys from the next resume's `--own` instead.
 
 HTTP keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.
 

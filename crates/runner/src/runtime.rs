@@ -1757,6 +1757,29 @@ impl Runtime {
         Ok(guest.view())
     }
 
+    /// Replace the keys of a running guest's own part.
+    pub async fn set_own_keys(&self, id: &str, keys: serde_json::Value) -> Result<GuestView, ApiError> {
+        let guest = self.get(id)?;
+        let _turn = self.turn_of(&guest).await?;
+        let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
+        if !live.cap_enabled {
+            return Err(ApiError::no_own());
+        }
+        let reg = self.cap_registry.as_ref().ok_or_else(|| ApiError::internal("capability registry is not configured"))?;
+        let principal = live.principal.clone().ok_or_else(|| ApiError::internal("guest principal missing"))?;
+        let uid = live.slot.cap_uid.ok_or_else(|| ApiError::internal("cap_uid missing"))?;
+        let grants = live.grants.lock().unwrap().clone();
+        let keys = OwnPart::of_body(Some(keys)).expect("keys are an object").expect("keys are present");
+        reg.set_with_own(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(keys)).await.map_err(|e| {
+            if matches!(&e, SetError::Other(s) if s == "the guest has no own capabilities") {
+                ApiError::no_own()
+            } else {
+                Self::registration_failed(e, &grants, true)
+            }
+        })?;
+        Ok(guest.view())
+    }
+
     /// The agent's connection `open` relays: the CONNECT handshake done, the `ready` frame left
     /// for the broker. A running guest only.
     ///

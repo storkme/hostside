@@ -363,6 +363,18 @@ impl Kept {
     pub fn same_part(&self, other: &Kept) -> bool {
         self.raw == other.raw
     }
+
+    pub fn same_definitions(&self, other: &Kept) -> bool {
+        self.raw.get("upstreams") == other.raw.get("upstreams")
+            && self.raw.get("capabilities") == other.raw.get("capabilities")
+    }
+
+    pub fn carry_calls_from(&mut self, old: &Kept) {
+        let set = Arc::get_mut(&mut self.set).expect("new own set is unshared");
+        for (name, (_, held)) in &mut set.caps {
+            *held = Arc::clone(&old.set.caps[name].1);
+        }
+    }
 }
 
 impl fmt::Debug for Kept {

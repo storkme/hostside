@@ -1394,6 +1394,7 @@ async fn sandbox_op(
         (&Method::POST, ["extend"]) => "extend",
         (&Method::PUT, ["profile"]) => "profile",
         (&Method::PUT, ["grants"]) => "grants",
+        (&Method::PUT, ["own", "keys"]) => "own_keys",
         (&Method::PUT, ["protected"]) => "protected",
         (&Method::PUT, ["files"]) => "files_put",
         (&Method::GET, ["files"]) => "files_get",
@@ -1415,6 +1416,55 @@ async fn sandbox_op(
         return network(ctx, meta, name).await;
     }
     let app = &ctx.app;
+    if meta.op == "own_keys" {
+        let (mut body, n) = read_json(body, false).await?;
+        meta.bytes_in = n;
+        // Use the create's authorization and its exact refusal sentence.
+        let mut permission = Map::new();
+        permission.insert("own".into(), json!({}));
+        rules::take_own(app.client(&ctx.client), &mut permission)?;
+        if body.len() != 1 || !body.get("keys").and_then(Value::as_object).is_some_and(|m| m.values().all(Value::is_string)) {
+            return Err(BrokerError::bad("body must contain only keys as an object of strings"));
+        }
+        let keys = body.remove("keys").expect("keys checked");
+        let row = app.own(&ctx.client, name)?;
+        meta.sandbox = Some(row.name.clone());
+        app.touch(row.id);
+        let (_held, row) = locked(ctx, &row).await?;
+        let not_running = || BrokerError::new(StatusCode::CONFLICT, "broker_not_running", format!("{} is not running; a resume carries own capabilities", row.name));
+        session(&row).map_err(|_| not_running())?;
+        if row.runner.is_none() {
+            return Err(not_running());
+        }
+        let runner = app.runner_of(&row)?;
+        let result = meta.timings.timed("runner", runner.own_keys(row.vm_id.as_deref().unwrap_or(""), &keys)).await;
+        if let Err(e) = result {
+            if matches!(e, RunnerError::TooBig(_)) {
+                return Err(BrokerError::bad("this request is too big for the host's runner once its keys are written out"));
+            }
+            if let RunnerError::Refused { status, code, .. } = &e {
+                if *status >= 500 {
+                    return Err(BrokerError::runner_failed(*status, code, "a key renewal"));
+                }
+            }
+            if matches!(&e, RunnerError::Refused { code, .. } if code == "no_own") {
+                return Err(BrokerError::refused("this sandbox has no own capabilities to renew"));
+            }
+            if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict" || code == "not_found") {
+                return Err(not_running());
+            }
+            if let Some(refused) = runner::own_refusal(&e, &ctx.client, &row.name, &runner.name, "a key renewal") {
+                return Err(refused);
+            }
+            return Err(match e {
+                RunnerError::Refused { status, code, .. } => BrokerError::runner_failed(status, &code, "a key renewal"),
+                _ => BrokerError::upstream("the runner did not answer a key renewal"),
+            });
+        }
+        let names: Vec<_> = keys.as_object().expect("keys checked").keys().cloned().collect();
+        audit(ctx, meta, kind::OWN_KEYS, None, json!({"upstreams": names}));
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     if meta.op == "resume" {
         // Validate wait_ms with the request body before looking up or touching
         // the sandbox, and re-read that row for every later attempt.

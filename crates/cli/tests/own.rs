@@ -580,3 +580,94 @@ fn report_and_all_three_key_sources_do_not_print_secrets() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn renew_sends_only_keys_with_trust_and_keeps_them_out_of_output() {
+    let dir = std::env::temp_dir().join(format!("hostside-renew-integration-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let socket = dir.as_path().join("broker.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let caps = dir.as_path().join("caps.toml");
+    let helper = dir.join("helper");
+    let marker = dir.join("helper-ran");
+    fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\nprintf OWN-RENEW-KEY-z1\n", marker.display())).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(dir.join("config/hostside")).unwrap();
+    fs::write(dir.join("config/hostside/helpers.toml"), format!("[helpers.fresh]\ncommand=['{}']\n", helper.display())).unwrap();
+    let data = "[upstreams.z]\nbase='https://z.example.com'\nauth={kind='bearer',helper='fresh'}\n[upstreams.a]\nbase='https://a.example.com'\nauth={kind='bearer',env='OWN_RENEW_A'}\n[capabilities.'own.z']\nupstream='z'\nmethods=['GET']\n[capabilities.'own.a']\nupstream='a'\nmethods=['GET']\n";
+    fs::write(&caps, data).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(data));
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_hostside"))
+        .arg("--sock").arg(&socket).args(args)
+        .env("XDG_STATE_HOME", dir.as_path().join("state"))
+        .env("XDG_CONFIG_HOME", dir.as_path().join("config"))
+        .env("OWN_RENEW_A", "OWN-RENEW-KEY-a1")
+        .output().unwrap();
+    let capstr = caps.to_str().unwrap();
+    let help = run(&["renew", "--eli5"]);
+    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("Definitions are not sent"));
+    let absent = run(&["renew", "box"]);
+    assert_eq!(absent.status.code(), Some(2));
+    let unapproved = run(&["renew", "box", "--own", capstr]);
+    assert!(!unapproved.status.success());
+    assert!(String::from_utf8_lossy(&unapproved.stderr).contains(&digest));
+    let wrong = run(&["renew", "box", "--own", capstr, "--trust", "sha256:wrong"]);
+    assert!(!wrong.status.success());
+    assert!(!marker.exists());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for i in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut all = Vec::new();
+            let (head, len) = loop {
+                let mut b = [0; 4096];
+                let n = stream.read(&mut b).unwrap();
+                assert!(n > 0);
+                all.extend_from_slice(&b[..n]);
+                if let Some(pos) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&all[..pos]);
+                    let len = headers.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|s| s.parse::<usize>().ok())).unwrap();
+                    break (pos + 4, len);
+                }
+            };
+            while all.len() < head + len {
+                let mut b = [0; 4096];
+                let n = stream.read(&mut b).unwrap();
+                assert!(n > 0);
+                all.extend_from_slice(&b[..n]);
+            }
+            assert!(String::from_utf8_lossy(&all[..head]).starts_with("PUT /v1/sandboxes/box/own/keys "));
+            requests.push(serde_json::from_slice::<serde_json::Value>(&all[head..head + len]).unwrap());
+            if i < 2 {
+                write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            } else {
+                let body = r#"{"error":{"code":"broker_own_refused","message":"refused","where":"key a","word":"no_upstream"}}"#;
+                write!(stream, "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        }
+        requests
+    });
+    let first = run(&["renew", "box", "--own", capstr, "--trust", &digest]);
+    assert!(marker.exists());
+    let json = run(&["--json", "renew", "box", "--own", capstr]);
+    let refused = run(&["renew", "box", "--own", capstr]);
+    let requests = server.join().unwrap();
+    for body in requests {
+        assert_eq!(body, serde_json::json!({"keys": {"a": "OWN-RENEW-KEY-a1", "z": "OWN-RENEW-KEY-z1"}}));
+    }
+    assert!(first.status.success());
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "box keys renewed: a, z\n");
+    let sending = String::from_utf8_lossy(&first.stderr);
+    assert!(sending.starts_with("hostside: sending keys for a running sandbox; definitions are not sent."));
+    assert!(sending.contains("hosts the sandbox was started with") && sending.contains("https://a.example.com") && sending.contains("https://z.example.com"));
+    assert!(json.status.success() && json.stdout.is_empty());
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no_upstream"));
+    for output in [&unapproved, &wrong, &first, &json, &refused] {
+        for secret in ["OWN-RENEW-KEY-a1", "OWN-RENEW-KEY-z1"] {
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -113,7 +113,7 @@ line for a program: the version, the socket rule, the environment variables,
 the exit codes, the duration and size syntax, the root's own flag (`-V`)
 beside the global ones (`--sock`, `--json`, `-h`/`--help`, `--eli5`), and for every command its description, its
 positionals (name, required, repeated, whether it takes everything after it,
-its possible values, its default) and its flags (long, short, value name,
+its possible values, its default) and its flags (long, short, value name, required,
 `optional_value`, repeated, possible values, conflicts, requires, default), the groups that are
 a rule (`grants`: one of its three ways), what stdout carries without
 `--json` and with it, and its exit codes. A conflict is listed on both of its
@@ -148,6 +148,8 @@ and one line, for scripts.
 ## Project capabilities
 
 `new` and `resume` accept `--own FILE` to send a project capabilities file; `--trust DIGEST` approves its exact SHA-256 digest, and `--allow-open-key-file` relaxes only the group-or-others permission refusal for that command. A key file that is not a regular file or is not the caller's is still refused. `up` automatically reads `.hostside/capabilities.toml` at the checkout root before building, and accepts the same `--trust` and `--allow-open-key-file` options when the file exists. `show` prints an `own` line with the running session’s capability names when present; `--json` retains the broker object. See [project capabilities](capabilities-file.md) for approval, key sources and examples.
+
+`hostside renew BOX --own FILE [--trust DIGEST] [--allow-open-key-file]` reads and approves the file by the same digest rule, runs its key sources again, and replaces the keys of a running sandbox. It prints the sending table on stderr, warning that definitions are not sent and keys go to the hosts the sandbox was started with. Supply every key the running sandbox needs. Success prints `BOX keys renewed: upstreams` with names sorted; `--json` prints nothing for the empty 204 response. A refused renewal leaves the old keys in place. There is no automatic refresh.
 
 ## Commands
 

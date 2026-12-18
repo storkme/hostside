@@ -171,7 +171,7 @@ line for a program: the version, the socket rule, the environment variables,
 the exit codes, the duration and size syntax, the root's own flag (<code>-V</code>)
 beside the global ones (<code>--sock</code>, <code>--json</code>, <code>-h</code>/<code>--help</code>, <code>--eli5</code>), and for every command its description, its
 positionals (name, required, repeated, whether it takes everything after it,
-its possible values, its default) and its flags (long, short, value name,
+its possible values, its default) and its flags (long, short, value name, required,
 <code>optional_value</code>, repeated, possible values, conflicts, requires, default), the groups that are
 a rule (<code>grants</code>: one of its three ways), what stdout carries without
 <code>--json</code> and with it, and its exit codes. A conflict is listed on both of its
@@ -197,6 +197,7 @@ hostside's own error lines (<code>hostside: code: message ...</code>) are always
 and one line, for scripts.</p>
 <h2 id="project-capabilities">Project capabilities</h2>
 <p><code>new</code> and <code>resume</code> accept <code>--own FILE</code> to send a project capabilities file; <code>--trust DIGEST</code> approves its exact SHA-256 digest, and <code>--allow-open-key-file</code> relaxes only the group-or-others permission refusal for that command. A key file that is not a regular file or is not the caller's is still refused. <code>up</code> automatically reads <code>.hostside/capabilities.toml</code> at the checkout root before building, and accepts the same <code>--trust</code> and <code>--allow-open-key-file</code> options when the file exists. <code>show</code> prints an <code>own</code> line with the running session’s capability names when present; <code>--json</code> retains the broker object. See <a href="capabilities-file.html">project capabilities</a> for approval, key sources and examples.</p>
+<p><code>hostside renew BOX --own FILE [--trust DIGEST] [--allow-open-key-file]</code> reads and approves the file by the same digest rule, runs its key sources again, and replaces the keys of a running sandbox. It prints the sending table on stderr, warning that definitions are not sent and keys go to the hosts the sandbox was started with. Supply every key the running sandbox needs. Success prints <code>BOX keys renewed: upstreams</code> with names sorted; <code>--json</code> prints nothing for the empty 204 response. A refused renewal leaves the old keys in place. There is no automatic refresh.</p>
 <h2 id="commands">Commands</h2>
 <p>A BOX is a sandbox's name: 1 to 128 of the letters, digits, <code>-</code> and <code>_</code> (the
 broker's rule). Any other is a usage error, exit 2, before anything is sent:

@@ -335,6 +335,31 @@ async fn own_git_calls_push_policy_and_token_isolation() {
     assert!(!metrics.contains("capability=\"own.fetch\""));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_only_swap_serves_no_token_minted_under_the_old_key() {
+    let rig = Rig::new().await;
+    let key_a = common::app_pem();
+    let key_b = second_key();
+    rig.set(0, 100, &key_a);
+    let own_fetch = "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack";
+    assert_eq!(rig.send(0, "GET", own_fetch, b"").await.status, 200);
+    let issued = rig.hub.issued();
+    assert_eq!(issued.len(), 1);
+    verify_jwt(&rig.hub.jwts()[0], &key_a, 100);
+    assert_eq!(rig.hub.calls()[0].header("authorization"), Some(issued[0].basic().as_str()));
+
+    // The definitions the same and the key alone changed: a keys-only swap. The new set has
+    // its own minter, so the next call is minted again under the new key, and no token
+    // minted under the old one is served.
+    rig.set(0, 100, &key_b);
+    assert_eq!(rig.send(0, "GET", own_fetch, b"").await.status, 200);
+    let issued = rig.hub.issued();
+    assert_eq!(issued.len(), 2, "the swapped set minted again: {issued:?}");
+    verify_jwt(&rig.hub.jwts()[1], &key_b, 100);
+    assert_ne!(issued[0].token, issued[1].token);
+    assert_eq!(rig.hub.calls()[1].header("authorization"), Some(issued[1].basic().as_str()));
+}
+
 #[test]
 fn own_routes_cannot_reach_the_shared_pull_memo() {
     let setting = Setting::default();

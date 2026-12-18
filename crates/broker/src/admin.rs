@@ -337,6 +337,7 @@ fn what_base(r: &AuditRow) -> String {
             }
         }
         kind::PROFILE => format!("{} -> {}", listed_net(d, "from_profiles", "from", "from_allow"), listed_net(d, "to_profiles", "to", "to_allow")),
+        kind::OWN_KEYS => format!("renewed keys for {}", names(&d["upstreams"])),
         kind::GRANTS => {
             let list = |v: &Value| {
                 let s = names(v);

@@ -843,6 +843,122 @@ async fn the_address_rule_holds_for_an_own_upstream_unless_the_operator_lifts_it
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewing_keys_keeps_inflight_calls_and_refusal_keeps_new_keys() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/a", KEY_A);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 1).await;
+    held["keys"]["engine"] = json!(KEY_B);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    let mut invalid = held.clone();
+    invalid["keys"]["unknown"] = json!(KEY_A);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(invalid)).await["ok"], false);
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(parse(&raw).status, 200);
+    rig.hub.knob(|k| k.stall = None);
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.status, 200);
+    let calls = rig.hub.calls();
+    assert_eq!(calls[0].header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
+    assert_eq!(calls[1].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_only_swap_keeps_the_minute_and_the_concurrency_honest() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/a", KEY_A);
+    held["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 1});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+
+    // A call in flight under the set holds the capability's one concurrency permit.
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 1).await;
+
+    // The keys alone change: the old-set call's permit still counts across the swap.
+    held["keys"]["engine"] = json!(KEY_B);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.refusal(), (429, "concurrency"));
+
+    // The call ends, and releases its permit once: the next call is admitted. The minute's
+    // count carried too (two admits this minute), so the one after that is refused.
+    rig.hub.knob(|k| k.stall = None);
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(parse(&raw).status, 200);
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.status, 200);
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 3)).await.refusal(), (429, "rate_limit"));
+    until("the ended calls free their places", || rig.gw.quotas.inflight() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_still_running_under_an_old_set_after_a_swap_is_ended_by_a_change_a_revoke_a_new_holder_and_a_lost_connection() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let part_a = part(&base, "/static/a", KEY_A);
+    let mut part_b = part_a.clone();
+    part_b["keys"]["engine"] = json!(KEY_B);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_a.clone())).await, json!({"ok": true}));
+
+    // A change of definitions, after a swap: the call that still runs under the old set ends.
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 1).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_b.clone())).await, json!({"ok": true}));
+    let cut = Instant::now();
+    let mut changed = part_b.clone();
+    changed["capabilities"]["own.search.query"]["description"] = json!("changed definition");
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(changed)).await, json!({"ok": true}));
+    assert!(ended(&mut waiting, cut).await);
+    assert!(rig.own_of(UID_A).is_some(), "the slot holds the changed set");
+
+    // A revoke after a swap ends it too, and leaves the slot without the part.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_a.clone())).await, json!({"ok": true}));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 1), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 2).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_b.clone())).await, json!({"ok": true}));
+    let cut = Instant::now();
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(json!(null))).await, json!({"ok": true}));
+    assert!(ended(&mut waiting, cut).await);
+    assert!(rig.own_of(UID_A).is_none());
+
+    // A holder change after a swap (the slot now holds another sandbox) ends it too, though the
+    // part it sends is the one the slot held.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_a.clone())).await, json!({"ok": true}));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 2), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 3).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_b.clone())).await, json!({"ok": true}));
+    let cut = Instant::now();
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-2", true, json!({}), Some(part_b.clone())).await, json!({"ok": true}));
+    assert!(ended(&mut waiting, cut).await);
+
+    // A lost registration connection after a swap ends the rest.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_a.clone())).await, json!({"ok": true}));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 4), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 4).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_b.clone())).await, json!({"ok": true}));
+    let cut = Instant::now();
+    drop(runner);
+    assert!(ended(&mut waiting, cut).await);
+    until("the connection's end is seen", || rig.own_of(UID_A).is_none()).await;
+    rig.hub.knob(|k| k.stall = None);
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 5)).await.refusal(), (403, "not_granted"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them() {
     let rig = Rig::new(true, None).await;
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
@@ -880,7 +996,7 @@ async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them()
     until("the call is with the API", || rig.hub.calls().len() == 3).await;
     let cut = Instant::now();
     let mut other = held.clone();
-    other["keys"]["engine"] = json!(KEY_B);
+    other["capabilities"]["own.search.query"]["description"] = json!("changed definition");
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(other)).await, json!({"ok": true}));
     assert!(ended(&mut waiting, cut).await);
     assert!(!Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));

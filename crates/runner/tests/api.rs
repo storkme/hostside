@@ -2052,6 +2052,20 @@ async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
     let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-fast/grants", Some(r#"{"grants":{}}"#), &[]);
     assert_eq!(status, 409);
 
+    // HS-197: a keys renewal of a guest with no own part is `no_own` (409), with capabilities on
+    // (no part was sent) or off, and sends nothing to the gateway; an id with no guest is the
+    // guest lookup's `not_found`, whose message is not the router's `no such call`.
+    let generation = st.lock().unwrap().slots[&1]["generation"].clone();
+    for id in ["v-cap", "v-fast"] {
+        let (status, _, body) = http(&sock, "PUT", &format!("/v1/vms/{id}/own/keys"), Some(r#"{"keys":{"search":"OWN-RENEW-KEY-a1"}}"#), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str()), (409, Some("no_own")), "{id}: {}", String::from_utf8_lossy(&body));
+        assert!(!String::from_utf8_lossy(&body).contains("OWN-RENEW-KEY-a1"), "{id}");
+    }
+    assert_eq!(st.lock().unwrap().slots[&1]["generation"], generation, "a refused renewal sends no set");
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-none/own/keys", Some(r#"{"keys":{}}"#), &[]);
+    assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
+    assert_eq!((json(&body)["error"]["code"].as_str(), json(&body)["error"]["message"].as_str()), (Some("not_found"), Some("no such guest")));
+
     // Capability service restart: the runner's reconnect claims slot 1 (generation 2, as the
     // grants change left it) and sets it again, the line it sends at a create.
     let _ = stop1.send(true);
@@ -2094,6 +2108,10 @@ async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
     let (status, _, body) = http(&sock, "POST", "/v1/vms/v-fast/stop", None, &[]);
     assert_eq!(status, 200);
     assert!(json(&body)["last_end"]["usage"].get("caps").is_none());
+
+    // HS-197: a stopped guest's renewal is `conflict`.
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-cap/own/keys", Some(r#"{"keys":{}}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str()), (409, Some("conflict")), "{}", String::from_utf8_lossy(&body));
 
     // Start v-cap again, then stop it and verify a separate CapRegistry drop wipes active slots on EOF.
     let start_cap = format!(

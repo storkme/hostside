@@ -61,6 +61,7 @@ const CODES: &[&str] = &[
     "no_capabilities",
     "grant_refused",
     "own_refused",
+    "no_own",
 ];
 /// What a `code` off [`CODES`] becomes for a call that carried a part: one fixed word of the
 /// broker's, which a client reads as `upstream_code` and the log as `code`.
@@ -612,6 +613,31 @@ impl Runner {
     pub async fn grants(&self, id: &str, grants: &Value) -> Result<Guest, RunnerError> {
         self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": grants})))
             .await
+    }
+
+    /// `PUT /v1/vms/{id}/own/keys`: a renewal of a running guest's own keys. Two 404s are told
+    /// apart by their fixed message before the runner's words are closed: the router's fallback
+    /// (`not_found`, "no such call") is a runner from before the route, answered as
+    /// [`RunnerError::BeforeOwn`], so the caller says what the host lacks, as a create's and a
+    /// resume's `own` is, and not that the sandbox stopped; a missing guest's
+    /// `not_found` keeps its code, and the caller answers it `broker_not_running`, as every
+    /// other `not_found` of a renewal is mapped.
+    pub async fn own_keys(&self, id: &str, keys: &Value) -> Result<Guest, RunnerError> {
+        let bytes = Bytes::from(json!({"keys": keys}).to_string());
+        if bytes.len() > BODY_MAX {
+            return Err(RunnerError::TooBig(bytes.len()));
+        }
+        let (status, _, answer) = self.call_bytes(Method::PUT, &format!("/v1/vms/{id}/own/keys"), Some(bytes)).await?;
+        Self::parse(status, &answer).map_err(|e| {
+            // The router fallback is distinct from the guest lookup's 404. Inspect the
+            // fixed message before closing the runner's words, and retain none of it.
+            if matches!(&e, RunnerError::Refused { status: 404, code, message, .. }
+                if code == "not_found" && message == "no such call") {
+                RunnerError::BeforeOwn
+            } else {
+                e.closed_for_own(&[])
+            }
+        })
     }
 
     /// `PUT /v1/vms/{id}/grants` as a revoke (proposal 0013, `H-63`): `"revoke": true` beside empty

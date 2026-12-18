@@ -957,6 +957,19 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Renew a running sandbox's own keys",
+        long_about = "Reads and approves a project capabilities file, resolves its key sources, and replaces the keys of a running sandbox. Definitions are not sent: the keys go to the hosts the sandbox was started with.\n\n\
+                      hostside renew sw-dev-1 --own .hostside/capabilities.toml",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a usage error."
+    )]
+    Renew {
+        #[arg(value_name = "BOX", help = "the running sandbox")]
+        name: String,
+        #[command(flatten)]
+        own: OwnArgs,
+    },
+
+    #[command(
         about = "Push the running session's expiry out",
         long_about = "Pushes the running session's expiry out by DURATION; with none given, \
                       by your client's extend cap, as `hostside status` shows it. Clamped to \
@@ -1819,6 +1832,7 @@ pub enum Cmd {
     Cp { from: Loc, to: Loc },
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
     Grants { name: String, sel: GrantSel },
+    Renew { name: String, own: OwnArgs },
     Extend { name: String, ms: Option<u64> },
     Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, own: OwnArgs },
     Protect { name: String },
@@ -2035,6 +2049,7 @@ pub fn command() -> Command {
     cmd = cmd.mut_subcommand("grants", |c| {
         c.group(selection).override_usage("hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants>")
     });
+    cmd = cmd.mut_subcommand("renew", |c| c.mut_arg("own", |a| a.required(true)));
     // `profile` needs a network: profiles, host names, or both (HS-158). A group, so that the usage
     // and the error name both.
     let network = ArgGroup::new("network").required(true).multiple(true).args(["profiles", "allow"]);
@@ -2160,6 +2175,7 @@ impl Commands {
                 .collect(),
             Commands::Profile { name, .. } => vec![box_of(&["profile"], name)],
             Commands::Grants { name, .. } => vec![box_of(&["grants"], name)],
+            Commands::Renew { name, .. } => vec![box_of(&["renew"], name)],
             Commands::Extend { name, .. } => vec![box_of(&["extend"], name)],
             Commands::Resume { name, .. } => vec![box_of(&["resume"], name)],
             Commands::Protect { name } => vec![box_of(&["protect"], name)],
@@ -2224,6 +2240,7 @@ impl Commands {
                 name,
                 sel: grants.select().expect("clap required one of the three"),
             },
+            Commands::Renew { name, own } => Cmd::Renew { name, own },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
             Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select(), own },
             Commands::Protect { name } => Cmd::Protect { name },
@@ -2317,7 +2334,7 @@ const NOTICES_COMMANDS: &[&str] = &["ack"];
 const ALIASES: &[&str] = &["start", "env"];
 
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
+    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "stop",
     "rm", "environment", "git", "forward", "shell", "schema", "completions", "help",
 ];
 

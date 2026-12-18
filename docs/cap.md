@@ -742,7 +742,11 @@ alone, in the `set refused` line every refused `set` makes (*Logs*).
 - **No `own` key**: the slot keeps its own set, as a `claim` keeps it.
 - **`own` the same JSON as what the slot holds**: the same set, kept;
   calls under it go on.
-- **`own` another**: the old set is ended (every call in flight under it is
+- **Only `keys` differ**, with identical `upstreams` and `capabilities`:
+  a new set is built with the new keys and a fresh token cache. Calls already
+  in flight finish with their old set; new calls use the new keys. The
+  capability's concurrency and per-minute limits continue across the swap.
+- **Definitions differ**: the old set is ended (every call in flight under it is
   cut, `revoked`) and the new one held. A `set` after a reconnect, or a
   change of grants, that sends the same part again disturbs nothing.
 - **`own: null`**: removed, and its calls end.

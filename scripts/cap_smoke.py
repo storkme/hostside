@@ -5272,6 +5272,24 @@ while True:
               and all(recorder_key(row) == bearer(keys[1]) for row in later),
               f"earlier={len(earlier)} later={len(later)}")
 
+        # The just-checked call used keys[1]. Renew while the same guest runs,
+        # then refuse an unknown upstream and prove the renewed key remains.
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", {"keys": {"api": keys[0]}})
+        before_renewed = len(requests)
+        st2, out, err, last, waited, _ = call_until_success(name, keys[0])
+        check("15.6 running renewal forwards the new key", st == 204 and ok_command(st2, last)
+              and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None
+              and len(requests) == before_renewed + 1 and saw(requests[-1], keys[0]), f"renew={st} waited={waited}s")
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", {"keys": {"api": keys[0], "unknown": keys[1]}})
+        e = answer_error(ans)
+        check("15.6 renewal rejects an unknown upstream", st == 422 and e.get("code") == "broker_own_refused"
+              and e.get("where") == "key unknown" and e.get("word") == "no_upstream", f"HTTP {st} code={e.get('code')} word={e.get('word')}")
+        before_refused = len(requests)
+        st, out, err, last, waited, _ = call_until_success(name, keys[0])
+        check("15.6 refused renewal leaves the new key in force", ok_command(st, last)
+              and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None
+              and len(requests) == before_refused + 1 and saw(requests[-1], keys[0]), f"waited={waited}s")
+
         def listing(client):
             st, doc = call(client, "GET", "/v1/sandboxes")
             return sorted(x["name"] for x in doc.get("sandboxes", [])) if st == 200 and isinstance(doc, dict) else None

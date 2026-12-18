@@ -205,6 +205,7 @@ pub struct Vm {
     pub cap_enabled: bool,
     pub principal: Option<Value>,
     pub grants: Option<Value>,
+    pub own: Option<Value>,
     pub next_caps: Value,
     /// The proxy's counts of the running guest so far, as `GET …/network` answers them live
     /// (`{}` until a test says the guest used its network: HS-140's sweep keeps a sandbox whose
@@ -289,6 +290,7 @@ impl Vm {
             cap_enabled: false,
             principal: None,
             grants: None,
+            own: None,
             next_caps: Value::Null,
             next_names: json!({}),
             next_counts_lost: false,
@@ -734,6 +736,7 @@ impl Fake {
         vm.cap_enabled = opts.cap_enabled;
         vm.principal = opts.principal;
         vm.grants = opts.grants;
+        vm.own = opts.own;
         vm.audit_connections = opts.audit_connections;
         Ok(())
     }
@@ -1469,6 +1472,18 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 );
             }
             vm.grants = Some(grants);
+            if jb.get("revoke") == Some(&json!(true)) { vm.own = None; }
+            ok(vm.obj(id))
+        }
+        ("PUT", ["v1", "vms", id, "own", "keys"]) => {
+            let mut g = f.lock().unwrap();
+            if let Own::Refused { r#where, word } = &g.own {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "own_refused", "where": r#where, "word": word}}))).into_response());
+            }
+            let Some(vm) = g.vms.get_mut(*id) else { return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest") };
+            if !vm.running() { return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running"); }
+            let Some(own) = vm.own.as_mut() else { return refuse(StatusCode::CONFLICT, "no_own", "the guest has no own capabilities") };
+            own["keys"] = jb["keys"].clone();
             ok(vm.obj(id))
         }
         ("POST", ["v1", "vms", id, "disk"]) => {

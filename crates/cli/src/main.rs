@@ -956,6 +956,19 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             grants_into(&mut body, &sel);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
+        Cmd::Renew { name, own } => {
+            let path = own.own.as_ref().expect("clap requires --own");
+            let mut prepared = own::Own::load_for_renew(path, own.trust.as_deref(), own.allow_open_key_file).map_err(Error::other)?;
+            let keys = prepared.0["keys"].take();
+            let names: Vec<String> = keys.as_object().expect("resolved keys are an object").keys()
+                .map(|n| hostside_client::display::escape_display(n)).collect();
+            let body = json!({"keys": keys});
+            c.json_before_send(Method::PUT, &sb(&name, "/own/keys"), &body, || prepared.remember().map_err(Error::other)).await?;
+            if !json_out {
+                out(&format!("{name} keys renewed: {}\n", names.join(", ")));
+            }
+            Ok(0)
+        }
         Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => {
             let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
             let mut prepared = add_own(&mut body, &own)?;

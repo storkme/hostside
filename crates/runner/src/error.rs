@@ -71,6 +71,9 @@ impl ApiError {
     pub fn conflict(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
+    pub fn no_own() -> ApiError {
+        Self::new(StatusCode::CONFLICT, "no_own", "the guest has no own capabilities")
+    }
     pub fn limit(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "limit", message)
     }

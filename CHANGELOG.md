@@ -25,6 +25,7 @@ No release has been tagged yet. The first will be 0.2.0.
 
 | date | change |
 |---|---|
+| 2026-12-18 | Trusted clients can replace a running sandbox's own keys with `PUT /v1/sandboxes/{name}/own/keys`. Definitions stay fixed, in-flight calls finish with their original keys, and the `own_keys` audit kind records upstream names alone. ([SPEC.md](SPEC.md)) |
 | 2026-12-18 | Trusted clients may send own Unix upstreams and backend capabilities; the gateway checks the socket peer against the client directory owner. ([docs/cap.md](docs/cap.md)) |
 | 2026-12-18 | The client accepts GitHub App private-key sources and own git capabilities in project capability files, and shows the token host and git scope for approval. ([project capabilities](docs/capabilities-file.md)) |
 | 2026-12-18 | The gateway accepts a trusted sandbox’s own GitHub App and `git_fetch` and `git_push` capabilities. App keys stay in memory, and each own set has a separate token cache. ([docs/cap.md](docs/cap.md)) |
@@ -116,6 +117,7 @@ No release has been tagged yet. The first will be 0.2.0.
 
 | date | change |
 |---|---|
+| 2026-12-18 | `hostside renew BOX --own FILE` resolves a project file's key sources again and renews a running sandbox's keys. The schema reports whether each flag is required. ([docs/cli.md](docs/cli.md), [project capabilities](docs/capabilities-file.md)) |
 | 2026-12-18 | `git-remote-cap` accepts `cap::own.<stem>/<owner>/<repo>` for the paired own fetch and push capabilities. ([docs/cap.md](docs/cap.md#git)) |
 | 2026-12-18 | `new` and `resume` accept `--own FILE`, `--trust DIGEST` and `--allow-open-key-file`; `up` reads `.hostside/capabilities.toml` before building and accepts the latter two options. `show` lists a running session’s own capabilities. ([project capabilities](docs/capabilities-file.md)) |
 | 2026-12-18 | `hostsided control ls --json` has `own` on a running sandbox whose session has own capabilities, the names as the sandbox object says them; `hostsided control revoke` ends its line with `; own capabilities removed: own.a,own.b` when the revoke took the session's own capabilities; and `hostsided audit` ends a revoke's `grants` row, and the `stop` row of its fallback, with `, own capabilities own.a,own.b removed`. ([SPEC.md](SPEC.md), *Control socket*, *The audit*) |

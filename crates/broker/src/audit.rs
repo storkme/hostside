@@ -21,6 +21,7 @@ pub mod kind {
     pub const FILES_GET: &str = "files_get";
     pub const PROFILE: &str = "profile";
     pub const GRANTS: &str = "grants";
+    pub const OWN_KEYS: &str = "own_keys";
     pub const CREATE: &str = "create";
     pub const STOP: &str = "stop";
     pub const RESUME: &str = "resume";
@@ -42,12 +43,13 @@ pub mod kind {
     /// row, when any were omitted.
     pub const CONNECTION_TOTAL: &str = "connection_total";
 
-    pub const ALL: [&str; 18] = [
+    pub const ALL: [&str; 19] = [
         COMMAND,
         FILES_PUT,
         FILES_GET,
         PROFILE,
         GRANTS,
+        OWN_KEYS,
         CREATE,
         STOP,
         RESUME,
@@ -76,6 +78,7 @@ pub fn of_op(op: &str) -> Option<&'static str> {
         "extend" => kind::EXTEND,
         "profile" => kind::PROFILE,
         "grants" => kind::GRANTS,
+        "own_keys" => kind::OWN_KEYS,
         "protected" => kind::PROTECT,
         "files_put" => kind::FILES_PUT,
         "files_get" => kind::FILES_GET,
@@ -727,6 +730,7 @@ mod tests {
         assert_eq!(of_op("files_get"), Some(kind::FILES_GET));
         assert_eq!(of_op("stream"), Some(kind::STREAM));
         assert_eq!(of_op("grants"), Some(kind::GRANTS));
+        assert_eq!(of_op("own_keys"), Some(kind::OWN_KEYS));
         assert_eq!(of_op("protected"), Some(kind::PROTECT));
         assert_eq!(of_op("environment_put"), Some(kind::ENVIRONMENT_PUT));
         assert_eq!(of_op("environment_delete"), Some(kind::ENVIRONMENT_DELETE));

@@ -776,6 +776,11 @@ impl Own {
             None,
         )
     }
+    pub fn load_for_renew(path: &Path, trust: Option<&str>, allow_open: bool) -> Result<Resolved, String> {
+        use std::io::IsTerminal;
+        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        Self::load_with_context(path, trust, allow_open, terminal, &mut std::io::stdin().lock(), None, true)
+    }
     fn load_with_reader(
         path: &Path,
         trust: Option<&str>,
@@ -783,6 +788,17 @@ impl Own {
         terminal: bool,
         reader: &mut impl std::io::BufRead,
         state: Option<&Path>,
+    ) -> Result<Resolved, String> {
+        Self::load_with_context(path, trust, allow_open, terminal, reader, state, false)
+    }
+    fn load_with_context(
+        path: &Path,
+        trust: Option<&str>,
+        allow_open: bool,
+        terminal: bool,
+        reader: &mut impl std::io::BufRead,
+        state: Option<&Path>,
+        renew: bool,
     ) -> Result<Resolved, String> {
         use sha2::{Digest, Sha256};
         let bytes = fs::read(path).map_err(|_| format!("cannot read {}", escaped_path(path)))?;
@@ -857,10 +873,12 @@ impl Own {
         }
         let mut resolved = own.resolve(allow_open, Duration::from_secs(30))?;
         resolved.1 = pending;
-        eprint!(
-            "hostside: sending this project's own capabilities:\n{}",
-            own.report(false)?
-        );
+        let heading = if renew {
+            "hostside: sending keys for a running sandbox; definitions are not sent. The keys go to the hosts the sandbox was started with:"
+        } else {
+            "hostside: sending this project's own capabilities:"
+        };
+        eprint!("{heading}\n{}", own.report(false)?);
         Ok(resolved)
     }
 }

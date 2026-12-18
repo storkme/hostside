@@ -140,6 +140,12 @@ pub struct GrantsBody {
     pub revoke: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnKeysBody {
+    pub keys: std::collections::BTreeMap<String, String>,
+}
+
 type R = Result<Response, ApiError>;
 type JR<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
 
@@ -371,6 +377,11 @@ async fn grants(State(rt): State<Shared>, Path(id): Path<String>, body: JR<Grant
     to_its_end(async move { ok(rt.set_grants(&id, b.grants, revoke).await?) }).await
 }
 
+async fn own_keys(State(rt): State<Shared>, Path(id): Path<String>, body: JR<OwnKeysBody>) -> R {
+    let Json(b) = body.map_err(|_| ApiError::bad_request("the body must contain keys as an object of strings"))?;
+    to_its_end(async move { ok(rt.set_own_keys(&id, serde_json::to_value(b.keys).expect("keys serialize")).await?) }).await
+}
+
 /// A query of `name=value` pairs, every name one of `known` and given once, every value a
 /// whole number: what the runner's two queries are (`keep_until_ms`, `tail_bytes`).
 fn numbers(query: Option<&str>, known: &[&str]) -> Result<Vec<(String, i64)>, ApiError> {
@@ -533,6 +544,7 @@ pub fn router(rt: Shared) -> Router {
         .route("/v1/vms/{id}/seal", post(seal))
         .route("/v1/vms/{id}/names", put(names))
         .route("/v1/vms/{id}/grants", put(grants))
+        .route("/v1/vms/{id}/own/keys", put(own_keys))
         .route("/v1/vms/{id}/open", post(open))
         .route("/v1/vms/{id}/console", get(console))
         .route("/v1/vms/{id}/network", get(network))

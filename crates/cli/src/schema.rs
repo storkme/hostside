@@ -199,6 +199,10 @@ const TABLE: &[(&str, Io)] = &[
         },
     ),
     (
+        "renew",
+        Io { human: "one line: `BOX keys renewed: UPSTREAMS`", json: "nothing (a 204 has no body)", ends: ORDINARY },
+    ),
+    (
         "notices",
         Io {
             human: "the broker's unacked notices for your client (with --box, only that sandbox's), oldest first, as a table (id, when, kind, sandbox, detail: the notice's action, then its other fields as key=value); nothing at all when there are none",
@@ -559,6 +563,7 @@ fn flag(sc: &Command, a: &Arg, path: &str) -> Value {
         // The name of the value an option takes; a flag takes none.
         "value": if a.get_action().takes_values() { a.get_value_names().and_then(|v| v.first()).map(|s| s.to_string()) } else { None },
         "takes_value": a.get_action().takes_values(),
+        "required": a.is_required_set(),
         "optional_value": a.get_action().takes_values() && a.get_num_args().is_some_and(|r| r.min_values() == 0),
         "repeated": matches!(a.get_action(), clap::ArgAction::Append),
         "possible_values": possible_values(a),

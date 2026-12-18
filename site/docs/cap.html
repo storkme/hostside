@@ -687,7 +687,11 @@ alone, in the <code>set refused</code> line every refused <code>set</code> makes
 <li><strong>No <code>own</code> key</strong>: the slot keeps its own set, as a <code>claim</code> keeps it.</li>
 <li><strong><code>own</code> the same JSON as what the slot holds</strong>: the same set, kept;
 calls under it go on.</li>
-<li><strong><code>own</code> another</strong>: the old set is ended (every call in flight under it is
+<li><strong>Only <code>keys</code> differ</strong>, with identical <code>upstreams</code> and <code>capabilities</code>:
+a new set is built with the new keys and a fresh token cache. Calls already
+in flight finish with their old set; new calls use the new keys. The
+capability's concurrency and per-minute limits continue across the swap.</li>
+<li><strong>Definitions differ</strong>: the old set is ended (every call in flight under it is
 cut, <code>revoked</code>) and the new one held. A <code>set</code> after a reconnect, or a
 change of grants, that sends the same part again disturbs nothing.</li>
 <li><strong><code>own: null</code></strong>: removed, and its calls end.</li>

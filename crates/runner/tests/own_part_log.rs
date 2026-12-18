@@ -152,15 +152,16 @@ async fn the_runner_logs_nothing_of_a_client_s_own_capabilities() {
     let answers = tokio::task::spawn_blocking(move || {
         let created = call(&sock2, "POST", "/v1/vms", &create);
         let changed = call(&sock2, "PUT", "/v1/vms/v-1/grants", r#"{"grants":{"git.push":{"scope":{"repo":"a/b"}}}}"#);
+        let renewed = call(&sock2, "PUT", "/v1/vms/v-1/own/keys", r#"{"keys":{"search":"OWN-RENEW-KEY-a1"}}"#);
         let stopped = call(&sock2, "POST", "/v1/vms/v-1/stop", "{}");
         let started = call(&sock2, "POST", "/v1/vms/v-1/start", &start);
         let stopped_again = call(&sock2, "POST", "/v1/vms/v-1/stop", "{}");
-        (created, changed, stopped, started, stopped_again)
+        (created, changed, stopped, started, stopped_again, renewed)
     })
     .await
     .unwrap();
     assert!(answers.0.starts_with("HTTP/1.1 201"), "{}", answers.0);
-    for a in [&answers.1, &answers.2, &answers.3, &answers.4] {
+    for a in [&answers.1, &answers.2, &answers.3, &answers.4, &answers.5] {
         assert!(a.starts_with("HTTP/1.1 200"), "{a}");
     }
     assert_eq!(rt.slots_free(), 2, "the guest is stopped, its slot given back");
@@ -169,13 +170,15 @@ async fn the_runner_logs_nothing_of_a_client_s_own_capabilities() {
 
     // The part did go where it is meant to: on the registration line of the create and of the
     // start, as it came; on no line of the grants change (the gateway keeps it).
-    assert_eq!(st.lock().unwrap().owns, vec![part.clone(), serde_json::Value::Null, part], "the create's, the change's (no key), the start's");
+    let mut renewed = part.clone();
+    renewed["keys"]["search"] = serde_json::json!("OWN-RENEW-KEY-a1");
+    assert_eq!(st.lock().unwrap().owns, vec![part.clone(), serde_json::Value::Null, renewed, part]);
 
     server.abort();
     standin.abort();
     let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(text.contains("v-1") && text.contains("ended"), "the guest's lines were captured: {text}");
-    for mark in ["OWNPART-KEY-log", "OWNPART-TOKEN-log", "ownpart.test", "log.ownpart", "\"keys\"", "\"upstreams\"", "own.search.query"] {
+    for mark in ["OWNPART-KEY-log", "OWN-RENEW-KEY-a1", "OWNPART-TOKEN-log", "ownpart.test", "log.ownpart", "\"keys\"", "\"upstreams\"", "own.search.query"] {
         assert!(!text.contains(mark), "the log holds {mark:?} (H-56):\n{text}");
     }
 }

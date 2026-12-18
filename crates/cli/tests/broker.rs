@@ -1125,7 +1125,7 @@ async fn help_schema_completions_and_quiet_ls() {
     let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(doc["name"], json!("hostside"));
     assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 4), "{doc}");
-    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "extend", "resume", "protect", "unprotect", "stop",
+    for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "stop",
               "rm", "environment", "forward", "shell", "schema", "completions", "help"] {
         let c = &doc["commands"][c];
         assert!(c["stdout"]["human"].is_string() && c["stdout"]["json"].is_string(), "{c}");
@@ -1145,6 +1145,7 @@ async fn help_schema_completions_and_quiet_ls() {
     }
     let new = &doc["commands"]["new"];
     let flag = |c: &Value, long: &str| c["flags"].as_array().unwrap().iter().find(|f| f["long"] == json!(long)).unwrap().clone();
+    assert_eq!(flag(&doc["commands"]["renew"], "own")["required"], json!(true));
     assert_eq!(flag(new, "rev")["requires"], json!(["git"]));
     assert_eq!(flag(new, "grant")["conflicts"], json!(["grant-set", "no-grants"]));
     assert_eq!(flag(new, "grant")["repeated"], json!(true));
@@ -1163,7 +1164,7 @@ async fn help_schema_completions_and_quiet_ls() {
     for (shell, first) in [("bash", "_hostside() {"), ("zsh", "#compdef hostside"), ("fish", "# Print an optspec"), ("elvish", "use builtin;"),
                            ("powershell", "using namespace System.Management.Automation")] {
         let o = hs(&sock, &["completions", shell]).await;
-        assert!(o.code == 0 && o.stdout.trim_start().starts_with(first) && o.stdout.contains("forward"), "{shell:?}: {o:?}");
+        assert!(o.code == 0 && o.stdout.trim_start().starts_with(first) && o.stdout.contains("forward") && o.stdout.contains("renew"), "{shell:?}: {o:?}");
     }
     let o = hs(&sock, &["completions", "tcsh"]).await;
     assert!(o.code == 2 && o.stderr.contains("possible values: bash, zsh, fish, elvish, powershell"), "{o:?}");

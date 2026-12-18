@@ -94,7 +94,7 @@
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
 <h1 id="project-capabilities">Project capabilities</h1>
 <p>A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put <code>.hostside/capabilities.toml</code> at the checkout root, alongside <code>.hostside/env/</code>. <code>hostside up</code> reads it before building; <code>hostside new --own FILE</code> and <code>hostside resume BOX --own FILE</code> read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.</p>
-<p>The <code>[upstreams.NAME]</code> and <code>[capabilities."own.NAME"]</code> tables use the HTTP upstream and HTTP route keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. Stage 1 supports HTTP routes only: no API or MCP shapes, git, socket tools or <code>per_day</code>. Upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities.</p>
+<p>The <code>[upstreams.NAME]</code> and <code>[capabilities."own.NAME"]</code> tables use the HTTP upstream, HTTP route and HTTP API keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes and APIs are supported; git, socket tools and <code>per_day</code> are not. Upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities.</p>
 <p>An upstream may omit <code>auth</code>, or specify <code>kind = "bearer"</code> or <code>kind = "header"</code> (the latter also needs <code>header</code>) and exactly one key source:</p>
 <ul>
 <li><p><code>env = "VARIABLE"</code> reads a nonempty environment variable.</p></li>
@@ -107,7 +107,7 @@
 </ul>
 <p>Keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.</p>
 <h2 id="approval-and-refusals">Approval and refusals</h2>
-<p>A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only <code>yes</code> approves. With no terminal it sends nothing and prints <code>--trust DIGEST</code> for scripts. <code>--trust</code> must match the current bytes. Approvals are remembered in <code>$XDG_STATE_HOME/hostside/trusted-capabilities</code>, or <code>~/.local/state/hostside/trusted-capabilities</code>; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.</p>
+<p>A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. In the table a path ending <code>*</code> means every path under that prefix by whole segments (<code>/v1*</code> is <code>/v1</code> and <code>/v1/…</code>, not <code>/v10</code>); <code>(any path)</code> means the whole API. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only <code>yes</code> approves. With no terminal it sends nothing and prints <code>--trust DIGEST</code> for scripts. <code>--trust</code> must match the current bytes. Approvals are remembered in <code>$XDG_STATE_HOME/hostside/trusted-capabilities</code>, or <code>~/.local/state/hostside/trusted-capabilities</code>; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.</p>
 <p>A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, name without <code>own.</code>, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset <code>HOME</code>, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from <code>--trust</code>, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. These failures stop <code>up</code> before its build or create.</p>
 <p>The following refusals have these remedies:</p>
 <ul>
@@ -146,12 +146,19 @@
 <span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
 <span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/v1/issues"</span>
 <span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."own.tracker.api"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_api"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"tracker"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
+<span class="hl-key">allow_prefixes</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/v1/issues"</span><span class="hl-punct">]</span>
 </code></pre>
 <p>On first use, <code>hostside up</code> prints the following to stderr (paths and digest depend on the file):</p>
 <pre tabindex="0"><code class="language-text">hostside: /project/.hostside/capabilities.toml asks for capabilities of this project's own:
 
-  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
-  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+  own.tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
 
 A sandbox made here can call those hosts through these routes, with the keys named. The keys are read
 from your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.
@@ -159,13 +166,34 @@ file: /project/.hostside/capabilities.toml
 digest: sha256:&lt;digest&gt;
 Send them? Only "yes" approves this file as it is now: yes
 hostside: sending this project's own capabilities:
-  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
-  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+  own.tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
 </code></pre>
 <p>The build and create follow. Inside the sandbox, call the route and inspect available grants:</p>
 <pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/call/own.search.query?q=example'</span>
 curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/_grants'</span>
 </code></pre>
+<h2 id="mcp-servers">MCP servers</h2>
+<p>MCP needs no separate capability kind. For a streamable HTTP server, add its
+upstream and a route such as:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[upstreams.mcp]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://mcp.example.com"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer"</span><span class="hl-punct">,</span> <span class="hl-key">env</span> <span class="hl-punct">=</span> <span class="hl-string">"MCP_KEY"</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."own.mcp"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"mcp"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"POST"</span><span class="hl-punct">,</span> <span class="hl-string">"GET"</span><span class="hl-punct">,</span> <span class="hl-string">"DELETE"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/mcp"</span>
+<span class="hl-key">allow_headers</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"content-type"</span><span class="hl-punct">,</span> <span class="hl-string">"accept"</span><span class="hl-punct">,</span> <span class="hl-string">"mcp-session-id"</span><span class="hl-punct">,</span> <span class="hl-string">"mcp-protocol-version"</span><span class="hl-punct">]</span>
+</code></pre>
+<p>Point the guest's MCP client at <code>http://localhost/call/own.mcp/mcp</code> over
+<code>$HOSTSIDE_CAP_SOCK</code>, or at <code>$HOSTSIDE_CAP_URL/call/own.mcp/mcp</code> (or use
+<code>hostside-gateway-relay --port &lt;port&gt;</code> and
+<code>http://127.0.0.1:&lt;port&gt;/call/own.mcp/mcp</code>). The server must use HTTPS at a
+public name unless the operator set <code>[own] allow_private</code>.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./recipes.html"><span>Previous</span><strong>← Recipes</strong></a>
         <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>
@@ -180,6 +208,7 @@ curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSID
 <ul>
 <li class="toc-2"><a href="#approval-and-refusals">Approval and refusals</a></li>
 <li class="toc-2"><a href="#example">Example</a></li>
+<li class="toc-2"><a href="#mcp-servers">MCP servers</a></li>
 </ul>
 </aside>
 </div>

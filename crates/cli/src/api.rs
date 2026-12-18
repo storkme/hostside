@@ -79,7 +79,7 @@ impl fmt::Display for Error {
                         "not_allowed" => "a definition contains a field that is not allowed",
                         "address" => "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private",
                         "too_many" => "at most 8 upstreams and 8 capabilities are allowed",
-                        "kind" => "upstreams must be http and capabilities http_route",
+                        "kind" => "upstreams must be http and capabilities http_route or http_api",
                         "prefix" => "capability names must start with own. and have a suffix",
                         "key" => "keys must be valid header values of 1 to 4096 bytes and belong to an authenticated upstream",
                         "no_key" => "an authenticated upstream needs a key",

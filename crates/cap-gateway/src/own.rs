@@ -1,5 +1,5 @@
 //! A trusted client's own capabilities (proposal 0013, stage 1: the gateway's
-//! part). `http` upstreams and `http_route` capabilities that come with a
+//! part). `http` upstreams and `http_route` or `http_api` capabilities that come with a
 //! sandbox's registration, as the `own` part of its `set` on `register.sock`
 //! (`crate::register`), each call made with a key of the client's own, and
 //! resolved in **that sandbox's slot alone** (`H-57`).
@@ -80,6 +80,7 @@ pub const WORDS: [&str; 13] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UP
 const UPSTREAM_KEYS: [&str; 4] = ["kind", "base", "auth", "timeout_secs"];
 const AUTH_KEYS: [&str; 2] = ["kind", "header"];
 const CAPABILITY_KEYS: [&str; 12] = ["kind", "description", "upstream", "methods", "path_template", "allow_headers", "allow_query_keys", "ceiling", "body_keys", "no_mentions", "body_values", "body_require"];
+const API_KEYS: [&str; 9] = ["kind", "description", "upstream", "methods", "allow_prefixes", "allow_query", "allow_query_keys", "allow_headers", "ceiling"];
 const CEILING_KEYS: [&str; 5] = ["per_minute", "concurrent", "body_max_bytes", "response_max_bytes", "max_secs"];
 
 /// Why a part was refused: `own: <where>: <word>`, as the runner's `set` is
@@ -468,7 +469,7 @@ fn judge_upstream(name: &str, def: &Value, setting: &Setting) -> Result<JudgedUp
     Ok(JudgedUpstream { target, timeout: Duration::from_secs(timeout_secs), auth, menu })
 }
 
-/// One own capability: an `http_route` under the `own.` prefix, by the menu's
+/// One own capability: an HTTP route or API under the `own.` prefix, by the menu's
 /// own check against the part's upstreams; its grant is its ceiling's, with
 /// no scope, and no day. Its definition is kept behind [`OwnCapability`].
 fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, ups: &BTreeMap<String, JudgedUpstream>) -> Result<(OwnCapability, Arc<Held>), Refused> {
@@ -481,11 +482,13 @@ fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, 
         return Err(no(PREFIX_WORD));
     }
     let Some(def) = def.as_object() else { return Err(no(NOT_A_PART)) };
-    if def.keys().any(|k| !CAPABILITY_KEYS.contains(&k.as_str())) {
+    let keys: &[&str] = match def.get("kind").and_then(Value::as_str) {
+        Some("http_route") => &CAPABILITY_KEYS,
+        Some("http_api") => &API_KEYS,
+        _ => return Err(no(KIND)),
+    };
+    if def.keys().any(|k| !keys.contains(&k.as_str())) {
         return Err(no(NOT_ALLOWED));
-    }
-    if def.get("kind").and_then(Value::as_str) != Some("http_route") {
-        return Err(no(KIND));
     }
     match def.get("ceiling") {
         None | Some(Value::Null) => {}
@@ -499,14 +502,18 @@ fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, 
             }
         }
     }
-    // The rest is the menu's reading of a route, and the menu's rules for one: a fault's
+    // The rest is the menu's reading of the capability, and the menu's rules for it: a fault's
     // message may quote the definition, so the word alone is taken, and the fault kept nowhere.
     let cap: Capability = serde_json::from_value(Value::Object(def.clone())).map_err(|_| no(BAD_DEFINITION))?;
     let faults = config::check_capability(menu, name, &cap);
     if let Some(word) = first_word(&faults) {
         return Err(Refused::of("capability", name, plain, word));
     }
-    let Capability::HttpRoute { allow_headers, path_template, upstream, .. } = &cap else { return Err(no(KIND)) };
+    let (allow_headers, upstream, names) = match &cap {
+        Capability::HttpRoute { allow_headers, path_template, upstream, .. } => (allow_headers, upstream, crate::route::Template::parse(path_template).map(|t| t.placeholders()).unwrap_or_default()),
+        Capability::HttpApi { allow_headers, upstream, .. } => (allow_headers, upstream, Vec::new()),
+        _ => return Err(no(KIND)),
+    };
     // The header its upstream's key goes in is not one a caller may send on.
     let credential = ups.get(upstream).and_then(|up| up.auth.as_ref()).and_then(OwnAuth::header);
     let mut faults = Vec::new();
@@ -515,7 +522,6 @@ fn judge_capability(name: &str, def: &Value, menu: &BTreeMap<String, Upstream>, 
         return Err(no(word));
     }
     // Its grant: the ceiling's, with no scope to hold and no unit of a day.
-    let names = crate::route::Template::parse(path_template).map(|t| t.placeholders()).unwrap_or_default();
     let mut grant = cap.ceiling().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
     grant.rules = scope::route_rules(&grant.scope, &names, false, None, None).map_err(|_| no(BAD_DEFINITION))?;
     Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))))
@@ -717,6 +723,20 @@ mod tests {
         let kept = Kept::new(part.clone(), set);
         let debug = format!("{kept:?} {:?}", kept.set);
         assert_eq!(debug, "Kept(..) OwnSet(..)");
+    }
+
+    #[test]
+    fn api_definition_is_not_in_debug_output() {
+        let (mut part, _) = recognisable();
+        part["capabilities"]["own.search.query"] = json!({"kind": "http_api", "upstream": "search", "description": SECRET_DESCR, "methods": ["GET"], "allow_prefixes": ["/private"], "allow_query_keys": ["q_secret"], "allow_headers": ["x-allow-me"]});
+        let set = judge(&part, &Setting::default()).unwrap();
+        let found = set.lookup("own.search.query").unwrap();
+        let all: Vec<_> = set.caps().collect();
+        let kept = Kept::new(part, Arc::clone(&set));
+        let debug = format!("{found:?} {found:#?} {:?} {:#?} {:?} {:#?} {set:?} {set:#?} {kept:?} {kept:#?} {:?} {:#?} {:?} {:#?} {all:?} {all:#?}", found.0, found.0, found.1, found.1, set.upstreams, set.upstreams, set.net, set.net);
+        for secret in [SECRET_HOST, SECRET_KEY, SECRET_HEADER, SECRET_DESCR, "/private", "q_secret", "x-allow-me", "base-prefix"] {
+            assert!(!debug.contains(secret), "debug output contains {secret}");
+        }
     }
 
     /// A definition with something recognisable in every place one can be: a scheme, a host, a

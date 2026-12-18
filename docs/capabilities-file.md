@@ -2,7 +2,7 @@
 
 A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put `.hostside/capabilities.toml` at the checkout root, alongside `.hostside/env/`. `hostside up` reads it before building; `hostside new --own FILE` and `hostside resume BOX --own FILE` read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.
 
-The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP upstream and HTTP route keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. Stage 1 supports HTTP routes only: no API or MCP shapes, git, socket tools or `per_day`. Upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
+The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP upstream, HTTP route and HTTP API keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes and APIs are supported; git, socket tools and `per_day` are not. Upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
 
 An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (the latter also needs `header`) and exactly one key source:
 
@@ -21,7 +21,7 @@ Keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline fr
 
 ## Approval and refusals
 
-A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only `yes` approves. With no terminal it sends nothing and prints `--trust DIGEST` for scripts. `--trust` must match the current bytes. Approvals are remembered in `$XDG_STATE_HOME/hostside/trusted-capabilities`, or `~/.local/state/hostside/trusted-capabilities`; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.
+A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. In the table a path ending `*` means every path under that prefix by whole segments (`/v1*` is `/v1` and `/v1/…`, not `/v10`); `(any path)` means the whole API. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only `yes` approves. With no terminal it sends nothing and prints `--trust DIGEST` for scripts. `--trust` must match the current bytes. Approvals are remembered in `$XDG_STATE_HOME/hostside/trusted-capabilities`, or `~/.local/state/hostside/trusted-capabilities`; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.
 
 A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, name without `own.`, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset `HOME`, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from `--trust`, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). These failures stop `up` before its build or create.
 
@@ -65,6 +65,12 @@ upstream = "tracker"
 methods = ["GET"]
 path_template = "/v1/issues"
 ceiling = { per_minute = 20, concurrent = 2 }
+
+[capabilities."own.tracker.api"]
+kind = "http_api"
+upstream = "tracker"
+methods = ["GET"]
+allow_prefixes = ["/v1/issues"]
 ```
 
 On first use, `hostside up` prints the following to stderr (paths and digest depend on the file):
@@ -72,8 +78,9 @@ On first use, `hostside up` prints the following to stderr (paths and digest dep
 ```text
 hostside: /project/.hostside/capabilities.toml asks for capabilities of this project's own:
 
-  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
-  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+  own.tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
 
 A sandbox made here can call those hosts through these routes, with the keys named. The keys are read
 from your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.
@@ -81,8 +88,9 @@ file: /project/.hostside/capabilities.toml
 digest: sha256:<digest>
 Send them? Only "yes" approves this file as it is now: yes
 hostside: sending this project's own capabilities:
-  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
-  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+  own.tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
+  own.tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
 ```
 
 The build and create follow. Inside the sandbox, call the route and inspect available grants:
@@ -91,3 +99,28 @@ The build and create follow. Inside the sandbox, call the route and inspect avai
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/call/own.search.query?q=example'
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/_grants'
 ```
+
+## MCP servers
+
+MCP needs no separate capability kind. For a streamable HTTP server, add its
+upstream and a route such as:
+
+```toml
+[upstreams.mcp]
+kind = "http"
+base = "https://mcp.example.com"
+auth = { kind = "bearer", env = "MCP_KEY" }
+
+[capabilities."own.mcp"]
+kind = "http_route"
+upstream = "mcp"
+methods = ["POST", "GET", "DELETE"]
+path_template = "/mcp"
+allow_headers = ["content-type", "accept", "mcp-session-id", "mcp-protocol-version"]
+```
+
+Point the guest's MCP client at `http://localhost/call/own.mcp/mcp` over
+`$HOSTSIDE_CAP_SOCK`, or at `$HOSTSIDE_CAP_URL/call/own.mcp/mcp` (or use
+`hostside-gateway-relay --port <port>` and
+`http://127.0.0.1:<port>/call/own.mcp/mcp`). The server must use HTTPS at a
+public name unless the operator set `[own] allow_private`.

@@ -569,7 +569,7 @@ fn report_and_all_three_key_sources_do_not_print_secrets() {
         cmd.output().unwrap()
     };
     let refused = run(false);
-    let expected = format!("hostside: {} asks for capabilities of this project's own:\n\n  own.a  GET  https://a.example.com  key: env OWN_TEST_REPORT_KEY\n  own.b  GET  https://b.example.com  key: file {}\n  own.c  GET  https://c.example.com  key: helper h ({})\n  own.d  GET  https://d.example.com  no key\n\nA sandbox made here can call those hosts through these routes, with the keys named. The keys are read\nfrom your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.\nfile: {}\ndigest: {digest}\nhostside: nothing was sent; approve this file with --trust {digest}\n", caps.display(), key.display(), helper.display(), fs::canonicalize(&caps).unwrap().display());
+    let expected = format!("hostside: {} asks for capabilities of this project's own:\n\n  own.a  GET    https://a.example.com  key: env OWN_TEST_REPORT_KEY\n  own.b  GET    https://b.example.com  key: file {}\n  own.c  GET    https://c.example.com  key: helper h ({})\n  own.d  GET    https://d.example.com  no key\n\nA sandbox made here can call those hosts through these routes, with the keys named. The keys are read\nfrom your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.\nfile: {}\ndigest: {digest}\nhostside: nothing was sent; approve this file with --trust {digest}\n", caps.display(), key.display(), helper.display(), fs::canonicalize(&caps).unwrap().display());
     assert_eq!(String::from_utf8_lossy(&refused.stderr), expected);
     let approved = run(true);
     for output in [&refused, &approved] {

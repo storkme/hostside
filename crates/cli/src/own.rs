@@ -523,6 +523,13 @@ impl Own {
                             .join(", ")
                     })
                     .unwrap_or_default();
+                let paths = if cap["kind"] == "http_api" {
+                    cap["allow_prefixes"].as_array().filter(|a| !a.is_empty() && a.iter().all(Value::is_string)).map(|a| {
+                        a.iter().filter_map(Value::as_str).map(|p| if p == "/" { "(any path)".to_string() } else { format!("{p}*") }).collect::<Vec<_>>().join(", ")
+                    }).unwrap_or_else(|| "(none given)".to_string())
+                } else {
+                    cap["path_template"].as_str().unwrap_or("").to_string()
+                };
                 let base = u["base"].as_str().unwrap_or("");
                 let source = match self.sources.get(upstream) {
                     Some(Source::Helper(name)) if show_commands => {
@@ -538,7 +545,7 @@ impl Own {
                     Some(s) => format!("key: {}", s.description()),
                     None => "no key".into(),
                 };
-                rows.push((name.clone(), methods, base.to_string(), source));
+                rows.push((name.clone(), methods, paths, base.to_string(), source));
             }
         }
         let width = |column: usize| {
@@ -546,16 +553,17 @@ impl Own {
                 .map(|r| match column {
                     0 => r.0.chars().count(),
                     1 => r.1.chars().count(),
-                    _ => r.2.chars().count(),
+                    2 => r.2.chars().count(),
+                    _ => r.3.chars().count(),
                 })
                 .max()
                 .unwrap_or(0)
         };
-        let (name_width, method_width, base_width) = (width(0) + 2, width(1) + 2, width(2) + 2);
+        let (name_width, method_width, path_width, base_width) = (width(0) + 2, width(1) + 2, width(2) + 2, width(3) + 2);
         let mut out = String::new();
-        for (name, methods, base, source) in rows {
+        for (name, methods, paths, base, source) in rows {
             out.push_str(&format!(
-                "  {name:<name_width$}{methods:<method_width$}{base:<base_width$}{source}\n"
+                "  {name:<name_width$}{methods:<method_width$}{paths:<path_width$}{base:<base_width$}{source}\n"
             ));
         }
         Ok(out)
@@ -1028,7 +1036,28 @@ mod tests {
     fn report_columns_fit_longest_values() {
         let input = b"[upstreams.a]\nbase='https://example.com/this/path/is/much/longer/than/thirty'\n[upstreams.b]\nbase='https://b'\n[capabilities.'own.long-name']\nupstream='a'\nmethods=['GET']\n[capabilities.'own.b']\nupstream='b'\nmethods=['POST','GET']\n";
         let own = Own::parse(Path::new("caps"), input).unwrap();
-        assert_eq!(own.report(false).unwrap(), "  own.b          POST, GET  https://b                                                 no key\n  own.long-name  GET        https://example.com/this/path/is/much/longer/than/thirty  no key\n");
+        assert_eq!(own.report(false).unwrap(), "  own.b          POST, GET    https://b                                                 no key\n  own.long-name  GET          https://example.com/this/path/is/much/longer/than/thirty  no key\n");
+    }
+
+    #[test]
+    fn reports_api_prefixes_and_keeps_definition() {
+        let input = b"[upstreams.a]\nbase='https://example.com'\n[capabilities.'own.api']\nkind='http_api'\nupstream='a'\nmethods=['GET']\nallow_prefixes=['/one','/two']\n[capabilities.'own.route']\nkind='http_route'\nupstream='a'\nmethods=['POST']\npath_template='/item/{id}'\n";
+        let own = Own::parse(Path::new("caps"), input).unwrap();
+        assert_eq!(own.definitions["capabilities"]["own.api"]["allow_prefixes"], serde_json::json!(["/one", "/two"]));
+        assert_eq!(own.report(false).unwrap(), "  own.api    GET   /one*, /two*  https://example.com  no key\n  own.route  POST  /item/{id}    https://example.com  no key\n");
+    }
+
+    #[test]
+    fn reports_root_and_missing_or_invalid_api_prefixes() {
+        let input = b"[upstreams.a]\nbase='https://example.com'\n[capabilities.'own.api']\nkind='http_api'\nupstream='a'\nmethods=['GET']\nallow_prefixes=['/']\n";
+        let mut own = Own::parse(Path::new("caps"), input).unwrap();
+        assert_eq!(own.report(false).unwrap(), "  own.api  GET  (any path)  https://example.com  no key\n");
+        own.definitions["capabilities"]["own.api"]["allow_prefixes"] = serde_json::json!(["/", "/v1"]);
+        assert_eq!(own.report(false).unwrap(), "  own.api  GET  (any path), /v1*  https://example.com  no key\n");
+        for invalid in [serde_json::Value::Null, serde_json::json!([]), serde_json::json!("/v1"), serde_json::json!(["/v1", 1])] {
+            own.definitions["capabilities"]["own.api"]["allow_prefixes"] = invalid;
+            assert_eq!(own.report(false).unwrap(), "  own.api  GET  (none given)  https://example.com  no key\n");
+        }
     }
 
     #[test]
@@ -1038,7 +1067,7 @@ mod tests {
             ("not_allowed", "a definition contains a field that is not allowed"),
             ("address", "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private"),
             ("too_many", "at most 8 upstreams and 8 capabilities are allowed"),
-            ("kind", "upstreams must be http and capabilities http_route"),
+            ("kind", "upstreams must be http and capabilities http_route or http_api"),
             ("prefix", "capability names must start with own. and have a suffix"),
             ("key", "keys must be valid header values of 1 to 4096 bytes and belong to an authenticated upstream"),
             ("no_key", "an authenticated upstream needs a key"),

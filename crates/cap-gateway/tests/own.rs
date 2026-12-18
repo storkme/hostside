@@ -681,7 +681,18 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     let authority = rig.hub.authority();
     let (key, header, prefix) = ("own-key-of-agent-a-sandbox-1-7f3e9c", "x-internal-key", "private-path");
     let base = format!("http://{authority}");
-    let held = header_part(&base, &format!("/static/{prefix}"), header, key);
+    let api_hub = Hub::start(None, None, &[]).await;
+    let api_base = format!("http://{}", api_hub.authority());
+    let api_key = "api-secret-key-92c5d7";
+    let api_description = "api-secret-description-92c5d7";
+    let api_prefix = "/static/api-private-92c5d7";
+    let api_header = "x-api-private-92c5d7";
+    let api_query = "api-query-92c5d7";
+    let api_path = format!("{api_prefix}/item");
+    let mut held = header_part(&base, &format!("/static/{prefix}"), header, key);
+    held["upstreams"]["api-private"] = json!({"kind":"http", "base":api_base, "auth":{"kind":"bearer"}});
+    held["keys"]["api-private"] = json!(api_key);
+    held["capabilities"]["own.api"] = json!({"kind":"http_api", "upstream":"api-private", "description":api_description, "methods":["GET"], "allow_prefixes":[api_prefix], "allow_headers":[api_header], "allow_query_keys":[api_query]});
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
     let mut refused = held.clone();
     refused["capabilities"]["own.search.query"]["allow_headers"] = json!([header]);
@@ -693,7 +704,19 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
         heard.push(rig.send(&rig.front_a, &own_call(&format!("/static/{prefix}"), i), &CALLERS_HEADERS).await);
         assert_eq!(heard.last().unwrap().status, 200);
     }
-    heard.push(rig.get(&rig.front_a, "/_grants").await);
+    let api_answer = rig.get(&rig.front_a, &format!("/call/own.api{api_path}")).await;
+    assert_eq!(api_answer.status, 200);
+    assert_eq!(api_hub.calls()[0].header("authorization"), Some(format!("Bearer {api_key}").as_str()));
+    let api_refusal = rig.get(&rig.front_a, "/call/own.api/outside").await;
+    assert_eq!(api_refusal.refusal(), (403, "scope"));
+    assert_eq!(api_hub.calls().len(), 1);
+    let grants = rig.get(&rig.front_a, "/_grants").await;
+    let api_grant = &grants.json()["capabilities"]["own.api"];
+    assert_eq!(api_grant["description"], api_description);
+    assert_eq!(api_grant["paths"], json!([api_prefix]));
+    assert_eq!(api_grant["headers"], json!([api_header]));
+    assert_eq!(api_grant["query"], json!([api_query]));
+    heard.push(grants);
     heard.push(rig.get(&rig.front_b, &own_call("/static/private-path", 0)).await);
     heard.push(rig.get(&rig.host, &own_call("/static/private-path", 0)).await);
     // A call the API refuses, and one it does not answer: the upstream's words are not the caller's either.
@@ -703,7 +726,7 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     rig.hub.knob(|k| k.redirect = None);
     assert_eq!(rig.hub.calls().len(), 4, "a redirect is not followed");
 
-    let secrets = [key.to_string(), header.to_string(), format!("{authority}/static"), authority.clone(), CALLERS_OWN.to_string()];
+    let secrets = [key.to_string(), header.to_string(), format!("{authority}/static"), authority.clone(), CALLERS_OWN.to_string(), api_key.to_string(), api_base.clone(), api_hub.authority()];
     let clean = |what: &str, text: &str| {
         for s in &secrets {
             assert!(!text.contains(s.as_str()), "{what} holds {}…", &s[..8.min(s.len())]);
@@ -714,9 +737,20 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
         assert!(r.header("x-internal-key").is_none() && r.header("authorization").is_none());
     }
     // The audit: a row per call, under the own name, with the target it asked for.
-    let rows = rig.audit(5).await;
+    let rows = rig.audit(7).await;
     let audit = format!("{rows:?}");
     clean("the audit", &audit);
+    // The called path is intentionally audited. No other definition fields are.
+    let api_secrets = [api_description, api_prefix, api_header, api_query];
+    let clean_api = |what: &str, text: &str| {
+        for secret in api_secrets { assert!(!text.contains(secret), "{what} holds {secret}"); }
+    };
+    clean_api("the audit apart from the called target", &audit.replace(&api_path, "<called-path>"));
+    assert!(rows.iter().any(|r| r.capability == "own.api" && r.target == api_path && r.outcome == "granted"));
+    clean("the API answer", &api_answer.text());
+    clean("the API refusal", &api_refusal.text());
+    clean_api("the API answer apart from its echoed target", &api_answer.text().replace(&api_path, "<called-path>"));
+    clean_api("the API refusal", &api_refusal.text());
     let own: Vec<&store::AuditRow> = rows.iter().filter(|r| r.capability == "own.search.query").collect();
     assert_eq!(own.len(), 4, "{rows:?}");
     assert!(own.iter().all(|r| r.caller == "vm" && r.client == "agent-a" && r.sandbox == "sw-a-1"), "{own:?}");
@@ -724,11 +758,13 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     // The metrics: every own name is one label, and the name is nowhere else.
     let metrics = rig.metrics();
     clean("the metrics", &metrics);
-    assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 4"), "three answers and the redirect: {metrics}");
+    clean_api("the metrics", &metrics);
+    assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 5"), "three route answers, the redirect, and the API answer: {metrics}");
     assert!(!metrics.contains("own.search.query"), "{metrics}");
     // The log: the gateway's lines say closed words and counts.
     let log = logged();
     clean("the log", &log);
+    clean_api("the log", &log);
     for line in log.lines().filter(|l| l.contains("hostside_gateway")) {
         for s in ["own.search.query", "://", "/call/", "/items/", "engine", "set refused own"] {
             assert!(!line.contains(s), "the log says {s:?}: {line}");
@@ -738,13 +774,19 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     // The database as it lies on the disk, WAL and all.
     for file in ["audit.db", "audit.db-wal", "audit.db-shm"] {
         let Ok(bytes) = std::fs::read(rig.dir.path().join(file)) else { continue };
-        clean(file, &String::from_utf8_lossy(&bytes));
+        let disk = String::from_utf8_lossy(&bytes);
+        clean(file, &disk);
+        clean_api(file, &disk.replace(&api_path, "<called-path>"));
     }
     // What the table holds prints nothing of it either, nor what the set hands out for a call.
     let own = rig.gw.table.held_by(UID_A).unwrap().own;
     assert_eq!(own.as_deref().and_then(|s| s.lookup("own.search.query")).map(|(c, _)| format!("{c:?} {c:#?}")), Some("OwnCapability(..) OwnCapability(..)".to_string()));
     let debug = format!("{own:?} {own:#?} {:?}", own.as_deref().and_then(|s| s.lookup("own.search.query")));
     clean("the table's Debug", &debug);
+    clean_api("the table's Debug", &debug);
+    let api_debug = format!("{:?}", own.as_deref().and_then(|s| s.lookup("own.api")));
+    clean("the API lookup Debug", &api_debug);
+    clean_api("the API lookup Debug", &api_debug);
     assert_eq!(format!("{own:?}"), "Some(OwnSet(..))");
     assert_eq!(format!("{own:#?}"), "Some(\n    OwnSet(..),\n)");
 }
@@ -1102,3 +1144,95 @@ register_sock = "{d}/register.sock"
     assert!(!Config::parse(&text("[own]\nallow_private = \"yes\"\n")).is_ok());
 }
 
+
+#[tokio::test]
+async fn own_api_and_route_use_their_own_upstreams() {
+    let rig = Rig::new(true, None).await;
+    let a = Hub::start(None, None, &[]).await;
+    let b = Hub::start(None, None, &[]).await;
+    let base_a = format!("http://{}", a.authority());
+    let base_b = format!("http://{}", b.authority());
+    let mut p = part(&base_a, "/static/a", KEY_A);
+    p["upstreams"]["other"] = json!({"kind":"http", "base":base_b, "auth":{"kind":"bearer"}});
+    p["keys"]["other"] = json!(KEY_B);
+    p["capabilities"]["own.api"] = json!({"kind":"http_api", "upstream":"other", "methods":["GET"], "allow_prefixes":["/static/api"], "allow_query_keys":["ok"], "allow_headers":["accept"]});
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    for (field, value, word) in [("ceiling", json!({"per_day":1}), "per_day"), ("unknown", json!(true), "not_allowed")] {
+        let mut bad = p.clone();
+        bad["capabilities"]["own.api"][field] = value;
+        assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(bad)).await["error"], format!("own: capability own.api: {word}"));
+    }
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await, json!({"ok":true}));
+    let holds = rig.get(&rig.front_a, "/_grants").await.json();
+    assert_eq!(holds["capabilities"]["own.api"]["paths"], json!(["/static/api"]));
+    for secret in [&base_a, &base_b, &KEY_A.to_string(), &KEY_B.to_string()] { assert!(!holds.to_string().contains(secret)); }
+    assert_eq!(rig.get(&rig.front_a, "/call/own.search.query/static/a/1").await.status, 200);
+    assert_eq!(rig.send(&rig.front_a, "/call/own.api/static/api/1?ok=yes", &[("x-unlisted", "no")]).await.status, 200);
+    assert_eq!(a.calls()[0].header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
+    assert_eq!(b.calls()[0].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
+    assert!(b.calls()[0].header("x-unlisted").is_none());
+    assert_eq!(rig.get(&rig.front_a, "/call/own.api/static/no").await.refusal(), (403, "scope"));
+    assert_eq!(rig.get(&rig.front_a, "/call/own.api/static/api/1?no=1").await.refusal(), (400, "bad_request"));
+    assert_eq!(call(&rig.front_a, &request("POST", "/call/own.api/static/api/1", &[], b"")).await.refusal(), (405, "bad_request"));
+    assert_eq!(b.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_over_an_own_route() {
+    let rig = Rig::new(true, None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, mut release_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let server = tokio::spawn(async move {
+        for i in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            loop {
+                let mut buf = [0; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..end]);
+                    let len = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                    if raw.len() >= end + 4 + len { break; }
+                }
+            }
+            seen_tx.send(String::from_utf8_lossy(&raw).to_ascii_lowercase()).unwrap();
+            match i {
+                0 => sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: session-1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap(),
+                1 => {
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\ndata: 1\n\n\r\n").await.unwrap();
+                    release_rx.recv().await.unwrap();
+                    sock.write_all(b"9\r\ndata: 2\n\n\r\n0\r\n\r\n").await.unwrap();
+                }
+                _ => sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap(),
+            }
+        }
+    });
+    let mut p = part(&format!("http://{addr}"), "/static/a", KEY_A);
+    p["capabilities"]["own.search.query"] = json!({"kind":"http_route", "upstream":"engine", "methods":["POST","GET","DELETE"], "path_template":"/mcp", "allow_headers":["content-type","accept","mcp-session-id","mcp-protocol-version"], "ceiling":{"per_minute":100}});
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await, json!({"ok":true}));
+    let init = call(&rig.front_a, &request("POST", "/call/own.search.query/mcp", &[("content-type", "application/json"), ("accept", "application/json")], br#"{"method":"initialize"}"#)).await;
+    assert_eq!(init.header("mcp-session-id"), Some("session-1"));
+    assert_eq!(init.json(), json!({}));
+    let init_seen = seen_rx.recv().await.unwrap();
+    assert!(init_seen.contains("content-type: application/json") && init_seen.contains("accept: application/json"));
+    let mut stream = UnixStream::connect(&rig.front_a).await.unwrap();
+    stream.write_all(&request("POST", "/call/own.search.query/mcp", &[("mcp-session-id", "session-1"), ("mcp-protocol-version", "2025-03-26"), ("accept", "text/event-stream")], b"{}")).await.unwrap();
+    let second = seen_rx.recv().await.unwrap();
+    for h in ["mcp-session-id: session-1", "mcp-protocol-version: 2025-03-26", "accept: text/event-stream", &format!("authorization: bearer {}", KEY_A.to_ascii_lowercase())] { assert!(second.contains(h), "{h}: {second}"); }
+    let mut first = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async { while !first.windows(7).any(|w| w == b"data: 1") { let mut buf = [0; 1024]; let n = stream.read(&mut buf).await.unwrap(); assert!(n > 0); first.extend_from_slice(&buf[..n]); } }).await.unwrap();
+    assert!(String::from_utf8_lossy(&first).to_ascii_lowercase().contains("content-type: text/event-stream"));
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut first)).await.expect("the MCP stream did not end").unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("data: 2"));
+    for method in ["GET", "DELETE"] {
+        assert_eq!(call(&rig.front_a, &request(method, "/call/own.search.query/mcp", &[], b"")).await.status, 200);
+        assert!(seen_rx.recv().await.unwrap().starts_with(&method.to_ascii_lowercase()));
+    }
+    server.await.unwrap();
+}

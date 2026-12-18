@@ -200,6 +200,7 @@ What it does not weaken: hostile code in a guest (`ADV-2`) cannot change a defin
 
 | Date | Change | Why |
 |---|---|---|
+| 2026-12-18 | Stage 2 begun: own `http_api` capabilities; the owner decided MCP needs no separate kind. | HTTP routes and APIs carry MCP headers. |
 | 2026-12-18 | Stage 1 built: registration, gateway, runner, broker, client and a proof phase. The owner added gateway `[own] allow_private` (2026-12-18), a `helper` key source (2026-12-18), and requires stages 2 and 3 to be planned again before they are built (2026-12-18). | Stage 1 implementation and owner decisions. |
 | 2026-12-17 | From a read of the stage 0 entry against the spike's report (GLM, foreman job `20261217-230601-p0013-accept-b490a2`, six findings, all held): the entry says what was searched for a key and what was only read; it lists what the spike left out for stage 1; three sentences that still spoke as before the spike or the acceptance are corrected. | A different model's check before the merge. |
 | 2026-12-17 | Accepted. No work is scheduled by that: each stage is the owner's word. | The owner, the same evening, after the spike and his questions about what it costs in simplicity and security. |

@@ -649,17 +649,12 @@ retries. Both fail closed, and both are visible in the runner's log.
 
 ## A trusted client's own capabilities
 
-*Proposal 0013, stage 1: the gateway's part, and the runner's. The design
-is the proposal's; this says what is built. The broker's checks and the CLI
-are later stages, so today the part reaches the gateway by a `set` a test
-writes (`tests/own.rs`) and by the runner when a caller of its API sends
-`own` ([runner.md](runner.md), *A client's own capabilities*), which no
-broker does yet.*
+*Proposal 0013, stages 1 and 2: own HTTP routes and APIs.*
 
 A **trusted** client (`"trusted": true` in the principal, above) may send,
 beside a sandbox's grants, capabilities **of its own**: HTTP APIs the client
 holds the keys of, each reached by the gateway with that key and by the
-menu's own rules for an `http` upstream and an `http_route`. They are the
+menu's own rules for an `http` upstream and an `http_route` or `http_api`. They are the
 client's, not the operator's: the operator names none in a table and
 judges none, and each is held for one sandbox's session alone. An
 own capability is not a grant (`NG-70`): no grant names one, no scope
@@ -682,14 +677,23 @@ ceiling is its definition's own.
 | | |
 |---|---|
 | `upstreams` | at most 8, each `{"kind":"http","base":…,"auth":…,"timeout_secs":…}`. `kind` is `http` and nothing else. `base` is the menu's: `https://host[:port][/prefix]`. `auth`, optional, is `{"kind":"bearer"}` or `{"kind":"header","header":"X-Custom-Token"}`, the header by the menu's rule for a credential's (a token of at most 64 letters, digits and `-`, and never one the gateway strips from a caller's request: `authorization` alone of those is taken). `timeout_secs` is 1 to 300, 60 when left out. **No other key**: `allow_private` and `ca_file` are the operator's alone (`H-60`), and a file of the host's (`bearer_file` and the rest) is not a source here: a key's source is the client (`NG-67`) |
-| `capabilities` | at most 8, each an `http_route` by the menu's rules (*`kind = "http_route"`*, above), with these differences. Its name **begins `own.`** and is `own.` never alone (`H-58`); the rest is the menu's rule for a name. Its `upstream` is one of **this part's** upstreams (`H-57`). `ceiling.per_day` is refused (`NG-71`); the other five keys are the `http_route`'s, and a key left out is its default, `per_minute = 5` among them. The header its upstream's `auth` names is not one of its `allow_headers`. A `github_*` key, `permissions` and `repos` are refused as on an `http` upstream of the menu's |
+| `capabilities` | at most 8, each an `http_route` or `http_api` by the menu's rules (*`kind = "http_route"`* and *`kind = "http_api"`*, above), with these differences. Its name **begins `own.`** and is `own.` never alone (`H-58`); the rest is the menu's rule for a name. Its `upstream` is one of **this part's** upstreams (`H-57`). `ceiling.per_day` is refused (`NG-71`); the other five keys are the kind's, and a key left out is its default, `per_minute = 5` among them. The header its upstream's `auth` names is not one of its `allow_headers`. A `github_*` key, `permissions` and `repos` are refused as on an `http` upstream of the menu's |
 | `keys` | a string for each upstream that has an `auth`, and for **no other**: 1 to 4096 bytes, and a value a header carries. A key for any other upstream refuses the part whole: `no_upstream` for one the part does not name, `key` for one that has no `auth` (no key is sent for it, so none belongs: it is not dropped and the part kept) |
+
+An own `http_api` takes exactly `kind`, `upstream`, `description`, `methods`,
+`allow_prefixes`, `allow_query`, `allow_query_keys`, `allow_headers`, and
+`ceiling`. At least one prefix is required; `/` allows every path. Prefixes
+are whole paths without a trailing slash, and match whole segments.
+
+MCP needs no separate kind: use a route or API with `content-type`, `accept`,
+`mcp-session-id`, and `mcp-protocol-version` in `allow_headers`. See the
+[MCP servers example](capabilities-file.md#mcp-servers).
 
 **Judged as the menu is.** Each upstream goes through the gateway's own
 check for an `http` upstream, by the one function the menu's own load goes
 through (`config::check_http_upstream`: the name, the base, the timeout,
 the credential's header), and each capability through its check for an
-`http_route` (`config::check_capability`, with `check_header_not_credential`:
+`http_route` or `http_api` (`config::check_capability`, with `check_header_not_credential`:
 the path form, the six methods, a template's placeholders, the body rules,
 a credential's header) (`crates/cap-gateway/src/own.rs`), so a rule the
 menu holds an own definition to holds it too, and a rule added to the menu's
@@ -714,7 +718,7 @@ never echoed as it came: where the name is off the rule, the literal
 | `not_a_part` | `own` is not an object; a key other than `upstreams`, `capabilities` and `keys`; one of the three that is not an object (`null` and absent are the same, none); a definition (an upstream's, an `auth`'s, a capability's, a `ceiling`'s) that is not an object |
 | `too_many` | more than 8 upstreams, or more than 8 capabilities |
 | `bad_definition` | a name off the menu's rule (an upstream's `^[a-z0-9][a-z0-9_-]{0,63}$`, a capability's `^[a-z0-9][a-z0-9._-]{0,63}$`); a `base` that does not parse; an `auth` of another shape; a `timeout_secs` out of 1 to 300; and anything the menu's own check refuses, in its words: a key missing, `methods` empty or not one of the six, a `path_template` that does not parse, a `description` over 512 bytes or with a control character, a ceiling's key out of its range, an `allow_headers` entry that is not a lowercase header a caller may send on, an `allow_query_keys` entry off its form, body rules on a method that carries no body |
-| `kind` | an upstream's `kind` is not `http`; a capability's `kind` is not `http_route` |
+| `kind` | an upstream's `kind` is not `http`; a capability's `kind` is neither `http_route` nor `http_api` |
 | `prefix` | a capability's name that does not begin `own.`, or is `own.` alone |
 | `not_allowed` | a key a definition does not take: `allow_private`, `ca_file`, a file of the host's in `auth`, the GitHub keys, `permissions`, `repos`; and the header its upstream's key goes in, written among a capability's `allow_headers` |
 | `address` | a `base` that is not `https` and a name, while `[own] allow_private` is off |
@@ -751,8 +755,10 @@ or no grant. Such a name is never looked up in the menu, and no other name
 is ever looked up in an own set. Another sandbox, of the same client or of another, holding the same
 name with another key reaches its own upstream: **one sandbox's own
 capabilities cannot be called from another** (`H-59`), as its grants
-cannot. The call is made as any `http_route`'s: the kind's rules for the
-method, the template, the query, the headers and the body; the gateway
+cannot. The call is made as the menu's capability of its kind: an
+`http_route` follows its method, template, query, header and body rules; an
+`http_api` follows its method, prefix, query and header rules, with no body
+rules. The gateway
 attaches **the client's key** in the `auth`'s header (`Authorization: Bearer
 …` or the header's own), and **a caller's `Authorization`, its own header
 of that name, and every header the gateway strips are never sent on**
@@ -776,9 +782,10 @@ reads or raises the daily store, so a name a client invents is no row
 there. Both counts start again when the gateway restarts, as the menu's do.
 
 **`GET /_grants`** lists an own capability beside the menu's, by the same
-words (`K-151`): its `kind`, `description`, `call`, `methods`, `path`,
-`headers`, `query`, the body rules it sets, `scope` (`{}`) and `limits`
-with no `per_day`; there is no `used_today`, since nothing is counted. The
+words (`K-151`): its `kind`, `description`, `call`, `methods`, `headers`,
+`query`, `scope` (`{}`) and `limits` with no `per_day`. An `http_route`
+shows `path` and the body rules it sets; an `http_api` shows `paths`. There
+is no `used_today`, since nothing is counted. The
 upstream's name, its base and its key are in nothing a caller reads.
 
 **The audit and the metrics.** A call to an own name is a row as any

@@ -1636,7 +1636,7 @@ name; the design is the proposal's, and <a href="cap.html">docs/cap.md</a>, <em>
 trusted client's own capabilities</em>, gives the part and the gateway's rules).</em>
 A <strong>trusted</strong> client may send capabilities <strong>of its own</strong> for one sandbox:
 HTTP APIs it holds the keys of, each an <code>http</code> upstream and an
-<code>http_route</code> capability reached through the gateway with that key. They are
+<code>http_route</code> or <code>http_api</code> capability reached through the gateway with that key. They are
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (<code>H-55</code>). An own
 capability is not a grant (<code>NG-70</code>). The field is <code>own</code>, on a create and on

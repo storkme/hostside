@@ -5041,9 +5041,11 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
     def saw(row, key, method="GET"):
         return row[0:2] == (method, "/phase15/items/hello") and recorder_key(row) == "Bearer " + key
     try:
+        first_part = part(keys[0])
+        first_part["capabilities"]["own.api"] = {"kind": "http_api", "upstream": "api", "methods": ["GET"], "allow_prefixes": ["/phase15/api"]}
         st, sb, name = create(sock, {"task": "own-proof", "vcpus": 1, "timeout_ms": 600000,
-                                     "persistent": True, "own": part(keys[0])})
-        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["own.echo"], f"HTTP {st}"):
+                                     "persistent": True, "own": first_part})
+        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["own.api", "own.echo"], f"HTTP {st}"):
             return
         st, out, err, last = guest(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
         try:
@@ -5054,6 +5056,20 @@ def smoke_own_capabilities_phase15(sock, plain_sock, control_sock, gateway_audit
         check("15.2 /_grants shows methods, template and limit without base or key",
               ok_command(st, last) and set(held.get("methods", [])) == {"GET", "POST"} and held.get("path") == template
               and held.get("limits", {}).get("per_minute") == 3 and base.removeprefix("http://") not in out and keys[0] not in out)
+        api = page.get("capabilities", {}).get("own.api", {})
+        check("15.2 /_grants shows the API prefixes without base or key",
+              api.get("kind") == "http_api" and api.get("paths") == ["/phase15/api"]
+              and base.removeprefix("http://") not in out and keys[0] not in out)
+        before_api = len(requests)
+        st, out, err, last = guest(name, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.api/phase15/api/item')
+        check("15.2 API call reaches the upstream with the first key", ok_command(st, last)
+              and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None
+              and len(requests) == before_api + 1 and requests[-1][:2] == ("GET", "/phase15/api/item")
+              and recorder_key(requests[-1]) == "Bearer " + keys[0])
+        before_api = len(requests)
+        st, out, err, last = guest(name, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.api/phase15/outside')
+        check("15.2 API rejects a path outside the prefix", ok_command(st, last)
+              and re.search(r"(?i)capability-refusal:\s*scope", out) is not None and len(requests) == before_api)
         st, out, err, last = capcall(name, "own.echo")
         check("15.2 first call reaches the upstream with the first bearer key and rendered path; answer contains no key",
               ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]) and "own recorder" in out and keys[0] not in out)

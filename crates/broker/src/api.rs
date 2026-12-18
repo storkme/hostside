@@ -548,6 +548,15 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     if r.protected {
         o["protected"] = json!(true);
     }
+    // The client's own capabilities the running session has (proposal 0013, stage 2): their
+    // names, sorted, while it runs and only when it has some (as `held` and `protected` are
+    // left out when they say nothing).
+    if status == "running" {
+        let own = r.own_names();
+        if !own.is_empty() {
+            o["own"] = json!(own);
+        }
+    }
     // The environment it was made from, and its build then (HS-88).
     if let Some(env) = &r.environment {
         o["environment"] = json!({"name": env, "build": r.environment_build});
@@ -761,6 +770,10 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     let (mut m, bytes) = read_json(body, true).await?;
     let wait_ms = parse_wait_ms(&m)?;
     m.remove("wait_ms");
+    // The client's own capabilities (proposal 0013), taken out of the body here, before it is
+    // echoed or logged by anything below, and held apart from the body every attempt re-reads
+    // (H-56): who may send it and its shape are judged here, once for the whole call.
+    let own_part = rules::take_own(ctx.app.client(&ctx.client), &mut m)?;
     meta.bytes_in = bytes;
     let payload = serde_json::to_vec(&Value::Object(m)).map_err(|_| BrokerError::internal())?;
     let arrived = tokio::time::Instant::now();
@@ -776,7 +789,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
             meta.queue_entry = Some(p.entry.clone());
         }
         let body = Body::from(payload.clone());
-        let result = create_attempt(ctx, meta, body, arrival, wait_ms.is_some()).await;
+        let result = create_attempt(ctx, meta, body, arrival, wait_ms.is_some(), own_part.as_ref()).await;
         meta.bytes_in = bytes;
         let Err(e) = result else {
             return result;
@@ -898,7 +911,11 @@ async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, ha
     }
 }
 
-async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, waiting: bool) -> Result<Response, BrokerError> {
+/// One attempt of a create. `own_part` is the client's own capabilities the call carried
+/// (proposal 0013), taken out of its body by [`rules::take_own`] before the first attempt and
+/// held in memory alone: carried to the runner here, and written nowhere but the audit row's
+/// list of names (H-56).
+async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, waiting: bool, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
     meta.sandbox = None;
     // `hostside_create_seconds`: from here to the guest running.
     let asked = Instant::now();
@@ -958,7 +975,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     }
     let runner = app.runner(&ctx.client);
 
-    let cap_enabled = a.has_caps();
+    // Capabilities are on when the client has grants, or when the call carries the client's
+    // own: the runner takes `own` only with `cap_enabled`.
+    let cap_enabled = a.has_caps() || own_part.is_some();
     // F-22: take the source sandbox's turn lock before reading its state so a
     // concurrent `PUT /grants`, `control revoke`, or `resume` cannot race.
     let src_held = match &plan.source_from {
@@ -1006,6 +1025,15 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                     narrow::widens(a, &src.grant_names(), &src.grant_scopes()?, &plan.grants, &plan.scopes),
                 )?
                 .1;
+                // H-63: a sandbox an operator revoked gains nothing new, and a copy of it is
+                // its client's way to the same network otherwise. A copy carries only what its
+                // own create sends, so a part sent here is refused, before a row is written: a
+                // widening's refusal, as any other way to add to a revoked sandbox is.
+                if src.revoked && own_part.is_some() {
+                    return Err(rules::own_after_revoke(
+                        "source.from is a sandbox an operator revoked: a copy of it may not carry the client's own capabilities",
+                    ));
+                }
                 (src.vm_id.clone(), src.tainted, src.revoked, src.disk_mb.unwrap_or(plan.disk_mb))
             }
             None => match &from_env {
@@ -1098,6 +1126,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         grants: cap_enabled.then(|| a.resolve_grants_json_with(&plan.grants, &plan.scopes, &plan.limits)),
         // HS-111: the client's setting, to a runner whose health said it keeps records.
         audit_connections: app.audits_connections(&ctx.client, &runner.name),
+        own: own_part.cloned(),
     };
     let made = meta
         .timings
@@ -1149,7 +1178,13 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             } else {
                 app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
             }
-            return Err(runner::map_create_err(e, &ctx.client, &name, &plan.grants, &runner.name));
+            return Err(match own_part {
+                // A call that carried the client's own: the gateway's refusal of it is the
+                // client's to know; every other answer is mapped as ever.
+                Some(_) => runner::own_refusal(&e, &ctx.client, &name, &runner.name, "a create")
+                    .unwrap_or_else(|| runner::map_create_err(e, &ctx.client, &name, &plan.grants, &runner.name)),
+                None => runner::map_create_err(e, &ctx.client, &name, &plan.grants, &runner.name),
+            });
         }
     };
     let t = now();
@@ -1161,6 +1196,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             params![sid, t, (plan.profile != Profile::DenyAll).then_some(t), started_ms,
                     guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id],
         )?;
+        // The session's own capability names (proposal 0013, stage 2) are kept once the boot that
+        // carried them succeeded, and never before: the names alone, sorted.
+        db.set_own(id, &own_part.map(|own| rules::own_names(own.get())).unwrap_or_default())?;
     }
     app.observe_create(&ctx.client, asked.elapsed().as_secs_f64());
     let row = app.row(id)?;
@@ -1305,6 +1343,13 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         if !plan.limits.is_empty() {
             o.insert("limits".into(), Value::Object(plan.limits.clone()));
         }
+        // The client's own capabilities the sandbox was made with: their names, sorted, and
+        // nothing else of the part (H-56). At most eight, of at most 68 bytes each, by the
+        // field's own check: no cap of its own.
+        let own = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
+        if !own.is_empty() {
+            o.insert("own".into(), json!(own));
+        }
     }
     if undone {
         details["undone"] = json!(true);
@@ -1377,10 +1422,13 @@ async fn sandbox_op(
         meta.bytes_in = n;
         let wait_ms = parse_wait_ms(&m)?;
         m.remove("wait_ms");
+        // The client's own capabilities (proposal 0013): taken out of the body here and judged
+        // once for the whole call, as a create's is; held in memory alone, per attempt (H-56).
+        let own_part = rules::take_own(app.client(&ctx.client), &mut m)?;
         let row = app.own(&ctx.client, name)?;
         meta.sandbox = Some(row.name.clone());
         app.touch(row.id);
-        return resume_wait(ctx, meta, row, m, wait_ms).await;
+        return resume_wait(ctx, meta, row, m, wait_ms, own_part.as_ref()).await;
     }
     let row = app.own(&ctx.client, name)?;
     meta.sandbox = Some(row.name.clone());
@@ -1620,6 +1668,8 @@ async fn sandbox_op(
                 let applied_maybe = match &e {
                     RunnerError::Refused { status, .. } => *status >= 500,
                     RunnerError::Unreachable(_) => true,
+                    // A names swap builds no body over the runner's limit, and carries no part.
+                    RunnerError::TooBig(_) | RunnerError::BeforeOwn => false,
                 };
                 if applied_maybe {
                     warn!(sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");
@@ -2801,6 +2851,7 @@ async fn resume_wait(
     initial: Row,
     mut m: Map<String, Value>,
     wait_ms: Option<u64>,
+    own_part: Option<&runner::OwnBody>,
 ) -> Result<Response, BrokerError> {
     let arrived = tokio::time::Instant::now();
     let arrived_wall = std::time::SystemTime::now();
@@ -2819,7 +2870,7 @@ async fn resume_wait(
         let result = {
             let (_held, fresh) = locked(ctx, &row).await?;
             row = fresh;
-            resume_attempt(ctx, meta, row.clone(), m.clone(), arrival, wait_ms.is_some(), &mut grew_disk).await
+            resume_attempt(ctx, meta, row.clone(), m.clone(), arrival, wait_ms.is_some(), &mut grew_disk, own_part).await
         };
         let Err(e) = result else { return result };
         let Some((cap, scope)) = e.cap else { return Err(e) };
@@ -2888,7 +2939,11 @@ async fn resume_wait(
     }
 }
 
-async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>, arrival: u64, waiting: bool, grew_disk: &mut Option<i64>) -> Result<Response, BrokerError> {
+/// One attempt of a resume ([`resume_wait`]). `own_part` is the client's own capabilities
+/// the call carried, for a resume that boots: taken out of its body before the first attempt
+/// and held in memory alone (H-56).
+#[allow(clippy::too_many_arguments)]
+async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>, arrival: u64, waiting: bool, grew_disk: &mut Option<i64>, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
     let app = &ctx.app;
     if row.held {
         return Err(BrokerError::held());
@@ -2912,6 +2967,23 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits")) {
         return Err(BrokerError::bad(
             "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, or limits",
+        ));
+    }
+    // The client's own capabilities (proposal 0013) go to a resume that boots, never to one of a
+    // sandbox already running: its guest was booted with what it has, and a registration is the
+    // boot's. Refused here, before anything is written.
+    if own_part.is_some() && row.status == "running" {
+        return Err(BrokerError::new(
+            StatusCode::CONFLICT,
+            "broker_not_running",
+            format!("{}: a resume of a running sandbox boots nothing, so its own capabilities are given when a resume boots it, from stopped", row.name),
+        ));
+    }
+    // H-63: a sandbox an operator revoked gains nothing new, at a resume no more than at a copy:
+    // a widening's refusal (`broker_widen`), as every other way to add to one is.
+    if own_part.is_some() && row.revoked {
+        return Err(rules::own_after_revoke(
+            "this sandbox was revoked by an operator: a resume may not give it the client's own capabilities",
         ));
     }
     // The session's length, judged as a create judges its `timeout_ms` (HS-169): the same type
@@ -3008,7 +3080,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                     slot.5 = false;
                 }
             }
-            return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await);
+            return Err(resume_refused(app, meta, &row, runner, &vm_id, e, None).await);
         }
         app.db().conn.execute(
             "UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2",
@@ -3023,7 +3095,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let (list, own, profile) = profiles::now(&app.cfg, &row.client, &row.profile, row.allow.as_deref()).booted();
     let (names, any_name) = profile.runner_names();
     let already_running = row.status == "running";
-    let cap_enabled = if already_running { row.cap_enabled } else { a.has_caps() };
+    // Capabilities are on when the sandbox was booted with them, or when the client has
+    // grants, or when the call carries the client's own: the runner takes `own` only with
+    // `cap_enabled`. (A resume with own of a running sandbox was refused above.)
+    let cap_enabled = if already_running { row.cap_enabled } else { a.has_caps() || own_part.is_some() };
     // A new session's lifetime runs from here, on the broker's clock.
     let started_ms = if already_running { row.started_ms } else { Some(now_ms()) };
     // HS-111: a boot's ask is the session's own; a resume of a running guest boots nothing.
@@ -3118,6 +3193,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes, &limits)),
             // The field goes only to a runner whose health said it keeps records.
             audit_connections: audit_asked && app.runner_audit(&runner.name),
+            // A resume that boots takes the client's own; the runner client writes the body
+            // once and measures it against the runner's limit before it is sent
+            // ([`runner::Runner::boot`]).
+            own: own_part.cloned(),
         };
         let booted = meta
             .timings
@@ -3135,7 +3214,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                         slot.5 = false;
                     }
                 }
-                return Err(resume_refused(app, meta, &row, runner, &vm_id, e).await);
+                return Err(resume_refused(app, meta, &row, runner, &vm_id, e, own_part).await);
             }
         }
     };
@@ -3143,6 +3222,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     // resuming can't hold a network open past the sweep's limit. It keeps the
     // warning too, which the sweep then judges against the limit in force.
     let same = already_running;
+    // The client's own capabilities this resume gives the session when it boots: their names,
+    // sorted, and nothing else of the part (H-56), as a create's row has them.
+    let own_caps = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
     let (since, warned) = match (profile == Profile::DenyAll, same) {
         (true, _) => (None, 0),
         (false, true) => (Some(row.net_since.unwrap_or(t)), row.net_warned),
@@ -3157,6 +3239,12 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked, new_timeout.map(|t| t as i64)],
         )?;
         db.set_grants_scoped(row.id, &active_grants, &scopes, &limits)?;
+        // A resume that booted keeps the own capability names it gave the session, or none when it
+        // gave none (nothing is restored: proposal 0013); a resume of a running sandbox booted
+        // nothing, and the session's names stand as they are.
+        if !already_running {
+            db.set_own(row.id, &own_caps)?;
+        }
         // The claim ends in the same guard that makes the row `running`: the cap never counts
         // this sandbox twice, so no waiter judges a place taken that is only being handed over.
         db.resuming.remove(&row.id);
@@ -3188,6 +3276,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     if widened {
         details["widened"] = json!(true);
     }
+    // The client's own capabilities this resume gave the sandbox: their names on the audit row.
+    if !own_caps.is_empty() {
+        details["own"] = json!(own_caps);
+    }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await
 }
@@ -3196,8 +3288,15 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
 /// environment's `PUT` sealed and never committed (K-97): the guest is asked for, under the
 /// resume's turn, and only a guest that says `sealed` makes the resume `broker_refused`. Any
 /// other end of that ask leaves the conflict's own mapping (`broker_internal`); a `not_found`
-/// of the ask marks nothing gone.
-async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, e: RunnerError) -> BrokerError {
+/// of the ask marks nothing gone. A start that carried the client's own capabilities
+/// (`own_part`) has the gateway's refusal of them as its own answer
+/// ([`runner::own_refusal`]), as a refused grant's is; every other answer is mapped as ever.
+async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, e: RunnerError, own_part: Option<&runner::OwnBody>) -> BrokerError {
+    if own_part.is_some() {
+        if let Some(e) = runner::own_refusal(&e, &row.client, &row.name, &runner.name, "a resume") {
+            return e;
+        }
+    }
     if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
         if let Ok(g) = meta.timings.timed("runner", runner.get(vm_id)).await {
             if g.sealed {
@@ -3614,6 +3713,9 @@ fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: tokio:
                     let why = match e {
                         crate::runner::RunnerError::Unreachable(why) => why,
                         crate::runner::RunnerError::Refused { code, .. } => code,
+                        // A console's body is a stream: neither is made for it.
+                        crate::runner::RunnerError::TooBig(bytes) => format!("a body of {bytes} bytes over the runner's limit"),
+                        crate::runner::RunnerError::BeforeOwn => "a runner from before a client's own capabilities".into(),
                     };
                     warn!(sandbox = %st.fin.sandbox, error = %why, "a console read broke off: its stream ends without its last line");
                     return Some((Err(std::io::Error::other("the runner's console broke off")), st));
@@ -4364,6 +4466,7 @@ mod tests {
             environment_build: None,
             audit_asked: false,
             allow: None,
+            own: None,
         }
     }
 

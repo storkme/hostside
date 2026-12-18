@@ -1,9 +1,9 @@
 //! The broker's refusals: `{"error": {"code": "broker_...", "message": "..."}}`,
 //! with `cap` and `scope` for `broker_quota`, `reason` for a few,
 //! `upstream_status` and `upstream_code` for `broker_upstream`, and `grant`
-//! and `word` for `broker_grant_refused`. The runner's and the agent's own
-//! errors never reach a client: they become the codes of the table in
-//! SPEC.md, *Refusals*.
+//! and `word` for `broker_grant_refused`, and `where` and `word` for
+//! `broker_own_refused`. The runner's and the agent's own errors never reach
+//! a client: they become the codes of the table in SPEC.md, *Refusals*.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -83,6 +83,52 @@ pub mod grant_word {
     }
 }
 
+/// The closed `word`s of `broker_own_refused`: the gateway's own words for
+/// an own part it refused (`own::WORDS`, crates/cap-gateway/src/own.rs), as
+/// the runner passes them on with the place (`OWN_WORDS`,
+/// crates/runner/src/cap.rs) and docs/cap.md lists them. The broker reads
+/// neither the gateway nor the runner at run time: a copy, pointed at its
+/// source, which a test of this crate reads (`rules`' tests, as the runner's
+/// own does). A word the runner gives that is not one of these is not passed
+/// on.
+pub mod own_word {
+    pub const ADDRESS: &str = "address";
+    pub const BAD_DEFINITION: &str = "bad_definition";
+    pub const KEY: &str = "key";
+    pub const KIND: &str = "kind";
+    pub const NO_KEY: &str = "no_key";
+    pub const NO_UPSTREAM: &str = "no_upstream";
+    pub const NOT_A_PART: &str = "not_a_part";
+    pub const NOT_ALLOWED: &str = "not_allowed";
+    pub const PER_DAY: &str = "per_day";
+    pub const PREFIX: &str = "prefix";
+    pub const TOO_MANY: &str = "too_many";
+    pub const UNTRUSTED: &str = "untrusted";
+    pub const UPSTREAM: &str = "upstream";
+
+    /// Every word, as docs/cap.md lists them.
+    pub const ALL: &[&str] = &[
+        ADDRESS,
+        BAD_DEFINITION,
+        KEY,
+        KIND,
+        NO_KEY,
+        NO_UPSTREAM,
+        NOT_A_PART,
+        NOT_ALLOWED,
+        PER_DAY,
+        PREFIX,
+        TOO_MANY,
+        UNTRUSTED,
+        UPSTREAM,
+    ];
+
+    /// The word itself when it is one of these: what a client may be told.
+    pub fn closed(word: &str) -> Option<&'static str> {
+        ALL.iter().copied().find(|w| *w == word)
+    }
+}
+
 /// A refusal. Its body is boxed, so a `Result<_, BrokerError>` is a pointer
 /// wide on its way up through every call; the fields read through it as
 /// they would on the body itself (`e.code`, `e.message`).
@@ -106,6 +152,8 @@ pub struct Refusal {
     pub clone: Option<(Option<i64>, String)>,
     /// `grant` and `word`, for `broker_grant_refused`.
     pub grant: Option<(String, &'static str)>,
+    /// `where` and `word`, for `broker_own_refused`.
+    pub own: Option<(String, &'static str)>,
 }
 
 impl std::ops::Deref for BrokerError {
@@ -143,6 +191,7 @@ pub const CODES: &[&str] = &[
     "broker_not_found",
     "broker_not_owner",
     "broker_not_running",
+    "broker_own_refused",
     "broker_protected",
     "broker_quota",
     "broker_refused",
@@ -166,6 +215,7 @@ impl BrokerError {
             reason: None,
             clone: None,
             grant: None,
+            own: None,
         }))
     }
     /// An operator's stop holds the sandbox: the client may neither resume nor
@@ -324,6 +374,21 @@ impl BrokerError {
         e.upstream = Some((Some(status), code));
         e
     }
+    /// This host's runner refused a call that carried a client's own capabilities at the
+    /// field itself: it is from before them (proposal 0013), and nothing was booted. The
+    /// runner's status and code travel, as `broker_upstream`'s do; the sentence is the
+    /// broker's own, and says what the host lacks.
+    pub fn runner_old(what: &str) -> Self {
+        let mut e = Self::new(
+            StatusCode::BAD_GATEWAY,
+            "broker_upstream",
+            format!(
+                "this host's runner is from before a client's own capabilities: it refused {what} at the body's own field. An operator's fix: the runner's version"
+            ),
+        );
+        e.upstream = Some((Some(400), Some("bad_request".into())));
+        e
+    }
     pub fn disk_full(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INSUFFICIENT_STORAGE, "broker_disk_full", msg)
     }
@@ -335,6 +400,18 @@ impl BrokerError {
         let msg = format!("the grant {grant:?} was refused: {word} ({gloss})");
         let mut e = Self::new(StatusCode::CONFLICT, "broker_grant_refused", msg);
         e.grant = Some((grant.to_string(), word));
+        e
+    }
+    /// The gateway refused the sandbox's own capabilities (proposal 0013;
+    /// SPEC.md, *A client's own capabilities*): `where` is where the gateway
+    /// says it was refused (`part`, `upstream <name>`, `capability <name>`,
+    /// `key <name>` or the literal `(name)`), as [`crate::rules::own_place_ok`]
+    /// takes it, and `word` one of the closed ones ([`own_word`]). Both are
+    /// the client's own to read: they go to its answer and nowhere else.
+    pub fn own_refused(r#where: &str, word: &'static str) -> Self {
+        let msg = format!("the sandbox's own capabilities were refused at {where}: {word}");
+        let mut e = Self::new(StatusCode::UNPROCESSABLE_ENTITY, "broker_own_refused", msg);
+        e.own = Some((r#where.to_string(), word));
         e
     }
     /// The path is a directory, a device, or a symlink: `reason` says which.
@@ -390,6 +467,10 @@ impl BrokerError {
         }
         if let Some((grant, word)) = &self.grant {
             e["grant"] = json!(grant);
+            e["word"] = json!(word);
+        }
+        if let Some((r#where, word)) = &self.own {
+            e["where"] = json!(r#where);
             e["word"] = json!(word);
         }
         json!({"error": e})
@@ -452,6 +533,37 @@ mod tests {
             "upstream_status": null, "upstream_code": null,
         }}));
         assert!(super::CODES.contains(&"broker_grant_refused"));
+    }
+
+    #[test]
+    fn a_refused_own_part_carries_where_and_its_word() {
+        let e = super::BrokerError::own_refused("capability own.x", super::own_word::PER_DAY);
+        assert_eq!((e.status, e.code), (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "broker_own_refused"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_own_refused",
+                "message": "the sandbox's own capabilities were refused at capability own.x: per_day",
+                "where": "capability own.x",
+                "word": "per_day",
+            }})
+        );
+        // The other codes' bodies are as before: no empty fields.
+        let e = super::BrokerError::upstream("the runner did not answer a create");
+        assert!(e.body()["error"].get("where").is_none() && e.body()["error"].get("word").is_none());
+        assert!(super::CODES.contains(&"broker_own_refused"));
+    }
+
+    #[test]
+    fn every_own_word_is_closed() {
+        // The gateway's thirteen (`own::WORDS`, crates/cap-gateway/src/own.rs): `rules`' tests read it.
+        for w in ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "prefix", "too_many", "untrusted", "upstream"] {
+            assert_eq!(super::own_word::closed(w), Some(w));
+        }
+        assert_eq!(super::own_word::ALL.len(), 13);
+        for odd in ["refused", "grant_refused", "per day", "", "PER_DAY", "unknown_capability"] {
+            assert_eq!(super::own_word::closed(odd), None, "{odd:?}");
+        }
     }
 
     #[test]

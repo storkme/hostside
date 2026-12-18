@@ -329,6 +329,22 @@ impl Default for Limits {
     }
 }
 
+/// What the fake does with a create's or a start's `own`, a client's own capabilities
+/// (proposal 0013; docs/cap.md, *A trusted client's own capabilities*).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Own {
+    /// As the runner since the proposal: an object is taken with `cap_enabled` (either alone a
+    /// `bad_request`, in the runner's words), and booted. The fake judges nothing of the
+    /// definitions: the gateway's place is not its.
+    Take,
+    /// As a runner from before the field: a call that carries it is refused `bad_request` in
+    /// serde's words, before anything else of the body is read.
+    Older,
+    /// The gateway refused the part at the registration: `own_refused` (400) with this `where`
+    /// and `word`, as the runner passes them on (crates/runner/src/error.rs).
+    Refused { r#where: String, word: String },
+}
+
 pub struct Fake {
     pub vms: BTreeMap<String, Vm>,
     pub requests: Vec<Recorded>,
@@ -339,8 +355,14 @@ pub struct Fake {
     /// HS-111: what the health says of `connection_audit`; None leaves the field out (a runner
     /// older than it, which must never be sent `audit_connections`).
     pub connection_audit: Option<bool>,
+    /// What a create's or a start's does with `own`, a client's own capabilities (proposal 0013).
+    pub own: Own,
     /// The next runner request answers with this status and body.
     pub fail_next: Option<(u16, Value)>,
+    /// The next runner request (but an `open`, which upgrades) answers with this status and
+    /// these bytes as its body, whatever they read as: a body that is not JSON, as a taken
+    /// runner's could be (the broker's own tests of a call that carried a part read it).
+    pub fail_next_raw: Option<(u16, Vec<u8>)>,
     /// The next runner request whose `"<METHOD> <path> <body>"` contains the
     /// key answers with this status and body (the others are served).
     pub fail_on: Option<(String, u16, Value)>,
@@ -451,6 +473,10 @@ pub struct Fake {
     pub refuse_next_connect: bool,
     /// Set: the next `PUT /v1/vms/{id}/grants` fails with 500 `internal`.
     pub fail_grants: bool,
+    /// Set: a `PUT /v1/vms/{id}/grants` carrying `revoke` is refused as a runner from before the
+    /// field is (proposal 0013; `deny_unknown_fields`): 400 `bad_request`, in serde's words, before
+    /// anything else of the body is read. A call without the field is served as ever.
+    pub older_grants: bool,
     /// Set: the next `POST /v1/vms/{id}/start` boots the VM and then fails with 500.
     pub fail_start_after_boot: bool,
     /// The consoles deleted guests' deletes kept, by id (the runner's pool).
@@ -510,7 +536,9 @@ impl Default for Fake {
             limits: Limits::default(),
             kvm: Some(true),
             connection_audit: Some(true),
+            own: Own::Take,
             fail_next: None,
+            fail_next_raw: None,
             fail_on: None,
             delay: vec![],
             frame_delay: vec![],
@@ -562,6 +590,7 @@ impl Default for Fake {
             unix_targets: BTreeMap::new(),
             refuse_next_connect: false,
             fail_grants: false,
+            older_grants: false,
             fail_start_after_boot: false,
             kept: BTreeMap::new(),
             console_piece: 0,
@@ -885,6 +914,34 @@ struct BootOpts {
     principal: Option<Value>,
     grants: Option<Value>,
     audit_connections: bool,
+    /// The client's own capabilities the call carried (proposal 0013), unread.
+    own: Option<Value>,
+}
+
+/// A create's or a start's `own` under the knob `Fake::own` (proposal 0013), before anything
+/// else of the body is read: a runner from before the field refuses the call at its shape.
+/// `Take` leaves the field to `want_boot_opts`, judged as the runner judges it.
+fn own_part(f: &FakeRef, jb: &Value) -> Result<(), Response> {
+    if jb.get("own").is_none() {
+        return Ok(());
+    }
+    match f.lock().unwrap().own.clone() {
+        Own::Take => Ok(()),
+        Own::Older => Err(error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "the body: Failed to deserialize the JSON body into the target type: unknown field `own`, expected one of `id`, `vcpus`, `mem_mib`, `disk`, `names`, `any_name`, `deadline_ms`, `daemon_entrypoint`, `bundle`, `cap_enabled`, `principal`, `grants`, `audit_connections`",
+        )),
+        Own::Refused { r#where, word } => {
+            let e = json!({
+                "code": "own_refused",
+                "message": "capability registration failed: the gateway refused the sandbox's own capabilities",
+                "where": r#where,
+                "word": word,
+            });
+            Err((StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response())
+        }
+    }
 }
 
 fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
@@ -926,6 +983,17 @@ fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "audit_connections must be a boolean")),
     };
+    // Proposal 0013, as the runner: an object, or absent; anything else given (`null` included)
+    // is `bad_request`, and it goes only with `cap_enabled` (crates/runner/src/api.rs,
+    // `own_part` and `resolve_cap_opts`).
+    let own = match v.get("own") {
+        None => None,
+        Some(o @ Value::Object(_)) => Some(o.clone()),
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "own must be a JSON object")),
+    };
+    if own.is_some() && !cap_enabled {
+        return Err(error(StatusCode::BAD_REQUEST, "bad_request", "own requires cap_enabled"));
+    }
     Ok(BootOpts {
         daemon_entrypoint,
         bundle,
@@ -933,6 +1001,7 @@ fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
         principal,
         grants,
         audit_connections,
+        own,
     })
 }
 
@@ -1056,6 +1125,11 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             r.headers_mut().insert("set-cookie", "leak=1".parse().unwrap());
             return Ok(r);
         }
+        if let Some((st, b)) = g.fail_next_raw.take() {
+            let mut r = (StatusCode::from_u16(st).unwrap(), b).into_response();
+            r.headers_mut().insert("content-type", "text/plain".parse().unwrap());
+            return Ok(r);
+        }
     }
     if body.len() > 64 << 10 {
         return refuse(StatusCode::BAD_REQUEST, "bad_request", "bodies are at most 64 KiB");
@@ -1110,6 +1184,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 f.lock().unwrap().creates_held -= 1;
             }
             let id = jb["id"].as_str().unwrap_or("").to_string();
+            own_part(f, &jb)?;
             if !valid_id(&id) {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "the id must match ^[a-z0-9][a-z0-9-]{0,39}$");
             }
@@ -1262,6 +1337,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             ok(vm.obj(id))
         }
         ("POST", ["v1", "vms", id, "start"]) => {
+            own_part(f, &jb)?;
             let vcpus = want_i64(&jb, "vcpus")?;
             let mem_mib = want_i64(&jb, "mem_mib")?;
             let (names, any_name) = want_names(&jb)?;
@@ -1368,6 +1444,13 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             if g.fail_grants {
                 g.fail_grants = false;
                 return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "no");
+            }
+            if jb.get("revoke").is_some() && g.older_grants {
+                return refuse(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "the body: Failed to deserialize the JSON body into the target type: unknown field `revoke`, expected one of `grants`",
+                );
             }
             let Some(grants) = jb.get("grants").filter(|v| v.is_object()).cloned() else {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "grants must be an object");

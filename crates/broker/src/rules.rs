@@ -248,6 +248,9 @@ const CREATE_FIELDS: &[&str] = &[
     "narrow",
     "limits",
     "wait_ms",
+    // Taken out of the body by `take_own` before `plan_create`, so `only` never sees it; a
+    // field of a create all the same.
+    "own",
 ];
 const COMMAND_FIELDS: &[&str] = &[
     "command",
@@ -264,6 +267,149 @@ fn only(body: &Map<String, Value>, fields: &[&str]) -> Result<(), BrokerError> {
         Some(k) => Err(BrokerError::refused(format!("unknown field {k}"))),
         None => Ok(()),
     }
+}
+
+/// The prefix of every capability a client names as its own (`own::PREFIX` in the
+/// gateway, crates/cap-gateway/src/own.rs).
+pub const OWN_PREFIX: &str = "own.";
+
+/// The most upstreams, and the most capabilities, one part may name (`own::MOST` in the
+/// gateway).
+pub const OWN_MOST: usize = 8;
+
+/// The most an `own` may be, in bytes **written compactly**: the bytes the broker sends to the
+/// runner, which is the client's value with its whitespace and its escapes gone (serde_json's
+/// compact form of what the request parsed), not the bytes as the request sent them (DECIDED,
+/// 2026-12-18: the limit is on what the runner takes, and that is the part as it travels). The
+/// request's own size is bounded by the broker's 1 MiB for a JSON body (*Refusals*), so a part
+/// under this may come in a request of up to that. The runner takes 64 KiB for a whole body
+/// ([`crate::runner::BODY_MAX`]), and a create's or a start's is measured against it there, as
+/// the bytes sent ([`crate::runner::Runner::boot`]). No constant of the gateway's or the
+/// runner's: the headroom is the broker's, and SPEC.md says it.
+pub const OWN_MAX: usize = 48 * 1024;
+/// The refusal for a part over [`OWN_MAX`]: one fixed sentence, saying what is measured.
+pub const OWN_TOO_BIG: &str = "own is over 48 KiB (49152 bytes) written compactly, as the broker sends it to the runner";
+
+/// A create's or a resume's `own`, the client's own capabilities (proposal 0013; SPEC.md,
+/// *A client's own capabilities*; docs/cap.md, *A trusted client's own capabilities*):
+/// taken out of the body here, before anything reads a key of it aloud or logs a body,
+/// and judged for who may send it and for its shape alone. The definitions are the
+/// gateway's to judge, at the boot: the part is carried to the runner and written nowhere
+/// (H-56).
+///
+/// Who may (H-62): a trusted client whose config writes neither `profiles` nor `widen`
+/// ([`ClientCfg::may_own`]), whatever the part holds: judged first, so a client that may
+/// not learns nothing of what the field holds.
+///
+/// The shape: an object; nothing in it but `upstreams`, `capabilities` and `keys`, each an
+/// object (absent: empty); at most [`OWN_MOST`] upstreams and at most [`OWN_MOST`]
+/// capabilities; every capability named `own.<name>`, more than the prefix alone and the
+/// whole a grant's name; every `keys` name an `upstreams` name; at most [`OWN_MAX`] bytes
+/// written compactly.
+/// Nothing of it is quoted: no sentence repeats a key, a name or a byte of it.
+pub fn take_own(a: &ClientCfg, m: &mut Map<String, Value>) -> Result<Option<crate::runner::OwnBody>, BrokerError> {
+    let Some(v) = m.remove("own") else {
+        return Ok(None);
+    };
+    if !a.may_own() {
+        let why = if !a.trusted {
+            "only a trusted client may send"
+        } else if a.written.profiles {
+            "this client's profiles are written in its config, so it may not send"
+        } else {
+            "this client's widen is written in its config, so it may not send"
+        };
+        return Err(BrokerError::refused(format!(
+            "{why} its own capabilities (own); a grant from the operator's menu would do"
+        )));
+    }
+    check_own(&v)?;
+    Ok(Some(crate::runner::OwnBody::new(v)))
+}
+
+/// The shape of an `own` part ([`take_own`]): each refusal one fixed sentence, quoting
+/// nothing of the field.
+fn check_own(v: &Value) -> Result<(), BrokerError> {
+    let Value::Object(o) = v else {
+        return Err(BrokerError::bad("own must be a JSON object"));
+    };
+    if o.keys().any(|k| !matches!(k.as_str(), "upstreams" | "capabilities" | "keys")) {
+        return Err(BrokerError::bad("own may only contain upstreams, capabilities and keys"));
+    }
+    let empty = Map::new();
+    let part = |k: &str| match o.get(k) {
+        None => Ok(&empty),
+        Some(Value::Object(m)) => Ok(m),
+        Some(_) => Err(BrokerError::bad("own's upstreams, capabilities and keys must each be a JSON object, or absent")),
+    };
+    let upstreams = part("upstreams")?;
+    let capabilities = part("capabilities")?;
+    let keys = part("keys")?;
+    if upstreams.len() > OWN_MOST || capabilities.len() > OWN_MOST {
+        return Err(BrokerError::bad("own may name at most 8 upstreams and at most 8 capabilities"));
+    }
+    if capabilities.keys().any(|n| !own_name_ok(n)) {
+        return Err(BrokerError::bad(
+            "each capability in own must be named own.<name>: more than own. alone, and the whole a grant's name (^[a-z0-9][a-z0-9._-]{0,63}$)",
+        ));
+    }
+    if keys.keys().any(|k| !upstreams.contains_key(k)) {
+        return Err(BrokerError::bad("each name in own's keys must name an upstream of own's upstreams"));
+    }
+    if serde_json::to_vec(v).is_ok_and(|b| b.len() > OWN_MAX) {
+        return Err(BrokerError::too_large(OWN_TOO_BIG));
+    }
+    Ok(())
+}
+
+/// A capability of a client's own, as the gateway names one: `own.` and more than the
+/// prefix alone, the whole a grant's name ([`crate::config::valid_cap_name`], the broker's
+/// copy of the menu's rule for a capability).
+pub fn own_name_ok(name: &str) -> bool {
+    name.strip_prefix(OWN_PREFIX).is_some_and(|rest| !rest.is_empty()) && crate::config::valid_cap_name(name)
+}
+
+/// A name as the gateway's menu takes an upstream's or a key's (`valid_plain_name`,
+/// crates/cap-gateway/src/config.rs; the runner's `plain_name_ok`): `^[a-z0-9][a-z0-9_-]{0,63}$`,
+/// a grant's name without its dots. A copy, pointed at its source: a test of this crate reads
+/// it (`own_words_and_forms_are_the_gateway_s_own`).
+pub fn valid_plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b"_-".contains(&b))
+        })
+}
+
+/// The `where` of a refused own part, as the gateway says it and the runner passes it on
+/// (`RefusedOwn`, crates/runner/src/error.rs): `part`, or `upstream <name>`, `capability
+/// <name>` or `key <name>`, the name as the menu's rule takes it (`(name)` standing in where
+/// it does not). Only these forms are a client's to read
+/// ([`crate::error::BrokerError::own_refused`]); anything else a runner says of a part is
+/// today's failure, and nothing of it is passed on.
+pub fn own_place_ok(place: &str) -> bool {
+    if place == "part" {
+        return true;
+    }
+    let Some((kind, name)) = place.split_once(' ') else { return false };
+    let name_ok = |rule: fn(&str) -> bool| name == "(name)" || rule(name);
+    match kind {
+        "upstream" | "key" => name_ok(valid_plain_name),
+        "capability" => name_ok(crate::config::valid_cap_name),
+        _ => false,
+    }
+}
+
+/// The capability names of an `own` part, sorted: what the audit's create and resume rows
+/// carry of it, and nothing else.
+pub fn own_names(v: &Value) -> Vec<String> {
+    let mut names: Vec<String> = v
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    names
 }
 
 fn opt_str<'a>(m: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>, BrokerError> {
@@ -952,6 +1098,30 @@ fn widen_err(msg: impl Into<String>) -> BrokerError {
     BrokerError::new(StatusCode::FORBIDDEN, "broker_widen", msg)
 }
 
+/// `own` on a resume or a copy of a sandbox an operator revoked (H-63, proposal 0013): a revoked
+/// sandbox gains nothing new, and this is a widening's refusal as every other way to add to one
+/// is (`broker_widen`, 403). The sentence is the caller's.
+pub fn own_after_revoke(msg: impl Into<String>) -> BrokerError {
+    widen_err(msg)
+}
+
+/// The refusal of a grant named `own.…` (proposal 0013, stage 2): one fixed sentence, naming
+/// the rule alone, wherever a request or the config names a grant ([`own_grant`]).
+pub const OWN_GRANT: &str =
+    "a grant may not be named own.<name>: that prefix is a client's own capabilities, sent as own with a sandbox and never granted";
+
+/// A grant name starting [`OWN_PREFIX`] in a request: [`OWN_GRANT`], `broker_refused` (403), a
+/// forbidden value, whatever else the name is and before it is looked up in the client's grants
+/// (which cannot hold it: the config refuses it, [`crate::config::Config::problems`]).
+pub fn own_grant() -> BrokerError {
+    BrokerError::refused(OWN_GRANT)
+}
+
+/// Whether a grant name is one a grant may not have: it starts with [`OWN_PREFIX`].
+pub fn is_own_grant(name: &str) -> bool {
+    name.starts_with(OWN_PREFIX)
+}
+
 pub type GrantSelection = (Vec<String>, Option<String>);
 
 /// Parses `"grants"` or `"grant_set"` from a request body (`R-10`, `H-12`).
@@ -974,6 +1144,9 @@ pub fn parse_grant_selection(
                 let s = item.as_str().ok_or_else(|| {
                     BrokerError::bad("grants must be an array of capability names (strings)")
                 })?;
+                if is_own_grant(s) {
+                    return Err(own_grant());
+                }
                 if !a.grants.contains_key(s) {
                     return Err(widen_err(format!(
                         "capability grant {s:?} is not configured for this client"
@@ -2709,5 +2882,193 @@ mod tests {
         assert_eq!((e.code, e.message.as_str()), ("broker_bad_request", "timeout_ms 31536000001 is over 31536000000, the most any host allows"));
         assert_eq!(run("written", json!({"command": "true", "timeout_ms": 90_000_000})).unwrap().timeout_ms, Some(60_000));
         assert_eq!(run("plain", json!({"command": "true", "timeout_ms": 99_999_999_999u64})).unwrap().timeout_ms, Some(1_800_000));
+    }
+    const OWN: &str = r#"
+        db_path = ":memory:"
+        [runners.host1]
+        socket = "/run/hostside-runner/api.sock"
+        [profiles.github]
+        allow = ["github.com"]
+        [clients.maker]
+        listen = { path = "/tmp/x/maker.sock", uid = 1 }
+        trusted = true
+        [clients.profiled]
+        listen = { path = "/tmp/x/profiled.sock", uid = 2 }
+        trusted = true
+        profiles = ["github"]
+        [clients.widened]
+        listen = { path = "/tmp/x/widened.sock", uid = 3 }
+        trusted = true
+        widen = "tighten-only"
+        [clients.bot]
+        listen = { path = "/tmp/x/bot.sock", uid = 4 }
+        widen = "own-profiles"
+        profiles = ["github"]
+    "#;
+
+    /// A part as the tests send it: one upstream, one capability of the client's own, and a
+    /// key for the upstream (built from pieces, so no key's shape sits in the repository).
+    fn own_part() -> Value {
+        json!({
+            "upstreams": {"search": {"base": "https://api.ownsandbox.example", "auth": {"bearer": format!("{}{}", "t_", "0wn-K9e2F6a1B4c7D8e3F5a0")}}},
+            "capabilities": {"own.search": {"upstream": "search", "path": "/v1/own-9f3a/search"}},
+            "keys": {"search": "v1"},
+        })
+    }
+
+    /// Who may send a client's own capabilities (H-62), and the shape of the part: each
+    /// refusal one fixed sentence, quoting nothing of the field.
+    #[test]
+    fn own_is_judged_for_who_may_send_it_and_for_its_shape() {
+        let c = Config::parse(OWN).unwrap();
+        let take = |client: &str, v: Value| {
+            let mut m = json!({"profile": "github", "own": v}).as_object().unwrap().clone();
+            take_own(&c.clients[client], &mut m).map(|o| o.map(|o| o.get().clone()))
+        };
+        let say = |client: &str, v: Value, code: &'static str, sentence: &str| {
+            let e = take(client, v).err().unwrap_or_else(|| panic!("{sentence}"));
+            assert_eq!((e.code, e.message.as_str()), (code, sentence));
+        };
+        // Who may: judged first, whatever the part holds.
+        assert!(c.clients["maker"].may_own() && !c.clients["profiled"].may_own() && !c.clients["widened"].may_own() && !c.clients["bot"].may_own());
+        say("bot", json!(5), "broker_refused", "only a trusted client may send its own capabilities (own); a grant from the operator's menu would do");
+        say("profiled", own_part(), "broker_refused", "this client's profiles are written in its config, so it may not send its own capabilities (own); a grant from the operator's menu would do");
+        say("widened", own_part(), "broker_refused", "this client's widen is written in its config, so it may not send its own capabilities (own); a grant from the operator's menu would do");
+        // The shape.
+        say("maker", json!([]), "broker_bad_request", "own must be a JSON object");
+        say("maker", json!("own"), "broker_bad_request", "own must be a JSON object");
+        say("maker", json!({"upstreams": {}, "grants": {}}), "broker_bad_request", "own may only contain upstreams, capabilities and keys");
+        say("maker", json!({"keys": []}), "broker_bad_request", "own's upstreams, capabilities and keys must each be a JSON object, or absent");
+        let nine = |from: usize| (from..from + 9).map(|i| (format!("own.c{i}"), json!({"upstream": "search"}))).collect::<serde_json::Map<String, Value>>();
+        say("maker", json!({"capabilities": nine(0)}), "broker_bad_request", "own may name at most 8 upstreams and at most 8 capabilities");
+        say("maker", json!({"upstreams": {"a": {}, "b": {}, "c": {}, "d": {}, "e": {}, "f": {}, "g": {}, "h": {}, "i": {}}}), "broker_bad_request", "own may name at most 8 upstreams and at most 8 capabilities");
+        // (The gateway's rule is over the whole name: `own.-a` and `own..a` are names it takes, so
+        // the broker takes them too; only the prefix and the rule are judged here.)
+        for name in ["search", "own", "Search", "own.Search", "own.a b", "own.a/b", "own.é", &format!("own.{}", "a".repeat(61))] {
+            say("maker", json!({"capabilities": {name: {}}}), "broker_bad_request", "each capability in own must be named own.<name>: more than own. alone, and the whole a grant's name (^[a-z0-9][a-z0-9._-]{0,63}$)");
+        }
+        say("maker", json!({"keys": {"nowhere": "v1"}}), "broker_bad_request", "each name in own's keys must name an upstream of own's upstreams");
+        // 48 KiB as the broker writes it, compact: one byte more is refused, and the sentence says
+        // what is measured (the request may carry the part in any whitespace: the limit is on
+        // the compact form, as `tests/own.rs` shows).
+        let with_padding = |n: usize| {
+            let mut v = own_part();
+            v["upstreams"]["search"]["padding"] = json!("a".repeat(n));
+            v
+        };
+        let bare = serde_json::to_vec(&with_padding(0)).unwrap().len();
+        let at_most = with_padding(OWN_MAX - bare);
+        assert_eq!(serde_json::to_vec(&at_most).unwrap().len(), OWN_MAX);
+        assert!(take("maker", at_most).unwrap().is_some(), "48 KiB exactly is taken");
+        let over = with_padding(OWN_MAX - bare + 1);
+        assert_eq!(serde_json::to_vec(&over).unwrap().len(), OWN_MAX + 1);
+        say("maker", over, "broker_too_large", OWN_TOO_BIG);
+        // Taken: nothing of it stays in the body, and what is held prints a fixed word.
+        let mut m = json!({"profile": "github", "own": own_part()}).as_object().unwrap().clone();
+        let held = take_own(&c.clients["maker"], &mut m).unwrap().unwrap();
+        assert_eq!(m, json!({"profile": "github"}).as_object().unwrap().clone());
+        assert_eq!(held.get(), &own_part());
+        assert_eq!(format!("{held:?}"), "OwnBody(..)");
+        assert!(!format!("{held:?}").contains("search"), "a name, a host, a path or a key is never in a Debug line");
+        assert_eq!(own_names(held.get()), ["own.search"]);
+        // Absent: none, and nothing judged.
+        let mut m = json!({"profile": "github"}).as_object().unwrap().clone();
+        assert!(take_own(&c.clients["bot"], &mut m).unwrap().is_none());
+        // A create's fields list `own`, though `plan_create` never sees it: `take_own` runs first.
+        assert!(CREATE_FIELDS.contains(&"own"));
+    }
+
+    #[test]
+    fn own_names_are_sorted_and_nothing_else() {
+        let v = json!({"upstreams": {"z": {}, "a": {}}, "capabilities": {"own.z": {}, "own.a": {}, "own.m": {}}, "keys": {}});
+        assert_eq!(own_names(&v), ["own.a", "own.m", "own.z"]);
+        assert_eq!(own_names(&json!({})), Vec::<String>::new());
+        assert_eq!(own_names(&json!({"capabilities": []})), Vec::<String>::new());
+        for (name, ok) in [("own.search", true), ("own.a-b_2", true), ("own.a.b", true), (&format!("own.{}", "a".repeat(60)), true), ("search", false), ("own", false), ("own.", false), ("Own.search", false), ("own.Search", false), ("own.a b", false), (&format!("own.{}", "a".repeat(61)), false)] {
+            assert_eq!(own_name_ok(name), ok, "{name:?}");
+        }
+    }
+
+    /// The `where` of a refused part is passed on only in the gateway's forms, as the runner
+    /// takes them.
+    #[test]
+    fn an_own_refusal_s_place_is_judged_by_the_gateway_s_forms() {
+        for (s, ok) in [
+            ("part", true),
+            ("upstream search", true),
+            ("key (name)", true),
+            ("upstream (name)", true),
+            ("capability own.x", true),
+            ("capability (name)", true),
+            ("capability own.x.y", true),
+            ("key search", true),
+            ("", false),
+            ("Part", false),
+            ("part ", false),
+            ("part: untrusted", false),
+            ("upstream", false),
+            ("upstream ", false),
+            ("upstream Search", false),
+            ("upstream own.x", false),
+            ("key a.b", false),
+            ("capability git.push", true),
+            ("capability Own.X", false),
+            ("capability (name): x", false),
+            ("principal", false),
+            ("credential search", false),
+            ("upstream  search", false),
+            ("part part", false),
+            ("upstream a/b?c=https://x.example", false),
+        ] {
+            assert_eq!(own_place_ok(s), ok, "{s:?}");
+        }
+        for (s, ok) in [("search", true), ("a-b_2", true), ("", false), ("Search", false), ("own.x", false), ("a.b", false), ("-a", false), ("-", false), ("(name)", false), (&"a".repeat(64).to_string(), true), (&"a".repeat(65).to_string(), false)] {
+            assert_eq!(valid_plain_name(s), ok, "{s:?}");
+        }
+    }
+
+    /// The broker has no dependency on the gateway or the runner crate: its closed words for a
+    /// refused own part are a copy (`error::own_word`), the menu's rule for a plain name is a
+    /// copy (`valid_plain_name`), and the runner's body limit is one (`runner::BODY_MAX`). This
+    /// reads their sources and holds them together, with the three shapes the gateway words a
+    /// refusal in (as the runner's own test does, `own_words_and_forms_are_the_gateway_s_own`).
+    /// When either changes any of them, this fails before the broker passes on a form of its
+    /// own invention, or sends a body the runner refuses.
+    #[test]
+    fn own_words_and_forms_are_the_gateway_s_own() {
+        let src = |rel: &str| {
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../{rel}")))
+                .unwrap_or_else(|e| panic!("{rel}: {e}"))
+        };
+        let own = src("crates/cap-gateway/src/own.rs");
+        let mut consts = std::collections::BTreeMap::new();
+        for line in own.lines() {
+            let line = line.trim();
+            if let Some((name, value)) = line.strip_prefix("pub const ").and_then(|l| l.split_once(": &str = ")) {
+                let value = value.trim().trim_end_matches(';').trim_matches('"');
+                consts.insert(name.trim().to_string(), value.to_string());
+            }
+        }
+        let words_line = own.lines().map(str::trim).find(|l| l.starts_with("pub const WORDS: ")).expect("the gateway's WORDS");
+        let list = words_line.rsplit_once('[').unwrap().1.trim_end_matches("];");
+        let gateway: Vec<&str> = list.split(',').map(|w| consts[w.trim()].as_str()).collect();
+        let mut mine = crate::error::own_word::ALL.to_vec();
+        mine.sort_unstable();
+        let mut theirs = gateway.clone();
+        theirs.sort_unstable();
+        assert_eq!(mine, theirs, "error::own_word::ALL is a copy of the gateway's own::WORDS");
+        assert!(own.contains(&format!("pub const PREFIX: &str = {:?};", OWN_PREFIX)), "the prefix is the gateway's");
+        assert!(own.contains(&format!("pub const MOST: usize = {OWN_MOST};")), "the most is the gateway's");
+        for shape in ["own: part: {word}", "own: {kind} {name}: {word}", "own: {kind} (name): {word}"] {
+            assert!(own.contains(&format!("\"{shape}\"")), "the gateway words a refusal as `{shape}` no more");
+        }
+        let menu = src("crates/cap-gateway/src/config.rs");
+        assert!(menu.contains("pub(crate) fn valid_plain_name(") && menu.contains("matches!(c, b'_' | b'-')"), "the menu's rule for a plain name is copied as valid_plain_name");
+        assert!(menu.contains("pub fn valid_cap_name(") && menu.contains("matches!(c, b'.' | b'_' | b'-')"), "the menu's rule for a capability's name is copied as config::valid_cap_name");
+        let runner_api = src("crates/runner/src/api.rs");
+        assert!(runner_api.contains("pub const BODY_MAX: usize = 64 * 1024;") && crate::runner::BODY_MAX == 64 * 1024, "runner::BODY_MAX is the runner's own");
+        // And the headroom above the part's own cap is the broker's to state: 48 KiB under the
+        // runner's 64 KiB leaves 16 KiB for the rest of a create's body, less its overheads.
+        assert_eq!(OWN_MAX + 16 * 1024, crate::runner::BODY_MAX);
     }
 }

@@ -251,7 +251,7 @@ async fn pass(app: &Arc<App>, now: i64) {
         )
         .unwrap_or(false);
     let stale = match app.db().conn.execute(
-        "UPDATE sandboxes SET status = 'failed', env = NULL WHERE status = 'starting' AND created <= ?1",
+        "UPDATE sandboxes SET status = 'failed', env = NULL, own = NULL WHERE status = 'starting' AND created <= ?1",
         params![now - app.cfg.sweep.starting_stale_secs],
     ) {
         Ok(n) => n,
@@ -386,7 +386,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             let held = app.db().env_held(row.id);
             exec(
                 app,
-                "UPDATE sandboxes SET status = 'gone', env = NULL, network = CASE status WHEN 'running' THEN NULL ELSE network END WHERE id = ?1",
+                "UPDATE sandboxes SET status = 'gone', env = NULL, network = CASE status WHEN 'running' THEN NULL ELSE network END, own = NULL WHERE id = ?1",
                 params![row.id],
             );
             let _ = app.db().wipe_wal_if(held);
@@ -944,10 +944,12 @@ async fn persistent(app: &Arc<App>, now: i64) {
     }
 }
 
-/// A candidate of the disk-pressure pass: a kept sandbox, or an environment.
+/// A candidate of the disk-pressure pass: a kept sandbox, or an environment. Both boxed, so
+/// neither's size is the list's: a `Row` (640 bytes as of the `own` column) and an `Env` differ
+/// by more than clippy's `large_enum_variant`, and the list is only walked.
 enum Candidate {
-    Sandbox(Row),
-    Env(Env),
+    Sandbox(Box<Row>),
+    Env(Box<Env>),
 }
 
 /// Disk pressure on a runner: its stopped, evictable persistent sandboxes, least recently
@@ -1022,8 +1024,8 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
         // every other candidate has (SPEC.md, *Sweep*).
         let mut candidates: Vec<((u8, i64, i64), Candidate)> = sandboxes
             .into_iter()
-            .map(|r| ((if r.protected { 2 } else { 0 }, r.last_used, r.id), Candidate::Sandbox(r)))
-            .chain(envs.into_iter().map(|e| ((1, e.last_use_ms(), e.id), Candidate::Env(e))))
+            .map(|r| ((if r.protected { 2 } else { 0 }, r.last_used, r.id), Candidate::Sandbox(Box::new(r))))
+            .chain(envs.into_iter().map(|e| ((1, e.last_use_ms(), e.id), Candidate::Env(Box::new(e)))))
             .collect();
         candidates.sort_by_key(|(k, _)| *k);
         let mut deleted = 0;
@@ -1051,8 +1053,8 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 break;
             }
             let done = match candidate {
-                Candidate::Sandbox(row) => reclaim_sandbox(app, now, rc, name, row).await,
-                Candidate::Env(env) => reclaim_env(app, now, rc, env).await,
+                Candidate::Sandbox(row) => reclaim_sandbox(app, now, rc, name, *row).await,
+                Candidate::Env(env) => reclaim_env(app, now, rc, *env).await,
             };
             if !done {
                 continue;

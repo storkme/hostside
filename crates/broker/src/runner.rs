@@ -28,6 +28,45 @@ use crate::error::{cap, grant_word, BrokerError};
 /// `last_end.usage.names` holds a proxy's 257 names (about 203 KiB each at
 /// the very most) fits many times over.
 const JSON_CAP: usize = 16 << 20;
+/// The most the runner takes for a body (`BODY_MAX`, crates/runner/src/api.rs; a copy, pointed
+/// at its source, which a test of this crate reads). A create's and a start's body is written
+/// once, here, measured against it and sent as those bytes ([`Runner::boot`]): over it, the call
+/// is not sent and fails [`RunnerError::TooBig`], where the runner would have refused it
+/// `bad_request` unread. Every other call is under it by what it holds.
+pub const BODY_MAX: usize = 64 * 1024;
+/// The start of the one [`RunnerError::Unreachable`] whose reason may quote the runner's answer
+/// (serde's words for a 2xx body that does not read hold a value of it): a call that carried a
+/// client's own capabilities keeps the start alone ([`RunnerError::closed_for_own`]).
+const UNREAD: &str = "an answer that does not read";
+/// What a [`RunnerError::Refused`] keeps as its `message` for a call that carried a client's own
+/// capabilities ([`RunnerError::closed_for_own`]): a sentence of the broker's own, never the
+/// runner's.
+const OWN_CALL_MESSAGE: &str = "the runner refused a call that carried a client's own capabilities; its own words are not kept";
+/// The runner API's closed `code`s, as docs/runner.md lists them (*The API*, its *Errors* paragraph:
+/// the constructors of `ApiError`, crates/runner/src/error.rs): every code the runner answers with,
+/// and the ones this file matches on. A call that carried a client's own capabilities keeps a
+/// `code` only when it is one of these ([`RunnerError::closed_for_own`]): a taken or a wrong
+/// runner could write anything in the field, so any other value becomes [`OTHER_CODE`] before
+/// the error is formatted, logged or mapped.
+const CODES: &[&str] = &[
+    "bad_request",
+    "not_found",
+    "exists",
+    "conflict",
+    "too_long",
+    "too_big",
+    "limit",
+    "boot_failed",
+    "internal",
+    "no_capabilities",
+    "grant_refused",
+    "own_refused",
+];
+/// What a `code` off [`CODES`] becomes for a call that carried a part: one fixed word of the
+/// broker's, which a client reads as `upstream_code` and the log as `code`.
+const OTHER_CODE: &str = "other";
+/// The answer a broker builds for [`RunnerError::TooBig`]: the client's to act on, quoting nothing.
+pub const TOO_BIG_FOR_RUNNER: &str = "this request is too big for the host's runner once its names, grants and own capabilities are written out";
 /// Any one call's limit, over the whole of its exchange: the connection, the
 /// answer's head and its body (a runner that sends a head and stalls in the
 /// body is given up on here too, and whatever the call holds, a client's
@@ -222,6 +261,35 @@ pub struct GuestOpts<'a> {
     /// says so and the runner's health said it keeps them (never to one from before, which
     /// would refuse the field).
     pub audit_connections: bool,
+    /// The client's own capabilities (proposal 0013), carried as the call's `own` and kept by
+    /// the broker in memory alone: read for its names, written nowhere.
+    pub own: Option<OwnBody>,
+}
+
+/// A create's or a resume's `own`, the client's own capabilities (proposal 0013; docs/cap.md,
+/// *A trusted client's own capabilities*): the part as the client sent it, carried to the
+/// runner's create or start and written nowhere (H-56): not a row, not the audit (its
+/// capability names alone are), not a log line, not an error. The broker reads it for its
+/// shape and its names, and judges nothing of the definitions: the gateway does, and its
+/// refusal comes back as `own_refused`. Its `Debug` says a fixed word.
+#[derive(Clone)]
+pub struct OwnBody(Value);
+
+impl OwnBody {
+    pub(crate) fn new(v: Value) -> Self {
+        OwnBody(v)
+    }
+
+    /// The part, as the runner's body carries it.
+    pub fn get(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OwnBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnBody(..)")
+    }
 }
 
 fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
@@ -244,6 +312,9 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
     if opts.audit_connections {
         obj.insert("audit_connections".into(), json!(true));
     }
+    if let Some(own) = opts.own {
+        obj.insert("own".into(), own.0);
+    }
 }
 
 /// What a runner call came to.
@@ -254,10 +325,38 @@ pub enum RunnerError {
     /// when both are there as short plain words and `None` otherwise. Never
     /// passed on as they came: only `grant_refused` is looked at, and
     /// [`map_create_err`] checks the grant against the create's own grants
-    /// and the word against the closed ones.
-    Refused { status: u16, code: String, message: String, grant: Option<(String, String)> },
+    /// and the word against the closed ones. An `own_refused` answer adds
+    /// `where` and `word`, kept as [`RefusedOwn`] when both are there as
+    /// short words, and passed on only in the gateway's closed forms
+    /// ([`own_refusal`]). A call that carried a client's own capabilities
+    /// keeps none of the message, and a `code` only when it is one of the runner API's
+    /// ([`closed_for_own`](Self::closed_for_own)).
+    Refused { status: u16, code: String, message: String, grant: Option<(String, String)>, own: Option<Box<RefusedOwn>> },
     /// Not reached, or an answer that broke off or would not read.
     Unreachable(String),
+    /// The body the broker built for a create or a start is over the runner's [`BODY_MAX`], by
+    /// the bytes it was going to send: the call's body was not sent, so nothing was booted (a
+    /// resume's disk growth, which it asks for before the start, stays made: SPEC.md, *Resume*,
+    /// step 1). The runner would have refused it `bad_request` unread; the broker says so first,
+    /// in its own words ([`map_err`]).
+    TooBig(usize),
+    /// A runner from before a client's own capabilities refused a call that carried a part at the
+    /// field itself (`bad_request`, in serde's words for ``unknown field `own` ``). Made by
+    /// [`closed_for_own`](Self::closed_for_own) alone: the runner's words are not kept, and
+    /// [`own_refusal`] answers what the host lacks. Nothing was booted.
+    BeforeOwn,
+}
+
+/// The `where` and `word` of an `own_refused` answer (the former may carry a capability's
+/// name): never printed as they are, under `Debug` as under the log. Boxed in the error, which
+/// stays under the size clippy allows an `Err` (it is every caller's error type).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RefusedOwn(pub String, pub String);
+
+impl std::fmt::Debug for RefusedOwn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusedOwn(..)")
+    }
 }
 
 pub type Answer = (StatusCode, HeaderMap, Bytes);
@@ -270,6 +369,46 @@ impl RunnerError {
         match self {
             RunnerError::Refused { status, .. } => ("refused", Some(*status)),
             RunnerError::Unreachable(_) => ("unreachable", None),
+            RunnerError::TooBig(_) => ("too_big", None),
+            RunnerError::BeforeOwn => ("before_own", None),
+        }
+    }
+
+    /// A failed create or start that carried a client's own capabilities, as the broker keeps it
+    /// from here on (proposal 0013; SPEC.md, *A client's own capabilities*): the runner's closed
+    /// `code` and its status, and nothing else it said. A wrong or a taken runner could put
+    /// anything in a `message`, a key included, so the message becomes a fixed sentence of the
+    /// broker's own ([`OWN_CALL_MESSAGE`]), and a `code` that is not one of the runner API's
+    /// ([`CODES`]) becomes [`OTHER_CODE`]: a code reaches a log line, a client's `upstream_code`
+    /// and a `Debug` line, so it is closed first. A `grant`/`word` pair is kept when, and only
+    /// when, the grant is one of `grants`, the names the broker sent on this call (never a
+    /// pattern: a name the call never asked for could be anything a taken runner wrote), and the
+    /// word is one of the closed ones ([`grant_word`]): then `map_create_err` passes the refusal
+    /// on as it does for a call without a part, and no other call does. A `where`/`word` pair is
+    /// kept only when both are the gateway's forms, which is all a client may be told. Nothing
+    /// else of it then reaches a log line, a `BrokerError` or a `Debug` line: [`Debug`] prints the
+    /// fixed sentence, and `RefusedOwn`'s says a fixed word. The one `Unreachable` whose reason
+    /// may quote the runner's answer keeps its start alone, which is the broker's word; the
+    /// others (a timeout, the socket, a body that broke off) are the broker's own or hyper's,
+    /// and stay. The runner's `bad_request` in serde's words for the `own` field itself, read
+    /// once here, is [`BeforeOwn`]: a runner from before the field, said without its words. The
+    /// calls that carried no part are never given this: their error is as it always was.
+    pub fn closed_for_own(self, grants: &[String]) -> Self {
+        match self {
+            RunnerError::Refused { status, code, message, grant, own } => {
+                if code == "bad_request" && message.contains("unknown field `own`") {
+                    return RunnerError::BeforeOwn;
+                }
+                RunnerError::Refused {
+                    status,
+                    code: if CODES.contains(&code.as_str()) { code } else { OTHER_CODE.to_string() },
+                    message: OWN_CALL_MESSAGE.into(),
+                    grant: grant.filter(|(g, w)| grants.iter().any(|sent| sent == g) && grant_word::closed(w).is_some()),
+                    own: own.filter(|o| crate::rules::own_place_ok(&o.0) && crate::error::own_word::closed(&o.1).is_some()),
+                }
+            }
+            RunnerError::Unreachable(why) if why.starts_with(UNREAD) => RunnerError::Unreachable(UNREAD.into()),
+            e => e,
         }
     }
 }
@@ -283,16 +422,23 @@ impl Runner {
     }
 
     /// One call, one connection: the request is built here, the answer read
-    /// whole (up to [`JSON_CAP`]), all of it within [`CALL_TIMEOUT`].
+    /// whole (up to [`JSON_CAP`]), all of it within [`CALL_TIMEOUT`]. The body is written
+    /// compact, once.
     pub async fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Answer, RunnerError> {
+        self.call_bytes(method, path, body.map(|v| Bytes::from(v.to_string()))).await
+    }
+
+    /// [`call`](Self::call), with the body already written: the bytes given are the bytes sent,
+    /// as a create's and a start's are ([`Self::boot`]).
+    async fn call_bytes(&self, method: Method, path: &str, body: Option<Bytes>) -> Result<Answer, RunnerError> {
         let mut req = Request::builder().method(method).uri(path).header("host", "runner");
         if let Some(id) = request_id() {
             req = req.header(REQUEST_ID_HEADER, id);
         }
         let full: Full<Bytes> = match body {
-            Some(v) => {
+            Some(bytes) => {
                 req = req.header("content-type", "application/json");
-                Full::new(Bytes::from(v.to_string()))
+                Full::new(bytes)
             }
             None => Full::new(Bytes::new()),
         };
@@ -349,7 +495,7 @@ impl Runner {
         if !status.is_success() {
             return Err(Self::refusal(status, bytes));
         }
-        serde_json::from_slice(bytes).map_err(|e| RunnerError::Unreachable(format!("an answer that does not read: {e}")))
+        serde_json::from_slice(bytes).map_err(|e| RunnerError::Unreachable(format!("{UNREAD}: {e}")))
     }
 
     fn refusal(status: StatusCode, bytes: &[u8]) -> RunnerError {
@@ -360,6 +506,7 @@ impl Runner {
                 code: code.to_string(),
                 message: message.unwrap_or("").to_string(),
                 grant: refused_grant(&v),
+                own: refused_own(&v),
             },
             _ => RunnerError::Unreachable(format!("an error that does not read ({} bytes)", bytes.len())),
         }
@@ -407,7 +554,7 @@ impl Runner {
             "names": names, "any_name": any_name, "deadline_ms": deadline_ms,
         });
         put_guest_opts(&mut body, opts);
-        self.json(Method::POST, "/v1/vms", Some(&body)).await
+        self.boot(Method::POST, "/v1/vms", body).await
     }
 
     /// `POST /v1/vms/{id}/start`.
@@ -424,7 +571,24 @@ impl Runner {
     ) -> Result<Guest, RunnerError> {
         let mut body = json!({"vcpus": vcpus, "mem_mib": mem_mib, "names": names, "any_name": any_name, "deadline_ms": deadline_ms});
         put_guest_opts(&mut body, opts);
-        self.json(Method::POST, &format!("/v1/vms/{id}/start"), Some(&body)).await
+        self.boot(Method::POST, &format!("/v1/vms/{id}/start"), body).await
+    }
+
+    /// A create's or a start's ([`Self::create`], [`Self::start`]): the body is written once,
+    /// compact, measured against the runner's [`BODY_MAX`] and sent as those bytes. Over it, the
+    /// call is not sent and fails [`RunnerError::TooBig`] (the runner would refuse it unread). A
+    /// call that carried a client's own capabilities (`own`) keeps a failed answer closed
+    /// ([`RunnerError::closed_for_own`]): the code and status alone of what the runner said, and
+    /// a refused grant only when it is one of the `grants` this call sent, by name.
+    async fn boot(&self, method: Method, path: &str, body: Value) -> Result<Guest, RunnerError> {
+        let carried_own = body.get("own").is_some();
+        let grants = grants_sent(&body);
+        let bytes = Bytes::from(body.to_string());
+        if bytes.len() > BODY_MAX {
+            return Err(RunnerError::TooBig(bytes.len()));
+        }
+        let (status, _, answer) = self.call_bytes(method, path, Some(bytes)).await?;
+        Self::parse(status, &answer).map_err(|e| if carried_own { e.closed_for_own(&grants) } else { e })
     }
 
     /// `POST /v1/vms/{id}/stop`: the guest with `last_end`.
@@ -447,6 +611,15 @@ impl Runner {
     /// `PUT /v1/vms/{id}/grants`.
     pub async fn grants(&self, id: &str, grants: &Value) -> Result<Guest, RunnerError> {
         self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": grants})))
+            .await
+    }
+
+    /// `PUT /v1/vms/{id}/grants` as a revoke (proposal 0013, `H-63`): `"revoke": true` beside empty
+    /// grants, which takes the sandbox's own capabilities back with its grants. Only a runner since
+    /// the field takes it; one from before refuses the call `bad_request`, and the caller fails
+    /// closed as it does for any refusal of a revoke's swap (`control::revoke_running`).
+    pub async fn revoke_grants(&self, id: &str) -> Result<Guest, RunnerError> {
+        self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": {}, "revoke": true})))
             .await
     }
 
@@ -622,6 +795,27 @@ fn refused_grant(v: &Value) -> Option<(String, String)> {
     Some((field("grant")?, field("word")?))
 }
 
+/// The names of the `grants` a create's or a start's body carries, the ones the broker sent on
+/// that call ([`Runner::boot`]): the keys of its `grants` object, none when it carries none.
+/// A refused grant the runner answers with is kept for a call that carried a part only when it
+/// is one of these, by name ([`RunnerError::closed_for_own`]).
+fn grants_sent(body: &Value) -> Vec<String> {
+    body.get("grants").and_then(Value::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// The `where` and `word` of an `own_refused` answer, when both are there as short words
+/// (`where`: a kind and a name, a plain one or a grant's, or the literal `(name)`; whether
+/// they are the gateway's forms is judged where they are passed on, by `own_refusal`).
+fn refused_own(v: &Value) -> Option<Box<RefusedOwn>> {
+    let text = |k: &str, most: usize, extra: &[u8]| {
+        v.pointer(&format!("/error/{k}"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= most && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(&b)))
+            .map(String::from)
+    };
+    Some(Box::new(RefusedOwn(text("where", 80, b" ._()-")?, text("word", 64, b"_")?)))
+}
+
 /// `fut`, or `Unreachable` once `by` has passed: one deadline over a whole exchange.
 async fn within<T>(by: tokio::time::Instant, fut: impl std::future::Future<Output = Result<T, RunnerError>>) -> Result<T, RunnerError> {
     tokio::time::timeout_at(by, fut)
@@ -660,10 +854,24 @@ async fn read_body(body: Incoming) -> Result<Bytes, RunnerError> {
 /// is `broker_upstream`, always 502. A grant the runner or the gateway refused
 /// is the client's to know only for a create that asked for it
 /// ([`map_create_err`]): at any other call the answer is the one the runner
-/// gave before HS-9, `boot_failed`.
+/// gave before HS-9, `boot_failed`. A body over the runner's own limit is
+/// `broker_bad_request` in one sentence of the broker's ([`RunnerError::TooBig`]):
+/// nothing was sent, and nothing of the call is the runner's. What is logged of
+/// a runner's words is what the error holds: for a call that carried a client's
+/// own capabilities, a fixed sentence ([`RunnerError::closed_for_own`]).
 pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
     match e {
-        RunnerError::Refused { status, code, message, grant } => match code.as_str() {
+        RunnerError::TooBig(bytes) => {
+            warn!(bytes, limit = BODY_MAX, what, "the body the broker built for the runner is over its limit; it was not sent");
+            BrokerError::bad(TOO_BIG_FOR_RUNNER)
+        }
+        // Made by `closed_for_own` for a call that carried a part, which `own_refusal` answers
+        // before any other mapping; a call that carried none never has it.
+        RunnerError::BeforeOwn => {
+            warn!(what, "this host's runner is from before a client's own capabilities: it refused the call at the own field");
+            BrokerError::runner_old(what)
+        }
+        RunnerError::Refused { status, code, message, grant, .. } => match code.as_str() {
             "bad_request" | "exists" | "conflict" => {
                 error!(runner_status = status, code = %code, message = %message, what, "the broker made a call the runner refused");
                 BrokerError::internal()
@@ -758,7 +966,10 @@ fn word_of(grant: &Option<(String, String)>) -> Option<&str> {
 
 /// A runner refusal the broker passes on as its own 502 with the runner's
 /// status and code. The runner's words stay in the broker's log; its message
-/// never reaches a client (it may name a path of the host's).
+/// never reaches a client (it may name a path of the host's). For a call that
+/// carried a client's own capabilities the error was closed before it came
+/// here ([`RunnerError::closed_for_own`]): the message logged is the broker's
+/// fixed sentence, and a word is logged only when it is a closed one.
 fn failed_call(status: u16, code: &str, message: &str, word: Option<&str>, what: &str) -> BrokerError {
     warn!(runner_status = status, code = %code, message = %message, word = ?word, what, "the runner failed a call");
     BrokerError::runner_failed(status, code, what)
@@ -795,7 +1006,7 @@ pub fn map_create_err(e: RunnerError, client: &str, sandbox: &str, grants: &[Str
 /// the fallback naming `what` (a create, a grants change, a resume). The same for every call:
 /// the gateway judges all grants before it changes any, so nothing was applied.
 pub fn map_grant_refused(e: RunnerError, client: &str, sandbox: &str, grants: &[String], runner: &str, what: &str, how_refused: &str) -> BrokerError {
-    if let RunnerError::Refused { status, code, message, grant } = &e {
+    if let RunnerError::Refused { status, code, message, grant, .. } = &e {
         let refused = |grant: &str, word: &'static str, gloss: &'static str, how: &str| {
             error!(client = %client, sandbox = %sandbox, runner = %runner, word = %word, runner_status = status, how);
             BrokerError::grant_refused(grant, word, gloss)
@@ -823,6 +1034,55 @@ pub fn map_grant_refused(e: RunnerError, client: &str, sandbox: &str, grants: &[
     map_err(e, what)
 }
 
+/// A create's or a resume's runner call that carried the client's own capabilities, and
+/// failed (proposal 0013; SPEC.md, *A client's own capabilities*). `Some` for the two answers
+/// that are about the part, `None` for every other, which the call maps as it always did.
+///
+/// - `own_refused`: the gateway refused a part of them at the registration, and the call fails
+///   whole, as a refused grant's does: nothing was booted. `where` and `word` are the client's
+///   to know, as `broker_own_refused` (422), only in the gateway's closed forms
+///   ([`crate::rules::own_place_ok`], [`crate::error::own_word`]); a field off its form, a
+///   word that is not closed, a missing one, is 502 with the runner's status and code.
+/// - `BeforeOwn`, a `bad_request` for the field itself in serde's words
+///   (``unknown field `own` ``): the runner is from before a client's own capabilities.
+///   Fail closed: nothing was booted, and the answer says what the host lacks (502,
+///   `broker_upstream`, with the runner's status and code). Any other `bad_request` is the
+///   broker's own fault, as ever ([`map_err`]).
+///
+/// The error is closed before it comes here ([`RunnerError::closed_for_own`], in the runner
+/// client): the runner's message is a fixed sentence of the broker's, a `code` off the runner
+/// API's list is `other`, a grant is kept only when it is one the call sent, by name, with a
+/// closed word, and a `where`/`word` pair is kept only in the gateway's forms. So nothing the
+/// runner said beyond its code is in a log line, an error or a `Debug` line, here or in the
+/// fallthrough to `map_create_err`: the log's "runner's words" are the broker's own for such a
+/// call.
+///
+/// Each is one error line in the broker's log, with the client, the sandbox, the runner and
+/// the word alone: no capability's name, and no byte of a definition, goes to the shared logs
+/// (G-9, H-56).
+pub fn own_refusal(e: &RunnerError, client: &str, sandbox: &str, runner: &str, what: &str) -> Option<BrokerError> {
+    if let RunnerError::BeforeOwn = e {
+        // The runner's words are not logged here: a runner from before the field has none of
+        // them, and a taken one could say anything.
+        error!(client = %client, sandbox = %sandbox, runner = %runner, "this host's runner does not know a client's own capabilities: it refused the call at the own field, as a runner from before them does");
+        return Some(BrokerError::runner_old(what));
+    }
+    let RunnerError::Refused { status, code, message, own, .. } = e else { return None };
+    if code == "own_refused" {
+        if let Some(RefusedOwn(place, word)) = own.as_deref() {
+            if let Some(word) = crate::error::own_word::closed(word).filter(|_| crate::rules::own_place_ok(place)) {
+                error!(client = %client, sandbox = %sandbox, runner = %runner, word = %word, runner_status = status, "the gateway refused the sandbox's own capabilities");
+                return Some(BrokerError::own_refused(place, word));
+            }
+        }
+        // The word alone, and only a closed one, is for the log: a word off the list may be a
+        // definition's own text. The message is the broker's own sentence (the error is closed).
+        let word = own.as_deref().and_then(|RefusedOwn(_, w)| crate::error::own_word::closed(w));
+        return Some(failed_call(*status, code, message, word, what));
+    }
+    None
+}
+
 #[cfg(test)]
 mod map_err_tests {
     use super::*;
@@ -847,6 +1107,7 @@ mod map_err_tests {
             code: code.into(),
             message: "capability registration failed".into(),
             grant: grant.map(|(g, w)| (g.to_string(), w.to_string())),
+            own: None,
         }
     }
 
@@ -1027,7 +1288,7 @@ mod map_err_tests {
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(log, || {
             let _ = map_err(
-                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None },
+                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None, own: None },
                 "a create",
             );
         });
@@ -1048,7 +1309,7 @@ mod map_err_tests {
             ("disks_max_bytes", "a disk of 209715200 bytes is over disks_max_bytes (104857600)", "this host allows at most 104857600 bytes of disk in total (the runner's disks_max_bytes)"),
         ] {
             let said = said.to_string();
-            let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.clone(), grant: None }, "a create");
+            let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.clone(), grant: None, own: None }, "a create");
             assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"), "{key}");
             assert_eq!(e.message, expected, "{key}");
             assert!(e.message.contains(expected.split_whitespace().nth(5).unwrap()), "the host maximum appears: {key}");
@@ -1059,7 +1320,7 @@ mod map_err_tests {
     #[test]
     fn an_unknown_runner_too_big_message_does_not_leak_a_host_path() {
         let said = "the host path /run/private is over a limit that this broker does not know";
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None, own: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host has a maximum lower than the request (the runner's limits)");
         assert!(!e.message.contains("/run/private") && !e.message.contains("host path"));
@@ -1074,7 +1335,7 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into(), grant: None }, "an extend")
+            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into(), grant: None, own: None }, "an extend")
         });
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.upstream, None, "nothing of the runner's travels as fields");
@@ -1086,7 +1347,7 @@ mod map_err_tests {
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("WARN") && out.contains(said) && out.contains("runner_status=400") && out.contains("code=too_long") && out.contains("an extend"), "{out}");
         // The deploy's limit, said as the docs say it.
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into(), grant: None }, "an extend");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into(), grant: None, own: None }, "an extend");
         assert_eq!(
             e.message,
             "this host allows at most 11520 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"
@@ -1100,7 +1361,7 @@ mod map_err_tests {
         for other in ["", "no deadline further than s after the session's start", "no deadline further than 12x s after the session's start", "no deadline further than -5 s after the session's start", "no deadline further than 99999999999999999999 s after the session's start", "no deadline further than 12 s after the session's starts", "no deadline further than 12", "a disk's path, private"] {
             assert_eq!(lifetime_secs_in(other), None, "{other:?}");
         }
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into(), grant: None }, "a resume");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into(), grant: None, own: None }, "a resume");
         assert_eq!(e.code, "broker_bad_request");
         assert_eq!(e.message, "this host allows at most 90 s per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
     }
@@ -1109,7 +1370,7 @@ mod map_err_tests {
     /// its text reaches the client.
     #[test]
     fn a_too_long_of_other_words_is_still_bad_request_and_names_no_number() {
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None, own: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host allows less per session than was asked for (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
         assert!(!e.message.contains("private"));
@@ -1121,10 +1382,306 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None }, "a resume")
+            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None }, "a resume")
         });
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("the broker made a call the runner refused"), "{out}");
+    }
+    /// The `where` and `word` of an `own_refused` answer (proposal 0013): read as two short
+    /// words, passed on to a client only in the gateway's closed forms, and logged as the word
+    /// alone. A runner from before the field refuses the body in serde's words: fail closed, in
+    /// a sentence of the broker's own. Any other answer is none of this. As a create's or a
+    /// start's call goes: the error is closed in the runner client first (`closed_for_own`),
+    /// then read here.
+    #[test]
+    fn a_refused_own_part_is_passed_on_only_in_the_gateway_s_closed_forms() {
+        let parse = |body: &str| Runner::refusal(StatusCode::BAD_REQUEST, body.as_bytes()).closed_for_own(&[]);
+        let said = r#""message":"capability registration failed: the gateway refused the sandbox's own capabilities""#;
+        let e = parse(&format!(r#"{{"error":{{"code":"own_refused",{said},"where":"capability own.x","word":"per_day"}}}}"#));
+        let RunnerError::Refused { own, code, .. } = &e else { panic!("refused") };
+        assert_eq!(own.as_deref(), Some(&RefusedOwn("capability own.x".into(), "per_day".into())));
+        assert_eq!(code, "own_refused");
+        let printed = format!("{e:?}");
+        assert!(printed.contains("RefusedOwn(..)") && !printed.contains("own.x"), "a capability's name is never in a Debug line: {printed}");
+        // A create's: 422 with where and the word; one ERROR line with the word, never the place
+        // (G-9).
+        let (out, e) = logged(|| own_refusal(&e, "maker", "sw-maker-1", "host1", "a create").unwrap());
+        assert_eq!((e.status, e.code), (StatusCode::UNPROCESSABLE_ENTITY, "broker_own_refused"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_own_refused",
+                "message": "the sandbox's own capabilities were refused at capability own.x: per_day",
+                "where": "capability own.x",
+                "word": "per_day",
+            }})
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("ERROR") && out.contains("word=per_day") && out.contains("runner=host1") && out.contains("client=maker") && out.contains("sandbox=sw-maker-1"), "{out}");
+        assert!(!out.contains("own.x"), "no capability's name in the log: {out}");
+        // Off the forms, or a word not closed: 502 with the runner's status and code, and neither
+        // the place nor a word off the list in the log or the answer; the message in the log is
+        // the broker's own, never the runner's.
+        for body in [
+            r#"{"error":{"code":"own_refused","message":"m","where":"capability own.x","word":"per day"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"capability own.x","word":"s3cr3t"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"capability Own.X","word":"per_day"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"upstream api.ownsandbox.example/v1?key=1","word":"no_key"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"part","word":"s3cr3t"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","word":"per_day"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"part"}}"#,
+        ] {
+            let e = parse(body);
+            let (out, e) = logged(|| own_refusal(&e, "maker", "sw-maker-1", "host1", "a create").unwrap());
+            assert_eq!((e.status, e.code, e.upstream.clone()), (StatusCode::BAD_GATEWAY, "broker_upstream", Some((Some(400), Some("own_refused".into())))), "{body}");
+            assert!(out.contains("WARN") && out.contains("the runner failed a call") && out.contains(OWN_CALL_MESSAGE), "{body}: {out}");
+            assert!(!out.contains("own.x") && !out.contains("api.ownsandbox.example") && !out.contains("s3cr3t") && !out.contains("per day"), "{body}: {out}");
+            assert!(e.body()["error"].get("where").is_none() && e.body()["error"].get("word").is_none(), "{body}");
+        }
+        // A runner from before the field: 502 `broker_upstream` with the runner's status and code,
+        // in a sentence that says what the host lacks; the runner's words are not logged, and the
+        // closed error holds none (its Debug prints a fixed word).
+        let e = parse(
+            r#"{"error":{"code":"bad_request","message":"the body: Failed to deserialize the JSON body into the target type: unknown field `own`, expected one of `id`, `vcpus`, `mem_mib`, `disk`, `names`, `any_name`, `deadline_ms`, `daemon_entrypoint`, `bundle`, `cap_enabled`, `principal`, `grants`, `audit_connections`"}}"#,
+        );
+        assert!(matches!(&e, RunnerError::BeforeOwn) && !format!("{e:?}").contains("unknown field"), "{e:?}");
+        let (out, e) = logged(|| own_refusal(&e, "maker", "sw-maker-1", "host1", "a create").unwrap());
+        assert_eq!((e.status, e.code, e.upstream.clone()), (StatusCode::BAD_GATEWAY, "broker_upstream", Some((Some(400), Some("bad_request".into())))));
+        assert_eq!(e.message, "this host's runner is from before a client's own capabilities: it refused a create at the body's own field. An operator's fix: the runner's version");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("ERROR") && out.contains("does not know a client's own capabilities") && out.contains("runner=host1") && !out.contains("unknown field") && !out.contains("daemon_entrypoint"), "{out}");
+        // Any other answer is none of this: the call maps it as it always did, on the closed error.
+        for e in [
+            parse(r#"{"error":{"code":"bad_request","message":"the deadline is in the past"}}"#),
+            parse(r#"{"error":{"code":"bad_request","message":"own must be a JSON object"}}"#),
+            parse(r#"{"error":{"code":"grant_refused","message":"m","grant":"g","word":"kind"}}"#),
+            parse(r#"{"error":{"code":"boot_failed","message":"unknown field `own`"}}"#),
+            RunnerError::Unreachable("unknown field `own`".into()),
+        ] {
+            assert!(own_refusal(&e, "maker", "sw-maker-1", "host1", "a create").is_none(), "{e:?}");
+        }
+        // Read from the answer only as two short words.
+        for body in [
+            r#"{"error":{"code":"own_refused","message":"m","where":"capability own.x"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","word":"per_day"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"capability own.x?x=https://api.ownsandbox.example","word":"per_day"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"","word":"per_day"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":"part","word":"per_day!"}}"#,
+            r#"{"error":{"code":"own_refused","message":"m","where":7,"word":"per_day"}}"#,
+        ] {
+            let RunnerError::Refused { own, .. } = parse(body) else { panic!("refused") };
+            assert!(own.is_none(), "{body}");
+        }
+    }
+
+    /// A call that carried a client's own capabilities keeps of a failed answer the code and the
+    /// status alone (SPEC.md, *A client's own capabilities*): a wrong or a taken runner's
+    /// message, a grant, a place or a word off the forms, and the text of an answer that did not
+    /// read, are in no `Debug` line and no log line, and in no answer a client gets. Every
+    /// mapping the call goes through (`own_refusal`, `map_create_err`, `map_err`) logs the fixed
+    /// sentence in the message's place. A call that carried no part is not touched: its error is
+    /// as it was, the runner's words and all.
+    #[test]
+    fn a_failed_call_that_carried_a_part_keeps_the_code_alone() {
+        let secret = "t_0wn-K9e2F6a1B4c7D8e3F5a0";
+        // The same key in lower case: a plain word to the grant's filter, so what a raw error keeps.
+        let low = secret.to_lowercase();
+        let parse = |status: StatusCode, body: &str| Runner::refusal(status, body.as_bytes());
+        // (a) `own_refused` with a bad `where` and the key in the message: the pair is kept only
+        // in the gateway's forms (a place that is not one is dropped, with a closed word).
+        let raw = parse(
+            StatusCode::BAD_REQUEST,
+            &format!(r#"{{"error":{{"code":"own_refused","message":"at api.ownsandbox.example with {secret}","where":"upstream api.ownsandbox.example","word":"no_key"}}}}"#),
+        );
+        assert!(format!("{raw:?}").contains(secret), "the raw error holds the runner's words, as it always did");
+        let e = raw.closed_for_own(&[]);
+        let RunnerError::Refused { status, code, message, grant, own } = &e else { panic!("refused") };
+        assert_eq!((*status, code.as_str(), message.as_str()), (400, "own_refused", OWN_CALL_MESSAGE));
+        assert!(grant.is_none() && own.is_none(), "a place off the forms is dropped: {own:?}");
+        let printed = format!("{e:?}");
+        assert!(printed.contains("own_refused") && printed.contains(OWN_CALL_MESSAGE), "{printed}");
+        for not in [secret, "api.ownsandbox.example", "no_key", "with"] {
+            assert!(!printed.contains(not), "{not:?} is in a Debug line: {printed}");
+        }
+        // (a) with a place and a word in the forms: both kept, for the client's answer alone.
+        let e = parse(StatusCode::BAD_REQUEST, &format!(r#"{{"error":{{"code":"own_refused","message":"{secret}","where":"capability own.x","word":"per_day"}}}}"#)).closed_for_own(&[]);
+        let RunnerError::Refused { own, .. } = &e else { panic!("refused") };
+        assert_eq!(own.as_deref(), Some(&RefusedOwn("capability own.x".into(), "per_day".into())));
+        // (b) another code with the key in the message, and a grant the broker never asked for
+        // (the lower-case key, which the plain-word filter takes).
+        let e = parse(StatusCode::INTERNAL_SERVER_ERROR, &format!(r#"{{"error":{{"code":"internal","message":"{secret} at /run/private","grant":"{low}","word":"{low}"}}}}"#)).closed_for_own(&[]);
+        let RunnerError::Refused { status, code, message, grant, own } = &e else { panic!("refused") };
+        assert_eq!((*status, code.as_str(), message.as_str()), (500, "internal", OWN_CALL_MESSAGE));
+        assert!(grant.is_none() && own.is_none(), "{}", format!("{e:?}"));
+        let printed = format!("{e:?}");
+        assert!(printed.contains("internal") && !printed.contains(secret) && !printed.contains(&low) && !printed.contains("/run/private"), "{printed}");
+        // (c) a body that is not JSON: as unreachable, with the byte count alone, as ever.
+        let not_json = format!("{secret} is not JSON");
+        let e = parse(StatusCode::BAD_GATEWAY, &not_json).closed_for_own(&[]);
+        assert!(matches!(&e, RunnerError::Unreachable(why) if *why == format!("an error that does not read ({} bytes)", not_json.len())), "{e:?}");
+        // A 2xx answer that does not read: serde's words may hold a value of it; the start of the
+        // reason stays, the rest does not.
+        let unread = Runner::parse::<Guest>(StatusCode::CREATED, br#"{"id":"v-1-1","state":"running","vcpus":"t_0wn-K9e2F6a1B4c7D8e3F5a0"}"#).unwrap_err();
+        assert!(format!("{unread:?}").contains(secret), "the raw one quotes the answer: {unread:?}");
+        let e = unread.closed_for_own(&[]);
+        assert!(matches!(&e, RunnerError::Unreachable(why) if why == UNREAD), "{e:?}");
+        // Every mapping logs the fixed sentence in the message's place, and nothing of the key.
+        let raw = || {
+            parse(
+                StatusCode::BAD_REQUEST,
+                &format!(r#"{{"error":{{"code":"own_refused","message":"{secret}","where":"upstream api.ownsandbox.example","word":"no_key"}}}}"#),
+            )
+        };
+        for (out, _) in [
+            logged(|| own_refusal(&raw().closed_for_own(&[]), "maker", "sw-maker-1", "host1", "a create").unwrap()),
+            logged(|| map_create_err(raw().closed_for_own(&[]), "maker", "sw-maker-1", &[], "host1")),
+            logged(|| map_err(raw().closed_for_own(&[]), "a create")),
+        ] {
+            assert!(out.contains(OWN_CALL_MESSAGE) && !out.contains(secret) && !out.contains("api.ownsandbox.example"), "{out}");
+        }
+        // A `too_big` or a `too_long` is not read for its maximum on such a call: the runner's
+        // message is not the broker's to parse any more.
+        let e = parse(StatusCode::BAD_REQUEST, r#"{"error":{"code":"too_big","message":"mem_mib over mem_mib_max (2048)"}}"#).closed_for_own(&[]);
+        let e = map_err(e, "a create");
+        assert_eq!((e.status, e.code, e.message.as_str()), (StatusCode::BAD_REQUEST, "broker_bad_request", "this host has a maximum lower than the request (the runner's limits)"));
+        // A call that carried no part: as it was.
+        let raw = parse(StatusCode::BAD_REQUEST, &format!(r#"{{"error":{{"code":"too_big","message":"{secret}: mem_mib over mem_mib_max (2048)"}}}}"#));
+        let e = map_err(raw, "a create");
+        assert_eq!(e.message, "this host allows at most 2048 MiB of guest memory (the runner's mem_mib_max)");
+        let RunnerError::Refused { grant, own, message, .. } = parse(StatusCode::BAD_REQUEST, &format!(r#"{{"error":{{"code":"grant_refused","message":"{secret}","grant":"{low}","word":"{low}"}}}}"#)) else { panic!("refused") };
+        assert_eq!((grant.is_some(), own.is_none(), message.contains(secret)), (true, true, true), "a lower-case key is a plain word to the raw filter");
+    }
+
+    /// A `code` that is not one of the runner API's is not kept for a call that carried a part
+    /// ([`CODES`], docs/runner.md, *The API*): a taken runner could write a key there, and a
+    /// code reaches a log line, a client's `upstream_code` and a `Debug` line as it is (`clean_code`
+    /// takes any plain word). It becomes [`OTHER_CODE`] before the error is formatted, logged or
+    /// mapped; each of the runner API's codes is kept as it came.
+    #[test]
+    fn a_code_off_the_runner_api_s_list_becomes_other_for_a_call_that_carried_a_part() {
+        let secret = "t_0wn-K9e2F6a1B4c7D8e3F5a0";
+        let parse = |code: &str| Runner::refusal(StatusCode::BAD_REQUEST, format!(r#"{{"error":{{"code":"{code}","message":"m"}}}}"#).as_bytes());
+        let raw = parse(secret);
+        assert!(format!("{raw:?}").contains(secret), "the raw error keeps the code, as it always did");
+        let e = raw.closed_for_own(&[]);
+        let printed = format!("{e:?}");
+        assert!(printed.contains(OTHER_CODE) && printed.contains(OWN_CALL_MESSAGE) && !printed.contains(secret), "{printed}");
+        // The client's answer carries the fallback as `upstream_code`, and its message names it; the
+        // log has the fallback in the code's place. Through every mapping of such a call.
+        let (out, e) = logged(|| own_refusal(&e, "maker", "sw-maker-1", "host1", "a create").unwrap_or_else(|| map_err(e, "a create")));
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {"code": "broker_upstream", "message": "the runner failed a create (400, other)", "upstream_status": 400, "upstream_code": "other"}})
+        );
+        assert!(out.contains("WARN") && out.contains("code=other") && out.contains(OWN_CALL_MESSAGE) && !out.contains(secret), "{out}");
+        let (out, e) = logged(|| map_err(parse(secret).closed_for_own(&[]), "a resume"));
+        assert_eq!(e.body()["error"]["upstream_code"], "other");
+        assert!(out.contains("code=other") && !out.contains(secret), "{out}");
+        // Each code of the list is kept as it came: `own_refused` among them, so the gateway's
+        // refusal is still the client's, and `bad_request` still says a runner from before.
+        for code in CODES {
+            let RunnerError::Refused { code: kept, .. } = parse(code).closed_for_own(&[]) else { panic!("refused") };
+            assert_eq!(kept, *code);
+        }
+        // A call that carried no part is not touched: the runner's code travels as it came.
+        let e = map_err(parse(secret), "a create");
+        assert_eq!(
+            (e.body()["error"]["upstream_code"].as_str(), e.message.as_str()),
+            (Some(secret), format!("the runner failed a create (400, {secret})").as_str()),
+            "without a part, the runner's code travels as it came"
+        );
+    }
+
+    /// A refused grant is kept for a call that carried a part when, and only when, it is one of
+    /// the grants the call sent, by name, and its word is a closed one: then a create's client
+    /// learns of it as it does without a part (409, naming it), and any other call is answered as
+    /// it is without a part. Anything else (a grant the call did not ask for, the key included; a
+    /// word off the list; a missing field) is dropped, and nothing of it reaches a `Debug` line, a
+    /// log line or an answer.
+    #[test]
+    fn a_refused_grant_of_the_call_is_kept_for_a_part_carrying_call_and_nothing_else_is() {
+        let secret = "t_0wn-K9e2F6a1B4c7D8e3F5a0".to_lowercase();
+        let grants = ["gh.read".to_string(), "git.push".to_string()];
+        let parse = |sent: &[String], grant: &str, word: &str| {
+            Runner::refusal(
+                StatusCode::BAD_REQUEST,
+                format!(r#"{{"error":{{"code":"grant_refused","message":"the gateway refused {grant}","grant":"{grant}","word":"{word}"}}}}"#).as_bytes(),
+            )
+            .closed_for_own(sent)
+        };
+        // (1) One of the call's grants, with a closed word: kept, and the create's answer is the 409
+        // it is without a part; the grant's name is in the answer alone (G-9).
+        let e = parse(&grants, "git.push", "over_ceiling");
+        let RunnerError::Refused { grant, message, .. } = &e else { panic!("refused") };
+        assert_eq!(
+            (grant.as_ref().map(|(g, w)| (g.as_str(), w.as_str())), message.as_str()),
+            (Some(("git.push", "over_ceiling")), OWN_CALL_MESSAGE),
+            "the runner's words are not kept"
+        );
+        let (out, e) = logged(|| map_create_err(e, "maker", "sw-maker-1", &grants, "host1"));
+        assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "broker_grant_refused"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_grant_refused",
+                "message": "the grant \"git.push\" was refused: over_ceiling (a limit of its is over the menu's ceiling for it)",
+                "grant": "git.push",
+                "word": "over_ceiling",
+            }})
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("word=over_ceiling") && !out.contains("git.push") && !out.contains("the gateway refused git.push"), "the runner's words and the grant's name are not in the log: {out}");
+        // A resume: the answer it gets without a part, 502 `boot_failed`; the word in the log alone.
+        let (out, e) = logged(|| map_err(parse(&grants, "git.push", "over_ceiling"), "a resume"));
+        assert_eq!(e.body(), BrokerError::runner_failed(502, "boot_failed", "a resume").body());
+        assert!(out.contains("word=Some(\"over_ceiling\")") && out.contains(OWN_CALL_MESSAGE) && !out.contains("git.push"), "{out}");
+        // (2) A grant the call did not ask for (the key in lower case, a plain word to the raw
+        // filter), a word off the list, a missing field: dropped, and the plain failure, with
+        // nothing of it in a `Debug` line, the log or the answer.
+        for (grant, word) in [("docs.search", "over_ceiling"), (secret.as_str(), "over_ceiling"), ("git.push", "refused"), ("", "over_ceiling")] {
+            let e = parse(&grants, grant, word);
+            let RunnerError::Refused { grant: kept, .. } = &e else { panic!("refused") };
+            assert!(kept.is_none(), "{grant} {word}: {e:?}");
+            let printed = format!("{e:?}");
+            assert!(!printed.contains(&secret) && !printed.contains("docs.search") && !printed.contains("over_ceiling"), "{grant} {word}: {printed}");
+            let (out, e) = logged(|| map_create_err(e, "maker", "sw-maker-1", &grants, "host1"));
+            assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"), "{grant} {word}");
+            assert_eq!(e.body()["error"]["upstream_code"], "grant_refused", "{grant} {word}");
+            assert!(e.body()["error"].get("grant").is_none() && e.body()["error"].get("word").is_none(), "{grant} {word}");
+            assert!(out.contains("word=None") && !out.contains(&secret) && !out.contains("docs.search") && !out.contains("over_ceiling"), "{grant} {word}: {out}");
+            let (out, e) = logged(|| map_err(parse(&grants, grant, word), "a resume"));
+            assert_eq!(e.body(), BrokerError::runner_failed(502, "boot_failed", "a resume").body(), "{grant} {word}");
+            assert!(out.contains("word=None") && !out.contains(&secret) && !out.contains("git.push"), "{grant} {word}: {out}");
+        }
+        // (3) A call that sent no grants: none is kept, however plain the pair.
+        let RunnerError::Refused { grant, .. } = parse(&[], "git.push", "over_ceiling") else { panic!("refused") };
+        assert!(grant.is_none());
+        // A call that carried no part is not touched: the raw error keeps the pair whatever it
+        // says, and the mapping judges it as ever.
+        let RunnerError::Refused { grant, .. } = Runner::refusal(
+            StatusCode::BAD_REQUEST,
+            format!(r#"{{"error":{{"code":"grant_refused","message":"m","grant":"{secret}","word":"over_ceiling"}}}}"#).as_bytes(),
+        ) else {
+            panic!("refused")
+        };
+        assert_eq!(grant.as_ref().map(|(g, w)| (g.as_str(), w.as_str())), Some((secret.as_str(), "over_ceiling")));
+    }
+
+    /// A create's or a start's body over the runner's limit is not sent, and is one sentence of
+    /// the broker's, `broker_bad_request`: nothing of the runner's, for there is no answer.
+    #[test]
+    fn a_body_over_the_runner_s_limit_is_refused_by_the_broker_first() {
+        let (out, e) = logged(|| map_err(RunnerError::TooBig(64 * 1024 + 1), "a create"));
+        assert_eq!((e.status, e.code, e.message.as_str()), (StatusCode::BAD_REQUEST, "broker_bad_request", TOO_BIG_FOR_RUNNER));
+        assert_eq!(e.body(), serde_json::json!({"error": {"code": "broker_bad_request", "message": TOO_BIG_FOR_RUNNER}}));
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("WARN") && out.contains("not sent") && out.contains("bytes=65537") && out.contains("limit=65536") && out.contains("a create"), "{out}");
+        // Through a create's own mapping, as a part-carrying call that fit no more would go.
+        let (out, e) = logged(|| own_refusal(&RunnerError::TooBig(70_000), "maker", "sw-maker-1", "host1", "a create").unwrap_or_else(|| map_create_err(RunnerError::TooBig(70_000), "maker", "sw-maker-1", &[], "host1")));
+        assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
+        assert_eq!(e.body()["error"].as_object().unwrap().len(), 2, "{}", e.body());
+        assert_eq!(out.lines().count(), 1, "{out}");
     }
 }

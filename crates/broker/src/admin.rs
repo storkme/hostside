@@ -346,6 +346,11 @@ fn what_base(r: &AuditRow) -> String {
             if d["by"] == "control" {
                 out += " (by control)";
             }
+            // A revoke's row: the client's own capabilities it removed with the grants, by name.
+            let own = names(&d["own"]);
+            if !own.is_empty() {
+                out += &format!(", own capabilities {own} removed");
+            }
             out
         }
         kind::CREATE => {
@@ -373,6 +378,11 @@ fn what_base(r: &AuditRow) -> String {
             if !env.is_empty() {
                 out += &format!(", env {env}");
             }
+            // The client's own capabilities it was made with: their names alone are recorded.
+            let own = names(&d["own"]);
+            if !own.is_empty() {
+                out += &format!(", own capabilities {own}");
+            }
             if d["undone"] == true {
                 out += " (undone: its client hung up)";
             }
@@ -382,6 +392,12 @@ fn what_base(r: &AuditRow) -> String {
             let mut out = format!("was {}", text(&d["was"]));
             if d["by"] == "control" {
                 out += if d["held"] == true { " (by control, held)" } else { " (by control)" };
+            }
+            // A revoke that stopped the guest: the client's own capabilities that went with the
+            // session, by name.
+            let own = names(&d["own"]);
+            if !own.is_empty() {
+                out += &format!(", own capabilities {own} removed");
             }
             out
         }
@@ -416,6 +432,11 @@ fn what_base(r: &AuditRow) -> String {
             let mut out = format!("was {}, profile {}", text(&d["was"]), listed_net(d, "profiles", "profile", "allow"));
             if let Some(mb) = d["disk_mb"].as_i64() {
                 out += &format!(", disk grown to {mb} MiB");
+            }
+            // The client's own capabilities this resume gave it: their names alone are recorded.
+            let own = names(&d["own"]);
+            if !own.is_empty() {
+                out += &format!(", own capabilities {own}");
             }
             out
         }
@@ -562,6 +583,8 @@ pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
             Ok(Ok(vms)) => Ok(vms.into_iter().map(|g| (g.id.clone(), g)).collect()),
             Ok(Err(runner::RunnerError::Refused { code, .. })) => Err(format!("refused the list ({})", clean(&code))),
             Ok(Err(runner::RunnerError::Unreachable(why))) => Err(clean(&why)),
+            // A list builds no body, and carries no part: neither is answered to it.
+            Ok(Err(runner::RunnerError::TooBig(_))) | Ok(Err(runner::RunnerError::BeforeOwn)) => Err("an answer the broker cannot use".into()),
             Err(_) => Err("did not answer in time".into()),
         };
         live.insert(name.clone(), listed);
@@ -884,6 +907,27 @@ mod tests {
         );
         // A refused call is its code alone.
         assert_eq!(what(&mk(kind::PROFILE, json!({"refused": "broker_widen"}))), "refused: broker_widen");
+    }
+
+    /// The client's own capabilities a create or a resume carried are recorded as names alone,
+    /// and the line says those and nothing more of them.
+    #[test]
+    fn what_says_the_own_capabilities_by_their_names() {
+        let mk = |kind: &str, details: Value| AuditRow {
+            id: 1,
+            at: 0,
+            client: "maker".into(),
+            sandbox: Some("sw-maker-1".into()),
+            kind: kind.into(),
+            details,
+        };
+        let made = what(&mk(kind::CREATE, json!({"persistent": true, "vcpus": 1, "mem_mb": 512, "disk_mb": 1024, "profiles": ["github"], "own": ["own.search", "own.weather"]})));
+        assert!(made.ends_with(", own capabilities own.search,own.weather"), "{made}");
+        let resumed = what(&mk(kind::RESUME, json!({"was": "stopped", "profiles": ["github"], "own": ["own.search"]})));
+        assert_eq!(resumed, "was stopped, profile github, own capabilities own.search");
+        // None: nothing is said.
+        assert_eq!(what(&mk(kind::CREATE, json!({"persistent": true, "vcpus": 1, "mem_mb": 512, "disk_mb": 1024, "profiles": ["github"]}))), "profile github, persistent, 1 vcpu, 512 MiB, disk 1024 MiB");
+        assert_eq!(what(&mk(kind::RESUME, json!({"was": "stopped", "profiles": ["github"]}))), "was stopped, profile github");
     }
 
     #[test]

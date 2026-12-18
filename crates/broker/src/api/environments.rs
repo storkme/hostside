@@ -49,11 +49,13 @@ pub(crate) fn object(app: &App, e: &Env) -> Value {
 }
 
 /// A runner's failure of a call on an environment's disk (the seal, a delete owed): always
-/// `broker_upstream`, with the runner's status and code when it answered a refusal.
+/// `broker_upstream`, with the runner's status and code when it answered a refusal. Neither call
+/// builds a body over the runner's limit or carries a part, so neither other outcome is made.
 pub(crate) fn upstream(e: RunnerError, what: &str) -> BrokerError {
     match e {
         RunnerError::Refused { status, code, .. } => BrokerError::runner_failed(status, &code, what),
         RunnerError::Unreachable(_) => BrokerError::upstream(format!("the runner gave no answer the broker can use to {what}")),
+        RunnerError::TooBig(_) | RunnerError::BeforeOwn => BrokerError::internal(),
     }
 }
 

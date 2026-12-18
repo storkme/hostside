@@ -857,8 +857,8 @@ async fn put_grants_failure_fails_closed_by_stopping_guest() {
 
 /// F-6: `control revoke`, `PUT /grants`, and `resume` use the row's boot-time
 /// `cap_enabled`, not just current config `has_caps()`, so dropping caps from
-/// config and restarting the broker still cuts 1081 on revoke (and 409 "not
-/// enabled" is treated as already closed).
+/// config and restarting the broker still cuts 1081 on revoke (and a runner
+/// disagreement fails closed).
 #[tokio::test]
 async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
     let _ = logs();
@@ -915,7 +915,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
 
     // 3. Opposite drift: a sandbox booted WITHOUT caps when caps are later added to
     // config refuses widening on PUT /grants (409) and skips 1081 on control revoke,
-    // and if runner ever returns 409 "not enabled" on revoke, it treats it as closed.
+    // and a runner disagreement on revoke stops the guest.
     let h2 = start_ctl().await;
     let no_cap_sb = h2.create("assistant", json!({"persistent": true})).await;
     assert_eq!(
@@ -971,7 +971,7 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
     assert_eq!(h2.reqs_to("PUT", "/grants").len(), grants_before);
 
     // If DB says cap_enabled = 1 while runner has cap_enabled = false (409 "not enabled"),
-    // control revoke treats 409 as already closed and does not stop the guest.
+    // control revoke fails closed and stops the guest.
     h2.fake.lock().unwrap().vms.get_mut(&h2.vm_id(&no_cap_bot)).unwrap().cap_enabled = false;
     h2.sql_exec(
         "UPDATE sandboxes SET cap_enabled = 1 WHERE name = ?1",
@@ -981,8 +981,8 @@ async fn revoke_cuts_runner_grants_even_after_config_drops_caps() {
         .ctl("POST", &format!("/control/v1/sandboxes/{no_cap_bot}/revoke"), None)
         .await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.json()["stopped"], false);
-    assert_eq!(h2.status_of(&no_cap_bot), "running");
+    assert_eq!(r.json()["stopped"], true);
+    assert_eq!(h2.status_of(&no_cap_bot), "stopped");
 }
 
 /// F-7: `control revoke` sets a sticky `revoked = 1` mark on the row so even an

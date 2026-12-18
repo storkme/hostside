@@ -787,6 +787,14 @@ impl ClientCfg {
         self.trusted && !self.written.profiles
     }
 
+    /// May this client send capabilities of its own (`own`, SPEC.md, *A client's own
+    /// capabilities*; proposal 0013's H-62)? A trusted client whose config writes neither
+    /// `profiles` nor `widen`: as for `allow`, a written `profiles` is the operator's bound, and
+    /// a written `widen` judges every change. The one place the condition is written.
+    pub fn may_own(&self) -> bool {
+        self.trusted && !self.written.profiles && !self.written.widen
+    }
+
     /// `deny-all` always exists; everything else comes from config.
     pub fn profile(&self, name: &str) -> Option<Profile> {
         if name == "deny-all" {
@@ -1890,6 +1898,12 @@ impl Config {
                         "client {name}: grant {cap_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
                     ));
                 }
+                // A grant may not be named `own.…` (proposal 0013): that prefix is a client's own
+                // capabilities, which are sent with a sandbox and never granted. One sentence,
+                // naming the rule alone, as every refusal of such a name does.
+                if crate::rules::is_own_grant(cap_name) {
+                    p.push(format!("client {name}: {}", crate::rules::OWN_GRANT));
+                }
                 match &g.scope_name {
                     // A named scope must be one of the client's. Its table's
                     // shape was judged with the scope, once: not again here.
@@ -1932,6 +1946,12 @@ impl Config {
                 }
                 let mut said = BTreeSet::new();
                 for cap_name in caps {
+                    if crate::rules::is_own_grant(cap_name) {
+                        if said.insert(cap_name) {
+                            p.push(format!("client {name}: grant_set {set_name:?}: {}", crate::rules::OWN_GRANT));
+                        }
+                        continue;
+                    }
                     if !a.grants.contains_key(cap_name) && said.insert(cap_name) {
                         p.push(format!(
                             "client {name}: grant_set {set_name:?} references unknown grant {cap_name:?}"
@@ -2507,6 +2527,29 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    /// A grant named `own.…` (proposal 0013, stage 2) is refused at load and by `--check-config`,
+    /// as other bad grant names are: for a client's grant and for a grant set's entry, each once,
+    /// in the one sentence ([`crate::rules::OWN_GRANT`]), which names the rule alone and never the
+    /// name. The client is named, as every client's problem is; the grant is found by its prefix.
+    #[test]
+    fn a_grant_named_own_dot_is_refused_at_load() {
+        let sentence = crate::rules::OWN_GRANT;
+        let err = Config::parse(&format!("{BASE}\ngrants = {{ \"own.x\" = {{}} }}\n")).unwrap_err();
+        assert_eq!(err, format!("client assistant: {sentence}"));
+        // The grant, and the set's entries (a name said once, however often the set names it; a
+        // set's other names are judged as ever).
+        let err = Config::parse(&format!(
+            "{BASE}\ngrants = {{ \"own.x\" = {{}}, \"ok.cap\" = {{}} }}\ngrant_sets = {{ s = [\"own.x\", \"own.x\", \"ok.cap\", \"own.\"] }}\n"
+        ))
+        .unwrap_err();
+        let want = format!(
+            "client assistant: {sentence}\nclient assistant: grant_set \"s\": {sentence}\nclient assistant: grant_set \"s\": {sentence}"
+        );
+        assert_eq!(err, want, "{err}");
+        // A grant of the client's that merely starts with `own` is a grant.
+        Config::parse(&format!("{BASE}\ngrants = {{ \"own\" = {{}}, \"owncap.x\" = {{}} }}\ngrant_sets = {{ s = [\"own\", \"owncap.x\"] }}\n")).unwrap();
     }
 
     /// A pull-request setup under `assistant`, as an operator writes it:

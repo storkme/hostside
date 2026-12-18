@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A project's own capabilities · hostside</title>
+<meta name="description" content="A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put .hostside/capabilities.toml at the checkout root,">
+<link rel="canonical" href="https://hostside.dev/docs/capabilities-file.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="A project&#x27;s own capabilities · hostside">
+<meta property="og:description" content="A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put .hostside/capabilities.toml at the checkout root,">
+<meta property="og:url" content="https://hostside.dev/docs/capabilities-file.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./capabilities-file.html" aria-current="page">A project's own capabilities</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="project-capabilities">Project capabilities</h1>
+<p>A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put <code>.hostside/capabilities.toml</code> at the checkout root, alongside <code>.hostside/env/</code>. <code>hostside up</code> reads it before building; <code>hostside new --own FILE</code> and <code>hostside resume BOX --own FILE</code> read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.</p>
+<p>The <code>[upstreams.NAME]</code> and <code>[capabilities."own.NAME"]</code> tables use the HTTP upstream and HTTP route keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. Stage 1 supports HTTP routes only: no API or MCP shapes, git, socket tools or <code>per_day</code>. Upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities.</p>
+<p>An upstream may omit <code>auth</code>, or specify <code>kind = "bearer"</code> or <code>kind = "header"</code> (the latter also needs <code>header</code>) and exactly one key source:</p>
+<ul>
+<li><p><code>env = "VARIABLE"</code> reads a nonempty environment variable.</p></li>
+<li><p><code>file = "/absolute/path"</code> or <code>file = "~/path"</code> reads a file on the client's machine, expanding <code>~/</code> from <code>HOME</code>. The opened file must be regular and owned by the caller, with no group or other permissions. Use <code>chmod 600 FILE</code>; <code>--allow-open-key-file</code> relaxes only the group-or-others permission refusal for one command and prints a warning: a key file that is not a regular file or is not the caller's is still refused.</p></li>
+<li><p><code>helper = "NAME"</code> names a helper you defined in <code>$XDG_CONFIG_HOME/hostside/helpers.toml</code>, or <code>~/.config/hostside/helpers.toml</code> when <code>XDG_CONFIG_HOME</code> is unset. For example:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[helpers.token]</span>
+<span class="hl-key">command</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/usr/local/bin/my-token-helper"</span><span class="hl-punct">,</span> <span class="hl-string">"search"</span><span class="hl-punct">]</span>
+</code></pre>
+<p>The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. A helper's short-lived token is not refreshed in a running sandbox: stop and resume with <code>--own</code> to send a fresh one.</p></li>
+</ul>
+<p>Keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.</p>
+<h2 id="approval-and-refusals">Approval and refusals</h2>
+<p>A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only <code>yes</code> approves. With no terminal it sends nothing and prints <code>--trust DIGEST</code> for scripts. <code>--trust</code> must match the current bytes. Approvals are remembered in <code>$XDG_STATE_HOME/hostside/trusted-capabilities</code>, or <code>~/.local/state/hostside/trusted-capabilities</code>; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.</p>
+<p>A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, name without <code>own.</code>, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset <code>HOME</code>, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from <code>--trust</code>, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. These failures stop <code>up</code> before its build or create.</p>
+<p>The following refusals have these remedies:</p>
+<ul>
+<li><code>--own FILE</code> where <code>FILE</code> is missing or unreadable: provide a readable capabilities file.</li>
+<li><code>--trust</code> or <code>--allow-open-key-file</code> without <code>--own</code> (on <code>new</code> or <code>resume</code>): this is a usage error; supply <code>--own FILE</code> or remove the option.</li>
+<li><code>up</code> with either option and no <code>.hostside/capabilities.toml</code>: <code>hostside: no .hostside/capabilities.toml to apply these options to</code>, exit 2; add that file or remove the option.</li>
+<li>An upstream with no capability uses: add a capability using it or remove the upstream.</li>
+<li>A trust directory or helpers file with loose permissions: fix its ownership and permissions so it is owned by you and not writable by group or others.</li>
+<li>The trust file itself is a symlink (<code>cannot open …/trusted-capabilities</code>): hostside does not follow a link there. Remove the link and let hostside create the file.</li>
+<li>A path with a newline is stored escaped in the trust file; no action is needed.</li>
+</ul>
+<p>A helper has 30 seconds; if its own process has not exited by then, hostside ends it and every process in its group, and the command fails. A helper that exits and leaves a process running has left it running: hostside takes everything in the helper's output pipe at the moment it sees the helper exit, and does not follow what the helper started. (So a process the helper left running should not write to the output it inherited: bytes it writes in that instant would be taken as part of the key.) A helper's output over 8 KiB is refused.</p>
+<h2 id="example">Example</h2>
+<pre tabindex="0"><code class="language-toml"><span class="hl-comment"># .hostside/capabilities.toml</span>
+<span class="hl-section">[upstreams.search]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://search.example.com"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer"</span><span class="hl-punct">,</span> <span class="hl-key">env</span> <span class="hl-punct">=</span> <span class="hl-string">"SEARCH_KEY"</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[upstreams.tracker]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
+<span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://tracker.example.com"</span>
+<span class="hl-key">auth</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"bearer"</span><span class="hl-punct">,</span> <span class="hl-key">file</span> <span class="hl-punct">=</span> <span class="hl-string">"~/.config/keys/tracker"</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."own.search.query"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"search"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/v1/search"</span>
+<span class="hl-key">allow_query_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"q"</span><span class="hl-punct">]</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span> <span class="hl-punct">}</span>
+
+<span class="hl-section">[capabilities."own.tracker.list"]</span>
+<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
+<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"tracker"</span>
+<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
+<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/v1/issues"</span>
+<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span> <span class="hl-punct">}</span>
+</code></pre>
+<p>On first use, <code>hostside up</code> prints the following to stderr (paths and digest depend on the file):</p>
+<pre tabindex="0"><code class="language-text">hostside: /project/.hostside/capabilities.toml asks for capabilities of this project's own:
+
+  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
+  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+
+A sandbox made here can call those hosts through these routes, with the keys named. The keys are read
+from your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.
+file: /project/.hostside/capabilities.toml
+digest: sha256:&lt;digest&gt;
+Send them? Only "yes" approves this file as it is now: yes
+hostside: sending this project's own capabilities:
+  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
+  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+</code></pre>
+<p>The build and create follow. Inside the sandbox, call the route and inspect available grants:</p>
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/call/own.search.query?q=example'</span>
+curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/_grants'</span>
+</code></pre>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./recipes.html"><span>Previous</span><strong>← Recipes</strong></a>
+        <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/capabilities-file.md">docs/capabilities-file.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#approval-and-refusals">Approval and refusals</a></li>
+<li class="toc-2"><a href="#example">Example</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

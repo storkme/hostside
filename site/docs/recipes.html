@@ -76,6 +76,7 @@
 <li><a href="./spec.html">API specification</a></li>
 <li><a href="./cli.html">Command-line client</a></li>
 <li><a href="./recipes.html" aria-current="page">Recipes</a></li>
+<li><a href="./capabilities-file.html">A project's own capabilities</a></li>
 <li><a href="./cap.html">The capability gateway</a></li>
 <li><a href="./changes.html">Changes</a></li>
 </ul>
@@ -103,6 +104,7 @@ that names it.</p>
 directory reaches the guest as any upload does, and the broker stores the
 digest the client gives and never checks it. A client that does not use
 <code>hostside</code> makes the same calls itself and may frame its own digest.</p>
+<p>A checkout can also have <a href="capabilities-file.html">project capabilities</a> in <code>.hostside/capabilities.toml</code>; <code>hostside up</code> reads that file before building.</p>
 <h2 id="the-directory">The directory</h2>
 <pre tabindex="0"><code>rust-web/
   recipe.toml
@@ -553,7 +555,7 @@ proof.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cli.html"><span>Previous</span><strong>← Command-line client</strong></a>
-        <a class="next" href="./cap.html"><span>Next</span><strong>The capability gateway →</strong></a>
+        <a class="next" href="./capabilities-file.html"><span>Next</span><strong>A project's own capabilities →</strong></a>
       </nav>
       <footer class="doc-foot">
         Source: <a href="https://github.com/storkme/hostside/blob/main/docs/recipes.md">docs/recipes.md</a>

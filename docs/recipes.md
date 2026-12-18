@@ -13,6 +13,8 @@ directory reaches the guest as any upload does, and the broker stores the
 digest the client gives and never checks it. A client that does not use
 `hostside` makes the same calls itself and may frame its own digest.
 
+A checkout can also have [project capabilities](capabilities-file.md) in `.hostside/capabilities.toml`; `hostside up` reads that file before building.
+
 ## The directory
 
 ```

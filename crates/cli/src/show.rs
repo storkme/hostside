@@ -309,6 +309,9 @@ pub fn sandbox(b: &Value) -> String {
     if let Some(g) = names(b.get("grants")) {
         add("grants", g);
     }
+    if let Some(own) = names(b.get("own")) {
+        add("own", own);
+    }
     add(
         "kept",
         match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
@@ -713,6 +716,14 @@ mod tests {
              github.com          1        -        -\n\
              registry.npmjs.org  4        -        tls_name 2\n"
         );
+    }
+
+    #[test]
+    fn sandbox_own_row_only_when_present() {
+        let with = sandbox(&json!({"own": ["own.a", "own.b"]}));
+        assert!(with.lines().any(|line| line.starts_with("own ") && line.contains("own.a, own.b")), "{with}");
+        let without = sandbox(&json!({}));
+        assert!(!without.lines().any(|line| line.starts_with("own ")), "{without}");
     }
 
     #[test]

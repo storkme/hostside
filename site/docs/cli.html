@@ -76,6 +76,7 @@
 <li><a href="./spec.html">API specification</a></li>
 <li><a href="./cli.html" aria-current="page">Command-line client</a></li>
 <li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./capabilities-file.html">A project's own capabilities</a></li>
 <li><a href="./cap.html">The capability gateway</a></li>
 <li><a href="./changes.html">Changes</a></li>
 </ul>
@@ -194,6 +195,8 @@ the way to the help. Help and usage errors are styled on a terminal and plain
 elsewhere, or with <code>NO_COLOR</code> set (<code>CLICOLOR_FORCE</code> styles them anyway).
 hostside's own error lines (<code>hostside: code: message ...</code>) are always plain
 and one line, for scripts.</p>
+<h2 id="project-capabilities">Project capabilities</h2>
+<p><code>new</code> and <code>resume</code> accept <code>--own FILE</code> to send a project capabilities file; <code>--trust DIGEST</code> approves its exact SHA-256 digest, and <code>--allow-open-key-file</code> relaxes only the group-or-others permission refusal for that command. A key file that is not a regular file or is not the caller's is still refused. <code>up</code> automatically reads <code>.hostside/capabilities.toml</code> at the checkout root before building, and accepts the same <code>--trust</code> and <code>--allow-open-key-file</code> options when the file exists. <code>show</code> prints an <code>own</code> line with the running session’s capability names when present; <code>--json</code> retains the broker object. See <a href="capabilities-file.html">project capabilities</a> for approval, key sources and examples.</p>
 <h2 id="commands">Commands</h2>
 <p>A BOX is a sandbox's name: 1 to 128 of the letters, digits, <code>-</code> and <code>_</code> (the
 broker's rule). Any other is a usage error, exit 2, before anything is sent:
@@ -1475,6 +1478,7 @@ and the end of stdin is sent as one Ctrl-D.</li>
 <li class="toc-2"><a href="#the-socket">The socket</a></li>
 <li class="toc-2"><a href="#output-and-exit-status">Output and exit status</a></li>
 <li class="toc-2"><a href="#help-the-schema-completions">Help, the schema, completions</a></li>
+<li class="toc-2"><a href="#project-capabilities">Project capabilities</a></li>
 <li class="toc-2"><a href="#commands">Commands</a></li>
 <li class="toc-3"><a href="#git-push">git push</a></li>
 <li class="toc-3"><a href="#git-fetch">git fetch</a></li>

@@ -145,6 +145,10 @@ elsewhere, or with `NO_COLOR` set (`CLICOLOR_FORCE` styles them anyway).
 hostside's own error lines (`hostside: code: message ...`) are always plain
 and one line, for scripts.
 
+## Project capabilities
+
+`new` and `resume` accept `--own FILE` to send a project capabilities file; `--trust DIGEST` approves its exact SHA-256 digest, and `--allow-open-key-file` relaxes only the group-or-others permission refusal for that command. A key file that is not a regular file or is not the caller's is still refused. `up` automatically reads `.hostside/capabilities.toml` at the checkout root before building, and accepts the same `--trust` and `--allow-open-key-file` options when the file exists. `show` prints an `own` line with the running session’s capability names when present; `--json` retains the broker object. See [project capabilities](capabilities-file.md) for approval, key sources and examples.
+
 ## Commands
 
 A BOX is a sandbox's name: 1 to 128 of the letters, digits, `-` and `_` (the

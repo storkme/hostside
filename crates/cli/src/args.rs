@@ -175,8 +175,20 @@ impl GrantArgs {
 }
 
 /// `new`'s options: only what is given is sent.
+#[derive(Debug, Default, Clone, PartialEq, clap::Args)]
+pub struct OwnArgs {
+    #[arg(long, value_name = "FILE", help = "send this project's own capabilities")]
+    pub own: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "DIGEST", requires = "own", help = "approve the file with this SHA-256 digest")]
+    pub trust: Option<String>,
+    #[arg(long, requires = "own", help = "allow a key file readable by group or others")]
+    pub allow_open_key_file: bool,
+}
+
 #[derive(Args, Debug, Default, PartialEq)]
 pub struct NewOpts {
+    #[command(flatten)]
+    own: OwnArgs,
     #[arg(
         long,
         value_name = "TEXT",
@@ -593,6 +605,10 @@ pub enum Commands {
                          once it has stopped, whatever the environment's default says. Not with --keep."
         )]
         no_keep: bool,
+        #[arg(long, value_name = "DIGEST", help = "approve the project capabilities file with this SHA-256 digest")]
+        trust: Option<String>,
+        #[arg(long, help = "allow a key file readable by group or others")]
+        allow_open_key_file: bool,
     },
 
     #[command(
@@ -1010,6 +1026,8 @@ pub enum Commands {
         wait_ms: Option<u64>,
         #[command(flatten)]
         grants: GrantArgs,
+        #[command(flatten)]
+        own: OwnArgs,
     },
 
     #[command(
@@ -1714,6 +1732,7 @@ pub enum Source {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct New {
+    pub own: OwnArgs,
     pub task: Option<String>,
     pub profiles: Vec<String>,
     /// Host names of the client's own (`--allow`), sent as `allow`.
@@ -1801,7 +1820,7 @@ pub enum Cmd {
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
     Grants { name: String, sel: GrantSel },
     Extend { name: String, ms: Option<u64> },
-    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel> },
+    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, own: OwnArgs },
     Protect { name: String },
     Unprotect { name: String },
     Stop { name: String },
@@ -1811,7 +1830,7 @@ pub enum Cmd {
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
     EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool },
-    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool },
+    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool },
     GitPush(GitPush),
     GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
@@ -2175,7 +2194,7 @@ impl Commands {
             Commands::Show { name } => Cmd::Show { name },
             Commands::Status => Cmd::Status,
             Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
-            Commands::Up { wait_ms, task, keep, no_keep } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep },
+            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file },
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
@@ -2206,7 +2225,7 @@ impl Commands {
                 sel: grants.select().expect("clap required one of the three"),
             },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
-            Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants } => Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select() },
+            Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select(), own },
             Commands::Protect { name } => Cmd::Protect { name },
             Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
@@ -2262,7 +2281,7 @@ impl NewOpts {
     /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { task, profiles, allow, keep, no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
+        let NewOpts { own, task, profiles, allow, keep, no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
             self;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
@@ -2278,7 +2297,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), env, source })
+        Ok(New { own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), env, source })
     }
 }
 
@@ -2804,6 +2823,7 @@ mod tests {
         assert_eq!(
             c,
             Cmd::New(New {
+                own: OwnArgs::default(),
                 task: Some("t".into()),
                 profiles: vec!["deps-npm".into()],
                 allow: vec![],
@@ -2936,13 +2956,13 @@ mod tests {
 
     #[test]
     fn up_parses_and_refuses_json() {
-        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false });
-        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false });
-        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false });
-        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false });
-        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true });
+        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false });
+        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false });
+        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false });
+        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false });
+        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false });
         assert!(err("up --keep --no-keep").contains("cannot be used with"), "{}", err("up --keep --no-keep"));
-        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false });
+        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false });
         // The task's rule is `new`'s, and so is the wait's.
         assert!(err("up --task Review").contains("a label is 1 to 64 of a-z, 0-9 and -"), "{}", err("up --task Review"));
         assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));
@@ -3156,11 +3176,11 @@ mod tests {
         assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
         assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
         assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));
-        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), timeout_ms: None, wait_ms: None, grants: None });
-        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])) });
-        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: Some(90_000), grants: None });
-        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(7_200_000), wait_ms: None, grants: None });
-        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(1_800_000), wait_ms: None, grants: None });
+        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), timeout_ms: None, wait_ms: None, grants: None, own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])), own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: Some(90_000), grants: None, own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(7_200_000), wait_ms: None, grants: None, own: OwnArgs::default() });
+        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(1_800_000), wait_ms: None, grants: None, own: OwnArgs::default() });
         assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None });
         assert!(err("grants sw-a-1").contains("--grant"), "{}", err("grants sw-a-1"));
         assert!(err("grants sw-a-1").contains("Usage: hostside grants"), "{}", err("grants sw-a-1"));

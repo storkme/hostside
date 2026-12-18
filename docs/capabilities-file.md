@@ -1,0 +1,93 @@
+# Project capabilities
+
+A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put `.hostside/capabilities.toml` at the checkout root, alongside `.hostside/env/`. `hostside up` reads it before building; `hostside new --own FILE` and `hostside resume BOX --own FILE` read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.
+
+The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP upstream and HTTP route keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. Stage 1 supports HTTP routes only: no API or MCP shapes, git, socket tools or `per_day`. Upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
+
+An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (the latter also needs `header`) and exactly one key source:
+
+- `env = "VARIABLE"` reads a nonempty environment variable.
+- `file = "/absolute/path"` or `file = "~/path"` reads a file on the client's machine, expanding `~/` from `HOME`. The opened file must be regular and owned by the caller, with no group or other permissions. Use `chmod 600 FILE`; `--allow-open-key-file` relaxes only the group-or-others permission refusal for one command and prints a warning: a key file that is not a regular file or is not the caller's is still refused.
+- `helper = "NAME"` names a helper you defined in `$XDG_CONFIG_HOME/hostside/helpers.toml`, or `~/.config/hostside/helpers.toml` when `XDG_CONFIG_HOME` is unset. For example:
+
+  ```toml
+  [helpers.token]
+  command = ["/usr/local/bin/my-token-helper", "search"]
+  ```
+
+  The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. A helper's short-lived token is not refreshed in a running sandbox: stop and resume with `--own` to send a fresh one.
+
+Keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.
+
+## Approval and refusals
+
+A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only `yes` approves. With no terminal it sends nothing and prints `--trust DIGEST` for scripts. `--trust` must match the current bytes. Approvals are remembered in `$XDG_STATE_HOME/hostside/trusted-capabilities`, or `~/.local/state/hostside/trusted-capabilities`; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.
+
+A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, name without `own.`, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset `HOME`, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from `--trust`, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). These failures stop `up` before its build or create.
+
+The following refusals have these remedies:
+
+- `--own FILE` where `FILE` is missing or unreadable: provide a readable capabilities file.
+- `--trust` or `--allow-open-key-file` without `--own` (on `new` or `resume`): this is a usage error; supply `--own FILE` or remove the option.
+- `up` with either option and no `.hostside/capabilities.toml`: `hostside: no .hostside/capabilities.toml to apply these options to`, exit 2; add that file or remove the option.
+- An upstream with no capability uses: add a capability using it or remove the upstream.
+- A trust directory or helpers file with loose permissions: fix its ownership and permissions so it is owned by you and not writable by group or others.
+- The trust file itself is a symlink (`cannot open …/trusted-capabilities`): hostside does not follow a link there. Remove the link and let hostside create the file.
+- A path with a newline is stored escaped in the trust file; no action is needed.
+
+A helper has 30 seconds; if its own process has not exited by then, hostside ends it and every process in its group, and the command fails. A helper that exits and leaves a process running has left it running: hostside takes everything in the helper's output pipe at the moment it sees the helper exit, and does not follow what the helper started. (So a process the helper left running should not write to the output it inherited: bytes it writes in that instant would be taken as part of the key.) A helper's output over 8 KiB is refused.
+
+## Example
+
+```toml
+# .hostside/capabilities.toml
+[upstreams.search]
+kind = "http"
+base = "https://search.example.com"
+auth = { kind = "bearer", env = "SEARCH_KEY" }
+
+[upstreams.tracker]
+kind = "http"
+base = "https://tracker.example.com"
+auth = { kind = "bearer", file = "~/.config/keys/tracker" }
+
+[capabilities."own.search.query"]
+kind = "http_route"
+upstream = "search"
+methods = ["GET"]
+path_template = "/v1/search"
+allow_query_keys = ["q"]
+ceiling = { per_minute = 20, concurrent = 2 }
+
+[capabilities."own.tracker.list"]
+kind = "http_route"
+upstream = "tracker"
+methods = ["GET"]
+path_template = "/v1/issues"
+ceiling = { per_minute = 20, concurrent = 2 }
+```
+
+On first use, `hostside up` prints the following to stderr (paths and digest depend on the file):
+
+```text
+hostside: /project/.hostside/capabilities.toml asks for capabilities of this project's own:
+
+  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
+  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+
+A sandbox made here can call those hosts through these routes, with the keys named. The keys are read
+from your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.
+file: /project/.hostside/capabilities.toml
+digest: sha256:<digest>
+Send them? Only "yes" approves this file as it is now: yes
+hostside: sending this project's own capabilities:
+  own.search.query  GET  https://search.example.com   key: env SEARCH_KEY
+  own.tracker.list  GET  https://tracker.example.com  key: file ~/.config/keys/tracker
+```
+
+The build and create follow. Inside the sandbox, call the route and inspect available grants:
+
+```sh
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/call/own.search.query?q=example'
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/_grants'
+```

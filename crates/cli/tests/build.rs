@@ -2142,6 +2142,63 @@ async fn up_refuses_what_it_cannot_start_from() {
     assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "nothing was made");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_own_options_without_a_capabilities_file_are_usage_errors() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let Some(top) = checkout("own-options", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    for args in [["up", "--trust", "sha256:bad"].as_slice(), ["up", "--allow-open-key-file"].as_slice()] {
+        let o = hs_in(&sock, &top, args).await;
+        assert_eq!(o.code, 2, "{args:?}: {o:?}");
+        assert_eq!(o.stderr, "hostside: no .hostside/capabilities.toml to apply these options to\n", "{args:?}: {o:?}");
+    }
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_unapproved_capabilities_builds_and_creates_nothing() {
+    let h = with_environments(2).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    std::fs::write(top.join(".hostside/capabilities.toml"), "[upstreams.a]\nbase='https://example.com'\n[capabilities.'own.a']\nupstream='a'\n").unwrap();
+    let o = hs_in(&sock, &top, &["up"]).await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("nothing was sent; approve this file with --trust"), "{o:?}");
+    assert!(!seen.lock().unwrap().iter().any(|(_, target, _)| target == "/v1/environments/dev"), "no environment build was requested: {seen:?}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_approved_capabilities_with_a_failed_key_stops_before_build() {
+    use sha2::{Digest, Sha256};
+    let h = with_environments(2).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    let data = "[upstreams.a]\nauth={kind='bearer',env='HOSTSIDE_MISSING_OWN_KEY'}\n[capabilities.'own.a']\nupstream='a'\n";
+    std::fs::write(top.join(".hostside/capabilities.toml"), data).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(data));
+    let o = hs_in(&sock, &top, &["up", "--trust", &digest]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("HOSTSIDE_MISSING_OWN_KEY is unset or empty"), "{o:?}");
+    assert!(!seen.lock().unwrap().iter().any(|(_, target, _)| target == "/v1/environments/dev"), "no environment build was requested: {seen:?}");
+    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_sends_approved_project_capabilities_on_create() {
+    use sha2::{Digest, Sha256};
+    let h = with_environments(2).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+    let data = "[upstreams.a]\nkind='http'\nbase='https://example.com'\n[capabilities.'own.a']\nkind='http_route'\nupstream='a'\nmethods=['GET']\npath_template='/'\n";
+    std::fs::write(top.join(".hostside/capabilities.toml"), data).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(data));
+    let o = hs_in(&sock, &top, &["up", "--trust", &digest]).await;
+    let records = seen.lock().unwrap();
+    let creates: Vec<Value> = records.iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").map(|(_, _, body)| serde_json::from_slice(body).unwrap()).collect();
+    assert!(creates.iter().any(|v| v["own"]["capabilities"]["own.a"]["upstream"] == "a"), "{o:?} {creates:?}");
+}
+
 /// The steps in order, and a failure after the sandbox exists: the environment is built, the
 /// sandbox is made from it, the push fails (the fake guest has no git), and `up` names the sandbox,
 /// leaves it as it is, prints nothing on stdout and exits with the push's status. A second run

@@ -99,6 +99,11 @@ title = "Reference"
   source = "docs/recipes.md"
 
   [[sections.pages]]
+  slug = "capabilities-file"
+  title = "A project's own capabilities"
+  source = "docs/capabilities-file.md"
+
+  [[sections.pages]]
   slug = "cap"
   title = "The capability gateway"
   source = "docs/cap.md"

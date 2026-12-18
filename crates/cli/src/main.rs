@@ -5,6 +5,7 @@
 
 mod args;
 mod forward;
+mod own;
 mod schema;
 mod shell;
 mod show;
@@ -835,8 +836,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     if let Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms, source, .. } = &cmd {
         return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, source.as_deref().map(hostside_client::recipe::Source::Given), g.json).await);
     }
-    if let Cmd::Up { wait_ms, task, keep, no_keep } = &cmd {
-        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep).await;
+    if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file } = &cmd {
+        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file).await;
     }
     // The fetch and the push: their own exit statuses, with a signal's count.
     if let Cmd::GitFetch(f) = &cmd {
@@ -878,7 +879,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
         Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
-            new_sandbox(&c, n, json_out, true).await?;
+            new_sandbox(&c, n, json_out, true, None).await?;
             Ok(0)
         }
         Cmd::Protect { name } => {
@@ -955,9 +956,11 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             grants_into(&mut body, &sel);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
-        Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants } => {
-            let body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
-            let (v, bytes) = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(&name, "/resume"), Some(&body))).await?;
+        Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => {
+            let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
+            let mut prepared = add_own(&mut body, &own)?;
+            let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json_before_send(Method::POST, &sb(&name, "/resume"), &body, || remember_own(&mut prepared))).await;
+            let (v, bytes) = answer?;
             if json_out {
                 raw(&bytes);
             } else {
@@ -1112,8 +1115,26 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
 /// `new`: the create, and what is said of it. Returns the sandbox's name. With `name_on_stdout`
 /// (`new`) the name is printed on stdout; without it (`up`, which prints it last) one line on
 /// stderr says the sandbox was made, and the name is the caller's to print.
-async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool) -> Result<String, Error> {
+fn add_own(body: &mut Value, opts: &args::OwnArgs) -> Result<Option<own::Resolved>, Error> {
+    if let Some(path) = &opts.own {
+        let mut prepared = own::Own::load(path, opts.trust.as_deref(), opts.allow_open_key_file).map_err(Error::other)?;
+        body["own"] = std::mem::take(&mut prepared.0);
+        return Ok(Some(prepared));
+    }
+    Ok(None)
+}
+fn remember_own(prepared: &mut Option<own::Resolved>) -> Result<(), Error> {
+    if let Some(own) = prepared { own.remember().map_err(Error::other)?; }
+    Ok(())
+}
+
+async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, preloaded: Option<own::Resolved>) -> Result<String, Error> {
     let mut n = n;
+    let mut own_body = json!({});
+    let mut prepared = if let Some(mut loaded) = preloaded {
+        own_body["own"] = std::mem::take(&mut loaded.0);
+        Some(loaded)
+    } else { add_own(&mut own_body, &n.own)? };
     let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
         if let Some(Source::Environment(name)) = &n.source {
             let (env, _) = c.json(Method::GET, &env_path(name), None).await?;
@@ -1140,8 +1161,10 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool) -
             }
         }
     }
-    let body = create_body(&n);
-    let (v, bytes) = match wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await {
+    let mut body = create_body(&n);
+    if let Some(own) = own_body.get_mut("own") { body["own"] = own.take(); }
+    let answer = wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json_before_send(Method::POST, "/v1/sandboxes", &body, || remember_own(&mut prepared))).await;
+    let (v, bytes) = match answer {
         Ok(answer) => answer,
         Err(e) => return Err(e),
     };
@@ -1261,7 +1284,7 @@ fn not_sent_line(n: usize) -> String {
 
 /// `up`: from a git checkout, build its environment, make a sandbox from it and push the
 /// commit in. Each step is the command of that name, by the same code; see `--help`.
-async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool) -> Result<i32, Error> {
+async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool) -> Result<i32, Error> {
     use hostside_client::recipe;
     // 1. The checkout, and its recipe.
     let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
@@ -1281,6 +1304,16 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         eprintln!("hostside: no .hostside/env/recipe.toml in {}; docs/recipes.md says how to write one", top.display());
         return Ok(2);
     }
+    let own_path = top.join(".hostside/capabilities.toml");
+    let prepared = if own_path.try_exists().map_err(|e| Error::other(format!("{}: {e}", own_path.display())))? {
+        Some(own::Own::load(&own_path, trust, allow_open_key_file).map_err(Error::other)?)
+    } else {
+        if trust.is_some() || allow_open_key_file {
+            eprintln!("hostside: no .hostside/capabilities.toml to apply these options to");
+            return Ok(2);
+        }
+        None
+    };
     // 2. The environment's name.
     let name = match recipe::declared_name(&env_dir) {
         Ok(Some(n)) => n,
@@ -1317,7 +1350,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     // A signal during the create ends `up` with 130, and says the sandbox may have been made;
     // nothing is deleted. (The build's own listener is gone, so the signal is ours here.)
     let boxn = tokio::select! {
-        r = new_sandbox(&c, n, false, false) => r?,
+        r = new_sandbox(&c, n, false, false, prepared) => r?,
         _ = any_signal() => {
             eprintln!("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted");
             return Ok(EXIT_INTERRUPTED);

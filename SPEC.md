@@ -1758,6 +1758,8 @@ client may send it, trusted or not: lowering is free.
 
 ### A client's own capabilities
 
+For the CLI project file and approval, see [project capabilities](docs/capabilities-file.md).
+
 *Since 2026-12-18 (proposal 0013, stage 1: the broker's first half, and its
 second half, which keeps the capabilities' names with the running session,
 shows them, takes them back at a revoke and refuses `own.…` as a grant's

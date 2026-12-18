@@ -71,6 +71,24 @@ impl fmt::Display for Error {
                     write!(f, " ({})", inline.join(", "))?;
                 }
                 write!(f, " [HTTP {status}]")?;
+                if code == "broker_own_refused" {
+                    let field = |name: &str| extra.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).unwrap_or("?");
+                    let word = field("word");
+                    let rule = match word {
+                        "per_day" => "per_day is not allowed on an own capability",
+                        "not_allowed" => "a definition contains a field that is not allowed",
+                        "address" => "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private",
+                        "too_many" => "at most 8 upstreams and 8 capabilities are allowed",
+                        "kind" => "upstreams must be http and capabilities http_route",
+                        "prefix" => "capability names must start with own. and have a suffix",
+                        "key" => "keys must be valid header values of 1 to 4096 bytes and belong to an authenticated upstream",
+                        "no_key" => "an authenticated upstream needs a key",
+                        "upstream" => "the capability must name an upstream in this file",
+                        _ => word,
+                    };
+                    write!(f, "\n  {}: {} ({})", field("where"), word, rule)?;
+                }
+
                 if let Some((_, tail)) = extra.iter().find(|(k, _)| k == "stderr_tail") {
                     for l in tail.lines() {
                         write!(f, "\n  {l}")?;
@@ -154,6 +172,14 @@ impl Client {
         path: &str,
         body: Option<(Bytes, &'static str)>,
     ) -> Result<Response<Incoming>, Error> {
+        self.send_before(method, path, body, || Ok(())).await
+    }
+
+    /// Call `before_send` after connecting and preparing the request, just before sending it.
+    pub async fn send_before<F>(
+        &self, method: Method, path: &str, body: Option<(Bytes, &'static str)>, before_send: F,
+    ) -> Result<Response<Incoming>, Error>
+    where F: FnOnce() -> Result<(), Error> {
         let io = TokioIo::new(self.connect().await?);
         let (mut tx, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
             .await
@@ -170,6 +196,7 @@ impl Client {
             None => Bytes::new(),
         };
         let req = req.body(Full::new(body)).map_err(|e| Error::other(format!("a request: {e}")))?;
+        before_send()?;
         tx.send_request(req).await.map_err(|e| Error::other(format!("the broker did not answer: {e}")))
     }
 
@@ -193,6 +220,19 @@ impl Client {
         }
         let v = serde_json::from_slice(&bytes).map_err(|e| Error::other(format!("the broker's answer is not JSON: {e}")))?;
         Ok((v, bytes))
+    }
+
+    /// A JSON call with a callback at the point the request is sent.
+    pub async fn json_before_send<F>(&self, method: Method, path: &str, body: &Value, before_send: F) -> Result<(Value, Bytes), Error>
+    where F: FnOnce() -> Result<(), Error> {
+        let body = Some((Bytes::from(body.to_string()), "application/json"));
+        let resp = self.send_before(method, path, body, before_send).await?;
+        let status = resp.status();
+        let bytes = read_all(resp.into_body()).await?;
+        if !status.is_success() { return Err(refusal(status.as_u16(), bytes)); }
+        if bytes.is_empty() { return Ok((Value::Null, bytes)); }
+        let value = serde_json::from_slice(&bytes).map_err(|e| Error::other(format!("the broker's answer is not JSON: {e}")))?;
+        Ok((value, bytes))
     }
 
     /// A call that answers with a body to read as it comes (ND-JSON, a file):

@@ -44,6 +44,9 @@ use crate::scope::{self, RepoSet, Rules};
 pub const BODY_CEILING: u64 = 16 << 20;
 /// The most a response may be configured to be.
 pub const RESPONSE_CEILING: u64 = 1 << 30;
+/// The most a ceiling's `max_secs` may say, in seconds: the ceiling check's maximum,
+/// and the own table's default for the key (HS-203, the owner's decision of 2026-12-19).
+pub const MAX_SECS: i64 = 3600;
 /// The most a grant's scope may be, as the compact ASCII JSON that travels
 /// in `Capability-Scope` (`H-17`).
 pub const SCOPE_MAX: usize = 4096;
@@ -418,6 +421,33 @@ impl CapKind {
             CapKind::GitFetch => Ceiling { per_day: 200, per_minute: Some(20), concurrent: 4, body_max_bytes: 2 << 20, response_max_bytes: 256 << 20, max_secs: 600 },
         }
     }
+
+    /// The ceiling a capability a CLIENT supplies (one in a sandbox's own part, proposal
+    /// 0013) holds for every key its `ceiling` leaves out: the owner's decision of
+    /// 2026-12-18 (HS-203), carried further on 2026-12-19 — such a capability has **no
+    /// limit unless its definition writes one**, so where a key is left out this is the
+    /// HOST's own maximum for it, never a number chosen for the client. For the three
+    /// kinds a client's own part reaches its own services by: no minute's limit;
+    /// `concurrent` 64, which is the host's interim bound — nothing bounds a caller's
+    /// calls in flight today, and a maximum an operator may set on it is a later ticket
+    /// (HS-204); `body_max_bytes` the front's own cap ([`BODY_CEILING`]);
+    /// `response_max_bytes` the response's own ([`RESPONSE_CEILING`]: a response is
+    /// streamed through, counted and cut, never held whole, so the room this names is no
+    /// room the gateway takes); `max_secs` the ceiling check's maximum ([`MAX_SECS`]).
+    /// `per_day` keeps the kind's menu number and is never applied to an own call:
+    /// `per_day` is not an own capability's key, and a call of its own spends no unit of
+    /// a day (`serve.rs`). The Git kinds take [`Self::default_ceiling`]: their defaults
+    /// are already roomy. A key the part WRITES still wins, as for the menu's
+    /// ([`CeilingSpec::resolve_own`]). The menu's strict table ([`Self::default_ceiling`])
+    /// is the menu of tools on the host, not the client's.
+    pub fn default_own_ceiling(self) -> Ceiling {
+        match self {
+            CapKind::Backend | CapKind::HttpApi | CapKind::HttpRoute => {
+                Ceiling { per_day: self.default_ceiling().per_day, per_minute: None, concurrent: 64, body_max_bytes: BODY_CEILING, response_max_bytes: RESPONSE_CEILING, max_secs: MAX_SECS as u64 }
+            }
+            CapKind::GitPush | CapKind::GitFetch => self.default_ceiling(),
+        }
+    }
 }
 
 /// A capability's `ceiling` as the menu gives it. The whole table may be left out, and
@@ -462,7 +492,21 @@ impl CeilingSpec {
     /// 2026-12-06 keeps its meaning: a ceiling that gives the four keys required then
     /// and leaves `per_minute` out has no minute's limit, as it had none.
     pub fn resolve(&self, kind: CapKind) -> Ceiling {
-        let d = kind.default_ceiling();
+        self.resolve_from(kind.default_ceiling())
+    }
+
+    /// As [`Self::resolve`], filling from the own table ([`CapKind::default_own_ceiling`]):
+    /// what a capability a client supplies (one in a sandbox's own part) holds for the keys
+    /// its `ceiling` leaves out, a written key winning as for the menu's. The reading of a
+    /// ceiling written whole as before 2026-12-06 never applies here: it needs `per_day`,
+    /// which an own capability refuses, so a `per_minute` left out is no minute's limit,
+    /// the own table's.
+    pub fn resolve_own(&self, kind: CapKind) -> Ceiling {
+        self.resolve_from(kind.default_own_ceiling())
+    }
+
+    /// The filling both [`Self::resolve`] and [`Self::resolve_own`] do, from `d`.
+    fn resolve_from(&self, d: Ceiling) -> Ceiling {
         let per_minute = match self.per_minute {
             Some(m) => Some(m),
             None if self.whole_as_before() => None,
@@ -893,6 +937,14 @@ impl Capability {
         self.ceiling_spec().resolve(self.kind())
     }
 
+    /// The ceiling in force for a capability a client supplies (one in a sandbox's own
+    /// part): each key as given, and the kind's OWN default for the rest
+    /// ([`CapKind::default_own_ceiling`]). The menu's [`Self::ceiling`] is a different
+    /// table for the same definition.
+    pub fn ceiling_own(&self) -> Ceiling {
+        self.ceiling_spec().resolve_own(self.kind())
+    }
+
     /// `--check-config`'s line for this capability's ceiling.
     pub fn ceiling_report(&self, at: &str) -> String {
         self.ceiling_spec().report(at, self.kind())
@@ -1090,7 +1142,7 @@ impl Config {
                     .and_then(|ceiling| ceiling.get("max_secs"));
                 if max_secs.is_some_and(|value| value.as_integer().is_none()) {
                     return Err(vec![at(format!(
-                        "capabilities.{name:?}.ceiling.max_secs: expected a whole number from 1 to 3600"
+                        "capabilities.{name:?}.ceiling.max_secs: expected a whole number from 1 to {MAX_SECS}"
                     ))]);
                 }
             }
@@ -1446,8 +1498,8 @@ pub(crate) fn check_capability_on(name: &str, cap: &Capability, upstream: Option
     if c.response_max_bytes == 0 || c.response_max_bytes > RESPONSE_CEILING {
         bad.push(Fault::menu(format!("{at}.ceiling.response_max_bytes: 1 to {RESPONSE_CEILING}")));
     }
-    if cap.ceiling_spec().max_secs.is_some_and(|n| !(1..=3600).contains(&n)) {
-        bad.push(Fault::menu(format!("{at}.ceiling.max_secs: 1 to 3600")));
+    if cap.ceiling_spec().max_secs.is_some_and(|n| !(1..=MAX_SECS).contains(&n)) {
+        bad.push(Fault::menu(format!("{at}.ceiling.max_secs: 1 to {MAX_SECS}")));
     }
     match cap {
         Capability::HttpApi { methods, allow_prefixes, allow_query, allow_query_keys, allow_headers, .. } => {
@@ -2885,6 +2937,36 @@ path_template = "/items"
             );
         }
         assert_eq!((CapKind::Backend.name(), CapKind::HttpRoute.name(), CapKind::GitPush.name(), CapKind::GitFetch.name()), ("backend", "http_route", "git_push", "git_fetch"));
+    }
+
+    #[test]
+    fn a_clients_own_capability_takes_the_own_table_and_a_written_key_wins() {
+        // The owner's decision of 2026-12-18 (HS-203), carried further on 2026-12-19: the
+        // three kinds a client's own part reaches its own services by take the HOST's own
+        // maxima where the part's `ceiling` leaves a key out — an own capability has no
+        // limit unless its definition writes one — while the menu's kinds keep
+        // [`CapKind::default_ceiling`]'s numbers, and the Git kinds are the same both ways.
+        for kind in [CapKind::Backend, CapKind::HttpApi, CapKind::HttpRoute] {
+            let want = Ceiling { per_day: kind.default_ceiling().per_day, per_minute: None, concurrent: 64, body_max_bytes: BODY_CEILING, response_max_bytes: RESPONSE_CEILING, max_secs: MAX_SECS as u64 };
+            assert_eq!(kind.default_own_ceiling(), want, "{}", kind.name());
+            assert_eq!(want.per_day, kind.default_ceiling().per_day, "{}: the menu's daily number, never applied", kind.name());
+            assert_eq!(MAX_SECS, 3600, "the check's maximum, said in the fault message");
+            // A ceiling with nothing written: every key the own table's for an own
+            // capability, the menu's for a menu one, as before.
+            let none = CeilingSpec::default();
+            assert_eq!(none.resolve_own(kind), want, "{}", kind.name());
+            assert_eq!(none.resolve(kind), kind.default_ceiling(), "{}: the menu's table still fills the menu's", kind.name());
+            // A key the part writes wins; the rest are the own table's.
+            let written = CeilingSpec { per_minute: Some(30), ..CeilingSpec::default() };
+            assert_eq!(written.resolve_own(kind), Ceiling { per_minute: Some(30), ..want }, "{}: per_minute = 30 holds 30 a minute", kind.name());
+            assert_eq!(written.resolve(kind), Ceiling { per_minute: Some(30), ..kind.default_ceiling() }, "{}: and the menu's for the rest", kind.name());
+        }
+        // The Git kinds: their defaults are already roomy, so both tables are the same.
+        for kind in [CapKind::GitPush, CapKind::GitFetch] {
+            assert_eq!(kind.default_own_ceiling(), kind.default_ceiling(), "{}", kind.name());
+            let none = CeilingSpec::default();
+            assert_eq!(none.resolve_own(kind), none.resolve(kind), "{}", kind.name());
+        }
     }
 
     /// `c` with `key` (as a ceiling is written it; a push's name for its body) at the

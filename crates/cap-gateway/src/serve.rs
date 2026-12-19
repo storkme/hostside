@@ -608,7 +608,10 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
 
     // 7. The body.
     let mut cancel = held.cancel.subscribe();
-    let deadline = started_tokio + Duration::from_secs(entry.ceiling().max_secs);
+    // The ceiling's `max_secs`, as the grant was judged: the menu's table for the menu's
+    // capability, the own table's for a client's (`config.rs`), so the deadline and every
+    // other limit come from one judgement, not two tables.
+    let deadline = started_tokio + Duration::from_secs(limits.max_secs);
     let (_, incoming) = req.into_parts();
     let sent = Arc::new(AtomicU64::new(0));
 

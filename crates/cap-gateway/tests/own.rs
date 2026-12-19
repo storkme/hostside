@@ -92,6 +92,8 @@ struct Rig {
     front_b: PathBuf,
     host: PathBuf,
     reg: PathBuf,
+    /// The root of the own Unix sockets, when the rig was built with one.
+    sockets: Option<PathBuf>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -143,13 +145,24 @@ fn bind(path: &Path, mode: u32) -> UnixListener {
 
 impl Rig {
     async fn new(allow_private: bool, resolver: Option<Resolver>) -> Rig {
-        Rig::with_menu(allow_private, resolver, &[]).await
+        Rig::build(allow_private, resolver, &[], false).await
     }
 
     /// As [`Rig::new`], with `hub.search` also in the menu under each name of `aliases`,
     /// held by the client on the host as a grant too: a menu built past the loader, which
     /// refuses some names (`H-58`), for the rules that must hold even then.
     async fn with_menu(allow_private: bool, resolver: Option<Resolver>, aliases: &[&str]) -> Rig {
+        Rig::build(allow_private, resolver, aliases, false).await
+    }
+
+    /// As [`Rig::new`], with an own sockets directory, so a part may carry a `backend`
+    /// over its own Unix upstream. The client's directory under it is made by the test,
+    /// as the gateway judges its owner at the `set`.
+    async fn with_sockets(allow_private: bool, resolver: Option<Resolver>) -> Rig {
+        Rig::build(allow_private, resolver, &[], true).await
+    }
+
+    async fn build(allow_private: bool, resolver: Option<Resolver>, aliases: &[&str], sockets: bool) -> Rig {
         capture_logs();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("host-bearer"), format!("{HOST_KEY}\n")).unwrap();
@@ -162,7 +175,11 @@ impl Rig {
         }
         let net = Net::build(&cfg.upstreams).unwrap();
         let store = Store::open(&cfg.db_path, 30).unwrap();
-        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, sockets: None, resolver, ..own::Setting::default() };
+        let root = dir.path().join("private-own-root");
+        if sockets {
+            std::fs::create_dir(&root).unwrap();
+        }
+        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, sockets: sockets.then(|| root.clone()), resolver, gateway_uid: 921_999 };
         let gw = Gateway::with_own(menu.clone(), cfg.upstreams.clone(), net, store, own);
         let mut tasks = Vec::new();
 
@@ -217,7 +234,7 @@ impl Rig {
         tasks.push(tokio::spawn(register::serve(Arc::clone(&gw), register, common::uid())));
 
         let [front_a, front_b] = [fronts[0].clone(), fronts[1].clone()];
-        Rig { dir, cfg, gw, hub, front_a, front_b, host, reg, tasks }
+        Rig { dir, cfg, gw, hub, front_a, front_b, host, reg, sockets: sockets.then_some(root), tasks }
     }
 
     /// A GET on `front`, read to the connection's end: a client on the host keeps its
@@ -245,6 +262,11 @@ impl Rig {
     fn metrics(&self) -> String {
         let gw = &self.gw;
         gw.metrics.render(gw.table.len(), gw.quotas.inflight(), gw.net.minter.counts(), gw.net.minter.repeats())
+    }
+
+    /// A client's directory of own Unix sockets: made by the caller before the `set`.
+    fn socket_dir(&self, client: &str) -> PathBuf {
+        self.sockets.as_ref().expect("this rig was built without a sockets directory").join(client)
     }
 
     /// What a slot holds of its own, as the table keeps it.
@@ -1155,6 +1177,49 @@ async fn an_own_call_counts_no_day_and_holds_its_minute_and_its_concurrency() {
     assert!(caps.get("search.query").is_some(), "{caps}");
 }
 
+/// HS-203: a capability a client supplies with no `ceiling` written takes the host's
+/// maxima, not the menu's — an own capability has no limit unless its definition writes
+/// one: eight calls in a row inside one minute are granted (the menu's table would
+/// refuse the sixth `rate_limit`), and a body of 100 KiB is taken (the menu's would
+/// refuse it `too_large`); a key the part WRITES still wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_capability_with_no_ceiling_takes_the_hosts_maxima() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    // An `http_api` of the client's, no `ceiling` written, on slot A; the same shape
+    // with `per_minute = 3` written, on slot B. Hosts in tests are under example.com
+    // or the recorder; keys look like `OWN-KEY-a1`.
+    let api = |path: &str| json!({ "kind": "http_api", "upstream": "engine", "methods": ["GET", "POST"], "allow_prefixes": [path] });
+    let mut plain = part(&base, "/static/a", KEY_A);
+    plain["capabilities"]["search.query"] = api("/static/a");
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(plain)).await, json!({"ok": true}));
+    let mut tight = part(&base, "/static/b", KEY_B);
+    let mut defined = api("/static/b");
+    defined["ceiling"] = json!({"per_minute": 3});
+    tight["capabilities"]["search.query"] = defined;
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(tight)).await, json!({"ok": true}));
+
+    // Eight calls in a row, inside the minute: the own default has no minute's limit.
+    for i in 0..8 {
+        assert_eq!(rig.get(&rig.front_a, &format!("/call/search.query/static/a/{i}")).await.status, 200, "call {i}");
+    }
+    // A body of 100 KiB, over the menu's 64 KiB: taken whole, and passed on whole.
+    let body = vec![b'x'; 100 << 10];
+    let posted = call(&rig.front_a, &request("POST", "/call/search.query/static/a/big", &CALLERS_HEADERS, &body)).await;
+    assert_eq!(posted.status, 200, "{}", posted.text());
+    let calls = rig.hub.calls();
+    let seen = calls.last().unwrap();
+    assert_eq!((seen.method.as_str(), seen.path.as_str(), seen.body.len()), ("POST", "/static/a/big", 100 << 10), "the API had the whole body");
+
+    // The same capability with `per_minute = 3` written: it wins, and the fourth call
+    // in the minute is refused `rate_limit`.
+    for i in 0..3 {
+        assert_eq!(rig.get(&rig.front_b, &format!("/call/search.query/static/b/{i}")).await.status, 200, "call {i}");
+    }
+    assert_eq!(rig.get(&rig.front_b, "/call/search.query/static/b/3").await.refusal(), (429, "rate_limit"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_headers_name_is_the_clients_own_and_its_credential_header_is_no_callers() {
     let rig = Rig::new(true, None).await;
@@ -1192,6 +1257,133 @@ async fn a_headers_name_is_the_clients_own_and_its_credential_header_is_no_calle
     control["keys"]["engine"] = json!("");
     assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(control)).await["error"], "own: key engine: key");
     assert!(Arc::ptr_eq(&kept, &rig.own_of(UID_B).unwrap()));
+}
+
+// ------------------------------------------------- the deadline, the page, the kinds, the ceiling written
+
+/// A tool on an own Unix socket: answers every connection at once, and keeps nothing.
+async fn unix_tool(path: &Path, answer: &'static str) -> JoinHandle<()> {
+    let listener = UnixListener::bind(path).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut one = [0; 1];
+                if stream.read_exact(&mut one).await.is_err() { break; }
+                head.push(one[0]);
+                assert!(head.len() < 16384);
+            }
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    })
+}
+
+/// The name of the socket an own backend test's tool sits on.
+const TOOL_SOCKET: &str = "recorder.sock";
+
+/// The deadline is the call's judged limits (`limits.max_secs`, serve.rs),
+/// not the menu entry's ceiling: an own capability whose definition writes
+/// `max_secs = 1` and an upstream that stalls is cut at about 1 s with the
+/// refusal a time cut gives — well before the menu's 600 s (the machine's
+/// clock can step, so the test bounds the cut above only).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_capability_is_cut_at_the_max_secs_its_definition_writes() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/a", KEY_A);
+    held["capabilities"]["search.query"]["ceiling"] = json!({ "max_secs": 1 });
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held)).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(30)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || !rig.hub.calls().is_empty()).await;
+    let began = Instant::now();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(25), waiting.read_to_end(&mut raw)).await.expect("the call was not cut");
+    let cut = began.elapsed();
+    assert!(cut < Duration::from_secs(20), "the cut took {cut:?}: the deadline is not the definition's max_secs");
+    assert_eq!(parse(&raw).refusal(), (504, "upstream_timeout"), "{}", parse(&raw).text());
+    rig.hub.knob(|k| k.stall = None);
+}
+
+/// `GET /_grants` shows an own capability's limits as its definition and the
+/// host's maxima judge them: no `ceiling` written means no `per_minute` key
+/// and the host's numbers for the rest; a `per_minute` the part writes shows
+/// as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_grants_page_shows_an_own_capability_no_minute_and_the_hosts_maxima() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    // Hosts in tests are under example.com or the recorder; keys like `OWN-KEY-a1`.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&base, "/static/a", KEY_A))).await, json!({"ok": true}));
+    let mut minute = part(&base, "/static/b", KEY_B);
+    minute["capabilities"]["search.query"]["ceiling"] = json!({ "per_minute": 30 });
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(minute)).await, json!({"ok": true}));
+
+    let a = rig.get(&rig.front_a, "/_grants").await.json();
+    let limits = &a["capabilities"]["search.query"]["limits"];
+    assert!(limits.get("per_minute").is_none(), "no minute's limit, no key: {limits}");
+    assert!(limits.get("per_day").is_none(), "no day: {limits}");
+    assert_eq!((limits["concurrent"].as_u64(), limits["body_max_bytes"].as_u64(), limits["response_max_bytes"].as_u64(), limits["max_secs"].as_u64()),
+        (Some(64), Some(16 << 20), Some(1 << 30), Some(3600)), "{limits}");
+    let b = rig.get(&rig.front_b, "/_grants").await.json();
+    let limits = &b["capabilities"]["search.query"]["limits"];
+    assert_eq!(limits["per_minute"], json!(30), "a written minute shows 30: {limits}");
+    assert_eq!(limits["max_secs"], json!(3600), "{limits}");
+}
+
+/// The no-ceiling default is the host's maxima for an own `http_route` and an
+/// own `backend` too, not the menu's kind: six calls of the route inside one
+/// minute are answered where the menu's 5 would refuse the sixth, and eleven
+/// of the backend where the menu's 10 would refuse the eleventh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_route_and_backend_with_no_ceiling_answer_more_than_the_menus_minute() {
+    let rig = Rig::with_sockets(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    // An own `http_route`, no ceiling: six calls in the minute.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&base, "/static/a", KEY_A))).await, json!({"ok": true}));
+    for i in 0..6 {
+        assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", i)).await.status, 200, "route call {i}");
+    }
+    // An own `backend` over its own Unix upstream, no ceiling: eleven calls in the minute.
+    let dir = rig.socket_dir("agent-a");
+    std::fs::create_dir(&dir).unwrap();
+    let tool = unix_tool(&dir.join(TOOL_SOCKET), "ok").await;
+    let held = json!({
+        "upstreams": { "tool": { "kind": "unix", "socket": TOOL_SOCKET } },
+        "capabilities": { "tool.hit": { "kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/notes"] } },
+        "keys": {},
+    });
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(held)).await, json!({"ok": true}));
+    for i in 0..11 {
+        assert_eq!(rig.get(&rig.front_b, &format!("/call/tool.hit/notes/{i}")).await.status, 200, "backend call {i}");
+    }
+    tool.abort();
+}
+
+/// A `concurrent` an own definition writes is enforced: one call in flight
+/// against a stalled upstream, and the second is refused `concurrency`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrency_an_own_definition_writes_is_enforced() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/a", KEY_A);
+    held["capabilities"]["search.query"]["ceiling"] = json!({ "concurrent": 1 });
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held)).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || !rig.hub.calls().is_empty()).await;
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.refusal(), (429, "concurrency"));
+    rig.hub.knob(|k| k.stall = None);
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.expect("the call did not end");
+    assert_eq!(parse(&raw).status, 200);
 }
 
 // ------------------------------------------------------------------ the menu, the check and the start

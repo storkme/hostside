@@ -3492,10 +3492,13 @@ ceiling writes for it, or the client's grant `limits`, the lower where both
 do; where neither writes one there is none: the kind's default (200 a day
 for a `backend`, 50 for an `http_route` or an `http_api`, 100 for a `git_push`, 200 for a
 `git_fetch`; docs/cap.md, *Each kind's default ceiling*) does not apply to
-it. That key alone: every other key of a ceiling keeps the kind's default
-for every client, `per_minute` among them (it bounds one guest, and the
-GitHub ownership rule needs it to be a number). A client without the key
-has the kind's default as before.
+it. That key alone: every other key of a **menu** capability's ceiling keeps
+the kind's default for every client, `per_minute` among them (it bounds one
+guest, and the GitHub ownership rule needs it to be a number). A client
+without the key has the kind's default as before. A capability a client
+supplies — one in a sandbox's own part (HS-203) — is a table of its own:
+no `per_day`, and the host's maxima for the keys its definition leaves out
+(docs/cap.md, *Each kind's default ceiling*, the own row).
 - The day's calls are still counted, by client and capability, as for any
   client: `GET /_grants` shows `used_today`, and leaves `per_day` out of
   that capability's `limits`. A call whose count the gateway's store cannot

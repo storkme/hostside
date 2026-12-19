@@ -96,9 +96,9 @@ Every capability:
 | `kind` | `backend`, `http_route`, `http_api`, `git_fetch` or `git_push` |
 | `upstream` | one of `[upstreams.*]`, of a kind this capability's kind goes with |
 | `description` | optional, 512 bytes: one line for a caller that asks what it holds |
-| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB), `max_secs` (1 to 3600): none zero. `max_secs` is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind. An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number |
+| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06) — **this row and its defaults are a menu capability's rules, the host's; a client's own capability (a definition in a sandbox's own part) takes the own row below the table instead** (*A trusted client's own capabilities*): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB), `max_secs` (1 to 3600): none zero. `max_secs` is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind of the menu (a client's own capability that leaves it out takes the own row's 3600 s). An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number — a client's own capability apart again: a `per_minute` its definition leaves out is none, the own row's |
 
-**Each kind's default ceiling.** The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited", with one exception since HS-159 (proposal 0014, `R-77`): a **trusted** client's sandboxes do not take the kind's `per_day` (*Grants*, *A trusted client's day*, below). [deploy/hostside-gateway.toml](../deploy/hostside-gateway.toml) writes each of its ceilings whole; its numbers are its own.
+**Each kind's default ceiling.** The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited", with exceptions since, each its own: HS-159 (proposal 0014, `R-77`), a **trusted** client's sandboxes do not take the kind's `per_day` (*Grants*, *A trusted client's day*, below); and HS-203 (2026-12-18, carried further on 2026-12-19), a capability a **client** supplies has no limit unless its definition writes one: the own row below the table is the host's maxima. [deploy/hostside-gateway.toml](../deploy/hostside-gateway.toml) writes each of its ceilings whole; its numbers are its own.
 
 | kind | `per_day` | `per_minute` | `concurrent` | `body_max_bytes` | `response_max_bytes` | `max_secs` |
 |---|---|---|---|---|---|---|
@@ -107,8 +107,11 @@ Every capability:
 | `http_api` | 50 | 5 | 2 | 65536 | 1048576 | 600 |
 | `git_push` | 100 | 10 | 2 | 16777216 (`pack_max_bytes`) | 1048576 | 600 |
 | `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 | 600 |
+| a client's own `backend`, `http_route` or `http_api` | (the kind's, above; never applied) | none | 64 | 16777216 | 1073741824 | 3600 |
 
-A ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit. `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
+The last row is a capability in a sandbox's own part (*A trusted client's own capabilities*), where its `ceiling` leaves a key out (the owner's decision of 2026-12-18, HS-203, carried further on 2026-12-19): **a client's own capability has no limit unless its definition writes one; these are the host's maxima**, never numbers chosen for the client. The `concurrent` 64 is the host's interim bound — nothing bounds a caller's calls in flight today, and a maximum an operator may set on it is a later ticket (HS-204). The strict rows are the operator's menu of tools on the host, not the client's. A key the part WRITES still wins, `ceiling.per_day` stays refused there (a call of its own spends no unit of a day, so the `per_day` cell never applies), and an own `git_fetch` or `git_push` takes the row of its kind above: their defaults are already roomy. Two bounds hold whatever the definition writes. The guest's capability front lets one sandbox hold 16 calls in flight at once (`INFLIGHT_MAX`, cap-front), and the gateway holds the request bodies it reads whole in one room of 64 MiB shared by every caller, 16 MiB of it to a caller (`BUFFER_BUDGET`, `BUFFER_PER_CALLER`, serve.rs), so a call may be refused `concurrency` while that room, not the ceiling, is full.
+
+A **menu** ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit — of a menu capability. A client's own capability is apart: a `per_minute` its definition leaves out is none, the own row's, and the old-ceiling reading never applies there (it needs `per_day`, which an own part refuses). `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
 **Whose count each limit is.** `per_day` is one number for the client and the capability: every sandbox of the client spends it, so jobs run side by side use up one day together. `concurrent` and `per_minute` are counted for each sandbox by itself, and for each capability: a client's capability and the menu's of the same name are two, with a window each, so one's calls never count against the other's when a name changes supplier at a resume (proposal 0016, `R-88`); each window is kept across a stop and a resume as any is. The table under *Limits* below says where each is kept.
 
@@ -164,7 +167,7 @@ allow_query = true
 | `allow_prefixes` | required, at least one; exactly a `backend`'s: whole segments, `/read` admits `/read` and `/read/x` and never `/readme`, and `"/"` is every path |
 | `allow_query` / `allow_query_keys` | exactly a `backend`'s. Default: a query is refused |
 | `allow_headers` | exactly an `http_route`'s: the caller's headers that go on, and no other, none of the names an `http_route` refuses |
-| `description`, `ceiling` | as every kind; the default ceiling is an `http_route`'s |
+| `description`, `ceiling` | as every kind; the default ceiling is an `http_route`'s — the menu's rule: a client's own capability of this kind takes the own row under *Each kind's default ceiling* |
 
 Nothing else: no body rules, no `permissions`, no `repos`, no `github_*` key
 (each is an unknown key, refused). A grant of it takes **no `scope`** (a key in
@@ -414,7 +417,7 @@ capability of the menu.
   refuse before it comes to that (below and *The menu*), so no such grant
   reaches the runner.
   `max_secs` is a capability ceiling, not a grant limit: a grant that names it is refused.
-  `GET /_grants` shows it in each capability's `limits` object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: `per_minute` under a ceiling written whole as before 2026-12-06 without it, and `per_day` for a trusted client's sandbox where neither the ceiling nor the grant writes one (below).
+  `GET /_grants` shows it in each capability's `limits` object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: `per_minute` under a ceiling written whole as before 2026-12-06 without it, `per_day` for a trusted client's sandbox where neither the ceiling nor the grant writes one (below), and `per_minute` for a client's own capability whose definition writes none (*A trusted client's own capabilities*: its other limits are the host's maxima).
   One above its ceiling, or zero, or a key the gateway does not know,
   refuses the grant: never clamped, never ignored (`P-17`). In the broker's
   config.toml, a grant's `limits` with a key the gateway does not know, or
@@ -467,8 +470,10 @@ capability of the menu.
   default on a ceiling that writes none is then not `over_ceiling`. With
   none the calls are still counted (`used_today`, the store's
   `daily_usage`) and never refused for the day; a count the store cannot
-  take still refuses (`quota`), as for any. Every other key keeps the
-  kind's default, `per_minute` among them. `--check-config` judges the menu
+  take still refuses (`quota`), as for any. Every other key of a menu
+  capability keeps the kind's default, `per_minute` among them; a client's
+  own capability has no `per_day` at all and takes the host's maxima for
+  the rest (*A trusted client's own capabilities*). `--check-config` judges the menu
   alone, with no client in it, so its `ceiling in force` line still names
   the kind's `per_day`: for a trusted client's sandboxes it does not hold.
   Host callers are never trusted.
@@ -677,7 +682,7 @@ ceiling is its definition's own.
 | | |
 |---|---|
 | `upstreams` | At most 8 in all. An `http` upstream takes `kind`, `base`, optional `auth` (`bearer` or `header` with `header`), and optional `timeout_secs`. A `github_app` takes exactly `kind`, `app_id`, `installations`, and optionally `api_base`, `git_base`, `timeout_secs`: the menu's defaults and checks apply. Both bases follow the same address rule as an own HTTP `base`. No `private_key_file`, `allow_private`, `ca_file`, or other key is accepted. A `unix` upstream takes `kind`, `socket` (a name of 1–64 ASCII letters, digits, `.`, `_` or `-`, not beginning with `.`) and optional `timeout_secs`; it takes no key or auth. The operator's `[own] allow_private` alone can lift the address rule. |
-| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused; other ceiling keys take the kind's defaults. GitHub route keys, including pull request keys, are refused on own routes. |
+| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused; the rest of the keys take the host's maxima where the part leaves one out (*Each kind's default ceiling*): a `backend`, an `http_route` or an `http_api` has no limit unless its definition writes one — no minute's limit, 64 calls in flight (the host's interim bound), 16 MiB a request body, 1 GiB a response and 3600 s a call; the Git kinds the menu's numbers, which are already roomy. A key the part writes wins, as for the menu's. GitHub route keys, including pull request keys, are refused on own routes. |
 | `keys` | For each authenticated HTTP upstream, a header value of 1 to 4096 bytes. For each GitHub App, required PEM text of 1 to 8192 bytes, an RSA private key in PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`) form. The gateway parses the same bytes as the menu's key loader; no host file is named or read. A key for an unknown upstream is `no_upstream`; a key for an HTTP upstream with no auth is `key`. |
 
 An own `git_fetch` takes `kind`, `description`, `upstream`, `permissions`,
@@ -797,7 +802,10 @@ memory, per sandbox and name (*Limits*); a slot's `clear` and `counts`
 answer an own name's counters under its name, with `"supplier": "client"`
 (a menu name's say `"host"`). **No unit
 of a day** (`NG-71`, `K-150`): `per_day` is refused in a definition, the
-defaults for the other five keys apply, and a call to an own name never
+defaults for the other five keys are the own row's, the host's maxima — no
+minute's limit, `concurrent` 64, a request body of 16 MiB, a response of
+1 GiB and a call of 3600 s, an own `git_fetch` or `git_push` its menu row
+— and a call to an own name never
 reads or raises the daily store, so a name a client invents is no row
 there. Both counts start again when the gateway restarts, as the menu's do.
 
@@ -1020,7 +1028,9 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
   with a `Content-Length` or without: an HTTP client reads such a body
   to the connection's end. Nothing is ever upgraded.
 - **An answer is cut** at `response_max_bytes`, when its grant goes, and at
-  its capability ceiling's `max_secs` after the request began (600 s when left out), whether or not its caller is still reading
+  its capability ceiling's `max_secs` after the request began (600 s when
+  left out of a menu capability's ceiling; a client's own capability that
+  leaves it out takes the own row's 3600 s), whether or not its caller is still reading
   it: a caller that stops reading is cut by the connection's end, not by the
   next byte it asks for. The wait for an answer's head (and for a second one
   after a `401`, and the waits and answers for a token minted a moment ago,
@@ -2140,7 +2150,9 @@ whose caller hung up before one came), and `end` says how that answer
 ended. **A call that was sent and then refused before any of its answer
 was passed on is a `refused:<word>` row with `end = "refused"`**, not a
 `granted` one: `refused:upstream_timeout` (no head within the upstream's
-`timeout_secs`, or within the capability's `max_secs`, 600 s when left out), `refused:revoked` (the grant
+`timeout_secs`, or within the capability's `max_secs`, 600 s when left out
+of a menu capability's ceiling, 3600 s for a client's own capability that
+leaves it out), `refused:revoked` (the grant
 went while the head was awaited), `refused:upstream_error` (the
 connection failed after the request left, or the answer was not framed)
 and `refused:too_large` with status `502` (the answer said it was over
@@ -2883,7 +2895,7 @@ ignored:
 | `HOSTSIDE_HOLD_MCP_TOKEN_FILE` | an absolute path of a file on the host holding the bearer token, one line. A regular file, not a link, its path of the characters `A-Z a-z 0-9 . _ / + -` only (no spaces, no `.` or `..` component). Its content is held to the gateway's rule for a secret: printable ASCII, the whole file at most 64 KiB (`secret.rs`'s own limit), at most one line ending, at its end. **The stack mounts your file read-only into the container**, so the container's root can read it, and installs a 0400 copy for the gateway's uid; a file open to group or other on the host is warned of, not refused. It is never printed and never copied into `$HOSTSIDE_HOLD_DIR` |
 
 *What a consumer meets of the gateway* (each is *A call*, *Bodies and answers* and *Upstreams*,
-above, made concrete): a call is **cut at its capability's `max_secs`** (600 s when left out), a stream that is still going included; an answer
+above, made concrete): a call is **cut at its capability's `max_secs`** (600 s when left out of a menu capability's ceiling; a client's own capability, the own row's 3600 s), a stream that is still going included; an answer
 must say its length or be chunked, and one that ends with its connection is `upstream_error`;
 a request body is **read whole** before it is sent on (a route's always, a backend's when it is
 chunked), and a route's is at most 4 MiB here, an answer at most 8 MiB; a call's connection to
@@ -3169,7 +3181,7 @@ Of the kinds that carry a credential:
 - **Bodies held whole share one 64 MiB**, all callers together, and one
   caller holds a quarter at most. A caller can keep its quarter for as
   long as its bodies take to arrive (the capability's `max_secs`, 600 s
-  when left out, at most). Four callers doing
+  when left out, 3600 s for a client's own capability, at most). Four callers doing
   that together leave no room, and others are then refused
   (`concurrency`) until one frees.
 - **An `http_route`'s body is not read unless its entry sets body

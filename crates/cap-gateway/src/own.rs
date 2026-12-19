@@ -612,8 +612,9 @@ fn plain_socket_name(name: &str) -> bool {
 }
 
 /// One own capability, named by the menu's rule for a name (`R-86`), by the menu's
-/// own check against the part's upstreams; its grant is its ceiling's, with
-/// no scope, and no day. Its definition is kept behind [`OwnCapability`].
+/// own check against the part's upstreams; its grant is its ceiling's (the kind's OWN
+/// default where the part leaves a key out, [`config::CapKind::default_own_ceiling`]),
+/// with no scope, and no day. Its definition is kept behind [`OwnCapability`].
 fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstream>) -> Result<(OwnCapability, Arc<Held>), Refused> {
     let plain = config::valid_cap_name(name);
     let no = |word: &str| Refused::of("capability", name, plain, word);
@@ -668,7 +669,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         return Err(Refused::of("capability", name, plain, word));
     }
     if matches!(cap, Capability::Backend { .. }) {
-        let grant = cap.ceiling().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        let grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
         return Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))));
     }
     if let Capability::GitFetch { upstream, repos, .. } | Capability::GitPush { upstream, repos, .. } = &cap {
@@ -679,7 +680,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         // checked against the installations by the menu's validation above.
         let patterns = repos.clone().unwrap_or_else(|| installations.keys().map(|owner| format!("{owner}/*")).collect());
         let repos = scope::RepoSet(patterns.iter().map(|p| scope::RepoPat::parse(p).expect("validated repository pattern")).collect());
-        let mut grant = cap.ceiling().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        let mut grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
         grant.scope = serde_json::json!({"repos": patterns});
         grant.rules = scope::Rules::Git { repos, push: cap.push_policy() };
         return Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))));
@@ -697,7 +698,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         return Err(no(word));
     }
     // Its grant: the ceiling's, with no scope to hold and no unit of a day.
-    let mut grant = cap.ceiling().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+    let mut grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
     grant.rules = scope::route_rules(&grant.scope, &names, false, None, None).map_err(|_| no(BAD_DEFINITION))?;
     Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))))
 }
@@ -791,7 +792,11 @@ mod tests {
         assert!(matches!(entry, Capability::HttpRoute { .. }));
         // The ceiling's, with no day: a call of its own spends no unit.
         assert_eq!(held.grant.limits.per_day, None);
-        assert_eq!(held.grant.limits.per_minute, Some(5));
+        // The host's maxima, where the part writes nothing (HS-203, carried further
+        // 2026-12-19): no minute's limit, and no limit but these; the menu's kind holds
+        // 5 a minute and 64 KiB a body.
+        assert_eq!(held.grant.limits.per_minute, None);
+        assert_eq!((held.grant.limits.concurrent, held.grant.limits.body_max_bytes, held.grant.limits.response_max_bytes, held.grant.limits.max_secs), (64, config::BODY_CEILING, config::RESPONSE_CEILING, config::MAX_SECS as u64));
         assert!(held.grant.scope.as_object().is_some_and(|m| m.is_empty()));
         assert!(set.lookup("search").is_none() && set.lookup("search.query.x").is_none());
         // The key is in the net, under its upstream, and nowhere in the set's own shapes.

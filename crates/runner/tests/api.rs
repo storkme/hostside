@@ -1159,9 +1159,15 @@ async fn a_kept_slot_is_never_freed_by_another_session_and_its_guest_neither_sta
     assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
     let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"), "{}", String::from_utf8_lossy(&body));
+    // So are a growth of its disk and a copy of it.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"), "{}", String::from_utf8_lossy(&body));
+    let copy = format!(r#"{{"id":"dst","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"g"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&copy), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"), "{}", String::from_utf8_lossy(&body));
     let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"), "the delete keeps its own word");
     assert!(_dir.path().join("state/vms/g/meta.json").exists(), "the record stays");
     let text = std::fs::read_to_string(_dir.path().join("state/vms/g/meta.json")).unwrap();
     assert!(text.contains("\"slot\": 0"), "the record says the slot it keeps: {text}");
@@ -1177,7 +1183,7 @@ async fn a_kept_slot_is_never_freed_by_another_session_and_its_guest_neither_sta
     // again), and the delete that finds it gone clears what it left and frees its slot.
     fake.set(|b| b.ignore_kill = false);
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"));
     let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
     assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
     assert_eq!(*fake.state.cleared.lock().unwrap(), ["g", "g"], "asked at each delete, of that guest");
@@ -1196,7 +1202,7 @@ async fn a_failed_boot_whose_process_survives_keeps_its_slot() {
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (502, "boot_failed"));
     assert_eq!(rt.slots_held(), vec![Some("c".to_string()), None, None], "the create's slot stays taken");
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("c", now_ms() + 60_000)), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "its id is not made again");
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"), "its id is not made again");
     // A start whose boot fails so: the guest stays stopped, its slot taken, its record says which.
     fake.set(|b| b.fail_boot = false);
     let (status, _) = create(&sock, "s", now_ms() + 60_000);
@@ -1212,7 +1218,7 @@ async fn a_failed_boot_whose_process_survives_keeps_its_slot() {
     assert!(std::fs::read_to_string(_dir.path().join("state/vms/s/meta.json")).unwrap().contains("\"slot\": 1"));
     fake.set(|b| b.fail_boot = false);
     let (status, _, body) = http(&sock, "POST", "/v1/vms/s/start", Some(&start), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1344,7 +1350,7 @@ async fn a_stale_process_whose_uid_is_hidden_keeps_its_slot() {
     rt2.keep_slots_of_stale_for_test("old-3", &[std::process::id()], Some(2), Some(512));
     assert_eq!(rt2.slots_held(), vec![None, None, Some("old-3".to_string())]);
     let (status, _, body) = http(&_k, "POST", "/v1/vms", Some(&create_body("old-3", now_ms() + 60_000)), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"), "the id of a kept slot is not made again");
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"), "the id of a kept slot is not made again");
 }
 
 
@@ -1393,6 +1399,63 @@ async fn a_stopped_guest_s_disk_grows_and_never_shrinks() {
     assert_eq!(status, 200);
     let (_, _, body) = http(&sock, "GET", "/v1/vms/g", None, &[]);
     assert_eq!(json(&body)["disk_size_bytes"], 128 << 20, "the record kept it through a start");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_of_a_disk_over_the_hosts_limit_says_both_numbers() {
+    let mut limits = Limits::default();
+    limits.disk_mib_max = 256;
+    let (_dir, _rt, _fake, _server, sock) = setup("over-disk", limits, None);
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    // A guest in the wrong state keeps `conflict`; the new word is for the disk alone.
+    let start = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+    assert_eq!(status, 200);
+    // The disk grows outside the runner, past the limit: the record says less than the file,
+    // and the file is the truth.
+    let disk = _dir.path().join("state/vms/g/work.ext4");
+    let f = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    f.set_len(300 << 20).unwrap();
+    drop(f);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start), &[]);
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "disk_too_big"), "{text}");
+    assert!(text.contains("the disk is 300 MiB, over disk_mib_max (256)"), "{text}");
+    let v = get(&sock, "g");
+    assert_eq!(v["state"], "stopped", "the guest stays stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_whose_deadline_passes_while_the_disk_is_made_makes_nothing() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, _rt, fake, _server, sock) = setup("late", limits, None);
+    let (status, _) = create(&sock, "src", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    // A deadline in the past when the call arrives is `bad_request`, as before.
+    let body = format!(r#"{{"id":"dst","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"src"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() - 1_000);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
+    // The stop holds the source's turn for its whole halt grace: a copy of it waits there, and
+    // a deadline that passes in the wait fires the check made after the disk. Nothing is kept.
+    fake.set(|b| b.ignore_halt = true);
+    let stop_sock = sock.clone();
+    let stop = tokio::spawn(async move { http(&stop_sock, "POST", "/v1/vms/src/stop", None, &[]).0 });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let body = format!(r#"{{"id":"dst","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"src"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 300);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "deadline_passed"), "{text}");
+    assert!(text.contains("the deadline passed while the disk was made"), "{text}");
+    assert_eq!(stop.await.unwrap(), 200, "the stop went on and ended its guest");
+    let (status, _, _) = http(&sock, "GET", "/v1/vms/dst", None, &[]);
+    assert_eq!(status, 404, "nothing was kept of the late copy");
+    let v = get(&sock, "src");
+    assert_eq!(v["state"], "stopped", "the source is as the stop left it");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2941,9 +3004,9 @@ async fn a_guest_cgroup_that_will_not_empty_keeps_its_slot() {
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("h", now_ms() + 60_000)), &[]);
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"));
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/start", Some(&start_body()), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"));
     let (status, _, body) = http(&sock, "DELETE", "/v1/vms/g", None, &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"));
     assert_eq!(rt.slots_held(), vec![Some("g".to_string())], "asked once more, and still there");
     assert_eq!(*fake.state.cleared.lock().unwrap(), ["g"]);
     // It has gone by the next delete: what it left is cleared, the slot is another guest's.
@@ -2975,11 +3038,11 @@ async fn a_survivor_s_disk_is_neither_copied_nor_grown() {
     assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "its process lives");
     // Stopped in its record, but the process may still write the disk.
     let (status, _, body) = http(&sock, "POST", "/v1/vms/g/disk", Some(r#"{"new_mib":128}"#), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"));
     assert_eq!(std::fs::metadata(dir.path().join("state/vms/g/work.ext4")).unwrap().len(), 64 << 20);
     let copy = format!(r#"{{"id":"h","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"g"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&copy), &[]);
-    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "slot_kept"));
     assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None], "the refused create took nothing");
     assert_eq!(http(&sock, "GET", "/v1/vms/h", None, &[]).0, 404);
     server.abort();
@@ -3303,7 +3366,7 @@ async fn seal_refuses_a_survivors_slot() {
     assert_eq!(json(&b)["state"], "stopped");
     assert_eq!(rt.slots_held(), vec![Some("g".to_string())], "its slot is kept for the process that survived");
     let (status, b) = seal(&sock, "g");
-    assert_eq!((status, code(&b)), (409, "conflict".to_string()));
+    assert_eq!((status, code(&b)), (409, "slot_kept".to_string()));
     assert!(get(&sock, "g").get("sealed").is_none());
     server.abort();
 }

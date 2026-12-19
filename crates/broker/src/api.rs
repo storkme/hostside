@@ -1221,6 +1221,17 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             } else {
                 app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
             }
+            // A slot kept for a process of a last session that survived SIGKILL (a create's
+            // copy of its source, or an earlier guest of this id): only the operator's restart
+            // lifts it, so the broker's own refusal, the act in the client's words.
+            if matches!(&e, RunnerError::Refused { code, .. } if code == "slot_kept") {
+                warn!(what = "a create", "the runner refused the create: a process of a last session survived its kill and holds the slot");
+                return Err(match plan.source_from.as_deref() {
+                    Some(_) => runner::slot_kept_copy(&name, plan.source_from.as_deref()),
+                    None if copy_of.is_some() => runner::slot_kept_copy(&name, None),
+                    None => runner::slot_kept_create(&name),
+                });
+            }
             return Err(match own_part {
                 // A call that carried the client's own: the gateway's refusal of it is the
                 // client's to know; every other answer is mapped as ever.
@@ -2064,7 +2075,7 @@ async fn sandbox_op(
                     ag.expect_json::<proto::Ok>(ty::OK).await
                 })
                 .await
-                .map_err(BrokerError::from)
+                .map_err(|e| agent::map_refusal(e, "an upload"))
             }).await;
             match r {
                 Ok(_) => {
@@ -2097,8 +2108,11 @@ async fn sandbox_op(
             let opened = async move {
                 let mut ag = open_agent(&app2, &row2).await?;
                 let get = proto::FilesGet { path: full };
-                ag.send_json(ty::FILES_GET, &get).await?;
-                let file: proto::File = ag.expect_json_prompt(ty::FILE).await?;
+                ag.send_json(ty::FILES_GET, &get).await.map_err(|e| agent::map_refusal(e, "a download"))?;
+                let file: proto::File = ag
+                    .expect_json_prompt(ty::FILE)
+                    .await
+                    .map_err(|e| agent::map_refusal(e, "a download"))?;
                 Ok::<_, BrokerError>((ag, file.size))
             };
             let (ag, size) = meta
@@ -3012,7 +3026,7 @@ async fn command_get(
         // is known, and the stop or the sweep says the rest.
         Err(AgentError::Gone) => {}
         Err(AgentError::Runner(RunnerError::Refused { code, .. })) if code == "conflict" || code == "not_found" => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(agent::map_refusal(e, "a wait")),
     }
     let c = app.db().command_on(&cid, row.id)?.ok_or_else(BrokerError::internal)?;
     Ok(Json(command_object(&c)).into_response())
@@ -3280,7 +3294,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                     slot.5 = false;
                 }
             }
-            return Err(resume_refused(app, meta, &row, runner, &vm_id, e, None).await);
+            return Err(resume_refused(app, meta, &row, runner, &vm_id, e, "a growth of its disk", None).await);
         }
         app.db().conn.execute(
             "UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2",
@@ -3415,7 +3429,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                         slot.5 = false;
                     }
                 }
-                return Err(resume_refused(app, meta, &row, runner, &vm_id, e, own_part).await);
+                return Err(resume_refused(app, meta, &row, runner, &vm_id, e, "a start", own_part).await);
             }
         }
     };
@@ -3512,10 +3526,28 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
 /// of the ask marks nothing gone. A start that carried the client's own capabilities
 /// (`own_part`) has the gateway's refusal of them as its own answer
 /// ([`runner::own_refusal`]), as a refused grant's is; every other answer is mapped as ever.
-async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, e: RunnerError, own_part: Option<&runner::OwnBody>) -> BrokerError {
+#[allow(clippy::too_many_arguments)]
+async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, e: RunnerError, what: &'static str, own_part: Option<&runner::OwnBody>) -> BrokerError {
     if own_part.is_some() {
         if let Some(e) = runner::own_refusal(&e, &row.client, &row.name, &runner.name, "a resume") {
             return e;
+        }
+    }
+    if let RunnerError::Refused { status, code, message, .. } = &e {
+        // A disk grown past the host's limit outside the runner (or under a higher limit
+        // before): the guest cannot boot here. The broker's own refusal, with the numbers.
+        if code == "disk_too_big" {
+            warn!(runner_status = status, message = %message, what, "the runner refused a start whose disk is over the host's limit for a disk");
+            return runner::disk_too_big_refusal(&row.name, message);
+        }
+        // A process of the last session survived SIGKILL and holds the slot: only the
+        // operator's restart lifts it. The sentence says which act was refused.
+        if code == "slot_kept" {
+            warn!(runner_status = status, what, "the runner refused the call: a process of a last session survived its kill and holds the slot");
+            return match what {
+                "a growth of its disk" => runner::slot_kept_grow(&row.name),
+                _ => runner::slot_kept_start(&row.name),
+            };
         }
     }
     if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
@@ -4294,7 +4326,7 @@ impl Lines {
     /// last word, so the stream ends with the table's exit if there is one,
     /// or an error line.
     async fn gone(&mut self) {
-        self.flush_carry();
+            self.flush_carry();
         if self.pending_cap {
             self.pending_cap = false;
             self.capped();
@@ -4396,12 +4428,16 @@ fn lines(
                     Ok(Some((ty::EXIT, p))) => st.exited(&p).await,
                     Ok(Some((ty::ERROR, p))) => {
                         let e = agent::error_of(&p)
-                            .map(|e| agent::map_word(&e.code, e.message))
+                            .map(|e| agent::map_word(&e.code, e.message, "a command's stream"))
                             .unwrap_or_else(BrokerError::internal);
                         st.fail(e);
                     }
                     Ok(Some(_)) => {}
-                    Ok(None) => st.gone().await,
+                    // A frame cut in two is the guest going mid-write: the same end a clean
+                    // close takes (the carry flushed, a plain command lost, a detached one's
+                    // table the last word). A whole-but-wrong frame is the guest speaking:
+                    // the arm below.
+                    Ok(None) | Err(AgentError::Gone) => st.gone().await,
                     Err(e) => st.fail(agent::map_refusal(e, "a command's stream")),
                 },
             }

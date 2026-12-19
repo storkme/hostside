@@ -55,7 +55,7 @@ use crate::own::{self, Kept, OwnSet, Setting};
 /// The words a refusal is counted under: the broker's closed list
 /// (`crates/broker/src/audit.rs`, `CAP_WORDS`), which keeps no other. `budget` is the
 /// broker's too, and nothing here says it yet.
-pub const WORDS: [&str; 12] = [
+pub const WORDS: [&str; 13] = [
     "not_granted",
     "scope",
     "content",
@@ -67,6 +67,7 @@ pub const WORDS: [&str; 12] = [
     "revoked",
     "upstream_error",
     "upstream_timeout",
+    "key_failed",
     "other",
 ];
 

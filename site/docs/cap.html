@@ -897,23 +897,45 @@ policy in force.</p>
 <h3 id="refusals">Refusals</h3>
 <p>Every refusal the gateway makes itself carries <code>Capability-Refusal: &lt;word&gt;</code> and the body <code>{"error":"&lt;word&gt;","message":"…"}</code>. A tool's own
 <code>Capability-*</code> response headers are stripped, so a caller can tell the
-gateway's no from a tool's answer. A guest's own front can answer for itself
-with a <code>502</code>, <code>503</code> or <code>504</code> in plain text and no <code>Capability-Refusal</code> (the
-gateway could not be reached, an answer framed only by the connection's end,
-a revoked tunnel); that is a failure of the path, never a refusal, and the
-gateway's own refusals (an HTTP/1.0 request's <code>400</code>, a body over the limit's
-<code>413</code>) reach the guest as the gateway made them. The one refusal the front makes
-in the gateway's own words is a guest's request cut short of its
-<code>Content-Length</code>: <code>400</code> <code>bad_request</code>, <code>Capability-Refusal: bad_request</code>, "the
-request body did not arrive whole". It is said of any failure of the guest's
-request body (a body cut short, or a chunked body that is not well formed): the
-same sentence the gateway uses for a push's body that failed. It is not said
-for a body streamed to a backend tool that fails there, which is the tool's
-own answer.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>word</th><th>status</th><th></th></tr></thead><tbody><tr><td><code>not_granted</code></td><td>403</td><td>the capability is neither in the caller's slot's own set nor on the menu, or the caller does not hold the menu's</td></tr><tr><td><code>scope</code></td><td>403</td><td>a path outside the capability's prefixes or its template; a repository or a placeholder's value outside the grant; an owner the gateway acts for no installation of; a push that names a ref it may not write; under the ownership rule, a pull request that is not one made from the grant's own branches (or a number that is not a number); under <code>github_pull_head_key</code>, a new pull request whose head is a branch outside them</td></tr><tr><td><code>content</code></td><td>422</td><td>under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or <code>null</code>; an <code>@</code> where <code>no_mentions</code> takes none; a value <code>body_values</code> does not list; a key <code>body_require</code> names that is not there; a head that is missing or is not a plain branch name. "Change what you sent", where <code>scope</code> says "this is not yours to touch"</td></tr><tr><td><code>bad_request</code></td><td>400, 404, 405, 408, 415</td><td>a path not in the plain form; not <code>/call/…</code>; a method or a query the entry does not take; HTTP/1.0; a body that did not arrive; for Git, a path that is not a service's, a wrong <code>Content-Type</code>, a <code>Content-Encoding</code>, a <code>Git-Protocol</code>, or a push whose bytes are not a push this gateway reads</td></tr><tr><td><code>too_large</code></td><td>413, 502</td><td><code>the request body is over this capability's limit (N bytes: SOURCE)</code> (413); <code>the tool's answer is over this capability's limit (N bytes: SOURCE)</code> (502)</td></tr><tr><td><code>concurrency</code></td><td>429</td><td><code>too many of this capability's calls are in flight (N at once: SOURCE)</code>; or no room to hold another request body, with a separate sentence</td></tr><tr><td><code>rate_limit</code></td><td>429</td><td><code>this capability's calls per minute are used up (N a minute: SOURCE)</code></td></tr><tr><td><code>quota</code></td><td>429</td><td>the day is used up</td></tr><tr><td><code>revoked</code></td><td>403</td><td>the grant went while the call was being sent</td></tr><tr><td><code>upstream_error</code></td><td>502</td><td>no tool answering; an upstream that could not be connected to (its name refused by the address rule, TLS that did not verify; an own upstream the same); a token that could not be minted; an answer the gateway cannot frame; under the ownership rule, GitHub answering the gateway's question with anything but a <code>200</code> or a <code>404</code></td></tr><tr><td><code>upstream_timeout</code></td><td>504</td><td>no response head within the upstream's <code>timeout_secs</code> (the gateway's own question included); a ceiling deadline before the head says <code>no answer within the exchange's time (N seconds: SOURCE)</code></td></tr><tr><td><code>other</code></td><td>500</td><td>a <code>Capability-*</code> header from a guest's front</td></tr></tbody></table></div>
+gateway's no from a tool's answer. The gateway's own refusals (an HTTP/1.0
+request's <code>400</code>, a body over the limit's <code>413</code>) reach the guest as the gateway
+made them.</p>
+<p><strong>The front's own failures are answered in the same shape.</strong> A guest's own
+front answers its own failures with the same JSON body, <code>Content-Type: application/json</code> and <code>Capability-Refusal</code> header, and the status it always
+had (the owner's decision, 2026-12-19; these were plain text with no header
+before). The words are <code>too_large</code> (a request body over the front's own 16 MiB,
+413), <code>upstream_timeout</code> (a request past the front's whole-exchange time limit,
+504), <code>revoked</code> (a revoked tunnel, 503) and <code>gateway_unavailable</code> (502 no
+gateway to reach or a handshake that failed; 503 the front shutting down; 502 a
+connection to the gateway that ended or broke before a whole answer), which is
+the front's word alone. Its two <code>gateway_unavailable</code> sentences say what is
+known: where the call was certainly not sent on (no gateway to reach, a failed
+handshake, the front shutting down) the sentence says the call did not reach
+the tool and may be tried again shortly; where the exchange had begun (a
+connection that ended or broke before a whole answer) it says the call may or
+may not have reached the tool. Every sentence is fixed; a program reads the
+word and the sentence, and nothing else of the host. These are failures of the
+path, not refusals: none of them is counted per capability (<code>GET …/network</code>, the audit — the front's counters are transport-level, <code>G-9</code>), and
+the words the front uses that the gateway also has are not counted by the front
+under any capability. Once an answer's head has been sent on, a failure can
+carry no header and no word: the body then breaks where it is (the front's
+deadline past mid-answer, an upstream body that fails mid-transfer, a write to
+the guest that fails).</p>
+<p>The one refusal the front makes in the gateway's own words beside them is a
+guest's request cut short of its <code>Content-Length</code>: <code>400</code> <code>bad_request</code>,
+<code>Capability-Refusal: bad_request</code>, "the request body did not arrive whole". It
+is said of any failure of the guest's request body (a body cut short, or a
+chunked body that is not well formed): the same sentence the gateway uses for a
+push's body that failed. It is not said for a body streamed to a backend tool
+that fails there, which is the tool's own answer.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>word</th><th>status</th><th></th></tr></thead><tbody><tr><td><code>not_granted</code></td><td>403</td><td>the capability is neither in the caller's slot's own set nor on the menu, or the caller does not hold the menu's</td></tr><tr><td><code>scope</code></td><td>403</td><td>a path outside the capability's prefixes or its template; a repository or a placeholder's value outside the grant; an owner the gateway acts for no installation of; a push that names a ref it may not write; under the ownership rule, a pull request that is not one made from the grant's own branches (or a number that is not a number); under <code>github_pull_head_key</code>, a new pull request whose head is a branch outside them</td></tr><tr><td><code>content</code></td><td>422</td><td>under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or <code>null</code>; an <code>@</code> where <code>no_mentions</code> takes none; a value <code>body_values</code> does not list; a key <code>body_require</code> names that is not there; a head that is missing or is not a plain branch name. "Change what you sent", where <code>scope</code> says "this is not yours to touch"</td></tr><tr><td><code>bad_request</code></td><td>400, 404, 405, 408, 415</td><td>a path not in the plain form; not <code>/call/…</code>; a method or a query the entry does not take; HTTP/1.0; a body that did not arrive; for Git, a path that is not a service's, a wrong <code>Content-Type</code>, a <code>Content-Encoding</code>, a <code>Git-Protocol</code>, or a push whose bytes are not a push this gateway reads</td></tr><tr><td><code>too_large</code></td><td>413, 502</td><td><code>the request body is over this capability's limit (N bytes: SOURCE)</code> (413); <code>the tool's answer is over this capability's limit (N bytes: SOURCE)</code> (502). The front's own 413 for a body over the front's 16 MiB answers the same word in the same shape, its own sentence (<code>the request body is over the front's limit</code>)</td></tr><tr><td><code>concurrency</code></td><td>429</td><td><code>too many of this capability's calls are in flight (N at once: SOURCE)</code>; or no room to hold another request body, with a separate sentence</td></tr><tr><td><code>rate_limit</code></td><td>429</td><td><code>this capability's calls per minute are used up (N a minute: SOURCE)</code></td></tr><tr><td><code>quota</code></td><td>429</td><td>the day is used up</td></tr><tr><td><code>revoked</code></td><td>403</td><td>the grant went while the call was being sent. The front's revoked tunnel (503) answers the same word in the same shape, its own sentence (<code>the capability tunnel was revoked</code>); a failure of the path, counted by no capability</td></tr><tr><td><code>upstream_error</code></td><td>502</td><td>no tool answering; an upstream that could not be connected to (its name refused by the address rule, TLS that did not verify; an own upstream the same); an answer the gateway cannot frame; under the ownership rule, GitHub answering the gateway's question with anything but a <code>200</code> or a <code>404</code>. A token that could not be minted is <code>key_failed</code> now</td></tr><tr><td><code>key_failed</code></td><td>502</td><td>the key behind the capability could not be used: the GitHub App token that stands for it could not be minted or signed, whichever way that failed. The sentence says so and that retrying will not help; which way it failed (GitHub refusing the mint, an answer that cannot be read, a key that cannot sign) is the gateway's log alone. Only the key's holder can mend it; a tool that answers <code>401</code> or <code>403</code> itself is the tool's answer, relayed as it is, never this word</td></tr><tr><td><code>upstream_timeout</code></td><td>504</td><td>no response head within the upstream's <code>timeout_secs</code> (the gateway's own question included); a ceiling deadline before the head says <code>no answer within the exchange's time (N seconds: SOURCE)</code>. The front's whole-exchange limit (504) answers the same word in the same shape, its own sentence; a failure of the path, counted by no capability</td></tr><tr><td><code>gateway_unavailable</code></td><td>502, 503</td><td>the front's own, new (2026-12-19): no gateway to reach, a handshake that failed (502); the front shutting down (503); a connection to the gateway that ended or broke before a whole answer (502). Two sentences, by what is known: the call was not sent on (retry it), or it may or may not have reached the tool. A failure of the path, counted by no capability</td></tr><tr><td><code>other</code></td><td>500</td><td>a <code>Capability-*</code> header from a guest's front</td></tr></tbody></table></div>
 <p>These are the broker's own closed words for a session's capability
 counters (<code>crates/broker/src/audit.rs</code>, <code>CAP_WORDS</code>), and a test holds the
-two lists together. (<code>budget</code> is the broker's too; nothing says it yet.)</p>
+two lists together. (<code>budget</code> is the broker's too; nothing says it yet.)
+<code>key_failed</code> is counted like any other word. The front's own answers
+(<code>gateway_unavailable</code> and the rest of its shape) are failures of the path and
+are counted by no capability: the front's counters are transport-level, and no
+capability's session counters, audit row or metric moves for one.</p>
 <p>Ceiling refusals append the number and its source to the existing sentence: <code>(N a minute: SOURCE)</code>, <code>(N at once: SOURCE)</code>, <code>(N bytes: SOURCE)</code>, or <code>(N seconds: SOURCE)</code>. SOURCE is <code>this capability's ceiling on the host's menu</code>, <code>the limit its definition asks for</code>, or <code>this host's limit for a client's own capabilities</code>; a sandbox's lowered grant says <code>this sandbox's own limit</code> and a host caller's says <code>this caller's own limit</code>. The sentences are <code>this capability's calls per minute are used up</code>, <code>too many of this capability's calls are in flight</code>, <code>the request body is over this capability's limit</code>, <code>the tool's answer is over this capability's limit</code>, <code>the request body did not arrive in time</code>, and <code>no answer within the exchange's time</code>. Body-room refusals keep their existing sentences. When a response is cut mid-stream no sentence can be sent: the gateway logs the limit and its source with the cut, and <code>GET /_grants</code> shows the limit in force.</p>
 <h3 id="bodies-and-answers">Bodies and answers</h3>
 <ul>
@@ -1017,7 +1039,11 @@ creator knows ("commit and finish: the bot pushes and opens the pull
 request"). Whoever controls the workspace sets it (<code>git config</code> in the
 checkout, the user's or the system's config); a cloned repository cannot, since
 config does not travel with a clone. It is advice shown to the caller, not a
-rule: it changes no decision and is sent nowhere.</p>
+rule: it changes no decision and is sent nowhere. One refusal word carries the
+helper's own hint of the same shape, without any git config and whatever the
+status: <code>key_failed</code> (the key's holder must renew it; for a capability of
+the client's own, <code>hostside renew BOX</code>). <code>gateway_unavailable</code> has none: its
+sentence already says whether the call was sent on to the tool.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th>takes</th><th>and nothing else</th></tr></thead><tbody><tr><td><code>git_fetch</code></td><td><code>GET /call/&lt;cap&gt;/&lt;owner&gt;/&lt;repo&gt;/info/refs?service=git-upload-pack</code>, <code>POST /call/&lt;cap&gt;/&lt;owner&gt;/&lt;repo&gt;/git-upload-pack</code></td><td>a fetch capability cannot reach <code>git-receive-pack</code></td></tr><tr><td><code>git_push</code></td><td><code>GET /call/&lt;cap&gt;/&lt;owner&gt;/&lt;repo&gt;/info/refs?service=git-receive-pack</code>, <code>POST /call/&lt;cap&gt;/&lt;owner&gt;/&lt;repo&gt;/git-receive-pack</code></td><td>a push capability cannot reach <code>git-upload-pack</code></td></tr></tbody></table></div>
 <ul>
 <li><code>&lt;repo&gt;</code> may end in one <code>.git</code>; owner and repository are compared and
@@ -1901,8 +1927,8 @@ and <code>refused:too_large</code> with status <code>502</code> (the answer said
 out. So on a capability that writes, read those four as "may have
 happened", not as "did not"; the row does not say which. (The same words
 are also written for a call that never left: an upstream that could not
-be connected to, or a token that could not be minted, is
-<code>refused:upstream_error</code> too; and a grant that went while the call's
+be connected to is <code>refused:upstream_error</code> too, and a token that could not be
+minted is <code>refused:key_failed</code> with status <code>502</code>; and a grant that went while the call's
 body was still being read is <code>refused:revoked</code> with nothing sent and no
 unit of the day spent.)</p>
 <p><strong>A call the gateway set out to send is kept however it ends</strong>: every

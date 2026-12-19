@@ -1489,7 +1489,16 @@ impl App {
         runner
             .delete(&id, self.keep_until_ms(row, cause))
             .await
-            .map_err(|e| self.runner_err(row, e, "a delete"))?;
+            .map_err(|e| match e {
+                // A slot kept for a process that survived its kill holds the guest on the
+                // host: only the operator's restart lifts it, and the delete can be asked
+                // again after. Any other refusal is as ever.
+                runner::RunnerError::Refused { ref code, .. } if code == "slot_kept" => {
+                    warn!(sandbox = %row.name, what = "a delete", "the runner refused the delete: a process of a last session survived its kill and holds the slot");
+                    runner::slot_kept_delete(&row.name)
+                }
+                e => self.runner_err(row, e, "a delete"),
+            })?;
         self.db().set_status(row.id, "deleted")?;
         self.room_freed_by(&row.client, row.runner.as_deref(), None);
         Ok(())

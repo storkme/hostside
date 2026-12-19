@@ -10,11 +10,22 @@
 //!
 //! What the guest is told: the gateway's own answer, refusals included (`Capability-Refusal`
 //! and its sentence), is relayed as it comes, an HTTP/1.0 answer that states its length
-//! too. The front's own `502`/`503`/`504` (no gateway to reach, an answer that only the
-//! connection's end frames, a revoked tunnel) are plain text with no `Capability-Refusal`:
-//! they are the front's, not a refusal of the gateway's. The one refusal the front makes in
-//! the gateway's own words is a guest request cut short of its `Content-Length`: `400`
-//! `bad_request` with the gateway's header and sentence.
+//! too. The front's own failures (`502` no gateway to reach, a handshake that failed, or
+//! a connection that ended before a whole answer; `503` the front shutting down or a
+//! revoked tunnel; `504` the request past the front's time limit; `413` a request body
+//! over the front's limit) are answered in the gateway's refusal shape too: the JSON body
+//! `{"error":"<word>","message":"<sentence>"}`, `Content-Type: application/json` and
+//! `Capability-Refusal: <word>`, each site's status as it was. The words are `too_large`,
+//! `upstream_timeout` and `revoked` (the gateway's words for the same shapes) and
+//! `gateway_unavailable`, the front's own, for every other failure of the path; each
+//! stands in one constant in this file, and every sentence is fixed. These are failures
+//! of the path, not refusals the gateway counted: none of them is counted per capability
+//! (the front's counters are transport-level, `G-9`). The one refusal the front makes in
+//! the gateway's own words beside them is a guest request cut short of its
+//! `Content-Length`: `400` `bad_request` with the gateway's header and sentence, as
+//! before. Once an answer's head has been sent on, a failure can carry no header and no
+//! word: the body then breaks where it is (the deadline inside [`GuardedBody`], an
+//! upstream body that fails mid-transfer, a write to the guest that fails).
 //!
 //! Logs and counters are transport-level only (`G-9`): never capability names,
 //! request paths, headers, or bodies.
@@ -742,7 +753,7 @@ async fn handle_http(
         {
             if cl > BODY_MAX as u64 {
                 shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
-                return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+                return refusal_response(TOO_LARGE, StatusCode::PAYLOAD_TOO_LARGE, BODY_TOO_LARGE_MSG);
             }
         }
     }
@@ -754,7 +765,7 @@ async fn handle_http(
         Err(_) => {
             shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
             tracing::info!("upstream_timeout");
-            text_response(StatusCode::GATEWAY_TIMEOUT, "capability request timed out")
+            refusal_response(UPSTREAM_TIMEOUT, StatusCode::GATEWAY_TIMEOUT, REQ_TIMED_OUT_MSG)
         }
     }
 }
@@ -800,35 +811,39 @@ async fn forward_request(
 ) -> Response<BoxBody<Bytes, BoxError>> {
     let permit = match shared.inflight.clone().acquire_owned().await {
         Ok(p) => p,
+        // The front is shutting down: the call was never sent on, so saying so is safe.
         Err(_) => {
             shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
-            return text_response(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+            return refusal_response(GATEWAY_UNAVAILABLE, StatusCode::SERVICE_UNAVAILABLE, GATEWAY_NOT_SENT_MSG);
         }
     };
 
     let mut stop_rx = tunnel.stop_tx.subscribe();
     if *stop_rx.borrow() {
-        return text_response(StatusCode::SERVICE_UNAVAILABLE, "revoked");
+        return refusal_response(REVOKED, StatusCode::SERVICE_UNAVAILABLE, TUNNEL_REVOKED_MSG);
     }
 
     let upstream = match tokio::select! {
-        _ = stop_rx.wait_for(|v| *v) => return text_response(StatusCode::SERVICE_UNAVAILABLE, "revoked"),
+        _ = stop_rx.wait_for(|v| *v) => return refusal_response(REVOKED, StatusCode::SERVICE_UNAVAILABLE, TUNNEL_REVOKED_MSG),
         r = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&shared.front)) => r,
     } {
         Ok(Ok(s)) => s,
+        // No gateway to reach: the call was never sent on, so saying so is safe.
         Ok(Err(_)) | Err(_) => {
             shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
             tracing::info!("upstream_connect");
-            return text_response(StatusCode::BAD_GATEWAY, "capability front unreachable");
+            return refusal_response(GATEWAY_UNAVAILABLE, StatusCode::BAD_GATEWAY, GATEWAY_NOT_SENT_MSG);
         }
     };
 
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(EarlyAnswerIo::new(upstream))).await {
         Ok(x) => x,
+        // The handshake failed before anything was sent on it: the call was never sent
+        // on, so saying so is safe.
         Err(_) => {
             shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
             tracing::info!("upstream_handshake");
-            return text_response(StatusCode::BAD_GATEWAY, "capability upstream handshake failed");
+            return refusal_response(GATEWAY_UNAVAILABLE, StatusCode::BAD_GATEWAY, GATEWAY_NOT_SENT_MSG);
         }
     };
     let conn_guard = AbortOnDrop(tokio::spawn(async move {
@@ -842,7 +857,7 @@ async fn forward_request(
 
     let resp = tokio::select! {
         _ = stop_rx.wait_for(|v| *v) => {
-            return text_response(StatusCode::SERVICE_UNAVAILABLE, "revoked");
+            return refusal_response(REVOKED, StatusCode::SERVICE_UNAVAILABLE, TUNNEL_REVOKED_MSG);
         }
         r = sender.send_request(out_req) => r,
     };
@@ -853,10 +868,9 @@ async fn forward_request(
             if is_close_delimited(&r, is_head) {
                 shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("upstream_close_delimited");
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "capability upstream close-delimited response",
-                );
+                // The gateway took the request and began an answer, so whether the tool
+                // heard the call is not known: said so, not as one that was never sent.
+                return refusal_response(GATEWAY_UNAVAILABLE, StatusCode::BAD_GATEWAY, GATEWAY_MAYBE_SENT_MSG);
             }
             r.map(|inner| {
                 GuardedBody::new(
@@ -874,18 +888,20 @@ async fn forward_request(
             if exceeded.load(Ordering::SeqCst) {
                 shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("bad_http");
-                text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                refusal_response(TOO_LARGE, StatusCode::PAYLOAD_TOO_LARGE, BODY_TOO_LARGE_MSG)
             } else if cut.load(Ordering::SeqCst) {
                 // The guest's own request ended before its body did: the call is the guest's
                 // to mend, said as the gateway says it (the gateway, handed half a body, says
                 // the same), not as a failure of the path.
                 shared.counts.bad_http.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("bad_http");
-                bad_request_response("the request body did not arrive whole")
+                bad_request_response()
             } else {
+                // The exchange with the gateway had begun, so whether the tool heard the
+                // call is not known: said so, not as one that was never sent.
                 shared.counts.upstream_err.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("upstream_err");
-                text_response(StatusCode::BAD_GATEWAY, "capability upstream error")
+                refusal_response(GATEWAY_UNAVAILABLE, StatusCode::BAD_GATEWAY, GATEWAY_MAYBE_SENT_MSG)
             }
         }
     }
@@ -1113,25 +1129,47 @@ fn sanitize_request(
     Request::from_parts(parts, LimitedBody::new(body, BODY_MAX, exceeded, cut))
 }
 
-/// The gateway's own shape for a `bad_request`, for the one refusal the front can make as well
-/// as the gateway can: the guest's request was cut. Same word, status, header and sentence.
-fn bad_request_response(msg: &'static str) -> Response<BoxBody<Bytes, BoxError>> {
-    let body = format!("{{\"error\":\"bad_request\",\"message\":\"{msg}\"}}");
+/// The words the front answers its own failures with, in the gateway's refusal shape (the
+/// module comment has the rule). Each word stands in this one constant, so a rename
+/// touches one place. `too_large`, `upstream_timeout` and `revoked` are the gateway's
+/// words for the same shapes; `gateway_unavailable` is the front's own, new with this;
+/// `bad_request` keeps the gateway's word for a guest request cut short of its length.
+const BAD_REQUEST: &str = "bad_request";
+const TOO_LARGE: &str = "too_large";
+const UPSTREAM_TIMEOUT: &str = "upstream_timeout";
+const REVOKED: &str = "revoked";
+const GATEWAY_UNAVAILABLE: &str = "gateway_unavailable";
+
+/// The sentences, all fixed (`G-9`: nothing of the call, the capability, the path, the
+/// host or the exchange in any of them). One constant each, so the sites that say the
+/// same thing say the same sentence. The `gateway_unavailable` pair says what is known:
+/// [`GATEWAY_NOT_SENT_MSG`] where the call was certainly not sent on, and
+/// [`GATEWAY_MAYBE_SENT_MSG`] where the exchange had begun.
+const BAD_REQUEST_MSG: &str = "the request body did not arrive whole";
+const BODY_TOO_LARGE_MSG: &str = "the request body is over the front's limit";
+const REQ_TIMED_OUT_MSG: &str = "the capability request did not get a whole answer within the front's time limit";
+const TUNNEL_REVOKED_MSG: &str = "the capability tunnel was revoked";
+const GATEWAY_NOT_SENT_MSG: &str = "the gateway could not be reached, so the call was not sent on to the tool; it may be tried again shortly";
+const GATEWAY_MAYBE_SENT_MSG: &str = "the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool";
+
+/// The gateway's refusal shape for a failure the front answers itself: the JSON body
+/// `{"error":word,"message":msg}`, `Content-Type: application/json`, and
+/// `Capability-Refusal: word`. The same shape as the gateway's `refuse`, and as the
+/// front's `bad_request`, which this now builds too. The words and sentences above are
+/// fixed ASCII with no `"` or `\\` in them, so the body needs no escaping.
+fn refusal_response(word: &'static str, status: StatusCode, msg: &'static str) -> Response<BoxBody<Bytes, BoxError>> {
+    let body = format!("{{\"error\":\"{word}\",\"message\":\"{msg}\"}}");
     let mut resp = Response::new(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed());
-    *resp.status_mut() = StatusCode::BAD_REQUEST;
+    *resp.status_mut() = status;
     resp.headers_mut().insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/json"));
-    resp.headers_mut().insert("capability-refusal", hyper::header::HeaderValue::from_static("bad_request"));
+    resp.headers_mut().insert("capability-refusal", hyper::header::HeaderValue::from_static(word));
     resp
 }
 
-fn text_response(status: StatusCode, msg: &'static str) -> Response<BoxBody<Bytes, BoxError>> {
-    let mut resp = Response::new(
-        Full::new(Bytes::from_static(msg.as_bytes()))
-            .map_err(|never| match never {})
-            .boxed(),
-    );
-    *resp.status_mut() = status;
-    resp
+/// The gateway's own shape for a `bad_request`, for the one refusal the front can make as well
+/// as the gateway can: the guest's request was cut. Same word, status, header and sentence.
+fn bad_request_response() -> Response<BoxBody<Bytes, BoxError>> {
+    refusal_response(BAD_REQUEST, StatusCode::BAD_REQUEST, BAD_REQUEST_MSG)
 }
 
 #[derive(Debug)]
@@ -1391,6 +1429,9 @@ mod tests {
         let (resp1, _) = read_all_frames(&mut g1).await;
         let text1 = String::from_utf8(resp1).unwrap();
         assert!(text1.starts_with("HTTP/1.1 413 "), "{text1}");
+        // The front's own 413 is in the gateway's shape: its word and sentence.
+        assert!(text1.to_ascii_lowercase().contains("capability-refusal: too_large\r\n"), "{text1}");
+        assert!(text1.ends_with("{\"error\":\"too_large\",\"message\":\"the request body is over the front's limit\"}"), "{text1}");
 
         // 2. Chunked body exceeding BODY_MAX -> 413, bad_http += 1.
         let mut g2 = UnixStream::connect(&guest_sock).await.unwrap();
@@ -1954,6 +1995,8 @@ mod tests {
         assert!(fin, "expected clean TUNNEL_FIN after 413 response");
         let text = String::from_utf8(resp).unwrap();
         assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "got: {text}");
+        assert!(text.to_ascii_lowercase().contains("capability-refusal: too_large\r\n"), "got: {text}");
+        assert!(text.ends_with("{\"error\":\"too_large\",\"message\":\"the request body is over the front's limit\"}"), "got: {text}");
         assert_eq!(front.counters().bad_frame, 0, "early 413 must not count as bad_frame");
         assert_eq!(front.counters().bad_http, 1);
 
@@ -2046,6 +2089,14 @@ mod tests {
             assert!(text.starts_with(expected_prefix), "case {i}: {text}");
             if i == 0 {
                 assert!(text.to_ascii_lowercase().contains("capability-refusal: bad_request\r\n"), "the refusal header reaches the guest: {text}");
+            }
+            if i == 1 || i == 2 {
+                // The close-delimited answer is the front's own gateway_unavailable, in the
+                // gateway's shape: the exchange had begun, and the sentence says it may or
+                // may not have reached the tool.
+                assert!(text.to_ascii_lowercase().contains("capability-refusal: gateway_unavailable\r\n"), "case {i}: {text}");
+                assert!(text.contains("application/json"), "case {i}: {text}");
+                assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "case {i}: {text}");
             }
         }
         assert_eq!(front.counters().upstream_err, 2);
@@ -2403,6 +2454,8 @@ mod tests {
         let (resp, _) = tokio::time::timeout(Duration::from_secs(60), read_all_frames(&mut g)).await.expect("the front answered within 60 s");
         let text = String::from_utf8_lossy(&resp).to_string();
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.to_ascii_lowercase().contains("capability-refusal: gateway_unavailable\r\n"), "{text}");
+        assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "{text}");
         front.shutdown().await;
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2432,5 +2485,204 @@ mod tests {
         front.shutdown().await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request the front cannot send on because nothing listens where it forwards
+    /// (`--front`) is its own `gateway_unavailable` `502`, in the gateway's shape. The
+    /// call was certainly not sent on, so the sentence says it may be tried again.
+    #[tokio::test]
+    async fn a_request_with_no_gateway_to_reach_is_the_fronts_gateway_unavailable() {
+        let dir = temp_dir("no-gateway");
+        let front_sock = dir.join("front.sock"); // nothing binds it
+        let guest_sock = dir.join("v.sock_1081");
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut g, ty::TUNNEL_DATA, b"GET /call/test HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(20), read_all_frames(&mut g)).await.expect("answered");
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.to_ascii_lowercase().contains("capability-refusal: gateway_unavailable\r\n"), "{text}");
+        assert!(text.contains("application/json"), "{text}");
+        assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the gateway could not be reached, so the call was not sent on to the tool; it may be tried again shortly\"}"), "{text}");
+        assert_eq!(front.counters().upstream_err, 1);
+        front.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A gateway that takes the connection and sends bytes that are no HTTP/1.1 answer, or
+    /// hangs up without one, is the front's `gateway_unavailable` `502`, in the gateway's
+    /// shape. hyper reports such a failure of the handshake at the request it was to carry
+    /// (the front's `upstream error` site): the exchange had begun, so the sentence says
+    /// the call may or may not have reached the tool.
+    #[tokio::test]
+    async fn a_gateway_that_is_no_gateway_is_gateway_unavailable() {
+        for (name, reply) in [("garbage", Some(b"this is not an http/1.1 answer\r\n\r\n" as &[u8])), ("silent", None)] {
+            let dir = temp_dir(name);
+            let front_sock = dir.join("front.sock");
+            let guest_sock = dir.join("v.sock_1081");
+            let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = upstream_listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                if let Some(reply) = reply {
+                    let _ = s.write_all(reply).await;
+                }
+                drop(s);
+            });
+            let listener = StdUnixListener::bind(&guest_sock).unwrap();
+            let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+            let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+            write_frame(&mut g, ty::TUNNEL_DATA, b"GET /call/test HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+            write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+            let (resp, _) = tokio::time::timeout(Duration::from_secs(20), read_all_frames(&mut g)).await.expect("answered");
+            let text = String::from_utf8_lossy(&resp).to_string();
+            assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{name}: {text}");
+            assert!(text.to_ascii_lowercase().contains("capability-refusal: gateway_unavailable\r\n"), "{name}: {text}");
+            assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "{name}: {text}");
+            front.shutdown().await;
+            srv.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A gateway that takes the request head and hangs up without an answer is still the
+    /// front's `gateway_unavailable` `502`: the exchange had begun, so the sentence says
+    /// the call may or may not have reached the tool.
+    #[tokio::test]
+    async fn a_gateway_that_takes_the_request_and_hangs_up_is_gateway_unavailable() {
+        let dir = temp_dir("took-request");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            // Read the request head, then hang up without an answer.
+            let _ = s.read(&mut buf).await;
+            drop(s);
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut g, ty::TUNNEL_DATA, b"GET /call/test HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(20), read_all_frames(&mut g)).await.expect("answered");
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text}");
+        assert!(text.to_ascii_lowercase().contains("capability-refusal: gateway_unavailable\r\n"), "{text}");
+        assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "{text}");
+        front.shutdown().await;
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request past the front's whole-exchange time limit is its own `upstream_timeout`
+    /// `504`, in the gateway's shape. The clock is the test's: nothing waits the real 3630 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_past_the_fronts_time_limit_is_its_own_upstream_timeout() {
+        let dir = temp_dir("req-timeout");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            // And never an answer: held without a timer, so the test's clock moves only
+            // when the test advances it.
+            std::future::pending::<()>().await;
+        });
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut g, ty::TUNNEL_DATA, b"GET /call/slow HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let reader = tokio::spawn(async move { read_all_frames(&mut g).await });
+        tokio::time::advance(REQ_TIMEOUT + Duration::from_secs(30)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let (resp, _) = reader.await.expect("answered");
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(text.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"), "{text}");
+        assert!(text.to_ascii_lowercase().contains("capability-refusal: upstream_timeout\r\n"), "{text}");
+        assert!(text.ends_with("{\"error\":\"upstream_timeout\",\"message\":\"the capability request did not get a whole answer within the front's time limit\"}"), "{text}");
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two failures the front answers before anything is sent on, at the unit boundary:
+    /// the tunnel already revoked (`revoked`), and the front's in-flight room closed because
+    /// it is shutting down (`gateway_unavailable`). Both in the gateway's shape, with the
+    /// statuses they always had.
+    #[tokio::test]
+    async fn a_revoked_tunnel_and_a_front_shutting_down_answer_in_the_gateways_shape() {
+        let front_path = PathBuf::from("/nonexistent/front.sock");
+
+        // A tunnel whose stop has fired: the request is its `revoked` `503`.
+        let shared = Shared::new(front_path.clone(), LINGER_TIMEOUT);
+        let (id, handle) = shared.register().unwrap();
+        handle.stop_tx.send_replace(true);
+        let (status, word, content_type, body) = answered_by_front(&shared, &handle).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(word, REVOKED);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, format!("{{\"error\":\"{REVOKED}\",\"message\":\"{TUNNEL_REVOKED_MSG}\"}}"));
+        shared.unregister(id, &handle);
+
+        // The front's in-flight room closed (it is shutting down): `gateway_unavailable`
+        // `503`, the sentence that says the call was not sent on.
+        let shared = Shared::new(front_path.clone(), LINGER_TIMEOUT);
+        let (id, handle) = shared.register().unwrap();
+        shared.inflight.close();
+        let (status, word, content_type, body) = answered_by_front(&shared, &handle).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(word, GATEWAY_UNAVAILABLE);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, format!("{{\"error\":\"{GATEWAY_UNAVAILABLE}\",\"message\":\"{GATEWAY_NOT_SENT_MSG}\"}}"));
+        shared.unregister(id, &handle);
+    }
+
+    /// A request carried to [`handle_http`] over a real HTTP/1.1 connection, as hyper
+    /// serves one in the tunnel: the front's answer as (status, refusal word,
+    /// `Content-Type`, whole body), the body read before the connection is dropped.
+    async fn answered_by_front(
+        shared: &Arc<Shared>,
+        handle: &Arc<TunnelHandle>,
+    ) -> (StatusCode, String, String, String) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let s2 = Arc::clone(shared);
+        let h2 = Arc::clone(handle);
+        let server = tokio::spawn(async move {
+            let service = service_fn(move |req: Request<Incoming>| {
+                let s = Arc::clone(&s2);
+                let h = Arc::clone(&h2);
+                async move { Ok::<_, std::convert::Infallible>(handle_http(req, s, h).await) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .half_close(true)
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder().method(hyper::Method::GET).uri("http://cap/call/test").body(Empty::<Bytes>::new()).unwrap();
+        let resp = sender.send_request(req).await.expect("the front answered");
+        let status = resp.status();
+        let word = resp.headers().get("capability-refusal").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let content_type = resp.headers().get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        server.abort();
+        (status, word, content_type, body)
     }
 }

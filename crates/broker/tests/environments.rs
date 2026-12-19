@@ -1346,6 +1346,165 @@ async fn sealed_resume_fallbacks() {
     assert_eq!(h.status_of(&s), "stopped");
 }
 
+// ------------------------------------------------- a host that cannot run the sandbox
+
+/// A disk grown past the host's limit (outside the runner, or under a higher limit before):
+/// the resume is the broker's own refusal, with both numbers and the way out. A plain
+/// `conflict` stays `broker_internal` (`resume_conflict_without_seal_is_internal`).
+#[tokio::test]
+async fn resume_of_a_disk_over_the_hosts_limit_is_refused() {
+    let h = start_with(envs(2)).await;
+    let s = kept(&h, "assistant", json!({})).await;
+    let vm = h.vm_id(&s);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/start"),
+        409,
+        json!({"error": {"code": "disk_too_big", "message": "the disk is 4097 MiB, over disk_mib_max (4096)"}}),
+    ));
+    let r = resume(&h, "assistant", &s).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert_eq!(
+        r.json()["error"]["message"],
+        format!("{s}'s disk is 4097 MiB, over this host's limit of 4096 MiB a disk: it cannot be started here; delete it (hostside rm {s})")
+    );
+    assert_eq!(h.status_of(&s), "stopped");
+    // A runner of another wording keeps the code's answer, without the numbers.
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/start"),
+        409,
+        json!({"error": {"code": "disk_too_big", "message": "odd words"}}),
+    ));
+    let r = resume(&h, "assistant", &s).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains("is over this host's limit of a disk"), "{}", text(&r));
+}
+
+/// A slot kept for a process of the last session that survived SIGKILL: the resume is refused
+/// at its growth and at its start, in the operator's terms.
+#[tokio::test]
+async fn resume_of_a_survivors_slot_is_refused_at_start_and_at_growth() {
+    let h = start_with(envs(2)).await;
+    let s = kept(&h, "assistant", json!({"disk_mib": 2048})).await;
+    let vm = h.vm_id(&s);
+    let survivor = json!({"error": {"code": "slot_kept", "message": "a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"}});
+    h.fake.lock().unwrap().fail_on = Some((format!("POST /v1/vms/{vm}/disk"), 409, survivor.clone()));
+    let r = h.call("assistant", "POST", &sb(&s, "/resume"), Some(json!({"disk_mib": 4096}))).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains(&format!("{s}'s disk cannot be grown until the host's runner restarts")), "{}", text(&r));
+    assert_eq!(col::<i64>(&h, &s, "disk_mb"), 2048, "nothing grown");
+    h.fake.lock().unwrap().fail_on = Some((format!("POST /v1/vms/{vm}/start"), 409, survivor));
+    let r = resume(&h, "assistant", &s).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains(&format!("{s} cannot be started until the host's runner restarts")), "{}", text(&r));
+    assert_eq!(h.status_of(&s), "stopped");
+}
+
+/// A copy of a source that holds a survivor's slot is refused, naming the source when the
+/// client named it; so is a create of an id the host keeps, and a plain `conflict` at the
+/// create stays internal.
+#[tokio::test]
+async fn create_of_a_survivors_slot_is_refused() {
+    let h = start_with(envs(2)).await;
+    let s = kept(&h, "assistant", json!({})).await;
+    let vm = h.vm_id(&s);
+    let survivor = json!({"error": {"code": "slot_kept", "message": "a process of the source's last session survived SIGKILL: its disk is not copied until the runner restarts"}});
+    // A copy that names its source (`source.from`).
+    h.fake.lock().unwrap().fail_on = Some((format!(r#""copy_of":"{vm}""#), 409, survivor.clone()));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"source": {"from": &s}}))).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains(&format!("a process of {s}'s last session survived the kill on the host")), "{}", text(&r));
+    assert!(text(&r).contains("cannot be made from it until the host's runner restarts"), "{}", text(&r));
+    // A copy from an environment's disk: the source is not the client's to name.
+    let src = kept(&h, "assistant", json!({})).await;
+    made(&h, "assistant", "e", from(&src)).await;
+    let env_vm = h.vm_id(&src);
+    h.fake.lock().unwrap().fail_on = Some((format!(r#""copy_of":"{env_vm}""#), 409, survivor));
+    let r = create_from(&h, "assistant", "e", json!({})).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains("a process of the source's last session"), "{}", text(&r));
+    // A plain `conflict` at the create is still the broker's own fault.
+    h.fake.lock().unwrap().fail_on = Some((r#""id":"v-"#.to_string(), 409, json!({"error": {"code": "conflict", "message": "busy"}})));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!(rc(&r), (500, "broker_internal".into()), "{}", text(&r));
+}
+
+/// A survivor's slot at a delete: the guest stays on the host until the operator's restart
+/// lifts the hold, and the delete can be asked again after. A plain `conflict` at the delete
+/// is still the broker's own fault.
+#[tokio::test]
+async fn delete_of_a_survivors_slot_names_the_operators_restart() {
+    let h = start_with(envs(2)).await;
+    let s = kept(&h, "assistant", json!({})).await;
+    let vm = h.vm_id(&s);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("DELETE /v1/vms/{vm}"),
+        409,
+        json!({"error": {"code": "slot_kept", "message": "a process of this guest survived SIGKILL: the guest stays until it is gone"}}),
+    ));
+    let r = h.call("assistant", "DELETE", &sb(&s, ""), None).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains(&format!("a process of {s}'s last session survived the kill on the host")), "{}", text(&r));
+    assert!(text(&r).contains(&format!("{s} cannot be deleted until the host's runner restarts, which is the operator's to do")), "{}", text(&r));
+    assert!(text(&r).contains("the delete can be asked again after it"), "{}", text(&r));
+    assert_eq!(h.status_of(&s), "stopped", "nothing was deleted");
+    // A plain `conflict` at the delete (an unfinished start's leftover) is still internal.
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("DELETE /v1/vms/{vm}"),
+        409,
+        json!({"error": {"code": "conflict", "message": "an unfinished start's leftover is still there"}}),
+    ));
+    let r = h.call("assistant", "DELETE", &sb(&s, ""), None).await;
+    assert_eq!(rc(&r), (500, "broker_internal".into()), "{}", text(&r));
+}
+
+/// A survivor's slot at an environment's seal: nothing can be saved from the sandbox until the
+/// host's runner restarts (the operator's to do) -- not the running-guest instruction, which a
+/// stopped guest cannot follow, and no retry can clear. A plain `conflict` keeps that one.
+#[tokio::test]
+async fn seal_of_a_survivors_slot_names_the_operators_restart() {
+    let h = start_with(envs(2)).await;
+    let s = kept(&h, "assistant", json!({})).await;
+    let vm = h.vm_id(&s);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/seal"),
+        409,
+        json!({"error": {"code": "slot_kept", "message": "a process of this guest's last session survived SIGKILL: it is not sealed until the runner restarts"}}),
+    ));
+    let r = put(&h, "assistant", "e", from(&s)).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains(&format!("a process of {s}'s last session survived the kill on the host")), "{}", text(&r));
+    assert!(text(&r).contains(&format!("nothing can be saved from {s} until the host's runner restarts, which is the operator's to do")), "{}", text(&r));
+    assert_eq!(env_count(&h), 0, "no environment was made");
+    // A plain `conflict` at the seal (the guest running or about to run) keeps its instruction.
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/seal"),
+        409,
+        json!({"error": {"code": "conflict", "message": "the guest is running"}}),
+    ));
+    let r = put(&h, "assistant", "e", from(&s)).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert!(text(&r).contains("stop it and send the PUT again"), "{}", text(&r));
+    assert_eq!(env_count(&h), 0);
+}
+
+/// A create that ran past its deadline while its disk was made: the answer a create the broker
+/// gives up on already is, and what to ask for instead. Any other `bad_request` stays internal.
+#[tokio::test]
+async fn create_that_ran_out_its_deadline_asks_for_a_longer_timeout() {
+    let h = start_with(envs(2)).await;
+    h.fake.lock().unwrap().fail_on = Some((
+        r#""id":"v-"#.to_string(),
+        400,
+        json!({"error": {"code": "deadline_passed", "message": "the deadline passed while the disk was made"}}),
+    ));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!(rc(&r), (502, "broker_upstream".into()), "{}", text(&r));
+    assert!(text(&r).contains("the host could not make the sandbox in the time given; ask a longer --timeout"), "{}", text(&r));
+    h.fake.lock().unwrap().fail_on = Some((r#""id":"v-"#.to_string(), 400, json!({"error": {"code": "bad_request", "message": "odd"}})));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!(rc(&r), (500, "broker_internal".into()), "{}", text(&r));
+}
+
 // ------------------------------------------------------------ beyond
 
 /// F1: every delete of an environment's disk (a replacement's, the client's `DELETE`, the

@@ -1958,8 +1958,17 @@ fn main() {
                 raw(body);
             }
             eprintln!("hostside: {e}");
-            if is_new && e.has_cap("persistent") {
+            // The cap hint names `new`'s own flag, so only `new` prints it; and only without
+            // --json, like every hint: none is printed with --json.
+            if is_new && !g.json && e.has_cap("persistent") {
                 eprintln!("hostside: hint: hostside rm a kept sandbox, or retry with --no-keep");
+            }
+            // The refusal hints are for a person: none with --json, where the broker's body is
+            // printed as it came.
+            if !g.json {
+                if let Some(hint) = e.hint() {
+                    eprintln!("hostside: hint: {hint}");
+                }
             }
             if matches!(e, Error::Usage(_)) {
                 2

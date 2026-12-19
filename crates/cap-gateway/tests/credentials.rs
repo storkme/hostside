@@ -1131,7 +1131,7 @@ async fn a_redirect_is_handed_back_and_never_followed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mint_that_fails_is_an_upstream_error_and_the_code_hosts_words_stay_behind() {
+async fn a_mint_that_fails_is_key_failed_and_the_code_hosts_words_stay_behind() {
     let rig = Rig::new().await;
     rig.grant(json!({"hub.pr": repos(&["example-org/*"]), "git.fetch": repos(&["example-org/*"]), "git.push": repos(&["example-org/*"])})).await.unwrap();
     let said = format!("{{\"message\":\"{HUB_SAYS}\",\"documentation_url\":\"https://docs.example.org/{HUB_SAYS}\"}}");
@@ -1143,14 +1143,26 @@ async fn a_mint_that_fails_is_an_upstream_error_and_the_code_hosts_words_stay_be
             "/call/git.push/example-org/one/info/refs?service=git-receive-pack",
         ] {
             let r = rig.get(path).await;
-            assert_eq!(r.refusal(), (502, "upstream_error"), "{mint:?} {path}");
-            assert_eq!(r.json()["error"], "upstream_error");
+            // The mint's failure is the caller's `key_failed` (502), whichever way it
+            // failed; the code host's words and status stay behind, in the log alone.
+            assert_eq!(r.refusal(), (502, "key_failed"), "{mint:?} {path}");
+            assert_eq!(r.json()["error"], "key_failed");
             let text = r.text();
+            assert!(text.contains("the key behind this capability could not be used"), "{mint:?} {path}: {text}");
             assert!(!text.contains(HUB_SAYS) && !text.contains(&rig.hub.garbage_token()) && !text.contains("documentation_url"), "{text}");
         }
     }
     assert!(rig.hub.calls().is_empty(), "a call went on without a token");
     assert_eq!(rig.hub.mints().len(), 15, "a failed mint is kept for nobody: each call asks again");
+    // Counted under the word, like any refusal: the audit's rows, and the metrics.
+    let rows = rig.audit(15).await;
+    assert_eq!(rows.len(), 15);
+    for row in &rows {
+        assert_eq!((row.outcome.as_str(), row.status), ("refused:key_failed", 502), "{row:?}");
+    }
+    let metrics = rig.metrics();
+    assert!(metrics.contains("word=\"key_failed\""), "{metrics}");
+    assert!(metrics.contains("hostside_gateway_github_token_mints_total{outcome=\"failed\"} 15"), "{metrics}");
     // And the next one that works is not held back by the ones that failed.
     rig.hub.knob(|k| k.mint = Mint::Grants);
     assert_eq!(rig.get("/call/hub.pr/repos/example-org/one/pulls").await.status, 200);
@@ -1213,9 +1225,10 @@ async fn the_whole_path_works_over_tls_under_the_roots_it_is_given_and_no_others
         assert!(r.status == 200 && r.whole && r.body.starts_with(b"0008NAK\nPACK"), "{}", r.status);
     }
 
-    // The same code host under roots that did not sign it is nobody: no JWT is shown to it.
+    // The same code host under roots that did not sign it is nobody: no JWT is shown to it,
+    // and its token cannot be minted, which is `key_failed`.
     let (seen, jwts) = (rig.hub.seen().len(), rig.hub.jwts().len());
-    assert_eq!(rig.get("/call/stranger.pr/repos/example-org/one/pulls").await.refusal(), (502, "upstream_error"));
+    assert_eq!(rig.get("/call/stranger.pr/repos/example-org/one/pulls").await.refusal(), (502, "key_failed"));
     assert_eq!((rig.hub.seen().len(), rig.hub.jwts().len()), (seen, jwts));
 }
 

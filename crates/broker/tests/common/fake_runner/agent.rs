@@ -13,7 +13,7 @@ use super::{end_vm, now_ms, Cmd, Fake, FakeRef, FrameRec, Program};
 use hostside_proto::frame::{self, Found};
 use hostside_proto::proto::{self, code, ty, Attach, Attached, Error, Exec, FilesGet, FilesPut, Format, Ok, Pong, Ready};
 use serde_json::json;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -556,7 +556,17 @@ fn follow(f: &FakeRef, vm: &str, stream: &mut UnixStream, at: &At, from: u64, wi
             }
         };
         if with_output {
+            let cut = f.lock().unwrap_or_else(|e| e.into_inner()).cut_frame.clone();
             for (stream_ty, bytes) in &frames {
+                if cut.as_deref() == Some(ty::name(*stream_ty)) {
+                    // A frame cut in two: the header promises a body the connection never
+                    // carries, and the connection goes (the caller returns and drops it), as
+                    // a guest going mid-write does.
+                    let promised = bytes.len() + 1 + 5;
+                    let _ = stream.write_all(&frame::head(promised));
+                    let _ = stream.write_all(&[*stream_ty]);
+                    return;
+                }
                 if send(f, vm, stream, *stream_ty, bytes).is_err() {
                     if at.plain().is_some() {
                         kill(f, vm, at, "SIGKILL");
@@ -775,6 +785,9 @@ fn files_put(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: FilesPut) {
         let _ = stream.set_read_timeout(None);
         let _ = send_json(f, vm, stream, ty::OK, &Ok::default());
         return;
+    }
+    if f.lock().unwrap_or_else(|e| e.into_inner()).put_io_error {
+        return refuse(f, vm, stream, code::IO_ERROR, "staging directory: PermissionDenied");
     }
     if work_of(f, vm) != "rw" {
         return refuse(f, vm, stream, code::WORK_UNAVAILABLE, "the workspace is not writable");

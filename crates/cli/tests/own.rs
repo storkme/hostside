@@ -133,7 +133,11 @@ impl Rig {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        // A command that refuses before it reads (a yes on a pipe) may have exited already:
+        // the write then fails with EPIPE, and that is not the test's failure.
+        if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         child.wait_with_output().unwrap()
     }
 
@@ -523,7 +527,7 @@ fn key_sources_and_their_refusals() {
     rig.write_mine(&file("helper='failing'"));
     let failed = hold();
     assert_eq!(failed.status.code(), Some(1), "{}", err(&failed));
-    assert!(err(&failed).ends_with("hostside: helper failing failed\n"), "{}", err(&failed));
+    assert!(err(&failed).ends_with("hostside: helper failing failed: exit status 1\n"), "{}", err(&failed));
     assert!(posts(&rig, n).is_empty(), "nothing was sent");
     // A variable unset, a helper not defined.
     rig.write_mine(&file("env='OWN_TEST_NOT_SET'"));

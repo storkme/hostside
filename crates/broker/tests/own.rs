@@ -166,6 +166,30 @@ fn renewal(keys: Value) -> Value {
     v
 }
 
+/// The disk refusal keeps its two numbers when the resume carries the client's own
+/// capabilities: they are not a secret of the own part, and the sentence a client sees is the
+/// one a resume without a part shows.
+#[tokio::test]
+async fn a_disk_over_the_hosts_limit_keeps_its_numbers_when_the_resume_carries_own() {
+    let h = start_with(may).await;
+    let made = create(&h, ME, json!({"own": own(None), "persistent": true})).await;
+    assert_eq!(made.status, 201, "{}", text(&made));
+    let name = made.json()["name"].as_str().unwrap().to_owned();
+    h.call(ME, "POST", &sb(&name, "/stop"), None).await;
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/start"),
+        409,
+        json!({"error": {"code": "disk_too_big", "message": "the disk is 4097 MiB, over disk_mib_max (4096)"}}),
+    ));
+    let r = resume(&h, ME, &name, json!({"own": own(None)})).await;
+    assert_eq!((r.status, r.code()), (403, "broker_refused".into()), "{}", text(&r));
+    assert_eq!(
+        r.json()["error"]["message"],
+        format!("{name}'s disk is 4097 MiB, over this host's limit of 4096 MiB a disk: it cannot be started here; delete it (hostside rm {name})")
+    );
+}
+
 #[tokio::test]
 async fn renew_sends_the_part_and_audits_names_and_refusals_leave_the_guest_running() {
     let h = start_with(may).await;

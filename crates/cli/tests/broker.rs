@@ -294,6 +294,269 @@ async fn a_full_persistent_cap_suggests_rm_or_no_keep() {
     let error_at = o.stderr.find("broker_quota").expect("broker refusal");
     let hint_at = o.stderr.find("hostside: hint: hostside rm a kept sandbox, or retry with --no-keep").expect("persistent cap hint");
     assert!(o.stderr.contains("cap: persistent") && hint_at > error_at, "{o:?}");
+    // With --json no hint is printed, this one included: the broker's body is printed as it came.
+    let o = hs(&sock, &["--json", "new"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(!o.stderr.contains("hint:"), "{o:?}");
+}
+
+/// The hints: one line on stderr after the refusal's own, for the codes that have a next step
+/// a person can take, and none with `--json`, where the broker's body is printed as it came.
+/// The persistent cap's stays `new`'s own, as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn common_refusals_carry_a_hint_and_json_carries_none() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+
+    // A sandbox that is not there: the list names what this client has.
+    let o = hs(&sock, &["show", "sw-assistant-999"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("broker_not_found"), "{o:?}");
+    assert!(o.stderr.contains("hostside: hint: hostside ls lists this client's sandboxes"), "{o:?}");
+    let o = hs(&sock, &["--json", "show", "sw-assistant-999"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(!o.stderr.contains("hint:"), "{o:?}");
+
+    // A stopped kept sandbox: the refusal already names the step (`resume it first`); whether
+    // it succeeds (a protected or held one's does not) is the next answer's to say. No hint.
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    let o = hs(&sock, &["run", &name, "prog"]).await;
+    assert!(o.stderr.contains("broker_not_running") && o.stderr.contains("is stopped; resume it first"), "{o:?}");
+    assert!(!o.stderr.contains("hint:"), "{o:?}");
+
+    // A stopped sandbox that was not kept: another is started.
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    h.sql_exec("UPDATE sandboxes SET persistent = 0 WHERE name = ?1", [&name]);
+    let o = hs(&sock, &["run", &name, "prog"]).await;
+    assert!(o.stderr.contains("broker_not_running") && o.stderr.contains("was not kept"), "{o:?}");
+    assert!(o.stderr.contains("hostside: hint: hostside new starts another sandbox"), "{o:?}");
+
+    // A workspace with no room: the hint says only that deleting files frees room, which is
+    // true for this throwaway sandbox as for any other.
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let local = h.dir.join("hint-local");
+    std::fs::write(&local, b"one\n").unwrap();
+    h.fake.lock().unwrap().disk_full = true;
+    let o = hs(&sock, &["cp", local.to_str().unwrap(), &format!("{name}:/work/in.txt")]).await;
+    h.fake.lock().unwrap().disk_full = false;
+    assert!(o.stderr.contains("broker_disk_full"), "{o:?}");
+    assert!(o.stderr.contains(
+        "hostside: hint: deleting files in it frees room at once",
+    ), "{o:?}");
+    assert_eq!(hs(&sock, &["rm", &name]).await.code, 0);
+
+    // A workspace that cannot be written, so a detached command cannot keep its log: attached.
+    h.fake.lock().unwrap().work = "ro".into();
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    h.fake.lock().unwrap().work = "rw".into();
+    let o = hs(&sock, &["run", &name, "--detach", "prog"]).await;
+    assert!(o.stderr.contains("broker_workspace_unavailable"), "{o:?}");
+    assert!(o.stderr.contains("hostside: hint: run the command attached (without --detach)"), "{o:?}");
+    // The same code from an upload, whose message has no detached case in it: no hint.
+    let o = hs(&sock, &["cp", local.to_str().unwrap(), &format!("{name}:/work/in.txt")]).await;
+    assert!(o.stderr.contains("broker_workspace_unavailable"), "{o:?}");
+    assert!(!o.stderr.contains("hint:"), "{o:?}");
+    assert_eq!(hs(&sock, &["rm", &name]).await.code, 0);
+
+    // A boot that failed on the host: again, then the operator.
+    h.fake.lock().unwrap().boot_fail = true;
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert!(o.stderr.contains("broker_upstream") && o.stderr.contains("boot_failed"), "{o:?}");
+    assert!(o.stderr.contains("hostside: hint: try again; if it refuses again, ask the host's operator"), "{o:?}");
+}
+
+/// The budget group's running places: the cap met, and the two waiting-room refusals that share
+/// its cap. The cap met: what runs is listed and one of the client's is ended. A call already
+/// waiting (or a wait that ran out): the hinted step is waiting, as the broker's own message
+/// says, and a place frees when a sandbox of the budget ends — shown here by removing one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_running_cap_hints_at_the_list() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+    for _ in 0..3 {
+        let o = hs(&sock, &["new", "--no-keep"]).await;
+        assert_eq!(o.code, 0, "{o:?}");
+    }
+    let first = h.sql::<String>("SELECT name FROM sandboxes WHERE status = 'running' LIMIT 1");
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("broker_quota") && o.stderr.contains("cap: running"), "{o:?}");
+    assert!(o.stderr.contains(
+        "hostside: hint: the cap is the budget group's; hostside ls lists yours; a place frees when one ends",
+    ), "{o:?}");
+    let o = hs(&sock, &["--json", "new", "--no-keep"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(!o.stderr.contains("hint:"), "{o:?}");
+
+    // A call already waiting for a running place: the next create is told to wait with them.
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    h.fake.lock().unwrap().hold_create = Some(gate.clone());
+    let waiter_sock = sock.clone();
+    let waiter = tokio::spawn(async move { hs(&waiter_sock, &["new", "--no-keep", "--wait", "30s"]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while h.app.waiting_calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the waiter joined the queue");
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("other calls are waiting for one of this budget's running places"), "{o:?}");
+    assert!(o.stderr.contains(
+        "hostside: hint: give --wait DURATION (on new, resume and up) to wait with them; a place frees when a sandbox of the budget ends",
+    ), "{o:?}");
+    // A place frees (a sandbox of the budget is removed): the waiter boots and completes.
+    h.fake.lock().unwrap().hold_create = None;
+    assert_eq!(hs(&sock, &["rm", &first]).await.code, 0);
+    let waiter = waiter.await.unwrap();
+    assert_eq!(waiter.code, 0, "{waiter:?}");
+    let booted = waiter.stdout.trim().to_string();
+    assert!(!booted.is_empty(), "the waiter's sandbox: {booted}");
+
+    // A wait that ran out: the same hint (the broker's message names the place, not a step).
+    // The cap is still full, so a create that waits is queued and its deadline runs out.
+    let waiter_sock = sock.clone();
+    let out = tokio::spawn(async move { hs(&waiter_sock, &["new", "--no-keep", "--wait", "1s"]).await }).await.unwrap();
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stderr.contains("waited 1 s and this budget still has no running place free"), "{out:?}");
+    assert!(out.stderr.contains(
+        "hostside: hint: give --wait DURATION (on new, resume and up) to wait with them; a place frees when a sandbox of the budget ends",
+    ), "{out:?}");
+}
+
+/// The workspaces cap: a workspace is a sandbox (running or kept, each holds a disk) or an
+/// environment; either is removed by its own command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_workspaces_cap_hints_at_rm() {
+    let h = start_with(|s| s.replace("[clients.assistant]\n", "[clients.assistant]\nworkspaces_max = 1\n")).await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("broker_quota") && o.stderr.contains("cap: workspaces"), "{o:?}");
+    assert!(o.stderr.contains(
+        "hostside: hint: a workspace is a sandbox or an environment; hostside ls and hostside environment ls list yours; removing one frees a place",
+    ), "{o:?}");
+}
+
+/// A sandbox whose guest the runner no longer has (`gone`), and one whose session ended on its
+/// own while the table still has it running: each hint says only what is true whatever the
+/// sandbox's state (kept, protected, held — the client cannot see them). For a gone one the
+/// hint names `new` alone: `hostside rm` does remove a gone row that carries a guest id (the
+/// runner's 404 is taken as done), but a row from before the runner has none and its delete is
+/// refused, and the message cannot tell them apart. An ended session is recorded by a stop,
+/// asked once more if the guest's halt is still running; what a stop then lets happen is the
+/// next answer's to say, not the hint's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gone_sandbox_and_an_ended_session_hint_true_next_steps() {
+    let h = start().await;
+    let sock = h.sock("assistant");
+
+    // Gone, as the sweep leaves a row whose guest the runner no longer has: the row says so and
+    // the runner has no guest of that id any more.
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let gone = o.stdout.trim().to_string();
+    let vm = h.vm_id(&gone);
+    h.fake.lock().unwrap().vms.remove(&vm);
+    h.sql_exec("UPDATE sandboxes SET status = 'gone' WHERE name = ?1", [&gone]);
+    let o = hs(&sock, &["run", &gone, "prog"]).await;
+    assert!(o.stderr.contains("broker_not_running") && o.stderr.contains("is gone"), "{o:?}");
+    assert!(
+        o.stderr.contains("hostside: hint: it cannot be brought back: hostside new starts another sandbox"),
+        "{o:?}"
+    );
+    // The hinted step works: another sandbox starts.
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let other = o.stdout.trim().to_string();
+    assert_eq!(hs(&sock, &["rm", &other]).await.code, 0);
+    // And the gone one (this one carries a guest id) leaves the list at an rm as well.
+    assert_eq!(hs(&sock, &["rm", &gone]).await.code, 0);
+
+    // A session that ended on its own (the guest reached `stopped` on the runner, say at its
+    // deadline, while the row still says `running` and the sweep has not recorded the end):
+    // the refusal, then the hinted step, accepted.
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let vm = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().state = "stopped".into();
+    let o = hs(&sock, &["extend", &name, "1m"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("broker_not_running") && o.stderr.contains("'s session has ended"), "{o:?}");
+    assert!(
+        o.stderr.contains("hostside: hint: hostside stop BOX, once the guest's halt is done, records the end"),
+        "{o:?}"
+    );
+    assert!(!o.stderr.contains("resume"), "the hint says nothing of a resume: {o:?}");
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+
+    // The same message while the guest's halt is still running (`stopping`): the stop asked
+    // now is refused, as the hint's "once the guest's halt is done" says; once it is done,
+    // a stop records the end.
+    let name2 = {
+        let o = hs(&sock, &["new", "--keep"]).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        o.stdout.trim().to_string()
+    };
+    let vm2 = h.vm_id(&name2);
+    h.fake.lock().unwrap().vms.get_mut(&vm2).unwrap().state = "stopping".into();
+    let o = hs(&sock, &["extend", &name2, "1m"]).await;
+    assert!(o.stderr.contains("'s session has ended") && o.stderr.contains("once the guest's halt is done"), "{o:?}");
+    let o = hs(&sock, &["stop", &name2]).await;
+    assert!(o.stderr.contains("broker_internal"), "a stop mid-halt is refused: {o:?}");
+    h.fake.lock().unwrap().vms.get_mut(&vm2).unwrap().state = "stopped".into();
+    assert_eq!(hs(&sock, &["stop", &name2]).await.code, 0);
+    assert_eq!(hs(&sock, &["rm", &name]).await.code, 0);
+    assert_eq!(hs(&sock, &["rm", &name2]).await.code, 0);
+}
+
+/// A sandbox an operator holds: nothing from the client, ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_sandbox_hints_at_the_operator() {
+    let h = start_ctl().await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let o = hs(&sock, &["resume", &name]).await;
+    assert!(o.stderr.contains("broker_held"), "{o:?}");
+    assert!(o.stderr.contains("hostside: hint: nothing to do from the client: ask the host's operator to release it"), "{o:?}");
+}
+
+/// A grant the host has none of: the menus are listed, the host's and the caller's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_the_host_lacks_hints_at_the_menus() {
+    let h = start_with(|s| {
+        format!(
+            "{s}\n[clients.chatbot-a.scopes.repo]\nrepos = [\"example-org/example-repo\"]\n[clients.chatbot-a.grants.\"git.fetch\"]\nscope = \"repo\"\n[clients.chatbot-a.grants.\"git.push\"]\nscope = \"repo\"\n"
+        )
+    })
+    .await;
+    h.fake.lock().unwrap().fail_on = Some((
+        "POST /v1/vms ".to_string(),
+        400,
+        json!({"error": {"code": "grant_refused", "message": "capability registration failed: the gateway refused a grant", "grant": "git.push", "word": "unknown_capability"}}),
+    ));
+    let sock = h.sock("chatbot-a");
+    let o = hs(&sock, &["new", "--no-keep", "--grant", "git.push"]).await;
+    assert!(o.stderr.contains("broker_grant_refused") && o.stderr.contains("unknown_capability"), "{o:?}");
+    assert!(o.stderr.contains("hostside: hint: hostside status lists the host's grants; hostside capabilities lists your file's"), "{o:?}");
 }
 
 /// `network`: whose session the counts are, then the names and the capabilities as columns;

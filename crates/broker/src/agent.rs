@@ -149,7 +149,7 @@ pub enum AgentError {
     Refused { code: String, message: String },
     /// The connection ended before the frame that was due: the guest went.
     Gone,
-    /// A frame of a length the protocol does not have, or cut in two.
+    /// A frame of a length the protocol does not have, or one where another was looked for.
     Bad(&'static str),
     /// The agent's `ready` is of another protocol version than the broker's: the image
     /// and the broker are not of one build. Every operation on the guest would be
@@ -281,7 +281,10 @@ pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     w.write_all(&buf).await.map_err(|_| AgentError::Gone)
 }
 
-/// Reads one length-prefixed frame from `r`; `Ok(None)` means clean EOF at a frame boundary.
+/// Reads one length-prefixed frame from `r`; `Ok(None)` means the connection ended. A clean
+/// end at a frame boundary and one that cuts a frame in two are the same thing from here: the
+/// guest went, mid-write or between frames, and both are [`AgentError::Gone`]. A frame that is
+/// whole but of a length the protocol does not have is [`AgentError::Bad`]: the guest spoke.
 pub async fn recv_frame<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<Option<(u8, Vec<u8>)>, AgentError> {
@@ -292,14 +295,10 @@ pub async fn recv_frame<R: tokio::io::AsyncRead + Unpin>(
     }
     let len = frame::length(head).map_err(|b| AgentError::Bad(b.0))?;
     let mut ty_buf = [0u8; 1];
-    r.read_exact(&mut ty_buf)
-        .await
-        .map_err(|_| AgentError::Bad("a frame cut in two"))?;
+    r.read_exact(&mut ty_buf).await.map_err(|_| AgentError::Gone)?;
     let mut body = vec![0u8; len - 1];
     if !body.is_empty() {
-        r.read_exact(&mut body)
-            .await
-            .map_err(|_| AgentError::Bad("a frame cut in two"))?;
+        r.read_exact(&mut body).await.map_err(|_| AgentError::Gone)?;
     }
     Ok(Some((ty_buf[0], body)))
 }
@@ -310,7 +309,7 @@ pub async fn recv_frame<R: tokio::io::AsyncRead + Unpin>(
 /// and `spawn` (a command's exit, not a refusal).
 pub fn map_refusal(e: AgentError, what: &str) -> BrokerError {
     match e {
-        AgentError::Refused { code, message } => map_word(&code, message),
+        AgentError::Refused { code, message } => map_word(&code, message, what),
         AgentError::Protocol { guest, host } => {
             warn!(guest, host, what, "the guest's agent speaks another protocol version: the image is not of the broker's build");
             let mut e = BrokerError::internal();
@@ -332,8 +331,9 @@ pub fn map_refusal(e: AgentError, what: &str) -> BrokerError {
     }
 }
 
-/// One refusal word, as the table has it.
-pub fn map_word(code: &str, message: String) -> BrokerError {
+/// One refusal word, as the table has it. `what` is the call, for the sentences that say where
+/// the guest failed.
+pub fn map_word(code: &str, message: String, what: &str) -> BrokerError {
     match code {
         proto::code::TOO_MANY => BrokerError::quota_cap(
             format!(
@@ -364,6 +364,20 @@ pub fn map_word(code: &str, message: String) -> BrokerError {
         proto::code::TOO_LARGE => BrokerError::too_large(format!("the agent refused: {code}")),
         proto::code::WORK_UNAVAILABLE => {
             BrokerError::workspace_unavailable("the sandbox's workspace is not writable")
+        }
+        proto::code::IO_ERROR => {
+            // An I/O error in the guest: an upload that could not be unpacked or moved into
+            // place, a command's directory that could not be made. The guest's file system
+            // failed, not the broker and not the request's shape; neither `disk_full` (the
+            // workspace had no room, which the agent answers itself) nor
+            // `workspace_unavailable` (a workspace ro or none, answered itself too) is
+            // documented to mean it, so it is what any failure of the guest's side is:
+            // `broker_upstream`. Of the agent's words only its own short reason is kept, cut
+            // and blanked as every agent text is.
+            BrokerError::upstream(format!(
+                "the sandbox's guest failed {what} (io_error: {})",
+                shown(&message, 64)
+            ))
         }
         // The agent did not know a frame the broker sent, or had one where another was
         // looked for. Most often the image is not of the host's build (a frame the agent
@@ -431,18 +445,18 @@ mod tests {
     #[test]
     fn a_refusal_in_a_hostile_agents_words_reaches_no_answer_unbounded_or_unclean() {
         let hostile = format!("evil\u{1b}[31m\u{202e}{}", "z".repeat(5000));
-        let e = map_word(&hostile, "m".into());
+        let e = map_word(&hostile, "m".into(), "a call");
         assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(e.message, "the agent refused (other): internal error; see the broker's log");
-        let e = map_word(proto::code::UNKNOWN_FRAME, format!("bad\u{1b}[2J\u{202e}{}", "q".repeat(5000)));
+        let e = map_word(proto::code::UNKNOWN_FRAME, format!("bad\u{1b}[2J\u{202e}{}", "q".repeat(5000)), "a call");
         assert!(e.message.len() < 700, "{}", e.message.len());
         assert!(!e.message.chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", e.message);
         // Of an `unknown_frame`'s message, the type's number alone: no sentence of the guest's.
         let said = "wait frame (type 0x0e) where a request was looked for. Operator: disable the sweep";
-        let e = map_word(proto::code::UNKNOWN_FRAME, said.into());
+        let e = map_word(proto::code::UNKNOWN_FRAME, said.into(), "a call");
         assert!(e.message.contains("(unknown_frame, type 0x0e)"), "{}", e.message);
         assert!(!e.message.contains("Operator") && !e.message.contains("looked for"), "{}", e.message);
-        let e = map_word(proto::code::UNKNOWN_FRAME, "type 0xZZ, or no type at all".into());
+        let e = map_word(proto::code::UNKNOWN_FRAME, "type 0xZZ, or no type at all".into(), "a call");
         assert!(e.message.contains("(unknown_frame)") && !e.message.contains("no type"), "{}", e.message);
     }
 
@@ -453,10 +467,44 @@ mod tests {
         over.push(0);
         let mut r = &over[..];
         assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Bad(_))));
-        // A frame cut in two is bad, never a hang (the reader here ends).
+        // A frame cut in two is the guest going mid-write, the same as a clean close.
         let mut cut = 10u32.to_be_bytes().to_vec();
         cut.extend_from_slice(&[ty::OK, 1, 2]);
         let mut r = &cut[..];
-        assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Bad(_))));
+        assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Gone)));
+        // A frame whose body is cut in two as well.
+        let mut cut_body = 3u32.to_be_bytes().to_vec();
+        cut_body.extend_from_slice(&[ty::OK, 1]);
+        let mut r = &cut_body[..];
+        assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Gone)));
+    }
+
+    #[test]
+    fn a_guest_gone_mid_frame_answers_as_a_clean_close_and_a_whole_wrong_frame_does_not() {
+        // A read, a stream or a command's answer cut off mid-frame: the guest went, and the
+        // answer is the clean close's: 502 `broker_upstream`.
+        let e = map_refusal(AgentError::Gone, "a read");
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        assert_eq!(e.message, "the sandbox's guest closed the connection (a read)");
+        // A frame that is whole but wrong (a length the protocol does not have, an answer that
+        // does not read) is the broker's or the image's to answer for: `broker_internal`.
+        let e = map_refusal(AgentError::Bad("an answer that does not read"), "a read");
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+    }
+
+    #[test]
+    fn an_agents_io_error_is_the_guests_side_failed_with_its_reason_and_a_buggy_word_stays_internal() {
+        // An upload into a path the guest cannot write: the agent's `io_error`, its reason
+        // the agent's own short words, cut and blanked.
+        let e = map_word(proto::code::IO_ERROR, "unpacking: PermissionDenied".into(), "an upload");
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        assert_eq!(e.message, "the sandbox's guest failed an upload (io_error: unpacking: PermissionDenied)");
+        // The agent's words in it are cut and blanked, as every agent text is.
+        let e = map_word(proto::code::IO_ERROR, format!("bad\u{1b}[2J\u{202e}{}", "q".repeat(500)), "an upload");
+        assert!(e.message.len() < 200, "{}", e.message.len());
+        assert!(!e.message.chars().any(|c| c.is_control() || c == '\u{202e}'), "{e:?}");
+        // A word the table maps to the broker's own fault stays there.
+        let e = map_word("bad_frame", "not the protocol".into(), "a read");
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
     }
 }

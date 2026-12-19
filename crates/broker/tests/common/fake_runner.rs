@@ -439,6 +439,13 @@ pub struct Fake {
     pub silent_put: bool,
     /// Set: the uploads `silent_put` holds are answered `ok` after all, and let go.
     pub release_puts: bool,
+    /// Set: an upload is answered `io_error`, the guest's own fault, as the agent's
+    /// staging or move can fail.
+    pub put_io_error: bool,
+    /// The type's name of the next frame of a command's follow (`STDOUT`, `STDERR`): it is
+    /// written cut in two — a header promising a body the connection never carries — and
+    /// the connection goes, as a guest going mid-write does.
+    pub cut_frame: Option<String>,
     /// Set: a `wait` is held unanswered until the broker hangs up.
     pub silent_wait: bool,
     /// Set: a `wait`'s connection is closed at once, unanswered.
@@ -577,6 +584,8 @@ impl Default for Fake {
             silent_kill: false,
             silent_put: false,
             release_puts: false,
+            put_io_error: false,
+            cut_frame: None,
             silent_wait: false,
             break_wait: false,
             silent_waits: 0,

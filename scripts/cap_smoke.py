@@ -766,7 +766,11 @@ def smoke_disk_limits(sock_path, broker_state, runner_config, runner_sock):
         resume, answer = call(sock_path, "POST", f"/v1/sandboxes/{name}/resume", {})
         record_status, record = call(runner_sock, "GET", f"/v1/vms/{vm_id}")
         recorded = record.get("disk_size_bytes") if isinstance(record, dict) else None
-        second_ok = not 200 <= resume < 300 and record_status == 200 and recorded == grown
+        err = answer.get("error") if isinstance(answer, dict) else None
+        refused = isinstance(err, dict) and err.get("code") == "broker_refused" and resume == 403
+        said = isinstance(err, dict) and f"{grown // (1024 * 1024)} MiB" in str(err.get("message", "")) \
+            and f"{ceiling} MiB" in str(err.get("message", ""))
+        second_ok = refused and said and record_status == 200 and recorded == grown
         second_detail = f"stop HTTP {stop}, resume HTTP {resume} {answer}, runner HTTP {record_status} recorded={recorded} grown={grown} ceiling={ceiling} MiB"
     except Exception as e:
         second_detail = f"{type(e).__name__}: {e}"

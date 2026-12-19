@@ -36,3 +36,12 @@ pub fn escaped_path(path: &Path) -> String {
     out
 }
 
+/// An outside string for a line a person reads: escaped, and bounded after the escaping (the
+/// printed length never grows past the bound, whatever the escaping expanded to).
+pub fn said(value: &str) -> String {
+    let mut out = escape_display(value);
+    if out.chars().count() > 200 {
+        out = out.chars().take(200).collect();
+    }
+    out
+}

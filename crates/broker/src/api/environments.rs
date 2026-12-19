@@ -13,6 +13,7 @@ use crate::error::{cap, scope, BrokerError};
 use crate::rules;
 use crate::runner::RunnerError;
 use crate::{now, now_ms, App};
+use tracing::warn;
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -176,6 +177,12 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     let vm_id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
     let sealed = match meta.timings.timed("runner", runner.seal(&vm_id)).await {
         Ok(g) => g,
+        // A slot kept for a process that survived its kill holds the guest on the host:
+        // nothing can be saved from it until the operator's restart lifts the hold.
+        Err(RunnerError::Refused { status, code, .. }) if code == "slot_kept" => {
+            warn!(runner_status = status, sandbox = %row.name, "the runner refused the seal: a process of a last session survived its kill and holds the slot");
+            return Err(crate::runner::slot_kept_seal(&row.name));
+        }
         Err(RunnerError::Refused { code, .. }) if code == "conflict" => {
             return Err(BrokerError::refused(format!(
                 "the runner has {}'s guest running or about to run; stop it and send the PUT again",

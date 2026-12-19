@@ -71,6 +71,39 @@ The second is a create whose grant the host's gateway refused: `grant` is
 one the create named, `word` the gateway's reason or `unavailable` (the
 runner has no capability setup), and the message carries a short gloss.
 
+Some refusals carry a hint: one more line on stderr, `hostside: hint: …`,
+naming what to do next, keyed once in the client on the refusal's code and
+its structured fields (`cap` for a `broker_quota`, `word` for a
+`broker_grant_refused`, `upstream_code` for a `broker_upstream`; the few
+wordings some codes carry are told apart by the words of the message). A hint
+says what a command does or what a cap counts, in words that are true
+whatever the sandbox's state — the client cannot see kept, protected, held —
+and promises no outcome for the sandbox in question; a refusal whose message
+already names the step (`… is stopped; resume it first`) carries none. The
+running cap says it is the budget group's, that `hostside ls` lists yours,
+and that a place frees when one ends; the same cap when calls are already
+waiting for a place, or a wait ran out, at `--wait DURATION` (on `new`,
+`resume` and `up`) instead; the workspaces cap says a workspace is a sandbox
+or an environment, that `hostside ls` and `hostside environment ls` list
+yours, and that removing one frees a place; a CPU cap says it is the host's
+budget and the operator's to raise; a sandbox that is not there points at
+`hostside ls`; a new one refused because the last was not kept, or one whose
+guest is gone, at `hostside new`; one whose session ended on its own at a
+`stop`, which records the end once the guest's halt is done; a held one at
+the operator; a full workspace at deleting files in it; a
+detached command on an unwritable workspace at running it attached; a grant
+the host has none of at `hostside status` and `hostside capabilities`; and a
+boot that failed on the host at trying again. The persistent cap's hint stays
+where it was (only `new` and `up` print it, since it names their
+`--no-keep`). No hint is printed with `--json`, this one included.
+
+An answer that is not a refusal of a hostside broker in its recognisable
+form — the JSON object every broker refusal carries, `error` with its `code`
+and `message` — is said in one line with its status and the first 200
+characters of the body, escaped, the bound taken after the escaping, and
+says what it means: a proxy in front of the broker, or another program on
+that socket, answered.
+
 | exit | when |
 |---|---|
 | 0 | done |

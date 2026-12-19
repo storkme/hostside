@@ -1964,19 +1964,35 @@ fn creator_hint(repo: Option<&Path>, capability: &str) -> Option<String> {
     (!shown.is_empty()).then(|| shown.to_string())
 }
 
+/// The helper's own advice for a refusal word a caller can act on: one fixed line each
+/// (as fixed as the gateway's sentences: nothing of the host, the key or the call in one).
+/// `scope` and `not_granted` have the creator's hint instead; the rest say nothing.
+/// `gateway_unavailable` has none on purpose: its two sentences already say whether the call
+/// was sent on, and one hint for the word would be false for one of them.
+fn word_hint(word: &str) -> Option<&'static str> {
+    match word {
+        "key_failed" => Some("the key behind this capability could not be used; its holder must renew it (for a capability of your own: hostside renew BOX)"),
+        _ => None,
+    }
+}
+
 /// `http_failure`, reading the creator's hint from `repo`. A refusal by the gateway
 /// of `git.fetch` or `git.push` is followed by a second line, the hint, if the
-/// creator set one.
+/// creator set one or the word is one the helper can advise on itself.
 fn http_failure_in<R: BufRead>(repo: Option<&Path>, what: &str, resp: HttpResponse<R>) -> String {
     let HttpResponse { status, refusal, body } = resp;
     // Only after the refusals that mean "not this way": a grant withdrawn, a rate limit or
     // an upstream error are not what the creator's advice is about.
-    let hint = refusal
+    let creator = refusal
         .as_deref()
         .filter(|word| status == 403 && matches!(*word, "scope" | "not_granted"))
         .and(what.split(' ').next().filter(|c| matches!(*c, "git.fetch" | "git.push")))
         .and_then(|c| creator_hint(repo, c))
-        .map(|h| format!("\ngit-remote-cap: hint: {h}"))
+        .map(|h| format!("\ngit-remote-cap: hint: {h}"));
+    // The helper's own one-line advice for a word it can act on, when the creator's has
+    // none to say about it.
+    let hint = creator
+        .or_else(|| refusal.as_deref().and_then(word_hint).map(|h| format!("\ngit-remote-cap: hint: {h}")))
         .unwrap_or_default();
     let mut raw = Vec::new();
     let _ = body.take(ERROR_BODY_MAX).read_to_end(&mut raw);
@@ -3231,6 +3247,44 @@ mod tests {
             http_failure("x", response(cut).unwrap()),
             "x: HTTP 500: refused by the capability gateway: internal"
         );
+    }
+
+    #[test]
+    fn the_new_words_get_their_one_line_hint() {
+        let refused = |word: &str, status: u16, message: &str| {
+            let json = format!("{{\"error\":\"{word}\",\"message\":\"{message}\"}}");
+            format!(
+                "HTTP/1.1 {status} \r\nCapability-Refusal: {word}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{json}",
+                json.len()
+            )
+        };
+        // The front's own word: its sentence says whether the call was sent on, in either of
+        // its two forms, and the helper adds no hint of its own to either.
+        assert_eq!(
+            http_failure("x", response(refused("gateway_unavailable", 502, "the gateway could not be reached, so the call was not sent on to the tool; it may be tried again shortly").as_bytes()).unwrap()),
+            "x: HTTP 502: refused by the capability gateway: gateway_unavailable: the gateway could not be reached, so the call was not sent on to the tool; it may be tried again shortly"
+        );
+        assert_eq!(
+            http_failure("x", response(refused("gateway_unavailable", 502, "the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool").as_bytes()).unwrap()),
+            "x: HTTP 502: refused by the capability gateway: gateway_unavailable: the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool"
+        );
+        assert_eq!(word_hint("gateway_unavailable"), None);
+        // The key could not be used: the hint names its holder's mend, and the renew command.
+        assert_eq!(
+            http_failure("x", response(refused("key_failed", 502, "the key behind this capability could not be used; whoever holds the key must fix it, and retrying will not help").as_bytes()).unwrap()),
+            "x: HTTP 502: refused by the capability gateway: key_failed: the key behind this capability could not be used; whoever holds the key must fix it, and retrying will not help\
+             \ngit-remote-cap: hint: the key behind this capability could not be used; its holder must renew it (for a capability of your own: hostside renew BOX)"
+        );
+        // A word with no hint of the helper's own, and no creator's: one line, as before.
+        assert_eq!(
+            http_failure("x", response(refused("upstream_error", 502, "the tool behind this capability failed").as_bytes()).unwrap()),
+            "x: HTTP 502: refused by the capability gateway: upstream_error: the tool behind this capability failed"
+        );
+        // The creator's hint is not displaced by the helper's: `scope` never has one of
+        // the helper's, so the two never compete.
+        assert_eq!(word_hint("scope"), None);
+        assert_eq!(word_hint("not_granted"), None);
     }
 
     #[test]

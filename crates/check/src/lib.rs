@@ -703,7 +703,7 @@ fn sockets(runner: &RunnerConfig, gateway: Option<&GatewayConfig>, findings: &mu
             Path::new(DEFAULT_CAP_FRONT_SOCK),
             &gateway.listen.front_sock,
             "listen.front_sock",
-            "every call a guest makes is answered 502 (\"capability front unreachable\")",
+            "every call a guest makes is answered 502 (the front's word gateway_unavailable)",
         ),
         (
             "cap_register_sock",

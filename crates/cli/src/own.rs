@@ -42,7 +42,7 @@ impl std::fmt::Debug for Own {
 /// A part as it is sent: the definitions with the keys read. Never printed (its `Debug` is
 /// redacted).
 pub struct Resolved(pub Value);
-use hostside_client::display::escape_display;
+use hostside_client::display::{escape_display, said};
 pub(crate) use hostside_client::display::escaped_path;
 
 fn civil_date(days: i64) -> String {
@@ -448,6 +448,7 @@ fn run_command_raw(
     timeout: Duration,
     trim: bool,
 ) -> Result<Vec<u8>, String> {
+    use std::os::unix::process::ExitStatusExt;
     let shown_name = escape_display(name);
     let mut child = Command::new(&args[0])
         .args(&args[1..])
@@ -456,11 +457,11 @@ fn run_command_raw(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|_| format!("helper {shown_name} could not start"))?;
+        .map_err(|e| format!("helper {shown_name} could not be started: {}", said(&e.to_string())))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     if rustix::fs::fcntl_setfl(stdout.as_fd(), rustix::fs::OFlags::NONBLOCK).is_err() {
         end_helper(&mut child);
-        return Err(format!("helper {shown_name} failed"));
+        return Err(format!("helper {shown_name} failed: its output could not be read"));
     }
     let start = Instant::now();
     let mut output = Vec::new();
@@ -468,16 +469,24 @@ fn run_command_raw(
     loop {
         if !eof && read_available(&mut stdout, &mut output, &mut eof).is_err() {
             end_helper(&mut child);
-            return Err(format!("helper {shown_name} failed"));
+            return Err(format!("helper {shown_name} failed: its output is over the 8192 bytes this read keeps, or could not be read"));
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // The leader is reaped: its group id is no longer ours to signal.
                 if !eof && read_available(&mut stdout, &mut output, &mut eof).is_err() {
-                    return Err(format!("helper {shown_name} failed"));
+                    return Err(format!("helper {shown_name} failed: its output is over the 8192 bytes this read keeps, or could not be read"));
                 }
                 if !status.success() {
-                    return Err(format!("helper {shown_name} failed"));
+                    // Which it was: its exit status, or the signal that ended it. Its stderr
+                    // went to the caller's own already.
+                    return Err(if let Some(sig) = status.signal() {
+                        format!("helper {shown_name} failed: killed by signal {sig}")
+                    } else if let Some(code) = status.code() {
+                        format!("helper {shown_name} failed: exit status {code}")
+                    } else {
+                        format!("helper {shown_name} failed")
+                    });
                 }
                 if trim {
                     trim_newline(&mut output);
@@ -489,12 +498,15 @@ fn run_command_raw(
             }
             Ok(None) => {
                 end_helper(&mut child);
-                return Err(format!("helper {shown_name} timed out or failed"));
+                return Err(format!(
+                    "helper {shown_name} timed out after {}",
+                    hostside_client::units::fmt_ms(timeout.as_millis() as u64)
+                ));
             }
             Err(_) => {
                 // The wait itself failed: the helper may still run. End it as at the limit.
                 end_helper(&mut child);
-                return Err(format!("helper {shown_name} failed"));
+                return Err(format!("helper {shown_name} failed: it could not be waited on"));
             }
         }
     }
@@ -1549,7 +1561,7 @@ mod tests {
         let args = vec!["sh".into(), "-c".into(), script];
         assert_eq!(
             run_command("sleep", &args, Duration::from_secs(1)),
-            Err("helper sleep timed out or failed".into())
+            Err("helper sleep timed out after 1s".into())
         );
         let pid: u32 = fs::read_to_string(&pid_file)
             .unwrap()
@@ -1590,7 +1602,7 @@ mod tests {
             );
             match expected {
                 Some(expected) => assert_eq!(result.unwrap(), expected),
-                None => assert_eq!(result.unwrap_err(), "helper test failed"),
+                None => assert_eq!(result.unwrap_err(), "helper test failed: exit status 3"),
             }
             let pid: u32 = fs::read_to_string(&pid_file)
                 .unwrap()
@@ -1648,7 +1660,7 @@ mod tests {
         let args = vec!["sh".into(), "-c".into(), "printf '%10000s' x".into()];
         assert_eq!(
             run_command("test", &args, Duration::from_secs(1)),
-            Err("helper test failed".into())
+            Err("helper test failed: its output is over the 8192 bytes this read keeps, or could not be read".into())
         );
     }
 
@@ -1658,7 +1670,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             run_command("test", &args, Duration::from_secs(1)),
-            Err("helper test timed out or failed".into())
+            Err("helper test timed out after 1s".into())
         );
         assert!(start.elapsed() >= Duration::from_millis(900));
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -1790,7 +1802,7 @@ allow_prefixes = ["/x\ny"]
                 false
             )
             .unwrap_err(),
-            "helper h\\nname could not start"
+            "helper h\\nname could not be started: No such file or directory (os error 2)"
         );
     }
 
@@ -2024,11 +2036,11 @@ allow_prefixes = ["/x\ny"]
             )
         };
         assert_eq!(run("printf 'example-key\\n'").unwrap(), b"example-key");
-        assert_eq!(run("exit 3").unwrap_err(), "helper test failed");
+        assert_eq!(run("exit 3").unwrap_err(), "helper test failed: exit status 3");
         assert_eq!(run("exit 0").unwrap(), b"");
         assert_eq!(
             run("sleep 3").unwrap_err(),
-            "helper test timed out or failed"
+            "helper test timed out after 1s"
         );
     }
 

@@ -50,6 +50,12 @@ pub struct Refusal {
 
 pub const REVOKED: Refusal = Refusal { word: "revoked", status: StatusCode::FORBIDDEN, message: std::borrow::Cow::Borrowed("the grant was withdrawn while the call was in flight") };
 pub const UPSTREAM_ERROR: Refusal = Refusal { word: "upstream_error", status: StatusCode::BAD_GATEWAY, message: std::borrow::Cow::Borrowed("the tool behind this capability failed") };
+/// A capability's key could not be used: the GitHub App token that stands for it could not
+/// be minted or signed, whichever way that failed (the code host refusing the ask, an
+/// answer that cannot be read, a key that cannot sign). The way it failed is the gateway's
+/// log's alone; the caller learns the word and this sentence, and only the key's holder
+/// can mend it.
+pub const KEY_FAILED: Refusal = Refusal { word: "key_failed", status: StatusCode::BAD_GATEWAY, message: std::borrow::Cow::Borrowed("the key behind this capability could not be used; whoever holds the key must fix it, and retrying will not help") };
 pub const UPSTREAM_TIMEOUT: Refusal = Refusal { word: "upstream_timeout", status: StatusCode::GATEWAY_TIMEOUT, message: std::borrow::Cow::Borrowed("the tool behind this capability did not answer in time") };
 pub const TOO_LARGE: Refusal = Refusal { word: "too_large", status: StatusCode::PAYLOAD_TOO_LARGE, message: std::borrow::Cow::Borrowed("the request body is over this capability's limit") };
 pub const ANSWER_TOO_LARGE: Refusal = Refusal { word: "too_large", status: StatusCode::BAD_GATEWAY, message: std::borrow::Cow::Borrowed("the tool's answer is over this capability's limit") };

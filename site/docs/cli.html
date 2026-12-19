@@ -147,6 +147,37 @@ hostside: broker_grant_refused: the grant "git.push" was refused: unknown_capabi
 <p>The second is a create whose grant the host's gateway refused: <code>grant</code> is
 one the create named, <code>word</code> the gateway's reason or <code>unavailable</code> (the
 runner has no capability setup), and the message carries a short gloss.</p>
+<p>Some refusals carry a hint: one more line on stderr, <code>hostside: hint: …</code>,
+naming what to do next, keyed once in the client on the refusal's code and
+its structured fields (<code>cap</code> for a <code>broker_quota</code>, <code>word</code> for a
+<code>broker_grant_refused</code>, <code>upstream_code</code> for a <code>broker_upstream</code>; the few
+wordings some codes carry are told apart by the words of the message). A hint
+says what a command does or what a cap counts, in words that are true
+whatever the sandbox's state — the client cannot see kept, protected, held —
+and promises no outcome for the sandbox in question; a refusal whose message
+already names the step (<code>… is stopped; resume it first</code>) carries none. The
+running cap says it is the budget group's, that <code>hostside ls</code> lists yours,
+and that a place frees when one ends; the same cap when calls are already
+waiting for a place, or a wait ran out, at <code>--wait DURATION</code> (on <code>new</code>,
+<code>resume</code> and <code>up</code>) instead; the workspaces cap says a workspace is a sandbox
+or an environment, that <code>hostside ls</code> and <code>hostside environment ls</code> list
+yours, and that removing one frees a place; a CPU cap says it is the host's
+budget and the operator's to raise; a sandbox that is not there points at
+<code>hostside ls</code>; a new one refused because the last was not kept, or one whose
+guest is gone, at <code>hostside new</code>; one whose session ended on its own at a
+<code>stop</code>, which records the end once the guest's halt is done; a held one at
+the operator; a full workspace at deleting files in it; a
+detached command on an unwritable workspace at running it attached; a grant
+the host has none of at <code>hostside status</code> and <code>hostside capabilities</code>; and a
+boot that failed on the host at trying again. The persistent cap's hint stays
+where it was (only <code>new</code> and <code>up</code> print it, since it names their
+<code>--no-keep</code>). No hint is printed with <code>--json</code>, this one included.</p>
+<p>An answer that is not a refusal of a hostside broker in its recognisable
+form — the JSON object every broker refusal carries, <code>error</code> with its <code>code</code>
+and <code>message</code> — is said in one line with its status and the first 200
+characters of the body, escaped, the bound taken after the escaping, and
+says what it means: a proxy in front of the broker, or another program on
+that socket, answered.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>exit</th><th>when</th></tr></thead><tbody><tr><td>0</td><td>done</td></tr><tr><td>1</td><td>the broker refused, or could not be reached: every command but an attached <code>run</code>, <code>logs</code> and <code>shell</code>, which exit 255 for it (<code>forward</code>: its listener could not be set up; <code>console</code>: also a stream that broke; <code>environment build</code>: 4 where what a create or the save did is not known, below; <code>git push</code> and <code>git fetch</code>: also a refusal of hostside's own, <em>git push</em>, below)</td></tr><tr><td>2</td><td>a usage error (<code>environment build</code>: also the recipe refused; <code>up</code>: also not in a git checkout, no recipe, no name for the environment, or the recipe refused; <code>git push</code>: <code>--history</code> out of range)</td></tr><tr><td>the command's own</td><td><code>run</code>, <code>logs</code> and <code>shell</code> exit with the command's exit status (<code>shell</code>: 128 + n for a command ended by signal n); <code>logs --no-follow</code> of a command that still runs exits 0</td></tr><tr><td>124</td><td><code>run</code> or <code>logs</code>: the command reached its timeout and was killed</td></tr><tr><td>127</td><td><code>run</code> or <code>logs</code>: the command could not be started (no exit code); <code>shell</code>: the image has no <code>/usr/local/bin/hostside-pty</code></td></tr><tr><td>3, 4</td><td><code>environment build</code> and <code>up</code>: a command of the build ended without success (3), or what a create or the save did is not known (4); <em>environment build</em>, below; <code>up</code> also has <code>git push</code>'s, below. <code>git push</code> and <code>git fetch</code>: git failed, locally or in the sandbox, with the end of its output (3); <code>git push</code>: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, <code>hostside run BOX git -C /work/sandbox log -1</code>; <code>git fetch</code> never exits 4; <em>git push</em>, below</td></tr><tr><td>129, 131, 143</td><td><code>shell</code>: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up</td></tr><tr><td>130</td><td><code>run</code>: interrupted by Ctrl-C (the command was sent SIGTERM); <code>shell</code>: ended by SIGINT, as above; <code>environment build</code> and <code>up</code>: Ctrl-C, SIGTERM or SIGHUP; <code>git push</code> and <code>git fetch</code>: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once)</td></tr><tr><td>255</td><td>an attached <code>run</code>, <code>logs</code> and <code>shell</code>: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; <code>shell</code> also when it disconnected (<code>~.</code>)</td></tr></tbody></table></div>
 <p>Durations are <code>90</code> (seconds), <code>500ms</code>, <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>1h30m</code>, <code>2d</code>.
 Sizes are <code>512M</code>, <code>512MiB</code>, <code>2G</code>, <code>1.5GiB</code> (all 1024-based); for <code>--mem</code> and

@@ -337,3 +337,18 @@ async fn an_exec_the_agent_does_not_take_is_a_502_in_time() {
     h.until("the slot to come back", |_| true).await;
     assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
 }
+
+/// An upload the guest's own side fails (`io_error`): the call's own word in the answer, "an
+/// upload", through the real upload path — not "an agent call".
+#[tokio::test]
+async fn an_upload_the_guest_cannot_take_says_an_upload() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().put_io_error = true;
+    let tree = targz(&[("a.txt", &b"hi\n"[..])]);
+    let r = h.send("assistant", &Req::new("PUT", &sb(&name, "/files")).gzip(tree)).await;
+    assert_eq!((r.status, r.code()), (502, "broker_upstream".into()), "{}", String::from_utf8_lossy(&r.body));
+    let body = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(body.contains("the sandbox's guest failed an upload (io_error: staging directory: PermissionDenied)"), "{body}");
+    h.fake.lock().unwrap().put_io_error = false;
+}

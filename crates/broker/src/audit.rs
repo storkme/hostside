@@ -137,7 +137,7 @@ pub const PROXY_WORDS: [&str; 19] = [
 
 /// Closed refusal words for capability grants (`R-11`), used for
 /// `hostside_cap_refusals_total` and `session` audit rows.
-pub const CAP_WORDS: [&str; 13] = [
+pub const CAP_WORDS: [&str; 14] = [
     "not_granted",
     "scope",
     "content",
@@ -150,6 +150,7 @@ pub const CAP_WORDS: [&str; 13] = [
     "revoked",
     "upstream_error",
     "upstream_timeout",
+    "key_failed",
     "other",
 ];
 

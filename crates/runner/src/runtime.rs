@@ -619,7 +619,7 @@ impl Runtime {
         }
         if self.slot_kept_by(source_id) {
             // Stopped in the record, but a process of its last session lives and may still write the disk.
-            return Err(ApiError::conflict("a process of the source's last session survived SIGKILL: its disk is not copied until the runner restarts"));
+            return Err(ApiError::slot_kept("a process of the source's last session survived SIGKILL: its disk is not copied until the runner restarts"));
         }
         let from = src.disk.clone();
         // The file is the truth: a record can say less than it holds (a growth whose record
@@ -963,7 +963,7 @@ impl Runtime {
                     // the pool's: a create of the same id that is under way has its claim in
                     // the map before it takes a slot, so its slot is never mistaken for a
                     // survivor's (it is `exists`).
-                    Some(ApiError::conflict("a process of an earlier guest of this id survived SIGKILL: its slot and jail stay until the runner restarts"))
+                    Some(ApiError::slot_kept("a process of an earlier guest of this id survived SIGKILL: its slot and jail stay until the runner restarts"))
                 } else {
                     None
                 }
@@ -1038,7 +1038,7 @@ impl Runtime {
         }
         if Instant::now() >= deadline {
             undo(self, Some(slot), true);
-            return Err(ApiError::bad_request("the deadline passed while the disk was made"));
+            return Err(ApiError::deadline_passed("the deadline passed while the disk was made"));
         }
         let sent_own = req.own.is_some();
         if req.cap_enabled {
@@ -1132,12 +1132,17 @@ impl Runtime {
         let now = now_ms();
         self.check_lifetime(req.deadline_ms, now)?;
         if self.slot_kept_by(id) {
-            return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"));
+            return Err(ApiError::slot_kept("a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"));
         }
         let disk_size = guest.refresh_disk_size().map_err(|e| ApiError::internal(format!("the disk: {e}")))?;
         guest.persist();
         if disk_size > u64::from(self.cfg.limits.disk_mib_max) * 1024 * 1024 {
-            return Err(ApiError::conflict(format!("the disk is over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+            // Both numbers, for the broker's sentence to the client.
+            return Err(ApiError::disk_too_big(format!(
+                "the disk is {} MiB, over disk_mib_max ({})",
+                disk_size.div_ceil(1 << 20),
+                self.cfg.limits.disk_mib_max
+            )));
         }
         let slot = self.take_slot(id, req.mem_mib, req.cap_enabled)?;
         // The record says `starting` and which slot before the first wait: a start that ends
@@ -1460,7 +1465,7 @@ impl Runtime {
             // ask. Gone by now, what it left goes and the slot is free; still there, the
             // record stays, which says which slot a restart must keep taken.
             if tried || !self.launcher.clear(id).await {
-                return Err(ApiError::conflict("a process of this guest survived SIGKILL: the guest stays until it is gone (a later delete, or a restart of the runner, finds that)"));
+                return Err(ApiError::slot_kept("a process of this guest survived SIGKILL: the guest stays until it is gone (a later delete, or a restart of the runner, finds that)"));
             }
             tracing::warn!(id, "the process a slot was kept for is gone: what it left is cleared, the slot freed");
             self.free_slots_of(id);
@@ -1674,7 +1679,7 @@ impl Runtime {
             State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
         }
         if self.slot_kept_by(id) {
-            return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: it is not sealed until the runner restarts"));
+            return Err(ApiError::slot_kept("a process of this guest's last session survived SIGKILL: it is not sealed until the runner restarts"));
         }
         if guest.meta().sealed {
             return Ok(guest.view());
@@ -1715,7 +1720,7 @@ impl Runtime {
         }
         if self.slot_kept_by(id) {
             // Stopped in the record, but a process of its last session lives and has the disk open.
-            return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: its disk is not grown until the runner restarts"));
+            return Err(ApiError::slot_kept("a process of this guest's last session survived SIGKILL: its disk is not grown until the runner restarts"));
         }
         let new_size = new_mib as u64 * 1024 * 1024;
         let old_size = guest.meta().disk_size_bytes;
@@ -2233,12 +2238,12 @@ mod tests {
         assert_eq!(saved.disk_size_bytes, 160 << 20);
         assert_eq!(rt.disks_bytes(), 160 << 20);
         assert_eq!(rt.create(create("other")).await.err().map(|e| e.code), Some("limit"));
-        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("conflict"));
+        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("disk_too_big"));
 
         // A stopped file may also have changed since the end; start must refresh it even
         // when it refuses the boot, so subsequent admission sees the new length.
         grow(180);
-        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("conflict"));
+        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("disk_too_big"));
         assert_eq!(guest.meta().disk_size_bytes, 180 << 20);
         let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(saved.disk_size_bytes, 180 << 20);

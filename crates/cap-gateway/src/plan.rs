@@ -426,12 +426,18 @@ async fn connect(target: &outbound::Target, net: &Net, cancel: &mut watch::Recei
 
 /// A token for one repository with a capability's permissions, minted or
 /// held, and when it was minted. The wait for a mint ends with the grant.
+/// A mint that fails any way — the code host refusing the ask, an answer that
+/// cannot be read, a key that cannot sign — is the caller's `key_failed`
+/// (502): the key behind the capability could not be used, and only its
+/// holder can mend that, so retrying will not help. Which way it failed is
+/// the log's alone (`G-9`: nothing of the key, the app, the installation or
+/// the ask reaches the caller).
 async fn app_token(net: &Net, up: &AppUp, installation: u64, repo: &str, permissions: &BTreeMap<String, String>, cancel: &mut watch::Receiver<bool>) -> Result<(Token, Born), Refusal> {
     tokio::select! {
         _ = cancelled(cancel) => Err(backend::REVOKED),
         t = net.minter.token_born(&up.app, &net.own, installation, repo, permissions) => t.map_err(|e| {
             tracing::warn!(reason = e.word(), "a token could not be minted");
-            backend::UPSTREAM_ERROR
+            backend::KEY_FAILED
         }),
     }
 }

@@ -91,3 +91,23 @@ async fn a_kill_that_could_not_reach_the_agent_leaves_the_row_running() {
     assert!(end == (Some("finished"), Some(137), Some("SIGKILL")) || end == (Some("lost"), None, None), "{c}");
     assert_eq!(c["timed_out"], true, "{c}");
 }
+
+/// A frame cut in two while a command's stream reads it is the guest going mid-write: the end
+/// a clean close takes — the command's row `lost` (not `running`), and the client shown what a
+/// clean close shows, not a stream error.
+#[tokio::test]
+async fn a_frame_cut_in_two_mid_command_ends_as_a_clean_close_does() {
+    let h = start().await;
+    // A workspace that is not writable takes the agent's plain exec: the command's life is
+    // its connection, so a frame cut in two kills it where it stands.
+    h.fake.lock().unwrap().work = "ro".into();
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().cut_frame = Some("stdout".into());
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "echo", "args": ["hi"]}))).await;
+    let body = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(body.contains("the sandbox's guest closed the connection before the command ended"), "{body}");
+    assert!(!body.contains("closed the connection (a command"), "{body}");
+    h.fake.lock().unwrap().cut_frame = None;
+    let c = h.call("assistant", "GET", &sb(&name, "/commands/c-1"), None).await.json();
+    assert_eq!(c["status"], "lost", "{c}");
+}

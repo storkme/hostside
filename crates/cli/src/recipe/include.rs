@@ -217,9 +217,18 @@ pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<S
         Some(_) => {
             let top = checkout_top(&real).map_err(|line| vec![format!("recipe.toml: include: {line}")])?;
             let output = crate::git::local::git(&top).args(["ls-files", "-z"]).output()
-                .map_err(|e| vec![format!("recipe.toml: include: git could not list tracked files: {e}")])?;
+                .map_err(|e| vec![format!("recipe.toml: include: git could not list tracked files: {}", crate::display::said(&e.to_string()))])?;
             if !output.status.success() {
-                return Err(vec!["recipe.toml: include: git could not list tracked files".into()]);
+                // Which it was: git's own exit, and the first line of its stderr, escaped and
+                // bounded after the escaping (the printed line never grows past the bound,
+                // whatever the escaping expanded to).
+                use std::os::unix::process::ExitStatusExt;
+                let status = match output.status.code() {
+                    Some(c) => format!("exit status {c}"),
+                    None => format!("killed by signal {}", output.status.signal().unwrap_or_default()),
+                };
+                let cause = ls_files_failed(&status, &output.stderr);
+                return Err(vec![format!("recipe.toml: include: git could not list tracked files ({cause})")]);
             }
             let prefix = real.strip_prefix(&top).expect("checkout top contains source").as_os_str().as_bytes().to_vec();
             let paths: BTreeSet<Vec<u8>> = output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect();
@@ -343,6 +352,18 @@ type Pending = (Vec<u8>, Vec<(usize, usize)>);
 
 /// The names that a pattern's last part took, and the directories walked into (their modes).
 type Walked = Vec<Hit>;
+
+/// The cause after git's own exit: the first line of its stderr, escaped and bounded after the
+/// escaping (the printed line never grows past the bound, whatever the escaping expanded to).
+fn ls_files_failed(status: &str, stderr: &[u8]) -> String {
+    let first = String::from_utf8_lossy(stderr);
+    let first = crate::display::said(first.lines().next().unwrap_or_default());
+    if first.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status}: {first}")
+    }
+}
 
 /// Walks `root` as far as the patterns ask, all of them at once, one listing for each directory.
 fn walk(root: &fs::File, shown: &str, pats: &[(String, Vec<Part>)], skip: Option<&[u8]>, lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Walked, Vec<String>> {
@@ -498,6 +519,21 @@ mod tests {
         assert_eq!(parts("**/Cargo.toml").unwrap(), vec![Part::Deep, Part::Glob(b"Cargo.toml".to_vec())]);
         // `**` inside a part is two stars.
         assert_eq!(parts("a**b").unwrap(), vec![Part::Glob(b"a**b".to_vec())]);
+    }
+
+    /// The cause a failed `git ls-files` leaves: git's first stderr line, escaped and bounded
+    /// after the escaping — a control byte in git's output cannot forge a hint line, and the
+    /// printed line is never longer than the bound, whatever the escaping grew to.
+    #[test]
+    fn a_failed_ls_files_is_escaped_and_bounded() {
+        assert_eq!(
+            ls_files_failed("exit status 2", b"fatal: bad\\path\x1b[0m\nmore"),
+            "exit status 2: fatal: bad\\\\path\\x1B[0m"
+        );
+        assert_eq!(ls_files_failed("killed by signal 9", b""), "killed by signal 9");
+        let long = format!("{}\nnext", "x".repeat(600));
+        let cause = ls_files_failed("exit status 128", long.as_bytes());
+        assert_eq!(cause.chars().count(), "exit status 128: ".chars().count() + 200);
     }
 
     #[test]

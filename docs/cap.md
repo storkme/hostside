@@ -984,19 +984,41 @@ policy in force.
 Every refusal the gateway makes itself carries `Capability-Refusal:
 <word>` and the body `{"error":"<word>","message":"…"}`. A tool's own
 `Capability-*` response headers are stripped, so a caller can tell the
-gateway's no from a tool's answer. A guest's own front can answer for itself
-with a `502`, `503` or `504` in plain text and no `Capability-Refusal` (the
-gateway could not be reached, an answer framed only by the connection's end,
-a revoked tunnel); that is a failure of the path, never a refusal, and the
-gateway's own refusals (an HTTP/1.0 request's `400`, a body over the limit's
-`413`) reach the guest as the gateway made them. The one refusal the front makes
-in the gateway's own words is a guest's request cut short of its
-`Content-Length`: `400` `bad_request`, `Capability-Refusal: bad_request`, "the
-request body did not arrive whole". It is said of any failure of the guest's
-request body (a body cut short, or a chunked body that is not well formed): the
-same sentence the gateway uses for a push's body that failed. It is not said
-for a body streamed to a backend tool that fails there, which is the tool's
-own answer.
+gateway's no from a tool's answer. The gateway's own refusals (an HTTP/1.0
+request's `400`, a body over the limit's `413`) reach the guest as the gateway
+made them.
+
+**The front's own failures are answered in the same shape.** A guest's own
+front answers its own failures with the same JSON body, `Content-Type:
+application/json` and `Capability-Refusal` header, and the status it always
+had (the owner's decision, 2026-12-19; these were plain text with no header
+before). The words are `too_large` (a request body over the front's own 16 MiB,
+413), `upstream_timeout` (a request past the front's whole-exchange time limit,
+504), `revoked` (a revoked tunnel, 503) and `gateway_unavailable` (502 no
+gateway to reach or a handshake that failed; 503 the front shutting down; 502 a
+connection to the gateway that ended or broke before a whole answer), which is
+the front's word alone. Its two `gateway_unavailable` sentences say what is
+known: where the call was certainly not sent on (no gateway to reach, a failed
+handshake, the front shutting down) the sentence says the call did not reach
+the tool and may be tried again shortly; where the exchange had begun (a
+connection that ended or broke before a whole answer) it says the call may or
+may not have reached the tool. Every sentence is fixed; a program reads the
+word and the sentence, and nothing else of the host. These are failures of the
+path, not refusals: none of them is counted per capability (`GET
+…/network`, the audit — the front's counters are transport-level, `G-9`), and
+the words the front uses that the gateway also has are not counted by the front
+under any capability. Once an answer's head has been sent on, a failure can
+carry no header and no word: the body then breaks where it is (the front's
+deadline past mid-answer, an upstream body that fails mid-transfer, a write to
+the guest that fails).
+
+The one refusal the front makes in the gateway's own words beside them is a
+guest's request cut short of its `Content-Length`: `400` `bad_request`,
+`Capability-Refusal: bad_request`, "the request body did not arrive whole". It
+is said of any failure of the guest's request body (a body cut short, or a
+chunked body that is not well formed): the same sentence the gateway uses for a
+push's body that failed. It is not said for a body streamed to a backend tool
+that fails there, which is the tool's own answer.
 
 | word | status | |
 |---|---|---|
@@ -1004,18 +1026,24 @@ own answer.
 | `scope` | 403 | a path outside the capability's prefixes or its template; a repository or a placeholder's value outside the grant; an owner the gateway acts for no installation of; a push that names a ref it may not write; under the ownership rule, a pull request that is not one made from the grant's own branches (or a number that is not a number); under `github_pull_head_key`, a new pull request whose head is a branch outside them |
 | `content` | 422 | under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or `null`; an `@` where `no_mentions` takes none; a value `body_values` does not list; a key `body_require` names that is not there; a head that is missing or is not a plain branch name. "Change what you sent", where `scope` says "this is not yours to touch" |
 | `bad_request` | 400, 404, 405, 408, 415 | a path not in the plain form; not `/call/…`; a method or a query the entry does not take; HTTP/1.0; a body that did not arrive; for Git, a path that is not a service's, a wrong `Content-Type`, a `Content-Encoding`, a `Git-Protocol`, or a push whose bytes are not a push this gateway reads |
-| `too_large` | 413, 502 | `the request body is over this capability's limit (N bytes: SOURCE)` (413); `the tool's answer is over this capability's limit (N bytes: SOURCE)` (502) |
+| `too_large` | 413, 502 | `the request body is over this capability's limit (N bytes: SOURCE)` (413); `the tool's answer is over this capability's limit (N bytes: SOURCE)` (502). The front's own 413 for a body over the front's 16 MiB answers the same word in the same shape, its own sentence (`the request body is over the front's limit`) |
 | `concurrency` | 429 | `too many of this capability's calls are in flight (N at once: SOURCE)`; or no room to hold another request body, with a separate sentence |
 | `rate_limit` | 429 | `this capability's calls per minute are used up (N a minute: SOURCE)` |
 | `quota` | 429 | the day is used up |
-| `revoked` | 403 | the grant went while the call was being sent |
-| `upstream_error` | 502 | no tool answering; an upstream that could not be connected to (its name refused by the address rule, TLS that did not verify; an own upstream the same); a token that could not be minted; an answer the gateway cannot frame; under the ownership rule, GitHub answering the gateway's question with anything but a `200` or a `404` |
-| `upstream_timeout` | 504 | no response head within the upstream's `timeout_secs` (the gateway's own question included); a ceiling deadline before the head says `no answer within the exchange's time (N seconds: SOURCE)` |
+| `revoked` | 403 | the grant went while the call was being sent. The front's revoked tunnel (503) answers the same word in the same shape, its own sentence (`the capability tunnel was revoked`); a failure of the path, counted by no capability |
+| `upstream_error` | 502 | no tool answering; an upstream that could not be connected to (its name refused by the address rule, TLS that did not verify; an own upstream the same); an answer the gateway cannot frame; under the ownership rule, GitHub answering the gateway's question with anything but a `200` or a `404`. A token that could not be minted is `key_failed` now |
+| `key_failed` | 502 | the key behind the capability could not be used: the GitHub App token that stands for it could not be minted or signed, whichever way that failed. The sentence says so and that retrying will not help; which way it failed (GitHub refusing the mint, an answer that cannot be read, a key that cannot sign) is the gateway's log alone. Only the key's holder can mend it; a tool that answers `401` or `403` itself is the tool's answer, relayed as it is, never this word |
+| `upstream_timeout` | 504 | no response head within the upstream's `timeout_secs` (the gateway's own question included); a ceiling deadline before the head says `no answer within the exchange's time (N seconds: SOURCE)`. The front's whole-exchange limit (504) answers the same word in the same shape, its own sentence; a failure of the path, counted by no capability |
+| `gateway_unavailable` | 502, 503 | the front's own, new (2026-12-19): no gateway to reach, a handshake that failed (502); the front shutting down (503); a connection to the gateway that ended or broke before a whole answer (502). Two sentences, by what is known: the call was not sent on (retry it), or it may or may not have reached the tool. A failure of the path, counted by no capability |
 | `other` | 500 | a `Capability-*` header from a guest's front |
 
 These are the broker's own closed words for a session's capability
 counters (`crates/broker/src/audit.rs`, `CAP_WORDS`), and a test holds the
 two lists together. (`budget` is the broker's too; nothing says it yet.)
+`key_failed` is counted like any other word. The front's own answers
+(`gateway_unavailable` and the rest of its shape) are failures of the path and
+are counted by no capability: the front's counters are transport-level, and no
+capability's session counters, audit row or metric moves for one.
 
 Ceiling refusals append the number and its source to the existing sentence: `(N a minute: SOURCE)`, `(N at once: SOURCE)`, `(N bytes: SOURCE)`, or `(N seconds: SOURCE)`. SOURCE is `this capability's ceiling on the host's menu`, `the limit its definition asks for`, or `this host's limit for a client's own capabilities`; a sandbox's lowered grant says `this sandbox's own limit` and a host caller's says `this caller's own limit`. The sentences are `this capability's calls per minute are used up`, `too many of this capability's calls are in flight`, `the request body is over this capability's limit`, `the tool's answer is over this capability's limit`, `the request body did not arrive in time`, and `no answer within the exchange's time`. Body-room refusals keep their existing sentences. When a response is cut mid-stream no sentence can be sent: the gateway logs the limit and its source with the cut, and `GET /_grants` shows the limit in force.
 
@@ -1130,7 +1158,11 @@ creator knows ("commit and finish: the bot pushes and opens the pull
 request"). Whoever controls the workspace sets it (`git config` in the
 checkout, the user's or the system's config); a cloned repository cannot, since
 config does not travel with a clone. It is advice shown to the caller, not a
-rule: it changes no decision and is sent nowhere.
+rule: it changes no decision and is sent nowhere. One refusal word carries the
+helper's own hint of the same shape, without any git config and whatever the
+status: `key_failed` (the key's holder must renew it; for a capability of
+the client's own, `hostside renew BOX`). `gateway_unavailable` has none: its
+sentence already says whether the call was sent on to the tool.
 
 | | takes | and nothing else |
 |---|---|---|
@@ -2179,8 +2211,8 @@ and `refused:too_large` with status `502` (the answer said it was over
 out. So on a capability that writes, read those four as "may have
 happened", not as "did not"; the row does not say which. (The same words
 are also written for a call that never left: an upstream that could not
-be connected to, or a token that could not be minted, is
-`refused:upstream_error` too; and a grant that went while the call's
+be connected to is `refused:upstream_error` too, and a token that could not be
+minted is `refused:key_failed` with status `502`; and a grant that went while the call's
 body was still being read is `refused:revoked` with nothing sent and no
 unit of the day spent.)
 

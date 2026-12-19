@@ -47,6 +47,83 @@ impl Error {
     pub fn has_cap(&self, cap: &str) -> bool {
         matches!(self, Error::Broker { extra, .. } if extra.iter().any(|(k, v)| k == "cap" && v == cap))
     }
+
+    /// One line of next steps for a common refusal, printed after the refusal's own line in the
+    /// human output (never with `--json`). The hints live here, once, keyed on the code and on
+    /// the structured `cap`, `word` and `upstream_code` the broker adds to some of them
+    /// (`Refusal::body`, crates/broker/src/error.rs). `broker_not_found` (a sandbox, an
+    /// environment, a command or a notice), `broker_not_running` and
+    /// `broker_workspace_unavailable` carry no structured field, so their few wordings of the
+    /// broker's own (`BrokerError::not_found`, `not_running`, `workspace_unavailable` in
+    /// crates/broker/src/api.rs and error.rs) are told apart by the words of the message. A hint names only
+    /// a command and flag `docs/cli.md` has, never repeats the broker's message, and is left
+    /// out where nothing helps (a cap that is the operator's to lift has one, a wording this
+    /// host does not send has none). The persistent cap's hint stays where it was: it names
+    /// `new`'s own flag, so only `new` and `up` print it (main.rs).
+    pub fn hint(&self) -> Option<&'static str> {
+        let Error::Broker { code, message, extra, .. } = self else { return None };
+        let field = |name: &str| extra.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        match (code.as_str(), field("cap"), field("word"), field("upstream_code")) {
+            // The budget group's running places: three refusals share this cap. When other
+            // calls are already waiting, or a wait ran out, waiting is the step the broker's
+            // own message names; when the cap itself is met, a place frees when one ends.
+            // Told apart by the words of the message, as no field carries them.
+            ("broker_quota", Some("running"), _, _)
+                if message.contains("other calls are waiting")
+                    || message.contains("still has no running place free") =>
+            {
+                Some("give --wait DURATION (on new, resume and up) to wait with them; a place frees when a sandbox of the budget ends")
+            }
+            ("broker_quota", Some("running"), _, _) => {
+                Some("the cap is the budget group's; hostside ls lists yours; a place frees when one ends")
+            }
+            ("broker_quota", Some("workspaces"), _, _) => {
+                Some(
+                    "a workspace is a sandbox or an environment; hostside ls and hostside environment ls list yours; removing one frees a place",
+                )
+            }
+            ("broker_quota", Some("cpu_day" | "cpu_month"), _, _) => {
+                Some("the cap group's CPU budget is the host's, and the operator's to raise; nothing you run frees it")
+            }
+            ("broker_not_found", _, _, _) if message.starts_with("no such sandbox") => {
+                Some("hostside ls lists this client's sandboxes")
+            }
+            ("broker_not_running", _, _, _) if message.ends_with("resume it first") => None,
+            ("broker_not_running", _, _, _) if message.contains("was not kept") => {
+                Some("hostside new starts another sandbox")
+            }
+            // A session that ended on its own, while the table still has it running: a stop
+            // records the end, asked once more if the guest's halt is still running. What a
+            // stop then lets happen (a kept one resumes, a throwaway is gone) is the next
+            // answer's to say, not this hint's: the client cannot see kept, protected, held.
+            ("broker_not_running", _, _, _) if message.ends_with("session has ended") => {
+                Some("hostside stop BOX, once the guest's halt is done, records the end")
+            }
+            ("broker_not_running", _, _, _) if message.ends_with(" is gone") => {
+                Some("it cannot be brought back: hostside new starts another sandbox")
+            }
+            ("broker_held", _, _, _) => {
+                Some("nothing to do from the client: ask the host's operator to release it")
+            }
+            // Sent when a write into the workspace finds no room: deleting files in it frees
+            // room at once, whatever the sandbox is (kept, throwaway, protected, held). Growing
+            // the disk is not said: whether this sandbox can be resumed is not the client's
+            // to know.
+            ("broker_disk_full", _, _, _) => Some(
+                "deleting files in it frees room at once",
+            ),
+            ("broker_workspace_unavailable", _, _, _) if message.contains("detached") => {
+                Some("run the command attached (without --detach)")
+            }
+            ("broker_grant_refused", _, Some("unknown_capability"), _) => {
+                Some("hostside status lists the host's grants; hostside capabilities lists your file's")
+            }
+            ("broker_upstream", _, _, Some("boot_failed")) => {
+                Some("try again; if it refuses again, ask the host's operator")
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -128,8 +205,17 @@ pub fn refusal(status: u16, body: Bytes) -> Error {
             Error::Broker { status, code, message: s("message"), extra, raw: body }
         }
         None => {
-            let text = String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string();
-            Error::Other(format!("the broker answered HTTP {status}: {text}"))
+            // A body a person reads: escaped (a control byte cannot forge a hint line or move
+            // the terminal's cursor) and bounded after the escaping (the printed length never
+            // grows past the bound, whatever it expanded to). The answer's whole body is at
+            // most `ANSWER_MAX`, so the escaping runs over all of it once.
+            let text = crate::display::said(String::from_utf8_lossy(&body).trim());
+            // A hostside broker answers every refusal as `{"error": …}`: a body without it did
+            // not come from one in a recognisable form — a proxy in front, or another program
+            // on that socket, answered.
+            Error::Other(format!(
+                "the broker answered HTTP {status}: {text} (not a hostside broker's refusal: a proxy in front of it, or another program on that socket, answered)"
+            ))
         }
     }
 }
@@ -364,7 +450,22 @@ mod tests {
 
         let e = refusal(502, Bytes::from_static(b"Bad Gateway"));
         assert_eq!(e.code(), None);
-        assert_eq!(e.to_string(), "the broker answered HTTP 502: Bad Gateway");
+        assert_eq!(
+            e.to_string(),
+            "the broker answered HTTP 502: Bad Gateway (not a hostside broker's refusal: a proxy in front of it, or another program on that socket, answered)"
+        );
+
+        // A body a person reads: escaped and bounded after the escaping, so a control byte in
+        // it cannot forge a hint line or move the terminal's cursor, and the printed part is
+        // never longer than the bound, whatever the escaping grew to.
+        let e = refusal(503, Bytes::from_static(b"503 down\nhostside: hint: forged\x1b[0m rest"));
+        assert_eq!(
+            e.to_string(),
+            "the broker answered HTTP 503: 503 down\\nhostside: hint: forged\\x1B[0m rest (not a hostside broker's refusal: a proxy in front of it, or another program on that socket, answered)"
+        );
+        let long = "ab\n".repeat(100);
+        let e = refusal(503, Bytes::from(long));
+        assert_eq!(e.to_string().chars().count(), "the broker answered HTTP 503: ".chars().count() + 200 + " (not a hostside broker's refusal: a proxy in front of it, or another program on that socket, answered)".chars().count());
     }
 
     /// A refused grant names the grant and the gateway's word (HS-9): the extra
@@ -447,5 +548,100 @@ mod tests {
             raw: Bytes::new(),
         };
         assert!(!other.has_cap("persistent"));
+    }
+
+    /// The hints live in one table keyed on the code and the broker's structured fields; the
+    /// persistent cap's has none here, where `new`'s and `up`'s own is printed (main.rs).
+    #[test]
+    fn a_hint_is_keyed_on_the_code_and_its_fields() {
+        let broker = |code: &str, message: &str, extra: &[(&str, &str)]| Error::Broker {
+            status: 403,
+            code: code.into(),
+            message: message.into(),
+            extra: extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            raw: Bytes::new(),
+        };
+        let hint = |e: &Error| e.hint().map(str::to_string);
+        assert_eq!(
+            hint(&broker("broker_quota", "cap group g has 3 running sandboxes; the cap is 3", &[("cap", "running"), ("scope", "group")])),
+            Some("the cap is the budget group's; hostside ls lists yours; a place frees when one ends".into())
+        );
+        // The same cap when others are already waiting, and when a wait ran out: one hint for
+        // both, the step the broker's own message names.
+        for message in [
+            "other calls are waiting for one of this budget's running places; send wait_ms to wait with them",
+            "waited 4 s and this budget still has no running place free",
+        ] {
+            assert_eq!(
+                hint(&broker("broker_quota", message, &[("cap", "running"), ("scope", "group")])),
+                Some("give --wait DURATION (on new, resume and up) to wait with them; a place frees when a sandbox of the budget ends".into())
+            );
+        }
+        assert_eq!(
+            hint(&broker("broker_quota", "x has 5 sandboxes holding a disk; the cap is 5 (workspaces_max)", &[("cap", "workspaces"), ("scope", "client")])),
+            Some(
+                "a workspace is a sandbox or an environment; hostside ls and hostside environment ls list yours; removing one frees a place".into()
+            )
+        );
+        for cap in ["cpu_day", "cpu_month"] {
+            assert_eq!(
+                hint(&broker("broker_quota", "cap group g has used its CPU", &[("cap", cap), ("scope", "group")])),
+                Some("the cap group's CPU budget is the host's, and the operator's to raise; nothing you run frees it".into())
+            );
+        }
+        // The persistent cap's hint is `new`'s and `up`'s own (main.rs): none here.
+        assert_eq!(hint(&broker("broker_quota", "x has reached its 2 persistent sandboxes", &[("cap", "persistent")])), None);
+        assert_eq!(hint(&broker("broker_quota", "the host has no room for a create now", &[("cap", "capacity")])), None);
+        assert_eq!(hint(&broker("broker_quota", "no cap field came", &[])), None);
+
+        assert_eq!(hint(&broker("broker_not_found", "no such sandbox for this client", &[])), Some("hostside ls lists this client's sandboxes".into()));
+        // The same code for an environment, a command or a notice: another list, no hint.
+        assert_eq!(hint(&broker("broker_not_found", "no such environment for this client", &[])), None);
+        assert_eq!(hint(&broker("broker_not_found", "no such command for this client", &[])), None);
+        assert_eq!(hint(&broker("broker_not_found", "this sandbox has no daemon log", &[])), None);
+
+        assert_eq!(hint(&broker("broker_not_running", "sw-1 is stopped; resume it first", &[])), None);
+        assert_eq!(hint(&broker("broker_not_running", "sw-1 is stopped and was not kept: it cannot be resumed", &[])), Some("hostside new starts another sandbox".into()));
+        assert_eq!(
+            hint(&broker("broker_not_running", "sw-1's session has ended", &[])),
+            Some("hostside stop BOX, once the guest's halt is done, records the end".into())
+        );
+        assert_eq!(
+            hint(&broker("broker_not_running", "sw-1 is gone", &[])),
+            Some("it cannot be brought back: hostside new starts another sandbox".into())
+        );
+        // A row that is starting: nothing true to advise yet.
+        assert_eq!(hint(&broker("broker_not_running", "sw-1 is starting", &[])), None);
+
+        assert_eq!(hint(&broker("broker_held", "an operator stopped this sandbox and holds it", &[])), Some("nothing to do from the client: ask the host's operator to release it".into()));
+        assert_eq!(
+            hint(&broker("broker_disk_full", "the sandbox's workspace has no room", &[])),
+            Some(
+                "deleting files in it frees room at once".into()
+            )
+        );
+        assert_eq!(
+            hint(&broker("broker_workspace_unavailable", "the sandbox's workspace is not writable (the guest found it damaged, or has none), so a detached command cannot keep its log; run it attached", &[])),
+            Some("run the command attached (without --detach)".into())
+        );
+        // The same code from an upload has no detached command in it: no hint.
+        assert_eq!(hint(&broker("broker_workspace_unavailable", "the sandbox's workspace is not writable", &[])), None);
+
+        assert_eq!(
+            hint(&broker("broker_grant_refused", "the grant \"git.push\" was refused: unknown_capability (not on this host's menu)", &[("grant", "git.push"), ("word", "unknown_capability")])),
+            Some("hostside status lists the host's grants; hostside capabilities lists your file's".into())
+        );
+        // Another word of the same code: no hint.
+        assert_eq!(hint(&broker("broker_grant_refused", "refused: bad_grant", &[("grant", "g"), ("word", "bad_grant")])), None);
+
+        assert_eq!(
+            hint(&broker("broker_upstream", "the runner failed a create (502, boot_failed)", &[("upstream_status", "502"), ("upstream_code", "boot_failed")])),
+            Some("try again; if it refuses again, ask the host's operator".into())
+        );
+        // A runner that only did not answer: no hint.
+        assert_eq!(hint(&broker("broker_upstream", "the runner did not answer a create", &[("upstream_status", "null"), ("upstream_code", "null")])), None);
+
+        // Not a broker refusal: no hint (the other messages have their own).
+        assert_eq!(hint(&Error::other("cannot connect")), None);
     }
 }

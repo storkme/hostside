@@ -53,6 +53,9 @@ const CODES: &[&str] = &[
     "not_found",
     "exists",
     "conflict",
+    "slot_kept",
+    "disk_too_big",
+    "deadline_passed",
     "too_long",
     "too_big",
     "limit",
@@ -426,10 +429,19 @@ impl RunnerError {
                 if code == "bad_request" && (message.contains("unknown field `own`") || message.contains(UNKNOWN_OWN_GRANTS)) {
                     return RunnerError::BeforeOwn;
                 }
+                // A disk over the host's limit keeps its message: it is the runner's two
+                // numbers alone (the disk's MiB and `disk_mib_max`), nothing of the own part,
+                // and the broker's refusal reads them — the sentence is the same with and
+                // without an own part. Any other wording is the own call's fixed sentence.
+                let message = if code == "disk_too_big" && disk_over_limit_in(&message).is_some() {
+                    message
+                } else {
+                    OWN_CALL_MESSAGE.into()
+                };
                 RunnerError::Refused {
                     status,
                     code: if CODES.contains(&code.as_str()) { code } else { OTHER_CODE.to_string() },
-                    message: OWN_CALL_MESSAGE.into(),
+                    message,
                     grant: grant.filter(|(g, w)| grants.iter().any(|sent| sent == g) && grant_word::closed(w).is_some()),
                     own: own.filter(|o| crate::rules::own_place_ok(&o.0) && crate::error::own_word::closed(&o.1).is_some()),
                 }
@@ -929,6 +941,14 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             BrokerError::runner_old(what)
         }
         RunnerError::Refused { status, code, message, grant, .. } => match code.as_str() {
+            "deadline_passed" => {
+                // The create ran past the deadline the request set while its disk was still
+                // being made: the runner made nothing, and the time was the client's to give.
+                // The answer is the one a create the broker gives up on already is
+                // (SPEC.md, *A call's end*): `broker_upstream`, and what to ask for instead.
+                warn!(runner_status = status, code = %code, message = %message, what, "the deadline passed while the runner made the disk; the create made nothing");
+                BrokerError::upstream("the host could not make the sandbox in the time given; ask a longer --timeout")
+            }
             "bad_request" | "exists" | "conflict" => {
                 error!(runner_status = status, code = %code, message = %message, what, "the broker made a call the runner refused");
                 BrokerError::internal()
@@ -1013,6 +1033,85 @@ fn too_long_message(runner_message: &str) -> String {
         None => "less per session than was asked for".to_string(),
     };
     format!("this host allows {allowed} (the runner's max_lifetime_secs); ask a shorter --timeout or extend less")
+}
+
+/// The two numbers of the runner's `disk_too_big` message ("the disk is N MiB, over
+/// disk_mib_max (M)"), read for the client's sentence. Of the runner's words only numbers are
+/// ever read; another wording changes the sentence, never the code.
+fn disk_over_limit_in(message: &str) -> Option<(u64, u64)> {
+    let rest = message.strip_prefix("the disk is ")?.strip_suffix(')')?;
+    let (disk, max) = rest.split_once(" MiB, over disk_mib_max (")?;
+    Some((disk.parse().ok()?, max.parse().ok()?))
+}
+
+/// A resume the runner refused because the sandbox's disk is over the host's limit for a disk
+/// (`disk_too_big`, 403): it cannot be started on this host, and the client deletes it. The
+/// numbers come from the runner's message when they are in its own shape, else the sentence
+/// says the over-running alone.
+pub fn disk_too_big_refusal(sandbox: &str, runner_message: &str) -> BrokerError {
+    let over = match disk_over_limit_in(runner_message) {
+        Some((mib, max)) => format!(" is {mib} MiB, over this host's limit of {max} MiB a disk"),
+        None => " is over this host's limit of a disk".to_string(),
+    };
+    BrokerError::refused(format!("{sandbox}'s disk{over}: it cannot be started here; delete it (hostside rm {sandbox})"))
+}
+
+/// A call the runner refused because a slot is kept for a process of a last session that
+/// survived SIGKILL (`slot_kept`, 403): nothing can happen there until the host's runner
+/// restarts, which is the operator's to do. Mapped where the call is known (a resume's start,
+/// a resume's growth, a create from a source, a create), one sentence each.
+pub fn slot_kept_start(sandbox: &str) -> BrokerError {
+    BrokerError::refused(format!(
+        "a process of {sandbox}'s last session survived the kill on the host: {sandbox} cannot be started until the host's runner restarts, which is the operator's to do"
+    ))
+}
+
+/// As [`slot_kept_start`](crate::runner::slot_kept_start), for the resume's growth of the disk.
+pub fn slot_kept_grow(sandbox: &str) -> BrokerError {
+    BrokerError::refused(format!(
+        "a process of {sandbox}'s last session survived the kill on the host: {sandbox}'s disk cannot be grown until the host's runner restarts, which is the operator's to do"
+    ))
+}
+
+/// As [`slot_kept_start`](crate::runner::slot_kept_start), for a create's copy of a source: `source` is the
+/// source sandbox's name when the client named one (`source.from`), `None` for an environment's
+/// disk, which is only "the source".
+pub fn slot_kept_copy(sandbox: &str, source: Option<&str>) -> BrokerError {
+    let whose = match source {
+        Some(src) => format!("a process of {src}'s last session"),
+        None => "a process of the source's last session".to_string(),
+    };
+    BrokerError::refused(format!(
+        "{whose} survived the kill on the host: {sandbox} cannot be made from it until the host's runner restarts, which is the operator's to do"
+    ))
+}
+
+/// As [`slot_kept_start`](crate::runner::slot_kept_start), for a create of an id the host keeps a slot for:
+/// an earlier guest of that id whose process survived. The broker issues ids anew for every
+/// create, so this reaches a client only after a broker's state was remade against a runner
+/// that still holds one; the sentence names no id, which the client does not know.
+pub fn slot_kept_create(sandbox: &str) -> BrokerError {
+    BrokerError::refused(format!(
+        "{sandbox} cannot be made: the host's runner keeps a place for a process of an earlier guest that survived its kill, and can make it only once the runner restarts, which is the operator's to do"
+    ))
+}
+
+/// As [`slot_kept_start`](crate::runner::slot_kept_start), for a delete: the runner's slot stays taken
+/// for a process that survived its kill, so the guest (and its disk) stay until a restart of
+/// the host's runner clears it and the delete is asked again.
+pub fn slot_kept_delete(sandbox: &str) -> BrokerError {
+    BrokerError::refused(format!(
+        "a process of {sandbox}'s last session survived the kill on the host: {sandbox} cannot be deleted until the host's runner restarts, which is the operator's to do; the delete can be asked again after it"
+    ))
+}
+
+/// As [`slot_kept_start`](crate::runner::slot_kept_start), for an environment's seal of a stopped
+/// sandbox: the runner's slot stays taken for a process that survived its kill, so nothing can
+/// be saved from the sandbox until a restart of the host's runner clears it.
+pub fn slot_kept_seal(sandbox: &str) -> BrokerError {
+    BrokerError::refused(format!(
+        "a process of {sandbox}'s last session survived the kill on the host: nothing can be saved from {sandbox} until the host's runner restarts, which is the operator's to do"
+    ))
 }
 
 /// The `word` of a `grant_refused` answer, for the log: the gateway's word
@@ -1740,5 +1839,69 @@ mod map_err_tests {
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.body()["error"].as_object().unwrap().len(), 2, "{}", e.body());
         assert_eq!(out.lines().count(), 1, "{out}");
+    }
+
+    fn said(status: u16, code: &str, message: &str) -> RunnerError {
+        RunnerError::Refused { status, code: code.into(), message: message.into(), grant: None, own: None }
+    }
+
+    /// A create that ran past its deadline while its disk was made: the same answer a create
+    /// the broker gives up on already is, and what to ask for instead. Any other `bad_request`
+    /// stays the broker's own fault.
+    #[test]
+    fn a_create_whose_deadline_passed_while_the_disk_was_made_asks_for_a_longer_one() {
+        let (out, e) = logged(|| map_create_err(said(400, "deadline_passed", "the deadline passed while the disk was made"), "assistant", "sw-assistant-1", &[], "host1"));
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        assert_eq!(e.message, "the host could not make the sandbox in the time given; ask a longer --timeout");
+        assert_eq!(e.upstream, Some((None, None)), "nothing mirrored: the broker's own sentence");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let e = map_create_err(said(400, "bad_request", "a body of the wrong shape"), "assistant", "sw-assistant-1", &[], "host1");
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"), "the neighbour stays the broker's fault");
+    }
+
+    /// A resume of a disk over the host's limit: the numbers are read from the runner's
+    /// message when it is in its own shape, and the sentence names the way out.
+    #[test]
+    fn a_disk_over_the_hosts_limit_is_refused_with_both_numbers() {
+        let e = disk_too_big_refusal("sw-1", "the disk is 4097 MiB, over disk_mib_max (4096)");
+        assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_refused"));
+        assert_eq!(
+            e.message,
+            "sw-1's disk is 4097 MiB, over this host's limit of 4096 MiB a disk: it cannot be started here; delete it (hostside rm sw-1)"
+        );
+        // Another wording: the code and the way out stay, the numbers do not.
+        let e = disk_too_big_refusal("sw-1", "some other wording (42)");
+        assert_eq!(e.message, "sw-1's disk is over this host's limit of a disk: it cannot be started here; delete it (hostside rm sw-1)");
+    }
+
+    /// A slot kept for a process that survived SIGKILL: one sentence per call, each saying
+    /// what cannot happen until the host's runner restarts, and whose the fix is.
+    #[test]
+    fn a_survivors_slot_is_refused_as_the_operators_fix() {
+        let e = slot_kept_start("sw-1");
+        assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_refused"));
+        assert_eq!(
+            e.message,
+            "a process of sw-1's last session survived the kill on the host: sw-1 cannot be started until the host's runner restarts, which is the operator's to do"
+        );
+        let e = slot_kept_grow("sw-1");
+        assert_eq!(
+            e.message,
+            "a process of sw-1's last session survived the kill on the host: sw-1's disk cannot be grown until the host's runner restarts, which is the operator's to do"
+        );
+        let e = slot_kept_copy("sw-new", Some("sw-src"));
+        assert_eq!(
+            e.message,
+            "a process of sw-src's last session survived the kill on the host: sw-new cannot be made from it until the host's runner restarts, which is the operator's to do"
+        );
+        let e = slot_kept_copy("sw-new", None);
+        assert!(e.message.starts_with("a process of the source's last session"), "{}", e.message);
+        let e = slot_kept_create("sw-new");
+        assert!(e.message.contains("cannot be made") && e.message.contains("the operator's to do"), "{}", e.message);
+        // A plain `conflict` is still the broker's own fault, at a start as at a growth.
+        for what in ["a resume", "a growth of its disk"] {
+            let e = map_err(said(409, "conflict", "busy"), what);
+            assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"), "{what}");
+        }
     }
 }

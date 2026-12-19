@@ -485,7 +485,7 @@ fn the_runners_capability_sockets_are_the_gateways() {
     let got = findings(BROKER, RUNNER, &elsewhere);
     assert_eq!(
         got,
-        ["error: runner.toml: cap_front_sock: /run/hostside-gateway/front.sock (the default: the key is not set) is not the gateway's listen.front_sock (/run/other-gateway/front.sock): every call a guest makes is answered 502 (\"capability front unreachable\")"]
+        ["error: runner.toml: cap_front_sock: /run/hostside-gateway/front.sock (the default: the key is not set) is not the gateway's listen.front_sock (/run/other-gateway/front.sock): every call a guest makes is answered 502 (the front's word gateway_unavailable)"]
     );
     // With capabilities off there is no socket in force to compare.
     let off = changed(RUNNER, CAPS_ON, "");

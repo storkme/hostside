@@ -71,6 +71,27 @@ impl ApiError {
     pub fn conflict(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
+    /// A slot is kept for a process of the guest's (or of a copy's source's) last session that
+    /// survived SIGKILL: the runner refuses the call until it restarts, and only the operator's
+    /// restart lifts the hold. Not the guest's state (`conflict`) and not the broker's call: the
+    /// host's own hold, which the broker answers as its own refusal, in its own words.
+    pub fn slot_kept(message: impl Into<String>) -> ApiError {
+        Self::new(StatusCode::CONFLICT, "slot_kept", message)
+    }
+    /// The guest's disk as it lies is over the host's `disk_mib_max` (grown outside the runner,
+    /// or under a higher limit before): the guest cannot boot on this host. Not a request over a
+    /// maximum (`too_big` judges the request): a `start` of what is already there. The message
+    /// carries both numbers, the disk's MiB and the maximum, for the broker's sentence.
+    pub fn disk_too_big(message: impl Into<String>) -> ApiError {
+        Self::new(StatusCode::CONFLICT, "disk_too_big", message)
+    }
+    /// The call's deadline passed while its work was under way (today: a create's, while its
+    /// disk was being made), so the call failed and made nothing. The time was the caller's to
+    /// give: it asks again with a longer one. The broker answers as it does for a create it
+    /// gives up on, `broker_upstream`, telling the client to ask a longer `--timeout`.
+    pub fn deadline_passed(message: impl Into<String>) -> ApiError {
+        Self::new(StatusCode::BAD_REQUEST, "deadline_passed", message)
+    }
     pub fn no_own() -> ApiError {
         Self::new(StatusCode::CONFLICT, "no_own", "the guest has no own capabilities")
     }

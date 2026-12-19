@@ -636,9 +636,11 @@ holds the keys of, Git capabilities over its own GitHub App, and backend tools o
 gateway applies the menu's rules to each. They are the
 client's, not the operator's: the operator names none in a table and
 judges none, and each is held for one sandbox's session alone. An
-own capability is not a grant (<code>NG-70</code>): no grant names one, no scope
-narrows one, and the operator's ceilings are not applied to one; its
-ceiling is its definition's own.</p>
+own capability is not one of the menu's grants (<code>NG-70</code>): no scope narrows
+one, and the operator's ceilings are not applied to one; its ceiling is its
+definition's own. A slot <strong>holds</strong> every capability of its part, and is
+<strong>granted</strong> one only where the <code>set</code>'s <code>grants</code> names it, with the value
+<code>{}</code> (proposal 0016, <code>R-90</code>).</p>
 <p><strong>The part.</strong> A <code>set</code> carries it as <code>own</code>, beside <code>grants</code>:</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"op"</span><span class="hl-punct">:</span><span class="hl-string">"set"</span><span class="hl-punct">,</span><span class="hl-key">"slot"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"uid"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"generation"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"principal"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>…<span class="hl-punct">,</span><span class="hl-key">"trusted"</span><span class="hl-punct">:</span><span class="hl-keyword">true</span><span class="hl-punct">}</span><span class="hl-punct">,</span><span class="hl-key">"grants"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>…<span class="hl-punct">}</span><span class="hl-punct">,</span>
  <span class="hl-key">"own"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>
@@ -708,14 +710,21 @@ with the old one's calls.</li>
 is one capability. Where the slot's own set has a name, that name in that
 slot is the client's: nothing the menu says of a capability of the same
 name (its definition, its grant, its scope, its ceilings, its daily count)
-attaches to it. So a <code>set</code> whose <code>grants</code> name a capability that its own
-part has (the part it sends, or, with no <code>own</code> key, the part the slot
-keeps) is refused whole, <code>grant &lt;name&gt;: bad_grant</code>, and changes nothing. The
-supplier, and never the name's spelling, says whose a capability is: <code>host</code>
-for the menu's, <code>client</code> for an own one.</p>
+attaches to it. So in a <code>set</code> whose own part has a name (the part it
+sends, or, with no <code>own</code> key, the part the slot keeps), that name in
+<code>grants</code> grants the client's capability, and its value must be <code>{}</code>: any
+other value is refused whole, <code>grant &lt;name&gt;: bad_grant</code>, and changes nothing
+(<code>R-90</code>). A name of <code>grants</code> the part does not have is the menu's, judged
+as any grant. A capability of the part that <code>grants</code> does not name is held
+and not granted: a call to it is <code>not_granted</code>, as for any name not granted,
+and <code>GET /_grants</code> does not list it. A <code>set</code> that leaves one ungranted ends
+its calls in flight; one that keeps it granted, with the same part or new
+keys for the same definitions, keeps them. The supplier, and never the
+name's spelling, says whose a capability is: <code>host</code> for the menu's,
+<code>client</code> for an own one.</p>
 <p><strong>A call.</strong> The caller's slot's own set is looked at first. A name it has
 is the client's capability, looked up there alone (<code>H-58</code>) and never in the
-menu. Any other name is the menu's, looked up and judged as any call is: a
+menu, and called only where it is granted. Any other name is the menu's, looked up and judged as any call is: a
 name neither has is <code>not_granted</code>. A client on the host has no own set, so
 every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
 name with another key reaches its own upstream: <strong>one sandbox's own
@@ -748,7 +757,7 @@ minute's limit, <code>concurrent</code> 64, a request body of 16 MiB, a response
 — and a call to an own name never
 reads or raises the daily store, so a name a client invents is no row
 there. Both counts start again when the gateway restarts, as the menu's do.</p>
-<p><strong><code>GET /_grants</code></strong> lists an own capability beside the menu's, by the same
+<p><strong><code>GET /_grants</code></strong> lists a granted own capability beside the menu's (one held and not granted is not listed, by name or by anything of its definition), by the same
 words (<code>K-151</code>): its <code>kind</code>, <code>description</code>, <code>call</code>, <code>methods</code>, <code>headers</code>,
 <code>query</code>, <code>scope</code> and <code>limits</code> with no <code>per_day</code>. An <code>http_route</code>
 shows <code>path</code> and the body rules it sets; an <code>http_api</code> shows <code>paths</code>; a git

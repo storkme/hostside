@@ -365,15 +365,19 @@ impl Gateway {
         // The sandbox's own capabilities (proposal 0013) show as a menu's do, by the same
         // words, with who supplied each (proposal 0016, `R-87`); a call of their own takes no
         // unit of a day, so there is no count to show.
+        // Only what is granted: a capability held and not granted is not shown, by name or by
+        // anything of its definition (`R-87`, `R-90`).
         if let Some(own) = own {
-            for (name, (entry, held)) in own.caps() {
-                caps.insert(name.to_string(), capability_json(entry, name, held, Supplier::Client, None));
+            for (name, (entry, _)) in own.caps() {
+                if let Some((_, held)) = holds.iter().find(|(n, _)| n == name) {
+                    caps.insert(name.to_string(), capability_json(entry, name, held, Supplier::Client, None));
+                }
             }
         }
         for (name, held) in holds {
             // A name the own set has is the client's in this sandbox (`R-88`): nothing of the
-            // menu's of that name is shown. (The table refuses a `set` that would hold both.)
-            if caps.contains_key(name) {
+            // menu's of that name is shown.
+            if own.is_some_and(|o| o.lookup(name).is_some()) {
                 continue;
             }
             let Some(entry) = self.menu.get(name) else { continue };
@@ -538,11 +542,18 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Who::Vm { own, .. } => own.as_deref(),
         Who::Host(_) => None,
     };
-    let found_own = own_set.and_then(|set| set.lookup(cap).map(|(entry, held)| (entry, held, set)));
+    let found_own = own_set.and_then(|set| set.lookup(cap).map(|(entry, _)| (entry, set)));
     let supplier = if found_own.is_some() { Supplier::Client } else { Supplier::Host };
     let is_own = supplier == Supplier::Client;
     let (entry, held, net, upstreams): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>) = match found_own {
-        Some((entry, held, set)) => (entry, Arc::clone(held), &set.net, &set.upstreams),
+        // Held, and called only where granted (`R-90`): one the slot holds and has not been
+        // granted is answered as any name not granted is.
+        Some((entry, set)) => {
+            let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
+                return gw.refused(&who, cap, Some(supplier), &method, "", not_granted(cap, host_caller), started, 0, false);
+            };
+            (entry, held, &set.net, &set.upstreams)
+        }
         None => {
             let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
             let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {

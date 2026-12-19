@@ -829,6 +829,12 @@ async fn git_fetch(g: &Global, f: &GitFetch, json_out: bool) -> Result<i32, Erro
 }
 
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
+    // One name two ways on one command line is a contradiction: a usage error naming it, before
+    // anything is asked of the broker.
+    if let Some(line) = two_ways(&cmd) {
+        eprintln!("hostside: {line}");
+        return Ok(2);
+    }
     // The build looks for the socket itself, after its recipe is read (docs/cli.md, step 2).
     if let Cmd::EnvironmentBuild { name, dir, source, dry_run: true, .. } = &cmd {
         return Ok(dry_run(name, dir, source.as_deref(), g.json));
@@ -836,8 +842,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     if let Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms, source, .. } = &cmd {
         return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, source.as_deref().map(hostside_client::recipe::Source::Given), g.json).await);
     }
-    if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file } = &cmd {
-        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file).await;
+    if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, hold } = &cmd {
+        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, hold).await;
     }
     // The fetch and the push: their own exit statuses, with a signal's count.
     if let Cmd::GitFetch(f) = &cmd {
@@ -956,7 +962,53 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             grants_into(&mut body, &sel);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
+        Cmd::GrantsEdit { name, add, remove } => {
+            // The sandbox's granted names, as it says them, with these added and taken out; the
+            // broker judges each name as a grants change does (proposal 0016, `R-110`).
+            // A name already as asked changes nothing and says so (the owner's word, 2026-12-18);
+            // the others are changed.
+            let esc = hostside_client::display::escape_display;
+            let (v, got) = c.json(Method::GET, &sb(&name, ""), None).await?;
+            let mut names = strings(v.get("grants"));
+            let mut same = Vec::new();
+            for n in &remove {
+                match names.iter().position(|g| g == n) {
+                    Some(i) => {
+                        names.remove(i);
+                    }
+                    None => same.push(format!("{} is not granted", esc(n))),
+                }
+            }
+            for n in &add {
+                if names.contains(n) {
+                    same.push(format!("{} is already granted", esc(n)));
+                } else {
+                    names.push(n.clone());
+                }
+            }
+            let changed = same.len() < add.len() + remove.len();
+            if changed {
+                names.sort();
+                let (v, bytes) = c.json(Method::PUT, &sb(&name, "/grants"), Some(&json!({"grants": names}))).await?;
+                if json_out {
+                    raw(&bytes);
+                } else {
+                    out(&show::changed(&v));
+                }
+            } else if json_out {
+                // Nothing asked of the broker but the read: its answer, as it came.
+                raw(&got);
+            }
+            for l in &same {
+                eprintln!("hostside: {l}");
+            }
+            Ok(0)
+        }
         Cmd::Renew { name, own } => {
+            if !own.hold.is_empty() {
+                eprintln!("hostside: renew sends keys alone; --hold is for new, resume and up");
+                return Ok(2);
+            }
             let path = own.own.as_ref().expect("clap requires --own");
             let mut prepared = own::Own::load_for_renew(path, own.trust.as_deref(), own.allow_open_key_file).map_err(Error::other)?;
             let keys = prepared.0["keys"].take();
@@ -972,6 +1024,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => {
             let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
             let mut prepared = add_own(&mut body, &own)?;
+            if let Some(path) = &own.own {
+                resume_grants(&c, &name, &mut body, grants.as_ref(), &own.hold, &own::escaped_path(path)).await?;
+            }
             let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json_before_send(Method::POST, &sb(&name, "/resume"), &body, || remember_own(&mut prepared))).await;
             let (v, bytes) = answer?;
             if json_out {
@@ -1141,6 +1196,117 @@ fn remember_own(prepared: &mut Option<own::Resolved>) -> Result<(), Error> {
     Ok(())
 }
 
+/// The first name a command line asks for two ways: `--add X --remove X` on `grants`, or
+/// `--hold X --grant X` on `new` and `resume` (proposal 0016, `R-107`).
+fn two_ways(cmd: &Cmd) -> Option<String> {
+    let esc = hostside_client::display::escape_display;
+    let (hold, sel) = match cmd {
+        Cmd::GrantsEdit { add, remove, .. } => {
+            return add.iter().find(|n| remove.contains(n)).map(|n| format!("--add {0} and --remove {0}: one or the other", esc(n)));
+        }
+        Cmd::New(n) => (&n.own.hold, n.grants.as_ref()),
+        Cmd::Resume { grants, own, .. } => (&own.hold, grants.as_ref()),
+        _ => return None,
+    };
+    let Some(GrantSel::Grants(grant)) = sel else { return None };
+    hold.iter().find(|h| grant.contains(h)).map(|n| format!("--hold {0} and --grant {0}: one or the other", esc(n)))
+}
+
+/// A sent part's capability names, and the ones to grant: every one but those `hold` names
+/// (proposal 0016, `R-110`). A held name the file does not define is an error.
+fn file_grants(part: &Value, hold: &[String], file: &str) -> Result<(Vec<String>, Vec<String>), Error> {
+    let all: Vec<String> = part.get("capabilities").and_then(Value::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    if let Some(h) = hold.iter().find(|h| !all.contains(h)) {
+        return Err(Error::other(format!("--hold {}: {file} defines no capability of that name", hostside_client::display::escape_display(h))));
+    }
+    Ok((all.iter().filter(|n| !hold.contains(n)).cloned().collect(), all))
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+}
+
+/// The host's grants a start that sends a file writes out (proposal 0016, `R-110`): with it,
+/// `grants` is written out whole, so a grant set, an environment's grants default and the
+/// client's default set are read here as names, from `GET /v1/status` and the environment. The
+/// second value says where they came from when a set (or a default) chose them, which may not
+/// select a name the file defines; `None` for names given with --grant.
+async fn menu_names(c: &Client, sel: Option<&GrantSel>, environment: Option<&str>) -> Result<(Vec<String>, Option<String>), Error> {
+    async fn set_of(c: &Client, set: Option<&str>) -> Result<(Vec<String>, Option<String>), Error> {
+        let (st, _) = c.json(Method::GET, "/v1/status", None).await?;
+        let Some(set) = set.or_else(|| st.get("default_grant_set").and_then(Value::as_str)).map(String::from) else {
+            return Ok((Vec::new(), None));
+        };
+        match st.get("grant_sets").and_then(|g| g.get(&set)) {
+            Some(names) => Ok((strings(Some(names)), Some(format!("the grant set {}", hostside_client::display::escape_display(&set))))),
+            None => Err(Error::other(format!("the grant set {} is not configured for this client (hostside status lists them)", hostside_client::display::escape_display(&set)))),
+        }
+    }
+    match sel {
+        Some(GrantSel::Grants(g)) => Ok((g.clone(), None)),
+        Some(GrantSel::None) => Ok((Vec::new(), None)),
+        Some(GrantSel::Set(s)) => set_of(c, Some(s)).await,
+        None => {
+            if let Some(e) = environment {
+                let (env, _) = c.json(Method::GET, &env_path(e), None).await?;
+                let defaults = &env["sandbox"];
+                if let Some(g) = defaults.get("grants") {
+                    return Ok((strings(Some(g)), Some(format!("the environment {}'s grants", hostside_client::display::escape_display(e)))));
+                }
+                if let Some(s) = defaults.get("grant_set").and_then(Value::as_str) {
+                    return set_of(c, Some(s)).await;
+                }
+            }
+            set_of(c, None).await
+        }
+    }
+}
+
+/// A resume that sends a file writes `grants` out (proposal 0016, `R-110`): with no selection,
+/// the sandbox's stored host's grants (its stored grants less the names its stored `own` has),
+/// and the file's names, every one but those --hold names. A stored name that was the client's
+/// and that the file no longer defines is not written, and the command says so; a stored host's
+/// name that the file now defines is an error (in the sandbox it would be the client's).
+async fn resume_grants(c: &Client, name: &str, body: &mut Value, sel: Option<&GrantSel>, hold: &[String], file: &str) -> Result<(), Error> {
+    let (granted, all) = file_grants(&body["own"], hold, file)?;
+    let (menu, from) = if sel.is_some() {
+        menu_names(c, sel, None).await?
+    } else {
+        let (v, _) = c.json(Method::GET, &sb(name, ""), None).await?;
+        let (stored, own) = (strings(v.get("grants")), strings(v.get("own")));
+        for n in stored.iter().filter(|n| own.contains(n) && !all.contains(n)) {
+            eprintln!("hostside: {name} was granted {} from your client before, and {file} has no capability of that name: it is not granted now", hostside_client::display::escape_display(n));
+        }
+        let menu: Vec<String> = stored.into_iter().filter(|n| !own.contains(n)).collect();
+        if let Some(n) = menu.iter().find(|n| all.contains(n)) {
+            return Err(Error::other(format!(
+                "{name} was granted {} from the host, and {file} defines a capability of that name: name the grants with --grant",
+                hostside_client::display::escape_display(n)
+            )));
+        }
+        (menu, None)
+    };
+    write_grants(body, &menu, from.as_deref(), &all, &granted, file)
+}
+
+/// Writes `grants` out on a body that sends a file: the host's names and the file's granted
+/// ones, sorted, and no `grant_set`. Names a set chose (`from`) may not include one the file
+/// defines: in the sandbox that name is the client's, and a set selects the host's alone.
+fn write_grants(body: &mut Value, menu: &[String], from: Option<&str>, file_all: &[String], file_granted: &[String], file: &str) -> Result<(), Error> {
+    if let (Some(from), Some(name)) = (from, menu.iter().find(|n| file_all.contains(n))) {
+        return Err(Error::other(format!(
+            "{from} has {}, which {file} defines too; a grant set selects the host's capabilities alone: name the grants with --grant",
+            hostside_client::display::escape_display(name)
+        )));
+    }
+    if let Some(o) = body.as_object_mut() {
+        o.remove("grant_set");
+    }
+    let all: std::collections::BTreeSet<&String> = menu.iter().chain(file_granted).collect();
+    body["grants"] = json!(all);
+    Ok(())
+}
+
 async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, preloaded: Option<own::Resolved>) -> Result<String, Error> {
     let mut n = n;
     let mut own_body = json!({});
@@ -1176,6 +1342,15 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, p
     }
     let mut body = create_body(&n);
     if let Some(own) = own_body.get_mut("own") { body["own"] = own.take(); }
+    // A file's capabilities are granted, every one but those --hold names, beside the host's
+    // grants this create would have had (proposal 0016, `R-110`): `grants` written out.
+    if body.get("own").is_some() {
+        let file = n.own.own.as_deref().map(own::escaped_path).unwrap_or_else(|| ".hostside/capabilities.toml".into());
+        let (granted, all) = file_grants(&body["own"], &n.own.hold, &file)?;
+        let environment = match &n.source { Some(Source::Environment(e)) => Some(e.as_str()), _ => None };
+        let (menu, from) = menu_names(c, n.grants.as_ref(), environment).await?;
+        write_grants(&mut body, &menu, from.as_deref(), &all, &granted, &file)?;
+    }
     let answer = wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json_before_send(Method::POST, "/v1/sandboxes", &body, || remember_own(&mut prepared))).await;
     let (v, bytes) = match answer {
         Ok(answer) => answer,
@@ -1297,7 +1472,8 @@ fn not_sent_line(n: usize) -> String {
 
 /// `up`: from a git checkout, build its environment, make a sandbox from it and push the
 /// commit in. Each step is the command of that name, by the same code; see `--help`.
-async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool) -> Result<i32, Error> {
+#[allow(clippy::too_many_arguments)]
+async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, hold: &[String]) -> Result<i32, Error> {
     use hostside_client::recipe;
     // 1. The checkout, and its recipe.
     let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
@@ -1321,7 +1497,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     let prepared = if own_path.try_exists().map_err(|e| Error::other(format!("{}: {e}", own::escaped_path(&own_path))))? {
         Some(own::Own::load(&own_path, trust, allow_open_key_file).map_err(Error::other)?)
     } else {
-        if trust.is_some() || allow_open_key_file {
+        if trust.is_some() || allow_open_key_file || !hold.is_empty() {
             eprintln!("hostside: no .hostside/capabilities.toml to apply these options to");
             return Ok(2);
         }
@@ -1358,6 +1534,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         keep,
         no_keep,
         source: Some(Source::Environment(name.clone())),
+        own: args::OwnArgs { hold: hold.to_vec(), ..args::OwnArgs::default() },
         ..New::default()
     };
     // A signal during the create ends `up` with 130, and says the sandbox may have been made;

@@ -662,9 +662,11 @@ holds the keys of, Git capabilities over its own GitHub App, and backend tools o
 gateway applies the menu's rules to each. They are the
 client's, not the operator's: the operator names none in a table and
 judges none, and each is held for one sandbox's session alone. An
-own capability is not a grant (`NG-70`): no grant names one, no scope
-narrows one, and the operator's ceilings are not applied to one; its
-ceiling is its definition's own.
+own capability is not one of the menu's grants (`NG-70`): no scope narrows
+one, and the operator's ceilings are not applied to one; its ceiling is its
+definition's own. A slot **holds** every capability of its part, and is
+**granted** one only where the `set`'s `grants` names it, with the value
+`{}` (proposal 0016, `R-90`).
 
 **The part.** A `set` carries it as `own`, beside `grants`:
 
@@ -764,15 +766,22 @@ alone, in the `set refused` line every refused `set` makes (*Logs*).
 is one capability. Where the slot's own set has a name, that name in that
 slot is the client's: nothing the menu says of a capability of the same
 name (its definition, its grant, its scope, its ceilings, its daily count)
-attaches to it. So a `set` whose `grants` name a capability that its own
-part has (the part it sends, or, with no `own` key, the part the slot
-keeps) is refused whole, `grant <name>: bad_grant`, and changes nothing. The
-supplier, and never the name's spelling, says whose a capability is: `host`
-for the menu's, `client` for an own one.
+attaches to it. So in a `set` whose own part has a name (the part it
+sends, or, with no `own` key, the part the slot keeps), that name in
+`grants` grants the client's capability, and its value must be `{}`: any
+other value is refused whole, `grant <name>: bad_grant`, and changes nothing
+(`R-90`). A name of `grants` the part does not have is the menu's, judged
+as any grant. A capability of the part that `grants` does not name is held
+and not granted: a call to it is `not_granted`, as for any name not granted,
+and `GET /_grants` does not list it. A `set` that leaves one ungranted ends
+its calls in flight; one that keeps it granted, with the same part or new
+keys for the same definitions, keeps them. The supplier, and never the
+name's spelling, says whose a capability is: `host` for the menu's,
+`client` for an own one.
 
 **A call.** The caller's slot's own set is looked at first. A name it has
 is the client's capability, looked up there alone (`H-58`) and never in the
-menu. Any other name is the menu's, looked up and judged as any call is: a
+menu, and called only where it is granted. Any other name is the menu's, looked up and judged as any call is: a
 name neither has is `not_granted`. A client on the host has no own set, so
 every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
 name with another key reaches its own upstream: **one sandbox's own
@@ -809,7 +818,7 @@ minute's limit, `concurrent` 64, a request body of 16 MiB, a response of
 reads or raises the daily store, so a name a client invents is no row
 there. Both counts start again when the gateway restarts, as the menu's do.
 
-**`GET /_grants`** lists an own capability beside the menu's, by the same
+**`GET /_grants`** lists a granted own capability beside the menu's (one held and not granted is not listed, by name or by anything of its definition), by the same
 words (`K-151`): its `kind`, `description`, `call`, `methods`, `headers`,
 `query`, `scope` and `limits` with no `per_day`. An `http_route`
 shows `path` and the body rules it sets; an `http_api` shows `paths`; a git

@@ -139,7 +139,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     }
 
     // Check 3, the defaults.
-    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &row.grant_names(), &row.grant_scopes()?)?;
+    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &row.menu_grants(), &row.grant_scopes()?)?;
 
     // Check 4, the quota: a new name only.
     let replacing = app.db().env(client, name)?;
@@ -205,7 +205,10 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         defaults: Value::Object(defaults).to_string(),
         profile: row.profile.clone(),
         allow: row.allow.clone(),
-        grants: row.grants.clone(),
+        // The host's alone: a client's granted name is the client's in that sandbox, and never a
+        // menu grant of the environment's (proposal 0016, `R-90`), against which a create from
+        // it is judged.
+        grants: row.grants.as_ref().map(|_| serde_json::to_string(&row.menu_grants()).expect("a list of strings")),
         grant_scopes: row.grant_scopes.clone(),
         tainted: row.tainted,
     };

@@ -1,7 +1,8 @@
 //! A trusted client's own capabilities (proposal 0013, stage 1, the broker's part; SPEC.md,
 //! *A client's own capabilities*; docs/cap.md, *A trusted client's own capabilities*): `own`
 //! in a create and in a resume, judged for who may send it and for its shape, carried to the
-//! runner as it came, and written nowhere but the audit rows' list of capability names (H-56);
+//! runner as it came, and written nowhere but as capability names, in the audit rows and the
+//! sandbox's row (H-56);
 //! the gateway's refusal, answered in its closed words; a runner from before the field, failed
 //! closed.
 //!
@@ -548,8 +549,9 @@ async fn a_trusted_create_carries_the_part_to_the_runner_and_keeps_it_nowhere() 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].sandbox.as_deref(), Some(name.as_str()));
     assert_eq!(rows[0].details["own"], json!(["search.items", "weather.now"]), "the names, sorted: {}", rows[0].details);
-    // Every own capability is granted with the sandbox: the row's grants say them (proposal 0016, `R-104`).
-    assert_eq!(rows[0].details["grants"], json!(["search.items", "weather.now"]), "{}", rows[0].details);
+    // Sent with no `grants`, they are held and none granted (proposal 0016, `R-90`): the row's
+    // grants, had the client a menu, would say none.
+    assert!(rows[0].details.get("grants").is_none(), "{}", rows[0].details);
     nothing_stored(&h);
     // The admin's line says the names and nothing more.
     let args = || ["--config".to_string(), h.config.to_str().unwrap().to_string(), "--kind".into(), "create".into()];

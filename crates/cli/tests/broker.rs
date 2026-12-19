@@ -1804,7 +1804,7 @@ async fn profile_and_grants_usage_names_the_sandbox_first() {
     let o = hs(&sock, &["profile", "--help"]).await;
     assert!(o.stdout.contains("Usage: hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>>"), "{o:?}");
     let o = hs(&sock, &["grants", "--help"]).await;
-    assert!(o.stdout.contains("Usage: hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants>"), "{o:?}");
+    assert!(o.stdout.contains("Usage: hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants|--add <NAME>|--remove <NAME>>"), "{o:?}");
     // The usage error of a missing group prints the same line.
     let o = hs(&sock, &["grants", "sw-x"]).await;
     assert!(o.code == 2 && o.stderr.contains("Usage: hostside grants [OPTIONS] <BOX>"), "{o:?}");

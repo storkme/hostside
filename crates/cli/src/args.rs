@@ -183,6 +183,16 @@ pub struct OwnArgs {
     pub trust: Option<String>,
     #[arg(long, requires = "own", help = "allow a key file readable by group or others")]
     pub allow_open_key_file: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "own",
+        help = "send this capability of FILE without granting it; repeat for more",
+        long_help = "A capability of FILE to send and not grant: the sandbox holds it, and the \
+                     guest cannot call it until `hostside grants BOX --add NAME` grants it. Every \
+                     other capability of FILE is granted. Give the flag again for more."
+    )]
+    pub hold: Vec<String>,
 }
 
 #[derive(Args, Debug, Default, PartialEq)]
@@ -516,7 +526,7 @@ pub enum Commands {
                           running cap, an unknown profile, a failed clone), or could not be \
                           reached; 2 a usage error."
     )]
-    New(NewOpts),
+    New(Box<NewOpts>),
 
     #[command(
         about = "From a git checkout: build its environment, make a sandbox from it, push the commit in",
@@ -609,6 +619,8 @@ pub enum Commands {
         trust: Option<String>,
         #[arg(long, help = "allow a key file readable by group or others")]
         allow_open_key_file: bool,
+        #[arg(long, value_name = "NAME", help = "send this capability of .hostside/capabilities.toml without granting it; repeat for more")]
+        hold: Vec<String>,
     },
 
     #[command(
@@ -941,11 +953,15 @@ pub enum Commands {
         about = "Replace the sandbox's capability grants",
         long_about = "Replaces the sandbox's capability grants with one of: `--grant NAME` \
                       (repeat it for more), `--grant-set NAME`, or `--no-grants` (none at \
-                      all). It is a replacement, not an addition.\n\
+                      all). It is a replacement, not an addition. Or changes them by name: \
+                      `--add NAME` grants one more and `--remove NAME` takes one away, each a \
+                      name the sandbox holds from your client's file or a grant configured \
+                      for your client; repeat either, and give both at once if you like.\n\
                       \n\
                       hostside grants sw-dev-1 --grant net.http --grant fs.write\n\
                       hostside grants sw-dev-1 --grant-set work\n\
-                      hostside grants sw-dev-1 --no-grants",
+                      hostside grants sw-dev-1 --no-grants\n\
+                      hostside grants sw-dev-1 --add tracker.write --remove net.http",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -954,6 +970,10 @@ pub enum Commands {
         name: String,
         #[command(flatten)]
         grants: GrantArgs,
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["grant", "grant_set", "no_grants"], help = "grant one more name; repeat for more")]
+        add: Vec<String>,
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["grant", "grant_set", "no_grants"], help = "take one granted name away; repeat for more")]
+        remove: Vec<String>,
     },
 
     #[command(
@@ -1832,6 +1852,9 @@ pub enum Cmd {
     Cp { from: Loc, to: Loc },
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
     Grants { name: String, sel: GrantSel },
+    /// `grants BOX --add NAME --remove NAME`: the sandbox's granted names with these added and
+    /// taken out (proposal 0016, `R-110`).
+    GrantsEdit { name: String, add: Vec<String>, remove: Vec<String> },
     Renew { name: String, own: OwnArgs },
     Extend { name: String, ms: Option<u64> },
     Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, own: OwnArgs },
@@ -1844,7 +1867,7 @@ pub enum Cmd {
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
     EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool },
-    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool },
+    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, hold: Vec<String> },
     GitPush(GitPush),
     GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
@@ -2042,14 +2065,16 @@ pub fn command() -> Command {
         // the hand-written parser had it. (A setting of the whole tree, every subcommand too.)
         .args_override_self(true);
     next_word_is_the_value(&mut cmd);
-    // `grants` needs one of the three ways (which conflict pairwise already).
-    let selection = ArgGroup::new("selection").required(true).args(["grant", "grant_set", "no_grants"]);
+    // `grants` needs one of the three ways (which conflict pairwise already), or names to add and
+    // take away (which go together, and with none of the three).
+    let selection = ArgGroup::new("selection").required(true).multiple(true).args(["grant", "grant_set", "no_grants", "add", "remove"]);
     // The usage line names the sandbox first, as the command takes it (HS-163): clap would list the
     // group, which is required, before BOX.
     cmd = cmd.mut_subcommand("grants", |c| {
-        c.group(selection).override_usage("hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants>")
+        c.group(selection).override_usage("hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants|--add <NAME>|--remove <NAME>>")
     });
-    cmd = cmd.mut_subcommand("renew", |c| c.mut_arg("own", |a| a.required(true)));
+    // `renew` sends keys alone: it takes the file, and nothing of what a start grants.
+    cmd = cmd.mut_subcommand("renew", |c| c.mut_arg("own", |a| a.required(true)).mut_arg("hold", |a| a.hide(true)));
     // `profile` needs a network: profiles, host names, or both (HS-158). A group, so that the usage
     // and the error name both.
     let network = ArgGroup::new("network").required(true).multiple(true).args(["profiles", "allow"]);
@@ -2210,7 +2235,7 @@ impl Commands {
             Commands::Show { name } => Cmd::Show { name },
             Commands::Status => Cmd::Status,
             Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
-            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file },
+            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, hold } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, hold },
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
@@ -2236,9 +2261,10 @@ impl Commands {
                 Cmd::Cp { from, to }
             }
             Commands::Profile { name, profiles, allow } => Cmd::Profile { name, profiles, allow },
-            Commands::Grants { name, grants } => Cmd::Grants {
+            Commands::Grants { name, add, remove, .. } if !add.is_empty() || !remove.is_empty() => Cmd::GrantsEdit { name, add, remove },
+            Commands::Grants { name, grants, .. } => Cmd::Grants {
                 name,
-                sel: grants.select().expect("clap required one of the three"),
+                sel: grants.select().expect("clap required one of the five"),
             },
             Commands::Renew { name, own } => Cmd::Renew { name, own },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
@@ -2973,13 +2999,13 @@ mod tests {
 
     #[test]
     fn up_parses_and_refuses_json() {
-        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false });
-        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false });
-        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false });
-        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false });
-        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false });
+        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
+        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
+        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
+        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
+        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, hold: vec![] });
         assert!(err("up --keep --no-keep").contains("cannot be used with"), "{}", err("up --keep --no-keep"));
-        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false });
+        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
         // The task's rule is `new`'s, and so is the wait's.
         assert!(err("up --task Review").contains("a label is 1 to 64 of a-z, 0-9 and -"), "{}", err("up --task Review"));
         assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));

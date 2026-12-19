@@ -1736,7 +1736,7 @@ impl Runtime {
             .ok_or_else(|| ApiError::internal("cap_uid missing"))?;
         let prev_grants = live.grants.lock().unwrap().clone();
         let generation = reg
-            .set_with_own(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Keep })
+            .set_with_own(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Change })
             .await
             .map_err(|e| {
                 tracing::error!(id, slot = live.slot.n, error = %e, "capability registration failed");

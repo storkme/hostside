@@ -5131,10 +5131,19 @@ while True:
         first_part["upstreams"]["tool"] = {"kind": "unix", "socket": "notes.sock"}
         first_part["capabilities"]["notes"] = {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/phase15"]}
         first_part["capabilities"]["api"] = {"kind": "http_api", "upstream": "api", "methods": ["GET"], "allow_prefixes": ["/phase15/api"]}
+        # Proposal 0016, stage 2: a part is held; `grants` grants. `api` is held and not granted.
         st, sb, name = create(sock, {"task": "own-proof", "vcpus": 1, "timeout_ms": 600000,
-                                     "persistent": True, "own": first_part})
-        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["api", "echo", "notes"] and sb.get("grants") == ["api", "echo", "notes"], f"HTTP {st}"):
+                                     "persistent": True, "own": first_part, "grants": ["echo", "notes"]})
+        if not check("15.1 create with own: 201, every name held, those in grants granted", st == 201 and name and sb.get("own") == ["api", "echo", "notes"] and sb.get("grants") == ["echo", "notes"], f"HTTP {st}"):
             return
+        st, out, err, last = capcall(name, "api")
+        check("15.1 a held capability not granted is not_granted", ok_command(st, last) and "not_granted" in out)
+        st, out, err, last = guest(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
+        try:
+            listed = sorted(json.loads(out).get("capabilities", {}))
+        except ValueError:
+            listed = None
+        check("15.1 /_grants lists the granted and not the held", ok_command(st, last) and listed is not None and "echo" in listed and "notes" in listed and "api" not in listed, f"listed={listed}")
         st, out, err, last = capcall(name, "notes")
         for _ in range(50):
             if socket_rows:
@@ -5177,6 +5186,9 @@ while True:
         finally:
             os.unlink(socket_path)
             os.rename(socket_path + ".saved", socket_path)
+        # Proposal 0016, R-91: the held `api` is granted on the running sandbox, as a menu name is.
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["api", "echo", "notes"]})
+        check("15.2 a grants change grants the held api", st == 200 and isinstance(ans, dict) and ans.get("grants") == ["api", "echo", "notes"] and ans.get("own") == ["api", "echo", "notes"], f"HTTP {st}")
         st, out, err, last = guest(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
         try:
             page = json.loads(out)
@@ -5215,7 +5227,9 @@ while True:
         check("15.3 fourth call is refused rate_limit", ok_command(st, last) and len(re.findall(r"^STATUS 200$", out, re.MULTILINE)) == 3 and len(re.findall(r"^STATUS 429$", out, re.MULTILINE)) == 1 and re.search(r'"error"\s*:\s*"rate_limit"', out) is not None)
         check("15.3 recorder saw exactly three calls with the first key", len(requests) - burst_requests == 3 and all(saw(row, keys[0]) for row in requests[burst_requests:]))
         st, ans = stop(name)
-        st2, ans2 = resume(name, {"own": part(keys[0])})
+        # The stored client's names granted are echo and notes; this part has echo alone, so
+        # grants are written out (a resume with none would be refused for notes, 15.6 below).
+        st2, ans2 = resume(name, {"own": part(keys[0]), "grants": ["echo"]})
         elapsed = time.monotonic() - burst_finished
         st3, out, err, last, waited, first = call_until_success(name, keys[0])
         first_status, first_out, _, first_last = first
@@ -5227,7 +5241,7 @@ while True:
               f"stop={st} resume={st2} elapsed_since_burst={elapsed:.1f}s first_status={first_status} first_exit={first_last.get('exit_code') if isinstance(first_last, dict) else None} waited={waited}s")
 
         # Each sandbox has a separate own set, even for one client and one upstream name.
-        st, sb2, other = create(sock, {"task": "own-proof-other", "vcpus": 1, "timeout_ms": 600000, "own": part(keys[2], "other")})
+        st, sb2, other = create(sock, {"task": "own-proof-other", "vcpus": 1, "timeout_ms": 600000, "own": part(keys[2], "other"), "grants": ["other"]})
         if check("15.4 second sandbox has other", st == 201 and other and sb2.get("own") == ["other"], f"HTTP {st}"):
             st, out, err, last = capcall(other, "notes")
             check("15 socket backend is private to its sandbox", ok_command(st, last) and "not_granted" in out)
@@ -5241,12 +5255,21 @@ while True:
             check("15.4 first sandbox still uses the first key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
         st, out, err, last = capcall(name, "tool.none")
         check("15.4 a name neither the part nor the grants have is refused", ok_command(st, last) and "not_granted" in out)
+        # Proposal 0016, R-91: a grants change ungrants the client's as the menu's, and grants it again.
         st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": []})
+        st2, out, err, last = capcall(name, "echo")
+        check("15.5 an empty grants change ungrants echo, still held", st == 200 and isinstance(ans, dict) and ans.get("grants", []) == [] and ans.get("own") == ["echo"] and ok_command(st2, last) and "not_granted" in out, f"HTTP {st} grants={isinstance(ans, dict) and ans.get('grants')}")
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["echo"]})
         st2, out, err, last, waited, _ = call_until_success(name, keys[0])
-        check("15.5 empty grants change leaves echo working", st == 200 and ok_command(st2, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
+        check("15.5 a grants change naming echo grants it again", st == 200 and ok_command(st2, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
         st, ans = stop(name)
         check("15.6 stop first session", st == 200, f"HTTP {st}")
+        st, ans = object_at(name)
+        check("15.6 a stopped sandbox keeps its client's names (R-111)", st == 200 and isinstance(ans, dict) and ans.get("own") == ["echo"] and ans.get("grants") == ["echo"], f"HTTP {st}")
         st, ans = resume(name, {})
+        e = answer_error(ans)
+        check("15.6 a resume without echo of a sandbox granted it is refused, naming it", st == 403 and e.get("code") == "broker_refused" and "granted echo from its client" in e.get("message", ""), f"HTTP {st} code={e.get('code')}")
+        st, ans = resume(name, {"grants": []})
         check("15.6 resume without own has no own names", st == 200 and isinstance(ans, dict) and "own" not in ans, f"HTTP {st}")
         st, out, err, last = guest(name, "echo cap_url=${HOSTSIDE_CAP_URL-unset}; echo cap_sock=${HOSTSIDE_CAP_SOCK-unset}; "
                                     "echo listen=$(awk 'NR>1 && $4==\"0A\" && index($2, \":4963\") {print $2}' /proc/net/tcp | tr '\\n' ' ')")
@@ -5254,8 +5277,8 @@ while True:
         check("15.6 resumed guest has no capability socket or relay", ok_command(st, last) and got.get("cap_url") == "unset" and got.get("cap_sock") == "unset" and got.get("listen", "") == "")
         st, ans = stop(name)
         check("15.6 stop session without own", st == 200, f"HTTP {st}")
-        st, ans = resume(name, {"own": part(keys[1])})
-        check("15.6 resume with second key restores echo", st == 200 and isinstance(ans, dict) and ans.get("own") == ["echo"], f"HTTP {st}")
+        st, ans = resume(name, {"own": part(keys[1]), "grants": ["echo"]})
+        check("15.6 resume with second key restores echo", st == 200 and isinstance(ans, dict) and ans.get("own") == ["echo"] and ans.get("grants") == ["echo"], f"HTTP {st}")
         before_second = len(requests)
         st, out, err, last, waited, _ = call_until_success(name, keys[1])
         check("15.6 new session forwards the second key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[1]) and keys[1] not in out)
@@ -5325,6 +5348,8 @@ while True:
         check("15.8 revoked object has no own", st == 200 and isinstance(ans, dict) and "own" not in ans)
         st, ans = stop(name)
         check("15.8 stop revoked sandbox", st == 200, f"HTTP {st}")
+        st, ans = object_at(name)
+        check("15.8 the stopped revoked object has no own still", st == 200 and isinstance(ans, dict) and "own" not in ans)
         st, ans = resume(name, {"own": part(keys[1])})
         e = answer_error(ans)
         check("15.8 revoked sandbox cannot resume with own", st == 403 and e.get("code") == "broker_widen" and "revoked by an operator" in e.get("message", ""), f"HTTP {st} code={e.get('code')}")
@@ -5427,10 +5452,10 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
     def ok(status, last):
         return status == 200 and isinstance(last, dict) and last.get("exit_code") == 0
     try:
-        st, answer, name = create({"task": "own-git-proof", "vcpus": 1, "timeout_ms": 900000, "own": part})
+        st, answer, name = create({"task": "own-git-proof", "vcpus": 1, "timeout_ms": 900000, "own": part, "grants": ["repo.fetch", "repo.push"]})
         if not check("15b own App sandbox created", st == 201 and answer.get("own") == ["repo.fetch", "repo.push"]):
             return
-        st, answer2, other = create({"task": "own-git-other", "vcpus": 1, "timeout_ms": 900000, "own": {"upstreams": {"other": {"kind": "http", "base": mock.url}}, "capabilities": {"other": {"kind": "http_route", "upstream": "other", "methods": ["GET"], "path_template": "/other"}}, "keys": {}}})
+        st, answer2, other = create({"task": "own-git-other", "vcpus": 1, "timeout_ms": 900000, "own": {"upstreams": {"other": {"kind": "http", "base": mock.url}}, "capabilities": {"other": {"kind": "http_route", "upstream": "other", "methods": ["GET"], "path_template": "/other"}}, "keys": {}}, "grants": ["other"]})
         if not check("15b second sandbox created", st == 201 and bool(other)):
             return
         st, out, err, last = g(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')

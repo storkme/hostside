@@ -541,7 +541,7 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     o = profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()));
     // Shown to a client with grants on its menu, and to any whose sandbox is granted a name,
     // its own capabilities among them.
-    let granted = granted_names(r, status == "running");
+    let granted = r.grant_names();
     if show_grants || !granted.is_empty() {
         o["grants"] = json!(granted);
     }
@@ -551,14 +551,13 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     if r.protected {
         o["protected"] = json!(true);
     }
-    // The client's own capabilities the running session has (proposal 0013, stage 2): their
-    // names, sorted, while it runs and only when it has some (as `held` and `protected` are
-    // left out when they say nothing).
-    if status == "running" {
-        let own = r.own_names();
-        if !own.is_empty() {
-            o["own"] = json!(own);
-        }
+    // The client's own capabilities the sandbox holds (proposal 0013, stage 2): their names,
+    // sorted, running or stopped (proposal 0016, `R-104`), and only when it has some (as `held`
+    // and `protected` are left out when they say nothing). A name of `grants` is the client's
+    // exactly when this has it.
+    let own = r.own_names();
+    if !own.is_empty() {
+        o["own"] = json!(own);
     }
     // The environment it was made from, and its build then (HS-88).
     if let Some(env) = &r.environment {
@@ -577,19 +576,24 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     o
 }
 
-/// What a sandbox is granted, by name, sorted (proposal 0016, `R-104`): its grants of the host's
-/// menu, and, while it runs, the client's own capabilities its session holds, every one of which
-/// is granted with the sandbox. A name's supplier follows from whether the object's `own` has it.
-pub(crate) fn granted_names(r: &Row, running: bool) -> Vec<String> {
-    let own = if running { r.own_names() } else { Vec::new() };
-    with_own(&r.grant_names(), &own)
+/// Names granted, sorted: grants of the host's menu and the client's own capabilities granted
+/// (proposal 0016, `R-90`). What a row stores as its `grants`, and every list of granted names on
+/// a sandbox object and an audit row; the `own` beside it says which are the client's (`R-104`).
+pub(crate) fn with_own(menu: &[String], own_granted: &[String]) -> Vec<String> {
+    menu.iter().chain(own_granted).cloned().collect::<std::collections::BTreeSet<String>>().into_iter().collect()
 }
 
-/// Names granted, sorted: grants of the host's menu and the client's own capabilities, every
-/// one of which is granted with its sandbox in this stage. Every list of granted names, on a
-/// sandbox object and on an audit row, is this; the `own` beside it says which are the client's.
-pub(crate) fn with_own(menu: &[String], own: &[String]) -> Vec<String> {
-    menu.iter().chain(own).cloned().collect::<std::collections::BTreeSet<String>>().into_iter().collect()
+/// The `grants` a runner is sent: each of the menu's with its scope and limits, and each of the
+/// client's granted with the value `{}`, which the gateway takes for a capability of the slot's
+/// own part and judges against nothing of the menu (proposal 0016, `R-90`).
+pub(crate) fn runner_grants(a: &crate::config::ClientCfg, menu: &[String], own_granted: &[String], scopes: &narrow::Scopes, limits: &sandbox_limits::Limits) -> Value {
+    let mut v = a.resolve_grants_json_with(menu, scopes, limits);
+    if let Some(o) = v.as_object_mut() {
+        for name in own_granted {
+            o.insert(name.clone(), json!({}));
+        }
+    }
+    v
 }
 
 /// A running guest's `pong`, in 2 s or not at all.
@@ -945,6 +949,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     // alone first, then the client's environments lock shared, held until the runner answers
     // the copy, then the environment read, its runner, its defaults merged by group.
     let mut from_env: Option<(crate::db::Env, tokio::sync::OwnedRwLockReadGuard<()>)> = None;
+    // Whether the create itself selects its grants, before an environment's defaults are merged.
+    let grants_stated = m.contains_key("grants") || m.contains_key("grant_set");
     if let Some(Value::Object(source)) = m.get("source") {
         if source.contains_key("environment") {
             let env_name = match source.get("environment").and_then(Value::as_str) {
@@ -969,6 +975,14 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let disk_stated = m.contains_key("disk_mb") || m.contains_key("disk_mib");
     // In this sandbox a name its own part has is the client's capability (proposal 0016, `R-88`).
     let own_names = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
+    // An environment's `grants` default is a list of the menu's, as a grant set is (proposal 0016,
+    // `R-90`): one a create takes without stating its own never selects a client's capability.
+    if !grants_stated {
+        if let Some(Value::Array(defaults)) = m.get("grants") {
+            let names: Vec<String> = defaults.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            rules::own_in_grant_set(&names, &own_names)?;
+        }
+    }
     let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m, &own_names)?;
     // A trusted client with no `widen`: a change `tighten-only` would have refused.
     let mut widened = false;
@@ -1037,12 +1051,12 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                 widened |= profiles::judge_switch(a, &profiles::now(&app.cfg, &ctx.client, &src.profile, src.allow.as_deref()), &plan.profiles, &plan.names, &plan.profile, src.revoked)?;
                 widened |= rules::judge_grant_switch(
                     a,
-                    &src.grant_names(),
+                    &src.menu_grants(),
                     &plan.grants,
                     plan.grant_set.as_deref(),
                     src.revoked,
                     // A copy takes the scopes this create gives it, not the source's.
-                    narrow::widens(a, &src.grant_names(), &src.grant_scopes()?, &plan.grants, &plan.scopes),
+                    narrow::widens(a, &src.menu_grants(), &src.grant_scopes()?, &plan.grants, &plan.scopes),
                 )?
                 .1;
                 // H-63: a sandbox an operator revoked gains nothing new, and a copy of it is
@@ -1143,7 +1157,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             }
             p
         }),
-        grants: cap_enabled.then(|| a.resolve_grants_json_with(&plan.grants, &plan.scopes, &plan.limits)),
+        grants: cap_enabled.then(|| runner_grants(a, &plan.grants, &plan.own_granted, &plan.scopes, &plan.limits)),
         // HS-111: the client's setting, to a runner whose health said it keeps records.
         audit_connections: app.audits_connections(&ctx.client, &runner.name),
         own: own_part.cloned(),
@@ -1217,8 +1231,13 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                     guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id],
         )?;
         // The session's own capability names (proposal 0013, stage 2) are kept once the boot that
-        // carried them succeeded, and never before: the names alone, sorted.
-        db.set_own(id, &own_part.map(|own| rules::own_names(own.get())).unwrap_or_default())?;
+        // carried them succeeded, and never before: the names alone, sorted. The ones granted join
+        // the row's grants then too (proposal 0016, `R-111`), so a row the runner refused stores
+        // the menu's alone, and a stored granted name is the client's exactly when `own` has it.
+        db.set_own(id, &own_names)?;
+        if !plan.own_granted.is_empty() {
+            db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits)?;
+        }
     }
     app.observe_create(&ctx.client, asked.elapsed().as_secs_f64());
     let row = app.row(id)?;
@@ -1357,8 +1376,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         // The client's own capabilities the sandbox was made with: their names, sorted, and
         // nothing else of the part (H-56). At most eight, of at most 68 bytes each, by the
         // field's own check: no cap of its own.
-        let own = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
-        let granted = with_own(&plan.grants, &own);
+        let own = &own_names;
+        let granted = with_own(&plan.grants, &plan.own_granted);
         if a.has_caps() || !granted.is_empty() {
             o.insert("grants".into(), json!(granted));
         }
@@ -1452,6 +1471,11 @@ async fn sandbox_op(
         meta.sandbox = Some(row.name.clone());
         app.touch(row.id);
         let (_held, row) = locked(ctx, &row).await?;
+        // A revoked sandbox takes no fresh keys of its client's: a revoke takes them back, and
+        // where its call failed, the guest is to stop.
+        if row.revoked {
+            return Err(BrokerError::refused("this sandbox was revoked by an operator: its client's keys are not renewed"));
+        }
         let not_running = || BrokerError::new(StatusCode::CONFLICT, "broker_not_running", format!("{} is not running; a resume carries own capabilities", row.name));
         session(&row).map_err(|_| not_running())?;
         if row.runner.is_none() {
@@ -1810,14 +1834,18 @@ async fn sandbox_op(
                     "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}",
                 ));
             };
-            let cur = row.grant_names();
+            // The menu's are judged as ever; the client's it names are granted, the rest of the
+            // part held (proposal 0016, `R-91`).
+            let req_own = rules::own_granted(&m, &own);
+            rules::own_regrant_after_revoke(row.revoked, &req_own, &row.own_granted())?;
+            let cur = row.menu_grants();
             let cur_scopes = row.grant_scopes()?;
             let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m, &own)?, &cur_scopes)?;
             let cur_limits = row.grant_limits()?;
             let limits = sandbox_limits::effective(a, &cur, &req, sandbox_limits::parse(&m, &own)?, &cur_limits)?;
             let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
             let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
-            if !row.cap_enabled && !next.is_empty() {
+            if !row.cap_enabled && !(next.is_empty() && req_own.is_empty()) {
                 return Err(BrokerError::new(
                     StatusCode::CONFLICT,
                     "broker_conflict",
@@ -1831,7 +1859,7 @@ async fn sandbox_op(
                         "runner",
                         app.runner_of(&row)?.grants(
                             row.vm_id.as_deref().unwrap_or(""),
-                            &a.resolve_grants_json_with(&next, &scopes, &limits),
+                            &runner_grants(a, &next, &req_own, &scopes, &limits),
                         ),
                     )
                     .await;
@@ -1866,11 +1894,12 @@ async fn sandbox_op(
                     return Err(app.runner_err(&row, e, "a grants change"));
                 }
             }
-            app.db().set_grants_scoped(row.id, &next, &scopes, &limits)?;
+            let to = with_own(&next, &req_own);
+            app.db().set_grants_scoped(row.id, &to, &scopes, &limits)?;
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
                 app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), "added egress grant");
             }
-            let mut details = json!({"from": with_own(&cur, &own), "to": with_own(&next, &own)});
+            let mut details = json!({"from": row.grant_names(), "to": to});
             // The names the session holds from its client at this change (proposal 0016,
             // `R-104`): a name's supplier follows from whether `own` has it.
             if !own.is_empty() {
@@ -1944,7 +1973,9 @@ async fn sandbox_op(
                 if a.uploads_taint && app.db().taint(row.id)? {
                     info!(client = %ctx.client, sandbox = %row.name, "tainted: an upload from its client");
                     let off_deny = app.off_deny_all(&ctx.client, &row.profile, row.allow.as_deref());
-                    if off_deny || a.has_egress_grant(&row.grant_names()) {
+                    // The menu's grants alone: a granted name of the client's is no menu grant, egress or not
+                    // (proposal 0016, `R-88`).
+                    if off_deny || a.has_egress_grant(&row.menu_grants()) {
                         let how = if off_deny {
                             "an upload while off deny-all"
                         } else {
@@ -3086,7 +3117,8 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     }
     // Both names of the size: one field, so one of them.
     let disk = rules::either(&m, "disk_mb", "disk_mib")?;
-    let cur_grants = row.grant_names();
+    // The stored grants of the host's menu: what a resume's own are judged against.
+    let cur_grants = row.menu_grants();
     let mut widened = false;
     // The names of the session's own part: the part this resume boots with, or, for a resume of
     // a running sandbox (which boots nothing), the part its session has. In this sandbox each is
@@ -3098,6 +3130,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     };
     let named_grants = rules::parse_grant_selection(a, &m, &session_own)?;
     let grants_named = named_grants.is_some();
+    // The client's capabilities granted after this resume (proposal 0016, `R-111`): the ones a
+    // `grants` written out names; with none written out, the stored ones, each only where the
+    // session's part has it. A grant set selects none of them (`R-90`).
+    let mut own_active = rules::own_granted(&m, &session_own);
     let active_grants = match named_grants {
         Some((req_grants, _)) => {
             let (names, w) = rules::judge_grant_narrow(a, &cur_grants, &req_grants, row.revoked)?;
@@ -3106,12 +3142,24 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         }
         None => {
             let stored: Vec<String> = cur_grants.iter().filter(|g| a.grants.contains_key(*g)).cloned().collect();
-            // The stored grants are a list of the menu's: one the part has a name of is refused,
-            // as a grant set's would be; a resume that means the client's writes grants out.
-            rules::own_in_grant_set(&stored, &session_own)?;
+            // The stored grants of the menu's: one the part has a name of is refused, as a grant
+            // set's would be (it was the host's); a resume that means the client's writes grants out.
+            rules::own_in_stored(&stored, &session_own)?;
+            // The stored client's that were granted: granted again where the part has them, and
+            // refused, by name, where it does not. One only held is not granted (the part replaces
+            // the held names whole).
+            for name in row.own_granted() {
+                if !session_own.contains(&name) {
+                    return Err(rules::own_not_sent(&name));
+                }
+                own_active.push(name);
+            }
             stored
         }
     };
+    // A revoked sandbox (running: a revoke whose stop failed) is given none of its client's it
+    // was not granted already.
+    rules::own_regrant_after_revoke(row.revoked, &own_active, &row.own_granted())?;
     // The stored scopes stay unless a narrow takes keys of them further in; it may not
     // take a key past what is stored.
     let cur_scopes = row.grant_scopes()?;
@@ -3225,10 +3273,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             .timed("runner", runner.names(&vm_id, &names, any_name))
             .await
             .map_err(|e| app.runner_err(&row, e, "a resume"))?;
-        if row.cap_enabled && (active_grants != row.grant_names() || scopes != cur_scopes || limits != cur_limits) {
+        if row.cap_enabled && (with_own(&active_grants, &own_active) != row.grant_names() || scopes != cur_scopes || limits != cur_limits) {
             let res = meta
                 .timings
-                .timed("runner", runner.grants(&vm_id, &a.resolve_grants_json_with(&active_grants, &scopes, &limits)))
+                .timed("runner", runner.grants(&vm_id, &runner_grants(a, &active_grants, &own_active, &scopes, &limits)))
                 .await;
             match res {
                 Ok(g) => g,
@@ -3285,7 +3333,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                 }
                 p
             }),
-            grants: cap_enabled.then(|| a.resolve_grants_json_with(&active_grants, &scopes, &limits)),
+            grants: cap_enabled.then(|| runner_grants(a, &active_grants, &own_active, &scopes, &limits)),
             // The field goes only to a runner whose health said it keeps records.
             audit_connections: audit_asked && app.runner_audit(&runner.name),
             // A resume that boots takes the client's own; the runner client writes the body
@@ -3333,10 +3381,10 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
              timeout_ms = COALESCE(?12, timeout_ms) WHERE id = ?9",
             params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked, new_timeout.map(|t| t as i64)],
         )?;
-        db.set_grants_scoped(row.id, &active_grants, &scopes, &limits)?;
+        db.set_grants_scoped(row.id, &with_own(&active_grants, &own_active), &scopes, &limits)?;
         // A resume that booted keeps the own capability names it gave the session, or none when it
-        // gave none (nothing is restored: proposal 0013); a resume of a running sandbox booted
-        // nothing, and the session's names stand as they are.
+        // gave none: the part replaces the stored names whole (proposal 0016, `R-111`); a resume
+        // of a running sandbox booted nothing, and the session's names stand as they are.
         if !already_running {
             db.set_own(row.id, &own_caps)?;
         }
@@ -3362,7 +3410,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     // What the sandbox holds from its client after this resume: the part it booted with, or,
     // for a running sandbox, its session's (proposal 0016, `R-104`).
     let held = if already_running { session_own.clone() } else { own_caps.clone() };
-    let granted = with_own(&active_grants, &held);
+    let granted = with_own(&active_grants, &own_active);
     if cap_enabled || !granted.is_empty() || grants_named {
         details["grants"] = json!(granted);
     }

@@ -1362,15 +1362,19 @@ impl App {
             let held = db.env_held(row.id);
             let ran = db
                 .conn
-                .execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL, own = NULL WHERE id = ?1 AND status = 'running'", params![row.id])
+                .execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL WHERE id = ?1 AND status = 'running'", params![row.id])
                 .unwrap_or(0);
             let marked = if ran == 1 {
                 1
             } else {
                 db.conn
-                    .execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL, own = NULL WHERE id = ?1 AND {}", db::LIVE), params![row.id])
+                    .execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL WHERE id = ?1 AND {}", db::LIVE), params![row.id])
                     .unwrap_or(0)
             };
+            if ran + marked > 0 {
+                // A revoked sandbox keeps nothing of its client's once its guest is gone (`R-111`).
+                let _ = db.forget_own_if_revoked(row.id);
+            }
             let _ = db.wipe_wal_if(held && ran + marked > 0);
             (ran, marked)
         };

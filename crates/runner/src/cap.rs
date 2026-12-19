@@ -550,9 +550,13 @@ impl OwnPart {
 /// part*).
 #[derive(Clone)]
 pub enum OwnArg {
-    /// A change of grants: the line carries no `own` key, and the gateway keeps the slot's
-    /// part; the runner keeps its copy of it too, for the sets of a reconnect.
+    /// Grants registered or changed: the line carries no `own` key, and the gateway keeps the
+    /// slot's part; the runner keeps its copy of it too, for the sets of a reconnect.
     Keep,
+    /// A change of grants of a running guest (`PUT /v1/vms/{id}/grants`): as `Keep`, and
+    /// refused when the runner holds no registration for the slot, since the gateway may then
+    /// hold no part for it either (proposal 0016, `R-88`).
+    Change,
     /// A create or a start: the line carries the part, or no `own` key; from then the slot
     /// holds it (or none: nothing is restored from the session before).
     Replace(Option<OwnPart>),
@@ -567,6 +571,7 @@ impl std::fmt::Debug for OwnArg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OwnArg::Keep => f.write_str("Keep"),
+            OwnArg::Change => f.write_str("Change"),
             OwnArg::Replace(own) => f.debug_tuple("Replace").field(own).finish(),
             OwnArg::Keys(keys) => f.debug_tuple("Keys").field(keys).finish(),
             OwnArg::Revoke => f.write_str("Revoke"),
@@ -1230,12 +1235,25 @@ async fn handle_set(
     }
     // A revoke drops the part from the runner's memory before anything else in this call: a
     // reconnect below (the claim and the sets of one), the retry after a dropped write, and the
-    // reconnect loop from now on all find the slot without it (`H-63`).
+    // reconnect loop from now on all find the slot without it (`H-63`). Its grants go with it
+    // (a revoke's grants are empty): a slot set again without its part must not carry a
+    // client's name granted `{}`, which the gateway would judge as the menu's capability of
+    // that name (proposal 0016, `R-88`).
     if matches!(own, OwnArg::Revoke) {
         if let Some(entry) = active.get_mut(&slot) {
             entry.own = None;
+            entry.grants = serde_json::json!({});
         }
     }
+    // A running guest's change of grants sends no part, and the gateway keeps the one it holds. With no
+    // registration here (one dropped half-way by an earlier change, whose guest the broker's
+    // stop then failed to end), the gateway may hold none, and a client's name granted `{}`
+    // would reach a slot without its part: the change is refused, and its caller fails closed.
+    let own = match own {
+        OwnArg::Change if !active.contains_key(&slot) => return Err(SetError::Other("the guest has no capability registration".into())),
+        OwnArg::Change => OwnArg::Keep,
+        other => other,
+    };
     if conn.is_none() {
         match connect_and_claim(register_sock, service_uid, instance, active).await {
             Ok(c) => *conn = Some(c),
@@ -1256,7 +1274,7 @@ async fn handle_set(
     // a create or a start holds what it was given and sends it; a revoke holds none and
     // sends `null`.
     let (held, line_own) = match own {
-        OwnArg::Keep => (active.get(&slot).and_then(|e| e.own.clone()), LineOwn::Omit),
+        OwnArg::Keep | OwnArg::Change => (active.get(&slot).and_then(|e| e.own.clone()), LineOwn::Omit),
         OwnArg::Replace(part) => (part, LineOwn::Slot),
         OwnArg::Keys(keys) => {
             let mut part = active.get(&slot).and_then(|e| e.own.clone())
@@ -1288,6 +1306,11 @@ async fn handle_set(
             let mut fresh = connect_and_claim(register_sock, service_uid, instance, active)
                 .await
                 .map_err(|e| SetError::Other(format!("register.sock write: {first_err}; reconnect: {e}")))?;
+            // The slot left `active` before the claim, so the gateway on the new connection may
+            // hold nothing for it: a change of grants (no `own` on its line) goes again with the
+            // slot's part, or a client's name granted `{}` would reach a slot without the part
+            // and be judged as the menu's capability of that name (proposal 0016, `R-88`).
+            let msg = if matches!(line_own, LineOwn::Omit) { entry.line(LineOwn::Slot) } else { msg };
             let r = fresh
                 .roundtrip(&msg)
                 .await
@@ -2054,6 +2077,8 @@ mod tests {
         over_limit: usize,
         /// The longest line taken.
         longest: usize,
+        /// Every `set` line taken, in the order they came.
+        sets: Vec<serde_json::Value>,
     }
 
     /// A slot as the stand-in holds it: as the gateway's record.
@@ -2131,6 +2156,7 @@ mod tests {
                         return Some(serde_json::json!({ "ok": false, "error": e }));
                     }
                 }
+                s.sets.push(v.clone());
                 s.slots.insert(slot, Entry { generation: v["generation"].as_u64().unwrap(), owner: conn, instance: s.active_instance, line: v.clone() });
                 Some(serde_json::json!({ "ok": true }))
             }
@@ -3177,6 +3203,81 @@ mod tests {
         }
     }
 
+    /// A change of grants that finds the gateway restarted (its connection gone, its slots with
+    /// it) goes again on the new connection with the slot's part, so a client's name granted
+    /// `{}` never reaches a slot without the part.
+    #[tokio::test]
+    async fn a_grants_change_retried_after_a_gateway_restart_carries_the_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        let part = own_part_for_test("original");
+        let grants = serde_json::json!({"git.push": {}});
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), grants.clone(), OwnArg::Replace(Some(part.clone()))).await.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        let (stop, task) = standin(&sock, &st);
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), grants, OwnArg::Change).await.unwrap();
+        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), part.0, "the part went with the grants");
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    /// A revoke that finds the gateway restarted sets the slot again in the reconnect's claim
+    /// without its part, and so without its grants: no line ever carries a client's name
+    /// granted `{}` to a slot without the part (proposal 0016, `R-88`).
+    #[tokio::test]
+    async fn a_revoke_after_a_gateway_restart_sets_no_grant_without_the_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        let part = own_part_for_test("original");
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({"git.push": {}}), OwnArg::Replace(Some(part))).await.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        st.lock().unwrap().slots.clear();
+        st.lock().unwrap().sets.clear();
+        let (stop, task) = standin(&sock, &st);
+        // The runner has seen the connection go (the reconnect loop's state): the revoke connects.
+        conn = None;
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Revoke).await.unwrap();
+        let sets = st.lock().unwrap().sets.clone();
+        assert!(!sets.is_empty());
+        for line in &sets {
+            assert!(line.get("own").is_none_or(|o| o.is_null()), "{line}");
+            assert_eq!(line["grants"], serde_json::json!({}), "a slot set without its part has no grants: {line}");
+        }
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    /// A change of grants for a slot the runner holds no registration for (dropped half-way by
+    /// an earlier change) is refused, and sends nothing: the gateway may hold no part for it.
+    #[tokio::test]
+    async fn a_grants_change_without_a_registration_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        let r = handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({"git.push": {}}), OwnArg::Change).await;
+        assert!(matches!(&r, Err(SetError::Other(m)) if m == "the guest has no capability registration"), "{r:?}");
+        assert!(st.lock().unwrap().sets.is_empty() && st.lock().unwrap().claims.is_empty(), "nothing was sent");
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn renew_merges_keys_and_refuses_a_slot_without_a_part() {
         let dir = tempfile::tempdir().unwrap();
@@ -3241,7 +3342,7 @@ mod tests {
         // never doubled, and a grants change carries no own key of its own.
         reg.set_with_own(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Replace(Some(old.clone()))).await.unwrap();
         reg.set_with_own(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Keys(keys.clone())).await.unwrap();
-        reg.set_with_own(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Keep).await.unwrap();
+        reg.set_with_own(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Change).await.unwrap();
         assert_eq!(own_of(&st.lock().unwrap(), 0), None, "a grants change carries no own key");
         reg.set_with_own(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Keys(keys.clone())).await.unwrap();
         let sent = own_of(&st.lock().unwrap(), 0).unwrap();
@@ -3255,7 +3356,7 @@ mod tests {
         // refused.
         for i in 0..9 {
             reg.set_with_own(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Replace(Some(old.clone()))).await.unwrap();
-            let mut order = vec![OwnArg::Keys(keys.clone()), OwnArg::Keep, OwnArg::Revoke];
+            let mut order = vec![OwnArg::Keys(keys.clone()), OwnArg::Change, OwnArg::Revoke];
             order.rotate_left(i % 3);
             if i >= 3 {
                 order.swap(0, 1);

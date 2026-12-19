@@ -158,7 +158,7 @@ fn controlled(r: &Row) -> Value {
         "name": r.name,
         "client": r.client,
         "status": r.status,
-        "grants": crate::api::granted_names(r, r.status == "running"),
+        "grants": r.grant_names(),
         "persistent": r.persistent,
         "tainted": r.tainted,
         "revoked": r.revoked,
@@ -174,13 +174,12 @@ fn controlled(r: &Row) -> Value {
         "last_used": rfc3339(r.last_used),
         "net_since": r.net_since.map(rfc3339),
     });
-    // The client's own capabilities the running session has (proposal 0013): their names, sorted,
-    // as the sandbox object on `/v1` and the audit's lines have them; no key when it has none.
-    if r.status == "running" {
-        let own = r.own_names();
-        if !own.is_empty() {
-            o["own"] = json!(own);
-        }
+    // The client's own capabilities the sandbox holds (proposal 0013), running or stopped
+    // (proposal 0016, `R-104`): their names, sorted, as the sandbox object on `/v1` and the
+    // audit's lines have them; no key when it has none.
+    let own = r.own_names();
+    if !own.is_empty() {
+        o["own"] = json!(own);
     }
     // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
     profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()))
@@ -290,6 +289,9 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 row.name
             )));
         }
+        // Stopped, the guest holds nothing; a stop keeps a row's own names (proposal 0016,
+        // `R-111`), and a revoke's are gone with it.
+        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
         let body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
                           "persistent": row.persistent});
         app.notice(&row.client, body);
@@ -324,12 +326,12 @@ fn with_own_removed(mut answer: Value, removed: &[String]) -> Response {
     Json(deny_all_keys(answer)).into_response()
 }
 
-/// A revoke's audit of the grants: what was granted before (the stored grants and the client's
-/// own capabilities, proposal 0016, `R-104`), `[]` after, `by: "control"`, and the names of the
-/// own capabilities taken with them (`own_revoked`, sorted) when there were any. It has no
-/// `own`: a grants row's `own` is the names held after the change, and after a revoke none is.
+/// A revoke's audit of the grants: what was granted before (the stored grants, the menu's and the
+/// client's, proposal 0016, `R-104`), `[]` after, `by: "control"`, and the names of the own
+/// capabilities taken with them (`own_revoked`, sorted) when there were any. It has no `own`: a
+/// grants row's `own` is the names held after the change, and after a revoke none is.
 fn revoked_grants(prev_grants: &[String], prev_own: &[String]) -> Value {
-    let mut d = json!({"from": crate::api::with_own(prev_grants, prev_own), "to": [], "by": "control"});
+    let mut d = json!({"from": prev_grants, "to": [], "by": "control"});
     if !prev_own.is_empty() {
         d["own_revoked"] = json!(prev_own);
     }
@@ -343,9 +345,13 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     let prev = row.profile.clone();
     let prev_allow = row.allow.clone();
     let prev_grants = row.grant_names();
-    let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !row.revoked;
+    // A stopped sandbox keeps the names its client sent (proposal 0016, `R-111`); a revoke clears
+    // them with its grants, and its row names them as a running one's does.
+    let prev_own = row.own_names();
+    let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
     if changed {
         set_revoked(app, row)?;
+        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
         if prev != "deny-all" || prev_allow.is_some() {
             app.audit(
                 &row.client,
@@ -355,22 +361,19 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 revoked_to_deny_all(&prev, prev_allow.as_deref()),
             );
         }
-        if !prev_grants.is_empty() {
-            app.audit(
-                &row.client,
-                Some(&row.name),
-                kind::GRANTS,
-                None,
-                json!({"from": prev_grants, "to": [], "by": "control"}),
-            );
+        if !prev_grants.is_empty() || !prev_own.is_empty() {
+            app.audit(&row.client, Some(&row.name), kind::GRANTS, None, revoked_grants(&prev_grants, &prev_own));
         }
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
     }
-    Ok(Json(deny_all_keys(json!({
-        "sandbox": row.name, "client": row.client, "status": row.status,
-        "grants": [], "changed": changed, "stopped": false,
-    })))
-    .into_response())
+    // The names it cleared from the row, as a running sandbox's revoke names what it took.
+    Ok(with_own_removed(
+        json!({
+            "sandbox": row.name, "client": row.client, "status": row.status,
+            "grants": [], "changed": changed, "stopped": false,
+        }),
+        &prev_own,
+    ))
 }
 
 /// A revoke's answer and notice name `deny-all`, the list the sandbox is on after it, by the

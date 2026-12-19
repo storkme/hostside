@@ -4466,7 +4466,9 @@ async fn a_revoke_takes_the_own_part_first_and_sends_null_with_empty_grants() {
     {
         let s = st.lock().unwrap();
         assert!(s.slots[&1].get("own").is_none(), "the refused revoke leaves no part in the registry's memory: {:?}", s.slots[&1]);
-        assert_eq!(s.slots[&1]["grants"], serde_json::json!({"git.push":{}}), "the refusal changed nothing else");
+        // Nor its grants: a slot set again without its part carries no grant, so no client's
+        // name granted `{}` is judged as the menu's of that name (proposal 0016, `R-88`).
+        assert_eq!(s.slots[&1]["grants"], serde_json::json!({}), "the revoke's empty grants");
     }
 
     // 5. A line dropped mid-set: the connection ends, the registry reconnects and sets every slot

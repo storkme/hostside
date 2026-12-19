@@ -251,7 +251,7 @@ async fn pass(app: &Arc<App>, now: i64) {
         )
         .unwrap_or(false);
     let stale = match app.db().conn.execute(
-        "UPDATE sandboxes SET status = 'failed', env = NULL, own = NULL WHERE status = 'starting' AND created <= ?1",
+        "UPDATE sandboxes SET status = 'failed', env = NULL WHERE status = 'starting' AND created <= ?1",
         params![now - app.cfg.sweep.starting_stale_secs],
     ) {
         Ok(n) => n,
@@ -386,9 +386,11 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             let held = app.db().env_held(row.id);
             exec(
                 app,
-                "UPDATE sandboxes SET status = 'gone', env = NULL, network = CASE status WHEN 'running' THEN NULL ELSE network END, own = NULL WHERE id = ?1",
+                "UPDATE sandboxes SET status = 'gone', env = NULL, network = CASE status WHEN 'running' THEN NULL ELSE network END WHERE id = ?1",
                 params![row.id],
             );
+            // A revoked sandbox keeps nothing of its client's once its guest is gone (`R-111`).
+            let _ = app.db().forget_own_if_revoked(row.id);
             let _ = app.db().wipe_wal_if(held);
             if now.status == "running" {
                 app.count_end(end::GONE, None, Some(&now.name), None);
@@ -1200,7 +1202,7 @@ fn notices(app: &App, now: i64) {
                 rs.iter()
                     .filter(|r| {
                         app.off_deny_all(client, &r.profile, r.allow.as_deref())
-                            || app.has_egress_grant(client, &r.grant_names())
+                            || app.has_egress_grant(client, &r.menu_grants())
                     })
                     .count()
             })

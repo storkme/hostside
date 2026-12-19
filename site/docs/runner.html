@@ -1425,7 +1425,10 @@ session's registration goes, and answer their refusal without quoting them.</em>
 <code>"own": {…}</code>, an object, beside <code>grants</code>, with <code>"cap_enabled": true</code> (and
 so with <code>principal</code>; <code>own</code> without <code>cap_enabled</code> is <code>bad_request</code>, <code>own requires cap_enabled</code>). <code>PUT /v1/vms/{id}/grants</code> takes
 <code>"revoke": true</code>, with empty grants: the sandbox's own capabilities go with
-its grants. The runner does not read the part: it carries the same JSON
+its grants. <code>grants</code>, on all three, may name a capability of the part with
+the value <code>{}</code>: that grants it (proposal 0016, <code>R-90</code>; one not named is held
+and not granted), and the gateway judges the value, as it judges every
+grant. The runner does not read the part: it carries the same JSON
 value on the line (read and written again, so spacing and the order of
 keys may differ from the request's bytes; nothing in it is interpreted),
 and the gateway's rules are the only judge of its content. The broker's pass-through of a client's part, and its checks,
@@ -1445,9 +1448,16 @@ a start is the call's: <code>"own"</code> as the call gave it, or no key when it
 none. A start sends what this session holds; nothing is restored from the
 session before (a part was that session's, as its grants were). A change of
 grants (<code>PUT …/grants</code> without <code>revoke</code>) sends no <code>own</code> key: the gateway
-keeps what the slot holds, as it keeps the counters. A revoke (<code>revoke: true</code>) sends <code>"own": null</code> beside the empty grants, after the runner has
-dropped the part from its own memory first: whatever then happens to the
-line, the runner never sends that part again. It does NOT follow that the
+keeps what the slot holds, as it keeps the counters. Where the runner
+holds no registration for the slot (an earlier change dropped it half-way,
+and the guest was not stopped), the change is refused, <code>internal</code>, and
+nothing is sent: the gateway may hold no part for the slot, and a client's
+name granted <code>{}</code> must never reach a slot without its part (proposal 0016,
+<code>R-88</code>). A change retried after a dropped connection goes with the slot's
+part. A revoke (<code>revoke: true</code>) sends <code>"own": null</code> beside the empty grants, after the runner has
+dropped the part, and the grants with it, from its own memory first:
+whatever then happens to the line, the runner never sends that part again,
+and a reconnect sets the slot with neither. It does NOT follow that the
 gateway has dropped it. A revoke is done only when the gateway has
 answered it: if the gateway refuses the line, its registration stands as
 it was, part included; if the line is dropped it goes again once, and that

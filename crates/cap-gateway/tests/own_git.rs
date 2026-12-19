@@ -228,7 +228,7 @@ permissions = {{ contents = "read" }}
         let uid = [UID_A, UID_B][slot];
         let raw: RawSlot = serde_json::from_value(json!({"slot":slot+1,"uid":uid,"generation":1,
             "principal":{"client":"agent-a","sandbox":format!("sw-a-{}", slot+1),"session":"s-1","trusted":true},
-            "grants":{"host.fetch":{"scope":{"repos":["example-org/one"]}}},"own":part})).unwrap();
+            "grants":{"host.fetch":{"scope":{"repos":["example-org/one"]}},"repo.fetch":{},"repo.push":{}},"own":part})).unwrap();
         self.gw.table.set(1, raw, &self.gw.menu).unwrap();
     }
     async fn send(&self, slot: usize, method: &str, path: &str, body: &[u8]) -> common::Reply {

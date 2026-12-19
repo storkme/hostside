@@ -101,10 +101,13 @@ impl Rig {
         dir
     }
 
+    /// The part's capabilities, every one granted (proposal 0016, `R-90`).
     fn set(&self, idx: usize, client: &str, value: Value) -> Result<(), String> {
+        let grants: serde_json::Map<String, Value> =
+            value.get("capabilities").and_then(Value::as_object).map(|c| c.keys().map(|k| (k.clone(), json!({}))).collect()).unwrap_or_default();
         let slot: RawSlot = serde_json::from_value(json!({"slot":idx + 1,"uid":UIDS[idx],"generation":1,
             "principal":{"client":client,"sandbox":format!("sandbox-{}-{idx}", self.marker),"session":"session-1","trusted":true},
-            "grants":{},"own":value})).unwrap();
+            "grants":grants,"own":value})).unwrap();
         self.gw.table.set(1, slot, &BTreeMap::new())
     }
 

@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     protected        INTEGER NOT NULL DEFAULT 0, -- the client protected it (a template): no resume or delete by the client, no time expiry, reclaimed last
     logs_until       INTEGER,         -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
     network          TEXT,            -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
-    own              TEXT             -- the running session's own capabilities (proposal 0013): their names alone, a JSON array of strings sorted; NULL for none, and for every row that is not running
+    own              TEXT             -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -314,14 +314,27 @@ impl Row {
             .unwrap_or_default()
     }
 
-    /// The names of the client's own capabilities the running session has, sorted as they were
-    /// kept; none for a row that keeps none (every row that is not running among them), and for
-    /// a value that cannot be read (the broker wrote it).
+    /// The names of the client's own capabilities the sandbox holds: the part its last boot
+    /// carried, sorted as they were kept, kept across a stop (proposal 0016, `R-111`); none for a
+    /// row that keeps none, and for a value that cannot be read (the broker wrote it).
     pub fn own_names(&self) -> Vec<String> {
         self.own
             .as_deref()
             .and_then(|g| serde_json::from_str::<Vec<String>>(g).ok())
             .unwrap_or_default()
+    }
+
+    /// The stored grants that are the host's: every granted name its `own` does not have
+    /// (proposal 0016, `R-111`). A stored granted name is the client's exactly when `own` has it.
+    pub fn menu_grants(&self) -> Vec<String> {
+        let own = self.own_names();
+        self.grant_names().into_iter().filter(|g| !own.contains(g)).collect()
+    }
+
+    /// The stored grants that are the client's: every granted name its `own` has.
+    pub fn own_granted(&self) -> Vec<String> {
+        let own = self.own_names();
+        self.grant_names().into_iter().filter(|g| own.contains(g)).collect()
     }
 }
 
@@ -638,9 +651,6 @@ impl Db {
         // A create's env is read only to run a command in a live sandbox; one that is deleted,
         // gone or failed keeps none (a row from before this was cleared at the end).
         conn.execute("UPDATE sandboxes SET env = NULL WHERE env IS NOT NULL AND status IN ('deleted', 'gone', 'failed')", [])?;
-        // A session's own capability names (proposal 0013) are a running row's alone: every write that
-        // ends a session clears them, and this makes sure of it for whatever the last broker left.
-        conn.execute("UPDATE sandboxes SET own = NULL WHERE own IS NOT NULL AND status != 'running'", [])?;
         // Whether or not this cleared anything: a broker stopped between a clearing and its
         // truncate left the value in the log. Best effort, as in `wipe_wal_if`: a truncate that
         // cannot finish never keeps the broker from starting; the sweep tries again.
@@ -840,9 +850,9 @@ impl Db {
 
     /// The names of the client's own capabilities the sandbox's session was booted with (proposal
     /// 0013, stage 2), kept once the boot that carried them succeeded; none (NULL) for a session
-    /// booted without them. Sorted as the caller kept them. A row that leaves `running` loses
-    /// them with the session ([`Db::mark_stopped`], [`Db::set_status`], the `gone` writes), and a
-    /// confirmed revoke clears them; a failed stop leaves them on the running row.
+    /// booted without them. Sorted as the caller kept them. They stay when the session ends, by a
+    /// stop or any other end (proposal 0016, `R-111`), so a stopped row's stored grants keep
+    /// their supplier; the next boot writes its own over them, and an operator's revoke clears them.
     pub fn set_own(&self, id: i64, names: &[String]) -> rusqlite::Result<()> {
         let kept = (!names.is_empty()).then(|| serde_json::to_string(names).unwrap_or_else(|_| "[]".into()));
         self.conn.execute("UPDATE sandboxes SET own = ?1 WHERE id = ?2", params![kept, id])?;
@@ -1017,10 +1027,12 @@ impl Db {
     pub fn set_status(&self, id: i64, status: &str) -> rusqlite::Result<()> {
         let held = self.env_held(id);
         self.conn.execute(
-            "UPDATE sandboxes SET status = ?1, env = CASE WHEN ?1 IN ('deleted', 'gone', 'failed') THEN NULL ELSE env END,
-                    own = CASE WHEN ?1 = 'running' THEN own ELSE NULL END WHERE id = ?2",
+            "UPDATE sandboxes SET status = ?1, env = CASE WHEN ?1 IN ('deleted', 'gone', 'failed') THEN NULL ELSE env END WHERE id = ?2",
             params![status, id],
         )?;
+        if matches!(status, "stopped" | "deleted" | "gone" | "failed") {
+            self.forget_own_if_revoked(id)?;
+        }
         self.wipe_wal_if(held && matches!(status, "deleted" | "gone" | "failed"))
     }
 
@@ -1068,19 +1080,38 @@ impl Db {
 
     /// running -> stopped, once per session. Returns whether this call made the
     /// transition, so usage is recorded exactly once whoever notices the stop.
-    /// With `hold`, the operator's hold is set in the same statement. The session's own
-    /// capability names (proposal 0013) go with the session, in the same statement too.
+    /// With `hold`, the operator's hold is set in the same statement. The client's capability
+    /// names are kept (proposal 0016, `R-111`).
     pub fn mark_stopped(&self, id: i64, sid: &str, ended_ms: i64, hold: bool) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             "UPDATE sandboxes SET status = 'stopped', net_since = NULL, net_warned = 0,
-                    held = held OR ?3, own = NULL
+                    held = held OR ?3
              WHERE id = ?1 AND session_id = ?2 AND status = 'running'",
             params![id, sid, hold],
         )?;
         if n == 1 {
             self.lose_commands(id, sid, ended_ms)?;
+            self.forget_own_if_revoked(id)?;
         }
         Ok(n == 1)
+    }
+
+    /// A revoked sandbox keeps nothing of its client's once it stops, whatever stopped it (a
+    /// revoke's own stop, or a later stop, deadline, failure, loss of its guest or delete after a
+    /// revoke whose stop failed: every move of a row off `running` calls this): its
+    /// `own` is cleared, and any of those names among its grants go with it, so none is read
+    /// as the menu's later (proposal 0016, `R-111`).
+    pub fn forget_own_if_revoked(&self, id: i64) -> rusqlite::Result<()> {
+        let (revoked, grants, own): (bool, Option<String>, Option<String>) =
+            self.conn.query_row("SELECT revoked, grants, own FROM sandboxes WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let Some(own) = own.filter(|_| revoked) else { return Ok(()) };
+        let own: Vec<String> = serde_json::from_str(&own).unwrap_or_default();
+        let grants = grants.map(|g| {
+            let kept: Vec<String> = serde_json::from_str::<Vec<String>>(&g).unwrap_or_default().into_iter().filter(|n| !own.contains(n)).collect();
+            serde_json::to_string(&kept).expect("a list of strings")
+        });
+        self.conn.execute("UPDATE sandboxes SET own = NULL, grants = ?2 WHERE id = ?1", params![id, grants])?;
+        Ok(())
     }
 
     pub fn touch(&self, id: i64, now: i64) -> rusqlite::Result<()> {
@@ -1649,11 +1680,11 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     }
 
     /// A database from before the `own` column (proposal 0013, stage 2) opens with it, and a row
-    /// that ran then reads as keeping no names; a running row's names are kept across an open; and
-    /// every way a row leaves `running` clears them (`stopped` by [`Db::mark_stopped`], the
-    /// others by [`Db::set_status`]); a row that is not running when the database opens keeps none.
+    /// that ran then reads as keeping no names; a row's names are kept across an open; and every
+    /// way a row leaves `running` keeps them (`stopped` by [`Db::mark_stopped`], the others by
+    /// [`Db::set_status`]: proposal 0016, `R-111`).
     #[test]
-    fn a_database_from_before_the_own_column_reads_no_names_and_an_end_clears_them() {
+    fn a_database_from_before_the_own_column_reads_no_names_and_an_end_keeps_them() {
         let dir = std::env::temp_dir().join(format!("sbx-own-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1668,28 +1699,35 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         db.set_own(r.id, &names).unwrap();
         let kept = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
         assert_eq!((kept.own.as_deref(), kept.own_names()), (Some(r#"["own.weather","own.search"]"#), names.clone()));
-        // The names are cleared with a running row that is marked stopped.
+        // The names stay with a running row that is marked stopped (proposal 0016, `R-111`).
         assert!(db.mark_stopped(r.id, "sbx_1", 40, false).unwrap());
-        assert!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().own.is_none());
-        // Cleared again by every other status a row leaves running for.
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().own_names(), names);
+        // And with every other status a row leaves running for.
         for status in ["deleted", "gone", "failed", "stopped"] {
             db.set_status(r.id, "running").unwrap();
-            db.set_own(r.id, &names).unwrap();
             db.set_status(r.id, status).unwrap();
             let row = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
-            assert!((row.status.as_str(), row.own.is_none()) == (status, true), "{status}: {:?}", row.own);
+            assert!((row.status.as_str(), row.own_names()) == (status, names.clone()), "{status}: {:?}", row.own);
         }
-        // A row that says running keeps its names across an open; one that is not running, whatever
-        // it says, has none at the open.
+        // And across an open, running or not.
         db.set_status(r.id, "running").unwrap();
-        db.set_own(r.id, &names).unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().own_names(), names);
         db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![r.id]).unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().own.is_none(), "cleared at the open: a row not running keeps none");
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().own_names(), names, "kept at the open");
+        // A revoked row keeps none of them once it leaves running, by any status, and those
+        // names leave its grants with them; a menu grant stays.
+        db.conn.execute("UPDATE sandboxes SET revoked = 1 WHERE id = ?1", params![r.id]).unwrap();
+        for status in ["deleted", "gone", "failed", "stopped"] {
+            db.set_own(r.id, &names).unwrap();
+            db.conn.execute("UPDATE sandboxes SET status = 'running', grants = '[\"a.read\",\"own.weather\"]' WHERE id = ?1", params![r.id]).unwrap();
+            db.set_status(r.id, status).unwrap();
+            let row = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
+            assert_eq!((row.own.as_deref(), row.grants.as_deref()), (None, Some(r#"["a.read"]"#)), "{status}");
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

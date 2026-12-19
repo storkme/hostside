@@ -68,54 +68,27 @@ fn approval_and_request_bodies() {
         )
     );
     assert!(!marker.exists());
-    let server = thread::spawn(move || {
-        let mut bodies = Vec::new();
-        for _ in 0..4 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut all = Vec::new();
-            let (head, len) = loop {
-                let mut b = [0; 4096];
-                let n = stream.read(&mut b).unwrap();
-                assert!(n > 0);
-                all.extend_from_slice(&b[..n]);
-                if let Some(i) = all.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let h = String::from_utf8_lossy(&all[..i]);
-                    let len: usize = h
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .and_then(|v| v.parse().ok())
-                        })
-                        .unwrap();
-                    break (i + 4, len);
-                }
-            };
-            while all.len() < head + len {
-                let mut b = [0; 4096];
-                let n = stream.read(&mut b).unwrap();
-                assert!(n > 0);
-                all.extend_from_slice(&b[..n]);
-            }
-            bodies
-                .push(serde_json::from_slice::<serde_json::Value>(&all[head..head + len]).unwrap());
-            let body = r#"{"error":{"code":"broker_own_refused","message":"refused","where":"capability own.test","word":"per_day"}}"#;
-            write!(
-                stream,
-                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        }
-        bodies
+    // The broker: a status with no default set, a stopped `box` granted a host's name and a name
+    // its client sent before, and every create and resume refused for the part.
+    let seen = fake_broker(listener, |method, path| match (method, path) {
+        ("GET", "/v1/status") => Some((200, r#"{"grant_sets":{},"default_grant_set":null}"#.into())),
+        ("GET", "/v1/sandboxes/box") => Some((200, r#"{"name":"box","status":"stopped","grants":["git.fetch","old.x"],"own":["old.x"]}"#.into())),
+        _ => Some((409, r#"{"error":{"code":"broker_own_refused","message":"refused","where":"capability own.test","word":"per_day"}}"#.into())),
     });
     let first = invoke(&["new", "--no-keep", "--own", pathstr, "--trust", &digest]);
     assert!(marker.exists());
     let second = invoke(&["resume", "box", "--own", pathstr]);
     let no_own_new = invoke(&["new", "--no-keep"]);
     let no_own_resume = invoke(&["resume", "box"]);
-    let bodies = server.join().unwrap();
+    let bodies: Vec<serde_json::Value> = seen.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").map(|(_, _, b)| b.clone()).collect();
+    assert_eq!(bodies.len(), 4, "{bodies:?}");
+    // Proposal 0016, `R-110`: a start that sends the file writes grants out, the file's names
+    // with the host's this start would have had (none here); a resume keeps the sandbox's stored
+    // host's names, and drops, saying so, a name its client sent before that the file lacks.
+    assert_eq!(bodies[0]["grants"], serde_json::json!(["own.test"]));
+    assert_eq!(bodies[1]["grants"], serde_json::json!(["git.fetch", "own.test"]));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("hostside: box was granted old.x from your client before, and"), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(bodies[2].get("grants").is_none() && bodies[3].get("grants").is_none(), "no file, nothing written out");
     for body in &bodies[..2] {
         assert_eq!(body["own"]["keys"]["api"], "private-test-key");
         assert_eq!(
@@ -364,11 +337,8 @@ fn trust_is_remembered_when_broker_drops_the_request() {
         "[upstreams.api]\nbase='https://example.com'\n[capabilities.'own.test']\nupstream='api'\n";
     fs::write(&file, data).unwrap();
     let digest = format!("sha256:{:x}", Sha256::digest(data.as_bytes()));
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut bytes = [0; 4096];
-        assert!(stream.read(&mut bytes).unwrap() > 0);
-    });
+    // The status is answered; the create is read and dropped.
+    let seen = fake_broker(listener, |method, _| (method == "GET").then(|| (200, r#"{"grant_sets":{},"default_grant_set":null}"#.to_string())));
     let output = Command::new(env!("CARGO_BIN_EXE_hostside"))
         .arg("--sock")
         .arg(&sock)
@@ -378,7 +348,7 @@ fn trust_is_remembered_when_broker_drops_the_request() {
         .env("XDG_STATE_HOME", dir.join("state"))
         .output()
         .unwrap();
-    server.join().unwrap();
+    assert_eq!(seen.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").count(), 1, "the create was sent");
     assert!(!output.status.success());
     assert!(
         fs::read_to_string(dir.join("state/hostside/trusted-capabilities"))
@@ -669,5 +639,142 @@ fn renew_sends_only_keys_with_trust_and_keeps_them_out_of_output() {
             assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A broker on `listener` for as long as the test runs: each request's method, path and body are
+/// kept, and `answer` gives its status and body, or `None` to drop it unanswered.
+fn fake_broker(
+    listener: UnixListener,
+    answer: impl Fn(&str, &str) -> Option<(u16, String)> + Send + 'static,
+) -> std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>> {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut all = Vec::new();
+            let (head, len) = loop {
+                let mut b = [0; 4096];
+                let n = stream.read(&mut b).unwrap_or(0);
+                if n == 0 {
+                    break (0, usize::MAX);
+                }
+                all.extend_from_slice(&b[..n]);
+                if let Some(i) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let h = String::from_utf8_lossy(&all[..i]);
+                    let len = h.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|v| v.parse().ok())).unwrap_or(0);
+                    break (i + 4, len);
+                }
+            };
+            if len == usize::MAX {
+                continue;
+            }
+            while all.len() < head + len {
+                let mut b = [0; 4096];
+                let n = stream.read(&mut b).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&b[..n]);
+            }
+            let line = String::from_utf8_lossy(&all[..head]).lines().next().unwrap_or("").to_string();
+            let mut words = line.split(' ');
+            let (method, path) = (words.next().unwrap_or("").to_string(), words.next().unwrap_or("").to_string());
+            let body = serde_json::from_slice(&all[head..(head + len).min(all.len())]).unwrap_or(serde_json::Value::Null);
+            let reply = answer(&method, &path);
+            kept.lock().unwrap().push((method, path, body));
+            if let Some((status, body)) = reply {
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            }
+        }
+    });
+    seen
+}
+
+/// Proposal 0016, `R-110`: every capability of the file is granted but those --hold names; a held
+/// name the file lacks is an error; a grant set, the default one included, may not select a name
+/// the file defines; `grants --add` and `--remove` change the sandbox's granted names and look in
+/// no file.
+#[test]
+fn a_file_s_capabilities_are_granted_but_those_held() {
+    let dir = std::env::temp_dir().join(format!("hostside-own-held-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("broker.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let path = dir.join("capabilities.toml");
+    let data = "[upstreams.api]\nkind='http'\nbase='https://example.com'\nauth={kind='bearer',env='OWN_TEST_HELD_KEY'}\n[capabilities.'tracker.read']\nkind='http_route'\nupstream='api'\nmethods=['GET']\npath_template='/'\n[capabilities.'tracker.write']\nkind='http_route'\nupstream='api'\nmethods=['POST']\npath_template='/'\n";
+    fs::write(&path, data).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(data.as_bytes()));
+    let seen = fake_broker(listener, |method, path| match (method, path) {
+        ("GET", "/v1/status") => Some((200, r#"{"grant_sets":{"work":["git.fetch"],"wide":["git.fetch","tracker.write"]},"default_grant_set":"work"}"#.into())),
+        ("GET", "/v1/sandboxes/box") => Some((200, r#"{"name":"box","status":"running","grants":["git.fetch","tracker.read"],"own":["tracker.read","tracker.write"]}"#.into())),
+        ("POST", "/v1/sandboxes") => Some((201, r#"{"name":"sw-a-1","status":"running","grants":[]}"#.into())),
+        _ => Some((200, r#"{"name":"box","status":"running","grants":[]}"#.into())),
+    });
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hostside"))
+            .arg("--sock")
+            .arg(&socket)
+            .args(args)
+            .env("OWN_TEST_HELD_KEY", "OWN-TEST-KEY-a1")
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .output()
+            .unwrap()
+    };
+    let p = path.to_str().unwrap();
+    let sent = |n: usize| -> Vec<(String, String, serde_json::Value)> { let s = seen.lock().unwrap(); s[s.len() - n..].to_vec() };
+    // The client's default set's names, with the file's but the held one.
+    let held = invoke(&["new", "--no-keep", "--own", p, "--trust", &digest, "--hold", "tracker.write"]);
+    assert!(held.status.success(), "{}", String::from_utf8_lossy(&held.stderr));
+    assert_eq!(sent(1)[0].2["grants"], serde_json::json!(["git.fetch", "tracker.read"]));
+    assert!(sent(1)[0].2.get("grant_set").is_none());
+    // --grant: those names, with the file's; --no-grants: the file's alone.
+    assert!(invoke(&["new", "--no-keep", "--own", p, "--grant", "net.http"]).status.success());
+    assert_eq!(sent(1)[0].2["grants"], serde_json::json!(["net.http", "tracker.read", "tracker.write"]));
+    assert!(invoke(&["new", "--no-keep", "--own", p, "--no-grants", "--hold", "tracker.read"]).status.success());
+    assert_eq!(sent(1)[0].2["grants"], serde_json::json!(["tracker.write"]));
+    // A held name the file lacks, and a set that has a name the file defines: refused, nothing sent.
+    let before = seen.lock().unwrap().len();
+    let unknown = invoke(&["new", "--no-keep", "--own", p, "--hold", "tracker.none"]);
+    assert!(!unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("--hold tracker.none:"), "{}", String::from_utf8_lossy(&unknown.stderr));
+    let wide = invoke(&["new", "--no-keep", "--own", p, "--grant-set", "wide"]);
+    assert!(String::from_utf8_lossy(&wide.stderr).contains("the grant set wide has tracker.write, which"), "{}", String::from_utf8_lossy(&wide.stderr));
+    assert!(!seen.lock().unwrap()[before..].iter().any(|(m, _, _)| m == "POST"), "nothing was created");
+    // `grants --add` and `--remove`: the sandbox's granted names, changed, in one PUT.
+    let edit = invoke(&["grants", "box", "--add", "tracker.write", "--remove", "git.fetch"]);
+    assert!(edit.status.success(), "{}", String::from_utf8_lossy(&edit.stderr));
+    let put = sent(1).remove(0);
+    assert_eq!((put.0.as_str(), put.1.as_str(), put.2.clone()), ("PUT", "/v1/sandboxes/box/grants", serde_json::json!({"grants": ["tracker.read", "tracker.write"]})));
+    // A name already as asked: exit 0, a line, and nothing asked of the broker but the read.
+    for (args, says) in [(["--add", "tracker.read"], "hostside: tracker.read is already granted\n"), (["--remove", "tracker.write"], "hostside: tracker.write is not granted\n")] {
+        let before = seen.lock().unwrap().len();
+        let out = invoke(&[&["grants", "box"][..], &args[..]].concat());
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stderr) == says, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(seen.lock().unwrap()[before..].iter().all(|(m, _, _)| m == "GET"), "no PUT for a no-op");
+    }
+    // --json: the read's answer, as it came.
+    let quiet = invoke(&["--json", "grants", "box", "--add", "tracker.read"]);
+    assert!(quiet.status.success() && String::from_utf8_lossy(&quiet.stdout).contains("\"own\":[\"tracker.read\",\"tracker.write\"]"), "{quiet:?}");
+    // Some change and some do not: the change is made, and the no-op still said.
+    let mixed = invoke(&["grants", "box", "--add", "tracker.read", "--add", "tracker.write"]);
+    assert!(mixed.status.success() && String::from_utf8_lossy(&mixed.stderr).contains("tracker.read is already granted"), "{}", String::from_utf8_lossy(&mixed.stderr));
+    assert_eq!(sent(1)[0].2, serde_json::json!({"grants": ["git.fetch", "tracker.read", "tracker.write"]}));
+    // One name two ways on one line: a usage error naming it, nothing sent.
+    let before = seen.lock().unwrap().len();
+    for (args, says) in [
+        (&["grants", "box", "--add", "tracker.read", "--remove", "tracker.read"][..], "hostside: --add tracker.read and --remove tracker.read: one or the other"),
+        (&["new", "--no-keep", "--own", p, "--hold", "tracker.write", "--grant", "tracker.write"][..], "hostside: --hold tracker.write and --grant tracker.write: one or the other"),
+        (&["resume", "box", "--own", p, "--hold", "tracker.write", "--grant", "tracker.write"][..], "hostside: --hold tracker.write and --grant tracker.write: one or the other"),
+    ] {
+        let out = invoke(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(says), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(seen.lock().unwrap().len(), before, "nothing asked of the broker");
+    let both = invoke(&["grants", "box", "--add", "x", "--grant", "y"]);
+    assert_eq!(both.status.code(), Some(2), "{}", String::from_utf8_lossy(&both.stderr));
     fs::remove_dir_all(dir).unwrap();
 }

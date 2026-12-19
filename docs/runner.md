@@ -1494,7 +1494,10 @@ session's registration goes, and answer their refusal without quoting them.*
 so with `principal`; `own` without `cap_enabled` is `bad_request`, `own
 requires cap_enabled`). `PUT /v1/vms/{id}/grants` takes
 `"revoke": true`, with empty grants: the sandbox's own capabilities go with
-its grants. The runner does not read the part: it carries the same JSON
+its grants. `grants`, on all three, may name a capability of the part with
+the value `{}`: that grants it (proposal 0016, `R-90`; one not named is held
+and not granted), and the gateway judges the value, as it judges every
+grant. The runner does not read the part: it carries the same JSON
 value on the line (read and written again, so spacing and the order of
 keys may differ from the request's bytes; nothing in it is interpreted),
 and the gateway's rules are the only judge of its content. The broker's pass-through of a client's part, and its checks,
@@ -1516,10 +1519,17 @@ a start is the call's: `"own"` as the call gave it, or no key when it gave
 none. A start sends what this session holds; nothing is restored from the
 session before (a part was that session's, as its grants were). A change of
 grants (`PUT …/grants` without `revoke`) sends no `own` key: the gateway
-keeps what the slot holds, as it keeps the counters. A revoke (`revoke:
+keeps what the slot holds, as it keeps the counters. Where the runner
+holds no registration for the slot (an earlier change dropped it half-way,
+and the guest was not stopped), the change is refused, `internal`, and
+nothing is sent: the gateway may hold no part for the slot, and a client's
+name granted `{}` must never reach a slot without its part (proposal 0016,
+`R-88`). A change retried after a dropped connection goes with the slot's
+part. A revoke (`revoke:
 true`) sends `"own": null` beside the empty grants, after the runner has
-dropped the part from its own memory first: whatever then happens to the
-line, the runner never sends that part again. It does NOT follow that the
+dropped the part, and the grants with it, from its own memory first:
+whatever then happens to the line, the runner never sends that part again,
+and a reconnect sets the slot with neither. It does NOT follow that the
 gateway has dropped it. A revoke is done only when the gateway has
 answered it: if the gateway refuses the line, its registration stands as
 it was, part included; if the line is dropped it goes again once, and that

@@ -88,8 +88,11 @@ pub struct CreatePlan {
     pub source_from: Option<String>,
     /// `source: {"environment": "<name>"}`: a copy of that environment's disk (HS-88).
     pub source_environment: Option<String>,
-    /// Active capability grant names (`R-10`).
+    /// Active capability grant names of the host's menu (`R-10`).
     pub grants: Vec<String>,
+    /// The client's own capabilities the create grants: the names of its `grants` that its own
+    /// part has (proposal 0016, `R-90`), sorted. The part's other capabilities are held alone.
+    pub own_granted: Vec<String>,
     /// Named grant set selected (or defaulted) on create, for `source.from` `own-profiles` checks.
     pub grant_set: Option<String>,
     /// The effective scopes of the grants the create narrowed (HS-64).
@@ -627,6 +630,7 @@ pub fn plan_create(
         },
         Some(_) => return Err(source_shape()),
     };
+    let own_granted = own_granted(m, own);
     let (grants, grant_set) = match parse_grant_selection(a, m, own)? {
         Some((g, gs)) => (g, gs),
         None => {
@@ -654,6 +658,7 @@ pub fn plan_create(
         source_from,
         source_environment,
         grants,
+        own_granted,
         grant_set,
         scopes,
         limits,
@@ -1109,6 +1114,16 @@ pub fn own_after_revoke(msg: impl Into<String>) -> BrokerError {
     widen_err(msg)
 }
 
+/// A revoked sandbox gains no capability of its client's (proposal 0016): of the client's names
+/// `granting` asks for, one not granted already (`granted`) is refused, `broker_widen`, as the
+/// menu's names are refused a widening on a revoked sandbox.
+pub fn own_regrant_after_revoke(revoked: bool, granting: &[String], granted: &[String]) -> Result<(), BrokerError> {
+    match granting.iter().find(|n| revoked && !granted.contains(n)) {
+        Some(n) => Err(widen_err(format!("this sandbox was revoked by an operator: {n} of its client's may not be granted on it"))),
+        None => Ok(()),
+    }
+}
+
 /// The refusal of a `narrow` or a `limits` that names a capability the sandbox's own part has
 /// (proposal 0016, `R-88`): one fixed sentence, `broker_refused` (403). In that sandbox the name
 /// is the client's capability, which has no scope and no limits of the menu's to narrow; what
@@ -1144,16 +1159,47 @@ pub fn own_in_grant_set(selected: &[String], own: &[String]) -> Result<(), Broke
 
 pub type GrantSelection = (Vec<String>, Option<String>);
 
-/// Parses `"grants"` or `"grant_set"` from a request body (`R-10`, `H-12`).
-/// Returns `Ok(None)` if neither field is present.
+/// The client's capabilities a request's `grants` grants: the names of it that `own` has, sorted;
+/// none when it has no `grants` list ([`parse_grant_selection`] judges its shape).
 ///
 /// `own` is the names of the sandbox's own part (proposal 0013), for the request's session: in
 /// that sandbox each is the client's capability (proposal 0016, `R-88`). A `grants` list may name
-/// one, and it is taken as the client's: it is never looked up in the client's grants, and is
-/// not in the list this returns, which is the menu's grants alone (every capability of the part
-/// is granted with the sandbox, as before stage 2). A name of neither is refused as an unknown
-/// grant is, whatever its spelling (`R-102`). A `grant_set` that has a name of `own` is refused,
-/// [`OWN_IN_GRANT_SET`].
+/// one, and it is taken as the client's: [`parse_grant_selection`] never looks it up in the
+/// client's grants and leaves it out of the list it returns, which is the menu's grants alone. A
+/// name of neither is refused as an unknown grant is, whatever its spelling (`R-102`). A
+/// `grant_set` that has a name of `own` is refused, [`OWN_IN_GRANT_SET`]: a grant set selects the
+/// menu's only (`R-90`), the client's default one included.
+pub fn own_granted(m: &Map<String, Value>, own: &[String]) -> Vec<String> {
+    let Some(Value::Array(arr)) = m.get("grants") else { return Vec::new() };
+    let set: BTreeSet<String> = arr.iter().filter_map(Value::as_str).filter(|s| own.iter().any(|o| o == s)).map(str::to_string).collect();
+    set.into_iter().collect()
+}
+
+/// A resume with no `grants` whose stored menu grant `name` this resume's own part also has: in
+/// the sandbox the name would be the client's, and a stored menu grant is the host's, so the
+/// resume says which by writing `grants` out. `broker_refused` (403), naming it.
+pub fn own_in_stored(stored: &[String], own: &[String]) -> Result<(), BrokerError> {
+    match stored.iter().find(|n| own.contains(n)) {
+        Some(n) => Err(BrokerError::refused(format!(
+            "this sandbox was granted {n} from the host's menu, and this resume's own part has a capability of that name: write grants out (with {n} for the client's, without it for neither)"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A resume with no `grants` of a sandbox granted a capability from its client that this resume's
+/// own part does not have (proposal 0016, `R-111`): `broker_refused` (403), naming it. A resume
+/// never reads a name that was the client's as the menu's, and never drops a granted one unsaid.
+pub fn own_not_sent(name: &str) -> BrokerError {
+    BrokerError::refused(format!(
+        "this sandbox was granted {name} from its client, and this resume sends no capability of that name: send it in own, or write grants out"
+    ))
+}
+
+/// Parses `"grants"` or `"grant_set"` from a request body (`R-10`, `H-12`).
+/// Returns `Ok(None)` if neither field is present.
+///
+/// See [`own_granted`] for `own`.
 pub fn parse_grant_selection(
     a: &ClientCfg,
     m: &Map<String, Value>,

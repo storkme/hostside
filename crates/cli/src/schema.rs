@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(commands["completions"]["positionals"][0]["possible_values"], json!(["bash", "zsh", "fish", "elvish", "powershell"]));
         assert_eq!(flag(&commands["completions"], "json")["possible_values"], json!([]));
         // What a program cannot guess from the usage: the groups, the trailing command, -V.
-        assert_eq!(commands["grants"]["groups"], json!([{"id": "selection", "args": ["grant", "grant-set", "no-grants"], "required": true, "multiple": false}]));
+        assert_eq!(commands["grants"]["groups"], json!([{"id": "selection", "args": ["grant", "grant-set", "no-grants", "add", "remove"], "required": true, "multiple": true}]));
         assert_eq!(commands["new"]["groups"], json!([]));
         let run = &commands["run"];
         assert_eq!(

@@ -4775,4 +4775,4 @@ one ([docs/engine.md](docs/engine.md)). `/v1` keeps its paths, its identity
 by listener and its rules; what changed for a client is noted where it
 applies in the body.*
 
-The gateway's optional `[own] ceiling` config table sets the host's maxima for a client's own capability: `per_minute`, `concurrent`, `body_max_bytes`, `response_max_bytes`, and `max_secs`. A definition that asks for more is refused; omitted keys take the host limit (Git kinds take the lower of that and their kind's default). Ceiling refusals at call time identify the number and its source; their error codes are unchanged. See [the gateway reference](docs/cap.md#the-menu-etchostside-gatewayconfigtoml).
+The gateway's optional `[own] ceiling` config table sets the host's maxima for a client's own capability: `per_minute`, `concurrent`, `body_max_bytes`, `response_max_bytes`, and `max_secs`. A definition that asks for more is refused; omitted keys take the host limit. Ceiling refusals at call time identify the number and its source; their error codes are unchanged. See [the gateway reference](docs/cap.md#the-menu-etchostside-gatewayconfigtoml).

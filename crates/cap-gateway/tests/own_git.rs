@@ -30,7 +30,7 @@ fn app_definition_and_key_are_checked() {
         assert_eq!(refusal(&part, &setting), "own: key gh: key");
     }
     for field in ["api_base", "git_base"] {
-        for base in ["http://public.example", "https://127.0.0.1:1234"] {
+        for base in ["http://public.example.com", "https://127.0.0.1:1234"] {
             let mut part = app();
             part["upstreams"]["gh"][field] = json!(base);
             assert_eq!(refusal(&part, &setting), "own: upstream gh: address");
@@ -99,6 +99,37 @@ fn git_definitions_use_the_menu_rules() {
         part["capabilities"]["repo.git"] = push();
         part["capabilities"]["repo.git"][field] = value;
         assert_eq!(refusal(&part, &setting), "own: capability repo.git: bad_definition", "{field}");
+    }
+}
+
+#[test]
+fn git_own_ceilings_follow_host_and_written_keys() {
+    let host = hostside_gateway::config::OwnCeiling {
+        per_minute: Some(50), concurrent: Some(20), body_max_bytes: Some(8 << 20),
+        response_max_bytes: Some(512 << 20), max_secs: Some(1200),
+    };
+    for cap in [fetch(), push()] {
+        let mut part = app();
+        let push = cap["kind"] == "git_push";
+        part["capabilities"]["repo.git"] = cap;
+        let check = |part: &Value, setting: &Setting, expected: Value| {
+            let set = own::judge(part, setting).unwrap();
+            let (_, held) = set.lookup("repo.git").unwrap();
+            assert_eq!(serde_json::to_value(held.grant.limits).unwrap(), expected);
+        };
+        check(&part, &Setting::default(), json!({"concurrent":64, "body_max_bytes":16 << 20, "response_max_bytes":1_u64 << 30, "max_secs":3600}));
+        let setting = Setting { ceiling: host, ..Setting::default() };
+        check(&part, &setting, json!({"per_minute":50, "concurrent":20, "body_max_bytes":8 << 20, "response_max_bytes":512 << 20, "max_secs":1200}));
+        let body_key = if push { "pack_max_bytes" } else { "body_max_bytes" };
+        for (key, limit, word) in [("per_minute", 50, "per_minute"), ("concurrent", 20, "concurrent"), (body_key, 8 << 20, "body_max_bytes"), ("response_max_bytes", 512 << 20, "response_max_bytes"), ("max_secs", 1200, "max_secs")] {
+            part["capabilities"]["repo.git"]["ceiling"] = json!({key: limit - 1});
+            let set = own::judge(&part, &setting).unwrap();
+            let (_, held) = set.lookup("repo.git").unwrap();
+            let limits = serde_json::to_value(held.grant.limits).unwrap();
+            assert_eq!(limits[word], limit - 1, "{key}");
+            part["capabilities"]["repo.git"]["ceiling"] = json!({key: limit + 1});
+            assert_eq!(refusal(&part, &setting), format!("own: capability repo.git: over_{word}"));
+        }
     }
 }
 

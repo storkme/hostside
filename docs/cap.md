@@ -107,9 +107,9 @@ Every capability:
 | `http_api` | 50 | 5 | 2 | 65536 | 1048576 | 600 |
 | `git_push` | 100 | 10 | 2 | 16777216 (`pack_max_bytes`) | 1048576 | 600 |
 | `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 | 600 |
-| a client's own `backend`, `http_route` or `http_api` | (the kind's, above; never applied) | none | 64 | 16777216 | 1073741824 | 3600 |
+| a client's own capability, any kind | (the kind's, above; never applied) | none | 64 | 16777216 | 1073741824 | 3600 |
 
-The last row gives the built-in defaults for the host's `[own] ceiling`: an optional table whose optional keys are `per_minute`, `concurrent`, `body_max_bytes`, `response_max_bytes`, and `max_secs`. The defaults and maxima are respectively no minute limit, 64, 16777216, 1073741824, and 3600. Each written value must be a positive whole number at or below its maximum; `per_day` and unknown keys are errors. For example, `ceiling = { per_minute = 600, concurrent = 64, max_secs = 3600 }` under `[own]`. `--check-config` prints the values in force. A definition may ask for a lower value; a written value over the host's is refused. Git kinds default to the lower of their kind's number and the host's for each key. Menu capabilities are unaffected. A call of an own capability spends no unit of a day. The front's 16-call bound and the gateway's shared request-body room can also refuse calls independently of these ceilings.
+The last row gives the built-in defaults for the host's `[own] ceiling`: an optional table whose optional keys are `per_minute`, `concurrent`, `body_max_bytes`, `response_max_bytes`, and `max_secs`. The defaults and maxima are respectively no minute limit, 64, 16777216, 1073741824, and 3600. Each written value must be a positive whole number at or below its maximum; `per_day` and unknown keys are errors. For example, `ceiling = { per_minute = 600, concurrent = 64, max_secs = 3600 }` under `[own]`. `--check-config` prints the values in force. A definition may ask for a lower value; a written value over the host's is refused. Menu capabilities are unaffected. A call of an own capability spends no unit of a day. The front's 16-call bound and the gateway's shared request-body room can also refuse calls independently of these ceilings.
 
 A **menu** ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit — of a menu capability. A client's own capability is apart: a `per_minute` its definition leaves out is the host's value (none by default), and the old-ceiling reading never applies there (it needs `per_day`, which an own part refuses). `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
@@ -417,7 +417,7 @@ capability of the menu.
   refuse before it comes to that (below and *The menu*), so no such grant
   reaches the runner.
   `max_secs` is a capability ceiling, not a grant limit: a grant that names it is refused.
-  `GET /_grants` shows it in each capability's `limits` object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: `per_minute` under a ceiling written whole as before 2026-12-06 without it, `per_day` for a trusted client's sandbox where neither the ceiling nor the grant writes one (below), and `per_minute` for a client's own capability when both its definition and the host leave it out (*A trusted client's own capabilities*: its other limits are the host's `[own] ceiling`, and a Git kind's are the lower of its kind's default and the host's).
+  `GET /_grants` shows it in each capability's `limits` object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: `per_minute` under a ceiling written whole as before 2026-12-06 without it, `per_day` for a trusted client's sandbox where neither the ceiling nor the grant writes one (below), and `per_minute` for a client's own capability when both its definition and the host leave it out (*A trusted client's own capabilities*: its other limits are the host's `[own] ceiling`).
   One above its ceiling, or zero, or a key the gateway does not know,
   refuses the grant: never clamped, never ignored (`P-17`). In the broker's
   config.toml, a grant's `limits` with a key the gateway does not know, or
@@ -666,7 +666,7 @@ names it. The `grants` map contains menu grants alone.
 | | |
 |---|---|
 | `upstreams` | At most 8 in all. An `http` upstream takes `kind`, `base`, optional `auth` (`bearer` or `header` with `header`), and optional `timeout_secs`. A `github_app` takes exactly `kind`, `app_id`, `installations`, and optionally `api_base`, `git_base`, `timeout_secs`: the menu's defaults and checks apply. Both bases follow the same address rule as an own HTTP `base`. No `private_key_file`, `allow_private`, `ca_file`, or other key is accepted. A `unix` upstream takes `kind`, `socket` (a name of 1–64 ASCII letters, digits, `.`, `_` or `-`, not beginning with `.`) and optional `timeout_secs`; it takes no key or auth. The operator's `[own] allow_private` alone can lift the address rule. |
-| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused. Other keys take the host's `[own] ceiling` where left out (Git kinds take the lower of the host's and kind's defaults). A written key over the host's limit is refused with its `over_` word. GitHub route keys, including pull request keys, are refused on own routes. |
+| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused. Other keys take the host's `[own] ceiling` where left out. A written key over the host's limit is refused with its `over_` word. GitHub route keys, including pull request keys, are refused on own routes. |
 | `keys` | For each authenticated HTTP upstream, a header value of 1 to 4096 bytes. For each GitHub App, required PEM text of 1 to 8192 bytes, an RSA private key in PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`) form. The gateway parses the same bytes as the menu's key loader; no host file is named or read. A key for an unknown upstream is `no_upstream`; a key for an HTTP upstream with no auth is `key`. |
 
 An own `git_fetch` takes `kind`, `description`, `upstream`, `permissions`,
@@ -805,12 +805,11 @@ memory, per sandbox and name (*Limits*); a slot's `clear` and `counts`
 answer an own name's counters under its name, with `"supplier": "client"`
 (a menu name's say `"host"`). **No unit
 of a day** (`NG-71`, `K-150`): `per_day` is refused in a definition, and
-for a key its `ceiling` leaves out, an `http_api`, an `http_route` or a
-`backend` takes the host's `[own] ceiling` value for that key — the
+for a key its `ceiling` leaves out, every own kind takes the host's
+`[own] ceiling` value for that key — the
 built-in maximum when the operator wrote none (no minute's limit,
 `concurrent` 64, a request body of 16 MiB, a response of 1 GiB, a call of
-3600 s) — and an own `git_fetch` or `git_push` the lower of its kind's
-number and the host's — and a call to an own name never
+3600 s). A call to an own name never
 reads or raises the daily store, so a name a client invents is no row
 there. Both counts start again when the gateway restarts, as the menu's do.
 

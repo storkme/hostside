@@ -119,11 +119,11 @@ pub struct OwnCeiling {
 impl OwnCeiling {
     pub fn resolve(self, kind: CapKind) -> Ceiling {
         let mut d = kind.default_own_ceiling();
-        d.per_minute = match (d.per_minute, self.per_minute) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
-        d.concurrent = d.concurrent.min(self.concurrent.unwrap_or(64));
-        d.body_max_bytes = d.body_max_bytes.min(self.body_max_bytes.unwrap_or(BODY_CEILING));
-        d.response_max_bytes = d.response_max_bytes.min(self.response_max_bytes.unwrap_or(RESPONSE_CEILING));
-        d.max_secs = d.max_secs.min(self.max_secs.unwrap_or(MAX_SECS as u64));
+        d.per_minute = self.per_minute;
+        d.concurrent = self.concurrent.unwrap_or(d.concurrent);
+        d.body_max_bytes = self.body_max_bytes.unwrap_or(d.body_max_bytes);
+        d.response_max_bytes = self.response_max_bytes.unwrap_or(d.response_max_bytes);
+        d.max_secs = self.max_secs.unwrap_or(d.max_secs);
         d
     }
     pub fn report(self) -> String {
@@ -451,16 +451,10 @@ impl CapKind {
     }
 
     /// Built-in own defaults before the operator's `[own] ceiling` is applied.
-    /// The three service kinds take the host's built-in maxima; Git kinds retain
-    /// their kind defaults, bounded by the host in `OwnCeiling::resolve`.
-    /// `per_day` is never applied to an own capability.
+    /// Every kind takes the host's built-in maxima. `per_day` is never applied
+    /// to an own capability.
     pub fn default_own_ceiling(self) -> Ceiling {
-        match self {
-            CapKind::Backend | CapKind::HttpApi | CapKind::HttpRoute => {
-                Ceiling { per_day: self.default_ceiling().per_day, per_minute: None, concurrent: 64, body_max_bytes: BODY_CEILING, response_max_bytes: RESPONSE_CEILING, max_secs: MAX_SECS as u64 }
-            }
-            CapKind::GitPush | CapKind::GitFetch => self.default_ceiling(),
-        }
+        Ceiling { per_day: self.default_ceiling().per_day, per_minute: None, concurrent: 64, body_max_bytes: BODY_CEILING, response_max_bytes: RESPONSE_CEILING, max_secs: MAX_SECS as u64 }
     }
 }
 
@@ -2202,8 +2196,8 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
         for kind in [CapKind::Backend, CapKind::HttpApi, CapKind::HttpRoute, CapKind::GitFetch, CapKind::GitPush] {
             let (c, sources) = CeilingSpec::default().resolve_own_on(kind, cfg.own.ceiling);
             assert_eq!(sources.per_minute, LimitSource::Host);
-            let d = kind.default_own_ceiling();
-            assert_eq!((c.per_minute, c.concurrent, c.body_max_bytes, c.response_max_bytes, c.max_secs), (Some(d.per_minute.unwrap_or(3).min(3)), d.concurrent.min(3), d.body_max_bytes.min(1000), d.response_max_bytes.min(2000), d.max_secs.min(100)));
+            assert_eq!((c.per_minute, c.concurrent, c.body_max_bytes, c.response_max_bytes, c.max_secs), (Some(3), 3, 1000, 2000, 100));
+            assert_eq!(cfg.own.ceiling.report(), format!("own.ceiling: per_minute = {}, concurrent = {}, body_max_bytes = {}, response_max_bytes = {}, max_secs = {}", c.per_minute.unwrap(), c.concurrent, c.body_max_bytes, c.response_max_bytes, c.max_secs));
         }
     }
 
@@ -3042,12 +3036,8 @@ path_template = "/items"
 
     #[test]
     fn a_clients_own_capability_takes_the_own_table_and_a_written_key_wins() {
-        // The owner's decision of 2026-12-18 (HS-203), carried further on 2026-12-19: the
-        // three kinds a client's own part reaches its own services by take the HOST's own
-        // maxima where the part's `ceiling` leaves a key out — an own capability has no
-        // limit unless its definition writes one — while the menu's kinds keep
-        // [`CapKind::default_ceiling`]'s numbers, and the Git kinds are the same both ways.
-        for kind in [CapKind::Backend, CapKind::HttpApi, CapKind::HttpRoute] {
+        // Every own kind takes the same host defaults; the menu retains its table.
+        for kind in [CapKind::Backend, CapKind::HttpApi, CapKind::HttpRoute, CapKind::GitPush, CapKind::GitFetch] {
             let want = Ceiling { per_day: kind.default_ceiling().per_day, per_minute: None, concurrent: 64, body_max_bytes: BODY_CEILING, response_max_bytes: RESPONSE_CEILING, max_secs: MAX_SECS as u64 };
             assert_eq!(kind.default_own_ceiling(), want, "{}", kind.name());
             assert_eq!(want.per_day, kind.default_ceiling().per_day, "{}: the menu's daily number, never applied", kind.name());
@@ -3061,12 +3051,6 @@ path_template = "/items"
             let written = CeilingSpec { per_minute: Some(30), ..CeilingSpec::default() };
             assert_eq!(written.resolve_own(kind), Ceiling { per_minute: Some(30), ..want }, "{}: per_minute = 30 holds 30 a minute", kind.name());
             assert_eq!(written.resolve(kind), Ceiling { per_minute: Some(30), ..kind.default_ceiling() }, "{}: and the menu's for the rest", kind.name());
-        }
-        // The Git kinds: their defaults are already roomy, so both tables are the same.
-        for kind in [CapKind::GitPush, CapKind::GitFetch] {
-            assert_eq!(kind.default_own_ceiling(), kind.default_ceiling(), "{}", kind.name());
-            let none = CeilingSpec::default();
-            assert_eq!(none.resolve_own(kind), none.resolve(kind), "{}", kind.name());
         }
     }
 

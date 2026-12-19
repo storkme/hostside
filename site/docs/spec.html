@@ -4286,7 +4286,7 @@ guests, and, through the runner's <code>open</code>, the <strong>guest agent</st
 one (<a href="engine.html">docs/engine.md</a>). <code>/v1</code> keeps its paths, its identity
 by listener and its rules; what changed for a client is noted where it
 applies in the body.</em></p>
-<p>The gateway's optional <code>[own] ceiling</code> config table sets the host's maxima for a client's own capability: <code>per_minute</code>, <code>concurrent</code>, <code>body_max_bytes</code>, <code>response_max_bytes</code>, and <code>max_secs</code>. A definition that asks for more is refused; omitted keys take the host limit (Git kinds take the lower of that and their kind's default). Ceiling refusals at call time identify the number and its source; their error codes are unchanged. See <a href="cap.html#the-menu-etchostside-gatewayconfigtoml">the gateway reference</a>.</p>
+<p>The gateway's optional <code>[own] ceiling</code> config table sets the host's maxima for a client's own capability: <code>per_minute</code>, <code>concurrent</code>, <code>body_max_bytes</code>, <code>response_max_bytes</code>, and <code>max_secs</code>. A definition that asks for more is refused; omitted keys take the host limit. Ceiling refusals at call time identify the number and its source; their error codes are unchanged. See <a href="cap.html#the-menu-etchostside-gatewayconfigtoml">the gateway reference</a>.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
         <a class="next" href="./cli.html"><span>Next</span><strong>Command-line client →</strong></a>

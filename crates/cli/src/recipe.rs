@@ -2810,6 +2810,98 @@ mod tests {
         read_listing_from(dir, "x", source.map(Source::Given), &|_| {}, &move |fd| list(fd, &seen), &flag)
     }
 
+    /// The index judges regular files only: a directory holding tracked files, and a link git
+    /// does not track, are refused by their kind as they were, not called untracked.
+    #[test]
+    fn checkout_includes_refuse_a_directory_and_a_link_by_kind() {
+        let s = source_dir();
+        assert!(git_ok(&s, &["init", "-q"]));
+        put(&s, "crates/a/Cargo.toml", 0o644, "[package]\n");
+        assert!(git_ok(&s, &["add", "crates/a/Cargo.toml"]));
+        std::os::unix::fs::symlink("crates/a/Cargo.toml", s.join("link.toml")).unwrap();
+        let lines = read_from(&include_recipe("[\"crates\"]"), Some(&s)).unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with("which is a directory, not a regular file"), "{lines:?}");
+        let lines = read_from(&include_recipe("[\"link.toml\"]"), Some(&s)).unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with("which is a symlink, not a regular file"), "{lines:?}");
+        // A wildcard that meets the untracked link refuses by its kind too, as it did before.
+        let lines = read_from(&include_recipe("[\"*.toml\"]"), Some(&s)).unwrap_err();
+        assert!(lines.iter().any(|l| l.ends_with("which is a symlink, not a regular file")), "{lines:?}");
+    }
+
+    #[test]
+    fn checkout_includes_only_index_paths_and_reads_working_bytes() {
+        let s = source_dir();
+        assert!(git_ok(&s, &["init", "-q"]));
+        put(&s, ".gitignore", 0o644, ".env\n");
+        put(&s, ".env", 0o644, "secret\n");
+        put(&s, "untracked.txt", 0o644, "private\n");
+        put(&s, "tracked.txt", 0o644, "original\n");
+        assert!(git_ok(&s, &["add", "tracked.txt"]));
+        for name in [".env", "untracked.txt"] {
+            let r = include_recipe(&format!("[{name:?}]"));
+            let lines = read_from(&r, Some(&s)).unwrap_err();
+            assert_eq!(lines, [format!("recipe.toml: include: {} exists and git does not track it; a recipe reads only tracked files from a checkout (git add it, or copy it in yourself with hostside cp)", s.join(name).display())]);
+        }
+        let r = include_recipe("[\"*.txt\"]");
+        let (_, first) = read_from(&r, Some(&s)).unwrap();
+        assert_eq!(first.included, ["deps/tracked.txt"]);
+        put(&s, "tracked.txt", 0o644, "edited\n");
+        let (_, edited) = read_from(&r, Some(&s)).unwrap();
+        assert_ne!(first.digest, edited.digest);
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(edited.tar_gz.as_slice()));
+        let mut bytes = String::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap().ends_with("deps/tracked.txt") { entry.read_to_string(&mut bytes).unwrap(); }
+        }
+        assert_eq!(bytes, "edited\n");
+        assert!(git_ok(&s, &["add", "untracked.txt"]));
+        assert_eq!(read_from(&r, Some(&s)).unwrap().1.included, ["deps/tracked.txt", "deps/untracked.txt"]);
+        let nested = s.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(git_ok(&nested, &["init", "-q"]));
+        put(&nested, "inside.txt", 0o644, "nested\n");
+        assert!(git_ok(&nested, &["add", "inside.txt"]));
+        assert!(git_ok(&nested, &["-c", "user.name=dev", "-c", "user.email=dev@example.com", "commit", "-qm", "nested"]));
+        assert!(git_ok(&s, &["add", "nested"])); // A gitlink, not its contents.
+        let r = include_recipe("[\"**/*.txt\"]");
+        assert_eq!(read_from(&r, Some(&s)).unwrap().1.included, ["deps/tracked.txt", "deps/untracked.txt"]);
+        let raw = OsStr::from_bytes(b"raw-\xff.txt");
+        fs::write(s.join(raw), "raw\n").unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&s).arg("add").arg(raw).status().unwrap().success());
+        let packed = read_from(&r, Some(&s)).unwrap().1;
+        assert!(packed.entries.iter().any(|e| e.path == b"deps/raw-\xff.txt"));
+        put(&s, "crates/a/new.txt", 0o644, "subdirectory\n");
+        assert!(git_ok(&s, &["add", "crates/a/new.txt"]));
+        let r = include_recipe("[\"*.txt\"]");
+        assert_eq!(read_from(&r, Some(&s.join("crates/a"))).unwrap().1.included, ["deps/new.txt"]);
+        symlink("tracked.txt", s.join("link.txt")).unwrap();
+        assert!(git_ok(&s, &["add", "link.txt"]));
+        let r = include_recipe("[\"link.txt\"]");
+        assert!(read_from(&r, Some(&s)).unwrap_err()[0].contains("which is a symlink"));
+        let r = include_recipe("[\"crates/*/Cargo.toml\"]");
+        assert!(read_from(&r, Some(&s)).unwrap_err()[0].contains("matches no file"));
+    }
+
+    #[test]
+    fn question_marks_and_brackets_are_literal_in_checkout_includes() {
+        let s = source_dir();
+        assert!(git_ok(&s, &["init", "-q"]));
+        for name in ["tracked?.txt", "tracked[a].txt"] {
+            put(&s, name, 0o644, "tracked\n");
+            assert!(git_ok(&s, &["--literal-pathspecs", "add", name]));
+            let r = include_recipe(&format!("[{name:?}]"));
+            assert_eq!(read_from(&r, Some(&s)).unwrap().1.included, [format!("deps/{name}")]);
+        }
+        for name in ["loose?.txt", "loose[a].txt"] {
+            put(&s, name, 0o644, "untracked\n");
+            let r = include_recipe(&format!("[{name:?}]"));
+            assert_eq!(read_from(&r, Some(&s)).unwrap_err(), [format!("recipe.toml: include: {} exists and git does not track it; a recipe reads only tracked files from a checkout (git add it, or copy it in yourself with hostside cp)", s.join(name).display())]);
+        }
+    }
+
     fn include_lines(dir: &Path, source: Option<&Path>) -> Vec<String> {
         let shown = [(dir.display().to_string(), "R"), (source.map(|s| s.display().to_string()).unwrap_or_default(), "S")];
         read_from(dir, source).map(|_| ()).unwrap_err().into_iter().map(|mut l| {
@@ -2947,6 +3039,7 @@ mod tests {
             return;
         }
         put(&top, "Cargo.toml", 0o644, "[workspace]\n");
+        assert!(git(&["add", "Cargo.toml"]));
         let r = top.join(".hostside/env");
         fs::create_dir_all(&r).unwrap();
         put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"Cargo.toml\"]\n");
@@ -2955,8 +3048,9 @@ mod tests {
         assert_eq!(packed.included, ["deps/Cargo.toml"]);
         // And the checkout's own `.git` is never entered, even by a `**`.
         put(&top, ".git/Cargo.toml", 0o644, "not me");
-        put(&top, "sub/.git/Cargo.toml", 0o644, "not me");
         put(&top, "sub/deeper/Cargo.toml", 0o644, "me");
+        assert!(git(&["add", "sub/deeper/Cargo.toml"]));
+        put(&top, "sub/.git/Cargo.toml", 0o644, "not me");
         put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"**/Cargo.toml\"]\n");
         let (_, packed) = read_from(&r, None).unwrap();
         assert_eq!(packed.included, ["deps/Cargo.toml", "deps/sub/deeper/Cargo.toml"]);

@@ -404,8 +404,8 @@ order, each step the command of that name, by the same code:
    and last on stderr `hostside: sw-dev-12 is up; hostside shell sw-dev-12`.
 
 The push sends the commit, and the build reads the recipe directory and the
-files its `include` names as they are on disk, committed or not: an
-uncommitted change to one of them is in the environment, and not in the
+tracked files its `include` matches as they are on disk, including staged files:
+an uncommitted change to one of them is in the environment, and not in the
 sandbox's repository. When `git status --porcelain` is not empty after the
 push, one line on stderr says how many paths differ: `hostside: 3 paths differ
 from the commit; the sandbox has the commit, without them` (`1 path differs

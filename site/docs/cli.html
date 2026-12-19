@@ -408,8 +408,8 @@ stderr.</li>
 and last on stderr <code>hostside: sw-dev-12 is up; hostside shell sw-dev-12</code>.</li>
 </ol>
 <p>The push sends the commit, and the build reads the recipe directory and the
-files its <code>include</code> names as they are on disk, committed or not: an
-uncommitted change to one of them is in the environment, and not in the
+tracked files its <code>include</code> matches as they are on disk, including staged files:
+an uncommitted change to one of them is in the environment, and not in the
 sandbox's repository. When <code>git status --porcelain</code> is not empty after the
 push, one line on stderr says how many paths differ: <code>hostside: 3 paths differ from the commit; the sandbox has the commit, without them</code> (<code>1 path differs from the commit; the sandbox has the commit, without it</code>).</p>
 <p>If a step fails, <code>up</code> ends with that step's own exit status and prints no name

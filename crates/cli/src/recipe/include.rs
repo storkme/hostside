@@ -212,6 +212,20 @@ pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<S
     // Opened once, from `/`, a component at a time and through no link (a link put on the way
     // since it was resolved is refused); this descriptor is the root of the walk and of every read.
     let root = open_physical(&real, &src_shown).map_err(|line| vec![line])?;
+    let tracked = match nearest_marker(&real, &src_shown).map_err(|line| vec![line])? {
+        None => None,
+        Some(_) => {
+            let top = checkout_top(&real).map_err(|line| vec![format!("recipe.toml: include: {line}")])?;
+            let output = crate::git::local::git(&top).args(["ls-files", "-z"]).output()
+                .map_err(|e| vec![format!("recipe.toml: include: git could not list tracked files: {e}")])?;
+            if !output.status.success() {
+                return Err(vec!["recipe.toml: include: git could not list tracked files".into()]);
+            }
+            let prefix = real.strip_prefix(&top).expect("checkout top contains source").as_os_str().as_bytes().to_vec();
+            let paths: BTreeSet<Vec<u8>> = output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect();
+            Some((prefix, paths))
+        }
+    };
     let mut compiled = Vec::new();
     for p in &peek.patterns {
         compiled.push((p.clone(), parts(p).map_err(|why| vec![format!("recipe.toml: include: {why}")])?));
@@ -246,8 +260,27 @@ pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<S
     let mut files: BTreeMap<Vec<u8>, (u16, u64)> = BTreeMap::new();
     let mut problems = Vec::new();
     for (i, (text, _)) in compiled.iter().enumerate() {
-        let mine: Vec<&Hit> = hits.iter().filter(|h| h.pat == i).collect();
-        if mine.is_empty() {
+        let mut mine = Vec::new();
+        let mut refused = false;
+        for h in hits.iter().filter(|h| h.pat == i) {
+            // The index lists files: only a regular file is judged by it. A directory, a link or
+            // any other kind of entry goes on to its own refusal below, tracked or not, as
+            // before (a directory's name is never in the index, so it would read as untracked).
+            let is_tracked = h.kind != libc::S_IFREG || tracked.as_ref().is_none_or(|(prefix, paths)| {
+                let mut path = prefix.clone();
+                if !path.is_empty() { path.push(b'/'); }
+                path.extend_from_slice(&h.path);
+                paths.contains(&path)
+            });
+            if is_tracked {
+                mine.push(h);
+            } else if !text.as_bytes().contains(&b'*') {
+                let at = display(&src_shown, Path::new(OsStr::from_bytes(&h.path)));
+                problems.push(format!("recipe.toml: include: {at} exists and git does not track it; a recipe reads only tracked files from a checkout (git add it, or copy it in yourself with hostside cp)"));
+                refused = true;
+            }
+        }
+        if mine.is_empty() && !refused {
             problems.push(format!("recipe.toml: include: {text:?} matches no file in {src_shown}"));
         }
         for h in mine {

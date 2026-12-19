@@ -2471,6 +2471,40 @@ async fn dry_run_resolves_include_and_asks_the_broker_nothing() {
     }
 }
 
+/// A real build's dry run observes the index, and a plain source still reads its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn include_from_checkout_is_limited_to_tracked_files() {
+    let Some(top) = checkout("include-index", None) else { return };
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&top).args(args).status().unwrap().success());
+    std::fs::write(top.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(top.join(".env"), "secret\n").unwrap();
+    std::fs::write(top.join("loose.txt"), "loose\n").unwrap();
+    std::fs::write(top.join("tracked.txt"), "before\n").unwrap();
+    git(&["add", "tracked.txt"]);
+    let nowhere = Path::new("/nonexistent/api.sock");
+    for name in [".env", "loose.txt"] {
+        let d = recipe(&format!("setup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [{name:?}]\n"), &[]);
+        let o = hs(nowhere, &["environment", "build", "x", path(&d), "--source", path(&top), "--dry-run"]).await;
+        assert_eq!(o.code, 2, "{o:?}");
+        assert_eq!(o.stderr, format!("hostside: recipe.toml: include: {} exists and git does not track it; a recipe reads only tracked files from a checkout (git add it, or copy it in yourself with hostside cp)\n", top.join(name).display()));
+    }
+    let d = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"*.txt\"]\n", &[]);
+    let args = ["--json", "environment", "build", "x", path(&d), "--source", path(&top), "--dry-run"];
+    let first = hs(nowhere, &args).await;
+    assert_eq!(first.code, 0, "{first:?}");
+    assert_eq!(first.stderr, "");
+    assert_eq!(json_of(&first)["included"], json!(["deps/tracked.txt"]));
+    std::fs::write(top.join("tracked.txt"), "after\n").unwrap();
+    let edited = hs(nowhere, &args).await;
+    assert_ne!(json_of(&first)["recipe"], json_of(&edited)["recipe"]);
+    git(&["add", "loose.txt"]);
+    assert_eq!(json_of(&hs(nowhere, &args).await)["included"], json!(["deps/loose.txt", "deps/tracked.txt"]));
+    let plain = recipe(SIMPLE, &[("loose.txt", "plain\n")]);
+    let o = hs(nowhere, &["--json", "environment", "build", "x", path(&d), "--source", path(&plain), "--dry-run"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(json_of(&o)["included"], json!(["deps/loose.txt"]));
+}
+
 /// `up` on a recipe with no `include`: the checkout is its implicit source, which says nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn up_builds_a_recipe_without_include() {

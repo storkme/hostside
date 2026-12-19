@@ -43,8 +43,11 @@ not, though a better way to close one is welcome as an issue.
   gateway process ([docs/cap.md](docs/cap.md), *Known weaknesses*).
 - On your machine, `hostside up` and `hostside environment build` hold a
   cloned repository to their rules: what a clone brings (its tracked files,
-  its links and their names) cannot get a file from outside the checkout's
-  recipe directory uploaded, or your capabilities or keys sent without your
+  its links and their names) cannot get a file of yours uploaded that the
+  clone did not bring (a recipe reads its own directory and, through
+  `include`, only files git tracks: a file git ignores, such as your `.env`,
+  is not sent: named outright it refuses the build, and a wildcard does not
+  take it), or your capabilities or keys sent without your
   approval of that project on that host. They do not defend against a `.git`
   directory someone else wrote (an unpacked archive, a copied working tree):
   git itself runs what such a directory configures, so do not run

@@ -485,12 +485,19 @@ starts with `.` does (`.cargo/config.toml`, `.*/x`). Nothing else is special: `?
 is refused, naming it, when it is empty, starts with `/`, has an empty part (a
 `//` or a `/` at its end), a `.` part or a `..` part, or ends in `**`.
 
-**What is matched.** Files as they are on disk under the source, tracked or
-not, ignored or not: hostside does not read git's index or its ignore files. A
-caller that wants exactly a commit's files gives `--source` a directory that
-holds that commit's tree. The recipe directory is read the same way, as it is on disk: a build reads
-what is on disk, while `hostside up` pushes the commit. A recipe directory that lies inside the source is
-never matched: nothing under it is taken, since its files are entries of the
+**What is matched.** When the source is in a git checkout, only paths in
+that checkout's index are matched, including newly staged files. Each tracked
+file is read as it is on disk, including uncommitted edits; ignore files do not
+change whether a tracked path is included. A wildcard takes no untracked regular file, whether ignored or not. A literal path that exists but is untracked is refused: add it
+with `git add`, or copy it yourself with `hostside cp`. Files inside a submodule
+are not tracked by the outer checkout and are not matched from it. The index
+judges regular files only: a directory, a symlink or any other kind of entry
+that a pattern matches is refused by its kind, tracked or not (*What is
+walked*, below). A source outside a checkout is read as it is on disk, tracked
+or not. A caller that wants exactly a commit's files gives `--source` a
+directory holding that commit's tree, outside any checkout (inside one, the
+enclosing checkout's index judges it). The recipe directory itself is read as it is on disk. A recipe
+directory inside the source is never matched: its files are entries of the
 build directory at their own paths already.
 
 **Resolving without building.** `hostside environment build NAME DIR [--source
@@ -505,7 +512,8 @@ refused with `--if-changed` or `--wait`, which it would ignore.
 **What is walked.** The source's own path is resolved once, to its real path
 (a checkout is often reached through a link), and opened from `/` one
 component at a time, through no link; no link inside it is followed.
-The source directory is walked only as far as the patterns ask: a pattern with
+In a checkout, git lists the index once per build; paths are compared relative
+to the checkout top. The source directory is walked only as far as the patterns ask: a pattern with
 no `**` never goes where it cannot match. Never into a `.git` (a directory or a
 file, the name in any ASCII case: `.GIT` is the same directory on a
 case-insensitive file system), and never through a symlink. When the recipe directory is the source itself,

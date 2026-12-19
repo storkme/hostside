@@ -25,6 +25,7 @@ No release has been tagged yet. The first will be 0.2.0.
 
 | date | change |
 |---|---|
+| 2026-12-19 | **Breaking:** a recipe’s `include` from a git checkout reads only tracked paths, including staged files and working-tree edits. A literal untracked file now refuses the build; add it with `git add` or copy it yourself with `hostside cp`. Wildcards take no untracked regular file; a directory or a link is refused by its kind as before; sources outside checkouts are unchanged. ([docs/recipes.md](docs/recipes.md), *Files of the repository*) |
 | 2026-12-19 | `hostside network` prints one line for a session with nothing counted (`the running session: no names asked for, no capabilities called`), not the line about what the counts cover above an empty answer. ([docs/cli.md](docs/cli.md), *network*) |
 | 2026-12-19 | Uploads to `/work/.sb` or its descendants are refused as `broker_bad_request` (`not_under_work` from the agent); that directory is reserved for the agent's staging and workspace overlay. ([docs/engine.md](docs/engine.md), *files_put*) |
 | 2026-12-19 | Audit create and command rows shorten long `env_names` lists to leave room for their other details, including a trusted client's secret shape; `env_names_truncated` and `env_names_count` mark omitted names. ([SPEC.md](SPEC.md), *The audit*) |

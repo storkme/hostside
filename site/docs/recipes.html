@@ -488,12 +488,19 @@ neither <code>*</code> nor <code>**</code> matches a name that starts with <code
 starts with <code>.</code> does (<code>.cargo/config.toml</code>, <code>.*/x</code>). Nothing else is special: <code>?</code> and <code>[</code> are themselves. A pattern
 is refused, naming it, when it is empty, starts with <code>/</code>, has an empty part (a
 <code>//</code> or a <code>/</code> at its end), a <code>.</code> part or a <code>..</code> part, or ends in <code>**</code>.</p>
-<p><strong>What is matched.</strong> Files as they are on disk under the source, tracked or
-not, ignored or not: hostside does not read git's index or its ignore files. A
-caller that wants exactly a commit's files gives <code>--source</code> a directory that
-holds that commit's tree. The recipe directory is read the same way, as it is on disk: a build reads
-what is on disk, while <code>hostside up</code> pushes the commit. A recipe directory that lies inside the source is
-never matched: nothing under it is taken, since its files are entries of the
+<p><strong>What is matched.</strong> When the source is in a git checkout, only paths in
+that checkout's index are matched, including newly staged files. Each tracked
+file is read as it is on disk, including uncommitted edits; ignore files do not
+change whether a tracked path is included. A wildcard takes no untracked regular file, whether ignored or not. A literal path that exists but is untracked is refused: add it
+with <code>git add</code>, or copy it yourself with <code>hostside cp</code>. Files inside a submodule
+are not tracked by the outer checkout and are not matched from it. The index
+judges regular files only: a directory, a symlink or any other kind of entry
+that a pattern matches is refused by its kind, tracked or not (<em>What is
+walked</em>, below). A source outside a checkout is read as it is on disk, tracked
+or not. A caller that wants exactly a commit's files gives <code>--source</code> a
+directory holding that commit's tree, outside any checkout (inside one, the
+enclosing checkout's index judges it). The recipe directory itself is read as it is on disk. A recipe
+directory inside the source is never matched: its files are entries of the
 build directory at their own paths already.</p>
 <p><strong>Resolving without building.</strong> <code>hostside environment build NAME DIR [--source SOURCE] --dry-run</code> reads the recipe, resolves <code>include</code> and makes the digest,
 prints the digest and then one line for each included file (<code>deps/&lt;path&gt;</code>), and
@@ -505,7 +512,8 @@ refused with <code>--if-changed</code> or <code>--wait</code>, which it would ig
 <p><strong>What is walked.</strong> The source's own path is resolved once, to its real path
 (a checkout is often reached through a link), and opened from <code>/</code> one
 component at a time, through no link; no link inside it is followed.
-The source directory is walked only as far as the patterns ask: a pattern with
+In a checkout, git lists the index once per build; paths are compared relative
+to the checkout top. The source directory is walked only as far as the patterns ask: a pattern with
 no <code>**</code> never goes where it cannot match. Never into a <code>.git</code> (a directory or a
 file, the name in any ASCII case: <code>.GIT</code> is the same directory on a
 case-insensitive file system), and never through a symlink. When the recipe directory is the source itself,

@@ -85,7 +85,7 @@ rule below at once and binds nothing.
 | `[audit]` `retention_days` | 30 |
 | `[upstreams.<name>]` | where calls go, and the one place a credential is named: *Upstreams*, below |
 | `[capabilities."<name>"]` | below |
-| `[own]` | a trusted client's own capabilities (*below*): `allow_private`, optional and off by default; `sockets`, optional absolute directory for own Unix upstreams |
+| `[own]` | a trusted client's own capabilities (*below*): `allow_private`, optional and off by default; `sockets`, optional absolute directory for own Unix upstreams; `ceiling`, optional table of host limits for own capabilities |
 | `[host_callers.<name>]` | a caller on the host: `listen = { path, uid }`, and `[host_callers.<name>.grants."<capability>"]`, each grant's `limits` a table of whole numbers as TOML writes them (`nan`, `inf`, a datetime, or an array in its place, refused by `--check-config` naming the key, since 2026-12-15). Named `[agents.<name>]` until 2026-12-06: the old name is still read, with one warning (`<file>: `agents` is now `host_callers`; the old name is accepted for now`, at the check and once in the log at the start); a config that gives both is refused, naming both |
 
 Every capability:
@@ -96,9 +96,9 @@ Every capability:
 | `kind` | `backend`, `http_route`, `http_api`, `git_fetch` or `git_push` |
 | `upstream` | one of `[upstreams.*]`, of a kind this capability's kind goes with |
 | `description` | optional, 512 bytes: one line for a caller that asks what it holds |
-| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06) — **this row and its defaults are a menu capability's rules, the host's; a client's own capability (a definition in a sandbox's own part) takes the own row below the table instead** (*A trusted client's own capabilities*): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB), `max_secs` (1 to 3600): none zero. `max_secs` is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind of the menu (a client's own capability that leaves it out takes the own row's 3600 s). An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number — a client's own capability apart again: a `per_minute` its definition leaves out is none, the own row's |
+| `ceiling` | optional, and every key of it optional (the owner's decision, 2026-12-06) — **this row and its defaults are a menu capability's rules, the host's; a client's own capability (a definition in a sandbox's own part) takes the own row below the table instead** (*A trusted client's own capabilities*): a key left out is its **kind's default** (the table below), so a capability with no `ceiling` holds its kind's, and `ceiling = { per_day = 50 }` holds 50 a day and the default of the rest. The keys: `per_day`, `per_minute`, `concurrent`, `body_max_bytes` (at most 16 MiB, the front's own cap; `pack_max_bytes` is the same key by a push's name), `response_max_bytes` (at most 1 GiB), `max_secs` (1 to 3600): none zero. `max_secs` is the longest one call may take, from the gateway reading its head to the last byte of its answer; left out it is 600 seconds for every kind of the menu (a client's own capability that leaves it out takes the host's limit (3600 s by default)). An operator may lower or raise any key, one at a time. `--check-config` prints, per capability, the ceiling in force and the keys that took the default. **A config written before that decision keeps its meaning:** a ceiling that gives the four keys that were required then (`per_day`, `concurrent`, `body_max_bytes`, `response_max_bytes`) and leaves `per_minute` out has no minute's limit, as it had none. In any other ceiling, `per_minute` left out is the kind's number — a client's own capability apart again: a `per_minute` its definition leaves out is the host's value (none by default) |
 
-**Each kind's default ceiling.** The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited", with exceptions since, each its own: HS-159 (proposal 0014, `R-77`), a **trusted** client's sandboxes do not take the kind's `per_day` (*Grants*, *A trusted client's day*, below); and HS-203 (2026-12-18, carried further on 2026-12-19), a capability a **client** supplies has no limit unless its definition writes one: the own row below the table is the host's maxima. [deploy/hostside-gateway.toml](../deploy/hostside-gateway.toml) writes each of its ceilings whole; its numbers are its own.
+**Each kind's default ceiling.** The owner chose these numbers as the defaults (2026-12-06): strict rates, and sizes a tool can work with. A default is a security limit, never "unlimited", with exceptions since, each its own: HS-159 (proposal 0014, `R-77`), a **trusted** client's sandboxes do not take the kind's `per_day` (*Grants*, *A trusted client's day*, below); and HS-203 (2026-12-18, carried further on 2026-12-19), a capability a **client** supplies takes the host limits where its definition leaves a key out. [deploy/hostside-gateway.toml](../deploy/hostside-gateway.toml) writes each of its ceilings whole; its numbers are its own.
 
 | kind | `per_day` | `per_minute` | `concurrent` | `body_max_bytes` | `response_max_bytes` | `max_secs` |
 |---|---|---|---|---|---|---|
@@ -109,9 +109,9 @@ Every capability:
 | `git_fetch` | 200 | 20 | 4 | 2097152 | 268435456 | 600 |
 | a client's own `backend`, `http_route` or `http_api` | (the kind's, above; never applied) | none | 64 | 16777216 | 1073741824 | 3600 |
 
-The last row is a capability in a sandbox's own part (*A trusted client's own capabilities*), where its `ceiling` leaves a key out (the owner's decision of 2026-12-18, HS-203, carried further on 2026-12-19): **a client's own capability has no limit unless its definition writes one; these are the host's maxima**, never numbers chosen for the client. The `concurrent` 64 is the host's interim bound — nothing bounds a caller's calls in flight today, and a maximum an operator may set on it is a later ticket (HS-204). The strict rows are the operator's menu of tools on the host, not the client's. A key the part WRITES still wins, `ceiling.per_day` stays refused there (a call of its own spends no unit of a day, so the `per_day` cell never applies), and an own `git_fetch` or `git_push` takes the row of its kind above: their defaults are already roomy. Two bounds hold whatever the definition writes. The guest's capability front lets one sandbox hold 16 calls in flight at once (`INFLIGHT_MAX`, cap-front), and the gateway holds the request bodies it reads whole in one room of 64 MiB shared by every caller, 16 MiB of it to a caller (`BUFFER_BUDGET`, `BUFFER_PER_CALLER`, serve.rs), so a call may be refused `concurrency` while that room, not the ceiling, is full.
+The last row gives the built-in defaults for the host's `[own] ceiling`: an optional table whose optional keys are `per_minute`, `concurrent`, `body_max_bytes`, `response_max_bytes`, and `max_secs`. The defaults and maxima are respectively no minute limit, 64, 16777216, 1073741824, and 3600. Each written value must be a positive whole number at or below its maximum; `per_day` and unknown keys are errors. For example, `ceiling = { per_minute = 600, concurrent = 64, max_secs = 3600 }` under `[own]`. `--check-config` prints the values in force. A definition may ask for a lower value; a written value over the host's is refused. Git kinds default to the lower of their kind's number and the host's for each key. Menu capabilities are unaffected. A call of an own capability spends no unit of a day. The front's 16-call bound and the gateway's shared request-body room can also refuse calls independently of these ceilings.
 
-A **menu** ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit — of a menu capability. A client's own capability is apart: a `per_minute` its definition leaves out is none, the own row's, and the old-ceiling reading never applies there (it needs `per_day`, which an own part refuses). `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
+A **menu** ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit — of a menu capability. A client's own capability is apart: a `per_minute` its definition leaves out is the host's value (none by default), and the old-ceiling reading never applies there (it needs `per_day`, which an own part refuses). `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
 **Whose count each limit is.** `per_day` is one number for the client and the capability: every sandbox of the client spends it, so jobs run side by side use up one day together. `concurrent` and `per_minute` are counted for each sandbox by itself, and for each capability: a client's capability and the menu's of the same name are two, with a window each, so one's calls never count against the other's when a name changes supplier at a resume (proposal 0016, `R-88`); each window is kept across a stop and a resume as any is. The table under *Limits* below says where each is kept.
 
@@ -417,7 +417,7 @@ capability of the menu.
   refuse before it comes to that (below and *The menu*), so no such grant
   reaches the runner.
   `max_secs` is a capability ceiling, not a grant limit: a grant that names it is refused.
-  `GET /_grants` shows it in each capability's `limits` object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: `per_minute` under a ceiling written whole as before 2026-12-06 without it, `per_day` for a trusted client's sandbox where neither the ceiling nor the grant writes one (below), and `per_minute` for a client's own capability whose definition writes none (*A trusted client's own capabilities*: its other limits are the host's maxima).
+  `GET /_grants` shows it in each capability's `limits` object, with these five: the number in force for that sandbox's calls (the grant's where it gives one, else the ceiling's). A key with no limit is left out of the object: `per_minute` under a ceiling written whole as before 2026-12-06 without it, `per_day` for a trusted client's sandbox where neither the ceiling nor the grant writes one (below), and `per_minute` for a client's own capability when both its definition and the host leave it out (*A trusted client's own capabilities*: its other limits are the host's `[own] ceiling`, and a Git kind's are the lower of its kind's default and the host's).
   One above its ceiling, or zero, or a key the gateway does not know,
   refuses the grant: never clamped, never ignored (`P-17`). In the broker's
   config.toml, a grant's `limits` with a key the gateway does not know, or
@@ -472,8 +472,8 @@ capability of the menu.
   `daily_usage`) and never refused for the day; a count the store cannot
   take still refuses (`quota`), as for any. Every other key of a menu
   capability keeps the kind's default, `per_minute` among them; a client's
-  own capability has no `per_day` at all and takes the host's maxima for
-  the rest (*A trusted client's own capabilities*). `--check-config` judges the menu
+  own capability has no `per_day` at all and takes the host's `[own]
+  ceiling` for the rest (*A trusted client's own capabilities*). `--check-config` judges the menu
   alone, with no client in it, so its `ceiling in force` line still names
   the kind's `per_day`: for a trusted client's sandboxes it does not hold.
   Host callers are never trusted.
@@ -502,7 +502,7 @@ runner's client is [runner.md](runner.md), *The capability front*.
 | line | answer | |
 |---|---|---|
 | `{"op":"claim","instance":n,"slots":[[slot,generation],…]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | what the runner holds, each slot with the generation it last set it with, and which runner process it is: `instance` is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's `instance`, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number **and** generation **and** `instance`, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not `[slot, generation]` pairs, names a slot twice, or comes without `instance` or with one that is not an unsigned integer, is refused whole (`claim: slots: not [slot, generation] pairs`, `claim: a slot twice`, `claim: instance: not an unsigned integer`) and changes nothing. So is a claim under an `instance` other than the one the connection holding the registration claimed with, while that connection has not ended (`claim: another runner holds the registration`: *One runner at a time*, below). The runner's `set` for each claimed slot follows (*A reconnect*, below) |
-| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}},"own_grants":[…],"own":{…}\|null}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). `grants` is the menu's alone; `own_grants` (required, `[]` when none) names the part's capabilities the slot is granted, each of them in that line's part (HS-206; *One name, one capability*, below). A line without `own_grants`, or without `own`, is refused. The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands both to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
+| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}},"own_grants":[…],"own":{…}\|null}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). `grants` is the menu's alone; `own_grants` (required, `[]` when none) names the part's capabilities the slot is granted, each of them in that line's part (HS-206; *One name, one capability*, below). A line without `own_grants`, or without `own`, is refused. The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands both to the client (SPEC.md, *Capabilities*); the gateway's log records the word and, for an over-limit refusal, the key and the two numbers |
 | `{"op":"clear","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's end; `caps` is its counters (*Counters*) |
 | `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
 
@@ -644,9 +644,11 @@ gateway applies the menu's rules to each. They are the
 client's, not the operator's: the operator names none in a table and
 judges none, and each is held for one sandbox's session alone. An
 own capability is not one of the menu's grants (`NG-70`): no scope narrows
-one, and the operator's ceilings are not applied to one; its ceiling is its
-definition's own. A slot **holds** every capability of its part, and is
-**granted** one only where the `set`'s `own_grants` array names it. The `grants` map contains menu grants alone.
+one, and the menu's ceilings are not applied to one; it is bounded by the
+host's `[own] ceiling`: a key its definition writes holds if it is at or
+under the host's, and is refused over it. A slot **holds** every capability
+of its part, and is **granted** one only where the `set`'s `own_grants` array
+names it. The `grants` map contains menu grants alone.
 
 **The part.** A `set` carries it as `own`, beside `grants`:
 
@@ -664,7 +666,7 @@ definition's own. A slot **holds** every capability of its part, and is
 | | |
 |---|---|
 | `upstreams` | At most 8 in all. An `http` upstream takes `kind`, `base`, optional `auth` (`bearer` or `header` with `header`), and optional `timeout_secs`. A `github_app` takes exactly `kind`, `app_id`, `installations`, and optionally `api_base`, `git_base`, `timeout_secs`: the menu's defaults and checks apply. Both bases follow the same address rule as an own HTTP `base`. No `private_key_file`, `allow_private`, `ca_file`, or other key is accepted. A `unix` upstream takes `kind`, `socket` (a name of 1–64 ASCII letters, digits, `.`, `_` or `-`, not beginning with `.`) and optional `timeout_secs`; it takes no key or auth. The operator's `[own] allow_private` alone can lift the address rule. |
-| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused; the rest of the keys take the host's maxima where the part leaves one out (*Each kind's default ceiling*): a `backend`, an `http_route` or an `http_api` has no limit unless its definition writes one — no minute's limit, 64 calls in flight (the host's interim bound), 16 MiB a request body, 1 GiB a response and 3600 s a call; the Git kinds the menu's numbers, which are already roomy. A key the part writes wins, as for the menu's. GitHub route keys, including pull request keys, are refused on own routes. |
+| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused. Other keys take the host's `[own] ceiling` where left out (Git kinds take the lower of the host's and kind's defaults). A written key over the host's limit is refused with its `over_` word. GitHub route keys, including pull request keys, are refused on own routes. |
 | `keys` | For each authenticated HTTP upstream, a header value of 1 to 4096 bytes. For each GitHub App, required PEM text of 1 to 8192 bytes, an RSA private key in PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`) form. The gateway parses the same bytes as the menu's key loader; no host file is named or read. A key for an unknown upstream is `no_upstream`; a key for an HTTP upstream with no auth is `key`. |
 
 An own `git_fetch` takes `kind`, `description`, `upstream`, `permissions`,
@@ -714,14 +716,18 @@ never echoed as it came: where the name is off the rule, the literal
 | `address` | a `base` that is not `https` and a name, while `[own] allow_private` is off |
 | `socket` | `[own] sockets` is unset; the client name is not a plain segment; its directory is absent, a symlink, not a directory, or owned by root or the gateway's user; or the socket root is no longer safe at a later `set` (a symlink, owned by neither root nor the gateway's user, or writable by group or others) |
 | `per_day` | `ceiling.per_day`, written |
+| `over_per_minute` | the written minute limit exceeds the host limit |
+| `over_concurrent` | the written concurrency limit exceeds the host limit |
+| `over_body_max_bytes` | the written request body limit exceeds the host limit |
+| `over_response_max_bytes` | the written response limit exceeds the host limit |
+| `over_max_secs` | the written time limit exceeds the host limit |
 | `upstream` | a capability whose `upstream` the part does not hold |
 | `no_key` | an authenticated HTTP upstream or GitHub App without a key in `keys` |
 | `key` | an HTTP key outside 1 to 4096 bytes or not a header value; an App key outside 1 to 8192 bytes or not a supported PEM key; or a key for an HTTP upstream without `auth` |
 | `no_upstream` | a key for an upstream the part does not name |
 
-Those thirteen are every word a refusal of a part ends with (`own::WORDS`;
-a test holds the list to the gateway's). The gateway's log keeps the word
-alone, in the `set refused` line every refused `set` makes (*Logs*).
+Those eighteen are every word a refusal of a part ends with (`own::WORDS`;
+a test holds the list to the gateway's). The gateway's log keeps the word in the `set refused` line; for an over-limit refusal it also logs the key, the requested number and the host number (*Logs*).
 
 **What a `set` does to the part.** Judged before anything is touched:
 
@@ -798,11 +804,13 @@ An own Git call uses the menu's smart HTTP exchange and push ref policy. Its tok
 memory, per sandbox and name (*Limits*); a slot's `clear` and `counts`
 answer an own name's counters under its name, with `"supplier": "client"`
 (a menu name's say `"host"`). **No unit
-of a day** (`NG-71`, `K-150`): `per_day` is refused in a definition, the
-defaults for the other five keys are the own row's, the host's maxima — no
-minute's limit, `concurrent` 64, a request body of 16 MiB, a response of
-1 GiB and a call of 3600 s, an own `git_fetch` or `git_push` its menu row
-— and a call to an own name never
+of a day** (`NG-71`, `K-150`): `per_day` is refused in a definition, and
+for a key its `ceiling` leaves out, an `http_api`, an `http_route` or a
+`backend` takes the host's `[own] ceiling` value for that key — the
+built-in maximum when the operator wrote none (no minute's limit,
+`concurrent` 64, a request body of 16 MiB, a response of 1 GiB, a call of
+3600 s) — and an own `git_fetch` or `git_push` the lower of its kind's
+number and the host's — and a call to an own name never
 reads or raises the daily store, so a name a client invents is no row
 there. Both counts start again when the gateway restarts, as the menu's do.
 
@@ -984,18 +992,20 @@ own answer.
 | `scope` | 403 | a path outside the capability's prefixes or its template; a repository or a placeholder's value outside the grant; an owner the gateway acts for no installation of; a push that names a ref it may not write; under the ownership rule, a pull request that is not one made from the grant's own branches (or a number that is not a number); under `github_pull_head_key`, a new pull request whose head is a branch outside them |
 | `content` | 422 | under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or `null`; an `@` where `no_mentions` takes none; a value `body_values` does not list; a key `body_require` names that is not there; a head that is missing or is not a plain branch name. "Change what you sent", where `scope` says "this is not yours to touch" |
 | `bad_request` | 400, 404, 405, 408, 415 | a path not in the plain form; not `/call/…`; a method or a query the entry does not take; HTTP/1.0; a body that did not arrive; for Git, a path that is not a service's, a wrong `Content-Type`, a `Content-Encoding`, a `Git-Protocol`, or a push whose bytes are not a push this gateway reads |
-| `too_large` | 413, 502 | a request body over the limit (413); a tool's answer that says it is over the limit (502) |
-| `concurrency` | 429 | too many of the capability's calls in flight; or no room to hold another request body |
-| `rate_limit` | 429 | the minute is used up |
+| `too_large` | 413, 502 | `the request body is over this capability's limit (N bytes: SOURCE)` (413); `the tool's answer is over this capability's limit (N bytes: SOURCE)` (502) |
+| `concurrency` | 429 | `too many of this capability's calls are in flight (N at once: SOURCE)`; or no room to hold another request body, with a separate sentence |
+| `rate_limit` | 429 | `this capability's calls per minute are used up (N a minute: SOURCE)` |
 | `quota` | 429 | the day is used up |
 | `revoked` | 403 | the grant went while the call was being sent |
 | `upstream_error` | 502 | no tool answering; an upstream that could not be connected to (its name refused by the address rule, TLS that did not verify; an own upstream the same); a token that could not be minted; an answer the gateway cannot frame; under the ownership rule, GitHub answering the gateway's question with anything but a `200` or a `404` |
-| `upstream_timeout` | 504 | no response head within the upstream's `timeout_secs` (the gateway's own question included) |
+| `upstream_timeout` | 504 | no response head within the upstream's `timeout_secs` (the gateway's own question included); a ceiling deadline before the head says `no answer within the exchange's time (N seconds: SOURCE)` |
 | `other` | 500 | a `Capability-*` header from a guest's front |
 
 These are the broker's own closed words for a session's capability
 counters (`crates/broker/src/audit.rs`, `CAP_WORDS`), and a test holds the
 two lists together. (`budget` is the broker's too; nothing says it yet.)
+
+Ceiling refusals append the number and its source to the existing sentence: `(N a minute: SOURCE)`, `(N at once: SOURCE)`, `(N bytes: SOURCE)`, or `(N seconds: SOURCE)`. SOURCE is `this capability's ceiling on the host's menu`, `the limit its definition asks for`, or `this host's limit for a client's own capabilities`; a sandbox's lowered grant says `this sandbox's own limit` and a host caller's says `this caller's own limit`. The sentences are `this capability's calls per minute are used up`, `too many of this capability's calls are in flight`, `the request body is over this capability's limit`, `the tool's answer is over this capability's limit`, `the request body did not arrive in time`, and `no answer within the exchange's time`. Body-room refusals keep their existing sentences. When a response is cut mid-stream no sentence can be sent: the gateway logs the limit and its source with the cut, and `GET /_grants` shows the limit in force.
 
 ### Bodies and answers
 
@@ -1027,7 +1037,7 @@ two lists together. (`budget` is the broker's too; nothing says it yet.)
 - **An answer is cut** at `response_max_bytes`, when its grant goes, and at
   its capability ceiling's `max_secs` after the request began (600 s when
   left out of a menu capability's ceiling; a client's own capability that
-  leaves it out takes the own row's 3600 s), whether or not its caller is still reading
+  leaves it out takes the host's limit (3600 s by default)), whether or not its caller is still reading
   it: a caller that stops reading is cut by the connection's end, not by the
   next byte it asks for. The wait for an answer's head (and for a second one
   after a `401`, and the waits and answers for a token minted a moment ago,
@@ -2148,7 +2158,7 @@ ended. **A call that was sent and then refused before any of its answer
 was passed on is a `refused:<word>` row with `end = "refused"`**, not a
 `granted` one: `refused:upstream_timeout` (no head within the upstream's
 `timeout_secs`, or within the capability's `max_secs`, 600 s when left out
-of a menu capability's ceiling, 3600 s for a client's own capability that
+of a menu capability's ceiling, the host's limit (3600 s by default) for a client's own capability that
 leaves it out), `refused:revoked` (the grant
 went while the head was awaited), `refused:upstream_error` (the
 connection failed after the request left, or the answer was not framed)
@@ -2243,7 +2253,7 @@ and errors by closed word. No capability's name, no path, nothing a
 caller sent, and of an upstream that failed only why, in a closed word:
 not its name, its address or its answer (`G-9`). A refused `own` part
 makes the same `set refused` line as a refused grant, with its word alone
-(one of the thirteen, *A trusted client's own capabilities*): never a
+(one of the eighteen, *A trusted client's own capabilities*): never a
 base, a host, a header's name, a path or a key. A request made again
 for a token minted a moment ago is a line at `INFO`, told when the wait
 is over and the request goes out (a call that ended during its wait says
@@ -2892,7 +2902,7 @@ ignored:
 | `HOSTSIDE_HOLD_MCP_TOKEN_FILE` | an absolute path of a file on the host holding the bearer token, one line. A regular file, not a link, its path of the characters `A-Z a-z 0-9 . _ / + -` only (no spaces, no `.` or `..` component). Its content is held to the gateway's rule for a secret: printable ASCII, the whole file at most 64 KiB (`secret.rs`'s own limit), at most one line ending, at its end. **The stack mounts your file read-only into the container**, so the container's root can read it, and installs a 0400 copy for the gateway's uid; a file open to group or other on the host is warned of, not refused. It is never printed and never copied into `$HOSTSIDE_HOLD_DIR` |
 
 *What a consumer meets of the gateway* (each is *A call*, *Bodies and answers* and *Upstreams*,
-above, made concrete): a call is **cut at its capability's `max_secs`** (600 s when left out of a menu capability's ceiling; a client's own capability, the own row's 3600 s), a stream that is still going included; an answer
+above, made concrete): a call is **cut at its capability's `max_secs`** (600 s when left out of a menu capability's ceiling; a client's own capability, the host's limit (3600 s by default)), a stream that is still going included; an answer
 must say its length or be chunked, and one that ends with its connection is `upstream_error`;
 a request body is **read whole** before it is sent on (a route's always, a backend's when it is
 chunked), and a route's is at most 4 MiB here, an answer at most 8 MiB; a call's connection to

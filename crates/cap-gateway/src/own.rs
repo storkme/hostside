@@ -81,6 +81,12 @@ pub const NO_UPSTREAM: &str = "no_upstream";
 pub const NO_KEY: &str = "no_key";
 pub const KEY: &str = "key";
 pub const PER_DAY: &str = "per_day";
+pub const OVER_PER_MINUTE: &str = "over_per_minute";
+pub const OVER_CONCURRENT: &str = "over_concurrent";
+pub const OVER_BODY_MAX_BYTES: &str = "over_body_max_bytes";
+pub const OVER_RESPONSE_MAX_BYTES: &str = "over_response_max_bytes";
+pub const OVER_MAX_SECS: &str = "over_max_secs";
+
 pub const NOT_ALLOWED: &str = "not_allowed";
 pub const ADDRESS: &str = "address";
 pub const BAD_DEFINITION: &str = "bad_definition";
@@ -91,7 +97,7 @@ pub const UNTRUSTED: &str = "untrusted";
 /// Every word a refusal of an own part ends with (docs/cap.md, *Own
 /// capabilities*). A closed list: the runner's log may carry the gateway's
 /// `error` whole, and a client reads it, so nothing a sender wrote is in it.
-pub const WORDS: [&str; 13] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, PER_DAY, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
+pub const WORDS: [&str; 18] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, OVER_BODY_MAX_BYTES, OVER_CONCURRENT, OVER_MAX_SECS, OVER_PER_MINUTE, OVER_RESPONSE_MAX_BYTES, PER_DAY, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
 
 /// The keys an own upstream's definition, its `auth`, an own capability's and
 /// its `ceiling` may hold. Other keys are [`NOT_ALLOWED`], including
@@ -152,6 +158,7 @@ pub struct Setting {
     /// host or its network. Off, it is `https`, to a name, at public addresses
     /// only, as a menu's upstream is without `allow_private`.
     pub allow_private: bool,
+    pub ceiling: config::OwnCeiling,
     /// Operator's root for per-client socket directories.
     pub sockets: Option<PathBuf>,
     /// A seam for tests, as `Target::with_resolver`: the addresses an own
@@ -164,7 +171,7 @@ pub struct Setting {
 impl Default for Setting {
     /// Nothing private, and the system's own answers.
     fn default() -> Setting {
-        Setting { addrs: Arc::new(Own::fixed(Vec::new())), allow_private: false, sockets: None, resolver: None, gateway_uid: config::euid() }
+        Setting { addrs: Arc::new(Own::fixed(Vec::new())), allow_private: false, ceiling: config::OwnCeiling::default(), sockets: None, resolver: None, gateway_uid: config::euid() }
     }
 }
 
@@ -443,7 +450,7 @@ pub fn judge(part: &Value, setting: &Setting) -> Result<Arc<OwnSet>, Refused> {
     let menu: BTreeMap<String, Upstream> = ups.iter().filter_map(|(name, up)| up.menu.as_ref().map(|u| (name.clone(), u.clone()))).collect();
     let mut caps = BTreeMap::new();
     for (name, def) in capabilities {
-        caps.insert(name.clone(), judge_capability(name, def, &ups)?);
+        caps.insert(name.clone(), judge_capability(name, def, &ups, setting.ceiling)?);
     }
     // Keys: one for each upstream that sends one, and for no other. A key for an upstream the part
     // does not name is `no_upstream`; one for an upstream that has no `auth` is `key`, as no key
@@ -625,7 +632,7 @@ fn plain_socket_name(name: &str) -> bool {
 /// own check against the part's upstreams; its grant is its ceiling's (the kind's OWN
 /// default where the part leaves a key out, [`config::CapKind::default_own_ceiling`]),
 /// with no scope, and no day. Its definition is kept behind [`OwnCapability`].
-fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstream>) -> Result<(OwnCapability, Arc<Held>), Refused> {
+fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstream>, host: config::OwnCeiling) -> Result<(OwnCapability, Arc<Held>), Refused> {
     let plain = config::valid_cap_name(name);
     let no = |word: &str| Refused::of("capability", name, plain, word);
     if !plain {
@@ -655,9 +662,30 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
             }
         }
     }
+    // Inspect written numbers before deserializing into narrower menu types, so even
+    // a large concurrent value is refused as over the host's limit.
+    let max = host.resolve(config::CapKind::HttpApi);
+    if let Some(written) = def.get("ceiling").and_then(Value::as_object) {
+        let checks = [
+            (written.get("per_minute"), max.per_minute, OVER_PER_MINUTE),
+            (written.get("concurrent"), Some(u64::from(max.concurrent)), OVER_CONCURRENT),
+            (written.get("body_max_bytes").or_else(|| written.get("pack_max_bytes")), Some(max.body_max_bytes), OVER_BODY_MAX_BYTES),
+            (written.get("response_max_bytes"), Some(max.response_max_bytes), OVER_RESPONSE_MAX_BYTES),
+            (written.get("max_secs"), Some(max.max_secs), OVER_MAX_SECS),
+        ];
+        for (asked, limit, word) in checks {
+            if let (Some(asked), Some(limit)) = (asked.and_then(Value::as_u64), limit) {
+                if asked > limit {
+                    tracing::warn!(key = word.trim_start_matches("over_"), asked, limit, "own capability exceeds host ceiling");
+                    return Err(no(word));
+                }
+            }
+        }
+    }
     // The rest is the menu's reading of the capability, and the menu's rules for it: a fault's
     // message may quote the definition, so the word alone is taken, and the fault kept nowhere.
     let cap: Capability = serde_json::from_value(Value::Object(def.clone())).map_err(|_| no(BAD_DEFINITION))?;
+    let (resolved, sources) = cap.ceiling_spec().resolve_own_on(cap.kind(), host);
     let up = ups.get(cap.upstream());
     if let Some(up) = up {
         let is_unix = matches!(up.menu, Some(Upstream::Unix { .. }));
@@ -679,7 +707,8 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         return Err(Refused::of("capability", name, plain, word));
     }
     if matches!(cap, Capability::Backend { .. }) {
-        let grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        let mut grant = resolved.judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        grant.sources = sources;
         return Ok((OwnCapability::new(cap), Held::own(grant)));
     }
     if let Capability::GitFetch { upstream, repos, .. } | Capability::GitPush { upstream, repos, .. } = &cap {
@@ -690,9 +719,10 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         // checked against the installations by the menu's validation above.
         let patterns = repos.clone().unwrap_or_else(|| installations.keys().map(|owner| format!("{owner}/*")).collect());
         let repos = scope::RepoSet(patterns.iter().map(|p| scope::RepoPat::parse(p).expect("validated repository pattern")).collect());
-        let mut grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+        let mut grant = resolved.judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
         grant.scope = serde_json::json!({"repos": patterns});
         grant.rules = scope::Rules::Git { repos, push: cap.push_policy() };
+        grant.sources = sources;
         return Ok((OwnCapability::new(cap), Held::own(grant)));
     }
     let (allow_headers, upstream, names) = match &cap {
@@ -708,7 +738,8 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         return Err(no(word));
     }
     // Its grant: the ceiling's, with no scope to hold and no unit of a day.
-    let mut grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+    let mut grant = resolved.judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
+    grant.sources = sources;
     grant.rules = scope::route_rules(&grant.scope, &names, false, None, None).map_err(|_| no(BAD_DEFINITION))?;
     Ok((OwnCapability::new(cap), Held::own(grant)))
 }
@@ -716,6 +747,18 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_limits_over_host_are_refused_in_key_order() {
+        let setting = Setting { ceiling: config::OwnCeiling { per_minute: Some(3), concurrent: Some(2), body_max_bytes: Some(10), response_max_bytes: Some(20), max_secs: Some(30) }, ..Setting::default() };
+        let mut part = json!({"upstreams":{"tool":{"kind":"unix","socket":"notes.sock"}}, "capabilities":{"notes":{"kind":"backend","upstream":"tool","methods":["GET"],"allow_prefixes":["/"]}}});
+        for (key, value, word) in [("per_minute", 4, OVER_PER_MINUTE), ("concurrent", 3, OVER_CONCURRENT), ("body_max_bytes", 11, OVER_BODY_MAX_BYTES), ("response_max_bytes", 21, OVER_RESPONSE_MAX_BYTES), ("max_secs", 31, OVER_MAX_SECS)] {
+            part["capabilities"]["notes"]["ceiling"] = json!({key: value});
+            assert_eq!(refused(&part, &setting), format!("own: capability notes: {word}"));
+        }
+        part["capabilities"]["notes"]["ceiling"] = json!({"per_minute": 4, "concurrent": 3});
+        assert_eq!(refused(&part, &setting), "own: capability notes: over_per_minute");
+    }
 
     #[test]
     fn client_directory_owner_excludes_root_and_gateway() {
@@ -894,6 +937,13 @@ mod tests {
         for (part, r#where, word) in cases {
             let e = refused(&part, &Setting::default());
             assert_eq!(e, format!("own: {where}: {word}"), "of {part}");
+            said.insert(word);
+        }
+        let ceiling = config::OwnCeiling { per_minute: Some(1), concurrent: Some(1), body_max_bytes: Some(1), response_max_bytes: Some(1), max_secs: Some(1) };
+        let setting = Setting { ceiling, ..Setting::default() };
+        for (key, word) in [("per_minute", OVER_PER_MINUTE), ("concurrent", OVER_CONCURRENT), ("body_max_bytes", OVER_BODY_MAX_BYTES), ("response_max_bytes", OVER_RESPONSE_MAX_BYTES), ("max_secs", OVER_MAX_SECS)] {
+            let part = json!({"upstreams": {"tool": {"kind": "unix", "socket": "tool.sock"}}, "capabilities": {"x": {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/"], "ceiling": {key: 2}}}});
+            assert_eq!(refused(&part, &setting), format!("own: capability x: {word}"));
             said.insert(word);
         }
         // A socket needs the registration's principal and operator setting.
@@ -1105,6 +1155,15 @@ mod tests {
             }
             assert_eq!(format!("{err:?}"), format!("Refused({:?})", err.to_string()), "{what}");
             said.insert(err.0.rsplit(' ').next().unwrap().to_string());
+        }
+        let setting_small = Setting { ceiling: config::OwnCeiling { per_minute: Some(1), concurrent: Some(1), body_max_bytes: Some(1), response_max_bytes: Some(1), max_secs: Some(1) }, ..Setting::default() };
+        for (key, word) in [("per_minute", OVER_PER_MINUTE), ("concurrent", OVER_CONCURRENT), ("body_max_bytes", OVER_BODY_MAX_BYTES), ("response_max_bytes", OVER_RESPONSE_MAX_BYTES), ("max_secs", OVER_MAX_SECS)] {
+            let mut part = good.clone();
+            part["capabilities"]["search.query"]["ceiling"] = json!({key: 2});
+            let err = judge(&part, &setting_small).unwrap_err().to_string();
+            clean(key, &err);
+            assert_eq!(err, format!("own: capability search.query: {word}"));
+            said.insert(word.to_string());
         }
         assert_eq!(said, WORDS.iter().filter(|w| **w != UNTRUSTED && **w != SOCKET).map(|w| w.to_string()).collect(), "every other word is said by a broken recognisable definition");
 

@@ -14,6 +14,7 @@ conf_dir = "/etc/hostside-gateway/conf.d"
 
 # For trusted clients' own socket tools, create per-client directories first.
 # [own]
+# ceiling = { per_minute = 600, concurrent = 64, max_secs = 3600 }
 # sockets = "/run/hostside-own"
 
 [listen]

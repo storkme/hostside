@@ -962,6 +962,11 @@ pub const OWN_WORDS: &[&str] = &[
     "not_a_part",
     "not_allowed",
     "per_day",
+    "over_per_minute",
+    "over_concurrent",
+    "over_body_max_bytes",
+    "over_response_max_bytes",
+    "over_max_secs",
     "socket",
     "too_many",
     "untrusted",
@@ -2914,6 +2919,25 @@ mod tests {
         assert_eq!(e.to_string(), "the gateway refused the registration: per_day");
     }
 
+    /// HS-204: each of the five `over_` words a gateway reply may end with, on a capability
+    /// named as the menu's rule takes it, is an own refusal carrying that word; a plain word
+    /// that is none of the closed ones is still the one generic refusal.
+    #[test]
+    fn each_over_word_is_an_own_refusal_and_an_unknown_word_is_generic() {
+        for word in ["over_per_minute", "over_concurrent", "over_body_max_bytes", "over_response_max_bytes", "over_max_secs"] {
+            let e = check_ok(&serde_json::json!({ "ok": false, "error": format!("own: capability notes: {word}") })).unwrap_err();
+            assert_eq!(e, SetError::Own { place: "capability notes".into(), word }, "{word}");
+            assert_eq!(e.to_string(), format!("the gateway refused the registration: {word}"), "the word alone: {word}");
+            assert_eq!(refused_word(&e), word, "{word}");
+        }
+        // An unknown word is no own refusal: the one fixed refusal, nothing passed on.
+        for odd in ["own: capability notes: over_per_hour", "own: capability notes: over"] {
+            let e = check_ok(&serde_json::json!({ "ok": false, "error": odd })).unwrap_err();
+            assert_eq!(e, SetError::Other(REFUSED.to_string()), "{odd:?}");
+            assert_eq!(refused_word(&e), "refused", "{odd:?}");
+        }
+    }
+
     /// A reply that speaks of a part (`own: …`) is never the gateway's answer to a `claim` or
     /// to a `clear`, and is not passed on as one: `refused`, where its plain words would have
     /// gone ([`refused`]).
@@ -3317,6 +3341,57 @@ mod tests {
             let s = st.lock().unwrap();
             assert_eq!(s.sets[s.sets.len() - 2]["own"], part.0);
             assert_eq!(s.sets.last().unwrap()["own"], part.0);
+        }
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    /// HS-204 after HS-206: the re-registration of a slot whose part writes more than a
+    /// restart's lowered `[own] ceiling` takes is refused (`own: capability foo:
+    /// over_concurrent`), and nothing is registered for the slot; the runner keeps it in
+    /// `active` with its part, and a later change of grants (`own_grants: ["foo"]`) sends the
+    /// part beside its names — the line carries both — and is answered with the gateway's own
+    /// refusal, `SetError::Own` with the word.
+    #[tokio::test]
+    async fn a_change_of_grants_after_a_refused_re_registration_carries_the_part_and_names_and_answers_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        // The part's capability takes the menu entry's name, and writes the limit a lowered
+        // ceiling refuses: `concurrent = 8` under a host that now takes 4.
+        let part = OwnPart::of_body(Some(serde_json::json!({
+            "upstreams": { "search": { "kind": "http", "base": "https://foo.ownpart.example.com/v1", "auth": { "kind": "bearer" } } },
+            "capabilities": { "foo": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}", "ceiling": { "concurrent": 8 } } },
+            "keys": { "search": "OWN-KEY-a1" }
+        }))).unwrap().unwrap();
+        let grants = serde_json::json!({});
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), grants.clone(), OwnArg::Replace(Some(part.clone()), vec!["foo".into()])).await.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        drop(conn.take());
+        // The restart: the table is empty, and the gateway refuses the part's written limit.
+        st.lock().unwrap().slots.clear();
+        st.lock().unwrap().refuse_set = Some((0, "own: capability foo: over_concurrent"));
+        let (stop, task) = standin(&sock, &st);
+        conn = Some(connect_and_claim(&sock, None, 42, &active).await.unwrap());
+        assert!(st.lock().unwrap().slots.is_empty(), "the re-registration was refused");
+        assert_eq!(active[&0].own.as_ref().unwrap().0["capabilities"]["foo"]["ceiling"]["concurrent"], 8, "the runner keeps the part");
+        // A change of grants for the slot: the line carries the part and `own_grants`, and the
+        // caller gets the own refusal with the word.
+        let result = handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), grants, OwnArg::Change(vec!["foo".into()])).await;
+        assert_eq!(result, Err(SetError::Own { place: "capability foo".into(), word: "over_concurrent" }), "{result:?}");
+        {
+            let s = st.lock().unwrap();
+            assert!(s.sets.len() >= 2, "the reconnect's set and the change's: {:?}", s.sets);
+            for line in &s.sets {
+                assert_eq!(line["own_grants"], serde_json::json!(["foo"]), "{line}");
+                assert_eq!(line["own"], part.0, "the part rides the line: {line}");
+                assert_eq!(line["grants"], serde_json::json!({}), "{line}");
+            }
         }
         stop.send(true).unwrap();
         task.await.unwrap();

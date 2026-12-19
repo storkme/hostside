@@ -1665,8 +1665,10 @@ peer's uid against the directory owner before writing (see <a href="cap.html">do
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (<code>H-55</code>). An own
 capability is not one of the menu's grants (<code>NG-70</code>): each is <strong>held</strong> by
-its sandbox, <strong>granted</strong> only where the start's <code>grants</code> names it (proposal
-0016, <code>R-90</code>), and nothing of the menu attaches to it. The field is <code>own</code>, on a create and on
+its sandbox, <strong>granted</strong> only where the start's <code>grants</code> names it — a name
+the broker sends the runner in <code>own_grants</code>, the gateway taking a client's
+granted names from that field alone and refusing a key of <code>grants</code> the part
+has (proposal 0016, <code>R-90</code>; HS-206) — and nothing of the menu attaches to it. The field is <code>own</code>, on a create and on
 a resume that boots, and its shape is docs/cap.md's: <code>upstreams</code> (at most 8),
 <code>capabilities</code> (at most 8, each named by the rule a grant's name keeps, with
 no prefix: <code>own.x</code> and <code>search</code> alike) and <code>keys</code> (one for each
@@ -1765,7 +1767,9 @@ upstream, a key or a capability: <code>capability search.query</code> names the
 one refused) and <code>word</code>, one of the closed list docs/cap.md gives
 (<code>untrusted</code>, <code>not_a_part</code>, <code>too_many</code>, <code>bad_definition</code>, <code>kind</code>,
 <code>not_allowed</code>, <code>address</code>, <code>no_key</code>, <code>no_upstream</code>, <code>upstream</code>, <code>key</code>,
-<code>per_day</code>, <code>socket</code>), which quotes nothing of a definition. Both reach the client
+<code>per_day</code>, <code>over_per_minute</code>, <code>over_concurrent</code>, <code>over_body_max_bytes</code>,
+<code>over_response_max_bytes</code>, <code>over_max_secs</code>, <code>socket</code>), which quotes
+nothing of a definition. Both reach the client
 only in the gateway's own forms; anything else the runner says of a part is
 <code>broker_upstream</code>, as any other runner failure. Nothing boots: a create
 that fails is deleted, and a resume leaves its sandbox stopped and kept,
@@ -3195,8 +3199,9 @@ the kind's default for every client, <code>per_minute</code> among them (it boun
 guest, and the GitHub ownership rule needs it to be a number). A client
 without the key has the kind's default as before. A capability a client
 supplies — one in a sandbox's own part (HS-203) — is a table of its own:
-no <code>per_day</code>, and the host's maxima for the keys its definition leaves out
-(docs/cap.md, <em>Each kind's default ceiling</em>, the own row).</p>
+no <code>per_day</code>, and the host's <code>[own] ceiling</code> for the keys its definition
+leaves out (the built-in maxima when the operator wrote none; docs/cap.md,
+<em>Each kind's default ceiling</em>, the own row).</p>
 <ul>
 <li>The day's calls are still counted, by client and capability, as for any
 client: <code>GET /_grants</code> shows <code>used_today</code>, and leaves <code>per_day</code> out of
@@ -4281,6 +4286,7 @@ guests, and, through the runner's <code>open</code>, the <strong>guest agent</st
 one (<a href="engine.html">docs/engine.md</a>). <code>/v1</code> keeps its paths, its identity
 by listener and its rules; what changed for a client is noted where it
 applies in the body.</em></p>
+<p>The gateway's optional <code>[own] ceiling</code> config table sets the host's maxima for a client's own capability: <code>per_minute</code>, <code>concurrent</code>, <code>body_max_bytes</code>, <code>response_max_bytes</code>, and <code>max_secs</code>. A definition that asks for more is refused; omitted keys take the host limit (Git kinds take the lower of that and their kind's default). Ceiling refusals at call time identify the number and its source; their error codes are unchanged. See <a href="cap.html#the-menu-etchostside-gatewayconfigtoml">the gateway reference</a>.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
         <a class="next" href="./cli.html"><span>Next</span><strong>Command-line client →</strong></a>

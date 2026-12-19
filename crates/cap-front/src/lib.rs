@@ -2159,7 +2159,7 @@ mod tests {
             let srv = tokio::spawn(async move {
                 let (s, _) = upstream_listener.accept().await.unwrap();
                 let service = service_fn(|_req: Request<Incoming>| async {
-                    let body = "the request body is over this capability's limit";
+                    let body = "the request body is over this capability's limit (65536 bytes: this capability's ceiling on the host's menu)";
                     Ok::<_, std::convert::Infallible>(
                         Response::builder()
                             .status(StatusCode::PAYLOAD_TOO_LARGE)
@@ -2193,7 +2193,7 @@ mod tests {
             assert!(text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "round {round}: {text}");
             assert!(text.to_ascii_lowercase().contains("capability-refusal: too_large\r\n"), "round {round}: {text}");
             // The whole answer, not a head cut short: its sentence, then the tunnel's end.
-            assert!(text.ends_with("the request body is over this capability's limit"), "round {round}: {text}");
+            assert!(text.ends_with("the request body is over this capability's limit (65536 bytes: this capability's ceiling on the host's menu)"), "round {round}: {text}");
             assert!(fin, "round {round}: the answer was cut, not ended");
             front.shutdown().await;
             srv.await.unwrap();
@@ -2216,7 +2216,7 @@ mod tests {
         let srv = tokio::spawn(async move {
             let (s, _) = upstream_listener.accept().await.unwrap();
             let service = service_fn(|_req: Request<Incoming>| async {
-                let body = "the request body is over this capability's limit";
+                let body = "the request body is over this capability's limit (65536 bytes: this capability's ceiling on the host's menu)";
                 Ok::<_, std::convert::Infallible>(
                     Response::builder()
                         .status(StatusCode::PAYLOAD_TOO_LARGE)

@@ -101,6 +101,12 @@ pub mod own_word {
     pub const NOT_A_PART: &str = "not_a_part";
     pub const NOT_ALLOWED: &str = "not_allowed";
     pub const PER_DAY: &str = "per_day";
+    pub const OVER_PER_MINUTE: &str = "over_per_minute";
+    pub const OVER_CONCURRENT: &str = "over_concurrent";
+    pub const OVER_BODY_MAX_BYTES: &str = "over_body_max_bytes";
+    pub const OVER_RESPONSE_MAX_BYTES: &str = "over_response_max_bytes";
+    pub const OVER_MAX_SECS: &str = "over_max_secs";
+
     pub const SOCKET: &str = "socket";
     pub const TOO_MANY: &str = "too_many";
     pub const UNTRUSTED: &str = "untrusted";
@@ -117,6 +123,11 @@ pub mod own_word {
         NOT_A_PART,
         NOT_ALLOWED,
         PER_DAY,
+        OVER_PER_MINUTE,
+        OVER_CONCURRENT,
+        OVER_BODY_MAX_BYTES,
+        OVER_RESPONSE_MAX_BYTES,
+        OVER_MAX_SECS,
         SOCKET,
         TOO_MANY,
         UNTRUSTED,
@@ -409,7 +420,18 @@ impl BrokerError {
     /// takes it, and `word` one of the closed ones ([`own_word`]). Both are
     /// the client's own to read: they go to its answer and nowhere else.
     pub fn own_refused(r#where: &str, word: &'static str) -> Self {
-        let msg = format!("the sandbox's own capabilities were refused at {where}: {word}");
+        let gloss = match word {
+            own_word::OVER_PER_MINUTE => Some("more calls a minute"),
+            own_word::OVER_CONCURRENT => Some("more calls at once"),
+            own_word::OVER_BODY_MAX_BYTES => Some("a larger request body"),
+            own_word::OVER_RESPONSE_MAX_BYTES => Some("a larger response"),
+            own_word::OVER_MAX_SECS => Some("a longer call"),
+            _ => None,
+        };
+        let msg = match gloss {
+            Some(what) => format!("a capability of this sandbox's own asks for {what} than this host allows a client's own capabilities; the host's limits are its operator's ([own] ceiling in the gateway's config)"),
+            None => format!("the sandbox's own capabilities were refused at {where}: {word}"),
+        };
         let mut e = Self::new(StatusCode::UNPROCESSABLE_ENTITY, "broker_own_refused", msg);
         e.own = Some((r#where.to_string(), word));
         e
@@ -555,12 +577,21 @@ mod tests {
     }
 
     #[test]
+    fn over_own_ceiling_words_have_fixed_explanations() {
+        for (word, what) in [("over_per_minute", "more calls a minute"), ("over_concurrent", "more calls at once"), ("over_body_max_bytes", "a larger request body"), ("over_response_max_bytes", "a larger response"), ("over_max_secs", "a longer call")] {
+            let word = super::own_word::closed(word).unwrap();
+            let e = super::BrokerError::own_refused("capability notes", word);
+            assert_eq!(e.message, format!("a capability of this sandbox's own asks for {what} than this host allows a client's own capabilities; the host's limits are its operator's ([own] ceiling in the gateway's config)"));
+        }
+    }
+
+    #[test]
     fn every_own_word_is_closed() {
-        // The gateway's thirteen (`own::WORDS`, crates/cap-gateway/src/own.rs): `rules`' tests read it.
+        // The gateway's eighteen (`own::WORDS`, crates/cap-gateway/src/own.rs): `rules`' tests read it.
         for w in ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "socket", "too_many", "untrusted", "upstream"] {
             assert_eq!(super::own_word::closed(w), Some(w));
         }
-        assert_eq!(super::own_word::ALL.len(), 13);
+        assert_eq!(super::own_word::ALL.len(), 18);
         for odd in ["refused", "grant_refused", "per day", "", "PER_DAY", "unknown_capability", "prefix"] {
             assert_eq!(super::own_word::closed(odd), None, "{odd:?}");
         }

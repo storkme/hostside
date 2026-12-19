@@ -605,8 +605,13 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     let target = planned.target.clone();
     let no = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, 0, false);
     let limits = held.grant.limits;
+    let sources = held.grant.sources;
+    let with_limit = |mut r: Refusal, n: u64, unit: &str, source: crate::config::LimitSource| {
+        r.message = format!("{} ({n} {unit}: {})", r.message, source.words()).into();
+        r
+    };
     if req.body().size_hint().lower() > limits.body_max_bytes {
-        return no(backend::TOO_LARGE);
+        return no(with_limit(backend::TOO_LARGE, limits.body_max_bytes, "bytes", sources.body));
     }
 
     // 6. The limits: in flight and this minute. (Today's is taken last of
@@ -619,8 +624,8 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     let window = if is_own { format!("client:{cap}") } else { cap.to_string() };
     let permit = match gw.quotas.admit(&who.quota_key(), &window, limits.concurrent, limits.per_minute, started) {
         Ok(p) => p,
-        Err(Denied::Concurrency) => return no(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "too many of this capability's calls are in flight")),
-        Err(Denied::RateLimit) => return no(refusal("rate_limit", StatusCode::TOO_MANY_REQUESTS, "this capability's calls per minute are used up")),
+        Err(Denied::Concurrency) => return no(with_limit(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "too many of this capability's calls are in flight"), u64::from(limits.concurrent), "at once", sources.concurrent)),
+        Err(Denied::RateLimit) => return no(with_limit(refusal("rate_limit", StatusCode::TOO_MANY_REQUESTS, "this capability's calls per minute are used up"), limits.per_minute.unwrap_or_default(), "a minute", sources.per_minute)),
     };
 
     // 7. The body.
@@ -671,14 +676,14 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
                     f = tokio::time::timeout_at(deadline, incoming.frame()) => f,
                 };
                 match frame {
-                    Err(_) => return no(refusal("bad_request", StatusCode::REQUEST_TIMEOUT, "the request body did not arrive in time")),
+                    Err(_) => return no(with_limit(refusal("bad_request", StatusCode::REQUEST_TIMEOUT, "the request body did not arrive in time"), limits.max_secs, "seconds", sources.time)),
                     Ok(None) => break,
                     Ok(Some(Err(_))) => return no(refusal("bad_request", StatusCode::BAD_REQUEST, "the request body did not arrive whole")),
                     Ok(Some(Ok(frame))) => {
                         let Ok(data) = frame.into_data() else { continue };
                         got += data.len() as u64;
                         if got > limits.body_max_bytes {
-                            return no(backend::TOO_LARGE);
+                            return no(with_limit(backend::TOO_LARGE, limits.body_max_bytes, "bytes", sources.body));
                         }
                         chunks.push(data);
                     }
@@ -829,11 +834,12 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Ok(Ok(f)) => f,
         Ok(Err(r)) => {
             pending.disarm();
+            let r = if r == backend::TOO_LARGE { with_limit(r, limits.body_max_bytes, "bytes", sources.body) } else { r };
             return refused_counted(r);
         }
         Err(_) => {
             pending.disarm();
-            return refused_counted(refusal("upstream_timeout", StatusCode::GATEWAY_TIMEOUT, "no answer within the exchange's time"));
+            return refused_counted(with_limit(refusal("upstream_timeout", StatusCode::GATEWAY_TIMEOUT, "no answer within the exchange's time"), limits.max_secs, "seconds", sources.time));
         }
     };
     // The request's body has been sent: the room it was read into is free.
@@ -854,7 +860,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     let room = limits.response_max_bytes.checked_sub(backend::head_bytes(&headers));
     if room.is_none() || (!bodiless && declared.is_some_and(|n| Some(n) > room)) {
         pending.disarm();
-        return refused_counted(backend::ANSWER_TOO_LARGE);
+        return refused_counted(with_limit(backend::ANSWER_TOO_LARGE, limits.response_max_bytes, "bytes", sources.response));
     }
     let room = room.unwrap_or(0);
 
@@ -888,6 +894,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         end: None,
         done: Some(Done { gw: Arc::clone(&gw), row, started, req_bytes: sent }),
         reason,
+        limit_details: (limits.response_max_bytes, sources.response, limits.max_secs, sources.time),
         _watchdog: watchdog,
         _conn: fwd.conn,
         _permit: permit,
@@ -1025,6 +1032,7 @@ struct Tracked {
     done: Option<Done>,
     /// Why the watchdog ended the connection, if it did.
     reason: Arc<Mutex<Option<&'static str>>>,
+    limit_details: (u64, crate::config::LimitSource, u64, crate::config::LimitSource),
     _watchdog: WatchDog,
     _conn: AbortOnDrop,
     _permit: Permit,
@@ -1091,7 +1099,15 @@ impl Drop for Tracked {
         // Dropped unfinished: cut by the watchdog (the caller had stopped
         // reading), or the caller went away, unless there was no body to send.
         let cut = *self.reason.lock().unwrap();
-        row.end = self.end.or(cut).unwrap_or(if self.inner.is_end_stream() { "ok" } else { "error" });
+        row.end = match (self.end, cut) {
+            (Some("error") | None, Some(reason)) => reason,
+            (end, _) => end.unwrap_or(if self.inner.is_end_stream() { "ok" } else { "error" }),
+        };
+        match row.end {
+            "too_large" => tracing::info!(limit = self.limit_details.0, source = self.limit_details.1.words(), "response cut: too_large"),
+            "timeout" => tracing::info!(limit = self.limit_details.2, source = self.limit_details.3.words(), "response cut: timeout"),
+            _ => {}
+        }
         row.duration_ms = done.started.elapsed().as_millis() as u64;
         row.req_bytes = done.req_bytes.load(Ordering::Relaxed);
         row.resp_bytes = self.sent;

@@ -1797,8 +1797,10 @@ peer's uid against the directory owner before writing (see [docs/cap.md](docs/ca
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (`H-55`). An own
 capability is not one of the menu's grants (`NG-70`): each is **held** by
-its sandbox, **granted** only where the start's `grants` names it (proposal
-0016, `R-90`), and nothing of the menu attaches to it. The field is `own`, on a create and on
+its sandbox, **granted** only where the start's `grants` names it — a name
+the broker sends the runner in `own_grants`, the gateway taking a client's
+granted names from that field alone and refusing a key of `grants` the part
+has (proposal 0016, `R-90`; HS-206) — and nothing of the menu attaches to it. The field is `own`, on a create and on
 a resume that boots, and its shape is docs/cap.md's: `upstreams` (at most 8),
 `capabilities` (at most 8, each named by the rule a grant's name keeps, with
 no prefix: `own.x` and `search` alike) and `keys` (one for each
@@ -1922,7 +1924,9 @@ upstream, a key or a capability: `capability search.query` names the
 one refused) and `word`, one of the closed list docs/cap.md gives
 (`untrusted`, `not_a_part`, `too_many`, `bad_definition`, `kind`,
 `not_allowed`, `address`, `no_key`, `no_upstream`, `upstream`, `key`,
-`per_day`, `socket`), which quotes nothing of a definition. Both reach the client
+`per_day`, `over_per_minute`, `over_concurrent`, `over_body_max_bytes`,
+`over_response_max_bytes`, `over_max_secs`, `socket`), which quotes
+nothing of a definition. Both reach the client
 only in the gateway's own forms; anything else the runner says of a part is
 `broker_upstream`, as any other runner failure. Nothing boots: a create
 that fails is deleted, and a resume leaves its sandbox stopped and kept,
@@ -3523,8 +3527,9 @@ the kind's default for every client, `per_minute` among them (it bounds one
 guest, and the GitHub ownership rule needs it to be a number). A client
 without the key has the kind's default as before. A capability a client
 supplies — one in a sandbox's own part (HS-203) — is a table of its own:
-no `per_day`, and the host's maxima for the keys its definition leaves out
-(docs/cap.md, *Each kind's default ceiling*, the own row).
+no `per_day`, and the host's `[own] ceiling` for the keys its definition
+leaves out (the built-in maxima when the operator wrote none; docs/cap.md,
+*Each kind's default ceiling*, the own row).
 - The day's calls are still counted, by client and capability, as for any
   client: `GET /_grants` shows `used_today`, and leaves `per_day` out of
   that capability's `limits`. A call whose count the gateway's store cannot
@@ -4769,3 +4774,5 @@ guests, and, through the runner's `open`, the **guest agent** inside each
 one ([docs/engine.md](docs/engine.md)). `/v1` keeps its paths, its identity
 by listener and its rules; what changed for a client is noted where it
 applies in the body.*
+
+The gateway's optional `[own] ceiling` config table sets the host's maxima for a client's own capability: `per_minute`, `concurrent`, `body_max_bytes`, `response_max_bytes`, and `max_secs`. A definition that asks for more is refused; omitted keys take the host limit (Git kinds take the lower of that and their kind's default). Ceiling refusals at call time identify the number and its source; their error codes are unchanged. See [the gateway reference](docs/cap.md#the-menu-etchostside-gatewayconfigtoml).

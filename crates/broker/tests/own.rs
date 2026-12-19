@@ -755,6 +755,43 @@ async fn the_gateway_s_refusal_of_a_part_is_answered_in_closed_words() {
     }
 }
 
+/// HS-204: a create whose own part asks a ceiling over the host's `[own] ceiling` is answered
+/// `broker_own_refused` (422) with `where` naming the capability, the gateway's `over_` word,
+/// and the broker's one fixed sentence for that word. The rig's runner is a stand-in that
+/// returns a canned refusal (it judges nothing of a definition: the gateway's place is not
+/// its), so what is end to end here is the broker's pass-through of the runner's answer and
+/// the broker's mapping of each of the five words to its code and sentence; the
+/// gateway-to-runner leg — the real refusal of a written key over the host's — is covered by
+/// the gateway's own tests (`crates/cap-gateway/tests/own.rs`, `over_per_minute` and its four
+/// against a built `[own] ceiling`) and the runner's (its `OWN_WORDS` parse, a copy held to
+/// the gateway's list by a test).
+#[tokio::test]
+async fn a_ceiling_over_the_host_s_is_answered_in_the_word_s_own_sentence() {
+    const SENTENCE: &str = "a capability of this sandbox's own asks for WHAT than this host allows a client's own capabilities; the host's limits are its operator's ([own] ceiling in the gateway's config)";
+    let h = start_with(may).await;
+    for (key, asked, word, what) in [
+        ("per_minute", json!(5), "over_per_minute", "more calls a minute"),
+        ("concurrent", json!(5), "over_concurrent", "more calls at once"),
+        ("body_max_bytes", json!(1 << 20), "over_body_max_bytes", "a larger request body"),
+        ("response_max_bytes", json!(1 << 20), "over_response_max_bytes", "a larger response"),
+        ("max_secs", json!(7200), "over_max_secs", "a longer call"),
+    ] {
+        let mut part = own(None);
+        part["capabilities"]["search.items"]["ceiling"] = json!({ key: asked });
+        h.fake.lock().unwrap().own = Own::Refused { r#where: "capability search.items".into(), word: word.into() };
+        let r = create(&h, ME, json!({"own": part})).await;
+        assert_eq!((r.status, r.code().as_str()), (422, "broker_own_refused"), "{word}: {}", text(&r));
+        let e = r.json()["error"].clone();
+        assert_eq!(e["where"], "capability search.items", "{word}");
+        assert_eq!(e["word"], word, "{word}");
+        assert_eq!(e["message"], SENTENCE.replace("WHAT", what), "{word}: {}", text(&r));
+        // The create failed whole: nothing live, and the word is not stored (the row says the code alone).
+        assert_eq!(h.sql::<i64>("SELECT count(*) FROM sandboxes WHERE status IN ('running', 'starting')"), 0, "{word}");
+        assert_eq!(audited(&h, "create").last().unwrap().details, json!({"refused": "broker_own_refused"}), "{word}");
+        h.sql_exec("DELETE FROM audit", []);
+    }
+}
+
 #[tokio::test]
 async fn an_own_refusal_off_the_gateway_s_forms_is_a_plain_failure() {
     let h = start_with(may).await;

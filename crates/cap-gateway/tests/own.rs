@@ -145,30 +145,32 @@ fn bind(path: &Path, mode: u32) -> UnixListener {
 
 impl Rig {
     async fn new(allow_private: bool, resolver: Option<Resolver>) -> Rig {
-        Rig::build(allow_private, resolver, &[], false).await
+        Rig::build(allow_private, resolver, &[], false, Default::default(), false).await
     }
 
     /// As [`Rig::new`], with `hub.search` also in the menu under each name of `aliases`,
     /// held by the client on the host as a grant too: a menu built past the loader, which
     /// refuses some names (`H-58`), for the rules that must hold even then.
     async fn with_menu(allow_private: bool, resolver: Option<Resolver>, aliases: &[&str]) -> Rig {
-        Rig::build(allow_private, resolver, aliases, false).await
+        Rig::build(allow_private, resolver, aliases, false, Default::default(), false).await
     }
 
     /// As [`Rig::new`], with an own sockets directory, so a part may carry a `backend`
     /// over its own Unix upstream. The client's directory under it is made by the test,
     /// as the gateway judges its owner at the `set`.
     async fn with_sockets(allow_private: bool, resolver: Option<Resolver>) -> Rig {
-        Rig::build(allow_private, resolver, &[], true).await
+        Rig::build(allow_private, resolver, &[], true, Default::default(), false).await
     }
 
-    async fn build(allow_private: bool, resolver: Option<Resolver>, aliases: &[&str], sockets: bool) -> Rig {
+    async fn build(allow_private: bool, resolver: Option<Resolver>, aliases: &[&str], sockets: bool, ceiling: hostside_gateway::config::OwnCeiling, small_menu: bool) -> Rig {
         capture_logs();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("host-bearer"), format!("{HOST_KEY}\n")).unwrap();
         std::fs::set_permissions(dir.path().join("host-bearer"), std::fs::Permissions::from_mode(0o600)).unwrap();
         let hub = Hub::start(None, None, &[]).await;
-        let cfg = Config::parse(&config_text(dir.path(), &hub.authority())).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut config = config_text(dir.path(), &hub.authority());
+        if small_menu { config = config.replace("per_minute = 1000, concurrent = 64", "per_minute = 2, concurrent = 1, max_secs = 1"); }
+        let cfg = Config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
         let mut menu = cfg.capabilities.clone();
         for alias in aliases {
             menu.insert((*alias).to_string(), cfg.capabilities["hub.search"].clone());
@@ -179,7 +181,7 @@ impl Rig {
         if sockets {
             std::fs::create_dir(&root).unwrap();
         }
-        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, sockets: sockets.then(|| root.clone()), resolver, gateway_uid: 921_999 };
+        let own = own::Setting { addrs: Arc::clone(&net.own), allow_private, ceiling, sockets: sockets.then(|| root.clone()), resolver, gateway_uid: 921_999 };
         let gw = Gateway::with_own(menu.clone(), cfg.upstreams.clone(), net, store, own);
         let mut tasks = Vec::new();
 
@@ -850,7 +852,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     assert!(rig.own_of(UID_A).is_some_and(|s| Arc::ptr_eq(&s, &kept)));
 
     // Every word the gateway may say is one of the closed list, and the log's line ends with it.
-    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "socket", "too_many", "untrusted", "upstream"];
+    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "over_body_max_bytes", "over_concurrent", "over_max_secs", "over_per_minute", "over_response_max_bytes", "per_day", "socket", "too_many", "untrusted", "upstream"];
     assert_eq!(own::WORDS, words);
     let log = logged();
     let said: Vec<&str> = log
@@ -1730,4 +1732,243 @@ async fn mcp_over_an_own_route() {
         assert!(seen_rx.recv().await.unwrap().starts_with(&method.to_ascii_lowercase()));
     }
     server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_and_definition_minute_limits_and_menu_are_reported() {
+    let ceiling = hostside_gateway::config::OwnCeiling { per_minute: Some(3), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, ceiling, true).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut p = part(&base, "/static/a", KEY_A);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    for id in 0..3 { assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", id)).await.status, 200); }
+    let r = rig.get(&rig.front_a, &own_call("/static/a", 3)).await;
+    assert_eq!(r.refusal(), (429, "rate_limit"));
+    assert!(r.text().contains("3 a minute: this host's limit"), "{}", r.text());
+    p["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 2});
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    for id in 0..2 { assert_eq!(rig.get(&rig.front_b, &own_call("/static/a", id)).await.status, 200); }
+    let r = rig.get(&rig.front_b, &own_call("/static/a", 2)).await;
+    assert_eq!(r.refusal(), (429, "rate_limit"));
+    assert!(r.text().contains("2 a minute: the limit its definition asks for"), "{}", r.text());
+    p["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 5});
+    let r = runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(p)).await;
+    assert!(r.to_string().contains("own: capability search.query: over_per_minute"), "{r}");
+    assert!(logged().lines().any(|line| line.contains("own capability exceeds host ceiling") && line.contains("asked=5") && line.contains("limit=3") && line.contains("per_minute")), "{}", logged());
+    for id in 0..2 { assert_eq!(rig.get(&rig.host, &host_call(id)).await.status, 200); }
+    let r = rig.get(&rig.host, &host_call(2)).await;
+    assert_eq!(r.refusal(), (429, "rate_limit"));
+    assert!(r.text().contains("2 a minute: this capability's ceiling on the host's menu"), "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_concurrency_and_time_limits_are_reported() {
+    let ceiling = hostside_gateway::config::OwnCeiling { concurrent: Some(1), max_secs: Some(1), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, ceiling, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let p = part(&base, "/static/a", KEY_A);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let start = Instant::now();
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || !rig.hub.calls().is_empty()).await;
+    let r = rig.get(&rig.front_a, &own_call("/static/a", 1)).await;
+    assert_eq!(r.refusal(), (429, "concurrency"));
+    assert!(r.text().contains("1 at once: this host's limit"), "{}", r.text());
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    let r = parse(&raw);
+    assert_eq!(r.refusal(), (504, "upstream_timeout"));
+    assert!(r.text().contains("1 seconds: this host's limit"), "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lower_definition_concurrency_and_time_are_reported_and_over_limit_refused() {
+    let ceiling = hostside_gateway::config::OwnCeiling { concurrent: Some(2), max_secs: Some(2), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, ceiling, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut p = part(&base, "/static/a", KEY_A);
+    p["capabilities"]["search.query"]["ceiling"] = json!({"concurrent": 1, "max_secs": 1});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || !rig.hub.calls().is_empty()).await;
+    let r = rig.get(&rig.front_a, &own_call("/static/a", 1)).await;
+    assert_eq!(r.refusal(), (429, "concurrency"));
+    assert!(r.text().contains("1 at once: the limit its definition asks for"), "{}", r.text());
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    let r = parse(&raw);
+    assert_eq!(r.refusal(), (504, "upstream_timeout"));
+    assert!(r.text().contains("1 seconds: the limit its definition asks for"), "{}", r.text());
+    for (key, word) in [("concurrent", "over_concurrent"), ("max_secs", "over_max_secs")] {
+        p["capabilities"]["search.query"]["ceiling"] = json!({key: 3});
+        let r = runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(p.clone())).await;
+        assert!(r.to_string().contains(word), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn menu_concurrency_and_time_limits_are_reported() {
+    let rig = Rig::build(true, None, &[], false, Default::default(), true).await;
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.host).await.unwrap();
+    waiting.write_all(&request("GET", &host_call(0), &[("Connection", "close")], b"")).await.unwrap();
+    until("the menu call is with the API", || !rig.hub.calls().is_empty()).await;
+    let r = rig.get(&rig.host, &host_call(1)).await;
+    assert_eq!(r.refusal(), (429, "concurrency"));
+    assert!(r.text().contains("1 at once: this capability's ceiling on the host's menu"), "{}", r.text());
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    let r = parse(&raw);
+    assert_eq!(r.refusal(), (504, "upstream_timeout"));
+    assert!(r.text().contains("1 seconds: this capability's ceiling on the host's menu"), "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn body_and_answer_limits_say_the_number_and_whose_they_are() {
+    // HS-204: a refusal by the body or the answer limit names the number and its source. A
+    // key the definition WRITES is "the limit its definition asks for"; one it leaves out is
+    // the host's `[own] ceiling`, "this host's limit for a client's own capabilities". An
+    // answer whose Content-Length is known over the limit is refused before a byte of it
+    // streams.
+    let ceiling = hostside_gateway::config::OwnCeiling { body_max_bytes: Some(64), response_max_bytes: Some(256), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, ceiling, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut p = part(&base, "/static/a", KEY_A);
+    p["capabilities"]["search.query"]["methods"] = json!(["GET", "POST"]);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    // A request body over the host's ceiling, nothing written: the host's.
+    let r = call(&rig.front_a, &request("POST", &own_call("/static/a", 0), &CALLERS_HEADERS, &[b'x'; 65])).await;
+    assert_eq!(r.refusal(), (413, "too_large"), "{}", r.text());
+    assert!(r.text().contains("the request body is over this capability's limit (64 bytes: this host's limit for a client's own capabilities)"), "{}", r.text());
+    // The same limit, the definition's written key: its own.
+    p["capabilities"]["search.query"]["ceiling"] = json!({"body_max_bytes": 32});
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    let r = call(&rig.front_b, &request("POST", &own_call("/static/a", 1), &CALLERS_HEADERS, &[b'x'; 33])).await;
+    assert_eq!(r.refusal(), (413, "too_large"), "{}", r.text());
+    assert!(r.text().contains("the request body is over this capability's limit (32 bytes: the limit its definition asks for)"), "{}", r.text());
+    // An answer over the answer limit: the hub's body is padded past the ceiling, says its
+    // length, and is refused whole. The written key first, then the host's, nothing written.
+    p["capabilities"]["search.query"]["ceiling"] = json!({"response_max_bytes": 128});
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.pad = 4096);
+    let r = rig.get(&rig.front_b, &own_call("/static/a", 2)).await;
+    assert_eq!(r.refusal(), (502, "too_large"), "{}", r.text());
+    assert!(r.text().contains("the tool's answer is over this capability's limit (128 bytes: the limit its definition asks for)"), "{}", r.text());
+    assert!(!r.text().contains("pppp"), "nothing of the body was streamed: {}", r.text());
+    p["capabilities"]["search.query"].as_object_mut().unwrap().remove("ceiling");
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(p)).await, json!({"ok": true}));
+    let r = rig.get(&rig.front_b, &own_call("/static/a", 3)).await;
+    assert_eq!(r.refusal(), (502, "too_large"), "{}", r.text());
+    assert!(r.text().contains("the tool's answer is over this capability's limit (256 bytes: this host's limit for a client's own capabilities)"), "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_s_lowered_limit_is_reported_as_its_own() {
+    // HS-204: a trusted client's create may lower a menu capability's grant (`limits`), as
+    // the broker's `limits` field does; a refusal by that lowered limit says the number and
+    // whose: this sandbox's own limit.
+    let rig = Rig::build(true, None, &[], false, Default::default(), true).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let grant = json!({"hub.search": {"limits": {"per_minute": 1}}});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, grant, None).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &host_call(0)).await.status, 200);
+    let r = rig.get(&rig.front_a, &host_call(1)).await;
+    assert_eq!(r.refusal(), (429, "rate_limit"), "{}", r.text());
+    assert!(r.text().contains("1 a minute: this sandbox's own limit"), "{}", r.text());
+    // The page shows the sandbox's number where it shows the limits in force.
+    let holds = rig.get(&rig.front_a, "/_grants").await.json();
+    assert_eq!(holds["capabilities"]["hub.search"]["limits"]["per_minute"], 1, "{holds}");
+}
+
+/// HS-204 after HS-206, the sequence a review found: a slot holds its own capability `foo`
+/// (the menu also has a capability of that name), whose definition writes `concurrent = 8` and
+/// the host's `[own] ceiling` takes it. The gateway restarts with a LOWER ceiling,
+/// `concurrent = 4`: the runner's `set` is refused `own: capability foo: over_concurrent`, and
+/// nothing is registered for the slot. A later change of grants for it (`own_grants: ["foo"]`,
+/// `grants: {}`, the same part) is refused the same way, and the slot has no grants: a call to
+/// `foo` is `not_granted`, and at no point is the MENU's `foo` served to it, though the name is
+/// on the menu here and a supplier guessed from the name alone would serve it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_under_a_lower_ceiling_refuses_the_part_again_and_serves_no_menu_name_in_its_place() {
+    // The first gateway: the host takes `concurrent = 8`, and the menu also holds `foo`.
+    let high = hostside_gateway::config::OwnCeiling { concurrent: Some(8), ..Default::default() };
+    let rig = Rig::build(true, None, &["foo"], false, high, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut p = part(&base, "/static/a", KEY_A);
+    p["capabilities"] = json!({"foo": {"kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/static/a/{id}", "ceiling": {"concurrent": 8}}});
+    // The set names `foo` in `own_grants` (the helper grants every capability of the part) and
+    // `grants` holds the menu's alone: `{}` here.
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, "/call/foo/static/a/1").await.status, 200);
+    drop(runner);
+    drop(rig);
+
+    // The gateway restarts with the lower ceiling; the runner claims its slot and sets it again.
+    let low = hostside_gateway::config::OwnCeiling { concurrent: Some(4), ..Default::default() };
+    let rig = Rig::build(true, None, &["foo"], false, low, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([[SLOT_A, GENERATION]])).await;
+    let answer = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await;
+    assert_eq!(answer["error"], "own: capability foo: over_concurrent", "{answer}");
+    assert!(rig.gw.table.held_by(UID_A).is_none(), "nothing is registered for the slot");
+
+    // A later change of grants for the slot: the same fields again, refused the same way, and
+    // still nothing registered.
+    let answer = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await;
+    assert_eq!(answer["error"], "own: capability foo: over_concurrent", "{answer}");
+    assert!(rig.gw.table.held_by(UID_A).is_none(), "nothing is registered for the slot");
+
+    // The slot has no grants — `GET /_grants` says no sandbox is registered —, a call to the
+    // name is not granted, and nothing was served: the menu's `foo` would have answered on its
+    // own route, and did not.
+    let page = rig.get(&rig.front_a, "/_grants").await;
+    assert_eq!(page.refusal(), (403, "not_granted"), "{}", page.text());
+    assert!(page.text().contains("no sandbox is registered for this connection"), "{}", page.text());
+    let r = rig.get(&rig.front_a, "/call/foo/static/a/2").await;
+    assert_eq!(r.refusal(), (403, "not_granted"), "{}", r.text());
+    assert!(rig.hub.calls().is_empty(), "nothing was served, the menu's `foo` least of all: {:?}", rig.hub.calls());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_after_restart_with_lower_ceiling_registers_nothing() {
+    let high = hostside_gateway::config::OwnCeiling { concurrent: Some(8), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, high, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let mut p = part(&format!("http://{}", rig.hub.authority()), "/static/a", KEY_A);
+    p["capabilities"]["search.query"]["ceiling"] = json!({"concurrent": 8});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await, json!({"ok": true}));
+    drop(runner);
+    drop(rig);
+
+    let low = hostside_gateway::config::OwnCeiling { concurrent: Some(4), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, low, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([[SLOT_A, GENERATION]])).await;
+    p["keys"]["engine"] = json!(KEY_B);
+    let answer = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await;
+    assert_eq!(answer["error"], "own: capability search.query: over_concurrent", "{answer}");
+    assert!(rig.gw.table.held_by(UID_A).is_none(), "renewal registered nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_push_pack_over_host_body_ceiling_is_refused() {
+    let ceiling = hostside_gateway::config::OwnCeiling { body_max_bytes: Some(1024), ..Default::default() };
+    let rig = Rig::build(true, None, &[], false, ceiling, false).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let p = json!({
+        "upstreams": {"gh": {"kind": "github_app", "app_id": 1, "installations": {"example-org": 7}}},
+        "capabilities": {"repo.push": {"kind": "git_push", "upstream": "gh", "permissions": {"contents": "write"}, "repos": ["example-org/repo"], "branch_prefix": "bot/", "ceiling": {"pack_max_bytes": 1025}}},
+        "keys": {"gh": common::app_pem()}
+    });
+    let answer = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await;
+    assert_eq!(answer["error"], "own: capability repo.push: over_body_max_bytes", "{answer}");
+    assert!(rig.gw.table.held_by(UID_A).is_none(), "refusal registered nothing");
 }

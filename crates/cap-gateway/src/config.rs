@@ -102,6 +102,34 @@ pub struct OwnCfg {
     /// and for tests. `--check-config` and the start both warn.
     #[serde(default)]
     pub allow_private: bool,
+    #[serde(default)]
+    pub ceiling: OwnCeiling,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnCeiling {
+    pub per_minute: Option<u64>,
+    pub concurrent: Option<u32>,
+    pub body_max_bytes: Option<u64>,
+    pub response_max_bytes: Option<u64>,
+    pub max_secs: Option<u64>,
+}
+
+impl OwnCeiling {
+    pub fn resolve(self, kind: CapKind) -> Ceiling {
+        let mut d = kind.default_own_ceiling();
+        d.per_minute = match (d.per_minute, self.per_minute) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+        d.concurrent = d.concurrent.min(self.concurrent.unwrap_or(64));
+        d.body_max_bytes = d.body_max_bytes.min(self.body_max_bytes.unwrap_or(BODY_CEILING));
+        d.response_max_bytes = d.response_max_bytes.min(self.response_max_bytes.unwrap_or(RESPONSE_CEILING));
+        d.max_secs = d.max_secs.min(self.max_secs.unwrap_or(MAX_SECS as u64));
+        d
+    }
+    pub fn report(self) -> String {
+        let c = self.resolve(CapKind::HttpApi);
+        format!("own.ceiling: per_minute = {}, concurrent = {}, body_max_bytes = {}, response_max_bytes = {}, max_secs = {}", c.per_minute.map_or_else(|| "none".into(), |n| n.to_string()), c.concurrent, c.body_max_bytes, c.response_max_bytes, c.max_secs)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -422,24 +450,10 @@ impl CapKind {
         }
     }
 
-    /// The ceiling a capability a CLIENT supplies (one in a sandbox's own part, proposal
-    /// 0013) holds for every key its `ceiling` leaves out: the owner's decision of
-    /// 2026-12-18 (HS-203), carried further on 2026-12-19 — such a capability has **no
-    /// limit unless its definition writes one**, so where a key is left out this is the
-    /// HOST's own maximum for it, never a number chosen for the client. For the three
-    /// kinds a client's own part reaches its own services by: no minute's limit;
-    /// `concurrent` 64, which is the host's interim bound — nothing bounds a caller's
-    /// calls in flight today, and a maximum an operator may set on it is a later ticket
-    /// (HS-204); `body_max_bytes` the front's own cap ([`BODY_CEILING`]);
-    /// `response_max_bytes` the response's own ([`RESPONSE_CEILING`]: a response is
-    /// streamed through, counted and cut, never held whole, so the room this names is no
-    /// room the gateway takes); `max_secs` the ceiling check's maximum ([`MAX_SECS`]).
-    /// `per_day` keeps the kind's menu number and is never applied to an own call:
-    /// `per_day` is not an own capability's key, and a call of its own spends no unit of
-    /// a day (`serve.rs`). The Git kinds take [`Self::default_ceiling`]: their defaults
-    /// are already roomy. A key the part WRITES still wins, as for the menu's
-    /// ([`CeilingSpec::resolve_own`]). The menu's strict table ([`Self::default_ceiling`])
-    /// is the menu of tools on the host, not the client's.
+    /// Built-in own defaults before the operator's `[own] ceiling` is applied.
+    /// The three service kinds take the host's built-in maxima; Git kinds retain
+    /// their kind defaults, bounded by the host in `OwnCeiling::resolve`.
+    /// `per_day` is never applied to an own capability.
     pub fn default_own_ceiling(self) -> Ceiling {
         match self {
             CapKind::Backend | CapKind::HttpApi | CapKind::HttpRoute => {
@@ -505,8 +519,13 @@ impl CeilingSpec {
         self.resolve_from(kind.default_own_ceiling())
     }
 
+    /// Resolve an own definition against the operator's ceiling and retain each key's source.
+    pub fn resolve_own_on(&self, kind: CapKind, host: OwnCeiling) -> (Ceiling, LimitSources) {
+        (self.resolve_from(host.resolve(kind)), LimitSources::own(self))
+    }
+
     /// The filling both [`Self::resolve`] and [`Self::resolve_own`] do, from `d`.
-    fn resolve_from(&self, d: Ceiling) -> Ceiling {
+    pub(crate) fn resolve_from(&self, d: Ceiling) -> Ceiling {
         let per_minute = match self.per_minute {
             Some(m) => Some(m),
             None if self.whole_as_before() => None,
@@ -759,6 +778,23 @@ impl fmt::Display for GrantError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitSource { Menu, Definition, Host, Sandbox, Caller }
+impl LimitSource {
+    pub fn words(self) -> &'static str {
+        match self { Self::Menu => "this capability's ceiling on the host's menu", Self::Definition => "the limit its definition asks for", Self::Host => "this host's limit for a client's own capabilities", Self::Sandbox => "this sandbox's own limit", Self::Caller => "this caller's own limit" }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitSources { pub per_minute: LimitSource, pub concurrent: LimitSource, pub body: LimitSource, pub response: LimitSource, pub time: LimitSource }
+impl LimitSources {
+    pub fn menu() -> Self { Self { per_minute: LimitSource::Menu, concurrent: LimitSource::Menu, body: LimitSource::Menu, response: LimitSource::Menu, time: LimitSource::Menu } }
+    pub fn own(spec: &CeilingSpec) -> Self {
+        let source = |written| if written { LimitSource::Definition } else { LimitSource::Host };
+        Self { per_minute: source(spec.per_minute.is_some()), concurrent: source(spec.concurrent.is_some()), body: source(spec.body_max_bytes.is_some()), response: source(spec.response_max_bytes.is_some()), time: source(spec.max_secs.is_some()) }
+    }
+}
+
 /// A grant judged: its limits, and its scope as the header will carry it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
@@ -768,6 +804,7 @@ pub struct Grant {
     pub scope_header: Option<String>,
     /// What the gateway itself enforces of the scope (`crate::scope`).
     pub rules: Rules,
+    pub sources: LimitSources,
 }
 
 impl Ceiling {
@@ -834,6 +871,7 @@ impl Ceiling {
             scope,
             scope_header,
             rules: Rules::Free,
+            sources: LimitSources::menu(),
         })
     }
 }
@@ -1039,7 +1077,11 @@ impl Capability {
     /// read; for the other kinds the gateway enforces it, and a key it does
     /// not know is refused here (`crate::scope`).
     pub fn judge(&self, grant: &Value) -> Result<Grant, GrantError> {
-        self.judge_for(grant, false)
+        let mut judged = self.judge_for(grant, false)?;
+        for source in [&mut judged.sources.per_minute, &mut judged.sources.concurrent, &mut judged.sources.body, &mut judged.sources.response] {
+            if *source == LimitSource::Sandbox { *source = LimitSource::Caller; }
+        }
+        Ok(judged)
     }
 
     /// As [`Self::judge`] for a grant of a client that is `trusted` or not. A trusted
@@ -1050,6 +1092,13 @@ impl Capability {
         let ceiling = self.ceiling();
         let day = if trusted { self.ceiling_spec().per_day } else { Some(ceiling.per_day) };
         let mut judged = ceiling.judge_day(grant, day)?;
+        if let Some(limits) = grant.get("limits") {
+            let source = LimitSource::Sandbox;
+            if limits.get("per_minute").and_then(Value::as_u64).is_some_and(|n| ceiling.per_minute.is_none_or(|c| n < c)) { judged.sources.per_minute = source; }
+            if limits.get("concurrent").and_then(Value::as_u64).is_some_and(|n| n < u64::from(ceiling.concurrent)) { judged.sources.concurrent = source; }
+            if limits.get("body_max_bytes").and_then(Value::as_u64).is_some_and(|n| n < ceiling.body_max_bytes) { judged.sources.body = source; }
+            if limits.get("response_max_bytes").and_then(Value::as_u64).is_some_and(|n| n < ceiling.response_max_bytes) { judged.sources.response = source; }
+        }
         let ceiling = self.repos_ceiling();
         judged.rules = match self {
             Capability::Backend { .. } => Rules::Free,
@@ -1134,6 +1183,22 @@ impl Config {
         let at = |e: String| if file.as_os_str().is_empty() { e } else { format!("{}: {e}", file.display()) };
         let mut warnings = Vec::new();
         old_names(&mut root, &mut warnings).map_err(|e| vec![at(e)])?;
+        if let Some(own) = root.get("own").and_then(toml::Value::as_table) {
+            if let Some(value) = own.get("ceiling") {
+                let table = value.as_table().ok_or_else(|| vec![at("own.ceiling: expected a table".into())])?;
+                for (key, value) in table {
+                    let max = match key.as_str() {
+                        "per_minute" => i64::MAX, "concurrent" => 64,
+                        "body_max_bytes" => BODY_CEILING as i64, "response_max_bytes" => RESPONSE_CEILING as i64,
+                        "max_secs" => MAX_SECS,
+                        _ => return Err(vec![at(format!("own.ceiling.{key}: unknown key"))]),
+                    };
+                    if !value.as_integer().is_some_and(|n| (1..=max).contains(&n)) {
+                        return Err(vec![at(format!("own.ceiling.{key}: expected a whole number from 1 to {max}"))]);
+                    }
+                }
+            }
+        }
         if let Some(capabilities) = root.get("capabilities").and_then(toml::Value::as_table) {
             for (name, value) in capabilities {
                 let max_secs = value
@@ -2104,6 +2169,42 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
         // A bare key goes before the first table, or it would be read into the last one.
         let text = if extra.starts_with('[') { format!("{BASE}\n{extra}") } else { format!("{extra}\n{BASE}") };
         Config::parse(&text).err().map(|v| v.join("; ")).unwrap_or_default()
+    }
+
+    #[test]
+    fn lowered_host_caller_and_sandbox_limits_keep_their_sources() {
+        let cfg = Config::parse(BASE).unwrap();
+        let cap = &cfg.capabilities["notes.read"];
+        let grant = json!({"limits": {"per_minute": 1, "concurrent": 1}});
+        assert_eq!(cap.judge(&grant).unwrap().sources.per_minute, LimitSource::Caller);
+        let sandbox = cap.judge_for(&grant, false).unwrap();
+        assert_eq!(sandbox.sources.per_minute, LimitSource::Sandbox);
+        assert_eq!(sandbox.sources.concurrent, LimitSource::Sandbox);
+        assert_eq!(sandbox.sources.body, LimitSource::Menu);
+    }
+
+    #[test]
+    fn own_host_ceiling_is_closed_bounded_and_resolves_per_kind() {
+        let defaults = Config::parse(BASE).unwrap().own.ceiling.resolve(CapKind::HttpApi);
+        assert_eq!((defaults.per_minute, defaults.concurrent, defaults.body_max_bytes, defaults.response_max_bytes, defaults.max_secs), (None, 64, BODY_CEILING, RESPONSE_CEILING, MAX_SECS as u64));
+        for (key, max) in [("per_minute", i64::MAX), ("concurrent", 64), ("body_max_bytes", BODY_CEILING as i64), ("response_max_bytes", RESPONSE_CEILING as i64), ("max_secs", MAX_SECS)] {
+            let mut values = vec!["0".to_string(), "-1".to_string()];
+            if max < i64::MAX { values.push((max + 1).to_string()); }
+            for value in values {
+                let result = problems(&format!("[own]\nceiling = {{ {key} = {value} }}"));
+                assert!(result.contains(key) && result.contains(&max.to_string()), "{key} {value}: {result}");
+            }
+        }
+        for key in ["per_day", "other"] {
+            assert!(problems(&format!("[own]\nceiling = {{ {key} = 1 }}")).contains(key));
+        }
+        let cfg = Config::parse(&format!("{BASE}\n[own]\nceiling = {{ per_minute = 3, concurrent = 3, body_max_bytes = 1000, response_max_bytes = 2000, max_secs = 100 }}")).unwrap();
+        for kind in [CapKind::Backend, CapKind::HttpApi, CapKind::HttpRoute, CapKind::GitFetch, CapKind::GitPush] {
+            let (c, sources) = CeilingSpec::default().resolve_own_on(kind, cfg.own.ceiling);
+            assert_eq!(sources.per_minute, LimitSource::Host);
+            let d = kind.default_own_ceiling();
+            assert_eq!((c.per_minute, c.concurrent, c.body_max_bytes, c.response_max_bytes, c.max_secs), (Some(d.per_minute.unwrap_or(3).min(3)), d.concurrent.min(3), d.body_max_bytes.min(1000), d.response_max_bytes.min(2000), d.max_secs.min(100)));
+        }
     }
 
     #[test]

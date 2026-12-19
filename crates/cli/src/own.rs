@@ -1580,6 +1580,11 @@ allow_prefixes = ["/x\ny"]
     fn broker_refusal_words() {
         for (word, rule) in [
             ("per_day", "per_day is not allowed on an own capability"),
+            ("over_per_minute", "its definition asks for more calls a minute than this host allows a client's own capability"),
+            ("over_concurrent", "its definition asks for more calls at once than this host allows a client's own capability"),
+            ("over_body_max_bytes", "its definition asks for a larger request body than this host allows a client's own capability"),
+            ("over_response_max_bytes", "its definition asks for a larger response than this host allows a client's own capability"),
+            ("over_max_secs", "its definition asks for a longer call than this host allows a client's own capability"),
             ("not_allowed", "a definition contains a field that is not allowed"),
             ("address", "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private"),
             ("too_many", "at most 8 upstreams and 8 capabilities are allowed"),

@@ -72,6 +72,7 @@ fn run(args: Vec<String>) -> i32 {
                 if let Some(dir) = &cfg.own.sockets {
                     println!("own.sockets: {}", dir.display());
                 }
+                println!("{}", cfg.own.ceiling.report());
                 for name in cfg.pulls_without_head_key() {
                     eprintln!("hostside-gateway: WARNING: capabilities.{name} creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository");
                 }

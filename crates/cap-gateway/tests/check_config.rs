@@ -82,6 +82,7 @@ const CEILINGS: [&str; 3] = [
     "capabilities.\"notes.write\": ceiling in force: per_day = 50, per_minute = 10, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the backend default: per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
 ];
 const PULL_WARNING: &str = "hostside-gateway: WARNING: capabilities.hub.pr creates pull requests (POST .../pulls) without github_pull_head_key: a caller may open one from any branch of the repository";
+const OWN_CEILING: &str = "own.ceiling: per_minute = none, concurrent = 64, body_max_bytes = 16777216, response_max_bytes = 1073741824, max_secs = 3600";
 const OK: &str = "ok: 3 capabilities, 1 upstreams, 1 host callers";
 
 #[test]
@@ -93,6 +94,41 @@ fn check_config_reports_own_socket_root() {
     let out = check(&written(dir.path(), &text));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(lines(&out.stdout).iter().any(|line| line == &format!("own.sockets: {}", root.display())));
+    assert!(lines(&out.stdout).contains(&OWN_CEILING.to_string()));
+    let text = format!("{}\n[own]\nceiling = {{ per_minute = 3, concurrent = 4, body_max_bytes = 5, response_max_bytes = 6, max_secs = 7 }}\n", config(dir.path(), "host_callers", ""));
+    let out = check(&written(dir.path(), &text));
+    assert!(out.status.success());
+    assert!(lines(&out.stdout).contains(&"own.ceiling: per_minute = 3, concurrent = 4, body_max_bytes = 5, response_max_bytes = 6, max_secs = 7".to_string()));
+}
+
+#[test]
+fn check_config_reports_an_own_ceiling_of_one_key_and_refuses_zero_and_over_maximum() {
+    // HS-204: a `[own] ceiling` with one key only loads, and the check prints all five keys in
+    // force, the built-in values where the operator wrote none. Zero, and a value over the
+    // key's maximum, are refused, naming the key.
+    let dir = tempfile::tempdir().unwrap();
+    let one_key = format!("{}\n[own]\nceiling = {{ per_minute = 600 }}\n", config(dir.path(), "host_callers", ""));
+    let out = check(&written(dir.path(), &one_key));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(lines(&out.stdout).contains(&"own.ceiling: per_minute = 600, concurrent = 64, body_max_bytes = 16777216, response_max_bytes = 1073741824, max_secs = 3600".to_string()));
+    for (table, key, max) in [
+        ("ceiling = { per_minute = 0 }", "per_minute", "9223372036854775807"),
+        ("ceiling = { concurrent = 0 }", "concurrent", "64"),
+        ("ceiling = { concurrent = 65 }", "concurrent", "64"),
+        ("ceiling = { body_max_bytes = 0 }", "body_max_bytes", "16777216"),
+        ("ceiling = { body_max_bytes = 16777217 }", "body_max_bytes", "16777216"),
+        ("ceiling = { response_max_bytes = 0 }", "response_max_bytes", "1073741824"),
+        ("ceiling = { response_max_bytes = 1073741825 }", "response_max_bytes", "1073741824"),
+        ("ceiling = { max_secs = 0 }", "max_secs", "3600"),
+        ("ceiling = { max_secs = 3601 }", "max_secs", "3600"),
+    ] {
+        let text = format!("{}\n[own]\n{table}\n", config(dir.path(), "host_callers", ""));
+        let file = written(dir.path(), &text);
+        let out = check(&file);
+        assert_eq!(out.status.code(), Some(1), "{table}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"", "{table}");
+        assert_eq!(lines(&out.stderr), [format!("hostside-gateway: {}: own.ceiling.{key}: expected a whole number from 1 to {max}", file.display())], "{table}");
+    }
 }
 
 #[test]
@@ -101,14 +137,14 @@ fn check_config_prints_each_ceiling_in_force_and_its_defaulted_keys() {
     let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
     let out = check(&file);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(lines(&out.stdout), [CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
+    assert_eq!(lines(&out.stdout), [OWN_CEILING, CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
     assert_eq!(out.stderr, b"", "the new name warns of nothing");
 
     // The same config under the old name: the same lines, and one warning naming the file.
     let file = written(dir.path(), &config(dir.path(), "agents", ""));
     let out = check(&file);
     assert!(out.status.success());
-    assert_eq!(lines(&out.stdout), [CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
+    assert_eq!(lines(&out.stdout), [OWN_CEILING, CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
     assert_eq!(lines(&out.stderr), [format!("hostside-gateway: WARNING: {}: {OLD}", file.display())]);
     // Once: the check does not say it a second time for the host caller's own rules.
     assert_eq!(String::from_utf8_lossy(&out.stderr).matches(OLD).count(), 1);
@@ -184,6 +220,7 @@ listen = {{ path = "{d}/agents/a.sock", uid = {} }}
     assert_eq!(
         lines(&out.stdout),
         [
+            OWN_CEILING,
             "capabilities.\"api.read\": ceiling in force: per_day = 50, per_minute = 1, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, concurrent, body_max_bytes, response_max_bytes, max_secs",
             "capabilities.\"git.fetch\": ceiling in force: per_day = 200, per_minute = 20, concurrent = 4, body_max_bytes = 2097152, response_max_bytes = 268435456, max_secs = 600; from the git_fetch default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs",
             "capabilities.\"git.push\": ceiling in force: per_day = 100, per_minute = 10, concurrent = 2, pack_max_bytes = 1024, response_max_bytes = 1048576, max_secs = 600; from the git_push default: per_day, per_minute, concurrent, response_max_bytes, max_secs",
@@ -222,6 +259,7 @@ fn check_config_reports_max_secs_defaulted_for_a_legacy_ceiling() {
     assert_eq!(
         lines(&out.stdout),
         [
+            OWN_CEILING,
             "capabilities.\"notes.old\": ceiling in force: per_day = 500, per_minute = none, concurrent = 4, body_max_bytes = 1, response_max_bytes = 65536, max_secs = 600; from the backend default: max_secs",
             CEILINGS[0],
             CEILINGS[1],

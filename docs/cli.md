@@ -178,9 +178,13 @@ elsewhere, or with `NO_COLOR` set (`CLICOLOR_FORCE` styles them anyway).
 hostside's own error lines (`hostside: code: message ...`) are always plain
 and one line, for scripts.
 
+For command output, table headers are bold and some states are coloured when
+the output stream is a terminal. `NO_COLOR` set to any value disables this;
+piped output and `--json` are plain.
+
 ## Your own capabilities
 
-A start asks for names: an environment's or a recipe's (`grants`, needed; `wants`), a stopped sandbox's, and your own `--grant NAME` (granted) and `--hold NAME` (sent, not granted; repeat either). `hostside` looks each up in your own capabilities file (`~/.config/hostside/capabilities.toml`), then in the host's menu (the grants `hostside status` lists); the first that has it supplies it. No start reads a capabilities file from a checkout, and `--own FILE` is gone: `hostside up` does not read a checkout's `.hostside/capabilities.toml`, and says so in one line when there is one. The list is printed on stderr, each name with what gets it, why, its line from the recipe's `[describe]`, and who supplies it (a resume of a stopped sandbox that holds nothing of yours, with neither `--grant` nor `--hold`, reads no file and sends its body as before; it prints its list all the same, every name the host's); the names from your file are printed with their methods, paths, hosts and key sources and every field their definitions write, one per line under each; where a project's list (an environment's, a recipe's, a stopped sandbox's) draws on your file, it is approved once, and what it approves is what was printed, by its digest (`--trust DIGEST` for a script), as [your own capabilities](capabilities-file.md) says. The digest takes in whose list it is (the checkout's top directory for `up` and `environment build`, the environment's name for `new --environment`, the sandbox's name for a resume) and the host (the broker socket, links resolved), so the same list elsewhere or on another host asks again; one yes approves one project: `up`'s covers the sandbox it makes, exactly as printed (a list changed during the build is not sent: run `up` again), and is remembered for the checkout alone, so a later `new --environment` asks for the environment's own. On a client the host does not let send capabilities of its own, a name your file supplies is refused before any key source runs, naming it. `--allow-open-key-file` relaxes only the group-or-others permission refusal on a key file for that command.
+A start asks for names: an environment's or a recipe's (`grants`, needed; `wants`), a stopped sandbox's, and your own `--grant NAME` (granted) and `--hold NAME` (sent, not granted; repeat either). `hostside` looks each up in your own capabilities file (`~/.config/hostside/capabilities.toml`), then in the host's menu (the grants `hostside status` lists); the first that has it supplies it. No start reads a capabilities file from a checkout, and `--own FILE` is gone: `hostside up` does not read a checkout's `.hostside/capabilities.toml`, and says so in one line when there is one. The list is printed on stderr, each name with what gets it, why, its line from the recipe's `[describe]`, and who supplies it (a resume of a stopped sandbox that holds nothing of yours, with neither `--grant` nor `--hold`, reads no file and sends its body as before; it prints its list all the same, every name the host's); the names from your file are printed one row per capability with methods, paths, hosts and key sources; `hostside capabilities` prints every field of their definitions; where a project's list (an environment's, a recipe's, a stopped sandbox's) draws on your file, it is approved once, and its digest covers every definition field, including fields not in the summary (`--trust DIGEST` for a script), as [your own capabilities](capabilities-file.md) says. The digest takes in whose list it is (the checkout's top directory for `up` and `environment build`, the environment's name for `new --environment`, the sandbox's name for a resume) and the host (the broker socket, links resolved), so the same list elsewhere or on another host asks again; one yes approves one project: `up`'s covers the sandbox it makes (a list changed during the build is not sent: run `up` again), and is remembered for the checkout alone, so a later `new --environment` asks for the environment's own. On a client the host does not let send capabilities of its own, a name your file supplies is refused before any key source runs, naming it. `--allow-open-key-file` relaxes only the group-or-others permission refusal on a key file for that command.
 
 How the lists meet: a start from an environment with a list, or one that sends something of yours, writes `grants` out: the needed names, the wanted names someone supplies (a wanted name nobody supplies is left out, with the line `nobody supplies it: starting without`), `--grant`'s, and `--grant-set`'s names (the host's alone). Your client's default grant set is not added. A needed name nobody supplies is refused by name. `--hold NAME` for a name the environment grants or wants, or with `--grant NAME`, is a usage error (exit 2): one or the other; so is `--no-grants` where the environment has needed names (with it, the wanted names are left out), and `--trust` where nothing is asked. `--hold NAME` for a name your file does not define, `--grant NAME` that neither has, and a name that two flags would take from two suppliers are refused. A start that names none of this (no list, no flag of these) sends its body as before.
 
@@ -188,7 +192,7 @@ How the lists meet: a start from an environment with a list, or one that sends s
 
 `hostside renew BOX [--allow-open-key-file]` needs no file: it reads the names the running sandbox holds from you, looks them up in your file (a name the file no longer has is refused before any key source runs), runs their key sources again, and sends them with the definitions as your file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, the sandbox keeps its keys, and the refusal names what changed and says the way on is `hostside stop BOX`, then `hostside resume BOX`. Success prints `BOX keys renewed: UPSTREAMS` with names sorted; `--json` prints nothing for the empty 204 response. A sandbox that holds nothing of yours is refused, and so is a renewal from a client the host does not let send capabilities of its own, before your file is read. A refused renewal leaves the old keys in place. Nothing is asked. There is no automatic refresh.
 
-`hostside capabilities` prints your file's table; `hostside capabilities import FILE [--trust DIGEST]` adds FILE's capabilities to your file once approved; `hostside capabilities review FILE` compares them with yours and changes nothing. None of them asks the broker, and `--json` is a usage error for all three.
+`hostside capabilities` prints your file's table and every field under each row; `hostside capabilities import FILE [--trust DIGEST]` adds FILE's capabilities to your file once approved; `hostside capabilities review FILE` compares them with yours and changes nothing. None of them asks the broker, and `--json` is a usage error for all three.
 
 ## Commands
 
@@ -267,9 +271,8 @@ hostside show sw-dev-1
 ```
 
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
-`box=$(hostside new)` works. Unless `--json` is given, it prints two short lines on stderr: whether the
-workspace is kept and its effective expiry after stopping, then when the
-session ends. `--task TEXT` (a label of yours: 1 to 64 of `a-z`,
+`box=$(hostside new)` works. Unless `--json` is given, it prints one line on stderr: whether the
+session ends, whether the workspace is kept, and its effective expiry after stopping. `--task TEXT` (a label of yours: 1 to 64 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
 error), `--profile NAME` (repeated: a sandbox on several profiles reaches
 every name any of them allows; at most eight, none twice, and `deny-all`,
@@ -417,8 +420,7 @@ order, each step the command of that name, by the same code:
    and approved together where they draw on your own file (*Your own
    capabilities*, above); `--trust` is for that list.
 4. `hostside new --environment NAME`, with the environment's own defaults
-   and nothing else added: its keeping lines on stderr, as `new` prints them,
-   after the line `hostside: sandbox sw-dev-12 made`. `--task TEXT` is
+   and nothing else added: its sandbox, session and keeping information on one line on stderr, as `new` prints them. `--task TEXT` is
    `new`'s; left out, the task is the current branch's name with each run of
    characters other than `a-z` and `0-9` made one `-`, in lowercase, with no
    `-` at either end, cut at 64 (`feature/Add-Login` is `feature-add-login`);
@@ -432,10 +434,9 @@ order, each step the command of that name, by the same code:
    keep; with neither, `up` does what `new --environment NAME` does.
 5. `hostside git push BOX HEAD:BRANCH`, where BRANCH is the current branch
    (`main` for a detached `HEAD`), so the workspace has the branch checked out
-   at `/work/sandbox` with the commit in it. The push's own lines are on
-   stderr.
+   at `/work/sandbox` with the commit in it. The push's result is on one line on stderr.
 6. The sandbox's name on stdout, one line (so `box=$(hostside up)` works),
-   and last on stderr `hostside: sw-dev-12 is up; hostside shell sw-dev-12`.
+   and last on stderr `hostside shell sw-dev-12`.
 
 The push sends the commit, and the build reads the recipe directory and the
 tracked files its `include` matches as they are on disk, including staged files:
@@ -574,13 +575,13 @@ has a `WARNED` column, by the same words (`tls_name`, …): the connection
 went through. While the
 sandbox runs, the running session's, read now; once it has stopped, its
 last session's; and, like the console, for a while after it ends and is
-deleted (until its `logs_until`). A first line says which and what the
-counts cover: every count since the session started, across any profile
-changes (a name refused before a move to a profile that allows it keeps its
-refusals in the count, beside the grants since). Then the names
-as columns, then the capabilities if any were called, each with its
+deleted (until its `logs_until`). It prints the names as columns, then the
+capabilities if any were called, each with its
 `SUPPLIER` (`host`, the menu's; `client`, the sandbox's own; `-` for
-`(others)`) when the broker says it; `--json` prints the
+`(others)`) when the broker says it. A line below says what the counts
+cover: every count since the session started, across profile changes (a name
+refused before a move to a profile that allows it keeps its refusals beside
+the grants since). `--json` prints the
 broker's `{"live", "names", "caps"}`. A sandbox past its time is
 `broker_not_found`; one whose end kept no counts (a guest the host lost, or
 counts the host lost: a runner's restart, a proxy or a gateway that never
@@ -592,8 +593,6 @@ line about what the counts cover.
 
 ```
 $ hostside network sw-dev-1
-the running session, counted now: every count since it started, across any profile changes
-
 NAME                GRANTED  REFUSED
 (others)            0        not_allowed 12
 pastebin.com        0        not_allowed 3
@@ -601,6 +600,8 @@ registry.npmjs.org  41       -
 
 CAPABILITY  SUPPLIER  GRANTED  REFUSED
 github.pr   host      2        too_large 1
+
+the running session, counted now: every count since it started, across any profile changes
 ```
 
 **`notices [--box BOX] [--wait DURATION]`**, **`notices ack ID...`**: the notices the
@@ -1249,8 +1250,8 @@ broker running). With `--json`: `{"recipe": DIGEST, "included": [...]}`. Step
 `--if-changed` or `--wait`, which it would ignore.
 
 **What it prints.** stdout has the one line of step 2 or step 6 and nothing
-else. stderr has hostside's lines, each starting `hostside: `, and the
-script's output between them; with `--json` too. With `--json`, stdout has
+else. stderr has hostside's progress lines, the names and approval table when
+there is one, and the script's output between them; with `--json` too. With `--json`, stdout has
 instead, on success, the environment as the broker sent it (the `PUT`'s
 answer; the `GET`'s for `unchanged` and for a lost answer found landed),
 whose `name`, `build` and `recipe` (the digest) say which version it is,

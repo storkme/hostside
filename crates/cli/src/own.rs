@@ -29,6 +29,7 @@ impl Source {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Own {
     definitions: Value,
     sources: BTreeMap<String, Source>,
@@ -818,11 +819,18 @@ impl Own {
         self.report(show_commands, false)
     }
 
-    /// The table an approval prints (`R-100`): each row, a helper's command, and under each row
-    /// every other field its definition writes ([`Own::fields`]), so that what is approved is
-    /// what was printed.
-    pub fn approval_table(&self) -> Result<String, String> {
-        self.report(true, true)
+    /// The compact start view, including helper commands and all facts in the summary row.
+    pub fn start_table(&self) -> Result<String, String> {
+        self.report_compact()
+    }
+
+    /// The full view for the caller's file, with definition lines dimmed on a terminal.
+    pub fn capabilities_table(&self, styled: bool) -> Result<String, String> {
+        let text = self.report(true, true).or_else(|_| self.report(false, true))?;
+        Ok(text.lines().map(|line| {
+            let line = if line.starts_with("      ") { crate::style::dim(line, styled) } else { line.to_string() };
+            format!("{line}\n")
+        }).collect())
     }
 
     /// Every field of capability `name`'s definition, its upstream's included, as `(field,
@@ -1117,7 +1125,15 @@ fn field_changes(yours: &[(String, String)], theirs: &[(String, String)], file: 
 impl Own {
     /// The table: a row for each capability; with `fields`, under each row every other field
     /// its definition writes ([`Own::fields`]), indented.
+    fn report_compact(&self) -> Result<String, String> {
+        self.report_inner(true, false, true)
+    }
+
     fn report(&self, show_commands: bool, fields: bool) -> Result<String, String> {
+        self.report_inner(show_commands, fields, false)
+    }
+
+    fn report_inner(&self, show_commands: bool, fields: bool, compact: bool) -> Result<String, String> {
         let mut rows = Vec::new();
         let mut raw_names = Vec::new();
         if let Some(caps) = self.definitions["capabilities"].as_object() {
@@ -1257,14 +1273,44 @@ impl Own {
                 } else {
                     source
                 };
+                // Keep the original path boundaries; a template can itself contain punctuation.
+                // A GitHub App upstream has two bases (the API's and git's): a path is never joined
+                // onto that pair, since it belongs to the API's alone.
+                let join_paths = if git || u["kind"] == "unix" || u["kind"] == "github_app" {
+                    None
+                } else if cap["kind"] == "http_api" || cap["kind"] == "backend" {
+                    cap["allow_prefixes"].as_array().filter(|a| !a.is_empty() && a.iter().all(|p| p.as_str().is_some_and(|p| p != "/")))
+                        .map(|a| a.iter().filter_map(Value::as_str).map(|p| escape_display(&format!("{p}*"))).collect::<Vec<_>>())
+                } else if paths.starts_with('/') {
+                    Some(vec![escape_display(&paths)])
+                } else {
+                    None
+                };
                 rows.push((
                     escape_display(name),
                     escape_display(&methods),
                     escape_display(&paths),
                     escape_display(&base),
                     escape_display(&source),
+                    join_paths,
                 ));
             }
+        }
+        if compact {
+            let rows: Vec<Vec<String>> = rows.into_iter().map(|(name, methods, paths, base, source, join_paths)| {
+                let location = if let Some(parts) = join_paths.filter(|parts| {
+                    base.starts_with("https://") && !base.ends_with('/') && !base.contains(['?', '#']) && parts.iter().all(|p| p.starts_with('/'))
+                }) {
+                    let joined = parts.iter().map(|p| format!("{base}{p}")).collect::<Vec<_>>().join(", ");
+                    if parts.len() > 1 || base["https://".len()..].contains('/') {
+                        format!("{joined} (base: {base}; path: {paths})")
+                    } else {
+                        joined
+                    }
+                } else if paths.is_empty() { base } else { format!("{paths}  {base}") };
+                vec![name, methods, location, source]
+            }).collect();
+            return Ok(crate::show::table(&rows));
         }
         let width = |column: usize| {
             rows.iter()
@@ -1280,7 +1326,7 @@ impl Own {
         let (name_width, method_width, path_width, base_width) =
             (width(0) + 2, width(1) + 2, width(2) + 2, width(3) + 2);
         let mut out = String::new();
-        for ((name, methods, paths, base, source), raw) in rows.into_iter().zip(raw_names) {
+        for ((name, methods, paths, base, source, _), raw) in rows.into_iter().zip(raw_names) {
             out.push_str(&format!(
                 "  {name:<name_width$}{methods:<method_width$}{paths:<path_width$}{base:<base_width$}{source}\n"
             ));
@@ -2137,6 +2183,19 @@ allow_prefixes = ["/x\ny"]
         ]
     }
 
+    /// A GitHub App upstream has two bases. A route's path belongs to the API's: the start's row
+    /// never joins it onto the pair (it would read as a path on git's host).
+    #[test]
+    fn a_github_app_route_is_not_joined_onto_its_two_bases() {
+        let own = own_of(serde_json::json!({
+            "upstreams": {"gh": {"kind": "github_app", "app_id": 1, "installations": {"example": 7}, "api_base": "https://api.example.com", "git_base": "https://git.example.com"}},
+            "capabilities": {"gh.issue": {"kind": "http_route", "upstream": "gh", "methods": ["POST"], "path_template": "/repos/{owner}/{repo}/issues"}},
+        }));
+        let row = own.start_table().unwrap();
+        assert!(!row.contains("git.example.com/repos"), "{row:?}");
+        assert!(row.contains("/repos/{owner}/{repo}/issues  https://api.example.com, git https://git.example.com"), "{row:?}");
+    }
+
     fn own_of(definitions: Value) -> Own {
         let mut sources = BTreeMap::new();
         for up in definitions["upstreams"].as_object().unwrap().keys() {
@@ -2204,9 +2263,8 @@ allow_prefixes = ["/x\ny"]
         assert_eq!(ceiling, gateway_keys("CEILING_KEYS"));
     }
 
-    /// What an approval covers is what was printed (`R-100`): two definitions that differ in
-    /// any one field the digest covers (changed, left out, or another type) print differently
-    /// at the approval and in `review`, and review names the field.
+    /// Every field covered by the approval digest is visible in the full capabilities view;
+    /// a changed, omitted or differently typed field changes the digest and review names it.
     #[test]
     fn every_field_the_digest_covers_is_printed() {
         for (consts, defs) in full_fixtures() {
@@ -2222,7 +2280,7 @@ allow_prefixes = ["/x\ny"]
                 all.extend(found.into_iter().map(|p| root.iter().cloned().chain(p).collect::<Vec<_>>()));
             }
             assert!(all.len() > 8, "{consts}: {all:?}");
-            let shown = base.approval_table().unwrap();
+            let shown = base.capabilities_table(false).unwrap();
             let digest_of = |o: &Own| canonical(&o.entry(&name).unwrap().unwrap());
             for path in &all {
                 let mut variants = Vec::new();
@@ -2250,9 +2308,10 @@ allow_prefixes = ["/x\ny"]
                     }
                     let v = own_of(c);
                     assert_ne!(digest_of(&v), digest_of(&base), "{consts} {path:?} {how}: the digest covers it");
-                    assert_ne!(v.approval_table().unwrap(), shown, "{consts} {path:?} {how}: the approval prints it");
+                    assert_ne!(v.capabilities_table(false).unwrap(), shown, "{consts} {path:?} {how}: the full view prints it");
                     let fields = field_changes(&base.compared(&name), &v.compared(&name), "FILE");
                     assert!(!fields.is_empty(), "{consts} {path:?} {how}: review names it");
+                    assert_ne!(crate::supply::definition_digest(&v, &name), crate::supply::definition_digest(&base, &name), "{consts} {path:?} {how}: the plan digest changes");
                 }
             }
         }
@@ -2280,15 +2339,42 @@ allow_prefixes = ["/x\ny"]
     }
 
     #[test]
-    fn a_github_app_capability_prints_every_field_at_the_approval() {
-        let defs = full_fixtures().remove(4).1;
-        assert_eq!(own_of(defs).approval_table().unwrap(), GOLDEN_APP);
+    fn the_start_summary_keeps_the_base_and_path_when_the_base_has_a_path() {
+        let definition = |base: &str, path: &str| serde_json::json!({
+            "upstreams": {"api": {"base": base}},
+            "capabilities": {"r": {"kind": "http_route", "upstream": "api", "methods": ["GET"], "path_template": path}}
+        });
+        let with_prefix = own_of(definition("https://api.example.com/api", "/v1/chat")).start_table().unwrap();
+        let without_prefix = own_of(definition("https://api.example.com", "/api/v1/chat")).start_table().unwrap();
+        assert!(with_prefix.contains("https://api.example.com/api/v1/chat (base: https://api.example.com/api; path: /v1/chat)"), "{with_prefix}");
+        assert_ne!(with_prefix, without_prefix);
+        let api = serde_json::json!({"upstreams": {"u": {"base": "https://api.example.com"}},
+            "capabilities": {"r": {"kind": "http_api", "upstream": "u", "methods": ["GET"], "allow_prefixes": ["/one", "/two"]}}});
+        let shown = own_of(api).start_table().unwrap();
+        assert!(shown.contains("https://api.example.com/one*, https://api.example.com/two*"), "{shown}");
+        assert!(shown.contains("path: /one*, /two*"), "{shown}");
     }
 
     #[test]
-    fn an_http_api_capability_prints_every_field_at_the_approval() {
+    fn the_full_capabilities_view_dims_only_its_escaped_field_lines() {
+        let own = own_of(full_fixtures().remove(1).1);
+        let plain = own.capabilities_table(false).unwrap();
+        let styled = own.capabilities_table(true).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(styled.contains("\x1b[2m      allow_headers: [accept]\x1b[0m"), "{styled:?}");
+        assert!(styled.contains("tracker.read") && styled.contains("upstream.base: https://api.example.com"));
+    }
+
+    #[test]
+    fn a_github_app_capability_prints_every_field_in_the_full_view() {
+        let defs = full_fixtures().remove(4).1;
+        assert_eq!(own_of(defs).capabilities_table(false).unwrap(), GOLDEN_APP);
+    }
+
+    #[test]
+    fn an_http_api_capability_prints_every_field_in_the_full_view() {
         let defs = full_fixtures().remove(1).1;
-        assert_eq!(own_of(defs).approval_table().unwrap(), GOLDEN_API);
+        assert_eq!(own_of(defs).capabilities_table(false).unwrap(), GOLDEN_API);
     }
 
     #[test]
@@ -2328,7 +2414,8 @@ allow_prefixes = ["/x\ny"]
             let (x, y) = (own_of(a), own_of(b));
             let name = x.names()[0].clone();
             assert_ne!(canonical(&x.entry(&name).unwrap().unwrap()), canonical(&y.entry(&name).unwrap().unwrap()));
-            assert_ne!(x.approval_table().unwrap(), y.approval_table().unwrap());
+            assert_ne!(x.capabilities_table(false).unwrap(), y.capabilities_table(false).unwrap());
+            assert_ne!(crate::supply::definition_digest(&x, &name), crate::supply::definition_digest(&y, &name));
             assert!(!field_changes(&x.compared(&name), &y.compared(&name), "FILE").is_empty());
         }
     }
@@ -2351,7 +2438,8 @@ allow_prefixes = ["/x\ny"]
         b.sources.insert("api".into(), Source::Env("OTHER_VAR".into()));
         c.sources.insert("api".into(), Source::File("OWN_KEY_VAR".into()));
         for (x, y) in [(&a, &b), (&a, &c), (&b, &c)] {
-            assert_ne!(x.approval_table().unwrap(), y.approval_table().unwrap());
+            assert_ne!(x.capabilities_table(false).unwrap(), y.capabilities_table(false).unwrap());
+            assert_ne!(crate::supply::definition_digest(x, "tracker.read"), crate::supply::definition_digest(y, "tracker.read"));
             assert_ne!(canonical(&x.entry("tracker.read").unwrap().unwrap()), canonical(&y.entry("tracker.read").unwrap().unwrap()));
             assert!(!field_changes(&x.compared("tracker.read"), &y.compared("tracker.read"), "FILE").is_empty());
         }

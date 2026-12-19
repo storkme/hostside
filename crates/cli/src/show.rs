@@ -7,11 +7,21 @@ use serde_json::Value;
 
 /// Rows as aligned columns, two spaces apart; the last column is not padded.
 pub fn table(rows: &[Vec<String>]) -> String {
+    table_with(rows, false)
+}
+
+/// The same layout, with the client's SGR sequences excluded from widths.
+pub fn styled_table(rows: &[Vec<String>]) -> String {
+    table_with(rows, true)
+}
+
+fn table_with(rows: &[Vec<String>], styled: bool) -> String {
+    let length = |s: &str| if styled { crate::style::visible_len(s) } else { s.chars().count() };
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut width = vec![0usize; cols];
     for r in rows {
         for (i, c) in r.iter().enumerate() {
-            width[i] = width[i].max(c.chars().count());
+            width[i] = width[i].max(length(c));
         }
     }
     let mut out = String::new();
@@ -19,7 +29,8 @@ pub fn table(rows: &[Vec<String>]) -> String {
         let mut line = String::new();
         for (i, c) in r.iter().enumerate() {
             if i + 1 < r.len() {
-                line.push_str(&format!("{c:<w$}  ", w = width[i]));
+                line.push_str(c);
+                line.push_str(&" ".repeat(width[i].saturating_sub(length(c)) + 2));
             } else {
                 line.push_str(c);
             }
@@ -32,8 +43,12 @@ pub fn table(rows: &[Vec<String>]) -> String {
 
 /// `GET /v1/sandboxes/{name}/network`: whose session the counts are, then the names and the
 /// capabilities, each with its grants and its refusals by word (`not_allowed 3, port 1`). The
-/// names are the guest's choosing and the broker keeps them name-shaped: printed as they came.
+/// names are the guest's choosing: escape them before printing.
 pub fn network(v: &Value) -> String {
+    network_styled(v, crate::style::enabled(crate::style::Stream::Stdout))
+}
+
+fn network_styled(v: &Value, styled: bool) -> String {
     let live = v.get("live").and_then(Value::as_bool) == Some(true);
     // Nothing counted: one line that says so. The line about what the counts cover reads as
     // noise above an empty answer (the owner's note of 2026-12-19).
@@ -45,11 +60,12 @@ pub fn network(v: &Value) -> String {
             "the last session: no names asked for, no capabilities called\n"
         });
     }
-    let mut out = String::from(if live {
+    let note = if live {
         "the running session, counted now: every count since it started, across any profile changes\n"
     } else {
         "the last session: every count since it started, across any profile changes\n"
-    });
+    };
+    let mut out = String::new();
     let rows_of = |head: &str, m: Option<&serde_json::Map<String, Value>>| -> Option<String> {
         let m = m.filter(|m| !m.is_empty())?;
         let words = |c: &Value, key: &str| -> String {
@@ -76,24 +92,29 @@ pub fn network(v: &Value) -> String {
             rows[0].push("WARNED".into());
         }
         for (name, c) in m {
-            let mut row = vec![name.clone()];
+            let mut row = vec![hostside_client::display::escape_display(name)];
             if supplied {
-                row.push(dash(c.get("supplier").and_then(Value::as_str).map(String::from)));
+                row.push(dash(c.get("supplier").and_then(Value::as_str).map(hostside_client::display::escape_display)));
             }
-            row.extend([u(c, "granted").unwrap_or(0).to_string(), words(c, "refused")]);
+            let granted = u(c, "granted").unwrap_or(0);
+            let refused = hostside_client::display::escape_display(&words(c, "refused"));
+            row.extend([if granted > 0 { crate::style::ok(&granted.to_string(), styled) } else { "0".into() }, if refused == "-" { refused } else { crate::style::refusal(&refused, styled) }]);
             if warned {
-                row.push(words(c, "warned"));
+                row.push(hostside_client::display::escape_display(&words(c, "warned")));
             }
             rows.push(row);
         }
-        Some(table(&rows))
+        let header = rows.remove(0);
+        Some(crate::style::table(&header.iter().map(String::as_str).collect::<Vec<_>>(), &rows, styled))
     };
-    out.push('\n');
     out.push_str(&rows_of("NAME", v.get("names").and_then(Value::as_object)).unwrap_or_else(|| "no names asked for\n".into()));
     if let Some(caps) = rows_of("CAPABILITY", v.get("caps").and_then(Value::as_object)) {
         out.push('\n');
         out.push_str(&caps);
     }
+    out.push('\n');
+    out.push_str(&crate::style::dim(note.trim_end_matches('\n'), styled));
+    out.push('\n');
     out
 }
 
@@ -256,6 +277,10 @@ pub fn environment_saved(e: &Value, made: bool) -> String {
 
 /// `GET /v1/environments`.
 pub fn environments(v: &Value) -> String {
+    environments_styled(v, crate::style::enabled(crate::style::Stream::Stdout))
+}
+
+fn environments_styled(v: &Value, styled: bool) -> String {
     let list = v.get("environments").and_then(Value::as_array).cloned().unwrap_or_default();
     if list.is_empty() {
         return "no environments\n".into();
@@ -268,15 +293,16 @@ pub fn environments(v: &Value) -> String {
             (Some(used), None) => fmt_bytes(used),
         };
         rows.push(vec![
-            s(e, "name").into(),
+            hostside_client::display::escape_display(s(e, "name")),
             dash(u(e, "build").map(|b| b.to_string())),
             disk,
             stale(e).into(),
             built(e),
-            dash(environment_ref(e, "from")),
+            dash(environment_ref(e, "from").map(|v| hostside_client::display::escape_display(&v))),
         ]);
     }
-    table(&rows)
+    let header = rows.remove(0);
+    crate::style::table(&header.iter().map(String::as_str).collect::<Vec<_>>(), &rows, styled)
 }
 
 /// One environment, as `key  value` lines: what it is, then one line per default.
@@ -337,6 +363,10 @@ pub fn environment(e: &Value) -> String {
 
 /// `GET /v1/sandboxes`.
 pub fn sandboxes(v: &Value) -> String {
+    sandboxes_styled(v, crate::style::enabled(crate::style::Stream::Stdout))
+}
+
+fn sandboxes_styled(v: &Value, styled: bool) -> String {
     let list = v.get("sandboxes").and_then(Value::as_array).cloned().unwrap_or_default();
     if list.is_empty() {
         return "no sandboxes\n".into();
@@ -352,8 +382,8 @@ pub fn sandboxes(v: &Value) -> String {
             (Some(used), None) => fmt_bytes(used),
         };
         rows.push(vec![
-            s(b, "name").into(),
-            s(b, "status").into(),
+            hostside_client::display::escape_display(s(b, "name")),
+            hostside_client::display::escape_display(s(b, "status")),
             network_text(b),
             match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
                 (_, true) => "protected",
@@ -365,10 +395,11 @@ pub fn sandboxes(v: &Value) -> String {
             dash(mib(fields::read(b, fields::MEM_READ))),
             disk,
             expiry(b),
-            s(b, "task").into(),
+            hostside_client::display::escape_display(s(b, "task")),
         ]);
     }
-    table(&rows)
+    let header = rows.remove(0);
+    crate::style::table(&header.iter().map(String::as_str).collect::<Vec<_>>(), &rows, styled)
 }
 
 /// `GET /v1/sandboxes`, for `ls -q`: the names alone, one per line.
@@ -788,13 +819,13 @@ mod tests {
             "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}}}});
         assert_eq!(
             network(&v),
-            "the running session, counted now: every count since it started, across any profile changes\n\n\
-             NAME                  GRANTED  REFUSED\n\
+            "NAME                  GRANTED  REFUSED\n\
              (others)              0        not_allowed 12, port 1\n\
              registry.npmjs.org    41       -\n\
              registry.yarnpkg.com  0        not_allowed 3\n\n\
              CAPABILITY  GRANTED  REFUSED\n\
-             github.pr   2        too_large 1\n"
+             github.pr   2        too_large 1\n\n\
+             the running session, counted now: every count since it started, across any profile changes\n"
         );
         // Nothing counted: one line, and no line about what the counts cover.
         assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session: no names asked for, no capabilities called\n");
@@ -802,10 +833,10 @@ mod tests {
         // Capabilities called and no name asked for: the counts' line stays, for the table under it.
         assert_eq!(
             network(&serde_json::json!({"live": true, "names": {}, "caps": {"github.pr": {"granted": 2, "refused": {}}}})),
-            "the running session, counted now: every count since it started, across any profile changes\n\n\
-             no names asked for\n\n\
+            "no names asked for\n\n\
              CAPABILITY  GRANTED  REFUSED\n\
-             github.pr   2        -\n"
+             github.pr   2        -\n\n\
+             the running session, counted now: every count since it started, across any profile changes\n"
         );
         // A name with warnings (the name check under `log`) adds a column.
         let v = serde_json::json!({"live": false, "names": {
@@ -813,11 +844,31 @@ mod tests {
             "github.com": {"granted": 1, "refused": {}}}, "caps": {}});
         assert_eq!(
             network(&v),
-            "the last session: every count since it started, across any profile changes\n\n\
-             NAME                GRANTED  REFUSED  WARNED\n\
+            "NAME                GRANTED  REFUSED  WARNED\n\
              github.com          1        -        -\n\
-             registry.npmjs.org  4        -        tls_name 2\n"
+             registry.npmjs.org  4        -        tls_name 2\n\n\
+             the last session: every count since it started, across any profile changes\n"
         );
+    }
+
+    #[test]
+    fn list_cells_escape_external_text_before_a_header_is_styled() {
+        let v = json!({"sandboxes": [{"name": "box\u{1b}[31m", "status": "running", "task": "x\ny"}]});
+        let plain = sandboxes_styled(&v, false);
+        let styled = sandboxes_styled(&v, true);
+        assert!(!plain.contains('\x1b') && !styled.contains("box\x1b"));
+        assert!(plain.contains("box\\x1B[31m") && styled.contains("x\\ny"));
+        assert!(styled.starts_with("\x1b[1mNAME\x1b[0m"));
+    }
+
+    #[test]
+    fn network_styling_marks_refusals_and_escapes_broker_words() {
+        let v = json!({"live": true, "names": {"a\u{1b}[31m": {"granted": 1, "refused": {"not_allowed": 3}}}, "caps": {}});
+        let text = network_styled(&v, true);
+        assert!(text.contains("\x1b[1mNAME\x1b[0m"));
+        assert!(text.contains("\x1b[31mnot_allowed 3\x1b[0m"));
+        assert!(!text.contains("a\x1b[31m"));
+        assert!(text.contains("\x1b[2mthe running session"));
     }
 
     /// Proposal 0016, `R-101`: a granted name with a time limit says when it ends, in the zone the
@@ -850,7 +901,7 @@ mod tests {
             "a.read": {"granted": 1, "refused": {}, "supplier": "host"},
             "(others)": {"granted": 0, "refused": {"not_granted": 1}}}});
         assert!(
-            network(&v).ends_with(
+            network(&v).contains(
                 "CAPABILITY  SUPPLIER  GRANTED  REFUSED\n\
                  (others)    -         0        not_granted 1\n\
                  a.read      host      1        -\n\

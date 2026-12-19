@@ -10,6 +10,7 @@ mod schema;
 mod shell;
 mod show;
 mod supply;
+mod style;
 mod term;
 
 use hostside_client::{api, cp, ndjson, units};
@@ -776,7 +777,7 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
 /// Ctrl-C, SIGTERM and SIGHUP stop it once, between two of its steps; a second ends it at
 /// once, left as it is. The broker's refusal is passed on, as every command does; the socket
 /// is looked for first, as for every command but the build.
-async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error> {
+async fn git_push(g: &Global, p: &GitPush, json_out: bool, compact: bool) -> Result<i32, Error> {
     use hostside_client::git::push::{self, Request};
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
@@ -809,7 +810,7 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool) -> Result<i32, Error>
         let _ = second_rx.wait_for(|n| *n >= 2).await;
     });
     // Scoped to the push: `up` has steps after it, and a signal there is `up`'s.
-    let r = push::run(&c, &req, json_out, stop, again).await;
+    let r = if compact { push::run_up(&c, &req, stop, again).await } else { push::run(&c, &req, json_out, stop, again).await };
     listener.abort();
     r
 }
@@ -875,7 +876,10 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Capabilities => {
             let path = own::caller_path().map_err(Error::other)?;
             match own::load_caller().map_err(Error::other)? {
-                Some((mine, _)) if !mine.names().is_empty() => out(&mine.table(false).map_err(Error::other)?),
+                Some((mine, _)) if !mine.names().is_empty() => {
+                    let text = if g.json { mine.table(false) } else { mine.capabilities_table(style::enabled(style::Stream::Stdout)) };
+                    out(&text.map_err(Error::other)?);
+                },
                 _ => eprintln!("hostside: {} has no capabilities; hostside capabilities import FILE adds some", own::escaped_path(&path)),
             }
             return Ok(0);
@@ -900,7 +904,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     }
     // The push: its own exit statuses, with a signal's count.
     if let Cmd::GitPush(p) = &cmd {
-        return git_push(g, p, g.json).await;
+        return git_push(g, p, g.json, false).await;
     }
     let sock = socket(g).map_err(Error::other)?;
     let c = Client::new(&sock);
@@ -1639,7 +1643,7 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
     }
     asks.extend(grant.iter().map(|g| Ask::new(Target::Resume, Role::Grant, g, None)));
     asks.extend(own.hold.iter().map(|g| Ask::new(Target::Resume, Role::Hold, g, None)));
-    let heading = format!("{}'s names, and who supplies each:", hostside_client::display::escape_display(name));
+    let heading = format!("the sandbox {}'s names, and who supplies each:", hostside_client::display::escape_display(name));
     // Only what a stopped sandbox's client names, or the caller's flags, need: a resume of
     // nothing but the host's stored names reads no file, and prints its list all the same
     // (`R-95`: one rule for every start).
@@ -1723,8 +1727,6 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         let name = v.get("name").and_then(Value::as_str).unwrap_or("");
         if name_on_stdout {
             out(&format!("{name}\n"));
-        } else {
-            eprintln!("hostside: sandbox {name} made");
         }
         let kept = v.get("persistent").and_then(Value::as_bool).unwrap_or(false);
         let keep_line = if kept {
@@ -1736,13 +1738,12 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         let end_line = v.get("expires_at").and_then(Value::as_str)
             .map(|t| format!("session ends {}", units::when(t)))
             .unwrap_or_else(|| "session end is not in the broker's answer".into());
-        if default_not_allowed {
-            eprintln!("this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
+        let keep_line = if default_not_allowed {
+            "this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)".to_string()
         } else if env_throwaway {
-            eprintln!("not kept (--env is refused on kept sandboxes): deleted when it stops (an idle stop can come before the session ends)\n{end_line}");
-        } else {
-            eprintln!("{keep_line}\n{end_line}");
-        }
+            "not kept (--env is refused on kept sandboxes): deleted when it stops (an idle stop can come before the session ends)".to_string()
+        } else { keep_line };
+        eprintln!("sandbox {}  made  ·  {}  ·  {}", hostside_client::display::escape_display(name), end_line, keep_line);
     }
     Ok(v.get("name").and_then(Value::as_str).unwrap_or("").to_string())
 }
@@ -1922,7 +1923,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     // 5. The commit.
     let refspec = format!("HEAD:{}", branch.as_deref().unwrap_or("main"));
     let push = GitPush { name: boxn.clone(), dir: top.clone(), refspec: Some(refspec), history: None, force: false };
-    let code = match git_push(g, &push, false).await {
+    let code = match git_push(g, &push, false, true).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("hostside: {e}");
@@ -1951,7 +1952,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     }
     // 6. The name.
     out(&format!("{boxn}\n"));
-    eprintln!("hostside: {boxn} is up; hostside shell {boxn}");
+    eprintln!("hostside shell {}", hostside_client::display::escape_display(&boxn));
     Ok(0)
 }
 
@@ -2001,6 +2002,7 @@ fn main() {
         Ok(x) => x,
         Err(e) => e.exit(),
     };
+    style::set_json(g.json);
     let cmd = match cmd {
         Some(c) => c,
         // hostside alone: the overview, as `--help` prints it.

@@ -925,8 +925,19 @@ pub async fn run<F: Gate + Send, A: Gate + Send>(c: &Client, req: &Request<'_>, 
     run_with(&api, req, json_out, stop, again).await
 }
 
+/// Push for `up`, keeping all success facts on one line.
+#[doc(hidden)] // The binary's internal entry point, not a supported client-library API.
+pub async fn run_up<F: Gate + Send, A: Gate + Send>(c: &Client, req: &Request<'_>, stop: F, again: A) -> Result<i32, api::Error> {
+    let api = ApiSandbox::new(c.clone(), req.name);
+    run_with_mode(&api, req, false, stop, again, true).await
+}
+
 /// As [`run`], over any sandbox (the tests').
-pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, json_out: bool, mut stop: F, mut again: A) -> Result<i32, api::Error> {
+pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, json_out: bool, stop: F, again: A) -> Result<i32, api::Error> {
+    run_with_mode(sb, req, json_out, stop, again, false).await
+}
+
+async fn run_with_mode<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, json_out: bool, mut stop: F, mut again: A, compact: bool) -> Result<i32, api::Error> {
     let mut st = St {
         sb,
         name: req.name,
@@ -958,8 +969,11 @@ pub async fn run_with<F: Gate, A: Gate>(sb: &dyn Sandbox, req: &Request<'_>, jso
             if json_out {
                 raw(&d.to_json().to_string().into_bytes());
             } else {
-                for l in d.lines(st.name, &src, sb.work_dir()) {
-                    st.p.plain(&l);
+                let lines = d.lines(st.name, &src, sb.work_dir());
+                if compact {
+                    st.p.plain(&lines.join(" · "));
+                } else {
+                    for l in lines { st.p.plain(&l); }
                 }
             }
             Ok(0)

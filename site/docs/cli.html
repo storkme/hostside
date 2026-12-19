@@ -226,12 +226,15 @@ the way to the help. Help and usage errors are styled on a terminal and plain
 elsewhere, or with <code>NO_COLOR</code> set (<code>CLICOLOR_FORCE</code> styles them anyway).
 hostside's own error lines (<code>hostside: code: message ...</code>) are always plain
 and one line, for scripts.</p>
+<p>For command output, table headers are bold and some states are coloured when
+the output stream is a terminal. <code>NO_COLOR</code> set to any value disables this;
+piped output and <code>--json</code> are plain.</p>
 <h2 id="your-own-capabilities">Your own capabilities</h2>
-<p>A start asks for names: an environment's or a recipe's (<code>grants</code>, needed; <code>wants</code>), a stopped sandbox's, and your own <code>--grant NAME</code> (granted) and <code>--hold NAME</code> (sent, not granted; repeat either). <code>hostside</code> looks each up in your own capabilities file (<code>~/.config/hostside/capabilities.toml</code>), then in the host's menu (the grants <code>hostside status</code> lists); the first that has it supplies it. No start reads a capabilities file from a checkout, and <code>--own FILE</code> is gone: <code>hostside up</code> does not read a checkout's <code>.hostside/capabilities.toml</code>, and says so in one line when there is one. The list is printed on stderr, each name with what gets it, why, its line from the recipe's <code>[describe]</code>, and who supplies it (a resume of a stopped sandbox that holds nothing of yours, with neither <code>--grant</code> nor <code>--hold</code>, reads no file and sends its body as before; it prints its list all the same, every name the host's); the names from your file are printed with their methods, paths, hosts and key sources and every field their definitions write, one per line under each; where a project's list (an environment's, a recipe's, a stopped sandbox's) draws on your file, it is approved once, and what it approves is what was printed, by its digest (<code>--trust DIGEST</code> for a script), as <a href="capabilities-file.html">your own capabilities</a> says. The digest takes in whose list it is (the checkout's top directory for <code>up</code> and <code>environment build</code>, the environment's name for <code>new --environment</code>, the sandbox's name for a resume) and the host (the broker socket, links resolved), so the same list elsewhere or on another host asks again; one yes approves one project: <code>up</code>'s covers the sandbox it makes, exactly as printed (a list changed during the build is not sent: run <code>up</code> again), and is remembered for the checkout alone, so a later <code>new --environment</code> asks for the environment's own. On a client the host does not let send capabilities of its own, a name your file supplies is refused before any key source runs, naming it. <code>--allow-open-key-file</code> relaxes only the group-or-others permission refusal on a key file for that command.</p>
+<p>A start asks for names: an environment's or a recipe's (<code>grants</code>, needed; <code>wants</code>), a stopped sandbox's, and your own <code>--grant NAME</code> (granted) and <code>--hold NAME</code> (sent, not granted; repeat either). <code>hostside</code> looks each up in your own capabilities file (<code>~/.config/hostside/capabilities.toml</code>), then in the host's menu (the grants <code>hostside status</code> lists); the first that has it supplies it. No start reads a capabilities file from a checkout, and <code>--own FILE</code> is gone: <code>hostside up</code> does not read a checkout's <code>.hostside/capabilities.toml</code>, and says so in one line when there is one. The list is printed on stderr, each name with what gets it, why, its line from the recipe's <code>[describe]</code>, and who supplies it (a resume of a stopped sandbox that holds nothing of yours, with neither <code>--grant</code> nor <code>--hold</code>, reads no file and sends its body as before; it prints its list all the same, every name the host's); the names from your file are printed one row per capability with methods, paths, hosts and key sources; <code>hostside capabilities</code> prints every field of their definitions; where a project's list (an environment's, a recipe's, a stopped sandbox's) draws on your file, it is approved once, and its digest covers every definition field, including fields not in the summary (<code>--trust DIGEST</code> for a script), as <a href="capabilities-file.html">your own capabilities</a> says. The digest takes in whose list it is (the checkout's top directory for <code>up</code> and <code>environment build</code>, the environment's name for <code>new --environment</code>, the sandbox's name for a resume) and the host (the broker socket, links resolved), so the same list elsewhere or on another host asks again; one yes approves one project: <code>up</code>'s covers the sandbox it makes (a list changed during the build is not sent: run <code>up</code> again), and is remembered for the checkout alone, so a later <code>new --environment</code> asks for the environment's own. On a client the host does not let send capabilities of its own, a name your file supplies is refused before any key source runs, naming it. <code>--allow-open-key-file</code> relaxes only the group-or-others permission refusal on a key file for that command.</p>
 <p>How the lists meet: a start from an environment with a list, or one that sends something of yours, writes <code>grants</code> out: the needed names, the wanted names someone supplies (a wanted name nobody supplies is left out, with the line <code>nobody supplies it: starting without</code>), <code>--grant</code>'s, and <code>--grant-set</code>'s names (the host's alone). Your client's default grant set is not added. A needed name nobody supplies is refused by name. <code>--hold NAME</code> for a name the environment grants or wants, or with <code>--grant NAME</code>, is a usage error (exit 2): one or the other; so is <code>--no-grants</code> where the environment has needed names (with it, the wanted names are left out), and <code>--trust</code> where nothing is asked. <code>--hold NAME</code> for a name your file does not define, <code>--grant NAME</code> that neither has, and a name that two flags would take from two suppliers are refused. A start that names none of this (no list, no flag of these) sends its body as before.</p>
 <p><code>resume</code> of a stopped sandbox reads its stored names, each with the supplier it had: a name that was yours is looked up in your file alone and sent again, a name that was the host's stays the host's. If your file no longer has a granted one, the resume is refused by name; a held one is dropped with a line. <code>--grant</code> and <code>--hold</code> add to them; <code>--grant-set</code> and <code>--no-grants</code> replace them. A resume of a running sandbox boots nothing and sends nothing of yours: <code>--hold</code> there is a usage error, and so is <code>--grant NAME</code> for a name your file defines and the sandbox does not hold. <code>hostside grants BOX --add NAME --remove NAME</code> grants or takes away names one by one (repeat either; a name the sandbox holds from you or a grant configured for your client), and reads no file; a call in flight under a name taken away ends, and calls under the names that stay go on; <code>--for DURATION</code> (<code>30s</code>, <code>5m</code>, <code>2h</code>) with <code>--add</code> grants the added names for that long, and then the host takes them away by itself (a name of yours goes back to held), as <code>--for</code> with <code>--grant</code> does on <code>grants</code>, <code>up</code>, <code>new</code> and <code>resume</code>; <code>--for</code> in a command with no <code>--add</code> or <code>--grant</code> name is a usage error (exit 2). The list <code>--add</code> and <code>--remove</code> write out, and a resume's, keep the limits the sandbox has on the names they keep: each is sent back as the <code>until</code> the sandbox showed, unchanged, so it ends when it would have (one that passes while the command is on its way makes the host refuse the change, and nothing changes: run it again); <code>grants BOX --grant NAME</code> states the list whole, and its names have no limit but the one its <code>--for</code> gives; <code>--grant-set</code> and <code>--no-grants</code> on a resume replace the names and carry no limit. <code>--add</code>, <code>--remove</code> and a resume read the sandbox, then write: a change another command makes in between is written over; <code>--add X</code> for a name already granted changes nothing of it unless <code>--for</code> gives it a new limit; a name already as asked (adding one granted already, removing one not granted) changes nothing and is said in one line on stderr, <code>X is already granted</code> or <code>X is not granted</code>, exit 0: the other names are changed (with nothing to change, the sandbox is read and not changed, and <code>--json</code> prints that read's answer). <code>--add X --remove X</code> on one line, and <code>--hold X --grant X</code> on <code>new</code> or <code>resume</code>, are usage errors (exit 2) naming X. <code>show</code> prints an <code>own</code> line with the names the sandbox holds from your client, running or stopped, and a <code>describe</code> it was started with is in its JSON.</p>
 <p><code>hostside renew BOX [--allow-open-key-file]</code> needs no file: it reads the names the running sandbox holds from you, looks them up in your file (a name the file no longer has is refused before any key source runs), runs their key sources again, and sends them with the definitions as your file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, the sandbox keeps its keys, and the refusal names what changed and says the way on is <code>hostside stop BOX</code>, then <code>hostside resume BOX</code>. Success prints <code>BOX keys renewed: UPSTREAMS</code> with names sorted; <code>--json</code> prints nothing for the empty 204 response. A sandbox that holds nothing of yours is refused, and so is a renewal from a client the host does not let send capabilities of its own, before your file is read. A refused renewal leaves the old keys in place. Nothing is asked. There is no automatic refresh.</p>
-<p><code>hostside capabilities</code> prints your file's table; <code>hostside capabilities import FILE [--trust DIGEST]</code> adds FILE's capabilities to your file once approved; <code>hostside capabilities review FILE</code> compares them with yours and changes nothing. None of them asks the broker, and <code>--json</code> is a usage error for all three.</p>
+<p><code>hostside capabilities</code> prints your file's table and every field under each row; <code>hostside capabilities import FILE [--trust DIGEST]</code> adds FILE's capabilities to your file once approved; <code>hostside capabilities review FILE</code> compares them with yours and changes nothing. None of them asks the broker, and <code>--json</code> is a usage error for all three.</p>
 <h2 id="commands">Commands</h2>
 <p>A BOX is a sandbox's name: 1 to 128 of the letters, digits, <code>-</code> and <code>_</code> (the
 broker's rule). Any other is a usage error, exit 2, before anything is sent:
@@ -295,9 +298,8 @@ hostside ls -q
 hostside show sw-dev-1
 </code></pre>
 <p><strong><code>new</code></strong>: creates a sandbox, waits until it runs, and prints its name, so
-<code>box=$(hostside new)</code> works. Unless <code>--json</code> is given, it prints two short lines on stderr: whether the
-workspace is kept and its effective expiry after stopping, then when the
-session ends. <code>--task TEXT</code> (a label of yours: 1 to 64 of <code>a-z</code>,
+<code>box=$(hostside new)</code> works. Unless <code>--json</code> is given, it prints one line on stderr: whether the
+session ends, whether the workspace is kept, and its effective expiry after stopping. <code>--task TEXT</code> (a label of yours: 1 to 64 of <code>a-z</code>,
 <code>0-9</code> and <code>-</code>, the broker's rule; hostside checks it, so any other is a usage
 error), <code>--profile NAME</code> (repeated: a sandbox on several profiles reaches
 every name any of them allows; at most eight, none twice, and <code>deny-all</code>,
@@ -419,8 +421,7 @@ sandbox's (<code>[sandbox]</code>'s <code>grants</code> and <code>wants</code>),
 and approved together where they draw on your own file (<em>Your own
 capabilities</em>, above); <code>--trust</code> is for that list.</li>
 <li><code>hostside new --environment NAME</code>, with the environment's own defaults
-and nothing else added: its keeping lines on stderr, as <code>new</code> prints them,
-after the line <code>hostside: sandbox sw-dev-12 made</code>. <code>--task TEXT</code> is
+and nothing else added: its sandbox, session and keeping information on one line on stderr, as <code>new</code> prints them. <code>--task TEXT</code> is
 <code>new</code>'s; left out, the task is the current branch's name with each run of
 characters other than <code>a-z</code> and <code>0-9</code> made one <code>-</code>, in lowercase, with no
 <code>-</code> at either end, cut at 64 (<code>feature/Add-Login</code> is <code>feature-add-login</code>);
@@ -434,10 +435,9 @@ together are a usage error), its lines and its hint when a cap refuses a
 keep; with neither, <code>up</code> does what <code>new --environment NAME</code> does.</li>
 <li><code>hostside git push BOX HEAD:BRANCH</code>, where BRANCH is the current branch
 (<code>main</code> for a detached <code>HEAD</code>), so the workspace has the branch checked out
-at <code>/work/sandbox</code> with the commit in it. The push's own lines are on
-stderr.</li>
+at <code>/work/sandbox</code> with the commit in it. The push's result is on one line on stderr.</li>
 <li>The sandbox's name on stdout, one line (so <code>box=$(hostside up)</code> works),
-and last on stderr <code>hostside: sw-dev-12 is up; hostside shell sw-dev-12</code>.</li>
+and last on stderr <code>hostside shell sw-dev-12</code>.</li>
 </ol>
 <p>The push sends the commit, and the build reads the recipe directory and the
 tracked files its <code>include</code> matches as they are on disk, including staged files:
@@ -551,13 +551,13 @@ has a <code>WARNED</code> column, by the same words (<code>tls_name</code>, …)
 went through. While the
 sandbox runs, the running session's, read now; once it has stopped, its
 last session's; and, like the console, for a while after it ends and is
-deleted (until its <code>logs_until</code>). A first line says which and what the
-counts cover: every count since the session started, across any profile
-changes (a name refused before a move to a profile that allows it keeps its
-refusals in the count, beside the grants since). Then the names
-as columns, then the capabilities if any were called, each with its
+deleted (until its <code>logs_until</code>). It prints the names as columns, then the
+capabilities if any were called, each with its
 <code>SUPPLIER</code> (<code>host</code>, the menu's; <code>client</code>, the sandbox's own; <code>-</code> for
-<code>(others)</code>) when the broker says it; <code>--json</code> prints the
+<code>(others)</code>) when the broker says it. A line below says what the counts
+cover: every count since the session started, across profile changes (a name
+refused before a move to a profile that allows it keeps its refusals beside
+the grants since). <code>--json</code> prints the
 broker's <code>{"live", "names", "caps"}</code>. A sandbox past its time is
 <code>broker_not_found</code>; one whose end kept no counts (a guest the host lost, or
 counts the host lost: a runner's restart, a proxy or a gateway that never
@@ -566,8 +566,6 @@ gave them, an end taken up after the first had taken them) is
 counts</em>). A session with nothing counted prints one line saying so (<code>the running session: no names asked for, no capabilities called</code>), without the
 line about what the counts cover.</p>
 <pre tabindex="0"><code>$ hostside network sw-dev-1
-the running session, counted now: every count since it started, across any profile changes
-
 NAME                GRANTED  REFUSED
 (others)            0        not_allowed 12
 pastebin.com        0        not_allowed 3
@@ -575,6 +573,8 @@ registry.npmjs.org  41       -
 
 CAPABILITY  SUPPLIER  GRANTED  REFUSED
 github.pr   host      2        too_large 1
+
+the running session, counted now: every count since it started, across any profile changes
 </code></pre>
 <p><strong><code>notices [--box BOX] [--wait DURATION]</code></strong>, <strong><code>notices ack ID...</code></strong>: the notices the
 broker holds for your client (a sandbox stopped, a command done, a warning
@@ -1117,8 +1117,8 @@ broker running). With <code>--json</code>: <code>{"recipe": DIGEST, "included": 
 1's refusals are made too, with the same lines and exit 2. It is refused with
 <code>--if-changed</code> or <code>--wait</code>, which it would ignore.</p>
 <p><strong>What it prints.</strong> stdout has the one line of step 2 or step 6 and nothing
-else. stderr has hostside's lines, each starting <code>hostside: </code>, and the
-script's output between them; with <code>--json</code> too. With <code>--json</code>, stdout has
+else. stderr has hostside's progress lines, the names and approval table when
+there is one, and the script's output between them; with <code>--json</code> too. With <code>--json</code>, stdout has
 instead, on success, the environment as the broker sent it (the <code>PUT</code>'s
 answer; the <code>GET</code>'s for <code>unchanged</code> and for a lost answer found landed),
 whose <code>name</code>, <code>build</code> and <code>recipe</code> (the digest) say which version it is,

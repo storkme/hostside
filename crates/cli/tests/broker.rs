@@ -79,9 +79,9 @@ async fn hs(sock: &Path, args: &[&str]) -> Out {
 /// Seconds in `session ends in …`, as printed with `units::when`.
 fn session_secs(stderr: &str) -> u64 {
     let duration = stderr
-        .lines()
+        .split("session ends in ")
         .nth(1)
-        .and_then(|line| line.strip_prefix("session ends in "))
+        .and_then(|s| s.split("  ·  ").next())
         .unwrap_or_else(|| panic!("{stderr:?}"));
     let (mut n, mut total) = (0u64, 0u64);
     for c in duration.chars() {
@@ -226,9 +226,9 @@ async fn new_keeps_for_one_day_by_default_and_reports_both_effective_times() {
     let name = o.stdout.trim().to_string();
     assert!(name.starts_with("sw-assistant-"), "{o:?}");
     assert_eq!(o.stdout, format!("{name}\n"), "{o:?}");
-    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
     assert!(o.stderr.lines().next().unwrap().contains("kept; workspace expires 1d after it stops"), "{o:?}");
-    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    assert!(o.stderr.contains("session ends in "), "{o:?}");
     let o = hs(&sock, &["--json", "show", &name]).await;
     let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(v["snapshot_expiry_ms"], json!(86_400_000), "{o:?}");
@@ -244,8 +244,8 @@ async fn new_keeps_for_one_day_by_default_and_reports_both_effective_times() {
     // The timeout is always reported alongside the keep behavior.
     let o = hs(&sock, &["new", "--task", "own-timeout", "--timeout", "10m"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
-    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
+    assert!(o.stderr.contains("session ends in "), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -254,9 +254,9 @@ async fn new_without_persistence_permission_is_a_throwaway() {
     let sock = h.sock("assistant");
     let o = hs(&sock, &["new"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
-    assert_eq!(o.stderr.lines().next().unwrap(), "this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)");
-    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
+    assert!(o.stderr.contains("this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)"));
+    assert!(o.stderr.contains("session ends in "), "{o:?}");
     let name = o.stdout.trim();
     let show = hs(&sock, &["--json", "show", name]).await;
     let v: Value = serde_json::from_str(&show.stdout).unwrap_or_else(|e| panic!("{e}: {show:?}"));
@@ -270,7 +270,7 @@ async fn new_env_without_a_keep_default_is_a_throwaway_and_keep_is_refused() {
     let sock = h.sock("assistant");
     let o = hs(&sock, &["new", "--env", "CI=1"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert!(o.stderr.lines().next().unwrap().starts_with("not kept (--env is refused on kept sandboxes): deleted when it stops"), "{o:?}");
+    assert!(o.stderr.contains("not kept (--env is refused on kept sandboxes): deleted when it stops"), "{o:?}");
     let name = o.stdout.trim();
     let show = hs(&sock, &["--json", "show", name]).await;
     let v: Value = serde_json::from_str(&show.stdout).unwrap_or_else(|e| panic!("{e}: {show:?}"));
@@ -581,12 +581,12 @@ async fn network_reads_the_sandboxs_counts() {
         (o.code, o.stdout.as_str(), o.stderr.as_str()),
         (
             0,
-            "the running session, counted now: every count since it started, across any profile changes\n\n\
-             NAME                GRANTED  REFUSED\n\
+            "NAME                GRANTED  REFUSED\n\
              (others)            0        not_allowed 12\n\
              registry.npmjs.org  41       -\n\n\
              CAPABILITY  GRANTED  REFUSED\n\
-             github.pr   2        too_large 1\n",
+             github.pr   2        too_large 1\n\n\
+             the running session, counted now: every count since it started, across any profile changes\n",
             ""
         ),
         "{o:?}"
@@ -598,7 +598,7 @@ async fn network_reads_the_sandboxs_counts() {
     let o = hs(&sock, &["rm", &name]).await;
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", format!("deleted {name}\n").as_str()), "{o:?}");
     let o = hs(&sock, &["network", &name]).await;
-    assert!(o.code == 0 && o.stdout.starts_with("the last session: every count since it started, across any profile changes\n\nNAME"), "{o:?}");
+    assert!(o.code == 0 && o.stdout.starts_with("NAME") && o.stdout.ends_with("the last session: every count since it started, across any profile changes\n"), "{o:?}");
     let o = hs(&sock, &["network", "sw-assistant-404"]).await;
     assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_found: "), "{o:?}");
 }
@@ -671,8 +671,8 @@ async fn new_hints_at_the_clients_timeout_default() {
 
     let o = hs(&sock, &["new", "--task", "hint-default"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert_eq!(o.stderr.lines().count(), 2, "{o:?}");
-    assert!(o.stderr.lines().nth(1).unwrap().starts_with("session ends in "), "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
+    assert!(o.stderr.contains("session ends in "), "{o:?}");
     assert!((440..=450).contains(&session_secs(&o.stderr)), "{o:?}");
 }
 
@@ -1896,7 +1896,7 @@ async fn new_prints_only_the_name_on_stdout() {
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.strip_suffix('\n').unwrap_or_else(|| panic!("the name ends the line: {o:?}"));
     assert!(name.starts_with("sw-assistant-") && !name.contains(char::is_whitespace), "{o:?}");
-    assert!(o.stderr.contains("not kept") && o.stderr.lines().all(|l| !l.contains(name)), "the notes are on stderr: {o:?}");
+    assert!(o.stderr.contains("not kept") && o.stderr.contains(&format!("sandbox {name}  made")), "the notes are on stderr: {o:?}");
     let _ = hs(&sock, &["rm", name]).await;
 }
 

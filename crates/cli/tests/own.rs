@@ -176,7 +176,7 @@ fn err(o: &Output) -> String {
 
 /// The digest a refused start printed.
 fn digest_in(o: &Output) -> String {
-    err(o).lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {}", err(o))).to_string()
+    err(o).lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {}", err(o))).to_string()
 }
 
 fn posts(rig: &Rig, from: usize) -> Vec<serde_json::Value> {
@@ -205,11 +205,11 @@ fn an_environment_s_lists_are_supplied_by_name_and_approved_once() {
     assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
     let text = err(&refused);
     for line in [
-        "hostside: the environment e's names, and who supplies each:",
-        "  repo.push      the sandbox  needed  pushes the branch    yours",
-        "  gh.read        the sandbox  needed                       the host",
-        "  tracker.write  the sandbox  wanted                       yours",
-        "  ci.read        the sandbox  wanted  reads the CI's logs  nobody supplies it: starting without",
+        "the environment e's names:",
+        "repo.push      the sandbox  needed  you                                   pushes the branch",
+        "gh.read        the sandbox  needed  the host",
+        "tracker.write  the sandbox  wanted  you",
+        "ci.read        the sandbox  wanted  nobody supplies it: starting without  reads the CI's logs",
     ] {
         assert!(text.lines().any(|l| l == line), "{line:?} in\n{text}");
     }
@@ -243,7 +243,7 @@ fn an_environment_s_lists_are_supplied_by_name_and_approved_once() {
     let other = rig.run(&["new", "--environment", "e2"]);
     assert_eq!(other.status.code(), Some(1), "{}", err(&other));
     assert_ne!(digest_in(&other), digest, "e2's list is not e's approval");
-    assert!(err(&other).contains("hostside: the environment e2's names, and who supplies each:"), "{}", err(&other));
+    assert!(err(&other).contains("the environment e2's names:"), "{}", err(&other));
     assert!(posts(&rig, n).is_empty() && !rig.helper_ran());
     // Any change to what is sent asks again: a host in the caller's file.
     rig.write_mine(&MINE.replace("api.example.com", "api2.example.com"));
@@ -306,7 +306,7 @@ fn the_caller_s_own_word_is_printed_not_asked() {
     // --grant from both places, each by its supplier.
     assert_eq!(bodies[1]["grants"], serde_json::json!(["gh.read", "repo.push"]));
     assert_eq!(names(&bodies[1]["own"]["capabilities"]), ["repo.push"]);
-    assert!(err(&grants).contains("  repo.push  the sandbox  --grant    yours") && err(&grants).contains("  gh.read    the sandbox  --grant    the host"), "{}", err(&grants));
+    assert!(err(&grants).contains("repo.push   the sandbox  --grant  you") && err(&grants).contains("gh.read     the sandbox  --grant  the host"), "{}", err(&grants));
     // The host's alone: the body as it was.
     assert_eq!(bodies[2]["grants"], serde_json::json!(["gh.read"]));
     assert!(bodies[2].get("own").is_none());
@@ -345,9 +345,9 @@ fn a_stopped_sandbox_s_names_keep_their_supplier() {
     let n = rig.count();
     let refused = rig.run(&["resume", "box"]);
     assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
-    assert!(err(&refused).contains("  repo.push      the sandbox  needed  pushes the branch  yours"), "{}", err(&refused));
-    assert!(err(&refused).contains("  git.fetch      the sandbox  needed                     the host"), "{}", err(&refused));
-    assert!(err(&refused).contains("  tracker.write  the sandbox  held                       yours"), "{}", err(&refused));
+    assert!(err(&refused).contains("repo.push      the sandbox  needed  you       pushes the branch"), "{}", err(&refused));
+    assert!(err(&refused).contains("git.fetch      the sandbox  needed  the host"), "{}", err(&refused));
+    assert!(err(&refused).contains("tracker.write  the sandbox  held    you"), "{}", err(&refused));
     let digest = digest_in(&refused);
     let resumed = rig.run(&["resume", "box", "--trust", &digest, "--grant", "gh.read"]);
     assert!(resumed.status.success(), "{}", err(&resumed));
@@ -942,8 +942,8 @@ fn a_resume_of_the_host_s_names_alone_prints_its_list_and_reads_no_file() {
     let out = rig.run(&["resume", "hostbox"]);
     let e = err(&out);
     assert!(out.status.success(), "{e}");
-    assert!(e.lines().any(|l| l == "hostside: hostbox's names, and who supplies each:"), "{e}");
-    assert!(e.lines().any(|l| l == "  git.fetch  the sandbox  needed  reads the code  the host"), "{e}");
+    assert!(e.lines().any(|l| l == "the sandbox hostbox's names:"), "{e}");
+    assert!(e.lines().any(|l| l == "git.fetch   the sandbox  needed  the host  reads the code"), "{e}");
     assert!(!e.contains("digest:"), "nothing is asked: {e}");
     let sent: Vec<_> = rig.seen.lock().unwrap()[n..].iter().filter(|(m, _, _)| m == "POST").map(|(_, _, b)| b.clone()).collect();
     assert!(sent.iter().all(|b| b.get("own").is_none() && b.get("grants").is_none()), "the body is as it was: {sent:?}");
@@ -959,7 +959,7 @@ fn a_stored_host_name_the_caller_s_file_also_has_stays_the_host_s() {
     let rig = Rig::new("resume-shadow");
     rig.write_mine(&format!("{MINE}[capabilities.'git.fetch']\nupstream='other'\nmethods=['GET']\n"));
     let refused = rig.run(&["resume", "box"]);
-    assert!(err(&refused).contains("  git.fetch      the sandbox  needed                     the host"), "{}", err(&refused));
+    assert!(err(&refused).contains("git.fetch      the sandbox  needed  the host"), "{}", err(&refused));
     let digest = digest_in(&refused);
     let n = rig.count();
     let resumed = rig.run(&["resume", "box", "--trust", &digest]);
@@ -1185,7 +1185,7 @@ fn a_name_that_changes_supplier_changes_the_approval() {
     let n = rig.count();
     let taken = rig.run(&["new", "--environment", "hosty"]);
     assert_eq!(taken.status.code(), Some(1), "{}", err(&taken));
-    assert!(err(&taken).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["gh.read", "the", "sandbox", "needed", "yours"]), "{}", err(&taken));
+    assert!(err(&taken).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["gh.read", "the", "sandbox", "needed", "you"]), "{}", err(&taken));
     let d3 = digest_in(&taken);
     let wrong = rig.run(&["new", "--environment", "hosty", "--trust", &d1]);
     assert!(err(&wrong).contains("not the one --trust gives"), "{}", err(&wrong));

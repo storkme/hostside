@@ -2185,6 +2185,36 @@ fn checkout(dir_name: &str, toml: Option<&str>) -> Option<PathBuf> {
     Some(top)
 }
 
+/// A successful up keeps the name alone on stdout and reports every result fact on stderr.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_success_prints_the_name_and_compact_results() {
+    let h = with_environments_and(2, trusted).await;
+    let sock = h.sock("assistant");
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n";
+    let Some(top) = checkout("success-project", Some(toml)) else { return };
+    let xdg = own_xdg(&h, "up-success", OWN_KEYED);
+    let commit = std::process::Command::new("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().unwrap();
+    assert!(commit.status.success());
+    program(&h, "sh", Program::Instant { stderr: vec![], stdout: vec![b"missing\n".to_vec()], exit: 0 });
+    program(&h, "git", Program::Instant { stderr: vec![], stdout: vec![b"git version 2.43.0\n".to_vec()], exit: 0 });
+    program(&h, "git --no-optional-locks -c core.hooksPath=/dev/null -C /work/sandbox rev-parse", Program::Instant { stderr: vec![], stdout: vec![commit.stdout], exit: 0 });
+
+    let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    assert_eq!(refused.code, 1, "{refused:?}");
+    assert!(refused.stderr.contains("CAPABILITY  FOR") && refused.stderr.contains("push.a") && refused.stderr.contains("FROM YOUR FILE"), "{refused:?}");
+    let digest = refused.stderr.lines().find_map(|line| line.strip_prefix("digest: ").and_then(|s| s.split_whitespace().next())).unwrap();
+    let out = hs_in_with(&sock, &top, &["up", "--trust", digest], Some(&xdg)).await;
+    assert_eq!(out.code, 0, "{out:?}");
+    let name = out.stdout.strip_suffix('\n').unwrap();
+    assert!(name.starts_with("sw-assistant-") && !name.contains(char::is_whitespace), "{out:?}");
+    assert!(out.stderr.contains("hostside: environment dev  build 1  made"), "{out:?}");
+    assert!(out.stderr.contains(&format!("sandbox {name}  made  ·  session ends in ")), "{out:?}");
+    assert!(out.stderr.contains("kept; workspace expires 1d after it stops"), "{out:?}");
+    assert!(out.stderr.contains(&format!("To {name} ·  * [new branch]      HEAD -> main · made a shallow repository in /work/sandbox with 20 commits of history · {name} has main checked out")), "{out:?}");
+    assert!(out.stderr.ends_with(&format!("hostside shell {name}\n")), "{out:?}");
+    println!("approval:\n{}success stdout:\n{}success stderr:\n{}", refused.stderr, out.stdout, out.stderr);
+}
+
 /// `up` that cannot start says why and exits 2, before it asks the broker for anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn up_refuses_what_it_cannot_start_from() {
@@ -2356,11 +2386,11 @@ async fn up_approves_its_lists_once_before_the_build() {
     };
     let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
     assert_eq!(refused.code, 1, "{refused:?}");
-    for line in ["  fetch.a  the build    needed                     yours", "  push.a   the sandbox  wanted  pushes the branch  yours", "  ci.read  the sandbox  wanted                     nobody supplies it: starting without"] {
+    for line in ["fetch.a     the build    needed  you", "push.a      the sandbox  wanted  you                                   pushes the branch", "ci.read     the sandbox  wanted  nobody supplies it: starting without"] {
         assert!(refused.stderr.lines().any(|l| l == line), "{line:?}: {refused:?}");
     }
     assert!(creates(&seen).is_empty(), "nothing is made before the approval");
-    let digest = refused.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap().to_string();
+    let digest = refused.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap().to_string();
     // `up`'s own word for the sandbox is judged with the recipe's lists, before the build: a
     // --hold of a wanted name is a usage error, and nothing is built.
     let held = hs_in_with(&sock, &top, &["up", "--hold", "push.a"], Some(&xdg)).await;
@@ -2394,7 +2424,7 @@ async fn up_approves_its_lists_once_before_the_build() {
     // (item 11), so `new --environment` asks for the environment's own approval, then starts.
     let again = hs_in_with(&sock, &top, &["new", "--environment", "dev"], Some(&xdg)).await;
     assert_eq!(again.code, 1, "{again:?}");
-    let e = again.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("{again:?}")).to_string();
+    let e = again.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("{again:?}")).to_string();
     assert_ne!(e, digest);
     let again = hs_in_with(&sock, &top, &["new", "--environment", "dev", "--trust", &e], Some(&xdg)).await;
     assert_eq!(again.code, 0, "{again:?}");
@@ -2417,9 +2447,9 @@ async fn up_leaves_the_sandbox_when_the_push_fails() {
     let lines: Vec<&str> = o.stderr.lines().collect();
     let at = |what: &str| lines.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no `{what}` in {o:?}"));
     assert!(at("1 file of the source directory under deps/ (include)") < at("hostside: environment dev  build 1  made"), "{o:?}");
-    assert!(at("hostside: environment dev  build 1  made") < at("hostside: sandbox sw-assistant-"), "{o:?}");
-    assert!(at("hostside: sandbox sw-assistant-") < at("the push did not end well"), "{o:?}");
-    let made = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: sandbox ").and_then(|r| r.strip_suffix(" made"))).unwrap_or_else(|| panic!("{o:?}")).to_string();
+    assert!(at("hostside: environment dev  build 1  made") < at("sandbox sw-assistant-"), "{o:?}");
+    assert!(at("sandbox sw-assistant-") < at("the push did not end well"), "{o:?}");
+    let made = o.stderr.lines().find_map(|l| l.strip_prefix("sandbox ").and_then(|r| r.split_once("  made").map(|(name, _)| name))).unwrap_or_else(|| panic!("{o:?}")).to_string();
     assert!(o.stderr.contains(&format!("hostside: the push did not end well; {made} was made and is left as it is (hostside show {made}; hostside rm {made} deletes it)\n")), "{o:?}");
     assert!(!o.stderr.contains("is up;"), "{o:?}");
     // The sandbox is there, made from the environment, with the task given.
@@ -2553,7 +2583,7 @@ async fn up_takes_keep_and_no_keep_as_new_does() {
     let Some(top) = checkout("dev-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
     // The fake guest has no git, so each `up` ends at its push with its sandbox running: stop it.
     let stop = |o: &Out| {
-        let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: sandbox ").and_then(|r| r.strip_suffix(" made"))).map(String::from);
+        let name = o.stderr.lines().find_map(|l| l.strip_prefix("sandbox ").and_then(|r| r.split_once("  made").map(|(name, _)| name))).map(String::from);
         name
     };
     let o = hs_in(&sock, &top, &["up", "--no-keep"]).await;
@@ -2602,7 +2632,7 @@ async fn keep_false_in_a_recipe_means_not_kept() {
     let Some(top) = checkout("dev-project", Some(&toml("keep = false\n"))) else { return };
     let o = hs_in(&sock, &top, &["up"]).await;
     assert!(o.stderr.contains(not_kept) && !o.stderr.contains("expires 1d"), "{o:?}");
-    let made = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: sandbox ").and_then(|r| r.strip_suffix(" made"))).map(String::from).unwrap();
+    let made = o.stderr.lines().find_map(|l| l.strip_prefix("sandbox ").and_then(|r| r.split_once("  made").map(|(name, _)| name))).map(String::from).unwrap();
     hs(&sock, &["stop", &made]).await;
     // The create's own word wins over the environment's `false`.
     let o = hs(&sock, &["new", "--environment", "no", "--keep", "2h"]).await;
@@ -2815,7 +2845,7 @@ async fn up_s_trust_survives_a_build_skipped_as_unchanged() {
     let Some(top) = checkout("own-keep-trust", Some(toml)) else { return };
     let xdg = own_xdg(&h, "keep-trust", OWN_KEYED);
     let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
-    let digest = refused.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {refused:?}")).to_string();
+    let digest = refused.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {refused:?}")).to_string();
     assert_eq!(create_bodies(&seen).len(), 0, "{refused:?}");
     assert!(!helper_ran(&xdg), "{refused:?}");
     let first = hs_in_with(&sock, &top, &["up", "--trust", &digest], Some(&xdg)).await;
@@ -2859,7 +2889,7 @@ async fn a_changed_recipe_asks_again_and_a_skipped_build_judges_trust() {
     std::fs::write(&mine, "[upstreams.a]\nbase='https://a.example.com'\n[capabilities.'push.a']\nupstream='a'\nmethods=['POST']\npath_template='/'\n[capabilities.'fetch.a']\nupstream='a'\nmethods=['GET']\npath_template='/'\n").unwrap();
     std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o600)).unwrap();
     let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
-    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
     let d = digest_of(&hs_in_with(&sock, &top, &["up"], Some(&xdg)).await);
     hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
     let made = creates(&seen);
@@ -2911,7 +2941,7 @@ async fn an_up_approval_is_of_its_checkout_and_its_environment() {
     let Some(other) = checkout("own-project-b", Some(toml)) else { return };
     let xdg = own_xdg(&h, "project", OWN_KEYED);
     let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
-    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
     let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
     let d = digest_of(&refused);
     let first = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
@@ -3040,7 +3070,7 @@ async fn a_byte_identical_project_in_a_second_checkout_asks_again_and_an_old_tru
     assert_eq!(std::fs::read(first.join(".hostside/env/recipe.toml")).unwrap(), std::fs::read(second.join(".hostside/env/recipe.toml")).unwrap());
     let xdg = own_xdg(&h, "bytes", OWN_KEYED);
     let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
-    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
     let d = digest_of(&hs_in_with(&sock, &first, &["up"], Some(&xdg)).await);
     let approved = hs_in_with(&sock, &first, &["up", "--trust", &d], Some(&xdg)).await;
     assert_eq!(creates(&seen), 2, "{approved:?}");
@@ -3069,7 +3099,7 @@ async fn an_environment_build_approval_is_of_its_checkout() {
     std::fs::write(&mine, "[upstreams.a]\nbase='https://a.example.com'\n[capabilities.'push.a']\nupstream='a'\nmethods=['POST']\npath_template='/'\n").unwrap();
     std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o600)).unwrap();
     let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
-    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
     let build = |dir: PathBuf, trust: Option<String>| {
         let (sock, xdg) = (sock.clone(), xdg.clone());
         async move {
@@ -3117,7 +3147,7 @@ async fn an_environment_build_approval_is_of_its_checkout() {
 const OWN_RECIPE: &str = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n[describe]\n\"push.a\" = \"pushes the branch\"\n";
 
 fn digest_of(o: &Out) -> String {
-    o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string()
+    o.stderr.lines().find_map(|l| l.strip_prefix("digest: ").and_then(|d| d.split_whitespace().next())).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string()
 }
 
 /// A recipe's `[describe]` line changed after the approval, or its checkout nested inside the

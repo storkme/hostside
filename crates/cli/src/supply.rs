@@ -321,29 +321,41 @@ impl Plan {
     /// it; then, for the names from the caller's own file, their methods, paths, hosts and key
     /// sources (a helper's command too).
     pub fn print(&self, heading: &str) -> Result<String, String> {
+        self.print_styled(heading, crate::style::enabled(crate::style::Stream::Stderr))
+    }
+
+    fn print_styled(&self, heading: &str, styled: bool) -> Result<String, String> {
         let mut rows = Vec::new();
         for (a, s) in &self.asks {
             let who = match (s, a.role) {
-                (Supplier::Mine, _) => "yours".to_string(),
-                (Supplier::Host, _) => "the host".to_string(),
-                (Supplier::Nobody, Role::Wanted) => "nobody supplies it: starting without".to_string(),
-                (Supplier::Nobody, Role::Held) => "your file has none of that name: not sent".to_string(),
-                (Supplier::Nobody, _) => "nobody supplies it".to_string(),
+                (Supplier::Mine, _) => "you",
+                (Supplier::Host, _) => "the host",
+                (Supplier::Nobody, Role::Wanted) => "nobody supplies it: starting without",
+                (Supplier::Nobody, Role::Held) => "your file has none of that name: not sent",
+                (Supplier::Nobody, _) => "nobody supplies it",
             };
-            rows.push([escape_display(&a.name), a.target.word().to_string(), a.role.word().to_string(), a.describe.as_deref().map(escape_display).unwrap_or_default(), who]);
+            // Each role keeps its own word: `--hold` is this start's own flag, `held` a name the
+            // stopped sandbox already held. Both are styled as held.
+            let state = a.role.word();
+            let state = if matches!(a.role, Role::Hold | Role::Held) {
+                crate::style::held(state, styled)
+            } else if *s == Supplier::Nobody {
+                crate::style::refusal(state, styled)
+            } else {
+                crate::style::ok(state, styled)
+            };
+            rows.push(vec![escape_display(&a.name), a.target.word().to_string(), state, who.to_string(), a.describe.as_deref().map(escape_display).unwrap_or_default()]);
         }
-        let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0) + 2;
-        let (w0, w1, w2, w3) = (width(0), width(1), width(2), width(3));
-        let mut out = format!("hostside: {heading}\n");
-        for r in &rows {
-            let line = format!("  {:<w0$}{:<w1$}{:<w2$}{:<w3$}{}", r[0], r[1], r[2], r[3], r[4]);
-            out.push_str(line.trim_end());
-            out.push('\n');
+        let mut out = String::new();
+        if heading != "the recipe's names, and who supplies each:" {
+            let short = heading.strip_suffix(", and who supplies each:").unwrap_or(heading);
+            out.push_str(&format!("{short}:\n"));
         }
+        out.push_str(&crate::style::table(&["CAPABILITY", "FOR", "STATE", "FROM", "WHAT"], &rows, styled));
         let names = self.mine_names();
         if let (Some((own, path)), false) = (&self.mine, names.is_empty()) {
-            out.push_str(&format!("from your capabilities file ({}):\n", escaped_path(path)));
-            out.push_str(&own.select_unlimited(&names)?.approval_table()?);
+            out.push_str(&format!("\n{}  {}\n", crate::style::bold("FROM YOUR FILE", styled), escaped_path(path)));
+            out.push_str(&own.select_unlimited(&names)?.start_table()?);
         }
         Ok(out)
     }
@@ -417,7 +429,7 @@ impl Plan {
         if trust.is_none() && approval.remembered()? {
             return Ok(Some(digest));
         }
-        eprintln!("digest: {digest}");
+        eprintln!("digest: {digest}  (every field: hostside capabilities)");
         approval.ask(trust)?;
         Ok(Some(digest))
     }
@@ -487,6 +499,12 @@ pub fn hold_conflict(hold: &[String], listed: &[String], grant: &[String], whose
 }
 
 #[cfg(test)]
+pub(crate) fn definition_digest(own: &Own, name: &str) -> String {
+    let plan = Plan { asks: vec![(Ask::new(Target::Sandbox, Role::Needed, name, None), Supplier::Mine)], mine: Some((own.clone(), PathBuf::from("/fixture"))), whose: Whose::Nobody, host: None };
+    plan.digest(&[Target::Sandbox]).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -546,7 +564,7 @@ mod tests {
         assert_eq!(p.conflict().unwrap(), "repo.push is asked for as --grant from your capabilities file (/home/u/.config/hostside/capabilities.toml) and as --grant-set from the host's menu; in one sandbox a name is one capability");
         // A set's name is printed as the set's, granted, and not approved.
         let p = plan(vec![sandbox(Role::GrantSet, "gh.read").only(Supplier::Host)], &["gh.read"]).unwrap();
-        assert!(p.print("h").unwrap().contains("  gh.read  the sandbox  --grant-set    the host"), "{}", p.print("h").unwrap());
+        assert!(p.print("h").unwrap().contains("gh.read     the sandbox  --grant-set  the host"), "{}", p.print("h").unwrap());
         assert_eq!((p.granted(&[Target::Sandbox]), p.asks_approval()), (vec!["gh.read".to_string()], false));
         assert_eq!(hold_conflict(&["a".into()], &["a".into()], &[], "the environment e").unwrap(), "--hold a: the environment e grants or wants it already; one or the other");
         assert_eq!(hold_conflict(&["a".into()], &[], &["a".into()], "x").unwrap(), "--hold a and --grant a: one or the other");
@@ -576,6 +594,18 @@ mod tests {
     /// The digest takes in the host (item 11): another socket is another approval; the same
     /// one the same; a plan with no host is none of them. (A link to a socket is resolved once
     /// by the command, before this: the build tests show it asks nothing.)
+    #[test]
+    fn fixture_digest_is_stable() {
+        let mut p = plan(vec![sandbox(Role::Needed, "repo.push")], &[]).unwrap();
+        p.whose = Whose::Environment("dev".into());
+        p.host = Some(PathBuf::from("/run/a.sock"));
+        let before = p.digest(&[Target::Sandbox]).unwrap();
+        assert_eq!(before, "sha256:c82b573dee703ace410f4c346b92532b010c59834d35592c9279c2d2769ee2eb");
+        p.print_styled("the recipe's names, and who supplies each:", false).unwrap();
+        p.print_styled("the recipe's names, and who supplies each:", true).unwrap();
+        assert_eq!(p.digest(&[Target::Sandbox]).unwrap(), before);
+    }
+
     #[test]
     fn the_digest_takes_in_the_host() {
         let mut p = plan(vec![sandbox(Role::Needed, "repo.push")], &[]).unwrap();
@@ -641,6 +671,17 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_flag_keeps_its_own_word_and_descriptions_are_escaped_before_styling() {
+        let p = plan(vec![Ask::new(Target::Sandbox, Role::Hold, "tracker.write", Some("unsafe\u{1b}[31m"))], &[]).unwrap();
+        let plain = p.print_styled("the recipe's names, and who supplies each:", false).unwrap();
+        assert!(plain.contains("--hold") && !plain.contains('\x1b'), "{plain:?}");
+        let styled = p.print_styled("the recipe's names, and who supplies each:", true).unwrap();
+        assert!(styled.contains("\x1b[33m--hold\x1b[0m"), "{styled:?}");
+        assert!(!styled.contains("unsafe\x1b"), "{styled:?}");
+        assert!(styled.contains("unsafe\\x1B[31m"), "{styled:?}");
+    }
+
+    #[test]
     fn the_printed_list_says_who_supplies_each_name() {
         let p = plan(
             vec![Ask::new(Target::Sandbox, Role::Needed, "repo.push", Some("pushes the branch")), sandbox(Role::Wanted, "gh.read"), sandbox(Role::Wanted, "nope"), Ask::new(Target::Resume, Role::Held, "gone", None).only(Supplier::Mine)],
@@ -649,13 +690,15 @@ mod tests {
         .unwrap();
         let text = p.print("the environment e's names, and who supplies each:").unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "hostside: the environment e's names, and who supplies each:");
-        assert_eq!(lines[1], "  repo.push  the sandbox  needed  pushes the branch  yours");
-        assert_eq!(lines[2], "  gh.read    the sandbox  wanted                     the host");
-        assert_eq!(lines[3], "  nope       the sandbox  wanted                     nobody supplies it: starting without");
-        assert_eq!(lines[4], "  gone       the sandbox  held                       your file has none of that name: not sent");
-        assert_eq!(lines[5], "from your capabilities file (/home/u/.config/hostside/capabilities.toml):");
-        assert!(lines[6].contains("repo.push") && text.contains("a.example.com"), "{text}");
+        assert_eq!(lines[0], "the environment e's names:");
+        assert!(text.contains("CAPABILITY") && text.contains("FOR") && text.contains("STATE") && text.contains("FROM") && text.contains("WHAT"), "{text}");
+        for expected in ["repo.push", "needed", "you", "pushes the branch", "the host", "nobody supplies it: starting without", "your file has none of that name: not sent", "FROM YOUR FILE", "a.example.com"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let styled = p.print_styled("the recipe's names, and who supplies each:", true).unwrap();
+        assert!(styled.contains("\x1b[1mCAPABILITY\x1b[0m"));
+        assert!(styled.contains("\x1b[33mheld\x1b[0m"));
+        assert!(!text.contains('\x1b'));
         assert_eq!(p.dropped(), ["gone"]);
     }
 

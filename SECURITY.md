@@ -48,7 +48,9 @@ not, though a better way to close one is welcome as an issue.
   `include`, only files git tracks: a file git ignores, such as your `.env`,
   is not sent: named outright it refuses the build, and a wildcard does not
   take it), or your capabilities or keys sent without your
-  approval of that project on that host. They do not defend against a `.git`
+  approval of that project on that host. A start shows a summary row per
+  capability; inspect `hostside capabilities` for every field covered by the
+  approval digest before approving. They do not defend against a `.git`
   directory someone else wrote (an unpacked archive, a copied working tree):
   git itself runs what such a directory configures, so do not run
   `hostside up`, or any git tool, in one. Your environment, your `PATH` and

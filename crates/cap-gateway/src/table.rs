@@ -128,6 +128,11 @@ pub struct RawSlot {
     /// is refused; `null` removes them; an object replaces them. Judged by [`SlotTable::set`] before anything is touched.
     #[serde(default)]
     pub own: OwnField,
+    /// A renewal of the own part's keys (proposal 0016, `R-112`): the part is taken only if its
+    /// upstreams and capabilities are the ones the slot holds; else it is refused `changed`, and
+    /// the slot keeps what it held.
+    #[serde(default)]
+    pub renew: bool,
 }
 
 /// The `own` part of a `set`: absent is refused, `null` removes it, and anything else is a part, judged
@@ -403,6 +408,16 @@ impl SlotTable {
                 Err(e) => return Err(e.to_string()),
             },
         };
+        // A renewal of the part's keys (proposal 0016, `R-112`): taken only if its upstreams and
+        // capabilities are the ones the slot holds, else `changed` and nothing of the slot moves.
+        if raw.renew {
+            let held = inner.slots.get(&raw.slot).filter(|b| b.uid == raw.uid && *b.principal == raw.principal).and_then(|b| b.own.as_ref());
+            match (&part, held) {
+                (Some(built), Some(old)) => old.renewal_of(built).map_err(|e| e.to_string())?,
+                (Some(_), None) => return Err(own::Refused::part(own::CHANGED).to_string()),
+                (None, _) => return Err(own::Refused::part(own::NOT_A_PART).to_string()),
+            }
+        }
         // Each granted name comes with its supplier, by the field it is in (HS-206), and is judged
         // by that supplier alone, the whole set before anything is touched: a name of
         // `own_grants` is a capability of the part on this line, or the set is refused; a key of

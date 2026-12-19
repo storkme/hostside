@@ -330,7 +330,7 @@ bodies noted.
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*) and `limits` (see *Limits for one sandbox*) | the sandbox object; see *Capabilities* |
-| PUT | `/v1/sandboxes/{name}/own/keys` | `{"keys": {"<upstream>": "<key>"}}` | 204; replaces all keys of the running session's own part; see *A client's own capabilities* |
+| PUT | `/v1/sandboxes/{name}/own/keys` | the sandbox's own part as its client has it now: `{"upstreams": {…}, "capabilities": {…}, "keys": {"<upstream>": "<key>"}}` | 204; replaces all keys of the running session's own part when its definitions are the ones the sandbox holds; see *A client's own capabilities* |
 | PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
 | PUT | `/v1/sandboxes/{name}/files?cwd=<dir>` | tar.gz body, ≤ 32 MiB (`upload_max_bytes`); no `Content-Type` is required or read, the body is taken as a tar.gz whatever it says; unpacked into `cwd`, or into the sandbox's own working directory (`/work/sandbox`) when `cwd` is left out: directories, regular files and symlinks that stay inside (`git archive`'s own tar is taken; docs/engine.md, *files_put*) | 204; refused while the profile is allow-all |
 | GET | `/v1/sandboxes/{name}/files?path=<p>&cwd=<dir>` | `path` is relative to `cwd`, or to the sandbox's own working directory (`/work/sandbox`) when `cwd` is left out; an absolute `path` stands alone (`rules::resolve_path`) | the file's bytes (`application/octet-stream`). A file over 64 MiB is refused before a byte with `broker_too_large` (413). A smaller one that is over `stream_byte_cap` (16 MiB by default) has its body aborted mid-transfer (*Byte caps on streams*) |
@@ -455,6 +455,12 @@ booted without the field, and one an operator revoked, have no key, in every
 object (a create's answer, a resume's, the list, a show and `/v1/status`)
 and in the control socket's fleet list alike. It is the names alone: no
 definition and no key is kept anywhere (`H-56`).
+
+`describe` is the lines of the environment a sandbox was made from, for the
+names it was made with, granted or held (*Environments*, proposal 0016,
+`R-108`), `"describe": {"tracker.write": "files the issues it finds"}`:
+an object of names and lines, kept with the row for the sandbox's life, and
+present only when it has some.
 
 **Create** body (every field optional):
 
@@ -988,7 +994,7 @@ which may name a path of its host's, stays in the broker's log).
 
 | code | HTTP | when |
 |---|---|---|
-| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a keys renewal body with another top-level key or without `keys` as an object of strings; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a trusted client's `vcpus`, `mem_mib`, `disk_mib`, `timeout_ms` or extend `ms` past any runner's ceiling (*Trusted clients*: the message names the ceiling); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); a create's or a resume's body over the runner's 64 KiB once its names, grants and own capabilities are written out, refused by the broker before that body is sent (one fixed sentence: `this request is too big for the host's runner once its names, grants and own capabilities are written out`; a resume's disk growth, if it asked for one, has been made by then and stays made; *A client's own capabilities*); a keys renewal body over the runner's 64 KiB once written out, refused before it is sent (`this request is too big for the host's runner once its keys are written out`); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*); an `allow` that is not an array of one or more strings, an entry of it that is not a host name or a `*.` entry (the message names the rule's word), a profile that allows every host named with `allow`, a union of profiles and names of more than 100 (*A client's own hosts*) |
+| `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a keys renewal body without one of `upstreams`, `capabilities` and `keys`, with `keys` not an object of strings, or that breaks a create's rules for `own` (*A client's own capabilities*); a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a trusted client's `vcpus`, `mem_mib`, `disk_mib`, `timeout_ms` or extend `ms` past any runner's ceiling (*Trusted clients*: the message names the ceiling); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); a create's or a resume's body over the runner's 64 KiB once its names, grants and own capabilities are written out, refused by the broker before that body is sent (one fixed sentence: `this request is too big for the host's runner once its names, grants and own capabilities are written out`; a resume's disk growth, if it asked for one, has been made by then and stays made; *A client's own capabilities*); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*); an `allow` that is not an array of one or more strings, an entry of it that is not a host name or a `*.` entry (the message names the rule's word), a profile that allows every host named with `allow`, a union of profiles and names of more than 100 (*A client's own hosts*) |
 | `broker_unknown_profile` | 400 | a profile it names, alone or in a list, isn't one of this client's; the message names the first that is not and lists the client's own, as `/v1/status` gives them in `profiles`: `no profile "nosuch" for this client (has: deny-all, deps-npm)` |
 | `broker_refused` | 403 | a keys renewal by a client that may not send `own`, or on a running sandbox without an own part; a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*); a resume of a sandbox that is not persistent (`a non-persistent sandbox has nothing to resume`); `allow` from a client that may not name its own hosts (one without the key, or a trusted one whose config writes `profiles`), in a create, a profile change or an environment's defaults (*A client's own hosts*); an `own` from a client that may not send it (one without `trusted`, or a trusted one whose config writes `profiles` or `widen`), on a create or a resume, whatever the part holds; a `narrow` or a `limits` that names a capability the sandbox's own part has, and a grant set (or a resume's stored grants) that selects one, each in one fixed sentence; a resume with no `grants` of a sandbox granted a capability from its client that the resume's own part does not have, naming it (*A client's own capabilities*) |
 | `broker_widen` | 403 | (for a trusted client with no `widen`, only a grant not configured, a `narrow` past the configured scope, and any widening of a sandbox the operator revoked: *Trusted clients*) a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*); an `own` on a resume or a create's `source.from` of a sandbox an operator revoked, in one fixed sentence each (*A client's own capabilities*) |
@@ -1006,7 +1012,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
 | `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays. The console of a sandbox that ended, which the host dropped before its `logs_until` (*The console*); the network counts of one whose end kept none, or whose counts the host lost (a runner's restart, a proxy or a gateway that never gave them) (*The network counts*) |
-| `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB; an `own` over 48 KiB written compactly, as the broker sends it to the runner (*A client's own capabilities*) |
+| `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB; an `own`, or a keys renewal's part, over 48 KiB written compactly, as the broker sends it to the runner (*A client's own capabilities*) |
 | `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs` (for a `revision` that is a commit id, one of the four git steps in its place, under the one `clone_secs`: *What the broker asks of the runner on create*): git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered. When git's exit is 128 and the `revision` is shaped like an abbreviated commit id (4 to 63 hex digits), which git cannot fetch and was taken as a branch or a tag's name, the message says so and that a commit is given by its full id |
 | `broker_own_refused` | 422 | the gateway refused a client's own capabilities when the runner registered the sandbox, at a create, a resume that boots, or a keys renewal: `where` is the part, an upstream, a key or a capability (in the gateway's own forms, a capability's name included), and `word` one of its closed words, which quote nothing of a definition (docs/cap.md lists them; `per_day` for a daily ceiling, which stage 1 refuses in an own definition). At a create or resume nothing boots; a refused renewal leaves the previous keys in force. A refusal off those forms is `broker_upstream` (*A client's own capabilities*) |
 | `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call: `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume that boots reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
@@ -1776,7 +1782,7 @@ client may send it, trusted or not: lowering is free.
 
 ### A client's own capabilities
 
-For the CLI project file and approval, see [project capabilities](docs/capabilities-file.md).
+For the CLI's own capabilities file, how a name is looked up and the approval of a list, see [your own capabilities](docs/capabilities-file.md).
 
 *Since 2026-12-18 (proposal 0013, stage 1: the broker's first half, and its
 second half, which keeps the capabilities' names with the running session,
@@ -1804,7 +1810,7 @@ has (proposal 0016, `R-90`; HS-206) — and nothing of the menu attaches to it. 
 a resume that boots, and its shape is docs/cap.md's: `upstreams` (at most 8),
 `capabilities` (at most 8, each named by the rule a grant's name keeps, with
 no prefix: `own.x` and `search` alike) and `keys` (one for each
-authenticated HTTP upstream or GitHub App, and for no other). The CLI can send it from a project capabilities file.
+authenticated HTTP upstream or GitHub App, and for no other). The CLI sends it from the caller's own capabilities file, with the capabilities a start's names look up there.
 
 **Who may send it:** a client with `trusted = true` whose config writes
 neither `profiles` nor `widen` for it, which is a trusted client as it is
@@ -1816,26 +1822,37 @@ whatever the part holds and before its shape is judged (`H-62`), and on a
 resume before the sandbox is looked up, so another client's sandbox is not
 told of by a different answer.
 
-**Renewing keys.** The same clients may call `PUT /v1/sandboxes/{name}/own/keys`
-with exactly `{"keys": {"<upstream>": "<key>"}}`, an object of strings.
-Other top-level keys or a wrong shape are `broker_bad_request`. The keys
-replace the running session's keys whole; definitions are not sent or changed.
-Every upstream needing a key must be named: missing keys are `no_key`, an
-unknown upstream is `no_upstream`, and a key for an upstream that takes none
-is `key`. The gateway returns these through `broker_own_refused` with its
-existing `where` and `word`; a refusal changes nothing. A sandbox that is
-not running is `broker_not_running` and is told a resume carries `own`.
-A running sandbox without an own part is `broker_refused`: `this sandbox
-has no own capabilities to renew`; a revoked one, whatever its guest still
-holds, is `broker_refused` too: `this sandbox was revoked by an operator:
-its client's keys are not renewed`. A runner
-failure or no answer is `broker_upstream`; the broker does not stop the guest.
-The runner keeps the merged part after the gateway accepts it. In-flight calls
-finish with the keys they started with, new calls use the new keys, and limits
-continue across the change. Keys stay out of logs, errors and the audit. The
-audit records only upstream names. The CLI command is `hostside renew BOX
---own FILE`; it resolves key sources again and sends only the keys. Hostside
-does not refresh them on a timer.
+**Renewing keys** (proposal 0016, `R-112`). The same clients may call
+`PUT /v1/sandboxes/{name}/own/keys` with the sandbox's own part as the
+client has it now: `upstreams`, `capabilities` and `keys`, everything the
+sandbox holds from its client, held and granted alike, with fresh keys. A
+body that leaves out one of the three (HS-197's `{"keys": …}` alone among
+them) is `broker_bad_request`, naming what it lacks: `a renewal's body is the
+sandbox's own part with fresh keys: upstreams, capabilities and keys; it has
+no upstreams and no capabilities`. `keys` must be an object of strings. The
+body is then judged as a create's `own` is (*What the broker checks*, below),
+by the same rules and the same 48 KiB limit (`broker_too_large`, 413). The gateway takes the keys only if the part's `upstreams`
+and `capabilities` are exactly the ones the sandbox holds; a difference is
+`broker_own_refused` (422) with the word `changed` and `where` naming the
+first upstream, or else the first capability, that differs, is gone or is
+new. Every upstream needing a key must be named: missing keys are `no_key`,
+and a key for an upstream that takes none is `key`. Every refusal changes
+nothing: the sandbox keeps the keys it had. A sandbox that is not running is
+`broker_not_running` and is told a resume carries `own`. A running sandbox
+without an own part is `broker_refused`: `this sandbox has no own
+capabilities to renew`; a revoked one, whatever its guest still holds, is
+`broker_refused` too: `this sandbox was revoked by an operator: its client's
+keys are not renewed`. A runner failure or no answer is `broker_upstream`;
+the broker does not stop the guest. The runner keeps the new part after the
+gateway accepts it. In-flight calls finish with the keys they started with,
+new calls use the new keys, and limits continue across the change. Keys stay
+out of logs, errors and the audit. The audit row `own_keys` records only
+upstream names. The CLI command is `hostside renew BOX`; it looks up every
+name the sandbox holds from the client in the caller's own capabilities
+file, refuses one the file no longer has before any key source runs,
+resolves the key sources again and sends the part. On `changed` it says
+which, and that the way on is `hostside stop` then `hostside resume`; it
+asks nothing. Hostside does not refresh keys on a timer.
 
 **What the broker checks**, in this order, each refusal one fixed sentence
 that quotes nothing of the field:
@@ -1925,7 +1942,7 @@ one refused) and `word`, one of the closed list docs/cap.md gives
 (`untrusted`, `not_a_part`, `too_many`, `bad_definition`, `kind`,
 `not_allowed`, `address`, `no_key`, `no_upstream`, `upstream`, `key`,
 `per_day`, `over_per_minute`, `over_concurrent`, `over_body_max_bytes`,
-`over_response_max_bytes`, `over_max_secs`, `socket`), which quotes
+`over_response_max_bytes`, `over_max_secs`, `socket`, and `changed` for a renewal alone), which quotes
 nothing of a definition. Both reach the client
 only in the gateway's own forms; anything else the runner says of a part is
 `broker_upstream`, as any other runner failure. Nothing boots: a create
@@ -2705,7 +2722,8 @@ optional (absent is `{}`). Any other field is refused as an unknown create
 field is (`broker_refused`).
 
 **Its defaults (`sandbox`).** The keys are `profile` or `profiles`;
-`allow` (below); `grants` or `grant_set`; `vcpus`; `mem_mib`; `persistent`;
+`allow` (below); `grants` or `grant_set`; `wants` and `describe` (below);
+`vcpus`; `mem_mib`; `persistent`;
 `snapshot_expiry_ms`; `timeout_ms`; each of the type a create's field of
 that name has (`broker_bad_request` otherwise). No other: not `disk_mib` (the
 disk's size is the default), not `env`, `task`, `source`, `narrow` or `limits`, and
@@ -2740,7 +2758,8 @@ next without a change of config, so a default every create would be refused
 is refused here:
 
 - the names: a profile the client does not have is `broker_unknown_profile`,
-  a grant or a set it does not have is `broker_widen`, as at a create; a
+  a grant or a set it does not have is `broker_widen`, as at a create
+  (but for a client that may send its own capabilities, below); a
   list's other rules (a profile that stands alone with another, a union of
   more than 100 names) as at a create, `allow` with them (a profile that
   stands alone beside names, a union with the names of more than 100: *A
@@ -2749,12 +2768,16 @@ is refused here:
   environment*): the default profiles and names against the sandbox's last
   network, its profiles and names (a list by its union; defaults that name
   none are `deny-all`, as a create that names none is), and the
-  default grants and their scopes against the sandbox's, under the client's
+  default grants and their scopes against the menu's grants the sandbox
+  held and their scopes (the limit the record keeps), under the client's
   `widen`, as a `source.from` of that sandbox is (`broker_widen`). Defaults
-  that name neither `grants` nor `grant_set` are judged as the client's
-  `default_grant_set`, which is what a create that names none would get;
-  so under `tighten-only`, a sandbox with no grants and a client whose
-  default set is not empty needs `"grants": []` in the defaults;
+  that name neither `grants` nor `grant_set` have no grants to judge here
+  (proposal 0016, `R-106`): a create from the environment that names none
+  gets the needed and supplied wanted names when the defaults have `wants`
+  (*A create from an environment*), and otherwise the client's
+  `default_grant_set`; either is that create's, judged at it against the
+  same limit, where the create may name another (`"grants": []` among
+  them);
 - sizes against the client's caps: `mem_mib` over `mem_mib_max` is
   `broker_quota` (`cap: "mem"`); `persistent: true` for a client without
   `persistent_allowed`, and `snapshot_expiry_ms` without `persistent: true`,
@@ -2764,6 +2787,39 @@ is refused here:
 
 Admission is judged at each create and not here: kept and running places,
 budgets and the host's capacity.
+
+**Names, needed and wanted** (proposal 0016, `R-106`). An environment's
+lists (`grants`, `grant_set`, `wants` and `describe`) are what its `PUT`
+wrote in `sandbox` and nothing else: when the body writes none, the
+environment has none, and nothing is granted because of it. Nothing of the
+sandbox it is made from is taken into them: not the menu's grants it held,
+not the names of its client's own capabilities, not its grant set. A create
+from an environment with no lists, that names none either, gets the
+client's `default_grant_set`, as any create that names none does (`R-107`),
+judged under the client's `widen` against the menu's grants the record
+keeps (*What it keeps*, below). `hostside environment build` writes its
+recipe's `[sandbox]` lists in its `PUT`; `hostside environment save`
+writes none (docs/cli.md). `grants` are the
+names a sandbox made from the environment needs; `wants`, an array of
+names by the rule for a capability's name, are those it is given where
+someone supplies them. `describe` is an object of a name of `grants` or
+`wants` and one line, 1 to 120 characters, none a control character, an
+invisible one the broker refuses in a name (the soft hyphen, the
+bidirectional marks and overrides, the zero-width characters, the word
+joiner and invisible operators, the byte-order mark, the interlinear
+annotation characters: U+00AD, U+061C, U+180E, U+200B to U+200F, U+202A to
+U+202E, U+2060 to U+2064, U+2066 to U+206F, U+FEFF, U+FFF9 to U+FFFB), or
+U+2028 or U+2029 (`R-94`). `grants`, `wants` and `describe` hold at most
+256 entries each. Each is `broker_bad_request` when it breaks its rule, and so are
+`wants` beside `grant_set` (a set selects the menu's names, and the two do
+not make one list), a name in both `grants` and `wants`, and a `describe`
+key in neither. `wants` is never judged against the menu here. Defaults
+with `wants` and neither `grants` nor `grant_set` have no grants of their
+own, not the client's `default_grant_set` (`R-107`). For a client that may
+send its own capabilities (*A client's own capabilities*), a name of
+`grants` the menu does not have is not judged here, only held to the rule
+for a name: it may be the client's, and each create judges it; the menu's
+names among them are judged as ever.
 
 **Which sandbox.** `source.sandbox` must be one of the caller's kept
 sandboxes, as a `source.from` must:
@@ -2814,7 +2870,8 @@ sandboxes, as a `source.from` must:
    (`broker_quota`, `cap: "mem"`); `snapshot_expiry_ms` without `persistent:
    true` (`broker_refused`); a grant or a set the client does not have
    (`broker_widen`); then the profiles and names against the sandbox's last,
-   then the grants and their scopes against the sandbox's (`broker_widen`).
+   then the grants and their scopes against the menu's grants the sandbox
+   held and their scopes (`broker_widen`).
 4. The quota: a new name when the client holds `environments_max`
    (`broker_quota`, `cap: "environments"`).
 
@@ -2889,12 +2946,17 @@ when it replaced one.
 the commit: its last profiles' names (not the hosts they held then; one
 name, or a list, *Profiles that compose*), its own hosts (`allow`, *A
 client's own hosts*: the hosts themselves, since they are their own
-record), its grant
-names with their scopes (narrowed ones included), its taint, `from` (its
+record), the names of the host's menu it was granted, with their scopes
+(narrowed ones included; never a name of its client's own capabilities,
+*A client's own capabilities*), its taint, `from` (its
 `environment`), `made_from`, and its `logs_until`; and from the seal's
 answer, `base`, `disk_mib` and `disk_used_bytes`. The profiles, the names,
-the grants, the scopes and the taint are what a create from it is judged
-against. The kept profiles and names are not shown (as before for the
+the menu's grants, the scopes and the taint are what a create from it is
+judged against, under the client's `widen`: the menu's grants and their
+scopes are that limit and nothing else. They are not defaults, not a list
+of the environment's, never granted because of it, and not shown: the
+environment object's `sandbox` is its defaults alone (proposal 0016,
+`R-106`). The kept profiles and names are not shown (as before for the
 profiles); the defaults are.
 
 **Consoles.** The sandbox's console stays readable until its `logs_until`,
@@ -3012,7 +3074,8 @@ environment.
 6. A `disk_mib` the create states that is below the environment's:
    `broker_bad_request`.
 7. Against the environment's record, as a `source.from` against its source:
-   the profiles, then the grants and their scopes (`broker_widen`).
+   the profiles, then the grants and their scopes against the menu's grants
+   it keeps as its limit (`broker_widen`).
 8. The caps a create is held to, as for any create (`broker_quota`).
 
 Then its row is written, and the runner's create; a `not_found` for the copy
@@ -3039,6 +3102,19 @@ says (below).
   that may no longer name its own, defaults with `allow` make every such
   create `broker_refused` (*A client's own hosts*, *Who may*); a create that
   states its network goes through.
+- **Needed and wanted names** (proposal 0016, `R-106`). A create that
+  states neither `grants` nor `grant_set` reads the environment's names as
+  a list of `grants` written out: the `grants` default, and each name of
+  `wants` that someone supplies, the create's own part (*A client's own
+  capabilities*) or the menu. A wanted name neither supplies is left out;
+  defaults with `wants` give no default grant set, even when every wanted
+  name is left out. The list is then judged as a create's own `grants` is:
+  a needed name is the client's where the create's own part has it, else
+  the menu's, and one neither has is refused, naming it. A create that
+  states `grants` or `grant_set` takes none of these, `wants` included.
+  `describe` is not a create's field: the sandbox keeps the lines of the
+  names it is made with, granted or held, as its object's `describe`
+  (`R-108`).
 - **The disk.** The workspace is a copy of the environment's disk (the
   runner's `copy_of`), at the environment's `disk_mib`, or at the create's
   `disk_mib` when that is larger: the runner admits the copy at that size,
@@ -4624,9 +4700,11 @@ label, so a list of profiles adds none.
     nothing and leaving the sandbox as it was: a revoked
     sandbox, one the runner has running while the table
     has it stopped, one whose resume the runner has queued behind a copy, one
-    made from the environment it would replace, and defaults with no grants
-    from a sandbox with none by a `tighten-only` client whose default set is
-    not empty (the same `PUT` with `"grants": []` succeeds); a runner without
+    made from the environment it would replace, and a `grants` default past
+    the menu's grants of a sandbox with none by a `tighten-only` client (the
+    same `PUT` with no list succeeds, and a create from it that names none is
+    refused for the client's default set while one with `"grants": []` is
+    made); a runner without
     the seal call (`broker_upstream`, the row not `gone`); a seal whose
     answer is lost after the guest was sealed, and a commit that fails after
     the seal (`broker_upstream` and `broker_internal`; in each the sandbox

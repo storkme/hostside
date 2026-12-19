@@ -145,11 +145,17 @@ elsewhere, or with `NO_COLOR` set (`CLICOLOR_FORCE` styles them anyway).
 hostside's own error lines (`hostside: code: message ...`) are always plain
 and one line, for scripts.
 
-## Project capabilities
+## Your own capabilities
 
-`new` and `resume` accept `--own FILE` to send a project capabilities file; `--trust DIGEST` approves its exact SHA-256 digest, and `--allow-open-key-file` relaxes only the group-or-others permission refusal for that command. A key file that is not a regular file or is not the caller's is still refused. `up` automatically reads `.hostside/capabilities.toml` at the checkout root before building, and accepts the same `--trust` and `--allow-open-key-file` options when the file exists. A start that sends a file writes `grants` out (proposal 0016, `R-110`): every capability of the file is granted but those `--hold NAME` names (sent and held, not granted; repeat it for more; a name the file does not define is an error), with the host's names the start would otherwise have had: `--grant`'s, the `--grant-set`'s or, with neither, the environment's grants default or your client's `default_grant_set`, read from `hostside status`'s source and the environment; `--no-grants` gives none of the host's. A set that has a name the file defines is an error: in the sandbox that name is your client's, and a set selects the host's alone. `resume --own FILE` with no selection writes out the sandbox's stored host's grants with the file's; a name your client sent before and granted that the file no longer defines is not granted, and the command says so on stderr. `hostside grants BOX --add NAME --remove NAME` grants or takes away names one by one (repeat either; a name the sandbox holds from your file or a grant configured for your client), and reads no file; a name already as asked (adding one granted already, removing one not granted) changes nothing and is said in one line on stderr, `X is already granted` or `X is not granted`, exit 0: the other names are changed (with nothing to change, the sandbox is read and not changed, and `--json` prints that read's answer). `--add X --remove X` on one line, and `--hold X --grant X` on `new` or `resume`, are usage errors (exit 2) naming X. `show` prints an `own` line with the names the sandbox holds from your client, running or stopped; `--json` retains the broker object. See [project capabilities](capabilities-file.md) for approval, key sources and examples.
+A start asks for names: an environment's or a recipe's (`grants`, needed; `wants`), a stopped sandbox's, and your own `--grant NAME` (granted) and `--hold NAME` (sent, not granted; repeat either). `hostside` looks each up in your own capabilities file (`~/.config/hostside/capabilities.toml`), then in the host's menu (the grants `hostside status` lists); the first that has it supplies it. No start reads a capabilities file from a checkout, and `--own FILE` is gone: `hostside up` does not read a checkout's `.hostside/capabilities.toml`, and says so in one line when there is one. The list is printed on stderr, each name with what gets it, why, its line from the recipe's `[describe]`, and who supplies it (a resume of a stopped sandbox that holds nothing of yours, with neither `--grant` nor `--hold`, reads no file and sends its body as before; it prints its list all the same, every name the host's); the names from your file are printed with their methods, paths, hosts and key sources and every field their definitions write, one per line under each; where a project's list (an environment's, a recipe's, a stopped sandbox's) draws on your file, it is approved once, and what it approves is what was printed, by its digest (`--trust DIGEST` for a script), as [your own capabilities](capabilities-file.md) says. The digest takes in whose list it is (the checkout's top directory for `up` and `environment build`, the environment's name for `new --environment`, the sandbox's name for a resume) and the host (the broker socket, links resolved), so the same list elsewhere or on another host asks again; one yes approves one project: `up`'s covers the sandbox it makes, exactly as printed (a list changed during the build is not sent: run `up` again), and is remembered for the checkout alone, so a later `new --environment` asks for the environment's own. On a client the host does not let send capabilities of its own, a name your file supplies is refused before any key source runs, naming it. `--allow-open-key-file` relaxes only the group-or-others permission refusal on a key file for that command.
 
-`hostside renew BOX --own FILE [--trust DIGEST] [--allow-open-key-file]` reads and approves the file by the same digest rule, runs its key sources again, and replaces the keys of a running sandbox. It prints the sending table on stderr, warning that definitions are not sent and keys go to the hosts the sandbox was started with. Supply every key the running sandbox needs. Success prints `BOX keys renewed: upstreams` with names sorted; `--json` prints nothing for the empty 204 response. A refused renewal leaves the old keys in place. There is no automatic refresh.
+How the lists meet: a start from an environment with a list, or one that sends something of yours, writes `grants` out: the needed names, the wanted names someone supplies (a wanted name nobody supplies is left out, with the line `nobody supplies it: starting without`), `--grant`'s, and `--grant-set`'s names (the host's alone). Your client's default grant set is not added. A needed name nobody supplies is refused by name. `--hold NAME` for a name the environment grants or wants, or with `--grant NAME`, is a usage error (exit 2): one or the other; so is `--no-grants` where the environment has needed names (with it, the wanted names are left out), and `--trust` where nothing is asked. `--hold NAME` for a name your file does not define, `--grant NAME` that neither has, and a name that two flags would take from two suppliers are refused. A start that names none of this (no list, no flag of these) sends its body as before.
+
+`resume` of a stopped sandbox reads its stored names, each with the supplier it had: a name that was yours is looked up in your file alone and sent again, a name that was the host's stays the host's. If your file no longer has a granted one, the resume is refused by name; a held one is dropped with a line. `--grant` and `--hold` add to them; `--grant-set` and `--no-grants` replace them. A resume of a running sandbox boots nothing and sends nothing of yours: `--hold` there is a usage error, and so is `--grant NAME` for a name your file defines and the sandbox does not hold. `hostside grants BOX --add NAME --remove NAME` grants or takes away names one by one (repeat either; a name the sandbox holds from you or a grant configured for your client), and reads no file; a name already as asked (adding one granted already, removing one not granted) changes nothing and is said in one line on stderr, `X is already granted` or `X is not granted`, exit 0: the other names are changed (with nothing to change, the sandbox is read and not changed, and `--json` prints that read's answer). `--add X --remove X` on one line, and `--hold X --grant X` on `new` or `resume`, are usage errors (exit 2) naming X. `show` prints an `own` line with the names the sandbox holds from your client, running or stopped, and a `describe` it was started with is in its JSON.
+
+`hostside renew BOX [--allow-open-key-file]` needs no file: it reads the names the running sandbox holds from you, looks them up in your file (a name the file no longer has is refused before any key source runs), runs their key sources again, and sends them with the definitions as your file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, the sandbox keeps its keys, and the refusal names what changed and says the way on is `hostside stop BOX`, then `hostside resume BOX`. Success prints `BOX keys renewed: UPSTREAMS` with names sorted; `--json` prints nothing for the empty 204 response. A sandbox that holds nothing of yours is refused, and so is a renewal from a client the host does not let send capabilities of its own, before your file is read. A refused renewal leaves the old keys in place. Nothing is asked. There is no automatic refresh.
+
+`hostside capabilities` prints your file's table; `hostside capabilities import FILE [--trust DIGEST]` adds FILE's capabilities to your file once approved; `hostside capabilities review FILE` compares them with yours and changes nothing. None of them asks the broker, and `--json` is a usage error for all three.
 
 ## Commands
 
@@ -183,7 +189,7 @@ profiles          deny-all   no network
 resumes (with the sandbox name for a resume), what room each waits for, its
 arrival time, wait deadline and how many calls are ahead of it.
 
-For a trusted client (SPEC.md, *Trusted clients*) it prints `trusted  yes`,
+It prints `trusted  yes` for a trusted client (SPEC.md, *Trusted clients*) and `trusted  no` for any other. For a trusted client it prints
 a `profile rule` line only when its config writes `widen`, and each limit the client has none of its own
 for says where the limit is instead of a number: `the host's` for `vcpus a
 sandbox`, `memory a sandbox`, `disk a sandbox` and `session at most` (the
@@ -320,23 +326,47 @@ it, and some go together (SPEC.md, *A create from an environment*):
 `--keep [DURATION]` and `--no-keep` take nothing of the default's keeping;
 bare `--keep` gets the broker's longest expiry allowed (`snapshot_expiration_max_ms`,
 no expiry only when that is 0); `--keep DURATION` has the disposable-workspace
-meaning above. Any grant option takes nothing of the
-default's grants, and any `--profile` or `--allow` nothing of the default's
-network (its profiles and its hosts go together).
+meaning above. Where the environment has no list of names (no `grants` and
+no `wants`: a `grant_set`, or nothing), any grant option takes nothing of the
+default's grants; where it has one, `--grant` and `--grant-set` add to its
+names, and `--no-grants` leaves out its wanted ones (*Your own
+capabilities*, above). Any `--profile` or `--allow` takes nothing of the
+default's network (its profiles and its hosts go together).
 `--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
 
-**`up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep]`**: from a git checkout, a workspace
+**`up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep] [--grant NAME]... [--hold NAME]... [--trust DIGEST] [--allow-open-key-file]`**: from a git checkout, a workspace
 with the checkout's commit in it, in one command. Run it inside a checkout
 whose top holds `.hostside/env/recipe.toml` ([recipes.md](recipes.md)). In
 order, each step the command of that name, by the same code:
 
-1. The checkout's top (`git rev-parse --show-toplevel`, from the current
-   directory or any directory under it) and its recipe, `<top>/.hostside/env/`.
-   Not in a checkout is `hostside: /path is not in a git checkout; hostside
-   up is run inside one`; no `recipe.toml` there is `hostside: no
-   .hostside/env/recipe.toml in /path/to/top; docs/recipes.md says how to
-   write one`. Both are exit 2, before the broker is asked for anything.
+1. The checkout's top and its recipe, `<top>/.hostside/env/`. The top is the
+   nearest directory, from the current directory's real path upward, in which
+   the file system finds the name `.git` (a directory or a file), so a
+   checkout nested in another is its own. Git is asked too, with none of
+   your `GIT_*` variables (`GIT_DIR` and `GIT_WORK_TREE` are not obeyed), and
+   must take that same directory for the top of its work tree; when it does
+   not (a `.git` file naming an enclosing repository, `core.worktree`, a bare
+   repository) it is refused: `hostside: /path is not in a git checkout of its
+   own: the nearest directory with a .git is /path, and git does not take it
+   for the top of its work tree (…)`. Not in a checkout is `hostside: /path is
+   not in a git checkout; hostside up is run inside one`; no `recipe.toml`
+   there is `hostside: no .hostside/env/recipe.toml in /path/to/top; the
+   smallest has setup = "setup.sh" and profile = "..." (name = "..." when the
+   directory's name is not one): hostside environment build --eli5 explains
+   them`. The recipe directory is the checkout's own: it is read through
+   directories opened without following a link, and `.hostside`,
+   `.hostside/env`, `recipe.toml` or `.hostside/capabilities.toml` that is a
+   symlink is refused (`hostside: /path/to/top/.hostside/env is a symlink;
+   hostside up reads the recipe directory of the checkout itself, not through
+   a symlink`). Each is exit 2, before the broker is asked for anything.
+   What this defends: hostside holds a cloned repository's files and links to
+   these rules, so a clone cannot get a file from outside its recipe directory
+   uploaded, or your capabilities sent without your approval of that project
+   on that host. It does not defend against a `.git` directory someone else
+   wrote (an unpacked archive, a copied working tree): git itself runs what
+   such a directory configures, so do not run `hostside up`, or any git tool,
+   in one. Your environment, `PATH` and other processes are your own.
 2. The environment's name: the recipe's `name`, or else the name of the
    checkout's top directory, when that is an environment's name (1 to 40 of
    `a-z`, `0-9` and `-`). Neither is exit 2 (`hostside: the checkout's
@@ -347,14 +377,21 @@ order, each step the command of that name, by the same code:
    build*), so an environment that is current is not built again. Its
    progress is on stderr as for that command, and the line `hostside:
    environment hs-up-demo  build 43  made` (`replaced` or `unchanged`)
-   follows it. `--wait` is its `--wait`.
+   follows it. `--wait` is its `--wait`. Before the build's create, the
+   recipe's names, the build's (`grants` at its top level) and the
+   sandbox's (`[sandbox]`'s `grants` and `wants`), are looked up and printed,
+   and approved together where they draw on your own file (*Your own
+   capabilities*, above); `--trust` is for that list.
 4. `hostside new --environment NAME`, with the environment's own defaults
    and nothing else added: its keeping lines on stderr, as `new` prints them,
    after the line `hostside: sandbox sw-dev-12 made`. `--task TEXT` is
    `new`'s; left out, the task is the current branch's name with each run of
    characters other than `a-z` and `0-9` made one `-`, in lowercase, with no
    `-` at either end, cut at 64 (`feature/Add-Login` is `feature-add-login`);
-   a detached `HEAD`, or a name with nothing left, gives no task. `--wait` is
+   a detached `HEAD`, or a name with nothing left, gives no task. `--grant`
+   and `--hold` are `new`'s, for this sandbox; when step 3 builds, they are
+   printed with the recipe's lists and judged there, before the build (a
+   usage error is exit 2 with nothing built). `--wait` is
    `new`'s `--wait`: each of the two creates waits at most that long.
    `--keep [DURATION]` and `--no-keep` are `new`'s, with its parsing (the two
    together are a usage error), its lines and its hint when a cap refuses a
@@ -680,14 +717,22 @@ is the same, and what hostside prints keeps the word `environment`.
   sandboxes made from it, each sent only when given: `--profile NAME`
   (repeated, as for `new`), `--allow HOST` (repeated, as for `new`: the
   defaults' own hosts, refused by the broker for a client that may not
-  name its own, whoever runs `save`),
-  `--grant NAME` (repeated) or `--grant-set NAME` or `--no-grants`, `--vcpus
+  name its own, whoever runs `save`), `--vcpus
   N`, `--mem SIZE`, `--timeout DURATION`, `--keep [DURATION]` or `--no-keep`
   (the default of not keeping: `persistent: false`, so `new --environment`
   adds no keep of its own; the two together are a usage error, exit 2).
-  Without a grant option the sandboxes made from it get your client's
-  default grant set; under `tighten-only`, from a sandbox with no grants,
-  that can be refused (`broker_widen`), and `--no-grants` is the way through.
+  Capabilities are not carried into a saved environment: `save` sends no
+  list of names, and nothing the sandbox was granted becomes a list of the
+  environment's (proposal 0016, `R-106`; under a `widen` rule the menu's
+  grants it held stay as the limit a create from it is judged against,
+  SPEC.md, *What it keeps*). `save` has no `--grant`, `--grant-set` or
+  `--no-grants`. A sandbox made from the environment gets what its start
+  names (`new --environment NAME --grant NAME`, or a recipe's lists through
+  `environment build`), or else your client's default grant set. When the
+  broker has made the environment, `save` says so on stderr in one line:
+  `hostside: capabilities are not carried into a saved environment: a
+  sandbox made from it gets what its start names (--grant NAME, a recipe's
+  lists), or your client's default grant set`.
   It prints one line, the name, its build and whether it was made or
   replaced (`rust-base  build 7  made`); with `--json`, the environment as it
   came. A refusal seals nothing and leaves the sandbox as it was, unless it
@@ -705,7 +750,9 @@ is the same, and what hostside prints keeps the word `environment`.
   from, built on, base image (its first 12 hex), recipe (its first 12 hex),
   disk, stale, and one line per default (`default profile  deps-rust`;
   several joined by `+`, `default profile  deps-rust+github`; the hosts
-  joined by `, `, `default allow  api.example.com, cdn.example.com`).
+  joined by `, `, `default allow  api.example.com, cdn.example.com`;
+  `default wants  tracker.write`), and one line for each name with a line
+  of description (`describe tracker.write  files the issues it finds`).
 - `rm NAME` deletes it and its disk, and prints nothing. It waits for creates
   from it already under way. Sandboxes made from it keep their own disks.
 
@@ -714,16 +761,18 @@ the broker refused, or could not be reached; 2 a usage error.
 
 ```sh
 hostside stop sw-dev-1
-hostside environment save rust-base sw-dev-1 --profile deps-rust --no-grants --mem 1536M
+hostside environment save rust-base sw-dev-1 --profile deps-rust --mem 1536M
 hostside environment ls
 hostside new --environment rust-base
 hostside environment rm rust-base
 ```
 
-**`environment build NAME DIR [--if-changed] [--wait DURATION] [--source SOURCE] [--dry-run]`**: builds the environment
+**`environment build NAME DIR [--if-changed] [--wait DURATION] [--source SOURCE] [--dry-run] [--trust DIGEST] [--allow-open-key-file]`**: builds the environment
 `NAME` from the recipe in the directory `DIR`, in a sandbox of yours, and
 saves it as `save` does, with the recipe's digest: the format, its rules
-and the digest are [recipes.md](recipes.md). A
+and the digest are [recipes.md](recipes.md). `DIR` is opened without
+following a symbolic link anywhere in it as written: a component that is a
+link is refused (exit 2), naming it and giving its real path. A
 build is ordinary calls and the environment `PUT`, so any client can make
 the same calls; nothing on the host reads the recipe. `NAME` follows `save`'s
 rule (a usage error otherwise). Each call is sent once, but for the reads
@@ -825,10 +874,14 @@ create's answer ends `create`, and `upload` begins with it. In order:
      that is not yours, in the order given: `hostside: recipe.toml:
      profiles: deps-go is not one of your profiles (deny-all, github)`;
    - every grant set it names (`grant_set`, `sandbox.grant_set`) is one of
-     yours, and every grant of `sandbox.grants`: `hostside: recipe.toml:
+     yours, and every name of `grants` and `sandbox.grants`: `hostside: recipe.toml:
      grant_set: push is not one of your grant sets (read)`, `hostside:
      recipe.toml: sandbox.grants: gh.write is not one of your grants
-     (gh.read)` (`none` when you have none);
+     (gh.read)` (`none` when you have none). A client that may send its
+     own capabilities (trusted, `own hosts  yes`, no `profile rule`) may
+     name any: its own file may supply them, and step 4 says who does.
+     `sandbox.wants` is never checked here: a wanted name nobody supplies
+     is left out at each create;
    - the build's profile is not one of `allow_all_profiles`, since an
      upload is refused under one: `hostside: recipe.toml: profile: open
      allows every host, and the recipe's upload is refused under it`. A
@@ -859,15 +912,14 @@ create's answer ends `create`, and `upload` begins with it. In order:
      has no count, and passes;
    - the grants of `[sandbox]` pass your client's `widen` rule
      (`profile_rule`) from the build's, as the `PUT` judges them (SPEC.md,
-     *Making one*). The build's are its `grant_set`'s, or none; the
-     defaults' are `sandbox.grants`, `sandbox.grant_set`'s, or with neither
-     your `default_grant_set`'s. Under `tighten-only` each default must be
+     *Making one*). The build's are its top-level `grants` and its
+     `grant_set`'s, or none; the defaults' are `sandbox.grants` or
+     `sandbox.grant_set`'s. With neither nothing is checked here: what a
+     sandbox made from it that names none gets (the supplied `wants`, or
+     with no `wants` your `default_grant_set`) is judged at that create. Under `tighten-only` each default must be
      one of the build's: `hostside: recipe.toml: sandbox.grants: under
      tighten-only a sandbox made from it may hold only the build's grants,
-     and gh.read is not one (the build has none)`, or for none named,
-     `hostside: recipe.toml: [sandbox] names no grants, so a sandbox made
-     from it gets your default grant set read (gh.read), which the build
-     does not have: add grants = [] to [sandbox], or build with that set`.
+     and gh.read is not one (the build has none)`.
      Under `own-profiles` an explicit list must be empty or within the
      build's: `hostside: recipe.toml: sandbox.grants: under own-profiles a
      list of grants must be empty or within the build's; name a grant_set
@@ -911,9 +963,18 @@ create's answer ends `create`, and `upload` begins with it. In order:
    below, before you build a recipe you did not write. Neither line is
    printed when the recipe lists no `allow`, nor with `--if-changed` when
    step 2 found it unchanged.
-4. **The sandbox** (`create`). `POST /v1/sandboxes` with `persistent: true`;
+4. **The sandbox** (`create`). First the build's names: the recipe's
+   top-level `grants` are looked up in your own capabilities file, then the
+   host's menu, printed, and approved where they draw on your file
+   (*Your own capabilities*, above; `--trust` is for that list). A name
+   nobody supplies, a list not approved, or a key source that fails is exit
+   1 (`refused`, step `checks`), with nothing made; `--trust` where nothing
+   is asked is a usage error, exit 2, with no object. Then `POST /v1/sandboxes`
+   with `persistent: true`;
    `profile`, or `profiles` as the recipe wrote it (a list of one is sent
-   as a list), and `allow` when the recipe lists it; `grant_set`, or with none `"grants": []`; `vcpus`, `mem_mib`,
+   as a list), and `allow` when the recipe lists it; `grant_set`, or the
+   top-level `grants` written out, or with neither `"grants": []`, and
+   `own` with the capabilities of yours among those grants; `vcpus`, `mem_mib`,
    `disk_mib` and `timeout_ms` (the session's) where the recipe gives them;
    `source: {"environment": FROM}` with `from`; and `snapshot_expiry_ms`
    from `keep_failed` (24 hours when absent), and `wait_ms` when
@@ -1006,7 +1067,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    hostside: the build failed; sw-dev-14 is kept, stopped (expires in 24h)
    hostside: look at it:     hostside resume sw-dev-14
    hostside: its log:        hostside resume sw-dev-14 && hostside logs sw-dev-14 c-2
-   hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep 7d
+   hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --mem 1536M --keep 7d
    hostside: or delete it:   hostside rm sw-dev-14
    ```
 
@@ -1026,9 +1087,13 @@ create's answer ends `create`, and `upload` begins with it. In order:
    a signal came while `setup` ran, and names that command; a command's log
    is read from a running sandbox, and it lives on the sandbox's disk, so it
    outlasts the stop. The `save` line carries `[sandbox]` as `save`'s
-   options (`grants = []` is `--no-grants`, a duration `keep` is `--keep
+   options (a duration `keep` is `--keep
    DURATION`, `keep = false` is `--no-keep`, each profile of a list has its own `--profile`, and each host
-   of `allow` its own `--allow`). To finish
+   of `allow` its own `--allow`), but not its lists: `save` takes none, so
+   for a recipe whose `[sandbox]` has `grants`, `grant_set` or `wants` the
+   line after it says `(it leaves out the recipe's sandbox.grants,
+   grant_set, wants and describe: environment save carries no
+   capabilities; build again to keep them)`. To finish
    a build by hand, resume the sandbox, do what the script did not, remove
    `/work/.recipe`, stop it, and run that line; the environment then has no
    recipe digest, so `--if-changed` builds it again. Its expiry deletes a
@@ -1121,8 +1186,10 @@ then, likewise.
 of the repository*) has files of a source directory put under `deps/` of the
 directory that is built, as if you had copied them there first, so that the
 digest and the upload are those of that directory. The source directory is
-`--source SOURCE`; without it, the top of the git checkout that holds `DIR`
-(`git -C DIR rev-parse --show-toplevel`). A recipe with an `include` and
+`--source SOURCE`; without it, the top of the git checkout that holds `DIR`:
+the nearest directory, from `DIR`'s real path upward, in which the name
+`.git` is found, which git must take for the top of its work tree too (recipes.md,
+*The source directory*). A recipe with an `include` and
 neither is refused at step 1, exit 2: `hostside: recipe.toml: include: env is
 not in a git checkout; give --source DIR`. `--source` for a recipe with no
 `include` is refused too, since nothing would be read from it: `hostside:

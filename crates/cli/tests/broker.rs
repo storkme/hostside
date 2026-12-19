@@ -30,9 +30,28 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside")
 }
 
+/// A configuration and a state directory of this test process's own (HS-199): no test reads
+/// the caller's capabilities file or writes the trusted-capabilities file of whoever runs them.
+fn own_dirs() -> &'static Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("hostside-broker-test-xdg-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("config")).unwrap();
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        d
+    })
+}
+
+/// The program, with [`own_dirs`] as its XDG configuration and state.
+fn hostside_cmd() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin());
+    cmd.env("XDG_CONFIG_HOME", own_dirs().join("config")).env("XDG_STATE_HOME", own_dirs().join("state"));
+    cmd
+}
+
 /// `hostside --sock SOCK ARGS...`, with `input` on its stdin.
 async fn hs_in(sock: &Path, args: &[&str], input: &[u8]) -> Out {
-    let mut cmd = tokio::process::Command::new(bin());
+    let mut cmd = hostside_cmd();
     cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK");
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("hostside runs");
@@ -406,7 +425,7 @@ async fn ctrl_c_stops_the_command_too() {
     let older = o.stdout.trim().to_string();
     assert!(older.starts_with("c-"), "{o:?}");
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&sock)
         .args(["run", &name, "--", "forever", "this-run"])
@@ -451,7 +470,7 @@ async fn ctrl_c_before_the_answer_still_stops_the_command() {
     // comes before it, while the command already runs.
     h.fake.lock().unwrap().frame_delay.push(("exec".into(), 1500));
     let t0 = std::time::Instant::now();
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&sock)
         .args(["run", &name, "--", "forever", "slow"])
@@ -545,7 +564,7 @@ async fn ctrl_c_with_header_kills_only_its_own_concurrent_command() {
     // Hold `exec`'s `started` frame briefly so a second command starts strictly between
     // hostside's POST and its response head.
     h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&sock)
         .args(["run", &name, "--", "forever", "this-run"])
@@ -629,7 +648,7 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // 1. Single command through the header-stripping proxy: fallback kills it cleanly.
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&proxy_sock)
         .args(["run", &name, "--", "forever", "fallback-one"])
@@ -672,7 +691,7 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
 
     // 2. Same concurrent-start scenario without the header: fallback sees 2 matches and stops neither.
     h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&proxy_sock)
         .args(["run", &name, "--", "forever", "fallback-ambig"])
@@ -797,7 +816,7 @@ async fn forward_a_port_with_half_close() {
     let name = h.create("assistant", json!({})).await;
     let port = echo_service();
     let listen = h.dir.join("fwd.sock");
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&sock)
         .args(["forward", &name, &port.to_string(), "--listen-unix", listen.to_str().unwrap()])
@@ -970,7 +989,7 @@ async fn a_shell_stopped_while_it_starts_stops_its_helper() {
     let name = h.create("assistant", json!({})).await;
     let vm = h.vm_id(&name);
     program(&h, HELPER_BIN, Program::Never); // never ready
-    let mut child = tokio::process::Command::new(bin())
+    let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&sock)
         .args(["shell", &name])
@@ -1017,11 +1036,11 @@ async fn the_socket_rule_and_usage() {
     let h = start().await;
     let sock = h.sock("assistant");
     // $HOSTSIDE_SOCK when there is no --sock.
-    let o = tokio::process::Command::new(bin()).arg("ls").env("HOSTSIDE_SOCK", &sock).output().await.unwrap();
+    let o = hostside_cmd().arg("ls").env("HOSTSIDE_SOCK", &sock).output().await.unwrap();
     assert!(o.status.success(), "{o:?}");
     assert_eq!(String::from_utf8_lossy(&o.stdout), "no sandboxes\n");
     // Neither, and no socket at the conventional path: one line saying which to set.
-    let o = tokio::process::Command::new(bin())
+    let o = hostside_cmd()
         .arg("ls")
         .env_remove("HOSTSIDE_SOCK")
         .env("USER", "hostside-test-nobody")
@@ -1043,7 +1062,7 @@ async fn the_socket_rule_and_usage() {
     // option's value with a hyphen, and a `--` before the command word refused.
     let o = hs(&sock, &["--sock", "/nonexistent/a.sock", "ls"]).await;
     assert!(o.code == 1 && o.stderr.contains("/nonexistent/a.sock"), "the last --sock wins (hs gives the first): {o:?}");
-    let o = tokio::process::Command::new(bin()).args(["--sock", "/nonexistent/a.sock", "--sock"]).arg(&sock).arg("ls").env_remove("HOSTSIDE_SOCK").output().await.unwrap();
+    let o = hostside_cmd().args(["--sock", "/nonexistent/a.sock", "--sock"]).arg(&sock).arg("ls").env_remove("HOSTSIDE_SOCK").output().await.unwrap();
     assert!(o.status.success(), "the last --sock wins: {o:?}");
     let o = hs(&sock, &["--"]).await;
     assert!(o.code == 2 && o.stderr.contains("unexpected argument '--' found"), "{o:?}");
@@ -1145,7 +1164,8 @@ async fn help_schema_completions_and_quiet_ls() {
     }
     let new = &doc["commands"]["new"];
     let flag = |c: &Value, long: &str| c["flags"].as_array().unwrap().iter().find(|f| f["long"] == json!(long)).unwrap().clone();
-    assert_eq!(flag(&doc["commands"]["renew"], "own")["required"], json!(true));
+    assert_eq!(flag(new, "hold")["repeated"], json!(true));
+    assert!(doc["commands"]["renew"]["flags"].as_array().unwrap().iter().all(|f| f["long"] != json!("own")), "renew takes no file");
     assert_eq!(flag(new, "rev")["requires"], json!(["git"]));
     assert_eq!(flag(new, "grant")["conflicts"], json!(["grant-set", "no-grants"]));
     assert_eq!(flag(new, "grant")["repeated"], json!(true));
@@ -1311,8 +1331,13 @@ async fn environment_save_ls_show_rm() {
 
     // A save: one line, made; the sandbox is gone.
     let box1 = stopped_kept(&sock, "env-a").await;
-    let o = hs(&sock, &["environment", "save", "rust-base", &box1, "--profile", "deps-npm", "--no-grants", "--mem", "512M", "--timeout", "10m", "--keep"]).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{o:?}");
+    let o = hs(&sock, &["environment", "save", "rust-base", &box1, "--profile", "deps-npm", "--mem", "512M", "--timeout", "10m", "--keep"]).await;
+    // Proposal 0016, `R-106`: the one line on stderr says no capability is carried.
+    assert_eq!(
+        (o.code, o.stderr.as_str()),
+        (0, "hostside: capabilities are not carried into a saved environment: a sandbox made from it gets what its start names (--grant NAME, a recipe's lists), or your client's default grant set\n"),
+        "{o:?}"
+    );
     let build1 = saved_build(&o.stdout, "rust-base", "made");
     let o = hs(&sock, &["ls", "-q"]).await;
     assert!(!o.stdout.lines().any(|l| l == box1), "the sandbox became the environment: {o:?}");
@@ -1332,7 +1357,6 @@ async fn environment_save_ls_show_rm() {
         format!("build {build1}"),
         format!("made from {box1}"),
         "default profile deps-npm".into(),
-        "default grants (none)".into(),
         "default memory 512 MiB".into(),
         "default kept yes".into(),
         "default timeout 10m".into(),
@@ -1344,7 +1368,9 @@ async fn environment_save_ls_show_rm() {
     let o = hs(&sock, &["--json", "environment", "show", "rust-base"]).await;
     let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!((v["name"].clone(), v["build"].clone(), v["made_from"].clone()), (json!("rust-base"), json!(build1), json!(box1)), "{o:?}");
-    assert_eq!((v["sandbox"]["mem_mib"].clone(), v["sandbox"]["persistent"].clone(), v["sandbox"]["grants"].clone()), (json!(512), json!(true), json!([])), "{o:?}");
+    assert_eq!((v["sandbox"]["mem_mib"].clone(), v["sandbox"]["persistent"].clone()), (json!(512), json!(true)), "{o:?}");
+    assert!(v["sandbox"].get("grants").is_none(), "a save writes no list: {o:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("default grants")), "no list, none shown: {lines:?}");
     let o = hs(&sock, &["--json", "environment", "ls"]).await;
     let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(v["environments"][0]["name"], json!("rust-base"), "{o:?}");
@@ -1381,7 +1407,7 @@ async fn new_from_an_environment_and_no_keep_over_a_keeping_default() {
     let sock = h.sock("assistant");
     let src = stopped_kept(&sock, "env-src").await;
     // A default that keeps, with an expiry of two days.
-    let o = hs(&sock, &["environment", "save", "keepy", &src, "--profile", "deps-npm", "--no-grants", "--keep", "2d"]).await;
+    let o = hs(&sock, &["environment", "save", "keepy", &src, "--profile", "deps-npm", "--keep", "2d"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let build = saved_build(&o.stdout, "keepy", "made");
 
@@ -2046,7 +2072,7 @@ async fn interrupt(child: &tokio::process::Child) {
 }
 
 async fn spawn_hs(sock: &Path, args: &[&str]) -> tokio::process::Child {
-    tokio::process::Command::new(bin())
+    hostside_cmd()
         .arg("--sock")
         .arg(sock)
         .args(args)
@@ -2152,4 +2178,64 @@ async fn a_line_after_the_side_effect_survives_a_closed_stderr() {
     let status = child.wait().await.unwrap();
     assert_eq!(status.code(), Some(0), "{status:?}");
     assert!(!hs(&sock, &["--json", "ls"]).await.stdout.contains(&name));
+}
+
+/// Proposal 0016, `R-106`: a saved environment carries no list. The source sandbox here holds two
+/// menu grants, a wanted name's and a describe line (it was made from an environment that wrote
+/// them); `environment save` of it keeps none of the three, and a client under a `widen` rule that
+/// makes a sandbox from the saved environment gets the menu grants the source held and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_save_carries_no_list_and_its_source_s_grants_are_the_widen_limit() {
+    let h = start_with(|c| {
+        let c = c.replacen("max_persistent = 2\n", "max_persistent = 6\nenvironments_max = 3\n", 1);
+        format!(
+            "{c}\n[clients.assistant.grants.\"git.push\"]\nscope = {{ repos = [\"org/*\"], branch_prefix = \"bot/\" }}\n[clients.assistant.grants.\"git.fetch\"]\nscope = {{ repos = [\"org/*\"] }}\n[clients.assistant.grants.\"github.pr\"]\n"
+        )
+    })
+    .await;
+    let sock = h.sock("assistant");
+    // An environment that writes a needed name, a wanted one and a line for each.
+    let o = hs(&sock, &["new", "--task", "seed", "--keep", "--profile", "deps-npm", "--grant", "git.push", "--grant", "github.pr"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let seed = o.stdout.trim().to_string();
+    assert_eq!(hs(&sock, &["stop", &seed]).await.code, 0);
+    let defaults = json!({"grants": ["git.push"], "wants": ["github.pr"], "describe": {"git.push": "push the work", "github.pr": "open the pull request"}});
+    let put = h.call("assistant", "PUT", "/v1/environments/src", Some(json!({"source": {"sandbox": seed}, "sandbox": defaults}))).await;
+    assert_eq!(put.status, 201, "{}", String::from_utf8_lossy(&put.body));
+    // The source sandbox: made from it, holding both menu grants and the lines.
+    let o = hs(&sock, &["--json", "new", "--environment", "src", "--keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let source = json_name(&o);
+    let shown = json_of(&hs(&sock, &["--json", "show", &source]).await);
+    assert_eq!(shown["grants"], json!(["git.push", "github.pr"]), "{shown}");
+    assert_eq!(shown["describe"], json!({"git.push": "push the work", "github.pr": "open the pull request"}), "{shown}");
+    assert_eq!(hs(&sock, &["stop", &source]).await.code, 0);
+    let o = hs(&sock, &["environment", "save", "saved", &source]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let env = json_of(&hs(&sock, &["--json", "environment", "show", "saved"]).await);
+    for key in ["grants", "wants", "describe"] {
+        assert!(env["sandbox"].get(key).is_none(), "a saved environment has no {key}: {env}");
+    }
+    assert!(env.get("grants").is_none(), "{env}");
+    // Under a widen rule: git.push, which the source held, can be had; git.fetch, which it did
+    // not, cannot.
+    let _ruled = restart(&h, |t| {
+        assert_eq!(t.matches("max_persistent = 6\n").count(), 1);
+        t.replacen("max_persistent = 6\n", "max_persistent = 6\nwiden = \"tighten-only\"\n", 1)
+    })
+    .await;
+    let held = hs(&sock, &["new", "--environment", "saved", "--grant", "git.push"]).await;
+    assert_eq!(held.code, 0, "{held:?}");
+    let past = hs(&sock, &["new", "--environment", "saved", "--grant", "git.fetch"]).await;
+    assert_eq!(past.code, 1, "{past:?}");
+    assert!(past.stderr.contains("broker_widen"), "{past:?}");
+}
+
+/// The `name` of a `--json new` answer.
+fn json_name(o: &Out) -> String {
+    json_of(o)["name"].as_str().unwrap_or_else(|| panic!("{o:?}")).to_string()
+}
+
+fn json_of(o: &Out) -> Value {
+    serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"))
 }

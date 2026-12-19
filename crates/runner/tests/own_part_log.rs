@@ -147,12 +147,16 @@ async fn the_runner_logs_nothing_of_a_client_s_own_capabilities() {
     let create = format!(r#"{{"id":"v-1","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,"own_grants":[],{principal},"grants":{{"git.push":{{}}}}{own}}}"#);
     let start = format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,"own_grants":[],{principal},"grants":{{"git.push":{{}}}}{own}}}"#);
 
+    // The renewal's body: the part as it was, with a fresh key (proposal 0016, `R-112`).
+    let mut renewal_part = part.clone();
+    renewal_part["keys"]["search"] = serde_json::json!("OWN-RENEW-KEY-a1");
+    let renewal = serde_json::json!({ "own": renewal_part }).to_string();
     // Create with the part, change the grants, stop, start with the part again, stop: all succeed.
     let sock2 = sock.clone();
     let answers = tokio::task::spawn_blocking(move || {
         let created = call(&sock2, "POST", "/v1/vms", &create);
         let changed = call(&sock2, "PUT", "/v1/vms/v-1/grants", r#"{"own_grants":[],"grants":{"git.push":{"scope":{"repo":"a/b"}}}}"#);
-        let renewed = call(&sock2, "PUT", "/v1/vms/v-1/own/keys", r#"{"keys":{"search":"OWN-RENEW-KEY-a1"}}"#);
+        let renewed = call(&sock2, "PUT", "/v1/vms/v-1/own/keys", &renewal);
         let stopped = call(&sock2, "POST", "/v1/vms/v-1/stop", "{}");
         let started = call(&sock2, "POST", "/v1/vms/v-1/start", &start);
         let stopped_again = call(&sock2, "POST", "/v1/vms/v-1/stop", "{}");

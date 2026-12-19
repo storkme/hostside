@@ -565,7 +565,10 @@ pub(crate) enum OwnArg {
     /// A create or a start: the line carries the part, or null, and these of its names granted;
     /// from then the slot holds them (or none: nothing is restored from the session before).
     Replace(Option<OwnPart>, Vec<String>),
-    /// Replace keys in the part held by the slot; its names granted as they are.
+    /// A renewal of the part's keys (proposal 0016, `R-112`): the part as the client sends it
+    /// now, with fresh keys; its names granted as they are. Refused `changed`, nothing sent, when
+    /// its upstreams and capabilities are not the ones the slot holds, so whatever the slot holds
+    /// after it (the new keys once the line may have gone, HS-206) has the definitions it had.
     Keys(OwnPart),
     /// A revoke (`H-63`): the part and its names granted leave the runner's memory first, so no
     /// reconnect and no retry can send them again, and then the line carries `"own": null` and
@@ -955,6 +958,7 @@ fn grant_word(w: &str) -> Option<&'static str> {
 pub const OWN_WORDS: &[&str] = &[
     "address",
     "bad_definition",
+    "changed",
     "key",
     "kind",
     "no_key",
@@ -1197,6 +1201,26 @@ async fn handle_reg_cmd(
     }
 }
 
+/// Where a renewal's part differs from the one the slot holds (proposal 0016, `R-112`): the first
+/// upstream by name, then the first capability, that differs, is missing or is new, as the
+/// gateway names it (`upstream <name>`, `capability <name>`); `None` when the definitions are the
+/// same. The keys are not compared.
+fn definitions_changed(held: &OwnPart, new: &OwnPart) -> Option<String> {
+    let empty = serde_json::Map::new();
+    for (kind, table) in [("upstream", "upstreams"), ("capability", "capabilities")] {
+        let of = |p: &OwnPart| p.0.get(table).and_then(serde_json::Value::as_object).unwrap_or(&empty).clone();
+        let (old, now) = (of(held), of(new));
+        let names: std::collections::BTreeSet<String> = old.keys().chain(now.keys()).cloned().collect();
+        let first = names.into_iter().find(|n| old.get(n) != now.get(n));
+        if let Some(name) = first {
+            // A name off its rule is not echoed, as the gateway does not echo one.
+            let place = format!("{kind} {name}");
+            return Some(if own_place_ok(&place) { place } else { format!("{kind} (name)") });
+        }
+    }
+    None
+}
+
 /// The error of a change that grants a name of the slot's part while the slot holds no part:
 /// refused before anything is sent (HS-206).
 pub(crate) const OWN_GRANT_WITHOUT_PART: &str = "a name of the client's is granted and the slot holds no own part";
@@ -1251,9 +1275,11 @@ async fn handle_set(
         OwnArg::Keep => (held_now, active.get(&slot).map(|e| e.own_grants.clone()).unwrap_or_default()),
         OwnArg::Change(names) => (held_now, names),
         OwnArg::Replace(part, names) => (part, names),
-        OwnArg::Keys(keys) => {
-            let mut part = held_now.ok_or_else(|| SetError::Other("the guest has no own capabilities".into()))?;
-            part.0.as_object_mut().expect("own part is an object").insert("keys".into(), keys.0);
+        OwnArg::Keys(part) => {
+            let held = held_now.ok_or_else(|| SetError::Other("the guest has no own capabilities".into()))?;
+            if let Some(place) = definitions_changed(&held, &part) {
+                return Err(SetError::Own { place, word: "changed" });
+            }
             (Some(part), active.get(&slot).map(|e| e.own_grants.clone()).unwrap_or_default())
         }
         OwnArg::Revoke => (None, Vec::new()),
@@ -1279,7 +1305,12 @@ async fn handle_set(
     *generation += 1;
     let gen = *generation;
     let entry = SlotReg { slot, uid, generation: gen, principal, grants, own_grants, own: held };
-    let msg = entry.line();
+    let mut msg = entry.line();
+    // A renewal says so, and the gateway judges it so (proposal 0016, `R-112`). Only this line:
+    // a later one (a change's, a reconnect's) states the slot's part as any set does.
+    if keys_only {
+        msg["renew"] = serde_json::Value::Bool(true);
+    }
     let mut retried = false;
     // A renewal whose line may have reached the gateway, its answer lost: from then the slot
     // holds the keys the client sent last, so every later line (a change, a reconnect's) carries
@@ -3183,6 +3214,13 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// A renewal's part (proposal 0016, `R-112`): `old`'s definitions with `keys`.
+    fn renewal(old: &OwnPart, keys: serde_json::Value) -> OwnPart {
+        let mut v = old.0.clone();
+        v["keys"] = keys;
+        OwnPart::of_body(Some(v)).unwrap().unwrap()
+    }
+
     #[tokio::test]
     async fn renewal_retry_restores_old_part_before_sending_new_keys() {
         for refuse in [false, true] {
@@ -3201,7 +3239,7 @@ mod tests {
                 s.drop_after = Some((n, s.conns[n].len() + 1));
                 if refuse { s.refuse_key = Some(("OWN-RENEW-KEY-a1", "own: key search: key")); }
             }
-            let keys = OwnPart::of_body(Some(serde_json::json!({"search":"OWN-RENEW-KEY-a1"}))).unwrap().unwrap();
+            let keys = renewal(&old, serde_json::json!({"search":"OWN-RENEW-KEY-a1"}));
             let result = handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Keys(keys.clone())).await;
             if refuse {
                 assert_eq!(result.unwrap_err(), SetError::Own { place: "key search".into(), word: "key" });
@@ -3209,8 +3247,8 @@ mod tests {
                 assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), old.0);
             } else {
                 result.unwrap();
-                assert_eq!(active[&0].own.as_ref().unwrap().0["keys"], keys.0);
-                assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap()["keys"], keys.0);
+                assert_eq!(active[&0].own.as_ref().unwrap().0["keys"], keys.0["keys"]);
+                assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap()["keys"], keys.0["keys"]);
             }
             assert_eq!(st.lock().unwrap().conns[1], vec!["claim", "set", "set"]);
             for line in &st.lock().unwrap().sets {
@@ -3260,13 +3298,10 @@ mod tests {
                     s.slow_from = Some((n, REG_REPLY_TIMEOUT + Duration::from_secs(1)));
                 }
             }
-            let keys = OwnPart::of_body(Some(serde_json::json!({"search":"OWN-RENEW-KEY-a1"}))).unwrap().unwrap();
+            let keys = renewal(&old, serde_json::json!({"search":"OWN-RENEW-KEY-a1"}));
             assert!(handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Keys(keys.clone())).await.is_err(), "{mode}");
-            let want = if mode == "connect" { old.0.clone() } else {
-                let mut new = old.0.clone();
-                new["keys"] = keys.0.clone();
-                new
-            };
+            // The renewal's part: the definitions the slot held (proposal 0016, `R-112`), new keys.
+            let want = if mode == "connect" { old.0.clone() } else { keys.0.clone() };
             assert_eq!(active[&0].own.as_ref().unwrap().0, want, "{mode}");
             assert_eq!(active[&0].own_grants, vec!["own.search.query".to_string()], "{mode}: the names granted are kept with it");
             if let Some(task) = task { stop.send(true).unwrap(); task.await.unwrap(); }
@@ -3277,6 +3312,9 @@ mod tests {
             // The reconnect's line, and then a change's, carry the keys the slot holds.
             conn = Some(connect_and_claim(&sock, None, 42, &active).await.unwrap());
             assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), want, "{mode}: the reconnect");
+            let line = st.lock().unwrap().slots[&0].line.clone();
+            assert_eq!(line["own_grants"], serde_json::json!(["own.search.query"]), "{mode}: the reconnect states the names granted");
+            assert!(line.get("renew").is_none(), "{mode}: only the renewal's own line is marked");
             handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Change(vec!["own.search.query".into()])).await.unwrap();
             assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), want, "{mode}: a change");
             drop(conn);
@@ -3449,7 +3487,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn renew_merges_keys_and_refuses_a_slot_without_a_part() {
+    async fn a_renewal_sends_the_part_marked_and_refuses_a_slot_without_one() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
@@ -3457,23 +3495,55 @@ mod tests {
         let reg = CapRegistry::new(sock, Some(crate::linux::euid()));
         let part = own_part_for_test("original");
         reg.set(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Replace(Some(part.clone()), vec![])).await.unwrap();
-        let keys = OwnPart::of_body(Some(serde_json::json!({"search":"OWN-RENEW-KEY-a1"}))).unwrap().unwrap();
+        let keys = renewal(&part, serde_json::json!({"search":"OWN-RENEW-KEY-a1"}));
         assert!(!format!("{:?}", OwnArg::Keys(keys.clone())).contains("OWN-RENEW-KEY-a1"));
         reg.set(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Keys(keys.clone())).await.unwrap();
         let sent = own_of(&st.lock().unwrap(), 0).unwrap();
+        let line = st.lock().unwrap().slots[&0].line.clone();
+        assert_eq!(line["renew"], serde_json::json!(true), "the line says it is a renewal");
+        assert_eq!(line["own_grants"], serde_json::json!([]), "and states the names granted, as every set does");
         assert_eq!(sent["upstreams"], part.0["upstreams"]);
         assert_eq!(sent["capabilities"], part.0["capabilities"]);
-        assert_eq!(sent["keys"], keys.0);
+        assert_eq!(sent["keys"], keys.0["keys"]);
         st.lock().unwrap().refuse_set = Some((0, "own: key unknown: no_upstream"));
-        let rejected = OwnPart::of_body(Some(serde_json::json!({"unknown":"OWN-RENEW-KEY-b1"}))).unwrap().unwrap();
+        let rejected = renewal(&part, serde_json::json!({"unknown":"OWN-RENEW-KEY-b1"}));
         assert!(matches!(reg.set(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Keys(rejected)).await, Err(SetError::Own { word: "no_upstream", .. })));
+        // The gateway's `changed` is passed on with its place.
+        st.lock().unwrap().refuse_set = Some((0, "own: capability own.search.query: changed"));
+        assert_eq!(
+            reg.set(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Keys(keys.clone())).await.unwrap_err(),
+            SetError::Own { place: "capability own.search.query".into(), word: "changed" }
+        );
         st.lock().unwrap().refuse_set = None;
+        // Definitions that are not the slot's: refused `changed` here, nothing sent, the slot's
+        // part as it was (proposal 0016, `R-112`), whatever the keys.
+        let sets_before = st.lock().unwrap().conns.iter().flatten().filter(|o| *o == "set").count();
+        for (what, place, edit) in [
+            ("an upstream's base", "upstream search", ("upstreams", "search", Some(serde_json::json!({"kind": "http", "base": "https://elsewhere.example.com"})))),
+            ("an upstream added", "upstream zz", ("upstreams", "zz", Some(serde_json::json!({"kind": "http", "base": "https://zz.example.com"})))),
+            ("a capability gone", "capability own.search.query", ("capabilities", "own.search.query", None)),
+        ] {
+            let mut moved = keys.0.clone();
+            let (table, name, value) = edit;
+            match value {
+                Some(v) => { moved[table][name] = v; }
+                None => { moved[table].as_object_mut().unwrap().remove(name); }
+            }
+            let moved = OwnPart::of_body(Some(moved)).unwrap().unwrap();
+            assert_eq!(
+                reg.set(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Keys(moved)).await.unwrap_err(),
+                SetError::Own { place: place.into(), word: "changed" },
+                "{what}"
+            );
+        }
+        assert_eq!(st.lock().unwrap().conns.iter().flatten().filter(|o| *o == "set").count(), sets_before, "nothing was sent");
+        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), keys.0, "the slot keeps the part it held");
         let _ = stop.send(true);
         task.await.unwrap();
         st.lock().unwrap().slots.clear();
         let (stop, task) = standin(&dir.path().join("register.sock"), &st);
         wait_for("renewed part restored", || st.lock().unwrap().slots.contains_key(&0)).await;
-        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap()["keys"], keys.0);
+        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap()["keys"], keys.0["keys"]);
         reg.set(1, 920001, principal("sw-1"), serde_json::json!({}), OwnArg::Replace(None, vec![])).await.unwrap();
         assert!(reg.set(1, 920001, principal("sw-1"), serde_json::json!({}), OwnArg::Keys(keys)).await.is_err());
         let _ = stop.send(true);
@@ -3492,7 +3562,7 @@ mod tests {
         let (stop, task) = standin(&sock, &st);
         let reg = CapRegistry::new(sock, Some(crate::linux::euid()));
         let old = own_part_for_test("original");
-        let keys = OwnPart::of_body(Some(serde_json::json!({"search":"OWN-RENEW-KEY-a1"}))).unwrap().unwrap();
+        let keys = renewal(&old, serde_json::json!({"search":"OWN-RENEW-KEY-a1"}));
         let grants = serde_json::json!({});
         let no_part = SetError::Other("the guest has no own capabilities".into());
 
@@ -3513,10 +3583,10 @@ mod tests {
         reg.set(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Replace(Some(old.clone()), vec![])).await.unwrap();
         reg.set(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Keys(keys.clone())).await.unwrap();
         reg.set(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Change(vec![])).await.unwrap();
-        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap()["keys"], keys.0);
+        assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap()["keys"], keys.0["keys"]);
         reg.set(0, 920000, principal("sw-0"), grants.clone(), OwnArg::Keys(keys.clone())).await.unwrap();
         let sent = own_of(&st.lock().unwrap(), 0).unwrap();
-        assert_eq!(sent["keys"], keys.0);
+        assert_eq!(sent["keys"], keys.0["keys"]);
         assert_eq!(sent["upstreams"], old.0["upstreams"], "the definitions are the part's, merged once");
         assert_eq!(sent["capabilities"], old.0["capabilities"]);
 

@@ -100,7 +100,7 @@ title = "Reference"
 
   [[sections.pages]]
   slug = "capabilities-file"
-  title = "A project's own capabilities"
+  title = "Your own capabilities"
   source = "docs/capabilities-file.md"
 
   [[sections.pages]]

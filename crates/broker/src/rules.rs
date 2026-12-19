@@ -679,7 +679,24 @@ pub fn valid_env_name(s: &str) -> bool {
 /// The fields of an environment's `sandbox` defaults: what a create from it takes when it
 /// does not say them itself. Nothing else is a default (a disk, an env, a task, a source, a
 /// narrow).
-pub const DEFAULT_FIELDS: &[&str] = &["profile", "profiles", crate::profiles::ALLOW, "grants", "grant_set", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
+pub const DEFAULT_FIELDS: &[&str] = &["profile", "profiles", crate::profiles::ALLOW, "grants", "grant_set", "wants", "describe", "vcpus", "mem_mib", "persistent", "snapshot_expiry_ms", "timeout_ms"];
+
+/// The longest line of an environment's `describe` (proposal 0016, `R-94`), in characters.
+pub const DESCRIBE_MAX: usize = 120;
+
+/// A line of `describe`: 1 to [`DESCRIBE_MAX`] characters, none of them a control character.
+/// The most names an environment's `grants`, `wants` or `describe` may have (proposal 0016,
+/// stage 3): far more than any sandbox is granted.
+pub const ENV_NAMES_MAX: usize = 256;
+
+pub fn valid_describe(s: &str) -> bool {
+    (1..=DESCRIBE_MAX).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control() || invisible(c) || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+/// The strings of an array value; none for anything else.
+pub fn string_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
 
 /// A `PUT /v1/environments/{name}` body after its own shape pass (check 1, before any lock).
 #[derive(Debug, Clone, PartialEq)]
@@ -750,6 +767,45 @@ pub fn parse_env_put(a: &ClientCfg, m: &Map<String, Value>) -> Result<EnvPut, Br
     if defaults.contains_key("grants") && defaults.contains_key("grant_set") {
         return Err(BrokerError::bad("cannot combine grants with grant_set"));
     }
+    // `wants` (proposal 0016, `R-106`): names, each by the rule for a capability's name, granted
+    // at a create from the environment where someone supplies them. Never judged against the
+    // menu: a name nobody supplies is left out at the create. Beside a list of `grants` only:
+    // a grant set selects the menu's names, and the two do not make one list.
+    let wants = match defaults.get("wants") {
+        None => Vec::new(),
+        Some(Value::Array(w)) if w.iter().all(|n| n.as_str().is_some_and(crate::config::valid_cap_name)) => string_list(defaults.get("wants")),
+        Some(_) => return Err(BrokerError::bad("sandbox.wants must be an array of capability names (strings, by the rule for a grant's name)")),
+    };
+    if defaults.contains_key("wants") && defaults.contains_key("grant_set") {
+        return Err(BrokerError::bad("cannot combine wants with grant_set; name grants instead"));
+    }
+    let grants = string_list(defaults.get("grants"));
+    // A bound on each list, judged before anything that walks two of them; then sets, so that
+    // the checks below are linear in the lists, not quadratic.
+    for (key, n) in [("grants", grants.len()), ("wants", wants.len()), ("describe", defaults.get("describe").and_then(Value::as_object).map_or(0, |d| d.len()))] {
+        if n > ENV_NAMES_MAX {
+            return Err(BrokerError::bad(format!("sandbox.{key} has {n} entries; an environment keeps at most {ENV_NAMES_MAX}")));
+        }
+    }
+    let (grants, wants): (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) = (grants.into_iter().collect(), wants.into_iter().collect());
+    if let Some(both) = wants.iter().find(|w| grants.contains(*w)) {
+        return Err(BrokerError::bad(format!("sandbox.wants: {both:?} is in sandbox.grants too; a name is needed or wanted, not both")));
+    }
+    // `describe` (`R-106`): a line for a name of `grants` or `wants`.
+    match defaults.get("describe") {
+        None => {}
+        Some(Value::Object(d)) => {
+            for (name, line) in d {
+                if !grants.contains(name) && !wants.contains(name) {
+                    return Err(BrokerError::bad(format!("sandbox.describe: {name:?} is in neither sandbox.grants nor sandbox.wants")));
+                }
+                if !line.as_str().is_some_and(valid_describe) {
+                    return Err(BrokerError::bad(format!("sandbox.describe: {name:?} must be one line of 1 to {DESCRIBE_MAX} characters, none a control, invisible or line-separator character")));
+                }
+            }
+        }
+        Some(_) => return Err(BrokerError::bad("sandbox.describe must be an object of capability names and lines")),
+    }
     Ok(EnvPut { sandbox, recipe, defaults })
 }
 
@@ -798,25 +854,40 @@ pub fn plan_defaults_judged(
     if defaults.contains_key("snapshot_expiry_ms") && persistent != Some(true) {
         return Err(BrokerError::refused("sandbox.snapshot_expiry_ms needs sandbox.persistent: true"));
     }
-    let (grants, grant_set) = match parse_grant_selection(a, defaults, &[])? {
-        Some(sel) => sel,
-        None => (a.default_grants(), a.default_grant_set.clone()),
+    // For a client that may send its own capabilities, a name of `grants` is not judged against
+    // the menu here (proposal 0016, `R-106`): one that is not configured may be the client's, and
+    // each create from the environment judges it. It is held to the rule for a name; the menu's
+    // names among them are judged as ever.
+    let theirs: Vec<String> = if a.may_own() {
+        let theirs: Vec<String> = string_list(defaults.get("grants")).into_iter().filter(|n| !a.grants.contains_key(n)).collect();
+        if let Some(bad) = theirs.iter().find(|n| !crate::config::valid_cap_name(n)) {
+            return Err(BrokerError::bad(format!("sandbox.grants: {bad:?} is not a capability's name")));
+        }
+        theirs
+    } else {
+        Vec::new()
     };
+    // Only a list the body wrote is judged (proposal 0016, `R-106`): with none, the environment
+    // has none, and the default grant set a create from it may get is the create's, judged at
+    // that create against the record's limit (`R-55`), where the create can name another.
+    let selection = parse_grant_selection(a, defaults, &theirs)?;
     // Against the sandbox's last, read under the config as it is now; defaults that name none
     // are `deny-all`, as a create that names none is.
     let (list, names, union) = named.clone().unwrap_or_else(|| (vec!["deny-all".to_string()], Vec::new(), Profile::DenyAll));
     let mut widened = crate::profiles::judge_switch(a, &crate::profiles::now(cfg, client, row_profile, row_allow), &list, &names, &union, false)?;
     // A default takes the configured scopes of its grants (it narrows nothing).
-    let scopes = crate::narrow::Scopes::new();
-    widened |= judge_grant_switch(
-        a,
-        row_grants,
-        &grants,
-        grant_set.as_deref(),
-        false,
-        crate::narrow::widens(a, row_grants, row_scopes, &grants, &scopes),
-    )?
-    .1;
+    if let Some((grants, grant_set)) = selection {
+        let scopes = crate::narrow::Scopes::new();
+        widened |= judge_grant_switch(
+            a,
+            row_grants,
+            &grants,
+            grant_set.as_deref(),
+            false,
+            crate::narrow::widens(a, row_grants, row_scopes, &grants, &scopes),
+        )?
+        .1;
+    }
     let mut kept = defaults.clone();
     // A list is kept sorted; the one key the `PUT` named, never both.
     if let (Some((sorted, _, _)), true) = (&named, defaults.contains_key("profiles")) {

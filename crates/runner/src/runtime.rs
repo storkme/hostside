@@ -1798,7 +1798,7 @@ impl Runtime {
     }
 
     /// Replace the keys of a running guest's own part.
-    pub async fn set_own_keys(&self, id: &str, keys: serde_json::Value) -> Result<GuestView, ApiError> {
+    pub async fn set_own_keys(&self, id: &str, part: OwnPart) -> Result<GuestView, ApiError> {
         let guest = self.get(id)?;
         let _turn = self.turn_of(&guest).await?;
         let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
@@ -1809,8 +1809,7 @@ impl Runtime {
         let principal = live.principal.clone().ok_or_else(|| ApiError::internal("guest principal missing"))?;
         let uid = live.slot.cap_uid.ok_or_else(|| ApiError::internal("cap_uid missing"))?;
         let grants = live.grants.lock().unwrap().clone();
-        let keys = OwnPart::of_body(Some(keys)).expect("keys are an object").expect("keys are present");
-        reg.set(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(keys)).await.map_err(|e| {
+        reg.set(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(part)).await.map_err(|e| {
             if matches!(&e, SetError::Other(s) if s == "the guest has no own capabilities") {
                 ApiError::no_own()
             } else {

@@ -76,7 +76,7 @@
 <li><a href="./spec.html">API specification</a></li>
 <li><a href="./cli.html">Command-line client</a></li>
 <li><a href="./recipes.html" aria-current="page">Recipes</a></li>
-<li><a href="./capabilities-file.html">A project's own capabilities</a></li>
+<li><a href="./capabilities-file.html">Your own capabilities</a></li>
 <li><a href="./cap.html">The capability gateway</a></li>
 <li><a href="./changes.html">Changes</a></li>
 </ul>
@@ -104,7 +104,7 @@ that names it.</p>
 directory reaches the guest as any upload does, and the broker stores the
 digest the client gives and never checks it. A client that does not use
 <code>hostside</code> makes the same calls itself and may frame its own digest.</p>
-<p>A checkout can also have <a href="capabilities-file.html">project capabilities</a> in <code>.hostside/capabilities.toml</code>; <code>hostside up</code> reads that file before building.</p>
+<p>A recipe names the capabilities it needs and holds no definition of one: <code>grants</code> (the build's, at the top level, and the sandboxes', in <code>[sandbox]</code>) and <code>[sandbox] wants</code>, each name supplied at a start by your own capabilities file or the host's menu (<a href="capabilities-file.html">your own capabilities</a>). No start reads a capabilities file from a checkout.</p>
 <h2 id="the-directory">The directory</h2>
 <pre tabindex="0"><code>rust-web/
   recipe.toml
@@ -117,6 +117,17 @@ nine permission bits kept (the upload drops setuid, setgid and sticky),
 owned by the sandbox user, as <a href="cli.html">cli.md</a>'s <code>cp</code> sends a directory.
 The script reads it there. After a successful script it is removed, so none
 of it is on the environment's disk unless the script copied it elsewhere.</p>
+<p>The directory you name is opened without following a symbolic link
+anywhere in its path as you wrote it: each component, from <code>/</code> for an
+absolute path and from the working directory's real path otherwise, must be
+a real directory (<code>..</code> is taken from the real directory, and <code>.</code> skipped).
+A component that is a link is refused, naming it and giving its real path:
+a recipe directory is not reached through a symbolic link, since a tracked
+<code>.hostside/env -&gt; ..</code> would otherwise make a checkout's top, with its
+untracked and ignored files, the recipe directory. Name the real path
+instead. A <code>.git</code> in the directory, a directory or a file, its name in any
+ASCII case, is never read or sent. A directory on the way needs only search
+permission (mode <code>0711</code> will do): only the recipe directory itself is listed.</p>
 <p>hostside walks the directory without following a symlink inside it, so its
 <strong>entries</strong> are the regular files, directories and symlinks the walk
 meets, each by its path. A symlink is an entry as a link, whether its
@@ -132,9 +143,9 @@ character (below 0x20, and 0x7f) is shown as <code>\n</code>, <code>\r</code>, <
 backslash is shown doubled, so the text says exactly what the name was. The
 bytes hashed and packed are the name's own.</p>
 <ul>
-<li><code>DIR</code> is not a directory (a symlink to one is followed, as <code>cp</code> follows
-the path it is given), or cannot be opened or listed: the one line, and
-nothing more is looked at (<code>rust-web: not a directory</code>).</li>
+<li><code>DIR</code> is not a directory, is reached through a symbolic link
+(<code>rust-web: rust-web is a symbolic link; a recipe directory is not reached through a symbolic link (its real path is …)</code>), or cannot be opened or
+listed: the one line, and nothing more is looked at (<code>rust-web: not a directory</code>).</li>
 <li><code>recipe.toml</code> is not a regular-file entry of it (missing, a symlink, or
 a directory): <code>rust-web/recipe.toml: not a regular file of the directory</code>; or it is not UTF-8 text: <code>recipe.toml: not UTF-8 text</code>.</li>
 <li><code>recipe.toml</code> over 1 MiB: <code>rust-web/recipe.toml: too big for a recipe.toml (over 1 MiB)</code>. It is the one file hostside holds whole, to
@@ -185,6 +196,7 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 <span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># the build's network (or profiles = [...]), or allow, or both</span>
 <span class="hl-comment"># allow     = ["index.crates.io", "static.crates.io"]  # a trusted client's own hosts</span>
 <span class="hl-comment"># grant_set = "read"          # optional: the build's grants; none when absent</span>
+<span class="hl-comment"># grants    = ["repo.fetch"]  # or the build's grants by name, from your own file or the host's menu</span>
 <span class="hl-key">vcpus</span>       <span class="hl-punct">=</span> <span class="hl-number">2</span>
 <span class="hl-key">mem</span>         <span class="hl-punct">=</span> <span class="hl-string">"1536M"</span>
 <span class="hl-key">disk</span>        <span class="hl-punct">=</span> <span class="hl-string">"8G"</span>
@@ -194,9 +206,13 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 <span class="hl-section">[sandbox]</span>                     <span class="hl-comment"># the defaults of the sandboxes made from it</span>
 <span class="hl-key">profile</span>     <span class="hl-punct">=</span> <span class="hl-string">"deps-rust"</span>     <span class="hl-comment"># or profiles = ["deps-rust", "github"]</span>
 <span class="hl-comment"># allow     = ["api.example.com"]  # a trusted client's own hosts, beside or in place of a profile</span>
-<span class="hl-key">grants</span>      <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-punct">]</span>              <span class="hl-comment"># or grant_set = "..."; absent: your default grant set</span>
+<span class="hl-key">grants</span>      <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-punct">]</span>              <span class="hl-comment"># needed names, or grant_set = "..."; absent: your default grant set</span>
+<span class="hl-comment"># wants     = ["tracker.write"]  # granted where someone supplies them, left out where nobody does</span>
 <span class="hl-key">mem</span>         <span class="hl-punct">=</span> <span class="hl-string">"1536M"</span>
 <span class="hl-key">keep</span>        <span class="hl-punct">=</span> <span class="hl-string">"7d"</span>
+
+<span class="hl-section">[describe]</span>                    <span class="hl-comment"># optional: a line for a name the recipe asks for</span>
+<span class="hl-comment"># "tracker.write" = "files the issues it finds"</span>
 </code></pre>
 <h3 id="the-builds-keys">The build's keys</h3>
 <p>Each is sent in the create of the build's sandbox (<a href="cli.html">cli.md</a>,
@@ -204,7 +220,7 @@ The build's sandbox is kept, and the build exits 1 (<a href="cli.html">cli.md</a
 is absent is not sent, so its value is your client's (its config) or, with
 <code>from</code>, the default of the environment beneath (SPEC.md, <em>A create from an
 environment</em>).</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>one of the three is required</strong></td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><strong>one of the three is required</strong></td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>allow</code></td><td>array of one or more strings: host names</td><td><strong>one of the three is required</strong></td><td><code>allow</code>, as written (<em>since HS-158</em>)</td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>name</code></td><td>string: an environment's name</td><td>none</td><td>not sent: <code>hostside up</code> builds under it</td></tr><tr><td><code>include</code></td><td>array of one or more strings: path patterns</td><td>none</td><td>not sent: the files go into the upload, under <code>deps/</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>absent</th><th>sent as</th></tr></thead><tbody><tr><td><code>setup</code></td><td>string: a path inside the directory</td><td><strong>required</strong></td><td>the command <code>/work/.recipe/&lt;setup&gt;</code>, with no arguments</td></tr><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><strong>one of the three is required</strong></td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><strong>one of the three is required</strong></td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>allow</code></td><td>array of one or more strings: host names</td><td><strong>one of the three is required</strong></td><td><code>allow</code>, as written (<em>since HS-158</em>)</td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td>no grants</td><td><code>grant_set</code>; absent, <code>"grants": []</code></td></tr><tr><td><code>grants</code></td><td>array of strings: capability names, <code>[]</code> for none</td><td>no grants</td><td><code>grants</code>, each name looked up at the build's create; with <code>own</code> for those of your own file (<em>since proposal 0016</em>)</td></tr><tr><td><code>describe</code></td><td>table: a capability's name, and one line</td><td>none</td><td>not sent for the build; the lines of <code>[sandbox]</code>'s names go in <code>sandbox.describe</code></td></tr><tr><td><code>from</code></td><td>string: one of your environments</td><td>a fresh image</td><td><code>source.environment</code></td></tr><tr><td><code>name</code></td><td>string: an environment's name</td><td>none</td><td>not sent: <code>hostside up</code> builds under it</td></tr><tr><td><code>include</code></td><td>array of one or more strings: path patterns</td><td>none</td><td>not sent: the files go into the upload, under <code>deps/</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td>your client's, or <code>from</code>'s default</td><td><code>vcpus</code> (clamped to your cap)</td></tr><tr><td><code>mem</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s default</td><td><code>mem_mib</code></td></tr><tr><td><code>disk</code></td><td>string: a size</td><td>your client's, or <code>from</code>'s disk size</td><td><code>disk_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td>your client's, or <code>from</code>'s default</td><td><code>timeout_ms</code> (the session's)</td></tr><tr><td><code>keep_failed</code></td><td>string: a duration</td><td><code>"24h"</code></td><td><code>snapshot_expiry_ms</code>, with <code>"persistent": true</code></td></tr></tbody></table></div>
 <ul>
 <li><strong><code>setup</code></strong> is relative, its parts joined by <code>/</code>, none of them empty, <code>.</code>
 or <code>..</code>. It names a regular-file entry of the walk (not a symlink, and not
@@ -245,7 +261,20 @@ needs its hosts for longer names a profile from the operator alone
 (proposal 0014, <code>K-134</code>).</li>
 <li><strong><code>grant_set</code></strong> absent means the build runs with no grants, whatever your
 client's default grant set and whatever the defaults of the environment
-beneath say.</li>
+beneath say. <strong><code>grants</code></strong> names them instead, one by one; the two are one
+choice. At the build's create each name is looked up in your own
+capabilities file, then the host's menu, the list is printed, and where
+it draws on your file it is approved first (<a href="capabilities-file.html">your own
+capabilities</a>); a name nobody supplies refuses the
+build, with nothing made.</li>
+<li><strong><code>[describe]</code></strong> gives a name the recipe asks for (in <code>grants</code>,
+<code>sandbox.grants</code> or <code>sandbox.wants</code>) one line saying what the environment
+uses it for: 1 to 120 characters, none a control character, an
+invisible one (a bidirectional mark or override, a zero-width character,
+the soft hyphen, the byte-order mark and the others the broker lists in
+SPEC.md, <em>Environments</em>), or U+2028 or U+2029. It is shown
+when a list is printed and when a name is missing; a key for a name the
+recipe does not ask for is refused.</li>
 <li><strong><code>from</code></strong> is an environment's name (1 to 40 of <code>a-z</code>, <code>0-9</code> and <code>-</code>,
 starting with a letter or a digit), and not the name being built: an
 environment is not built on itself. <em>Built on another</em>, below.</li>
@@ -277,14 +306,28 @@ one lasts before the broker deletes it. The broker clamps it to its
 is sent only when given; with none, <code>"sandbox": {}</code>. A create from the
 environment that states a field gets its own (SPEC.md, <em>A create from an
 environment</em>).</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>sent as</th></tr></thead><tbody><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>allow</code></td><td>array of one or more strings: host names</td><td><code>allow</code></td></tr><tr><td><code>grants</code></td><td>array of strings: your grant names, <code>[]</code> for none</td><td><code>grants</code></td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td><code>grant_set</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td><code>vcpus</code></td></tr><tr><td><code>mem</code></td><td>string: a size</td><td><code>mem_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td><code>timeout_ms</code></td></tr><tr><td><code>keep</code></td><td><code>false</code>, <code>true</code> or a duration</td><td><em><code>keep</code></em>, below</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>type</th><th>sent as</th></tr></thead><tbody><tr><td><code>profile</code></td><td>string: one of your profiles</td><td><code>profile</code></td></tr><tr><td><code>profiles</code></td><td>array of one to eight strings: your profiles</td><td><code>profiles</code>, in the order given</td></tr><tr><td><code>allow</code></td><td>array of one or more strings: host names</td><td><code>allow</code></td></tr><tr><td><code>grants</code></td><td>array of strings: capability names, <code>[]</code> for none</td><td><code>grants</code></td></tr><tr><td><code>wants</code></td><td>array of strings: capability names</td><td><code>wants</code> (<em>since proposal 0016</em>)</td></tr><tr><td><code>grant_set</code></td><td>string: one of your grant sets</td><td><code>grant_set</code></td></tr><tr><td><code>vcpus</code></td><td>integer, 1 or more</td><td><code>vcpus</code></td></tr><tr><td><code>mem</code></td><td>string: a size</td><td><code>mem_mib</code></td></tr><tr><td><code>timeout</code></td><td>string: a duration</td><td><code>timeout_ms</code></td></tr><tr><td><code>keep</code></td><td><code>false</code>, <code>true</code> or a duration</td><td><em><code>keep</code></em>, below</td></tr></tbody></table></div>
 <ul>
-<li><code>grants</code> and <code>grant_set</code> together are refused. With neither, the
-sandboxes made from the environment get your client's <code>default_grant_set</code>,
-and that set is what the broker judges against the build's grants: under
-<code>tighten-only</code>, a build with no grants by a client whose default set is
-not empty needs <code>grants = []</code> here (hostside says so before a guest
-boots).</li>
+<li><code>grants</code> are needed: a create from the environment where nobody supplies
+one is refused by name. <code>wants</code> are granted where someone supplies them
+(your own file or the host's menu) and left out where nobody does, with a
+line saying so. A name in both is refused, and so is <code>wants</code> with
+<code>grant_set</code>. The lines of <code>[describe]</code> for these names go up as
+<code>sandbox.describe</code>. A client that may send its own capabilities may name
+ones the host's menu lacks: the broker judges them at each create from
+the environment, not at the <code>PUT</code> (SPEC.md, <em>Environments</em>). These lists
+are all the environment has: nothing the build's sandbox was granted
+becomes one of them (proposal 0016, <code>R-106</code>). <code>environment save</code>, which
+finishes a build by hand, takes no list at all: its printed line says so
+when the recipe has one, and an environment finished so has none.</li>
+<li><code>grants</code> and <code>grant_set</code> together are refused. With neither (and no
+<code>wants</code>), the environment has no list, and a sandbox made from it that
+names none gets your client's <code>default_grant_set</code>, as any create does.
+Under a <code>widen</code> rule that create is judged against the menu's grants the
+build's sandbox held, the limit the environment keeps: under
+<code>tighten-only</code>, from a build with no grants, a create that names none is
+refused for a default set that is not empty, and one that names its
+grants (<code>--grant</code>, <code>--no-grants</code>) is judged by those.</li>
 <li>No <code>disk</code>: a sandbox made from the environment has the environment's disk
 size unless its create asks for more. No <code>env</code>: an environment's record is
 kept, and a variable every sandbox needs is written to the disk by the
@@ -325,7 +368,7 @@ problem is one line on stderr, <code>hostside: recipe.toml: &lt;key&gt;: &lt;wha
 <ul>
 <li>a file that is not TOML (the parser's line and message);</li>
 <li>a key the tables above do not name, at the top or in <code>[sandbox]</code>, and a
-table other than <code>[sandbox]</code>: <code>recipe.toml: sandbox.disk: not a key of a recipe</code>;</li>
+table other than <code>[sandbox]</code> and <code>[describe]</code>: <code>recipe.toml: sandbox.disk: not a key of a recipe</code>;</li>
 <li>a value of another type than its row says: <code>recipe.toml: mem: a size is a string, such as "1536M"</code>;</li>
 <li>a size or a duration that does not parse, or is zero; <code>vcpus</code> below 1;</li>
 <li><code>from</code> off the name rule, or the name being built; <code>name</code> off the name rule;</li>
@@ -333,7 +376,14 @@ table other than <code>[sandbox]</code>: <code>recipe.toml: sandbox.disk: not a 
 that is refused (<em>Files of the repository</em>, below);</li>
 <li><code>setup</code> off its rule, not a regular-file entry of the walk, or not
 executable by its owner;</li>
-<li><code>grants</code> and <code>grant_set</code> together in <code>[sandbox]</code>;</li>
+<li><code>grants</code> and <code>grant_set</code> together, at either level; <code>wants</code> with
+<code>grant_set</code>, or a name in both <code>grants</code> and <code>wants</code>;</li>
+<li>a name in <code>grants</code> or <code>wants</code>, or a <code>[describe]</code> key, off the
+capability rule (1 to 64 of <code>a-z</code>, <code>0-9</code>, <code>.</code>, <code>_</code> and <code>-</code>, the first a
+letter or a digit): <code>recipe.toml: grants: NAME is not a capability's name: …</code>;</li>
+<li>a <code>[describe]</code> key that names none of <code>grants</code>, <code>sandbox.grants</code> and
+<code>sandbox.wants</code>, or a line that is empty, over 120 characters or has a
+control, invisible or line-separator character;</li>
 <li><code>profile</code> and <code>profiles</code> together in one table; <code>profiles</code> that is not an
 array of strings, is empty, names more than eight or names one twice, in
 the broker's words: <code>recipe.toml: profiles: names "github" twice</code>;</li>
@@ -413,8 +463,19 @@ the source directory. The environment's digest is the one a recipe directory
 with those files copied into <code>deps/</code> has, so it changes when one of them does
 and not at any other commit.</p>
 <p><strong>The source directory</strong> is where the patterns start. <code>hostside environment build NAME DIR --source SOURCE</code> names it. Without <code>--source</code> it is the top of
-the git checkout that holds <code>DIR</code> (<code>git -C DIR rev-parse --show-toplevel</code>),
-and <code>hostside up</code> always uses the checkout's top. A recipe with an <code>include</code>,
+the git checkout that holds <code>DIR</code>, and <code>hostside up</code> always uses the
+checkout's top. <strong>The top</strong> is the nearest directory, from <code>DIR</code>'s real path
+upward (for <code>up</code>, from the current directory's), in which the file system finds
+the name <code>.git</code>: a directory or a file (a linked worktree's or a submodule's),
+looked up by name, so a directory that may be passed through but not listed is
+examined too, and one that cannot be examined is refused. As for git, a file
+system that ignores case finds <code>.GIT</code> this way, and on one that does not, <code>.GIT</code>
+is not a repository and its directory is not a top. Anything inside a checkout can only add a nearer
+one, which makes the top smaller, never larger. Git is asked too, with none of
+the caller's <code>GIT_*</code> variables, and its top of the work tree must be that same
+directory; when git says anything else (a <code>.git</code> file naming an enclosing
+repository, a <code>core.worktree</code>, a bare repository) it is refused (<code>… is not in a git checkout of its own: the nearest directory with a .git is …</code>): git's answer
+never moves the top. A recipe with an <code>include</code>,
 no <code>--source</code> and no checkout is refused, naming the flag (<code>recipe.toml: include: env is not in a git checkout; give --source DIR</code>). <code>--source</code> with a
 recipe that has no <code>include</code> is refused too, since nothing would be read from
 it (<code>--source /src: recipe.toml has no include, so no file is read from there</code>). That refusal is for a <code>--source</code> a person wrote: the checkout that
@@ -442,10 +503,12 @@ exits 0 without asking the broker anything, so it works with no broker running.
 before it talks to the broker, with the same message and exit status, and is
 refused with <code>--if-changed</code> or <code>--wait</code>, which it would ignore.</p>
 <p><strong>What is walked.</strong> The source's own path is resolved once, to its real path
-(a checkout is often reached through a link); no link inside it is followed.
+(a checkout is often reached through a link), and opened from <code>/</code> one
+component at a time, through no link; no link inside it is followed.
 The source directory is walked only as far as the patterns ask: a pattern with
-no <code>**</code> never goes where it cannot match. Never into a directory named <code>.git</code>,
-and never through a symlink. When the recipe directory is the source itself,
+no <code>**</code> never goes where it cannot match. Never into a <code>.git</code> (a directory or a
+file, the name in any ASCII case: <code>.GIT</code> is the same directory on a
+case-insensitive file system), and never through a symlink. When the recipe directory is the source itself,
 everything is under it, so every pattern matches no file and is refused. Each pattern must match a
 regular file: one that matches nothing is refused (<code>recipe.toml: include: "vendor/*/Cargo.toml" matches no file in /src</code>), and so is a match that is a
 directory, a symlink or any other kind of entry (<code>recipe.toml: include: "crates/*" matches /src/crates/a, which is a directory, not a regular file</code>).
@@ -555,7 +618,7 @@ proof.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./cli.html"><span>Previous</span><strong>← Command-line client</strong></a>
-        <a class="next" href="./capabilities-file.html"><span>Next</span><strong>A project's own capabilities →</strong></a>
+        <a class="next" href="./capabilities-file.html"><span>Next</span><strong>Your own capabilities →</strong></a>
       </nav>
       <footer class="doc-foot">
         Source: <a href="https://github.com/storkme/hostside/blob/main/docs/recipes.md">docs/recipes.md</a>

@@ -559,6 +559,11 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     if !own.is_empty() {
         o["own"] = json!(own);
     }
+    // The environment's lines for the names it has now (proposal 0016, `R-108`), when any.
+    let describe = r.describe_now();
+    if !describe.is_empty() {
+        o["describe"] = Value::Object(describe);
+    }
     // The environment it was made from, and its build then (HS-88).
     if let Some(env) = &r.environment {
         o["environment"] = json!({"name": env, "build": r.environment_build});
@@ -969,12 +974,19 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let disk_stated = m.contains_key("disk_mb") || m.contains_key("disk_mib");
     // In this sandbox a name its own part has is the client's capability (proposal 0016, `R-88`).
     let own_names = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
-    // An environment's `grants` default is a list of the menu's, as a grant set is (proposal 0016,
-    // `R-90`): one a create takes without stating its own never selects a client's capability.
-    if !grants_stated {
-        if let Some(Value::Array(defaults)) = m.get("grants") {
-            let names: Vec<String> = defaults.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            rules::own_in_grant_set(&names, &own_names)?;
+    // An environment's `grants` and `wants` are names (proposal 0016, `R-106`), read at a create
+    // that states no grants of its own as a list written out is (`R-88`): a needed name is the
+    // client's where the create's own part has it, else the menu's, and one neither supplies is
+    // refused by name; a wanted name neither supplies is left out.
+    if let (false, Some((env, _))) = (grants_stated, &from_env) {
+        let defaults = env.defaults_map();
+        // `wants` present, even empty, makes the list one of its own: no default grant set
+        // (`R-107`).
+        if defaults.contains_key("wants") {
+            let wants = rules::string_list(defaults.get("wants"));
+            let mut names = rules::string_list(m.get("grants"));
+            names.extend(wants.into_iter().filter(|w| own_names.contains(w) || a.grants.contains_key(w)));
+            m.insert("grants".into(), json!(names));
         }
     }
     let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m, &own_names)?;
@@ -1176,6 +1188,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             return Err(BrokerError::not_found("environment"));
         }
     }
+    // The environment's lines for its names (proposal 0016, `R-108`), kept for the row below.
+    let env_describe: serde_json::Map<String, Value> = from_env.as_ref().and_then(|(env, _)| env.defaults_map().get("describe").and_then(Value::as_object).cloned()).unwrap_or_default();
     let origin = from_env.take().map(|(env, hold)| {
         drop(hold);
         (env.name, env.build)
@@ -1231,6 +1245,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         // the row's grants then too (proposal 0016, `R-111`), so a row the runner refused stores
         // the menu's alone, and a stored granted name is the client's exactly when `own` has it.
         db.set_own(id, &own_names)?;
+        // The environment's lines for the names this sandbox has, granted or held (`R-108`).
+        let has: Vec<&String> = plan.grants.iter().chain(&own_names).collect();
+        db.set_describe(id, &env_describe.into_iter().filter(|(n, _)| has.contains(&n)).collect())?;
         db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits)?;
         tx.commit()?;
         Ok(())
@@ -1463,16 +1480,29 @@ async fn sandbox_op(
     }
     let app = &ctx.app;
     if meta.op == "own_keys" {
-        let (mut body, n) = read_json(body, false).await?;
+        let (body, n) = read_json(body, false).await?;
         meta.bytes_in = n;
-        // Use the create's authorization and its exact refusal sentence.
+        // Who may, first, in the create's exact sentence, before the body's shape is judged (`H-62`).
         let mut permission = Map::new();
         permission.insert("own".into(), json!({}));
         rules::take_own(app.client(&ctx.client), &mut permission)?;
-        if body.len() != 1 || !body.get("keys").and_then(Value::as_object).is_some_and(|m| m.values().all(Value::is_string)) {
-            return Err(BrokerError::bad("body must contain only keys as an object of strings"));
+        // The body is the sandbox's own part as its client sends it now (proposal 0016,
+        // `R-112`): every table, the keys fresh. A body that leaves one out (HS-197's `keys`
+        // alone among them) is refused, naming what it lacks.
+        let missing: Vec<&str> = ["upstreams", "capabilities", "keys"].into_iter().filter(|k| !body.contains_key(*k)).collect();
+        if !missing.is_empty() {
+            return Err(BrokerError::bad(format!(
+                "a renewal's body is the sandbox's own part with fresh keys: upstreams, capabilities and keys; it has no {}",
+                missing.join(" and no ")
+            )));
         }
-        let keys = body.remove("keys").expect("keys checked");
+        if !body.get("keys").and_then(Value::as_object).is_some_and(|m| m.values().all(Value::is_string)) {
+            return Err(BrokerError::bad("a renewal's keys must be an object of strings"));
+        }
+        // The create's rules for a part.
+        let mut given = Map::new();
+        given.insert("own".into(), Value::Object(body));
+        let part = rules::take_own(app.client(&ctx.client), &mut given)?.expect("own given");
         let row = app.own(&ctx.client, name)?;
         meta.sandbox = Some(row.name.clone());
         app.touch(row.id);
@@ -1488,7 +1518,7 @@ async fn sandbox_op(
             return Err(not_running());
         }
         let runner = app.runner_of(&row)?;
-        let result = meta.timings.timed("runner", runner.own_keys(row.vm_id.as_deref().unwrap_or(""), &keys)).await;
+        let result = meta.timings.timed("runner", runner.own_keys(row.vm_id.as_deref().unwrap_or(""), &part)).await;
         if let Err(e) = result {
             if matches!(e, RunnerError::TooBig(_)) {
                 return Err(BrokerError::bad("this request is too big for the host's runner once its keys are written out"));
@@ -1512,7 +1542,7 @@ async fn sandbox_op(
                 _ => BrokerError::upstream("the runner did not answer a key renewal"),
             });
         }
-        let names: Vec<_> = keys.as_object().expect("keys checked").keys().cloned().collect();
+        let names = part.key_names();
         audit(ctx, meta, kind::OWN_KEYS, None, json!({"upstreams": names}));
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -4651,6 +4681,7 @@ mod tests {
             audit_asked: false,
             allow: None,
             own: None,
+            describe: None,
         }
     }
 

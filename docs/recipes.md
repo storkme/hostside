@@ -13,7 +13,7 @@ directory reaches the guest as any upload does, and the broker stores the
 digest the client gives and never checks it. A client that does not use
 `hostside` makes the same calls itself and may frame its own digest.
 
-A checkout can also have [project capabilities](capabilities-file.md) in `.hostside/capabilities.toml`; `hostside up` reads that file before building.
+A recipe names the capabilities it needs and holds no definition of one: `grants` (the build's, at the top level, and the sandboxes', in `[sandbox]`) and `[sandbox] wants`, each name supplied at a start by your own capabilities file or the host's menu ([your own capabilities](capabilities-file.md)). No start reads a capabilities file from a checkout.
 
 ## The directory
 
@@ -30,6 +30,18 @@ nine permission bits kept (the upload drops setuid, setgid and sticky),
 owned by the sandbox user, as [cli.md](cli.md)'s `cp` sends a directory.
 The script reads it there. After a successful script it is removed, so none
 of it is on the environment's disk unless the script copied it elsewhere.
+
+The directory you name is opened without following a symbolic link
+anywhere in its path as you wrote it: each component, from `/` for an
+absolute path and from the working directory's real path otherwise, must be
+a real directory (`..` is taken from the real directory, and `.` skipped).
+A component that is a link is refused, naming it and giving its real path:
+a recipe directory is not reached through a symbolic link, since a tracked
+`.hostside/env -> ..` would otherwise make a checkout's top, with its
+untracked and ignored files, the recipe directory. Name the real path
+instead. A `.git` in the directory, a directory or a file, its name in any
+ASCII case, is never read or sent. A directory on the way needs only search
+permission (mode `0711` will do): only the recipe directory itself is listed.
 
 hostside walks the directory without following a symlink inside it, so its
 **entries** are the regular files, directories and symlinks the walk
@@ -48,9 +60,11 @@ character (below 0x20, and 0x7f) is shown as `\n`, `\r`, `\t` or `\xNN`, and a
 backslash is shown doubled, so the text says exactly what the name was. The
 bytes hashed and packed are the name's own.
 
-- `DIR` is not a directory (a symlink to one is followed, as `cp` follows
-  the path it is given), or cannot be opened or listed: the one line, and
-  nothing more is looked at (`rust-web: not a directory`).
+- `DIR` is not a directory, is reached through a symbolic link
+  (`rust-web: rust-web is a symbolic link; a recipe directory is not reached
+  through a symbolic link (its real path is …)`), or cannot be opened or
+  listed: the one line, and nothing more is looked at (`rust-web: not a
+  directory`).
 - `recipe.toml` is not a regular-file entry of it (missing, a symlink, or
   a directory): `rust-web/recipe.toml: not a regular file of the
   directory`; or it is not UTF-8 text: `recipe.toml: not UTF-8 text`.
@@ -111,6 +125,7 @@ setup       = "setup.sh"      # required: run as root in /work
 profile     = "deps-rust"     # the build's network (or profiles = [...]), or allow, or both
 # allow     = ["index.crates.io", "static.crates.io"]  # a trusted client's own hosts
 # grant_set = "read"          # optional: the build's grants; none when absent
+# grants    = ["repo.fetch"]  # or the build's grants by name, from your own file or the host's menu
 vcpus       = 2
 mem         = "1536M"
 disk        = "8G"
@@ -120,9 +135,13 @@ keep_failed = "24h"           # how long a failed build's sandbox is kept
 [sandbox]                     # the defaults of the sandboxes made from it
 profile     = "deps-rust"     # or profiles = ["deps-rust", "github"]
 # allow     = ["api.example.com"]  # a trusted client's own hosts, beside or in place of a profile
-grants      = []              # or grant_set = "..."; absent: your default grant set
+grants      = []              # needed names, or grant_set = "..."; absent: your default grant set
+# wants     = ["tracker.write"]  # granted where someone supplies them, left out where nobody does
 mem         = "1536M"
 keep        = "7d"
+
+[describe]                    # optional: a line for a name the recipe asks for
+# "tracker.write" = "files the issues it finds"
 ```
 
 ### The build's keys
@@ -140,6 +159,8 @@ environment*).
 | `profiles` | array of one to eight strings: your profiles | **one of the three is required** | `profiles`, in the order given |
 | `allow` | array of one or more strings: host names | **one of the three is required** | `allow`, as written (*since HS-158*) |
 | `grant_set` | string: one of your grant sets | no grants | `grant_set`; absent, `"grants": []` |
+| `grants` | array of strings: capability names, `[]` for none | no grants | `grants`, each name looked up at the build's create; with `own` for those of your own file (*since proposal 0016*) |
+| `describe` | table: a capability's name, and one line | none | not sent for the build; the lines of `[sandbox]`'s names go in `sandbox.describe` |
 | `from` | string: one of your environments | a fresh image | `source.environment` |
 | `name` | string: an environment's name | none | not sent: `hostside up` builds under it |
 | `include` | array of one or more strings: path patterns | none | not sent: the files go into the upload, under `deps/` |
@@ -190,7 +211,20 @@ environment*).
   (proposal 0014, `K-134`).
 - **`grant_set`** absent means the build runs with no grants, whatever your
   client's default grant set and whatever the defaults of the environment
-  beneath say.
+  beneath say. **`grants`** names them instead, one by one; the two are one
+  choice. At the build's create each name is looked up in your own
+  capabilities file, then the host's menu, the list is printed, and where
+  it draws on your file it is approved first ([your own
+  capabilities](capabilities-file.md)); a name nobody supplies refuses the
+  build, with nothing made.
+- **`[describe]`** gives a name the recipe asks for (in `grants`,
+  `sandbox.grants` or `sandbox.wants`) one line saying what the environment
+  uses it for: 1 to 120 characters, none a control character, an
+  invisible one (a bidirectional mark or override, a zero-width character,
+  the soft hyphen, the byte-order mark and the others the broker lists in
+  SPEC.md, *Environments*), or U+2028 or U+2029. It is shown
+  when a list is printed and when a name is missing; a key for a name the
+  recipe does not ask for is refused.
 - **`from`** is an environment's name (1 to 40 of `a-z`, `0-9` and `-`,
   starting with a letter or a digit), and not the name being built: an
   environment is not built on itself. *Built on another*, below.
@@ -229,19 +263,34 @@ environment*).
 | `profile` | string: one of your profiles | `profile` |
 | `profiles` | array of one to eight strings: your profiles | `profiles`, in the order given |
 | `allow` | array of one or more strings: host names | `allow` |
-| `grants` | array of strings: your grant names, `[]` for none | `grants` |
+| `grants` | array of strings: capability names, `[]` for none | `grants` |
+| `wants` | array of strings: capability names | `wants` (*since proposal 0016*) |
 | `grant_set` | string: one of your grant sets | `grant_set` |
 | `vcpus` | integer, 1 or more | `vcpus` |
 | `mem` | string: a size | `mem_mib` |
 | `timeout` | string: a duration | `timeout_ms` |
 | `keep` | `false`, `true` or a duration | *`keep`*, below |
 
-- `grants` and `grant_set` together are refused. With neither, the
-  sandboxes made from the environment get your client's `default_grant_set`,
-  and that set is what the broker judges against the build's grants: under
-  `tighten-only`, a build with no grants by a client whose default set is
-  not empty needs `grants = []` here (hostside says so before a guest
-  boots).
+- `grants` are needed: a create from the environment where nobody supplies
+  one is refused by name. `wants` are granted where someone supplies them
+  (your own file or the host's menu) and left out where nobody does, with a
+  line saying so. A name in both is refused, and so is `wants` with
+  `grant_set`. The lines of `[describe]` for these names go up as
+  `sandbox.describe`. A client that may send its own capabilities may name
+  ones the host's menu lacks: the broker judges them at each create from
+  the environment, not at the `PUT` (SPEC.md, *Environments*). These lists
+  are all the environment has: nothing the build's sandbox was granted
+  becomes one of them (proposal 0016, `R-106`). `environment save`, which
+  finishes a build by hand, takes no list at all: its printed line says so
+  when the recipe has one, and an environment finished so has none.
+- `grants` and `grant_set` together are refused. With neither (and no
+  `wants`), the environment has no list, and a sandbox made from it that
+  names none gets your client's `default_grant_set`, as any create does.
+  Under a `widen` rule that create is judged against the menu's grants the
+  build's sandbox held, the limit the environment keeps: under
+  `tighten-only`, from a build with no grants, a create that names none is
+  refused for a default set that is not empty, and one that names its
+  grants (`--grant`, `--no-grants`) is judged by those.
 - No `disk`: a sandbox made from the environment has the environment's disk
   size unless its create asks for more. No `env`: an environment's record is
   kept, and a variable every sandbox needs is written to the disk by the
@@ -297,7 +346,7 @@ wrong>`, and exit 2. Nothing is accepted and ignored:
 
 - a file that is not TOML (the parser's line and message);
 - a key the tables above do not name, at the top or in `[sandbox]`, and a
-  table other than `[sandbox]`: `recipe.toml: sandbox.disk: not a key of a
+  table other than `[sandbox]` and `[describe]`: `recipe.toml: sandbox.disk: not a key of a
   recipe`;
 - a value of another type than its row says: `recipe.toml: mem: a size is a
   string, such as "1536M"`;
@@ -307,7 +356,15 @@ wrong>`, and exit 2. Nothing is accepted and ignored:
   that is refused (*Files of the repository*, below);
 - `setup` off its rule, not a regular-file entry of the walk, or not
   executable by its owner;
-- `grants` and `grant_set` together in `[sandbox]`;
+- `grants` and `grant_set` together, at either level; `wants` with
+  `grant_set`, or a name in both `grants` and `wants`;
+- a name in `grants` or `wants`, or a `[describe]` key, off the
+  capability rule (1 to 64 of `a-z`, `0-9`, `.`, `_` and `-`, the first a
+  letter or a digit): `recipe.toml: grants: NAME is not a capability's
+  name: …`;
+- a `[describe]` key that names none of `grants`, `sandbox.grants` and
+  `sandbox.wants`, or a line that is empty, over 120 characters or has a
+  control, invisible or line-separator character;
 - `profile` and `profiles` together in one table; `profiles` that is not an
   array of strings, is empty, names more than eight or names one twice, in
   the broker's words: `recipe.toml: profiles: names "github"
@@ -398,8 +455,20 @@ and not at any other commit.
 
 **The source directory** is where the patterns start. `hostside environment
 build NAME DIR --source SOURCE` names it. Without `--source` it is the top of
-the git checkout that holds `DIR` (`git -C DIR rev-parse --show-toplevel`),
-and `hostside up` always uses the checkout's top. A recipe with an `include`,
+the git checkout that holds `DIR`, and `hostside up` always uses the
+checkout's top. **The top** is the nearest directory, from `DIR`'s real path
+upward (for `up`, from the current directory's), in which the file system finds
+the name `.git`: a directory or a file (a linked worktree's or a submodule's),
+looked up by name, so a directory that may be passed through but not listed is
+examined too, and one that cannot be examined is refused. As for git, a file
+system that ignores case finds `.GIT` this way, and on one that does not, `.GIT`
+is not a repository and its directory is not a top. Anything inside a checkout can only add a nearer
+one, which makes the top smaller, never larger. Git is asked too, with none of
+the caller's `GIT_*` variables, and its top of the work tree must be that same
+directory; when git says anything else (a `.git` file naming an enclosing
+repository, a `core.worktree`, a bare repository) it is refused (`… is not in a
+git checkout of its own: the nearest directory with a .git is …`): git's answer
+never moves the top. A recipe with an `include`,
 no `--source` and no checkout is refused, naming the flag (`recipe.toml:
 include: env is not in a git checkout; give --source DIR`). `--source` with a
 recipe that has no `include` is refused too, since nothing would be read from
@@ -434,10 +503,12 @@ before it talks to the broker, with the same message and exit status, and is
 refused with `--if-changed` or `--wait`, which it would ignore.
 
 **What is walked.** The source's own path is resolved once, to its real path
-(a checkout is often reached through a link); no link inside it is followed.
+(a checkout is often reached through a link), and opened from `/` one
+component at a time, through no link; no link inside it is followed.
 The source directory is walked only as far as the patterns ask: a pattern with
-no `**` never goes where it cannot match. Never into a directory named `.git`,
-and never through a symlink. When the recipe directory is the source itself,
+no `**` never goes where it cannot match. Never into a `.git` (a directory or a
+file, the name in any ASCII case: `.GIT` is the same directory on a
+case-insensitive file system), and never through a symlink. When the recipe directory is the source itself,
 everything is under it, so every pattern matches no file and is refused. Each pattern must match a
 regular file: one that matches nothing is refused (`recipe.toml: include:
 "vendor/*/Cargo.toml" matches no file in /src`), and so is a match that is a

@@ -144,7 +144,7 @@ async fn the_part_reaches_the_runner_on_every_attempt_and_is_in_no_log_no_file_a
 
     // A create with the part, a resume with it, one without.
     let first = h.create(ME, json!({"own": part, "persistent": true})).await;
-    let renewed = h.call(ME, "PUT", &format!("/v1/sandboxes/{first}/own/keys"), Some(json!({"keys": {"search": "OWN-RENEW-KEY-a1"}}))).await;
+    let renewed = h.call(ME, "PUT", &format!("/v1/sandboxes/{first}/own/keys"), Some({ let mut v = own(); v["keys"] = json!({"search": "OWN-RENEW-KEY-a1"}); v })).await;
     assert_eq!(renewed.status, 204);
     h.stop(ME, &first).await;
     let r = h.call(ME, "POST", &format!("/v1/sandboxes/{first}/resume"), Some(json!({"own": part}))).await;
@@ -260,23 +260,37 @@ async fn a_refused_renewal_leaves_its_keys_in_no_log_no_file_and_no_row() {
     // The needles: a whole short key, and a window of a long one (a leak would hold it too).
     let window = |s: &str| s[..64].to_string();
 
-    h.fake.lock().unwrap().own = Own::Refused { r#where: "key unknown".into(), word: "no_upstream".into() };
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"unknown": unknown}}))).await;
+    // A renewal's body is the part with fresh keys (proposal 0016, `R-112`).
+    let renewal = |keys: Value| {
+        let mut v = own();
+        v["keys"] = keys;
+        v
+    };
+    // A key for no upstream of the part: the broker's own rule for a part refuses it, as at a
+    // create, before anything is sent.
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"unknown": unknown})))).await;
+    assert_eq!((r.status, r.code()), (400, "broker_bad_request".into()));
+    assert!(!text_of(&r).contains(&unknown));
+    nothing_of_the_renewal(&h, &logs, &name, std::slice::from_ref(&unknown));
+
+    // The gateway's `changed`: the definitions are not the ones held.
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "upstream search".into(), word: "changed".into() };
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": unknown})))).await;
     assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()));
-    assert_eq!(r.json()["error"]["word"], "no_upstream");
+    assert_eq!(r.json()["error"]["word"], "changed");
     assert!(!text_of(&r).contains(&unknown));
     nothing_of_the_renewal(&h, &logs, &name, std::slice::from_ref(&unknown));
 
     h.fake.lock().unwrap().own = Own::Refused { r#where: "key search".into(), word: "key".into() };
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": bad_key}}))).await;
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": bad_key})))).await;
     assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()));
     assert_eq!(r.json()["error"]["word"], "key");
     nothing_of_the_renewal(&h, &logs, &name, &[unknown.clone(), window(&bad_key)]);
 
-    // The oversize body: refused by the broker before anything is sent (the runner's 64 KiB).
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": oversize}}))).await;
-    assert_eq!((r.status, r.code()), (400, "broker_bad_request".into()));
-    assert_eq!(r.json()["error"]["message"], "this request is too big for the host's runner once its keys are written out");
+    // The oversize body: refused by the broker before anything is sent (a create's limit for a part).
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": oversize})))).await;
+    assert_eq!((r.status, r.code()), (413, "broker_too_large".into()));
+    assert_eq!(r.json()["error"]["message"], hostsided::rules::OWN_TOO_BIG);
     nothing_of_the_renewal(&h, &logs, &name, &[unknown.clone(), window(&bad_key), window(&oversize)]);
 
     // A runner that answers 5xx with the key in its message: the broker's answer and log say
@@ -284,7 +298,7 @@ async fn a_refused_renewal_leaves_its_keys_in_no_log_no_file_and_no_row() {
     // client sent).
     h.fake.lock().unwrap().own = Own::Take;
     h.fake.lock().unwrap().fail_next = Some((500, json!({"error": {"code": "internal", "message": five02}})));
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": five02}}))).await;
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": five02})))).await;
     assert_eq!((r.status, r.code()), (502, "broker_upstream".into()));
     assert_eq!(h.status_of(&name), "running");
     nothing_of_the_renewal(&h, &logs, &name, &[unknown, window(&bad_key), window(&oversize), five02]);

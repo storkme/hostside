@@ -106,6 +106,11 @@ fn dash(x: Option<String>) -> String {
 /// A record's profiles as one word: `profiles` joined by `+` when it has them (two or more, the
 /// key rule), else `profile`; empty when it has neither.
 fn profile_text(v: &Value) -> String {
+    hostside_client::display::escape_display(&profile_raw(v))
+}
+
+/// [`profile_text`] before it is escaped.
+fn profile_raw(v: &Value) -> String {
     match v.get("profiles").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+"),
         _ => s(v, "profile").into(),
@@ -116,12 +121,13 @@ fn profile_text(v: &Value) -> String {
 /// (`allow`), each after a `+`: `github+api.example.com`. A profile's name has no dot and a host
 /// name has one, so the two read apart (docs/cli.md).
 fn network_text(v: &Value) -> String {
-    let mut out = profile_text(v);
+    let mut out = profile_raw(v);
     for n in v.get("allow").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         out.push('+');
         out.push_str(n);
     }
-    out
+    // Names from the broker's answer reach the terminal escaped.
+    hostside_client::display::escape_display(&out)
 }
 
 fn mib(n: Option<u64>) -> Option<String> {
@@ -137,12 +143,13 @@ fn granted(b: &Value) -> Option<String> {
     }
     let own: Vec<&str> = b.get("own").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let each = |n: &str| format!("{n} ({})", if own.contains(&n) { "client" } else { "host" });
-    Some(a.iter().filter_map(Value::as_str).map(each).collect::<Vec<_>>().join(", "))
+    Some(hostside_client::display::escape_display(&a.iter().filter_map(Value::as_str).map(each).collect::<Vec<_>>().join(", ")))
 }
 
 fn names(v: Option<&Value>) -> Option<String> {
     let a = v?.as_array()?;
-    Some(if a.is_empty() { "(none)".into() } else { a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ") })
+    // Names from the broker's answer reach the terminal escaped.
+    Some(if a.is_empty() { "(none)".into() } else { hostside_client::display::escape_display(&a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")) })
 }
 
 /// When this sandbox next goes away by itself, as `in 4m30s`, or `-` for never: the session's
@@ -241,11 +248,19 @@ pub fn environment(e: &Value) -> String {
         if dv("allow").is_some_and(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
             add("default allow", names(dv("allow")).unwrap_or_default());
         }
+        let esc = hostside_client::display::escape_display;
         if let Some(g) = names(dv("grants")) {
             add("default grants", g);
         }
         if let Some(g) = dv("grant_set").and_then(Value::as_str) {
-            add("default grant set", g.into());
+            add("default grant set", esc(g));
+        }
+        if let Some(w) = names(dv("wants")) {
+            add("default wants", w);
+        }
+        // A line for each name that has one (proposal 0016, `R-106`).
+        for (n, l) in dv("describe").and_then(Value::as_object).into_iter().flatten() {
+            add(&format!("describe {}", esc(n)), esc(l.as_str().unwrap_or_default()));
         }
         if let Some(n) = dv("vcpus").and_then(Value::as_u64) {
             add("default vcpus", n.to_string());
@@ -563,9 +578,9 @@ pub fn status(v: &Value) -> String {
     // A trusted client's broker (SPEC.md, *Trusted clients*) says `trusted: true`, and leaves
     // `profile_rule` out unless the client's config writes `widen`: no rule judges it.
     let trusted = v.get("trusted").and_then(Value::as_bool) == Some(true);
-    if trusted {
-        add("trusted", "yes".into());
-    }
+    // The line is there either way (HS-199): `no` for a client whose answer has no `trusted`
+    // (a broker before trusted clients had none, so it is true there too).
+    add("trusted", if trusted { "yes" } else { "no" }.into());
     if !trusted || v.get("profile_rule").is_some() {
         add("profile rule", s(v, "profile_rule").into());
     }
@@ -861,8 +876,8 @@ mod tests {
         let e = json!({"name": "rust-web", "build": 7, "built_ms": now - 3 * 3_600_000, "made_from": "sw-chatbot-a-12",
             "from": {"name": "rust-base", "build": 4}, "base": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "recipe": null, "disk_mib": 8192, "disk_used_bytes": 3_649_999_872u64, "stale": false,
-            "sandbox": {"profile": "deps-rust", "grants": [], "vcpus": 2, "mem_mib": 1536, "persistent": true,
-                        "snapshot_expiry_ms": 604_800_000, "timeout_ms": 1_800_000}});
+            "sandbox": {"profile": "deps-rust", "grants": [], "wants": ["tracker.write"], "describe": {"tracker.write": "files the issues it finds"},
+                        "vcpus": 2, "mem_mib": 1536, "persistent": true, "snapshot_expiry_ms": 604_800_000, "timeout_ms": 1_800_000}});
         let bare = json!({"name": "b", "build": 1, "built_ms": now, "made_from": "sw-a-1", "base": null, "recipe": null,
             "disk_mib": 1024, "disk_used_bytes": 0, "stale": null, "sandbox": {}});
         let t = environments(&json!({"environments": [e.clone(), bare.clone()]}));
@@ -885,6 +900,8 @@ mod tests {
             "stale            no\n",
             "default profile  deps-rust\n",
             "default grants   (none)\n",
+            "default wants    tracker.write\n",
+            "describe tracker.write  files the issues it finds\n",
             "default vcpus    2\n",
             "default memory   1.5 GiB\n",
             "default kept     yes\n",
@@ -944,9 +961,9 @@ mod tests {
             "caps": {"persistent_allowed": false, "max_persistent": null, "protected_max": null, "environments_max": null}}));
         assert!(has(&r, "kept sandboxes no") && has(&r, "environments 2 (none allowed)"), "{r:#?}");
         assert!(!r.iter().any(|l| l.starts_with("protected")), "{r:#?}");
-        // A client without the key: no `trusted` row, `-` where a cap is missing, as before.
+        // A client without the key: `trusted no` (HS-199), `-` where a cap is missing, as before.
         let r = rows(json!({"client": "c", "profile_rule": "tighten-only", "usage": us, "caps": {"persistent_allowed": true}}));
-        assert!(!r.iter().any(|l| l.starts_with("trusted")), "{r:#?}");
+        assert!(has(&r, "trusted no"), "{r:#?}");
         for want in ["profile rule tighten-only", "vcpus a sandbox -", "session at most -", "extend at most -", "environments 2 (none allowed)"] {
             assert!(has(&r, want), "{want}: {r:#?}");
         }

@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>A project's own capabilities · hostside</title>
-<meta name="description" content="A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put .hostside/capabilities.toml at the checkout root,">
+<title>Your own capabilities · hostside</title>
+<meta name="description" content="You can give a sandbox narrow routes to your own services without putting keys in the sandbox. Define them in your own capabilities file:">
 <link rel="canonical" href="https://hostside.dev/docs/capabilities-file.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
-<meta property="og:title" content="A project&#x27;s own capabilities · hostside">
-<meta property="og:description" content="A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put .hostside/capabilities.toml at the checkout root,">
+<meta property="og:title" content="Your own capabilities · hostside">
+<meta property="og:description" content="You can give a sandbox narrow routes to your own services without putting keys in the sandbox. Define them in your own capabilities file:">
 <meta property="og:url" content="https://hostside.dev/docs/capabilities-file.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
@@ -76,7 +76,7 @@
 <li><a href="./spec.html">API specification</a></li>
 <li><a href="./cli.html">Command-line client</a></li>
 <li><a href="./recipes.html">Recipes</a></li>
-<li><a href="./capabilities-file.html" aria-current="page">A project's own capabilities</a></li>
+<li><a href="./capabilities-file.html" aria-current="page">Your own capabilities</a></li>
 <li><a href="./cap.html">The capability gateway</a></li>
 <li><a href="./changes.html">Changes</a></li>
 </ul>
@@ -92,9 +92,9 @@
   <main class="content" id="content">
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
-<h1 id="project-capabilities">Project capabilities</h1>
-<p>A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put <code>.hostside/capabilities.toml</code> at the checkout root, alongside <code>.hostside/env/</code>. <code>hostside up</code> reads it before building; <code>hostside new --own FILE</code> and <code>hostside resume BOX --own FILE</code> read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.</p>
-<p>The <code>[upstreams.NAME]</code> and <code>[capabilities.NAME]</code> tables use the HTTP, GitHub App and Unix upstream, HTTP route, HTTP API, git and backend capability keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. A capability's name is any name by the capability rule (<code>a-z</code>, <code>0-9</code>, <code>.</code>, <code>_</code> and <code>-</code>, up to 64 bytes, the first a letter or a digit); no prefix is needed, and <code>own.</code> is a part of a name like any other. It may be the name of a capability on the host's menu: in that sandbox the name is then yours, and the menu's capability of that name is not granted with it, nor may a <code>narrow</code>, a <code>limits</code> or a grant set name it. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs, git and socket tools are supported; <code>per_day</code> is not. A <code>ceiling</code> in a definition asks for a limit at or under the host's <code>[own] ceiling</code>; an over-limit request is refused. A key left out takes the host's limit. HTTP upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities. <code>hostside</code> grants every capability of the file it sends, but those <code>--hold NAME</code> names, which the sandbox holds and cannot call until <code>hostside grants BOX --add NAME</code> grants them (<a href="cli.html">the command line</a>).</p>
+<h1 id="your-own-capabilities">Your own capabilities</h1>
+<p>You can give a sandbox narrow routes to your own services without putting keys in the sandbox. Define them in your own capabilities file: <code>$XDG_CONFIG_HOME/hostside/capabilities.toml</code>, or <code>~/.config/hostside/capabilities.toml</code> when <code>XDG_CONFIG_HOME</code> is unset. It must be a regular file owned by you and not writable by group or others, as <code>helpers.toml</code> must. <code>hostside capabilities</code> prints what it has. No start reads a capabilities file from a checkout, and no flag names one: a project names the capabilities it needs (a recipe's <code>grants</code> and <code>wants</code>, see <a href="recipes.html">recipes</a>), and <code>hostside</code> looks each name up, first in your file, then in the host's menu (the grants your client has). The first that has the name supplies it, and the list a start prints says which, for every name. A definition someone else wrote enters your file only by <code>hostside capabilities import FILE</code> (below).</p>
+<p>The <code>[upstreams.NAME]</code> and <code>[capabilities.NAME]</code> tables use the HTTP, GitHub App and Unix upstream, HTTP route, HTTP API, git and backend capability keys in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. A capability's name is any name by the capability rule (<code>a-z</code>, <code>0-9</code>, <code>.</code>, <code>_</code> and <code>-</code>, up to 64 bytes, the first a letter or a digit), and an upstream's the same without <code>.</code>; a file with a name off its rule is refused when it is read, naming the table. No prefix is needed, and <code>own.</code> is a part of a name like any other. It may be the name of a capability on the host's menu: your file is looked in first, so in that sandbox the name is then yours, and the menu's capability of that name is not granted with it, nor may a <code>narrow</code>, a <code>limits</code> or a grant set name it. Each capability names an upstream in the file, and every upstream must be used. The file may define any number; one start sends only the capabilities its names ask for, with their upstreams, and at most eight of each: a start that would need more is refused with the count. Only what is asked for is read: a capability no name asks for is not sent, and its key source is not run. HTTP routes, APIs, git and socket tools are supported; <code>per_day</code> is not. HTTP upstreams must use HTTPS to public names unless the operator set <code>[own] allow_private</code>. A <code>ceiling</code> in a definition asks for a limit at or under the host's <code>[own] ceiling</code>; an over-limit request is refused. A key left out takes the host's limit. Only a trusted client with neither <code>profiles</code> nor <code>widen</code> configured can send these capabilities.</p>
 <p>An upstream may omit <code>auth</code>, or specify <code>kind = "bearer"</code> or <code>kind = "header"</code> (the latter also needs <code>header</code>) and exactly one key source:</p>
 <ul>
 <li><p><code>env = "VARIABLE"</code> reads a nonempty environment variable.</p></li>
@@ -103,9 +103,9 @@
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[helpers.token]</span>
 <span class="hl-key">command</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/usr/local/bin/my-token-helper"</span><span class="hl-punct">,</span> <span class="hl-string">"search"</span><span class="hl-punct">]</span>
 </code></pre>
-<p>The project can only name a helper you defined; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. Run <code>hostside renew BOX --own FILE</code> to resolve the sources again and send fresh keys to a running sandbox. Hostside does not refresh them automatically.</p></li>
+<p>A file you import can only name a helper; it cannot supply its command. The helper's stdout supplies the key, and its own stderr is the helper's business. The config must be owned by you and not writable by group or others. Run <code>hostside renew BOX</code> to send fresh keys to a running sandbox. Hostside does not refresh them automatically.</p></li>
 </ul>
-<p>Renewal replaces all of the sandbox's keys, so the file must provide every key its running upstreams need. Its definitions are not sent: the keys go to the hosts the sandbox was started with, even if the file now names different hosts. Check the sending table and the running sandbox's original definitions before renewing. The usual digest approval, <code>--trust DIGEST</code> and <code>--allow-open-key-file</code> apply. A stopped sandbox gets its own capabilities and keys from the next resume's <code>--own</code> instead.</p>
+<p><code>hostside renew BOX</code> looks up the names the running sandbox holds from you in your file, runs their key sources again, and sends them with the definitions as your file has them now; it asks nothing. Your file must still define every one of them: a name it no longer has is refused by name before any key source runs (<code>NAME: BOX holds it from you, and your capabilities file (…) no longer has it</code>). The host takes the keys only if the definitions it is sent are the ones the sandbox holds, so a key never goes to a host the sandbox was not started with. If one has changed (a host, a path, a method, an upstream added or taken away), nothing is renewed and the sandbox keeps the keys it had: <code>upstream NAME in your capabilities file is not the one BOX holds, so its keys were not renewed</code>, and the way on is <code>hostside stop BOX</code>, then <code>hostside resume BOX</code>. A client the host does not let send capabilities of its own renews nothing, and is refused before your file is read. <code>--allow-open-key-file</code> applies. A stopped sandbox gets its capabilities and keys again at its next resume.</p>
 <p>HTTP keys must be 1–4096 UTF-8 bytes without control bytes; one trailing newline from a file or helper is removed. Keys travel through the broker and runner to the gateway and are held in memory by the host's programs while the sandbox runs. They are not wiped when it ends: they go when the process's memory is reused. They are never written to disk or a log.</p>
 <h2 id="a-tool-of-your-own-on-this-host">A tool of your own on this host</h2>
 <p>The operator must enable <code>[own] sockets</code> and make your client directory,
@@ -150,22 +150,25 @@ including its request and response rules.</p>
 <p><code>private_key</code> is required and has exactly one of <code>env</code>, <code>file</code>, or <code>helper</code>, with the same source and file permission rules above. It is not part of the upstream definition sent to the host. The PEM must be 1–8192 UTF-8 bytes, with no control bytes except line feeds and carriage returns, and a line beginning <code>-----BEGIN </code>. It is sent as read, including trailing newlines. The gateway parses one RSA PEM block and tolerates surrounding whitespace and CRLF.</p>
 <p>Omitting <code>repos</code> permits every repository of every owner in <code>installations</code>; the approval and sending tables show those owners as <code>all repos of …</code>. An empty <code>repos</code> list is shown as <code>(empty: the host refuses it)</code>; omit the key to grant all installed owners. Anything outside printable ASCII is shown escaped, so two different values never look alike. The tables also show fetch or push, push branch prefix and enabled tag, delete and update permissions, and the key source, App ID and installed owners. The host column shows <code>api_base</code> (default <code>https://api.github.com</code>) because the key signs a token request sent there; it also shows <code>git_base</code> when supplied. Inspect both before approving. A push requires a nonempty branch prefix; tags, deletes and updates default to false.</p>
 <p>The App key can do everything its installation permits; the sandbox gets only what its capabilities allow. The host's programs hold the key in memory while the sandbox runs and write it nowhere. The gateway mints short-lived tokens that never enter the guest. Name a pair <code>&lt;stem&gt;.fetch</code> and <code>&lt;stem&gt;.push</code>, then clone with <code>git clone cap::&lt;stem&gt;/&lt;owner&gt;/&lt;repo&gt;</code> (any stem but <code>github</code>, whose form is the host's <code>git.fetch</code> and <code>git.push</code>). A fetch capability alone is fine; a push without its matching capability is <code>not_granted</code>. See the <a href="cap.html#git">git capability guide</a>.</p>
-<h2 id="approval-and-refusals">Approval and refusals</h2>
-<p>A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. In the table a path ending <code>*</code> means every path under that prefix by whole segments (<code>/v1*</code> is <code>/v1</code> and <code>/v1/…</code>, not <code>/v10</code>); <code>(any path)</code> means the whole API. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only <code>yes</code> approves. With no terminal it sends nothing and prints <code>--trust DIGEST</code> for scripts. <code>--trust</code> must match the current bytes. Approvals are remembered in <code>$XDG_STATE_HOME/hostside/trusted-capabilities</code>, or <code>~/.local/state/hostside/trusted-capabilities</code>; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.</p>
-<p>A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset <code>HOME</code>, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from <code>--trust</code>, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. These failures stop <code>up</code> before its build or create.</p>
+<h2 id="the-list-and-its-approval">The list, and its approval</h2>
+<p>Each start that asks for names prints them on stderr (a resume of a stopped sandbox that holds nothing of yours, with neither <code>--grant</code> nor <code>--hold</code>, reads no file and prints its list, every name the host's): each name, what gets it (the build or the sandbox), why (<code>needed</code>, <code>wanted</code>, <code>held</code>, or your own <code>--grant</code> or <code>--hold</code>), the recipe's line of description, and who supplies it (<code>yours</code>, <code>the host</code>, or <code>nobody supplies it</code>). Then, for the names from your file, their methods, paths, hosts and key sources, a helper's command too, and under each row every field its definition writes, its upstream's included (those the row shows too, since the row is a summary), one per line in a fixed order: <code>field: value</code>, a table's fields as <code>a.b</code> (<code>ceiling.concurrent: 2</code>, <code>upstream.auth.header: X-Key</code>), a list as <code>[a, b]</code>, and a value that could be read as another (a number written as a string, a string with a comma) as JSON. A field the definition does not write is not listed, and a key never is. What an approval covers is what was printed. In that table a path ending <code>*</code> means every path under that prefix by whole segments (<code>/v1*</code> is <code>/v1</code> and <code>/v1/…</code>, not <code>/v10</code>); <code>(any path)</code> means the whole API.</p>
+<p>Where a project's list (a recipe's, an environment's, or a stopped sandbox's names) draws on your file, the start asks once: it prints a digest and <code>Send them? Only "yes" approves this list as it is now:</code>. The digest covers what is printed and what would be sent, target by target: each name with its description and its supplier, and for each of yours its definition as it would be sent and its key source (a helper's name and its command; never a key). Any change to any of those asks again: a name added to a recipe, a name moved from the sandbox's list to the build's, a host or a path changed in your file, a helper's command changed. A list the host's menu supplies whole asks nothing. What you name yourself with <code>--grant</code> or <code>--hold</code> is printed and not asked about, and is not in the digest. With no terminal nothing is sent and the start prints <code>approve this list with --trust DIGEST</code>, for a script; <code>--trust</code> must be the list's digest now, and <code>--trust</code> where nothing is asked is a usage error (exit 2). The digest also takes in whose list it is: for <code>hostside up</code> and <code>hostside environment build</code>, the checkout's top directory (its full path, links resolved); for a start from an environment, the environment's name; for a resume, the sandbox's name. It takes in the host too: the broker socket as <code>hostside</code> resolved it (<code>--sock</code>, <code>HOSTSIDE_SOCK</code> or the default, links resolved, so the default socket and a <code>--sock</code> naming it are one host). So the same lists in another checkout, in a checkout that moved, in another environment, or on another host ask again, and an approval given on one host never sends your keys to another. One yes approves one project: <code>hostside up</code>'s yes covers the sandbox that run makes, and is remembered for the checkout alone (if what that sandbox would be sent changed during the build, your file or the environment's stored list, nothing is sent: <code>the sandbox's list changed during the build (...); nothing was sent; run hostside up again</code>); a later <code>hostside new --environment NAME</code> asks for the environment's own approval, with its own digest. <code>hostside environment build --if-changed --trust DIGEST</code> on a recipe that has not changed still judges <code>--trust</code> against the list. Approvals are remembered in <code>$XDG_STATE_HOME/hostside/trusted-capabilities</code>, or <code>~/.local/state/hostside/trusted-capabilities</code>, with a label (whose list it is) and the date. The directory must be owned by you and not writable by group or others, and so must the file. Nothing of yours is sent, and no key source is run, before the approval.</p>
+<p>A malformed TOML file, unknown top-level table, missing or unused upstream, invalid auth source or relative file path in your file is refused: fix the named part. An unset or empty variable, unset <code>HOME</code>, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: a broken entry in your file is an error, and is not a reason to use the host's capability of that name. If approval is declined or unavailable, inspect the list and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in <a href="cap.html#a-trusted-clients-own-capabilities">the gateway reference</a>. The approval of <code>up</code> covers the build's names and the sandbox's together, before the build; a failure to read a key stops it before the create that would send that key.</p>
 <p>The following refusals have these remedies:</p>
 <ul>
-<li><code>--own FILE</code> where <code>FILE</code> is missing or unreadable: provide a readable capabilities file.</li>
-<li><code>--trust</code> or <code>--allow-open-key-file</code> without <code>--own</code> (on <code>new</code> or <code>resume</code>): this is a usage error; supply <code>--own FILE</code> or remove the option.</li>
-<li><code>up</code> with either option and no <code>.hostside/capabilities.toml</code>: <code>hostside: no .hostside/capabilities.toml to apply these options to</code>, exit 2; add that file or remove the option.</li>
+<li>A needed name that neither your file nor the host's menu has: <code>… needs NAME (its line) for the sandbox, and nobody supplies it</code>; define it in your file, or ask the operator for the grant.</li>
+<li><code>--hold NAME</code> for a name your file does not define: only a capability of yours is held.</li>
+<li>A name your file supplies, on a client the host does not let send capabilities of its own (<code>NAME: your capabilities file (…) supplies it, and this client may not send capabilities of its own</code>, and, where the host's menu has a capability of that name too, <code>take it out of your file to be granted the host's</code>): refused before any key source runs. Ask the operator, or take the name out of your file.</li>
 <li>An upstream with no capability uses: add a capability using it or remove the upstream.</li>
-<li>A trust directory or helpers file with loose permissions: fix its ownership and permissions so it is owned by you and not writable by group or others.</li>
+<li>A trust directory, helpers file or capabilities file with loose permissions: fix its ownership and permissions so it is owned by you and not writable by group or others.</li>
 <li>The trust file itself is a symlink (<code>cannot open …/trusted-capabilities</code>): hostside does not follow a link there. Remove the link and let hostside create the file.</li>
-<li>A path with a newline is stored escaped in the trust file; no action is needed.</li>
 </ul>
+<h2 id="import-and-review">Import and review</h2>
+<p><code>hostside capabilities import FILE</code> reads FILE by the grammar of your file (with no limit on how many it defines), prints each capability with its methods, paths, host and key source and, under it, every field its definition writes (as a start's list does), and asks <code>Add them? Only "yes" adds them as they are now:</code>; <code>--trust DIGEST</code>, the SHA-256 digest of FILE's bytes, approves it for a script. FILE's tables are added, as they are, at the end of your file, which is replaced in one step after the whole is parsed and checked; it is made (mode 0600, in a 0700 directory) if you have none. A capability or an upstream whose name your file has already is refused, and nothing is added: edit your file, it is yours. A key source in FILE is a name only (a helper you must define, a variable, a path); the import defines nothing.</p>
+<p><code>hostside capabilities review FILE</code> prints the same table and changes nothing: for each capability it says whether your file has none of that name, has the same one (the same upstream, capability and key source), or a different one, and then shows both rows and, under <code>fields, yours -&gt; FILE:</code>, each field that differs, the key source among them, as <code>field: YOURS -&gt; THEIRS</code> (<code>(not written)</code> for a field one of them does not write). An import is a copy: when a team changes the file it ships, you have the old definitions until you remove yours and import again. Review shows the difference.</p>
 <p>A helper has 30 seconds; if its own process has not exited by then, hostside ends it and every process in its group, and the command fails. A helper that exits and leaves a process running has left it running: hostside takes everything in the helper's output pipe at the moment it sees the helper exit, and does not follow what the helper started. (So a process the helper left running should not write to the output it inherited: bytes it writes in that instant would be taken as part of the key.) A helper's output over 8 KiB is refused.</p>
 <h2 id="example">Example</h2>
-<pre tabindex="0"><code class="language-toml"><span class="hl-comment"># .hostside/capabilities.toml</span>
+<pre tabindex="0"><code class="language-toml"><span class="hl-comment"># ~/.config/hostside/capabilities.toml</span>
 <span class="hl-section">[upstreams.search]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http"</span>
 <span class="hl-key">base</span> <span class="hl-punct">=</span> <span class="hl-string">"https://search.example.com"</span>
@@ -184,35 +187,51 @@ including its request and response rules.</p>
 <span class="hl-key">allow_query_keys</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"q"</span><span class="hl-punct">]</span>
 <span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span> <span class="hl-punct">}</span>
 
-<span class="hl-section">[capabilities."tracker.list"]</span>
-<span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_route"</span>
-<span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"tracker"</span>
-<span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
-<span class="hl-key">path_template</span> <span class="hl-punct">=</span> <span class="hl-string">"/v1/issues"</span>
-<span class="hl-key">ceiling</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">per_minute</span> <span class="hl-punct">=</span> <span class="hl-number">20</span><span class="hl-punct">,</span> <span class="hl-key">concurrent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span> <span class="hl-punct">}</span>
-
 <span class="hl-section">[capabilities."tracker.api"]</span>
 <span class="hl-key">kind</span> <span class="hl-punct">=</span> <span class="hl-string">"http_api"</span>
 <span class="hl-key">upstream</span> <span class="hl-punct">=</span> <span class="hl-string">"tracker"</span>
 <span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
 <span class="hl-key">allow_prefixes</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/v1/issues"</span><span class="hl-punct">]</span>
 </code></pre>
-<p>On first use, <code>hostside up</code> prints the following to stderr (paths and digest depend on the file):</p>
-<pre tabindex="0"><code class="language-text">hostside: /project/.hostside/capabilities.toml asks for capabilities of this project's own:
+<p>A recipe that asks for them by name:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-comment"># .hostside/env/recipe.toml</span>
+<span class="hl-key">setup</span> <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deps-npm"</span>
 
+<span class="hl-section">[sandbox]</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deps-npm"</span>
+<span class="hl-key">grants</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"search.query"</span><span class="hl-punct">]</span>
+<span class="hl-key">wants</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"tracker.api"</span><span class="hl-punct">]</span>
+
+<span class="hl-section">[describe]</span>
+<span class="hl-key">"search.query"</span> <span class="hl-punct">=</span> <span class="hl-string">"looks up the docs"</span>
+</code></pre>
+<p>On first use, <code>hostside up</code> prints the following to stderr (paths and digest depend on your file):</p>
+<pre tabindex="0"><code class="language-text">hostside: the recipe's names, and who supplies each:
+  search.query  the sandbox  needed  looks up the docs  yours
+  tracker.api   the sandbox  wanted                     yours
+from your capabilities file (/home/you/.config/hostside/capabilities.toml):
   search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+      allow_query_keys: [q]
+      ceiling.concurrent: 2
+      ceiling.per_minute: 20
+      kind: http_route
+      methods: [GET]
+      path_template: /v1/search
+      upstream: search
+      upstream.auth.kind: bearer
+      upstream.base: https://search.example.com
+      upstream.kind: http
   tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
-  tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
-
-A sandbox made here can call those hosts through these routes, with the keys named. The keys are read
-from your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.
-file: /project/.hostside/capabilities.toml
+      allow_prefixes: [/v1/issues]
+      kind: http_api
+      methods: [GET]
+      upstream: tracker
+      upstream.auth.kind: bearer
+      upstream.base: https://tracker.example.com
+      upstream.kind: http
 digest: sha256:&lt;digest&gt;
-Send them? Only "yes" approves this file as it is now: yes
-hostside: sending this project's own capabilities:
-  search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
-  tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
-  tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
+Send them? Only "yes" approves this list as it is now: yes
 </code></pre>
 <p>The build and create follow. Inside the sandbox, call the route and inspect available grants:</p>
 <pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/call/search.query?q=example'</span>
@@ -252,7 +271,8 @@ public name unless the operator set <code>[own] allow_private</code>.</p>
 <ul>
 <li class="toc-2"><a href="#a-tool-of-your-own-on-this-host">A tool of your own on this host</a></li>
 <li class="toc-2"><a href="#github-apps">GitHub Apps</a></li>
-<li class="toc-2"><a href="#approval-and-refusals">Approval and refusals</a></li>
+<li class="toc-2"><a href="#the-list-and-its-approval">The list, and its approval</a></li>
+<li class="toc-2"><a href="#import-and-review">Import and review</a></li>
 <li class="toc-2"><a href="#example">Example</a></li>
 <li class="toc-2"><a href="#mcp-servers">MCP servers</a></li>
 </ul>

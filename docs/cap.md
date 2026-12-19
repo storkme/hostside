@@ -502,7 +502,7 @@ runner's client is [runner.md](runner.md), *The capability front*.
 | line | answer | |
 |---|---|---|
 | `{"op":"claim","instance":n,"slots":[[slot,generation],…]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | what the runner holds, each slot with the generation it last set it with, and which runner process it is: `instance` is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's `instance`, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number **and** generation **and** `instance`, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not `[slot, generation]` pairs, names a slot twice, or comes without `instance` or with one that is not an unsigned integer, is refused whole (`claim: slots: not [slot, generation] pairs`, `claim: a slot twice`, `claim: instance: not an unsigned integer`) and changes nothing. So is a claim under an `instance` other than the one the connection holding the registration claimed with, while that connection has not ended (`claim: another runner holds the registration`: *One runner at a time*, below). The runner's `set` for each claimed slot follows (*A reconnect*, below) |
-| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}},"own_grants":[…],"own":{…}\|null}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). `grants` is the menu's alone; `own_grants` (required, `[]` when none) names the part's capabilities the slot is granted, each of them in that line's part (HS-206; *One name, one capability*, below). A line without `own_grants`, or without `own`, is refused. The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands both to the client (SPEC.md, *Capabilities*); the gateway's log records the word and, for an over-limit refusal, the key and the two numbers |
+| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}},"own_grants":[…],"own":{…}\|null[,"renew":true]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). `grants` is the menu's alone; `own_grants` (required, `[]` when none) names the part's capabilities the slot is granted, each of them in that line's part (HS-206; *One name, one capability*, below). A line without `own_grants`, or without `own`, is refused. The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands both to the client (SPEC.md, *Capabilities*); the gateway's log records the word and, for an over-limit refusal, the key and the two numbers |
 | `{"op":"clear","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's end; `caps` is its counters (*Counters*) |
 | `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
 
@@ -725,8 +725,9 @@ never echoed as it came: where the name is off the rule, the literal
 | `no_key` | an authenticated HTTP upstream or GitHub App without a key in `keys` |
 | `key` | an HTTP key outside 1 to 4096 bytes or not a header value; an App key outside 1 to 8192 bytes or not a supported PEM key; or a key for an HTTP upstream without `auth` |
 | `no_upstream` | a key for an upstream the part does not name |
+| `changed` | a renewal (`"renew": true`, below) whose `upstreams` or `capabilities` are not the ones the slot holds, exactly: `<where>` names the first upstream that differs, is gone or is new, by name, else the first such capability; `part` where the slot holds no part |
 
-Those eighteen are every word a refusal of a part ends with (`own::WORDS`;
+Those nineteen are every word a refusal of a part ends with (`own::WORDS`;
 a test holds the list to the gateway's). The gateway's log keeps the word in the `set refused` line; for an over-limit refusal it also logs the key, the requested number and the host number (*Logs*).
 
 **What a `set` does to the part.** Judged before anything is touched:
@@ -742,6 +743,18 @@ a test holds the list to the gateway's). The gateway's log keeps the word in the
 - **Definitions differ**: the old set is ended (every call in flight under it is
   cut, `revoked`) and the new one held. A `set` after a reconnect, or a
   change of grants, that sends the same part again disturbs nothing.
+- **A renewal** (proposal 0016, `R-112`): a `set` with `"renew": true`
+  beside its part. The part is judged as any is; then, if its `upstreams`
+  and `capabilities` are not exactly the ones the slot holds, it is refused
+  `changed` and the slot keeps what it held, its keys included. With the
+  same definitions it is the keys-only swap above. The runner sends
+  `renew` for `PUT /v1/vms/{id}/own/keys` alone, with the slot's
+  `own_grants` as they are, so a key renewal never sends a key to a host
+  the sandbox's definitions do not name. The runner refuses `changed`
+  itself first, sending nothing (*runner.md*), so the part it holds after
+  a renewal whose answer was lost has the definitions it had; a later line
+  (a reconnect's, a change's) states that part without `renew`. A renewal
+  whose `own` is `null` is `own: part: not_a_part`.
 - **`own: null`**: removed, and its calls end.
 - **The slot's `clear`, its connection's end, a `claim` that does not name
   the slot**: removed, and its calls end. A `claim` that names the slot
@@ -2252,7 +2265,7 @@ and errors by closed word. No capability's name, no path, nothing a
 caller sent, and of an upstream that failed only why, in a closed word:
 not its name, its address or its answer (`G-9`). A refused `own` part
 makes the same `set refused` line as a refused grant, with its word alone
-(one of the eighteen, *A trusted client's own capabilities*): never a
+(one of the nineteen, *A trusted client's own capabilities*): never a
 base, a host, a header's name, a path or a key. A request made again
 for a token minted a moment ago is a line at `INFO`, told when the wait
 is over and the request goes out (a call that ended during its wait says
@@ -3187,7 +3200,7 @@ Of the kinds that carry a credential:
 - **Bodies held whole share one 64 MiB**, all callers together, and one
   caller holds a quarter at most. A caller can keep its quarter for as
   long as its bodies take to arrive (the capability's `max_secs`, 600 s
-  when left out, 3600 s for a client's own capability, at most). Four callers doing
+  when left out, the host's limit for a client's own capability, 3600 s by default, at most). Four callers doing
   that together leave no room, and others are then refused
   (`concurrency`) until one frees.
 - **An `http_route`'s body is not read unless its entry sets body

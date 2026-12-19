@@ -94,6 +94,7 @@ pub mod grant_word {
 pub mod own_word {
     pub const ADDRESS: &str = "address";
     pub const BAD_DEFINITION: &str = "bad_definition";
+    pub const CHANGED: &str = "changed";
     pub const KEY: &str = "key";
     pub const KIND: &str = "kind";
     pub const NO_KEY: &str = "no_key";
@@ -116,6 +117,7 @@ pub mod own_word {
     pub const ALL: &[&str] = &[
         ADDRESS,
         BAD_DEFINITION,
+        CHANGED,
         KEY,
         KIND,
         NO_KEY,
@@ -587,11 +589,11 @@ mod tests {
 
     #[test]
     fn every_own_word_is_closed() {
-        // The gateway's eighteen (`own::WORDS`, crates/cap-gateway/src/own.rs): `rules`' tests read it.
-        for w in ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "socket", "too_many", "untrusted", "upstream"] {
+        // The gateway's nineteen (`own::WORDS`, crates/cap-gateway/src/own.rs): `rules`' tests read it.
+        for w in ["address", "bad_definition", "changed", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "over_per_minute", "over_concurrent", "over_body_max_bytes", "over_response_max_bytes", "over_max_secs", "socket", "too_many", "untrusted", "upstream"] {
             assert_eq!(super::own_word::closed(w), Some(w));
         }
-        assert_eq!(super::own_word::ALL.len(), 18);
+        assert_eq!(super::own_word::ALL.len(), 19);
         for odd in ["refused", "grant_refused", "per day", "", "PER_DAY", "unknown_capability", "prefix"] {
             assert_eq!(super::own_word::closed(odd), None, "{odd:?}");
         }

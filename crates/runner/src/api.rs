@@ -158,7 +158,9 @@ pub struct GrantsBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnKeysBody {
-    pub keys: std::collections::BTreeMap<String, String>,
+    /// The part as the client sends it now (proposal 0016, `R-112`): its upstreams, its
+    /// capabilities and fresh keys.
+    pub own: serde_json::Value,
 }
 
 type R = Result<Response, ApiError>;
@@ -410,8 +412,12 @@ fn own_grants_of(cap_enabled: bool, own_grants: Option<Vec<String>>) -> Result<V
 }
 
 async fn own_keys(State(rt): State<Shared>, Path(id): Path<String>, body: JR<OwnKeysBody>) -> R {
-    let Json(b) = body.map_err(|_| ApiError::bad_request("the body must contain keys as an object of strings"))?;
-    to_its_end(async move { ok(rt.set_own_keys(&id, serde_json::to_value(b.keys).expect("keys serialize")).await?) }).await
+    let Json(b) = body.map_err(|_| ApiError::bad_request("the body must contain own, the part with its keys"))?;
+    let part = match OwnPart::of_body(Some(b.own)) {
+        Ok(Some(p)) => p,
+        _ => return Err(ApiError::bad_request("the body must contain own, the part with its keys")),
+    };
+    to_its_end(async move { ok(rt.set_own_keys(&id, part).await?) }).await
 }
 
 /// A query of `name=value` pairs, every name one of `known` and given once, every value a

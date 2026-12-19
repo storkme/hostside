@@ -6,6 +6,7 @@
 mod include;
 pub use include::{checkout_top, Source};
 
+use crate::display::escape_display;
 use crate::units::{parse_duration_ms, parse_mib};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -95,6 +96,11 @@ pub struct Recipe {
     /// The build's own host names (`allow`, HS-158), as written; empty when it lists none.
     pub allow: Vec<String>,
     pub grant_set: Option<String>,
+    /// `grants` at the top level: the names the build needs (proposal 0016, `R-93`); one choice
+    /// with `grant_set`.
+    pub grants: Option<Vec<String>>,
+    /// `[describe]`: a line for a name the recipe asks for (`R-94`), as written.
+    pub describe: std::collections::BTreeMap<String, String>,
     pub from: Option<String>,
     pub vcpus: Option<u64>,
     /// A size: the recipe's own string, and MiB.
@@ -113,6 +119,9 @@ pub struct Defaults {
     /// `[sandbox] allow`: the environment's default host names, as written; `None` when absent.
     pub allow: Option<Vec<String>>,
     pub grants: Option<Vec<String>>,
+    /// `[sandbox] wants`: names granted where someone supplies them, left out where nobody does
+    /// (proposal 0016, `R-93`).
+    pub wants: Option<Vec<String>>,
     pub grant_set: Option<String>,
     pub vcpus: Option<u64>,
     pub mem: Option<(String, u64)>,
@@ -193,25 +202,9 @@ fn read_listing_with(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &L
 /// holds `dir`, when the recipe has an `include`).
 fn read_listing_from(dir: &Path, name: &str, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
     // Every line is one physical line: control characters are escaped, and a backslash doubled.
-    read_lines(dir, name, source, between, lister, cancel).map_err(|lines| lines.iter().map(|l| escape(l)).collect())
+    read_lines(dir, name, source, between, lister, cancel).map_err(|lines| lines.iter().map(|l| escape_display(l)).collect())
 }
 
-/// `s` with each control character (below 0x20, and 0x7f) as `\n`, `\r`, `\t` or `\xNN`, and
-/// each backslash doubled, so the text says what the bytes were.
-pub fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
 fn read_lines(dir: &Path, name: &str, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
     let mut t = tree(dir, source, between, lister, cancel)?;
@@ -280,17 +273,8 @@ fn tree(dir: &Path, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister:
     while shown.len() > 1 && shown.ends_with('/') {
         shown.pop();
     }
-    // The directory itself is followed, as `cp` follows the path it is given.
-    match fs::metadata(dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(vec![format!("{shown}: not a directory")]),
-        Err(e) => return Err(vec![format!("{shown}: {e}")]),
-    }
-    let root = match fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(dir) {
-        Ok(f) => f,
-        // Nothing of it can be listed: that is the one line, and no `recipe.toml` is looked for.
-        Err(e) => return Err(vec![format!("{shown}: {e}")]),
-    };
+    // The directory is opened without following a symbolic link anywhere on its path.
+    let root = open_physical(dir, &shown).map_err(|line| vec![line])?;
     // Each line is kept with its place in the walk (its order of meeting), so that the lines of
     // reading a file come where the walk met the file.
     let mut found: Vec<(usize, String)> = Vec::new();
@@ -304,7 +288,7 @@ fn tree(dir: &Path, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister:
     nodes.sort_by(|a, b| a.path.cmp(&b.path));
     // The files `include` names, from the source directory, as entries under `deps/`.
     let first_look = include::peek(&root);
-    let inc = include::phase(dir, &shown, source, &first_look, &nodes, lister, cancel);
+    let inc = include::phase(dir, &root, &shown, source, &first_look, &nodes, lister, cancel);
     let peeked = first_look.patterns;
     let (mut included, mut inc_src) = (Vec::new(), std::collections::HashMap::new());
     let mut source_root = None;
@@ -506,8 +490,10 @@ fn walk(root: &fs::File, shown: &str, problems: &mut Vec<(usize, String)>, seqs:
                 let listed = fd.and_then(|fd| {
                     let names = lister(fd.as_raw_fd())?;
                     #[allow(clippy::type_complexity)]
+                    // A `.git` is never entered or sent: a checkout's history, its remotes' URLs.
                     let kids: Vec<(Vec<u8>, std::io::Result<(libc::stat, Vec<u8>)>)> = names
                         .into_iter()
+                        .filter(|n| !include::is_dot_git(n))
                         .take_while(|_| !cancel.load(Ordering::Relaxed))
                         .map(|n| {
                             let found = lstat_at(fd.as_raw_fd(), &n).and_then(|st| {
@@ -571,6 +557,55 @@ fn walk(root: &fs::File, shown: &str, problems: &mut Vec<(usize, String)>, seqs:
     (out, false)
 }
 
+/// `dir` opened one component at a time, each a real directory opened from the one before with
+/// `O_NOFOLLOW | O_DIRECTORY`, from `/` for an absolute `dir` and from the physical working
+/// directory otherwise; `.` is skipped and `..` taken physically. A component that is a symbolic
+/// link, anywhere in `dir` as written, is refused, naming it: a recipe directory is not reached
+/// through a link (a checkout's `.hostside/env -> ..` would make its top, untracked and ignored
+/// files with it, the recipe directory). Anything else that cannot be opened so is refused
+/// with its error; nothing falls back to opening `dir` as given.
+fn open_physical(dir: &Path, shown: &str) -> Result<fs::File, String> {
+    let bytes = dir.as_os_str().as_bytes();
+    let absolute = bytes.starts_with(b"/");
+    let start = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(if absolute { "/" } else { "." })
+        .map_err(|e| format!("{shown}: {e}"))?;
+    let mut cur = OwnedFd::from(start);
+    let mut walked = std::path::PathBuf::from(if absolute { "/" } else { "" });
+    for part in bytes.split(|b| *b == b'/').filter(|p| !p.is_empty() && *p != b".") {
+        walked.push(OsStr::from_bytes(part));
+        match open_at(cur.as_raw_fd(), part, SEARCH | libc::O_DIRECTORY) {
+            Ok(fd) => cur = fd,
+            Err(e) => {
+                if let Ok(st) = lstat_at(cur.as_raw_fd(), part) {
+                    if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                        let real = fs::canonicalize(&walked).map(|r| format!(" (its real path is {})", r.display())).unwrap_or_default();
+                        return Err(format!("{shown}: {} is a symbolic link; a recipe directory is not reached through a symbolic link{real}", walked.display()));
+                    }
+                    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                        return Err(format!("{shown}: not a directory"));
+                    }
+                }
+                return Err(format!("{shown}: {e}"));
+            }
+        }
+    }
+    // The last directory is listed: opened for reading (a search-only descriptor cannot be).
+    let listed = open_at(cur.as_raw_fd(), b".", libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| format!("{shown}: {e}"))?;
+    Ok(fs::File::from(listed))
+}
+
+/// The flags a directory on the way is opened with: search alone where the system has it, so a
+/// directory you may pass through but not list (mode `0711`) is no obstacle.
+#[cfg(target_os = "linux")]
+const SEARCH: i32 = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const SEARCH: i32 = libc::O_SEARCH;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SEARCH: i32 = libc::O_RDONLY;
+
 fn display(shown: &str, rel: &Path) -> String {
     if rel.as_os_str().is_empty() {
         shown.to_string()
@@ -614,13 +649,62 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
     format!("recipe.toml: {}{}", at.unwrap_or_default(), e.message())
 }
 
-/// The `name` the recipe in `dir` states, for a command that was not given one (`hostside up`):
-/// `None` when it states none. Only the file's text and this key are looked at; the build reads
-/// the whole directory and judges the rest. The line (without `hostside: `) when it cannot say.
-pub fn declared_name(dir: &Path) -> Result<Option<String>, String> {
-    let path = dir.join("recipe.toml");
-    let shown = crate::display::escaped_path(&path);
-    let file = fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
+/// What `hostside up` reads of a checkout before its build (item 10): the `name` the recipe
+/// states (`None` when it states none), and whether `.hostside/capabilities.toml` is there.
+#[derive(Debug)]
+pub struct CheckoutRecipe {
+    pub name: Option<String>,
+    pub capabilities_file: bool,
+}
+
+/// Why `up` reads no recipe from a checkout: there is none, or the line (without `hostside: `,
+/// not escaped) saying why not.
+#[derive(Debug, PartialEq)]
+pub enum NoRecipe {
+    Missing,
+    Line(String),
+}
+
+/// `.hostside/env/recipe.toml` of the checkout whose top is `top`, read through directories this
+/// process opened: `top` a component at a time through no link, then `.hostside` and `env`, each
+/// opened from the one before and never through a link, and `recipe.toml` from that, never a
+/// link and a regular file only (a FIFO would block). `.hostside/capabilities.toml` is looked at
+/// from the same `.hostside`, as itself: a link there is refused like the others. Only the file's
+/// text and its `name` are looked at; the build reads the whole directory and judges the rest.
+pub fn checkout_recipe(top: &Path) -> Result<CheckoutRecipe, NoRecipe> {
+    let shown = top.display().to_string();
+    let linked = |rel: &str| NoRecipe::Line(format!("{} is a symlink; hostside up reads the recipe directory of the checkout itself, not through a symlink", top.join(rel).display()));
+    let top_fd = open_physical(top, &shown).map_err(NoRecipe::Line)?;
+    // One step down, from a directory opened before: a link refused, a missing one missing.
+    let step = |from: RawFd, name: &str, rel: &str, flags: i32| -> Result<OwnedFd, NoRecipe> {
+        open_at(from, name.as_bytes(), flags).map_err(|e| match lstat_at(from, name.as_bytes()) {
+            Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => linked(rel),
+            Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFDIR && flags & libc::O_DIRECTORY != 0 => NoRecipe::Missing,
+            Err(e2) if e2.raw_os_error() == Some(libc::ENOENT) => NoRecipe::Missing,
+            _ => NoRecipe::Line(format!("{}: {e}", top.join(rel).display())),
+        })
+    };
+    let hostside = step(top_fd.as_raw_fd(), ".hostside", ".hostside", SEARCH | libc::O_DIRECTORY)?;
+    let capabilities_file = match lstat_at(hostside.as_raw_fd(), b"capabilities.toml") {
+        Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => return Err(linked(".hostside/capabilities.toml")),
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    let env = step(hostside.as_raw_fd(), "env", ".hostside/env", SEARCH | libc::O_DIRECTORY)?;
+    let file = step(env.as_raw_fd(), "recipe.toml", ".hostside/env/recipe.toml", libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let path = top.join(".hostside/env/recipe.toml");
+    let file = fs::File::from(file);
+    if !file.metadata().map_err(|e| NoRecipe::Line(format!("{}: {e}", path.display())))?.is_file() {
+        return Err(NoRecipe::Missing);
+    }
+    let name = declared_name(file, &path).map_err(NoRecipe::Line)?;
+    Ok(CheckoutRecipe { name, capabilities_file })
+}
+
+/// The `name` an opened recipe.toml states, for a command that was not given one: `None` when
+/// it states none; the line when it cannot say.
+fn declared_name(file: fs::File, path: &Path) -> Result<Option<String>, String> {
+    let shown = path.display();
     let mut bytes = Vec::new();
     file.take(TOML_MAX as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{shown}: {e}"))?;
     if bytes.len() > TOML_MAX {
@@ -649,6 +733,8 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
         profile: Profiles::default(),
         allow: Vec::new(),
         grant_set: None,
+        grants: None,
+        describe: Default::default(),
         from: None,
         vcpus: None,
         mem: None,
@@ -668,6 +754,24 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
             "setup" => setup = p.string(k, v, "a path inside the directory, such as \"setup.sh\""),
             "profile" => profile = p.string(k, v, "a profile of yours, such as \"deps-rust\""),
             "grant_set" => r.grant_set = p.string(k, v, "a grant set of yours, such as \"read\""),
+            "grants" => r.grants = p.names(k, v),
+            "describe" => match v.as_table() {
+                Some(t) => {
+                    for (name, line) in t {
+                        if !cap_name(name) {
+                            p.add(&format!("describe.{name}"), "is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit");
+                            continue;
+                        }
+                        match line.as_str() {
+                            Some(l) if describe_ok(l) => {
+                                r.describe.insert(name.clone(), l.to_string());
+                            }
+                            _ => p.add(&format!("describe.{name}"), &format!("one line of 1 to {DESCRIBE_MAX} characters, none a control, invisible or line-separator character")),
+                        }
+                    }
+                }
+                None => p.add("describe", "a table, [describe], of names and one line each"),
+            },
             "from" => r.from = p.string(k, v, "an environment of yours, such as \"rust-base\""),
             "name" => {
                 if let Some(n) = p.string(k, v, "an environment's name, such as \"rust-web\"") {
@@ -706,6 +810,14 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
     if both {
         p.add("profiles", "give profile or profiles, not both");
     }
+    if r.grants.is_some() && r.grant_set.is_some() {
+        p.add("grants", "grants and grant_set are one choice: name one of them");
+    }
+    // A line for a name the recipe asks for, and for no other (`R-94`).
+    let asked: Vec<&String> = r.grants.iter().flatten().chain(r.sandbox.grants.iter().flatten()).chain(r.sandbox.wants.iter().flatten()).collect();
+    for name in r.describe.keys().filter(|n| !asked.contains(n)) {
+        p.add(&format!("describe.{name}"), "names no capability of grants, sandbox.grants or sandbox.wants");
+    }
     match setup {
         None if !table.contains_key("setup") => p.add("setup", "required: a path inside the directory, such as \"setup.sh\""),
         None => {}
@@ -743,10 +855,8 @@ fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
         match k.as_str() {
             "profile" | "profiles" if both => {}
             "profile" => d.profile = p.string(&key, v, "a profile of yours, such as \"deps-rust\"").map(Profiles::from),
-            "grants" => match v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>()) {
-                Some(Some(g)) => d.grants = Some(g),
-                _ => p.add(&key, "a list of strings, your grant names ([] for none)"),
-            },
+            "grants" => d.grants = p.names(&key, v),
+            "wants" => d.wants = p.names(&key, v),
             "grant_set" => d.grant_set = p.string(&key, v, "a grant set of yours, such as \"read\""),
             "vcpus" => d.vcpus = p.vcpus(&key, v),
             "mem" => d.mem = p.size(&key, v),
@@ -771,7 +881,32 @@ fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
     if d.grants.is_some() && d.grant_set.is_some() {
         p.add("sandbox.grants", "grants and grant_set are one choice: name one of them");
     }
+    if d.wants.is_some() && d.grant_set.is_some() {
+        p.add("sandbox.wants", "wants and grant_set are not one list: name grants instead of the set");
+    }
+    if let Some(both) = d.wants.iter().flatten().find(|w| d.grants.iter().flatten().any(|g| g == *w)) {
+        p.add("sandbox.wants", &format!("{both} is in sandbox.grants too; a name is needed or wanted, not both"));
+    }
     d
+}
+
+/// The longest line of `[describe]`, in characters (proposal 0016, `R-94`).
+pub const DESCRIBE_MAX: usize = 120;
+
+/// A `[describe]` line the broker takes (its `valid_describe`): 1 to [`DESCRIBE_MAX`]
+/// characters, none a control character, an invisible format character (a bidi control, a
+/// zero-width one) or a line or paragraph separator.
+fn describe_ok(l: &str) -> bool {
+    (1..=DESCRIBE_MAX).contains(&l.chars().count())
+        && !l.chars().any(|c| c.is_control() || matches!(c as u32, 0xAD | 0x61C | 0x180E | 0x200B..=0x200F | 0x2028 | 0x2029 | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB))
+}
+
+/// A capability's name by the rule the broker holds every name to (`valid_cap_name`).
+fn cap_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 /// `setup`: relative, its parts joined by `/`, none of them empty, `.` or `..`; a regular-file
@@ -864,6 +999,23 @@ impl Problems {
             }
         }
         Some(names)
+    }
+    /// A list of capability names: strings ([] for none).
+    fn names(&mut self, key: &str, v: &toml::Value) -> Option<Vec<String>> {
+        match v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>()) {
+            Some(Some(g)) => match g.iter().find(|n| !cap_name(n)) {
+                // Judged when the recipe is read: nothing is built for a name the broker refuses.
+                Some(bad) => {
+                    self.add(key, &format!("{bad} is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"));
+                    None
+                }
+                None => Some(g),
+            },
+            _ => {
+                self.add(key, "a list of strings, capability names ([] for none)");
+                None
+            }
+        }
     }
     fn vcpus(&mut self, key: &str, v: &toml::Value) -> Option<u64> {
         match v.as_integer() {
@@ -1121,9 +1273,10 @@ pub fn create_body(r: &Recipe) -> Value {
     if !r.allow.is_empty() {
         b[ALLOW_KEY] = json!(r.allow);
     }
-    match &r.grant_set {
-        Some(s) => b["grant_set"] = json!(s),
-        None => b["grants"] = json!([]),
+    match (&r.grant_set, &r.grants) {
+        (Some(s), _) => b["grant_set"] = json!(s),
+        (None, Some(g)) => b["grants"] = json!(g),
+        (None, None) => b["grants"] = json!([]),
     }
     if let Some(v) = r.vcpus {
         b["vcpus"] = json!(v);
@@ -1159,6 +1312,19 @@ pub fn put_body(r: &Recipe, sandbox: &str, digest_hex: &str) -> Value {
     if let Some(v) = &d.grant_set {
         s["grant_set"] = json!(v);
     }
+    if let Some(v) = &d.wants {
+        s["wants"] = json!(v);
+    }
+    // The lines of the sandbox's names (`R-106`); a build's alone stay in the recipe.
+    let lines: serde_json::Map<String, Value> = r
+        .describe
+        .iter()
+        .filter(|(n, _)| d.grants.iter().flatten().chain(d.wants.iter().flatten()).any(|x| x == *n))
+        .map(|(n, l)| (n.clone(), json!(l)))
+        .collect();
+    if !lines.is_empty() {
+        s["describe"] = Value::Object(lines);
+    }
     if let Some(v) = d.vcpus {
         s["vcpus"] = json!(v);
     }
@@ -1180,8 +1346,17 @@ pub fn put_body(r: &Recipe, sandbox: &str, digest_hex: &str) -> Value {
     json!({"source": {"sandbox": sandbox}, "recipe": digest_hex, "sandbox": s})
 }
 
-/// `hostside environment save NAME BOX` with `[sandbox]` as its options: the line that finishes
-/// a build by hand.
+/// What [`save_line`] cannot carry (proposal 0016, `R-106`): `environment save` takes no list of
+/// capabilities, so an environment finished by hand has none of the recipe's `[sandbox]` lists.
+/// The words that say so, for a recipe with any.
+pub fn save_note(r: &Recipe) -> Option<&'static str> {
+    let d = &r.sandbox;
+    (d.grants.is_some() || d.grant_set.is_some() || d.wants.is_some())
+        .then_some("it leaves out the recipe's sandbox.grants, grant_set, wants and describe: environment save carries no capabilities; build again to keep them")
+}
+
+/// `hostside environment save NAME BOX` with `[sandbox]` as its options, but its lists: the
+/// line that finishes a build by hand.
 pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
     let mut parts: Vec<String> = vec!["hostside".into(), "environment".into(), "save".into(), quote(name), quote(sandbox)];
     let mut opt = |flag: &str, value: Option<&str>| {
@@ -1195,14 +1370,6 @@ pub fn save_line(name: &str, sandbox: &str, d: &Defaults) -> String {
     }
     if let Some(a) = &d.allow {
         a.iter().for_each(|n| opt("--allow", Some(n)));
-    }
-    match &d.grants {
-        Some(g) if g.is_empty() => opt("--no-grants", None),
-        Some(g) => g.iter().for_each(|x| opt("--grant", Some(x))),
-        None => {}
-    }
-    if let Some(s) = &d.grant_set {
-        opt("--grant-set", Some(s));
     }
     if let Some(v) = d.vcpus {
         opt("--vcpus", Some(&v.to_string()));
@@ -1475,7 +1642,7 @@ mod tests {
         put(&d2, "again.sh", 0o755, SETUP);
         put(&d2, "suid", 0o755, "x");
         assert_eq!(es.digest, read(&d2, "x").unwrap().1.digest, "a hard link is a file of its own, and the setuid bit is not in the digest");
-        // Not a directory; a symlink to one is followed.
+        // Not a directory; a symlink to one is refused (a recipe directory is not reached through one).
         let d = scratch();
         put(&d, "file", 0o644, "x");
         assert_eq!(read(&d.join("file"), "x").map(|_| ()).unwrap_err(), [format!("{}/file: not a directory", d.display())]);
@@ -1484,7 +1651,8 @@ mod tests {
         fs::create_dir(&real).unwrap();
         v1(&real, 0o644, 0o755, "../setup.sh");
         symlink("real", r.join("link")).unwrap();
-        assert!(read(&r.join("link"), "x").is_ok());
+        assert!(read(&r.join("link"), "x").unwrap_err()[0].contains("link is a symbolic link"));
+        assert!(read(&real, "x").is_ok());
     }
 
     #[test]
@@ -1560,7 +1728,7 @@ mod tests {
             (with("from = \"rust-web\""), "recipe.toml: from: an environment is not built on itself"),
             (with("from = 3"), "recipe.toml: from: a string, an environment of yours, such as \"rust-base\""),
             (with("[sandbox]\ngrants = []\ngrant_set = \"read\""), "recipe.toml: sandbox.grants: grants and grant_set are one choice: name one of them"),
-            (with("[sandbox]\ngrants = [1]"), "recipe.toml: sandbox.grants: a list of strings, your grant names ([] for none)"),
+            (with("[sandbox]\ngrants = [1]"), "recipe.toml: sandbox.grants: a list of strings, capability names ([] for none)"),
             (with("[sandbox]\nkeep = 7"), "recipe.toml: sandbox.keep: false, true or a duration, such as \"7d\""),
             (with("[sandbox]\nkeep = \"0\""), "recipe.toml: sandbox.keep: \"0\": a duration must be more than zero"),
             ("profile = \"p\"\n".into(), "recipe.toml: setup: required: a path inside the directory, such as \"setup.sh\""),
@@ -1607,6 +1775,54 @@ mod tests {
     }
 
     #[test]
+    fn wants_the_build_s_grants_and_describe() {
+        let digest = "ab";
+        let ok = "setup = \"setup.sh\"\nprofile = \"p\"\n";
+        let r = recipe(&format!(
+            "{ok}grants = [\"repo.fetch\"]\n[sandbox]\ngrants = [\"repo.push\"]\nwants = [\"tracker.write\"]\n[describe]\n\"repo.fetch\" = \"reads the code\"\n\"tracker.write\" = \"files issues\"\n"
+        ));
+        // The build's create names the top-level grants; the environment keeps the sandbox's
+        // lists and the lines of the sandbox's names alone.
+        assert_eq!(create_body(&r)["grants"], json!(["repo.fetch"]));
+        assert_eq!(
+            put_body(&r, "b", digest)["sandbox"],
+            json!({"grants": ["repo.push"], "wants": ["tracker.write"], "describe": {"tracker.write": "files issues"}})
+        );
+        assert!(save_note(&r).is_some(), "environment save takes no list");
+        assert!(save_note(&recipe(&format!("{ok}[sandbox]\ngrants = []\n"))).is_some(), "an empty list is a list");
+        assert_eq!(save_note(&recipe(&format!("{ok}[sandbox]\nmem = \"1G\"\n"))), None);
+        // grant_set alone still names the set.
+        assert_eq!(create_body(&recipe(&format!("{ok}grant_set = \"read\"\n")))["grant_set"], "read");
+        let long = "x".repeat(DESCRIBE_MAX + 1);
+        for (extra, want) in [
+            ("grants = [\"a\"]\ngrant_set = \"s\"", "recipe.toml: grants: grants and grant_set are one choice: name one of them"),
+            ("grants = \"a\"", "recipe.toml: grants: a list of strings, capability names ([] for none)"),
+            ("[sandbox]\nwants = [1]", "recipe.toml: sandbox.wants: a list of strings, capability names ([] for none)"),
+            ("[sandbox]\nwants = [\"a\"]\ngrant_set = \"s\"", "recipe.toml: sandbox.wants: wants and grant_set are not one list: name grants instead of the set"),
+            ("[sandbox]\nwants = [\"a\"]\ngrants = [\"a\"]", "recipe.toml: sandbox.wants: a is in sandbox.grants too; a name is needed or wanted, not both"),
+            ("describe = 1", "recipe.toml: describe: a table, [describe], of names and one line each"),
+            ("[describe]\na = \"x\"", "recipe.toml: describe.a: names no capability of grants, sandbox.grants or sandbox.wants"),
+                    // Every name by the capability rule, when the recipe is read (finding S3-9).
+            ("grants = [\"Bad Name\"]", "recipe.toml: grants: Bad Name is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"),
+            ("[sandbox]\ngrants = [\"ok\", \"UPPER\"]", "recipe.toml: sandbox.grants: UPPER is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"),
+            ("[sandbox]\nwants = [\".dot\"]", "recipe.toml: sandbox.wants: .dot is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"),
+            ("grants = [\"a\"]\n[describe]\n\"A b\" = \"x\"", "recipe.toml: describe.A b: is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"),
+        ] {
+            assert_eq!(table(&format!("{ok}{extra}\n")), [want], "{extra}");
+        }
+        // Not printable (finding S3-7): a bidi override, a zero-width space, a line separator.
+        for line in ["\"\"", "\"a\\nb\"", &format!("\"{long}\""), "\"safe \\u202Etxt\"", "\"a\\u200Bb\"", "\"a\\u2028b\""] {
+            assert_eq!(
+                table(&format!("{ok}grants = [\"a\"]\n[describe]\na = {line}\n")),
+                [format!("recipe.toml: describe.a: one line of 1 to {DESCRIBE_MAX} characters, none a control, invisible or line-separator character")],
+                "{line}"
+            );
+        }
+        let at_most = "y".repeat(DESCRIBE_MAX);
+        recipe(&format!("{ok}grants = [\"a\"]\n[describe]\na = \"{at_most}\"\n"));
+    }
+
+    #[test]
     fn recipe_maps_to_bodies() {
         let docs = recipe("setup = \"setup.sh\"\nprofile = \"deps-rust\"\nmem = \"1536M\"\ndisk = \"8G\"\nvcpus = 2\ntimeout = \"20m\"\n[sandbox]\nprofile = \"deps-rust\"\ngrants = []\nmem = \"1536M\"\nkeep = \"7d\"\n");
         assert_eq!(
@@ -1649,7 +1865,7 @@ mod tests {
         let docs = recipe("setup = \"setup.sh\"\nprofile = \"deps-rust\"\n[sandbox]\nprofile = \"deps-rust\"\ngrants = []\nmem = \"1536M\"\nkeep = \"7d\"\n");
         assert_eq!(
             save_line("rust-web", "sw-dev-14", &docs.sandbox),
-            "hostside environment save rust-web sw-dev-14 --profile deps-rust --no-grants --mem 1536M --keep 7d"
+            "hostside environment save rust-web sw-dev-14 --profile deps-rust --mem 1536M --keep 7d"
         );
         let bare = Defaults::default();
         assert_eq!(save_line("e", "b", &bare), "hostside environment save e b");
@@ -1660,6 +1876,7 @@ mod tests {
             profile: Some("p".into()),
             allow: None,
             grants: Some(vec!["gh.read".into(), "gh.write".into()]),
+            wants: None,
             grant_set: None,
             vcpus: Some(2),
             mem: Some(("1.5GiB".into(), 1536)),
@@ -1668,10 +1885,11 @@ mod tests {
         };
         assert_eq!(
             save_line("e", "b", &all),
-            "hostside environment save e b --profile p --grant gh.read --grant gh.write --vcpus 2 --mem 1.5GiB --timeout 1h30m --keep"
+            "hostside environment save e b --profile p --vcpus 2 --mem 1.5GiB --timeout 1h30m --keep",
+            "no list of capabilities: save takes none"
         );
         let set = Defaults { grant_set: Some("read".into()), ..Defaults::default() };
-        assert_eq!(save_line("e", "b", &set), "hostside environment save e b --grant-set read");
+        assert_eq!(save_line("e", "b", &set), "hostside environment save e b");
         // A word a shell would read is quoted.
         let odd = Defaults { profile: Some("a b'c".into()), ..Defaults::default() };
         assert_eq!(save_line("e", "b", &odd), "hostside environment save e b --profile 'a b'\\''c'");
@@ -2160,7 +2378,7 @@ mod tests {
             ("[sandbox]\nvcpus = \"2\"", "recipe.toml: sandbox.vcpus: a whole number, 1 or more"),
             ("[sandbox]\nmem = 512", "recipe.toml: sandbox.mem: a size is a string, such as \"1536M\""),
             ("[sandbox]\ntimeout = 5", "recipe.toml: sandbox.timeout: a duration is a string, such as \"20m\""),
-            ("[sandbox]\ngrants = \"x\"", "recipe.toml: sandbox.grants: a list of strings, your grant names ([] for none)"),
+            ("[sandbox]\ngrants = \"x\"", "recipe.toml: sandbox.grants: a list of strings, capability names ([] for none)"),
             ("keep_failed = \"0s\"", "recipe.toml: keep_failed: \"0s\": a duration must be more than zero"),
         ] {
             assert_eq!(table(&format!("{ok}{extra}\n")), [want], "{extra}");
@@ -2744,6 +2962,240 @@ mod tests {
         assert_eq!(packed.included, ["deps/Cargo.toml", "deps/sub/deeper/Cargo.toml"]);
     }
 
+    /// A recipe directory is opened without following a symbolic link anywhere in its path as
+    /// written (item 9): a link as the last component, a middle one, a checkout's `.hostside`, an
+    /// absolute path through a link, `/proc/self/fd/N/...`, a link inside a nested checkout; `..`
+    /// is taken physically; a recipe directory read as itself never takes a `.git`.
+    #[test]
+    fn a_recipe_directory_is_not_reached_through_a_symbolic_link() {
+        let top = scratch().join("linked");
+        fs::create_dir(&top).unwrap();
+        put(&top, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n");
+        put(&top, "setup.sh", 0o755, SETUP);
+        put(&top, ".env", 0o644, "ignored\n");
+        put(&top, "notes.txt", 0o644, "untracked\n");
+        put(&top, ".git/config", 0o644, "[remote \"origin\"]\n");
+        put(&top, "real/env/recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n");
+        put(&top, "real/env/setup.sh", 0o755, SETUP);
+        let refused = |given: std::path::PathBuf, link: &str| {
+            let lines = read_from(&given, None).unwrap_err();
+            assert_eq!(lines.len(), 1, "{given:?}: {lines:?}");
+            assert!(lines[0].contains(&format!("{link} is a symbolic link; a recipe directory is not reached through a symbolic link")), "{given:?}: {lines:?}");
+        };
+        // The last component: a checkout's `.hostside/env -> ..`, with any tail.
+        fs::create_dir(top.join(".hostside")).unwrap();
+        std::os::unix::fs::symlink("..", top.join(".hostside/env")).unwrap();
+        refused(top.join(".hostside/env"), ".hostside/env");
+        for tail in ["/", "//", "/.", "/../.hostside/env"] {
+            refused(std::path::PathBuf::from(format!("{}{tail}", top.join(".hostside/env").display())), ".hostside/env");
+        }
+        // A middle component: `.hostside` itself a link, with a real `env` under its target.
+        fs::remove_file(top.join(".hostside/env")).unwrap();
+        fs::remove_dir(top.join(".hostside")).unwrap();
+        std::os::unix::fs::symlink("real", top.join(".hostside")).unwrap();
+        refused(top.join(".hostside/env"), ".hostside");
+        // An absolute path through a link of the person's, above the directory.
+        let mine = scratch().join("mine-link");
+        std::os::unix::fs::symlink(&top, &mine).unwrap();
+        refused(mine.join("real/env"), "mine-link");
+        // A link inside a nested checkout is a link like any other.
+        put(&top, "sub/.git/config", 0o644, "x");
+        std::os::unix::fs::symlink("../real/env", top.join("sub/link")).unwrap();
+        refused(top.join("sub/link"), "sub/link");
+        // `..` is taken physically and crosses no link; the directory as written is read.
+        assert!(read_from(&top.join("sub/../real/env"), None).is_ok());
+        assert!(read_from(&top.join("real/env"), None).is_ok());
+        // A magic link: `/proc/self` is a link, so `/proc/self/fd/N/...` is refused.
+        #[cfg(target_os = "linux")]
+        {
+            let d = fs::File::open(top.join("real")).unwrap();
+            refused(std::path::PathBuf::from(format!("/proc/self/fd/{}/env", d.as_raw_fd())), "/proc/self");
+        }
+        // The top, named as itself: read, without `.git`.
+        let (_, packed) = read_from(&top, None).unwrap();
+        let paths: Vec<&[u8]> = packed.entries.iter().map(|e| e.path.as_slice()).collect();
+        assert!(!paths.iter().any(|p| p.starts_with(b".git")), "{paths:?}");
+        assert!(paths.contains(&&b"notes.txt"[..]), "what the person named is read: {paths:?}");
+    }
+
+    /// A repository whose `core.worktree` names another directory is not the checkout of the
+    /// directory holding its `.git` (an outside review): neither a directory beside it nor an
+    /// enclosing checkout of the person's is taken as the include source.
+    #[test]
+    fn a_repository_naming_another_work_tree_is_not_a_checkout_of_its_directory() {
+        let base = scratch().join("worktree-redirect");
+        let git = |dir: &Path, args: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(args).output().is_ok_and(|o| o.status.success());
+        fs::create_dir_all(base.join("outer")).unwrap();
+        if !git(&base.join("outer"), &["init", "-q"]) {
+            return;
+        }
+        put(&base, "elsewhere/secret.txt", 0o644, "secret\n");
+        put(&base, "outer/secret.txt", 0o644, "secret\n");
+        for (name, worktree) in [("beside", base.join("elsewhere")), ("inner", base.join("outer"))] {
+            let r = base.join("outer").join(name);
+            fs::create_dir_all(r.join(".git/objects")).unwrap();
+            fs::create_dir_all(r.join(".git/refs")).unwrap();
+            put(&r, ".git/HEAD", 0o644, "ref: refs/heads/main\n");
+            put(&r, ".git/config", 0o644, &format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n", worktree.display()));
+            put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"secret.txt\"]\n");
+            put(&r, "setup.sh", 0o755, SETUP);
+            let lines = include_lines(&r, None);
+            assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+            assert!(lines[0].contains("not in a git checkout of its own"), "{name}: {lines:?}");
+        }
+        // A real checkout, and a worktree of it (its `.git` a file), are their own.
+        assert!(checkout_top(&base.join("outer")).is_ok());
+        if git(&base.join("outer"), &["-c", "user.email=a@example.com", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"]) && git(&base.join("outer"), &["worktree", "add", "-q", base.join("wt").to_str().unwrap()]) {
+            assert_eq!(fs::canonicalize(checkout_top(&base.join("wt")).unwrap()).unwrap(), fs::canonicalize(base.join("wt")).unwrap());
+        }
+    }
+
+    /// `git` in `dir`, quietly; whether it succeeded.
+    fn git_ok(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git").arg("-C").arg(dir).args(args).output().is_ok_and(|o| o.status.success())
+    }
+
+    /// The top is the nearest directory with a `.git` (item 10): a nested checkout is its own
+    /// top, a `.git` file marks one as a directory does, and git's answer never moves it.
+    #[test]
+    fn the_top_is_the_nearest_directory_with_a_dot_git() {
+        let base = scratch().join("nearest");
+        fs::create_dir_all(base.join("outer/inner/sub")).unwrap();
+        if checkout_top(&base).is_ok() || !git_ok(&base.join("outer"), &["init", "-q"]) {
+            return; // TMPDIR is inside a checkout here, or there is no git
+        }
+        let canon = |p: &Path| fs::canonicalize(p).unwrap();
+        assert_eq!(checkout_top(&base.join("outer/inner/sub")).unwrap(), canon(&base.join("outer")));
+        // A nested checkout is the top of what is under it.
+        assert!(git_ok(&base.join("outer/inner"), &["init", "-q"]));
+        assert_eq!(checkout_top(&base.join("outer/inner/sub")).unwrap(), canon(&base.join("outer/inner")));
+        // A `.git` file (a separate git directory) marks the top.
+        fs::create_dir_all(base.join("gf/sub")).unwrap();
+        assert!(git_ok(&base, &["init", "-q", "--separate-git-dir", base.join("sep").to_str().unwrap(), base.join("gf").to_str().unwrap()]));
+        assert!(fs::symlink_metadata(base.join("gf/.git")).unwrap().is_file());
+        assert_eq!(checkout_top(&base.join("gf/sub")).unwrap(), canon(&base.join("gf")));
+        // A `.git` file in `inner` naming the enclosing repository, whose `core.worktree` names
+        // the enclosing directory: git would take `outer` for the top; that is refused, and
+        // nothing of `outer` is read.
+        let enc = base.join("enclosing");
+        fs::create_dir_all(enc.join("inner")).unwrap();
+        assert!(git_ok(&enc, &["init", "-q"]));
+        assert!(git_ok(&enc, &["config", "core.worktree", canon(&enc).to_str().unwrap()]));
+        put(&enc, "secret.txt", 0o644, "outer\n");
+        put(&enc, "inner/.git", 0o644, &format!("gitdir: {}\n", canon(&enc.join(".git")).display()));
+        put(&enc, "inner/recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"secret.txt\"]\n");
+        put(&enc, "inner/setup.sh", 0o755, SETUP);
+        let why = checkout_top(&enc.join("inner")).unwrap_err();
+        assert!(why.contains("is not in a git checkout of its own: the nearest directory with a .git is"), "{why}");
+        let lines = include_lines(&enc.join("inner"), None);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("not in a git checkout of its own"), "{lines:?}");
+        // Git's whole answer is compared, not its first line: a `core.worktree` of the top, a
+        // line feed and more names another directory, and is refused.
+        let nl = base.join("nl");
+        fs::create_dir_all(&nl).unwrap();
+        assert!(git_ok(&nl, &["init", "-q"]));
+        let other = format!("{}\nx", canon(&nl).display());
+        fs::create_dir_all(&other).unwrap();
+        assert!(git_ok(&nl, &["config", "core.worktree", &other]));
+        let why = checkout_top(&nl).unwrap_err();
+        assert!(why.contains("is not in a git checkout of its own"), "{why}");
+        // A bare repository is no checkout: neither as itself nor as a directory's `.git`.
+        assert!(git_ok(&base, &["init", "-q", "--bare", base.join("bare.git").to_str().unwrap()]));
+        assert_eq!(checkout_top(&base.join("bare.git")).unwrap_err(), format!("{} is not in a git checkout", base.join("bare.git").display()));
+        fs::create_dir_all(base.join("x")).unwrap();
+        assert!(git_ok(&base, &["init", "-q", "--bare", base.join("x/.git").to_str().unwrap()]));
+        assert!(checkout_top(&base.join("x")).unwrap_err().contains("is not in a git checkout of its own"));
+    }
+
+    /// The marker is found by name, with search permission alone (item 12): a directory that may
+    /// be passed through but not listed is examined all the same. `.GIT` on a case-sensitive file
+    /// system is, by decision, no marker (git agrees), so the top is the enclosing checkout; a
+    /// `.git` in such a directory makes it the top; a directory that cannot be searched is refused.
+    #[test]
+    fn an_unlistable_directory_is_examined_by_name_and_dot_git_in_another_case_is_no_marker() {
+        let base = scratch().join("by-name");
+        fs::create_dir_all(base.join("outer/mid/sub")).unwrap();
+        fs::create_dir_all(base.join("outer/mid/.GIT")).unwrap();
+        fs::create_dir_all(base.join("outer/lid/sub")).unwrap();
+        fs::create_dir_all(base.join("outer/shut/sub")).unwrap();
+        if checkout_top(&base).is_ok() || !git_ok(&base.join("outer"), &["init", "-q"]) || !git_ok(&base.join("outer/lid"), &["init", "-q"]) || running_as_root() {
+            return; // TMPDIR is inside a checkout, there is no git, or root reads any directory
+        }
+        let canon = |p: &Path| fs::canonicalize(p).unwrap();
+        let (outer, lid) = (canon(&base.join("outer")), canon(&base.join("outer/lid")));
+        let case_insensitive = fs::symlink_metadata(base.join("outer/mid/.git")).is_ok();
+        let mode = |rel: &str, m: u32| fs::set_permissions(base.join(rel), fs::Permissions::from_mode(m)).unwrap();
+        mode("outer/mid", 0o311);
+        mode("outer/lid", 0o311);
+        mode("outer/shut", 0o000);
+        let cased = checkout_top(&base.join("outer/mid/sub"));
+        let marked = checkout_top(&base.join("outer/lid/sub"));
+        let shut_itself = checkout_top(&base.join("outer/shut"));
+        let shut_on_the_way = checkout_top(&base.join("outer/shut/sub"));
+        for rel in ["outer/mid", "outer/lid", "outer/shut"] {
+            mode(rel, 0o755);
+        }
+        if !case_insensitive {
+            assert_eq!(cased.unwrap(), outer, "mid, unlistable, holds .GIT: no marker on this file system");
+        }
+        assert_eq!(marked.unwrap(), lid, "lid, unlistable, holds .git: the top");
+        let why = shut_itself.unwrap_err();
+        assert!(why.contains("not in a git checkout of its own") && why.contains("could not be examined"), "{why}");
+        assert!(shut_on_the_way.is_err(), "{shut_on_the_way:?}");
+    }
+
+    /// A `.git`, a directory or a file, in any ASCII case, is never entered, read or sent: not by
+    /// the recipe directory's walk, and not by `include`.
+    #[test]
+    fn a_dot_git_in_any_case_and_of_any_kind_is_never_sent() {
+        let top = scratch().join("cased");
+        put(&top, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n");
+        put(&top, "setup.sh", 0o755, SETUP);
+        put(&top, ".GIT/config", 0o644, "[remote \"origin\"]\n");
+        put(&top, "sub/.Git/config", 0o644, "x");
+        put(&top, "file/.git", 0o644, "gitdir: /elsewhere\n");
+        put(&top, "file/kept", 0o644, "x");
+        let (_, packed) = read_from(&top, None).unwrap();
+        let paths: Vec<String> = packed.entries.iter().map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect();
+        assert!(!paths.iter().any(|p| p.split('/').any(|c| c.eq_ignore_ascii_case(".git"))), "{paths:?}");
+        assert!(paths.contains(&"file/kept".to_string()), "{paths:?}");
+        // By `include`, from a source holding the same: no pattern reaches them.
+        let s = source_dir();
+        put(&s, ".GIT/config", 0o644, "x");
+        put(&s, "crates/a/.Git/HEAD", 0o644, "x");
+        put(&s, "crates/b/.git", 0o644, "gitdir: /elsewhere\n");
+        for pattern in [".GIT/config", "crates/a/.Git/HEAD", "crates/b/.git", "**/HEAD", "**/config"] {
+            let r = include_recipe(&format!("[\"{pattern}\"]"));
+            let lines = include_lines(&r, Some(&s));
+            assert_eq!(lines.len(), 1, "{pattern}: {lines:?}");
+            assert!(lines[0].contains("matches no file"), "{pattern}: {lines:?}");
+        }
+    }
+
+    /// A directory on the way that may be passed through but not listed (mode 0711) is no
+    /// obstacle: only the recipe directory itself is listed.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_directory_on_the_way_needs_only_search_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch().join("search-only");
+        put(&base, "mid/env/recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n");
+        put(&base, "mid/env/setup.sh", 0o755, SETUP);
+        fs::set_permissions(base.join("mid"), fs::Permissions::from_mode(0o311)).unwrap();
+        let r = read_from(&base.join("mid/env"), None);
+        fs::set_permissions(base.join("mid"), fs::Permissions::from_mode(0o755)).unwrap();
+        if running_as_root() {
+            return;
+        }
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Root reads any directory, so the permission test says nothing as root.
+    fn running_as_root() -> bool {
+        std::process::Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.starts_with(b"0\n"))
+    }
+
     #[test]
     fn double_star_matches_any_number_of_directories_and_none() {
         let s = source_dir();
@@ -2799,18 +3251,52 @@ mod tests {
     /// `up` reads the name before it builds: the recipe's `name`, nothing, or a line saying why not.
     #[test]
     fn a_declared_name_is_read_on_its_own() {
-        let r = include_recipe("[\"Cargo.toml\"]");
-        assert_eq!(declared_name(&r).unwrap(), None);
+        let top = scratch().join("named");
+        let r = top.join(".hostside/env");
+        put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\n");
+        let name = |top: &Path| checkout_recipe(top).map(|f| f.name);
+        assert_eq!(name(&top).unwrap(), None);
         put(&r, "recipe.toml", 0o644, "name = \"hostside\"\nsetup = \"setup.sh\"\n");
-        assert_eq!(declared_name(&r).unwrap(), Some("hostside".into()));
+        assert_eq!(name(&top).unwrap(), Some("hostside".into()));
         put(&r, "recipe.toml", 0o644, "name = \"Host\"\n");
-        assert_eq!(declared_name(&r).unwrap_err(), "recipe.toml: name: not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)");
+        assert_eq!(name(&top).unwrap_err(), NoRecipe::Line("recipe.toml: name: not an environment's name (1 to 40 of a-z, 0-9 and -, starting with a letter or a digit)".into()));
         put(&r, "recipe.toml", 0o644, "name = 1\n");
-        assert!(declared_name(&r).unwrap_err().starts_with("recipe.toml: name: a string"));
+        assert!(matches!(name(&top), Err(NoRecipe::Line(l)) if l.starts_with("recipe.toml: name: a string")));
         put(&r, "recipe.toml", 0o644, "name = \n");
-        assert!(declared_name(&r).unwrap_err().starts_with("recipe.toml: line 1, column "));
+        assert!(matches!(name(&top), Err(NoRecipe::Line(l)) if l.starts_with("recipe.toml: line 1, column ")));
+        // Never through a symlink, as the walk reads it: a file elsewhere is not read.
+        let elsewhere = r.join("elsewhere.toml");
+        fs::write(&elsewhere, "name = \"other\"\n").unwrap();
         fs::remove_file(r.join("recipe.toml")).unwrap();
-        assert!(declared_name(&r).unwrap_err().contains("recipe.toml: No such file or directory"));
+        symlink(&elsewhere, r.join("recipe.toml")).unwrap();
+        assert_eq!(name(&top).unwrap_err(), NoRecipe::Line(format!("{} is a symlink; hostside up reads the recipe directory of the checkout itself, not through a symlink", r.join("recipe.toml").display())));
+        fs::remove_file(r.join("recipe.toml")).unwrap();
+        assert_eq!(name(&top).unwrap_err(), NoRecipe::Missing);
+        // A FIFO is not a recipe.toml, and is not opened to block on.
+        assert!(std::process::Command::new("mkfifo").arg(r.join("recipe.toml")).status().unwrap().success());
+        assert_eq!(name(&top).unwrap_err(), NoRecipe::Missing);
+    }
+
+    /// `up` looks at `.hostside/capabilities.toml` as itself: there or not, and a link refused
+    /// like the recipe directory's own (item 10).
+    #[test]
+    fn a_linked_capabilities_file_is_refused() {
+        let top = scratch().join("caps");
+        put(&top, ".hostside/env/recipe.toml", 0o644, "name = \"dev\"\n");
+        assert!(!checkout_recipe(&top).unwrap().capabilities_file);
+        put(&top, ".hostside/capabilities.toml", 0o644, "x = 1\n");
+        assert!(checkout_recipe(&top).unwrap().capabilities_file);
+        fs::remove_file(top.join(".hostside/capabilities.toml")).unwrap();
+        let elsewhere = scratch().join("elsewhere.toml");
+        fs::write(&elsewhere, "x = 1\n").unwrap();
+        symlink(&elsewhere, top.join(".hostside/capabilities.toml")).unwrap();
+        assert_eq!(
+            checkout_recipe(&top).unwrap_err(),
+            NoRecipe::Line(format!("{} is a symlink; hostside up reads the recipe directory of the checkout itself, not through a symlink", top.join(".hostside/capabilities.toml").display()))
+        );
+        // A dangling one too: it is not followed to see.
+        fs::remove_file(&elsewhere).unwrap();
+        assert!(matches!(checkout_recipe(&top), Err(NoRecipe::Line(l)) if l.contains("capabilities.toml is a symlink")));
     }
 
     /// A recipe directory inside the source is never matched: its files are entries already.
@@ -2901,8 +3387,9 @@ mod tests {
         assert!(read_from(&plain, Some(&s)).is_err());
     }
 
-    /// The recipe directory is recognised by what it is (device and inode), not by how its path
-    /// is spelled: reached through a link, it is still the one inside the source.
+    /// The recipe directory is recognised by what it is (device and inode), not by how the
+    /// source's path is spelled: the source reached through a link still holds it. (The recipe
+    /// directory itself is never reached through a link.)
     #[test]
     fn the_recipe_directory_is_known_by_identity_not_by_its_path() {
         let s = source_dir();
@@ -2911,14 +3398,19 @@ mod tests {
         put(&inner, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\ninclude = [\"**/Cargo.toml\"]\n");
         put(&inner, "setup.sh", 0o755, SETUP);
         put(&inner, "Cargo.toml", 0o644, "mine");
-        let via = scratch().join("recipe-link");
-        symlink(&inner, &via).unwrap();
-        let (_, packed) = read_from(&via, Some(&s)).unwrap();
+        let via = scratch().join("source-link");
+        symlink(&s, &via).unwrap();
+        let (_, packed) = read_from(&inner, Some(&via)).unwrap();
         assert_eq!(packed.included, ["deps/Cargo.toml", "deps/crates/a/Cargo.toml", "deps/crates/b/Cargo.toml"]);
         // And the source itself reached through a link, with the recipe directory the source: nothing.
         let link = scratch().join("src-link");
         symlink(&inner, &link).unwrap();
-        assert_eq!(include_lines(&via, Some(&link)).len(), 1);
+        let lines = include_lines(&inner, Some(&link));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("recipe.toml: include: "), "the source is taken and the recipe directory is not read from it: {lines:?}");
+        let recipe_link = scratch().join("recipe-link");
+        symlink(&inner, &recipe_link).unwrap();
+        assert!(read_from(&recipe_link, Some(&s)).unwrap_err()[0].contains("recipe-link is a symbolic link"));
     }
 
     /// `[sandbox] keep`: absent is no default, `false` is the default of not keeping.

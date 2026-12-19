@@ -41,3 +41,13 @@ not, though a better way to close one is welcome as an issue.
 - It does not judge what a pushed commit contains, does not tell the
   processes of one sandbox apart, and puts every upstream credential in one
   gateway process ([docs/cap.md](docs/cap.md), *Known weaknesses*).
+- On your machine, `hostside up` and `hostside environment build` hold a
+  cloned repository to their rules: what a clone brings (its tracked files,
+  its links and their names) cannot get a file from outside the checkout's
+  recipe directory uploaded, or your capabilities or keys sent without your
+  approval of that project on that host. They do not defend against a `.git`
+  directory someone else wrote (an unpacked archive, a copied working tree):
+  git itself runs what such a directory configures, so do not run
+  `hostside up`, or any git tool, in one. Your environment, your `PATH` and
+  the other processes on your machine are yours, and are trusted
+  ([docs/cli.md](docs/cli.md), `up`).

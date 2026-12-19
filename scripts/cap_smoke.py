@@ -5295,18 +5295,25 @@ while True:
               and all(recorder_key(row) == bearer(keys[1]) for row in later),
               f"earlier={len(earlier)} later={len(later)}")
 
-        # The just-checked call used keys[1]. Renew while the same guest runs,
-        # then refuse an unknown upstream and prove the renewed key remains.
-        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", {"keys": {"api": keys[0]}})
+        # The just-checked call used keys[1]. Renew while the same guest runs (proposal 0016,
+        # R-112: the body is the part as the client has it now, with fresh keys), then refuse
+        # HS-197's keys-only body and a part whose upstream moved, and prove the renewed key remains.
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", part(keys[0]))
         before_renewed = len(requests)
         st2, out, err, last, waited, _ = call_until_success(name, keys[0])
         check("15.6 running renewal forwards the new key", st == 204 and ok_command(st2, last)
               and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None
               and len(requests) == before_renewed + 1 and saw(requests[-1], keys[0]), f"renew={st} waited={waited}s")
-        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", {"keys": {"api": keys[0], "unknown": keys[1]}})
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", {"keys": {"api": keys[1]}})
         e = answer_error(ans)
-        check("15.6 renewal rejects an unknown upstream", st == 422 and e.get("code") == "broker_own_refused"
-              and e.get("where") == "key unknown" and e.get("word") == "no_upstream", f"HTTP {st} code={e.get('code')} word={e.get('word')}")
+        check("15.6 a keys-only renewal body is refused, naming what it lacks", st == 400 and e.get("code") == "broker_bad_request"
+              and "no upstreams and no capabilities" in e.get("message", ""), f"HTTP {st} code={e.get('code')}")
+        moved = part(keys[1])
+        moved["upstreams"]["api"]["base"] = base + "/elsewhere"
+        st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/own/keys", moved)
+        e = answer_error(ans)
+        check("15.6 renewal of changed definitions is refused changed", st == 422 and e.get("code") == "broker_own_refused"
+              and e.get("where") == "upstream api" and e.get("word") == "changed", f"HTTP {st} code={e.get('code')} word={e.get('word')}")
         before_refused = len(requests)
         st, out, err, last, waited, _ = call_until_success(name, keys[0])
         check("15.6 refused renewal leaves the new key in force", ok_command(st, last)
@@ -5492,9 +5499,11 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
         tokens = mock.tokens().get("tokens", [])
         if not check("15b stand-in minted a recognisable token", bool(tokens) and tokens[0].get("token", "").startswith("tok-")):
             return
-        # The real client reads a mode-0600 file and trusts the digest of the exact TOML bytes.
+        # The real client: the file is imported into the caller's own capabilities file, by the
+        # digest of its exact bytes (proposal 0016, R-109), and a start names both capabilities
+        # with --grant, which the caller's own file supplies (R-95).
         with tempfile.TemporaryDirectory(prefix="own-git-client-") as tmp:
-            caps = os.path.join(tmp, "capabilities.toml")
+            caps = os.path.join(tmp, "team-capabilities.toml")
             text = (f'[upstreams.gh]\nkind="github_app"\napp_id=5252\ninstallations={{"{ORG}"=7}}\n'
                     f'api_base="{mock.url}"\ngit_base="{mock.url}"\nprivate_key={{file="{key_path}"}}\n'
                     f'[capabilities."repo.fetch"]\nkind="git_fetch"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="read"}}\n'
@@ -5502,7 +5511,11 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
             with open(caps, "w", encoding="utf-8") as f:
                 f.write(text)
             digest = "sha256:" + hashlib.sha256(text.encode()).hexdigest()
-            proc = subprocess.run([hostside_bin, "--sock", sock, "--json", "new", "--own", caps, "--trust", digest], capture_output=True, text=True, timeout=300)
+            env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(tmp, "config"), XDG_STATE_HOME=os.path.join(tmp, "state"))
+            imported = subprocess.run([hostside_bin, "capabilities", "import", caps, "--trust", digest], capture_output=True, text=True, timeout=60, env=env)
+            check("15b hostside capabilities import takes the App file", imported.returncode == 0, f"exit={imported.returncode}")
+            proc = subprocess.run([hostside_bin, "--sock", sock, "--json", "new", "--grant", "repo.fetch", "--grant", "repo.push"],
+                                  capture_output=True, text=True, timeout=300, env=env, stdin=subprocess.DEVNULL)
             try:
                 cli_box = json.loads(proc.stdout)
             except ValueError:
@@ -5510,8 +5523,9 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
             cli_name = cli_box.get("name")
             if cli_name:
                 names.append(cli_name)
-            check("15b hostside new sends the App file and lists both own names", proc.returncode == 0
-                  and cli_box.get("own") == ["repo.fetch", "repo.push"] and bool(cli_name), f"exit={proc.returncode}")
+            check("15b hostside new --grant sends both from the caller's file, holds both and grants both", proc.returncode == 0
+                  and cli_box.get("own") == ["repo.fetch", "repo.push"] and sorted(cli_box.get("grants") or []) == ["repo.fetch", "repo.push"]
+                  and bool(cli_name), f"exit={proc.returncode} own={cli_box.get('own')} grants={cli_box.get('grants')}")
         extra = [("pem1", body_lines[0]), ("pem2", body_lines[1]), ("pem3", body_lines[2]), ("token", tokens[0]["token"])]
         dummy = ["unused-search-" + secrets.token_hex(32) for _ in range(3)]
         search = phase15_search(sock, name, other, dummy, "http://unused-search-" + secrets.token_hex(16),

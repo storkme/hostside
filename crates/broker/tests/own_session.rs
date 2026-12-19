@@ -311,7 +311,7 @@ async fn a_revoke_of_a_running_session_with_own_capabilities_sends_revoke_and_na
     assert!(again.json().get("own_removed").is_none(), "{}", text(&again));
     assert_eq!(grants_calls(&h).len(), 2, "{:?}", grants_calls(&h));
     assert_eq!(grants_calls(&h)[1], json!({"grants": {}, "own_grants": [], "revoke": true}));
-    let renewal = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some(json!({"keys": {"search": "OWN-RENEW-KEY-a1"}}))).await;
+    let renewal = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some({ let mut v = own(); v["keys"] = json!({"search": "OWN-RENEW-KEY-a1"}); v })).await;
     assert_eq!((renewal.status, renewal.code().as_str()), (403, "broker_refused"));
     // From then on: the field is refused for a resume of it and for a copy of it, by the code a
     // widening of a revoked sandbox gets, in the fixed sentences.
@@ -476,7 +476,7 @@ async fn a_revoked_sandbox_still_running_gains_nothing_of_its_client_s() {
     assert_eq!((r.status, r.code().as_str(), r.json()["error"]["message"].clone()), (403, "broker_widen", json!(says)), "{}", text(&r));
     let r = resume(&h, &name, json!({"grants": ["weather.now"]})).await;
     assert_eq!((r.status, r.code().as_str(), r.json()["error"]["message"].clone()), (403, "broker_widen", json!(says)), "{}", text(&r));
-    let r = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some(json!({"keys": {"search": key()}}))).await;
+    let r = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some({ let mut v = own(); v["keys"] = json!({"search": key()}); v })).await;
     assert_eq!((r.status, r.code().as_str(), r.json()["error"]["message"].clone()), (403, "broker_refused", json!("this sandbox was revoked by an operator: its client's keys are not renewed")), "{}", text(&r));
     assert_eq!(grants_calls(&h).len(), calls, "nothing sent to the runner");
     assert_eq!(h.sql::<String>(&format!("SELECT grants FROM sandboxes WHERE name = '{name}'")), "[]");

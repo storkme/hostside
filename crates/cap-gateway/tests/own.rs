@@ -332,6 +332,20 @@ impl Runner {
         self.say(msg).await
     }
 
+    /// A renewal of `slot`'s own part (proposal 0016, `R-112`): the part with fresh keys, and
+    /// `renew: true`; the grants as [`Runner::set`] gives them.
+    /// A renewal's line (proposal 0016, `R-112`): every capability of the part granted, in
+    /// `own_grants` (HS-206), the menu's `grants` empty, and `"renew": true`.
+    async fn renew(&mut self, slot: u16, uid: u32, sandbox: &str, own: Value) -> Value {
+        let names: Vec<String> = own["capabilities"].as_object().unwrap().keys().cloned().collect();
+        self.say(json!({
+            "op": "set", "slot": slot, "uid": uid, "generation": GENERATION,
+            "principal": {"client": "agent-a", "sandbox": sandbox, "session": "s-1", "trusted": true},
+            "grants": {}, "own_grants": names, "own": own, "renew": true,
+        }))
+        .await
+    }
+
     async fn clear(&mut self, slot: u16) -> Value {
         self.say(json!({"op": "clear", "slot": slot})).await
     }
@@ -852,7 +866,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     assert!(rig.own_of(UID_A).is_some_and(|s| Arc::ptr_eq(&s, &kept)));
 
     // Every word the gateway may say is one of the closed list, and the log's line ends with it.
-    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "over_body_max_bytes", "over_concurrent", "over_max_secs", "over_per_minute", "over_response_max_bytes", "per_day", "socket", "too_many", "untrusted", "upstream"];
+    let words = ["address", "bad_definition", "changed", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "over_body_max_bytes", "over_concurrent", "over_max_secs", "over_per_minute", "over_response_max_bytes", "per_day", "socket", "too_many", "untrusted", "upstream"];
     assert_eq!(own::WORDS, words);
     let log = logged();
     let said: Vec<&str> = log
@@ -1060,6 +1074,86 @@ async fn renewing_keys_keeps_inflight_calls_and_refusal_keeps_new_keys() {
     let calls = rig.hub.calls();
     assert_eq!(calls[0].header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
     assert_eq!(calls[1].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
+}
+
+/// A renewal (proposal 0016, `R-112`) takes fresh keys only for the definitions the slot holds:
+/// the same ones swap the keys and a call in flight finishes; a changed upstream (its base),
+/// a capability's methods or its path, an upstream or a capability added or gone, is refused
+/// `changed`, naming the first that differs, and the slot keeps the keys it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_takes_keys_only_for_the_definitions_held() {
+    let rig = Rig::new(true, None).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let mut held = part(&base, "/static/a", KEY_A);
+    held["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 100, "concurrent": 4});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
+    // The same definitions, a call in flight: the keys swap, and the call finishes.
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == 1).await;
+    let mut fresh = held.clone();
+    fresh["keys"]["engine"] = json!(KEY_B);
+    assert_eq!(runner.renew(SLOT_A, UID_A, "sw-a-1", fresh.clone()).await, json!({"ok": true}));
+    rig.hub.knob(|k| k.stall = None);
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(parse(&raw).status, 200, "the call in flight finished");
+    assert_eq!(rig.hub.calls()[0].header("authorization"), Some(format!("Bearer {KEY_A}").as_str()), "with the keys it began with");
+    // Each change: refused by name, the keys KEY_B still used.
+    let changed = |f: &dyn Fn(&mut Value)| {
+        let mut p = fresh.clone();
+        p["keys"]["engine"] = json!(KEY_A);
+        f(&mut p);
+        p
+    };
+    let cases: Vec<(Value, &str)> = vec![
+        (changed(&|p| p["upstreams"]["engine"]["base"] = json!("https://elsewhere.example.com")), "own: upstream engine: changed"),
+        (changed(&|p| p["capabilities"]["search.query"]["methods"] = json!(["GET", "POST"])), "own: capability search.query: changed"),
+        (changed(&|p| p["capabilities"]["search.query"]["path_template"] = json!("/static/b/{id}")), "own: capability search.query: changed"),
+        (
+            changed(&|p| {
+                p["upstreams"]["extra"] = json!({ "kind": "http", "base": base.clone(), "auth": { "kind": "bearer" } });
+                p["capabilities"]["extra.read"] = json!({ "kind": "http_route", "upstream": "extra", "methods": ["GET"], "path_template": "/static/x/{id}" });
+                p["keys"]["extra"] = json!(KEY_A);
+            }),
+            "own: upstream extra: changed",
+        ),
+        (
+            changed(&|p| {
+                p["capabilities"]["also.read"] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/static/y/{id}" });
+            }),
+            "own: capability also.read: changed",
+        ),
+    ];
+    for (p, says) in cases {
+        assert_eq!(runner.renew(SLOT_A, UID_A, "sw-a-1", p).await, json!({"ok": false, "error": says}));
+        assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.status, 200);
+        assert_eq!(rig.hub.calls().last().unwrap().header("authorization"), Some(format!("Bearer {KEY_B}").as_str()), "{says}: the keys it had");
+    }
+    // A `changed` refusal with a call in flight: the slot's part, and its calls, as they were.
+    rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
+    let before = rig.hub.calls().len();
+    let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
+    waiting.write_all(&request("GET", &own_call("/static/a", 2), &[], b"")).await.unwrap();
+    until("the call is with the API", || rig.hub.calls().len() == before + 1).await;
+    let moved = changed(&|p| p["upstreams"]["engine"]["base"] = json!("https://elsewhere.example.com"));
+    assert_eq!(runner.renew(SLOT_A, UID_A, "sw-a-1", moved).await, json!({"ok": false, "error": "own: upstream engine: changed"}));
+    rig.hub.knob(|k| k.stall = None);
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.unwrap().unwrap();
+    assert_eq!(parse(&raw).status, 200, "the call in flight finished under the part it began on");
+    assert_eq!(rig.hub.calls()[before].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
+    // An upstream gone: the slot holding two, a renewal of one.
+    let mut two = fresh.clone();
+    two["upstreams"]["extra"] = json!({ "kind": "http", "base": base.clone(), "auth": { "kind": "bearer" } });
+    two["capabilities"]["extra.read"] = json!({ "kind": "http_route", "upstream": "extra", "methods": ["GET"], "path_template": "/static/x/{id}" });
+    two["keys"]["extra"] = json!(KEY_B);
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(two)).await, json!({"ok": true}));
+    assert_eq!(runner.renew(SLOT_A, UID_A, "sw-a-1", fresh.clone()).await, json!({"ok": false, "error": "own: upstream extra: changed"}));
+    // A slot that holds no part: nothing to renew.
+    assert_eq!(runner.renew(SLOT_B, UID_B, "sw-b-1", fresh).await, json!({"ok": false, "error": "own: part: changed"}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1953,9 +2047,14 @@ async fn renewal_after_restart_with_lower_ceiling_registers_nothing() {
     let rig = Rig::build(true, None, &[], false, low, false).await;
     let mut runner = Runner::claim(&rig, INSTANCE, json!([[SLOT_A, GENERATION]])).await;
     p["keys"]["engine"] = json!(KEY_B);
-    let answer = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await;
+    let answer = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p.clone())).await;
     assert_eq!(answer["error"], "own: capability search.query: over_concurrent", "{answer}");
     assert!(rig.gw.table.held_by(UID_A).is_none(), "renewal registered nothing");
+    // A key renewal (`"renew": true`) of the same part is judged against the ceiling first too:
+    // the part is over it, whatever the slot holds, and nothing is registered.
+    let answer = runner.renew(SLOT_A, UID_A, "sw-a-1", p).await;
+    assert_eq!(answer["error"], "own: capability search.query: over_concurrent", "{answer}");
+    assert!(rig.gw.table.held_by(UID_A).is_none(), "a key renewal registered nothing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

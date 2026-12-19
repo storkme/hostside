@@ -86,7 +86,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "status",
         Io {
-            human: "your client as `key  value` lines: budget, profile rule, profiles, own hosts, grants, grant sets, caps and usage",
+            human: "your client as `key  value` lines: budget, trusted, profile rule, profiles, own hosts, grants, grant sets, caps and usage",
             json: "GET /v1/status: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -201,6 +201,30 @@ const TABLE: &[(&str, Io)] = &[
     (
         "renew",
         Io { human: "one line: `BOX keys renewed: UPSTREAMS`", json: "nothing (a 204 has no body)", ends: ORDINARY },
+    ),
+    (
+        "capabilities",
+        Io {
+            human: "your capabilities file's table: each capability with its methods, paths, host and key source (a helper's name, not its command); on stderr one line when it has none",
+            json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "capabilities import",
+        Io {
+            human: "FILE's table and the question on stderr; when it is approved, on stderr one line: `added NAMES to PATH`",
+            json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "capabilities review",
+        Io {
+            human: "FILE's table, and for each capability whether your file has none of that name, the same one, or a different one, then both",
+            json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
+            ends: ORDINARY,
+        },
     ),
     (
         "notices",

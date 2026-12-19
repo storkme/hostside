@@ -93,11 +93,15 @@ pub const BAD_DEFINITION: &str = "bad_definition";
 pub const SOCKET: &str = "socket";
 /// The sender is not a trusted client (`NG-66`, `H-62`): from any other, the field is refused.
 pub const UNTRUSTED: &str = "untrusted";
+/// A renewal's part whose upstreams or capabilities are not the ones the slot holds (proposal
+/// 0016, `R-112`): its keys are not taken, so that a key never goes to a host its definition no
+/// longer names.
+pub const CHANGED: &str = "changed";
 
 /// Every word a refusal of an own part ends with (docs/cap.md, *Own
 /// capabilities*). A closed list: the runner's log may carry the gateway's
 /// `error` whole, and a client reads it, so nothing a sender wrote is in it.
-pub const WORDS: [&str; 18] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, OVER_BODY_MAX_BYTES, OVER_CONCURRENT, OVER_MAX_SECS, OVER_PER_MINUTE, OVER_RESPONSE_MAX_BYTES, PER_DAY, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
+pub const WORDS: [&str; 19] = [ADDRESS, BAD_DEFINITION, CHANGED, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, OVER_BODY_MAX_BYTES, OVER_CONCURRENT, OVER_MAX_SECS, OVER_PER_MINUTE, OVER_RESPONSE_MAX_BYTES, PER_DAY, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
 
 /// The keys an own upstream's definition, its `auth`, an own capability's and
 /// its `ceiling` may hold. Other keys are [`NOT_ALLOWED`], including
@@ -401,6 +405,23 @@ impl Kept {
     pub fn same_definitions(&self, other: &Kept) -> bool {
         self.raw.get("upstreams") == other.raw.get("upstreams")
             && self.raw.get("capabilities") == other.raw.get("capabilities")
+    }
+
+    /// A renewal's part against the one this kept (`R-112`): `Ok` where its upstreams and
+    /// capabilities are these, exactly; else the refusal, naming the first upstream (by name)
+    /// and then the first capability that differs, is missing, or is new.
+    pub fn renewal_of(&self, other: &Kept) -> Result<(), Refused> {
+        let empty = serde_json::Map::new();
+        let table = |k: &Kept, t: &str| k.raw.get(t).and_then(Value::as_object).unwrap_or(&empty).clone();
+        for (kind, t, plain) in [("upstream", "upstreams", config::valid_plain_name as fn(&str) -> bool), ("capability", "capabilities", config::valid_cap_name)] {
+            let (old, new) = (table(self, t), table(other, t));
+            let names: std::collections::BTreeSet<String> = old.keys().chain(new.keys()).cloned().collect();
+            let first = names.into_iter().find(|n| old.get(n) != new.get(n));
+            if let Some(name) = first {
+                return Err(Refused::of(kind, &name, plain(&name), CHANGED));
+            }
+        }
+        Ok(())
     }
 
     pub fn carry_calls_from(&mut self, old: &Kept) {
@@ -950,6 +971,17 @@ mod tests {
         let socket_part = json!({"upstreams":{"tool":{"kind":"unix","socket":"tool.sock"}},"capabilities":{}});
         assert_eq!(judge_for_client(&socket_part, &Setting::default(), "alpha").unwrap_err().to_string(), "own: upstream tool: socket");
         said.insert(SOCKET);
+        // `changed` is a renewal's, against the part the slot holds (proposal 0016, `R-112`).
+        let held = json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example" } }, "capabilities": {}, "keys": {} });
+        let kept = |v: &Value| Kept::new(v.clone(), judge(v, &Setting::default()).unwrap());
+        let mut moved = held.clone();
+        moved["upstreams"]["search"]["base"] = json!("https://y.example");
+        assert_eq!(kept(&held).renewal_of(&kept(&moved)).unwrap_err().to_string(), "own: upstream search: changed");
+        let mut odd = held.clone();
+        odd["upstreams"]["Odd!"] = json!({ "kind": "http", "base": "https://y.example" });
+        assert_eq!(kept(&held).renewal_of(&Kept::new(odd, kept(&held).set)).unwrap_err().to_string(), "own: upstream (name): changed");
+        assert!(kept(&held).renewal_of(&kept(&held)).is_ok());
+        said.insert(CHANGED);
         // `upstream` is said by the test above, and `untrusted` by the table's,
         // which alone knows the sender.
         for word in WORDS {
@@ -1165,7 +1197,17 @@ mod tests {
             assert_eq!(err, format!("own: capability search.query: {word}"));
             said.insert(word.to_string());
         }
-        assert_eq!(said, WORDS.iter().filter(|w| **w != UNTRUSTED && **w != SOCKET).map(|w| w.to_string()).collect(), "every other word is said by a broken recognisable definition");
+        assert_eq!(said, WORDS.iter().filter(|w| **w != UNTRUSTED && **w != SOCKET && **w != CHANGED).map(|w| w.to_string()).collect(), "every other word is said by a broken recognisable definition");
+        // A renewal's `changed` names the place alone, whatever differs.
+        let whole = Kept::new(good.clone(), judge(&good, &setting).unwrap());
+        for (what, part) in &broken {
+            let other = Kept::new(part.clone(), Arc::clone(&whole.set));
+            if let Err(err) = whole.renewal_of(&other) {
+                for text in [format!("{err:?}"), format!("{err:#?}"), err.to_string()] {
+                    clean(what, &text);
+                }
+            }
+        }
 
         // Through the table, as the runner is answered: the `set`'s error for a part, and for a
         // sender that is not trusted, the one word the table alone says.

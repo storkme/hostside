@@ -286,6 +286,11 @@ impl OwnBody {
     pub fn get(&self) -> &Value {
         &self.0
     }
+
+    /// The upstreams its keys are for, by name: what an audit row may say of a renewal.
+    pub fn key_names(&self) -> Vec<String> {
+        self.0.get("keys").and_then(Value::as_object).map(|k| k.keys().cloned().collect()).unwrap_or_default()
+    }
 }
 
 impl std::fmt::Debug for OwnBody {
@@ -647,8 +652,8 @@ impl Runner {
     /// resume's `own` is, and not that the sandbox stopped; a missing guest's
     /// `not_found` keeps its code, and the caller answers it `broker_not_running`, as every
     /// other `not_found` of a renewal is mapped.
-    pub async fn own_keys(&self, id: &str, keys: &Value) -> Result<Guest, RunnerError> {
-        let bytes = Bytes::from(json!({"keys": keys}).to_string());
+    pub async fn own_keys(&self, id: &str, part: &OwnBody) -> Result<Guest, RunnerError> {
+        let bytes = Bytes::from(json!({"own": part.0}).to_string());
         if bytes.len() > BODY_MAX {
             return Err(RunnerError::TooBig(bytes.len()));
         }

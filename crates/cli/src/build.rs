@@ -26,7 +26,18 @@ pub struct Request<'a> {
     /// `--source`: where the recipe's `include` files are read from (none: the checkout that
     /// holds `dir`).
     pub source: Option<recipe::Source<'a>>,
+    /// Who supplies the names of the build's `grants` (proposal 0016, `R-105`): given the recipe
+    /// and the client's status, the fields the build's create carries for them (`grants` written
+    /// out, and an own part when the caller's own file supplies some), or the line that refuses
+    /// the build. Asked just before the create, after every check: nothing of the caller's is
+    /// sent before it answers. Without it the create names the recipe's `grants` as they are.
+    pub supply: Option<&'a Supply<'a>>,
 }
+
+/// [`Request::supply`].
+/// Its third argument says the build was skipped as unchanged: nothing is built or sent, and
+/// the hook judges what it would ask (its fields are not used).
+pub type Supply<'a> = dyn Fn(&Recipe, &Value, bool) -> Result<serde_json::Map<String, Value>, String> + 'a;
 
 /// Where a person is told what happens. Lines are without any `hostside: ` prefix: the front
 /// that prints them adds its own (and does the same for [`Failed::stderr`]).
@@ -371,7 +382,7 @@ impl<'a> Ctx<'a> {
     /// A line for a person: one physical line whatever the names in it (control characters
     /// escaped, a backslash doubled), as the recipe's own lines are.
     fn say(&mut self, s: &str) {
-        self.p.line(&recipe::escape(s));
+        self.p.line(&crate::display::escape_display(s));
     }
 
     fn at(&mut self, step: Step) {
@@ -531,6 +542,21 @@ impl<'a> Ctx<'a> {
         };
         if let (true, Some((e, raw))) = (req.if_changed, &existing) {
             if e.get("recipe").and_then(Value::as_str) == Some(digest.as_str()) && e.get("stale").and_then(Value::as_bool) == Some(false) {
+                // The names are judged all the same: `up`'s sandbox comes next, and a `--trust`
+                // is judged on every path.
+                if let Some(supply) = req.supply {
+                    let status = match self.g(c.json(Method::GET, "/v1/status", None)).await {
+                        Err(Signalled) => return Err(self.signalled_early()),
+                        Ok(Ok((v, _))) => v,
+                        Ok(Err(e)) => return Err(self.read_failed(Bad::of(e), "the read of the status")),
+                    };
+                    if let Err(line) = supply(&r, &status, true) {
+                        self.at(Step::Checks);
+                        self.say(&line);
+                        self.st.lines = vec![crate::display::escape_display(&line)];
+                        return Err(self.done(Outcome::Refused, Step::Checks));
+                    }
+                }
                 return Ok(Done::Unchanged(Env::of(e.clone(), raw.clone()).with_hosts(&recipe::hosts(&r))));
             }
         }
@@ -566,7 +592,7 @@ impl<'a> Ctx<'a> {
             }
         }
         if !verdict.problems.is_empty() {
-            self.st.lines = verdict.problems.iter().map(|l| recipe::escape(l)).collect();
+            self.st.lines = verdict.problems.iter().map(|l| crate::display::escape_display(l)).collect();
             for l in self.st.lines.clone() {
                 self.p.line(&l);
             }
@@ -584,10 +610,20 @@ impl<'a> Ctx<'a> {
         if self.signalled_now().await {
             return Err(self.interrupted_alone("interrupted; nothing was made"));
         }
-        // 4. The sandbox.
+        // 4. The sandbox. Its names supplied first (`R-105`): a refusal here makes nothing.
+        let mut body = recipe::create_body(&r);
+        if let Some(supply) = req.supply {
+            match supply(&r, &status, false) {
+                Ok(fields) => body.as_object_mut().expect("a create's body is an object").extend(fields),
+                Err(line) => {
+                    self.say(&line);
+                    self.st.lines = vec![crate::display::escape_display(&line)];
+                    return Err(self.done(Outcome::Refused, Step::Checks));
+                }
+            }
+        }
         self.at(Step::Create);
         self.create_sent = true;
-        let mut body = recipe::create_body(&r);
         if let Some(ms) = req.wait_ms {
             body["wait_ms"] = json!(ms);
         }
@@ -923,6 +959,9 @@ impl<'a> Ctx<'a> {
                     ));
                     let save = recipe::save_line(name, b, &r.sandbox);
                     self.say(&format!("if it did not, finish it: {save}"));
+                    if let Some(note) = recipe::save_note(r) {
+                        self.say(note);
+                    }
                     self.st.kept = None;
                     self.st.error = None;
                     return Err(self.done(Outcome::Unknown, Step::Put));
@@ -1014,6 +1053,9 @@ impl<'a> Ctx<'a> {
                 }
             }
             out.push(format!("finish it:      {}", recipe::save_line(self.name, &b, &r.sandbox)));
+            if let Some(note) = recipe::save_note(&r) {
+                out.push(format!("                ({note})"));
+            }
             out.push(format!("or delete it:   hostside rm {b}"));
         }
         self.st.kept = kept.then(|| b.clone());
@@ -1021,7 +1063,7 @@ impl<'a> Ctx<'a> {
         self.st.command = why.command;
         self.st.output_tail = why.tail;
         self.st.error = why.error;
-        self.st.stderr = out.iter().map(|l| recipe::escape(l)).collect();
+        self.st.stderr = out.iter().map(|l| crate::display::escape_display(l)).collect();
         self.done(why.outcome, why.step)
     }
 }

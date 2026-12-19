@@ -357,22 +357,54 @@ async fn a_client_s_name_is_not_the_menu_s_egress_grant() {
     assert_eq!(tainted_open(&h.metrics().await), Some(1), "the menu's is");
 }
 
-/// An environment made from a stopped sandbox keeps the menu's granted names alone: a client's
-/// granted name is the client's in that sandbox, so a create from the environment that names the
-/// menu's capability of that name widens, as from an environment with none.
+/// An environment's lists are what its `PUT`'s body wrote (proposal 0016, `R-106`): one made from
+/// a stopped sandbox granted the menu's `git.push` and the client's `search.items` has no list,
+/// and a create from it with nothing named gets the client's default grant set, as any create.
+/// What the record keeps of the sandbox is the menu's granted names alone, as the limit a
+/// `widen` rule judges a create from it against (`R-55`), never a default: a sandbox that held
+/// the client's `git.push` and not the menu's leaves an empty limit, so a create from its
+/// environment that asks the menu's `git.push` is audited as widened for a client with no rule,
+/// and is `broker_widen` once its config writes one.
 #[tokio::test]
-async fn an_environment_keeps_the_menu_s_grants_alone() {
-    let h = start_with(may).await;
-    let s = h.create(ME, json!({"own": part(&["git.push"]), "grants": ["git.push"], "persistent": true})).await;
-    assert_eq!(get(&h, &s).await["grants"], json!(["git.push"]));
+async fn an_environment_has_only_its_body_s_lists_and_its_sandbox_s_menu_grants_as_a_limit() {
+    let h = start_with(by_default).await;
+    let s = h.create(ME, json!({"own": part(&["search.items"]), "grants": ["git.push", "search.items"], "persistent": true})).await;
+    assert_eq!(get(&h, &s).await["grants"], json!(["git.push", "search.items"]));
     h.stop(ME, &s).await;
-    let r = h.call(ME, "PUT", "/v1/environments/ea", Some(json!({"source": {"sandbox": s}, "sandbox": {}}))).await;
+    let r = h.call(ME, "PUT", "/v1/environments/ea", Some(json!({"source": {"sandbox": s}}))).await;
     assert_eq!(r.status, 201, "{}", text(&r));
-    assert_eq!(h.sql::<String>("SELECT grants FROM environments WHERE name = 'ea'"), "[]", "the client's git.push is not the environment's");
-    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "ea"}, "grants": ["git.push"]}))).await;
+    assert_eq!(r.json()["sandbox"], json!({}), "no list written, none kept: {}", text(&r));
+    assert!(r.json().get("grants").is_none() && r.json().get("source_grants").is_none(), "the limit is not shown");
+    assert_eq!(h.sql::<String>("SELECT defaults FROM environments WHERE name = 'ea'"), "{}");
+    assert_eq!(h.sql::<String>("SELECT grants FROM environments WHERE name = 'ea'"), "[\"git.push\"]", "the menu's granted name, as the limit; not the client's search.items");
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "ea"}}))).await;
     assert_eq!(r.status, 201, "{}", text(&r));
+    assert_eq!(r.json()["grants"], json!(["git.push"]), "the default set (push), as any create with no list");
     let made = r.json()["name"].as_str().unwrap().to_string();
-    assert_eq!(last_audit(&h, "create", &made)["widened"], json!(true), "the menu's git.push is a widening of the environment's");
+    assert!(last_audit(&h, "create", &made).get("widened").is_none(), "within the limit");
+
+    // The client's git.push, not the menu's: the record's limit is empty.
+    let b = h.create(ME, json!({"own": part(&["git.push"]), "grants": ["git.push"], "persistent": true})).await;
+    h.stop(ME, &b).await;
+    let r = h.call(ME, "PUT", "/v1/environments/eb", Some(json!({"source": {"sandbox": b}, "sandbox": {"wants": ["notes.read"]}}))).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    assert_eq!(h.sql::<String>("SELECT grants FROM environments WHERE name = 'eb'"), "[]", "the client's git.push is not in the limit");
+    assert_eq!(r.json()["sandbox"], json!({"wants": ["notes.read"]}), "the body's list alone");
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "eb"}, "grants": ["git.push"]}))).await;
+    assert_eq!(r.status, 201, "no rule, nothing refused: {}", text(&r));
+    let made = r.json()["name"].as_str().unwrap().to_string();
+    assert_eq!(last_audit(&h, "create", &made)["widened"], json!(true), "the menu's git.push is past the limit");
+    h.stop(ME, &made).await;
+    // The same client under a widen rule: the menu's git.push past the limit is refused.
+    let _ruled = restart(&h, |t| {
+        assert_eq!(t.matches("trusted = true\n").count(), 1);
+        t.replacen("trusted = true\n", "trusted = true\nwiden = \"tighten-only\"\n", 1)
+    })
+    .await;
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "eb"}, "grants": ["git.push"]}))).await;
+    assert_eq!(r.code(), "broker_widen", "{}", text(&r));
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "ea"}, "grants": ["git.push"]}))).await;
+    assert_eq!(r.status, 201, "within ea's limit: {}", text(&r));
 }
 
 // ------------------------------------------------------------------ the verifier's table (stage 2)
@@ -582,4 +614,129 @@ async fn a_runner_from_before_own_grants_fails_closed_with_the_older_runner_answ
     let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"grants": ["git.push"]}))).await;
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
     assert!(r.json()["error"]["message"].as_str().unwrap().contains("An operator's fix: the runner's version"), "{}", text(&r));
+}
+
+// ------------------------------------------------------------------ R-106, R-108: an environment's names
+
+/// An environment of `client`'s with these `sandbox` defaults, made from a stopped kept sandbox.
+async fn env_with(h: &H, client: &str, name: &str, defaults: Value) -> Resp {
+    let s = h.create(client, json!({"persistent": true, "grants": []})).await;
+    h.stop(client, &s).await;
+    h.call(client, "PUT", &format!("/v1/environments/{name}"), Some(json!({"source": {"sandbox": s}, "sandbox": defaults}))).await
+}
+
+/// For a client that may send its own capabilities, an environment's `grants` and `wants` are
+/// not judged against the menu when it is stored; each create from it judges them: a needed name
+/// neither the create's own part nor the menu supplies is refused by name, a wanted one is left
+/// out. The sandbox keeps the environment's lines for the names it has, across a stop.
+#[tokio::test]
+async fn an_environment_s_names_are_judged_at_each_create_from_it() {
+    let h = start_with(may).await;
+    let defaults = json!({
+        "grants": ["git.push", "tracker.read"],
+        "wants": ["errors.read", "notes.read"],
+        "describe": {"tracker.read": "read the team's tracker", "errors.read": "read this service's errors", "git.push": "push the work"},
+    });
+    let r = env_with(&h, ME, "team", defaults.clone()).await;
+    assert_eq!(r.status, 201, "a name the menu lacks is stored for a client that may send its own: {}", text(&r));
+    let env = h.call(ME, "GET", "/v1/environments/team", None).await.json();
+    assert_eq!((&env["sandbox"]["wants"], &env["sandbox"]["describe"]), (&defaults["wants"], &defaults["describe"]), "{env}");
+
+    // No part: tracker.read is the menu's, and the menu has none.
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "team"}}))).await;
+    refused(&r, 403, "broker_widen", "capability grant \"tracker.read\" is not configured for this client", "a needed name nobody supplies");
+
+    // A part that has tracker.read and notes.read, and one more, held.
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "team"}, "own": part(&["notes.read", "spare.read", "tracker.read"])}))).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    let name = r.json()["name"].as_str().unwrap().to_string();
+    let o = get(&h, &name).await;
+    assert_eq!(o["grants"], json!(["git.push", "notes.read", "tracker.read"]), "errors.read, wanted and supplied by nobody, is left out: {o}");
+    assert_eq!(o["own"], json!(["notes.read", "spare.read", "tracker.read"]), "{o}");
+    assert_eq!(o["describe"], json!({"git.push": "push the work", "tracker.read": "read the team's tracker"}), "the lines of the names it has: {o}");
+    // The client's names granted travel in `own_grants`, the menu's alone in `grants` (HS-206).
+    let boot = booted_with(&h);
+    assert_eq!(boot["grants"], json!({"git.push": push_grant()}), "the menu's alone");
+    assert_eq!(boot["own_grants"], json!(["notes.read", "tracker.read"]), "a client's name is the client's");
+
+    // Kept across a stop, with the names.
+    h.stop(ME, &name).await;
+    assert_eq!(get(&h, &name).await["describe"], o["describe"], "a stopped sandbox keeps its lines");
+
+    // A create that states its grants takes none of the environment's names.
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "team"}, "grants": []}))).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    let o = get(&h, r.json()["name"].as_str().unwrap()).await;
+    assert!(o.get("describe").is_none() && o["grants"] == json!([]), "{o}");
+}
+
+/// `wants` alone is a list of its own: the client's default grant set is not added. And a
+/// client that may not send its own capabilities stores `wants` unjudged too (a name nobody
+/// supplies is left out at the create), while its `grants` are judged at the store as ever.
+#[tokio::test]
+async fn wants_are_never_judged_against_the_menu_when_stored() {
+    let h = start_with(|s| by_default(s).replacen("[clients.chatbot-b]\n", "[clients.chatbot-b]\nenvironments_max = 2\n", 1)).await;
+    assert_eq!(env_with(&h, ME, "wanting", json!({"wants": ["errors.read", "git.push"]})).await.status, 201);
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "wanting"}}))).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    assert_eq!(get(&h, r.json()["name"].as_str().unwrap()).await["grants"], json!(["git.push"]), "wanted and on the menu: granted, and no default set beside it");
+    // `wants` present and empty is a list too: still no default set.
+    assert_eq!(env_with(&h, ME, "wanting-none", json!({"wants": []})).await.status, 201);
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"source": {"environment": "wanting-none"}}))).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    assert_eq!(get(&h, r.json()["name"].as_str().unwrap()).await["grants"], json!([]), "an empty wants: no default set");
+
+    // chatbot-b: own-profiles, and may keep environments.
+    let other = "chatbot-b";
+    let r = env_with(&h, other, "theirs", json!({"wants": ["errors.read"]})).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    let r = env_with(&h, other, "needs", json!({"grants": ["errors.read"]})).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_widen"), "a client that may not send its own: grants judged at the store: {}", text(&r));
+}
+
+/// The shapes of `wants` and `describe`, each refused at the store in one sentence.
+#[tokio::test]
+async fn an_environment_s_wants_and_describe_are_refused_when_malformed() {
+    let h = start_with(may).await;
+    let long = "x".repeat(121);
+    for (defaults, message) in [
+        (json!({"wants": "notes.read"}), "sandbox.wants must be an array of capability names (strings, by the rule for a grant's name)"),
+        (json!({"wants": ["Notes"]}), "sandbox.wants must be an array of capability names (strings, by the rule for a grant's name)"),
+        (json!({"grants": ["notes.read"], "wants": ["notes.read"]}), "sandbox.wants: \"notes.read\" is in sandbox.grants too; a name is needed or wanted, not both"),
+        (json!({"grant_set": "push", "wants": ["notes.read"]}), "cannot combine wants with grant_set; name grants instead"),
+        (json!({"grant_set": "push", "wants": []}), "cannot combine wants with grant_set; name grants instead"),
+        (json!({"wants": ["notes.read"], "describe": {"other.read": "a line"}}), "sandbox.describe: \"other.read\" is in neither sandbox.grants nor sandbox.wants"),
+        (json!({"wants": ["notes.read"], "describe": {"notes.read": long}}), "sandbox.describe: \"notes.read\" must be one line of 1 to 120 characters, none a control, invisible or line-separator character"),
+        (json!({"wants": ["notes.read"], "describe": {"notes.read": "two\nlines"}}), "sandbox.describe: \"notes.read\" must be one line of 1 to 120 characters, none a control, invisible or line-separator character"),
+        (json!({"wants": ["notes.read"], "describe": ["notes.read"]}), "sandbox.describe must be an object of capability names and lines"),
+        (json!({"grants": ["Not A Name"]}), "sandbox.grants: \"Not A Name\" is not a capability's name"),
+        // A line a terminal would not show as it is (bidi, zero-width, a line separator): not printable.
+        (json!({"wants": ["notes.read"], "describe": {"notes.read": "safe \u{202E}txt.exe"}}), "sandbox.describe: \"notes.read\" must be one line of 1 to 120 characters, none a control, invisible or line-separator character"),
+        (json!({"wants": ["notes.read"], "describe": {"notes.read": "a\u{200B}b"}}), "sandbox.describe: \"notes.read\" must be one line of 1 to 120 characters, none a control, invisible or line-separator character"),
+        (json!({"wants": ["notes.read"], "describe": {"notes.read": "a\u{2028}b"}}), "sandbox.describe: \"notes.read\" must be one line of 1 to 120 characters, none a control, invisible or line-separator character"),
+        // More names than an environment keeps: refused before any two lists are compared.
+        (json!({"grants": many("g", 257)}), "sandbox.grants has 257 entries; an environment keeps at most 256"),
+        (json!({"wants": many("w", 257)}), "sandbox.wants has 257 entries; an environment keeps at most 256"),
+        (json!({"wants": many("w", 3), "describe": many_lines(257)}), "sandbox.describe has 257 entries; an environment keeps at most 256"),
+    ] {
+        let r = env_with(&h, ME, "shapes", defaults.clone()).await;
+        refused(&r, 400, "broker_bad_request", message, &format!("{defaults}"));
+    }
+    // 256 of each is kept.
+    let mut lines = serde_json::Map::new();
+    for i in 0..256 {
+        lines.insert(format!("w.{i}"), json!("a line"));
+    }
+    let r = env_with(&h, ME, "full", json!({"grants": many("g", 256), "wants": many("w", 256), "describe": lines})).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+}
+
+/// `n` capability names `{prefix}.0` ...
+fn many(prefix: &str, n: usize) -> Value {
+    json!((0..n).map(|i| format!("{prefix}.{i}")).collect::<Vec<_>>())
+}
+
+/// `n` describe lines, for names `d.0` ...
+fn many_lines(n: usize) -> Value {
+    Value::Object((0..n).map(|i| (format!("d.{i}"), json!("a line"))).collect())
 }

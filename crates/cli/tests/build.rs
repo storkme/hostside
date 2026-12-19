@@ -29,8 +29,32 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside")
 }
 
-async fn hs(sock: &Path, args: &[&str]) -> Out {
+/// A configuration and a state directory of this test process's own (HS-199): no test reads
+/// the caller's capabilities file or writes the trusted-capabilities file of whoever runs them.
+fn own_dirs() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("hostside-build-test-xdg-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("config")).unwrap();
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        d
+    })
+}
+
+/// The program, with [`own_dirs`] as its XDG configuration and state.
+fn hostside_cmd() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin());
+    isolated(&mut cmd);
+    cmd
+}
+
+/// `cmd` with [`own_dirs`] as its XDG configuration and state.
+fn isolated(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    cmd.env("XDG_CONFIG_HOME", own_dirs().join("config")).env("XDG_STATE_HOME", own_dirs().join("state"))
+}
+
+async fn hs(sock: &Path, args: &[&str]) -> Out {
+    let mut cmd = hostside_cmd();
     cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let o = tokio::time::timeout(Duration::from_secs(60), cmd.spawn().expect("hostside runs").wait_with_output())
@@ -232,8 +256,8 @@ async fn a_script_that_fails_keeps_its_sandbox_and_says_how_to_go_on() {
     assert!(o.stderr.contains(&format!("hostside: the build failed; {name} is kept, stopped (expires ")), "{o:?}");
     assert!(o.stderr.contains(&format!("hostside: its log:        hostside resume {name} && hostside logs {name} c-")), "{o:?}");
     assert!(
-        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --no-grants --mem 512M --keep 7d")),
-        "{o:?}"
+        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --mem 512M --keep 7d\nhostside:                 (it leaves out the recipe's sandbox.grants, grant_set, wants and describe: environment save carries no capabilities; build again to keep them)\n")),
+        "the save line has no list, and the line after it says so (proposal 0016, R-106): {o:?}"
     );
     assert!(o.stderr.contains(&format!("hostside: or delete it:   hostside rm {name}")), "{o:?}");
     // It is kept, and stopped; no environment was made.
@@ -262,7 +286,7 @@ async fn ctrl_c_during_the_script_stops_it_and_keeps_the_sandbox() {
     let sock = h.sock("assistant");
     let d = recipe(SIMPLE, &[]);
     program(&h, "/work/.recipe/setup.sh", Program::Never);
-    let child = tokio::process::Command::new(bin())
+    let child = hostside_cmd()
         .arg("--sock")
         .arg(&sock)
         .args(["environment", "build", "rust-web", path(&d)])
@@ -338,7 +362,7 @@ async fn a_refused_put_keeps_the_sandbox_as_it_was() {
     assert!(o.stderr.contains("broker_widen"), "{o:?}");
     let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: look at it:     hostside resume ")).unwrap_or_else(|| panic!("{o:?}")).trim().to_string();
     assert!(o.stderr.contains(&format!("hostside: the environment was not saved; {name} is kept, stopped (expires ")), "{o:?}");
-    assert!(o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --profile docs --no-grants")), "{o:?}");
+    assert!(o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --profile docs")), "{o:?}");
     let o = hs(&sock, &["--json", "environment", "build", "rust-web", path(&d)]).await;
     let v = json_of(&o);
     assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["error"]["code"].as_str()), (1, Some("refused"), Some("put"), Some("broker_widen")), "{o:?}");
@@ -571,7 +595,7 @@ async fn a_put_not_answered_twice_is_exit_4_with_the_save_line() {
     assert_eq!(puts.len(), 2, "{puts:?}");
     assert_eq!(puts[0], puts[1], "the same body both times");
     assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names sw-assistant-"), "{o:?}");
-    assert!(o.stderr.contains("hostside: if it did not, finish it: hostside environment save rust-web sw-assistant-") && o.stderr.contains("--no-grants --mem 512M"), "{o:?}");
+    assert!(o.stderr.contains("hostside: if it did not, finish it: hostside environment save rust-web sw-assistant-") && o.stderr.contains(" --mem 512M"), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -647,7 +671,7 @@ async fn a_put_that_may_have_sealed_the_disk_is_exit_4() {
 // ------------------------------------------------------------------ signals
 
 async fn spawn_build(sock: &Path, d: &Path) -> tokio::process::Child {
-    tokio::process::Command::new(bin())
+    hostside_cmd()
         .arg("--sock")
         .arg(sock)
         .args(["--json", "environment", "build", "rust-web", path(d)])
@@ -833,7 +857,7 @@ async fn a_regular_file_at_the_socket_path_keeps_the_one_line() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_socket_is_looked_for_after_the_recipe() {
     let run = |args: Vec<String>| async move {
-        let mut cmd = tokio::process::Command::new(bin());
+        let mut cmd = hostside_cmd();
         cmd.args(&args).env_remove("HOSTSIDE_SOCK").env("USER", "").env("LOGNAME", "").env_remove("SUDO_USER");
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let o = cmd.spawn().unwrap().wait_with_output().await.unwrap();
@@ -1186,7 +1210,7 @@ async fn a_lost_put_answer_and_another_made_from_is_exit_4() {
     assert_eq!(o.code, 0, "{o:?}");
     let other = o.stdout.trim().to_string();
     assert_eq!(hs(&sock, &["stop", &other]).await.code, 0);
-    let o = hs(&sock, &["environment", "save", "rust-web", &other, "--profile", "deps-npm", "--no-grants"]).await;
+    let o = hs(&sock, &["environment", "save", "rust-web", &other, "--profile", "deps-npm"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     // The replacement is in: the build's read may go through.
     RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1211,7 +1235,7 @@ async fn a_put_refused_for_the_quota_keeps_the_sandbox() {
     assert_eq!(o.code, 0, "{o:?}");
     let filler = o.stdout.trim().to_string();
     assert_eq!(hs(&sock, &["stop", &filler]).await.code, 0);
-    let o = hs(&sock, &["environment", "save", "other", &filler, "--profile", "deps-npm", "--no-grants"]).await;
+    let o = hs(&sock, &["environment", "save", "other", &filler, "--profile", "deps-npm"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     h.fake.lock().unwrap().release = true;
     let (code, v, err) = ended(child).await;
@@ -1671,7 +1695,7 @@ async fn the_finish_line_names_each_profile_of_a_list() {
     assert!(o.stderr.contains("broker_widen"), "{o:?}");
     let name = o.stderr.lines().find_map(|l| l.strip_prefix("hostside: look at it:     hostside resume ")).unwrap_or_else(|| panic!("{o:?}")).trim().to_string();
     assert!(
-        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --profile docs --profile deps-npm --no-grants")),
+        o.stderr.contains(&format!("hostside: finish it:      hostside environment save rust-web {name} --profile docs --profile deps-npm")),
         "{o:?}"
     );
 }
@@ -1697,7 +1721,7 @@ fn rchar(pid: u32) -> u64 {
 /// a few MiB: no fixed sleep.
 #[cfg(target_os = "linux")]
 async fn spawn_reading(d: &Path) -> tokio::process::Child {
-    let mut cmd = tokio::process::Command::new(bin());
+    let mut cmd = hostside_cmd();
     cmd.arg("--sock").arg("/nonexistent/api.sock").args(["--json", "environment", "build", "rust-web", path(d)]).env_remove("HOSTSIDE_SOCK");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let c = cmd.spawn().unwrap();
@@ -1776,7 +1800,7 @@ async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     };
-    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None };
+    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None, supply: None };
     let mut p = Lines(vec![]);
     let t0 = std::time::Instant::now();
     let r = build::build(|| Ok(hostside_client::api::Client::new("/nonexistent/api.sock")), &req, &mut p, std::future::pending(), past(8)).await;
@@ -1857,7 +1881,7 @@ async fn a_name_with_control_characters_is_one_escaped_line() {
     let v = json_of(&o);
     assert_eq!(o.code, 2, "{o:?}");
     let dir = path(&d);
-    let want: Vec<String> = ["a\\\\b", "del\\x7f", "foo\\nbar\\x1b[0m", "tab\\there\\r"].iter().map(|n| format!("{dir}/{n}: not a file, a directory or a symlink")).collect();
+    let want: Vec<String> = ["a\\\\b", "del\\x7F", "foo\\nbar\\x1B[0m", "tab\\there\\r"].iter().map(|n| format!("{dir}/{n}: not a file, a directory or a symlink")).collect();
     assert_eq!(v["lines"], json!(want), "{v}");
     assert_eq!(o.stderr.lines().count(), 4, "one physical line each: {o:?}");
     for (l, w) in o.stderr.lines().zip(&want) {
@@ -1894,7 +1918,7 @@ async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
     }
     let (relay_sock, seen) = relay_rec(&h, vec![]);
     let top = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
-    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None };
+    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None, supply: None };
     let mut p = Lines(vec![]);
     let stop = std::future::poll_fn(|_| if NOTE.load(Ordering::SeqCst) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending });
     let r = build::build(|| Ok(hostside_client::api::Client::new(&relay_sock)), &req, &mut p, stop, std::future::pending::<()>()).await;
@@ -2069,7 +2093,16 @@ async fn a_recipe_with_include_takes_its_files_from_the_source() {
 
 /// `hs`, run in `cwd`.
 async fn hs_in(sock: &Path, cwd: &Path, args: &[&str]) -> Out {
-    let mut cmd = tokio::process::Command::new(bin());
+    hs_in_with(sock, cwd, args, None).await
+}
+
+/// `hs_in`, with `xdg` as its configuration and state directories (`config/`, `state/`) in place
+/// of the process's own.
+async fn hs_in_with(sock: &Path, cwd: &Path, args: &[&str], xdg: Option<&Path>) -> Out {
+    let mut cmd = hostside_cmd();
+    if let Some(x) = xdg {
+        cmd.env("XDG_CONFIG_HOME", x.join("config")).env("XDG_STATE_HOME", x.join("state"));
+    }
     cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK").current_dir(cwd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let o = tokio::time::timeout(Duration::from_secs(60), cmd.spawn().expect("hostside runs").wait_with_output())
@@ -2077,6 +2110,59 @@ async fn hs_in(sock: &Path, cwd: &Path, args: &[&str]) -> Out {
         .expect("hostside ended within a minute")
         .unwrap();
     Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+/// `hs_in_with`, with `input` on its standard input (a pipe, not a terminal).
+async fn hs_in_piped(sock: &Path, cwd: &Path, args: &[&str], xdg: &Path, input: &str) -> Out {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = hostside_cmd();
+    cmd.env("XDG_CONFIG_HOME", xdg.join("config")).env("XDG_STATE_HOME", xdg.join("state"));
+    cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK").current_dir(cwd);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("hostside runs");
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(input.as_bytes()).await;
+    drop(stdin);
+    let o = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await.expect("hostside ended within a minute").unwrap();
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+/// The key a capability's helper gives in these tests.
+const OWN_KEY: &str = "OWN-BUILD-KEY-a1";
+
+/// The caller's own file of these tests: two capabilities on one upstream, its key from a helper.
+const OWN_KEYED: &str = "[upstreams.a]\nbase='https://a.example.com'\nauth={kind='bearer',helper='marker'}\n[capabilities.'fetch.a']\nupstream='a'\nmethods=['GET']\npath_template='/'\n[capabilities.'push.a']\nupstream='a'\nmethods=['POST']\npath_template='/'\n";
+
+/// A configuration and state directory for one test: the caller's own file `mine`, and a helper
+/// `marker` (in `helpers.toml`) that leaves `helper-ran` in the directory and gives [`OWN_KEY`].
+fn own_xdg(h: &H, tag: &str, mine: &str) -> PathBuf {
+    let xdg = h.dir.join(format!("xdg-{tag}"));
+    let config = xdg.join("config/hostside");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("capabilities.toml");
+    std::fs::write(&file, mine).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let helper = xdg.join("helper");
+    std::fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\nprintf {OWN_KEY}\n", xdg.join("helper-ran").display())).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helpers = config.join("helpers.toml");
+    std::fs::write(&helpers, format!("[helpers.marker]\ncommand = ['{}']\n", helper.display())).unwrap();
+    std::fs::set_permissions(&helpers, std::fs::Permissions::from_mode(0o600)).unwrap();
+    xdg
+}
+
+fn helper_ran(xdg: &Path) -> bool {
+    xdg.join("helper-ran").exists()
+}
+
+/// The bodies of the creates (`POST /v1/sandboxes`) the relay saw, in order.
+fn create_bodies(seen: &Seen) -> Vec<Value> {
+    seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").map(|(_, _, b)| serde_json::from_slice(b).unwrap()).collect()
+}
+
+/// A create's capabilities of the caller's: their names, and the keys by upstream.
+fn own_part(body: &Value) -> (Vec<String>, Value) {
+    (body["own"]["capabilities"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default(), body["own"]["keys"].clone())
 }
 
 /// A git checkout of the name `dir_name` with `.hostside/env/` holding `toml`, `setup.sh` and
@@ -2116,7 +2202,11 @@ async fn up_refuses_what_it_cannot_start_from() {
     // A checkout with no recipe.
     let o = hs_in(&sock, &top, &["up"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
-    assert_eq!(o.stderr, format!("hostside: no .hostside/env/recipe.toml in {}; docs/recipes.md says how to write one\n", top.display()), "{o:?}");
+    assert_eq!(
+        o.stderr,
+        format!("hostside: no .hostside/env/recipe.toml in {}; the smallest has setup = \"setup.sh\" and profile = \"...\" (name = \"...\" when the directory's name is not one): hostside environment build --eli5 explains them\n", top.display()),
+        "{o:?}"
+    );
     // No `name`, and a directory whose name is not one.
     let bad_dir = checkout("My_Project", Some(SIMPLE)).unwrap();
     let o = hs_in(&sock, &bad_dir, &["up"]).await;
@@ -2139,64 +2229,176 @@ async fn up_refuses_what_it_cannot_start_from() {
     let o = hs_in(&sock, &broken, &["up", "--json"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
     assert!(o.stderr.contains("--json is not taken: up prints a sandbox's name"), "{o:?}");
+    // A recipe directory that leads out of the checkout is not read: `.hostside/env`,
+    // `.hostside` or `recipe.toml` a symlink (here to another checkout's).
+    let other = checkout("dev", Some(SIMPLE)).unwrap();
+    std::fs::write(other.join(".hostside/capabilities.toml"), "").unwrap();
+    for link in [".hostside/env", ".hostside", ".hostside/env/recipe.toml", ".hostside/capabilities.toml"] {
+        let Some(hostile) = checkout("dev", None) else { return };
+        std::fs::create_dir_all(hostile.join(".hostside/env")).unwrap();
+        let _ = std::fs::remove_dir_all(hostile.join(link));
+        std::os::unix::fs::symlink(other.join(link), hostile.join(link)).unwrap();
+        let o = hs_in(&sock, &hostile, &["up"]).await;
+        assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+        assert!(o.stderr.contains(&format!("{} is a symlink; hostside up reads the recipe directory of the checkout itself", hostile.join(link).display())), "{o:?}");
+    }
+    // One name both held and granted: a usage error before the recipe or the broker is read.
+    let o = hs_in(&sock, &broken, &["up", "--grant", "x", "--hold", "x"]).await;
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (2, "", "hostside: --hold x and --grant x: one or the other\n"), "{o:?}");
+    // A recipe's duplicate key reaches the terminal escaped (`up` reads the name before the build).
+    let dup = checkout("dev", Some("\"x\u{202e}Y\u{9b}31m\" = 1\n\"x\u{202e}Y\u{9b}31m\" = 2\n")).unwrap();
+    let o = hs_in(&sock, &dup, &["up"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains(r"x\u{202e}Y\u{9b}31m") && !o.stderr.contains('\u{202e}') && !o.stderr.contains('\u{9b}'), "{o:?}");
     assert_eq!(h.fake.lock().unwrap().vms.len(), 0, "nothing was made");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn up_own_options_without_a_capabilities_file_are_usage_errors() {
-    let h = with_environments(1).await;
-    let sock = h.sock("assistant");
-    let Some(top) = checkout("own-options", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
-    for args in [["up", "--trust", "sha256:bad"].as_slice(), ["up", "--allow-open-key-file"].as_slice()] {
-        let o = hs_in(&sock, &top, args).await;
-        assert_eq!(o.code, 2, "{args:?}: {o:?}");
-        assert_eq!(o.stderr, "hostside: no .hostside/capabilities.toml to apply these options to\n", "{args:?}: {o:?}");
+/// `hostside` run in `cwd` with `env` added to its environment.
+async fn hs_in_env(sock: &Path, cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Out {
+    let mut cmd = hostside_cmd();
+    for (k, v) in env {
+        cmd.env(k, v);
     }
-    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
+    cmd.arg("--sock").arg(sock).args(args).env_remove("HOSTSIDE_SOCK").current_dir(cwd);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = tokio::time::timeout(Duration::from_secs(60), cmd.spawn().expect("hostside runs").wait_with_output()).await.expect("hostside ended within a minute").unwrap();
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
 }
 
+/// Item 10: the top of a checkout is the nearest directory with a `.git`, and git's answer never
+/// moves it. A `.git` file in `inner` naming the enclosing repository, whose `core.worktree` names
+/// the enclosing directory, makes git say `outer`: refused, by `environment build` (its include
+/// does not reach `outer/secret.txt`) and by `up`, before the broker is asked anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn up_unapproved_capabilities_builds_and_creates_nothing() {
+async fn a_gitfile_naming_the_enclosing_repository_reads_nothing_of_it() {
+    let nowhere = Path::new("/nonexistent/api.sock");
+    let Some(outer) = checkout("outer", None) else { return };
+    let real = std::fs::canonicalize(&outer).unwrap();
+    assert!(std::process::Command::new("git").arg("-C").arg(&outer).args(["config", "core.worktree"]).arg(&real).status().unwrap().success());
+    std::fs::write(outer.join("secret.txt"), "OUTER-ONLY\n").unwrap();
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(inner.join(".hostside/env")).unwrap();
+    std::fs::write(inner.join(".git"), format!("gitdir: {}\n", real.join(".git").display())).unwrap();
+    std::fs::write(inner.join("recipe.toml"), "setup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"secret.txt\"]\n").unwrap();
+    std::fs::write(inner.join("setup.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(inner.join(".hostside/env/recipe.toml"), "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ninclude = [\"secret.txt\"]\n").unwrap();
+    std::fs::write(inner.join(".hostside/env/setup.sh"), "#!/bin/sh\n").unwrap();
+    let o = hs(nowhere, &["environment", "build", "x", path(&inner), "--dry-run"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert!(o.stderr.contains("is not in a git checkout of its own: the nearest directory with a .git is"), "{o:?}");
+    assert!(!o.stderr.contains("deps/secret.txt"), "{o:?}");
+    let o = hs_in(nowhere, &inner, &["up"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    assert!(o.stderr.contains("is not in a git checkout of its own"), "{o:?}");
+}
+
+/// Item 10: `up` finds its checkout from where it runs, the nearest directory with a `.git`: a
+/// checkout nested in another is its own, and the caller's `GIT_DIR` and `GIT_WORK_TREE` are not
+/// obeyed (another checkout's recipe is never taken for this one's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_takes_the_nearest_checkout_and_no_git_location_variable() {
+    let nowhere = Path::new("/nonexistent/api.sock");
+    let Some(outer) = checkout("dev", Some(SIMPLE)) else { return };
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(inner.join("sub")).unwrap();
+    assert!(std::process::Command::new("git").arg("-C").arg(&inner).args(["init", "-q"]).status().unwrap().success());
+    let no_recipe = |top: &Path| format!("hostside: no .hostside/env/recipe.toml in {}; the smallest has", std::fs::canonicalize(top).unwrap().display());
+    let o = hs_in(nowhere, &inner.join("sub"), &["up"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.starts_with(&no_recipe(&inner)), "{o:?}");
+    // GIT_DIR and GIT_WORK_TREE naming the outer checkout, which has a recipe: not obeyed.
+    let env = [("GIT_DIR", outer.join(".git")), ("GIT_WORK_TREE", outer.clone())];
+    let env: Vec<(&str, &Path)> = env.iter().map(|(k, v)| (*k, v.as_path())).collect();
+    let o = hs_in_env(nowhere, &inner.join("sub"), &["up"], &env).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.starts_with(&no_recipe(&inner)), "{o:?}");
+    // Outside any checkout, they do not make one.
+    let plain = recipe(SIMPLE, &[]);
+    if std::process::Command::new("git").arg("-C").arg(&plain).args(["rev-parse", "--show-toplevel"]).env_remove("GIT_DIR").output().is_ok_and(|o| o.status.success()) {
+        return; // TMPDIR is inside a checkout here
+    }
+    let o = hs_in_env(nowhere, &plain, &["up"], &env).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("is not in a git checkout; hostside up is run inside one"), "{o:?}");
+}
+
+/// Proposal 0016, `R-95`: a start reads no capabilities file from a checkout, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_reads_no_capabilities_file_from_the_checkout() {
     let h = with_environments(2).await;
     let (sock, seen) = relay_rec(&h, vec![]);
     let Some(top) = checkout("own-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
-    std::fs::write(top.join(".hostside/capabilities.toml"), "[upstreams.a]\nbase='https://example.com'\n[capabilities.'own.a']\nupstream='a'\n").unwrap();
+    std::fs::write(top.join(".hostside/capabilities.toml"), "[upstreams.a]\nbase='https://example.com'\n[capabilities.'a.read']\nupstream='a'\n").unwrap();
     let o = hs_in(&sock, &top, &["up"]).await;
-    assert_ne!(o.code, 0, "{o:?}");
-    assert!(o.stderr.contains("nothing was sent; approve this file with --trust"), "{o:?}");
-    assert!(!seen.lock().unwrap().iter().any(|(_, target, _)| target == "/v1/environments/dev"), "no environment build was requested: {seen:?}");
-    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn up_approved_capabilities_with_a_failed_key_stops_before_build() {
-    use sha2::{Digest, Sha256};
-    let h = with_environments(2).await;
-    let (sock, seen) = relay_rec(&h, vec![]);
-    let Some(top) = checkout("own-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
-    let data = "[upstreams.a]\nauth={kind='bearer',env='HOSTSIDE_MISSING_OWN_KEY'}\n[capabilities.'own.a']\nupstream='a'\n";
-    std::fs::write(top.join(".hostside/capabilities.toml"), data).unwrap();
-    let digest = format!("sha256:{:x}", Sha256::digest(data));
-    let o = hs_in(&sock, &top, &["up", "--trust", &digest]).await;
-    assert_eq!(o.code, 1, "{o:?}");
-    assert!(o.stderr.contains("HOSTSIDE_MISSING_OWN_KEY is unset or empty"), "{o:?}");
-    assert!(!seen.lock().unwrap().iter().any(|(_, target, _)| target == "/v1/environments/dev"), "no environment build was requested: {seen:?}");
-    assert_eq!(h.fake.lock().unwrap().vms.len(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn up_sends_approved_project_capabilities_on_create() {
-    use sha2::{Digest, Sha256};
-    let h = with_environments(2).await;
-    let (sock, seen) = relay_rec(&h, vec![]);
-    let Some(top) = checkout("own-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
-    let data = "[upstreams.a]\nkind='http'\nbase='https://example.com'\n[capabilities.'own.a']\nkind='http_route'\nupstream='a'\nmethods=['GET']\npath_template='/'\n";
-    std::fs::write(top.join(".hostside/capabilities.toml"), data).unwrap();
-    let digest = format!("sha256:{:x}", Sha256::digest(data));
-    let o = hs_in(&sock, &top, &["up", "--trust", &digest]).await;
+    assert!(o.stderr.contains("hostside: .hostside/capabilities.toml is not read: a start takes capabilities from your own file and the host's menu"), "{o:?}");
     let records = seen.lock().unwrap();
     let creates: Vec<Value> = records.iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").map(|(_, _, body)| serde_json::from_slice(body).unwrap()).collect();
-    assert!(creates.iter().any(|v| v["own"]["capabilities"]["own.a"]["upstream"] == "a"), "{o:?} {creates:?}");
+    assert_eq!(creates.len(), 2, "the build's and the sandbox's: {o:?}");
+    assert!(creates.iter().all(|v| v.get("own").is_none()), "{creates:?}");
+}
+
+/// Proposal 0016, `R-100`, `R-105`: `up`'s lists, the build's and the sandbox's, are printed and
+/// approved once, before anything of the caller's is sent; the build's create carries the build's
+/// names alone, the sandbox's create the sandbox's. A trusted client, so it may send its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_approves_its_lists_once_before_the_build() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\", \"ci.read\"]\n[describe]\n\"push.a\" = \"pushes the branch\"\n";
+    let Some(top) = checkout("own-lists", Some(toml)) else { return };
+    let xdg = h.dir.join("xdg-own-lists");
+    std::fs::create_dir_all(xdg.join("config/hostside")).unwrap();
+    let mine = xdg.join("config/hostside/capabilities.toml");
+    std::fs::write(&mine, "[upstreams.a]\nkind='http'\nbase='https://a.example.com'\n[capabilities.'fetch.a']\nkind='http_route'\nupstream='a'\nmethods=['GET']\npath_template='/'\n[capabilities.'push.a']\nkind='http_route'\nupstream='a'\nmethods=['POST']\npath_template='/'\n").unwrap();
+    std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let creates = |seen: &Seen| -> Vec<Value> {
+        seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").map(|(_, _, body)| serde_json::from_slice(body).unwrap()).collect()
+    };
+    let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    assert_eq!(refused.code, 1, "{refused:?}");
+    for line in ["  fetch.a  the build    needed                     yours", "  push.a   the sandbox  wanted  pushes the branch  yours", "  ci.read  the sandbox  wanted                     nobody supplies it: starting without"] {
+        assert!(refused.stderr.lines().any(|l| l == line), "{line:?}: {refused:?}");
+    }
+    assert!(creates(&seen).is_empty(), "nothing is made before the approval");
+    let digest = refused.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap().to_string();
+    // `up`'s own word for the sandbox is judged with the recipe's lists, before the build: a
+    // --hold of a wanted name is a usage error, and nothing is built.
+    let held = hs_in_with(&sock, &top, &["up", "--hold", "push.a"], Some(&xdg)).await;
+    assert_eq!(held.code, 2, "{held:?}");
+    assert!(held.stderr.contains("--hold push.a: the recipe grants or wants it already; one or the other"), "{held:?}");
+    // --trust where the build's list asks nothing is a usage error too: exit 2, no object.
+    let plain = recipe(SIMPLE, &[]);
+    let t = hs_in_with(&sock, &top, &["--json", "environment", "build", "plain", plain.to_str().unwrap(), "--trust", "sha256:00"], Some(&xdg)).await;
+    assert_eq!((t.code, t.stdout.as_str()), (2, ""), "{t:?}");
+    assert!(t.stderr.contains("so there is nothing to approve"), "{t:?}");
+    assert!(creates(&seen).is_empty(), "nothing is made for a usage error");
+    let o = hs_in_with(&sock, &top, &["up", "--trust", &digest], Some(&xdg)).await;
+    let made = creates(&seen);
+    assert_eq!(made.len(), 2, "{o:?}");
+    // The build's: its own name, and only it.
+    assert_eq!(made[0]["grants"], serde_json::json!(["fetch.a"]), "{o:?}");
+    assert_eq!(made[0]["own"]["capabilities"].as_object().unwrap().keys().collect::<Vec<_>>(), ["fetch.a"]);
+    // The sandbox's: the wanted name the caller supplies, from the environment's stored lists,
+    // asked nothing again.
+    assert_eq!(made[1]["grants"], serde_json::json!(["push.a"]), "{o:?}");
+    assert_eq!(made[1]["own"]["capabilities"].as_object().unwrap().keys().collect::<Vec<_>>(), ["push.a"]);
+    assert_eq!(o.stderr.matches("digest: ").count(), 1, "printed once: {o:?}");
+    // The build path's record (proposal 0016, `R-106`): the recipe's [sandbox] lists, stated in
+    // its PUT, and nothing of what the build's sandbox was granted (fetch.a).
+    let shown = hs_in_with(&sock, &top, &["--json", "environment", "show", "dev"], Some(&xdg)).await;
+    let env: Value = serde_json::from_str(&shown.stdout).unwrap_or_else(|e| panic!("{e}: {shown:?}"));
+    assert_eq!(env["sandbox"]["wants"], serde_json::json!(["push.a", "ci.read"]), "{shown:?}");
+    assert_eq!(env["sandbox"]["describe"], serde_json::json!({"push.a": "pushes the branch"}), "{shown:?}");
+    assert!(env["sandbox"].get("grants").is_none(), "{shown:?}");
+    // The environment remembered the lists and the line; `up`'s yes was the checkout's alone
+    // (item 11), so `new --environment` asks for the environment's own approval, then starts.
+    let again = hs_in_with(&sock, &top, &["new", "--environment", "dev"], Some(&xdg)).await;
+    assert_eq!(again.code, 1, "{again:?}");
+    let e = again.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("{again:?}")).to_string();
+    assert_ne!(e, digest);
+    let again = hs_in_with(&sock, &top, &["new", "--environment", "dev", "--trust", &e], Some(&xdg)).await;
+    assert_eq!(again.code, 0, "{again:?}");
+    assert_eq!(creates(&seen)[2]["grants"], serde_json::json!(["push.a"]));
 }
 
 /// The steps in order, and a failure after the sandbox exists: the environment is built, the
@@ -2227,6 +2429,20 @@ async fn up_leaves_the_sandbox_when_the_push_fails() {
     // The environment's second build is not made: `unchanged`.
     let o = hs_in(&sock, &top, &["up"]).await;
     assert!(o.stderr.contains("hostside: environment dev  build 1  unchanged\n"), "{o:?}");
+}
+
+/// Finding S3-4: what a recipe says reaches the terminal escaped, by one function
+/// (`display::escape_display`): no C1 control, bidi or format character raw, nor an ESC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipe_s_names_reach_the_terminal_escaped() {
+    let nowhere = Path::new("/nonexistent/api.sock");
+    let toml = "setup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"a\"]\n[describe]\n\"x\\u202eY\\u009b31mZ\\u001b[2J\" = \"line\"\n";
+    let o = hs(nowhere, &["environment", "build", "rcp", path(&recipe(toml, &[])), "--dry-run"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    for raw in ['\u{202e}', '\u{9b}', '\u{1b}'] {
+        assert!(!o.stderr.contains(raw), "{raw:?} raw in {:?}", o.stderr);
+    }
+    assert!(o.stderr.contains("describe.x\\u{202e}Y\\u{9b}31mZ\\x1B[2J: is not a capability's name"), "{:?}", o.stderr);
 }
 
 /// `--dry-run` asks the broker nothing: no socket is there, and it prints the digest and the files.
@@ -2274,7 +2490,7 @@ async fn a_signal_during_ups_create_ends_it_with_130() {
     // The build reads the environment once; `up`'s own create reads it again first, and that is held.
     let (s, seen) = relay_rec(&h, vec![rule("GET", "/v1/environments/dev", 1, 1, Do::Hold(20_000))]);
     let Some(top) = checkout("dev-project", Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
-    let c = tokio::process::Command::new(bin())
+    let c = hostside_cmd()
         .arg("--sock")
         .arg(&s)
         .arg("up")
@@ -2551,4 +2767,432 @@ async fn a_create_from_the_environment_takes_its_names_whole_or_not_at_all() {
     let v = json_of(&o);
     assert!(v.get("allow").is_none_or(|a| a.as_array().is_some_and(|a| a.is_empty())), "deny-all gets no names: {v}");
     assert_eq!(v["profile"], json!("deny-all"), "{v}");
+}
+
+/// `up --trust DIGEST` names the digest the first run printed (the build's and the sandbox's
+/// lists together). When the next run's build is skipped as unchanged, the sandbox's list is
+/// the same and was remembered with the whole (`R-100`): the run must go on and make its
+/// sandbox, asking nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_s_trust_survives_a_build_skipped_as_unchanged() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n";
+    let Some(top) = checkout("own-keep-trust", Some(toml)) else { return };
+    let xdg = own_xdg(&h, "keep-trust", OWN_KEYED);
+    let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    let digest = refused.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {refused:?}")).to_string();
+    assert_eq!(create_bodies(&seen).len(), 0, "{refused:?}");
+    assert!(!helper_ran(&xdg), "{refused:?}");
+    let first = hs_in_with(&sock, &top, &["up", "--trust", &digest], Some(&xdg)).await;
+    assert_eq!(create_bodies(&seen).len(), 2, "the build's and the sandbox's: {first:?}");
+    // (The fake guest has no git: the push fails after the sandbox is made, exit 3.)
+    assert_eq!(first.code, 3, "{first:?}");
+    // The same run again: the build is unchanged, so it is skipped, and --trust carries the
+    // digest of the whole list, which the sandbox's part was remembered with.
+    std::fs::remove_file(xdg.join("helper-ran")).unwrap();
+    let second = hs_in_with(&sock, &top, &["up", "--trust", &digest], Some(&xdg)).await;
+    assert!(!second.stderr.contains("not the one --trust gives"), "{second:?}");
+    assert_eq!(second.code, first.code, "it got as far as the push, as the first run did: {second:?}");
+    assert!(second.stderr.contains("hostside: environment dev  build 1  unchanged"), "{second:?}");
+    let bodies = create_bodies(&seen);
+    assert_eq!(bodies.len(), 3, "the second run must still make its sandbox: {second:?}");
+    // The build's create carried the build's name and its key; the sandbox's creates, the
+    // approved list's wanted name and its key, the second read from the helper again.
+    assert_eq!(bodies[0]["grants"], json!(["fetch.a"]));
+    assert_eq!(own_part(&bodies[0]), (vec!["fetch.a".to_string()], json!({"a": OWN_KEY})));
+    for (i, which) in [(1, "first"), (2, "second")] {
+        assert_eq!(bodies[i]["grants"], json!(["push.a"]), "{which} sandbox: {:?}", bodies[i]);
+        assert_eq!(own_part(&bodies[i]), (vec!["push.a".to_string()], json!({"a": OWN_KEY})), "{which} sandbox");
+        assert_eq!(bodies[i]["source"], json!({"environment": "dev"}), "{which} sandbox");
+    }
+    assert!(helper_ran(&xdg), "the second run read its key again");
+}
+
+/// A recipe changed after its approval asks again (`H-67`): a wanted name added, a name moved
+/// from the sandbox's list to the build's; nothing is made for either. And `environment build
+/// --if-changed --trust D` of an unchanged environment judges D (finding S3-10): a wrong one is
+/// refused, one where nothing is asked is a usage error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_recipe_asks_again_and_a_skipped_build_judges_trust() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let base = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n";
+    let Some(top) = checkout("own-recipe-change", Some(&format!("{base}[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n"))) else { return };
+    let xdg = h.dir.join("xdg-recipe-change");
+    std::fs::create_dir_all(xdg.join("config/hostside")).unwrap();
+    let mine = xdg.join("config/hostside/capabilities.toml");
+    std::fs::write(&mine, "[upstreams.a]\nbase='https://a.example.com'\n[capabilities.'push.a']\nupstream='a'\nmethods=['POST']\npath_template='/'\n[capabilities.'fetch.a']\nupstream='a'\nmethods=['GET']\npath_template='/'\n").unwrap();
+    std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let d = digest_of(&hs_in_with(&sock, &top, &["up"], Some(&xdg)).await);
+    hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    let made = creates(&seen);
+    assert_eq!(made, 2);
+    let recipe = top.join(".hostside/env/recipe.toml");
+    for (changed, why) in [
+        (format!("{base}[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\", \"fetch.a\"]\n"), "a wanted name added"),
+        (format!("{base}grants = [\"push.a\"]\n[sandbox]\nprofile = \"deps-npm\"\nwants = []\n"), "a name moved to the build's list"),
+    ] {
+        std::fs::write(&recipe, changed).unwrap();
+        let o = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+        assert_eq!(o.code, 1, "{why}: {o:?}");
+        assert!(o.stderr.contains("not the one --trust gives"), "{why}: {o:?}");
+        assert_eq!(creates(&seen), made, "{why}: nothing made");
+    }
+    // `environment build --if-changed` of the unchanged environment (the recipe as built), whose
+    // build draws nothing from the caller's file: --trust is a usage error, and nothing is made.
+    let env_dir = top.join(".hostside/env");
+    std::fs::write(&recipe, format!("{base}[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n")).unwrap();
+    let o = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--if-changed", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert_eq!(creates(&seen), made, "nothing made");
+    // A build that draws on it, built; then skipped as unchanged: a wrong --trust is refused,
+    // the right one is taken.
+    std::fs::write(&recipe, format!("{base}grants = [\"push.a\"]\n")).unwrap();
+    let b = digest_of(&hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir)], Some(&xdg)).await);
+    let built = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--trust", &b], Some(&xdg)).await;
+    assert_eq!(built.code, 0, "{built:?}");
+    let made = creates(&seen);
+    let o = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--if-changed", "--trust", "sha256:wrong"], Some(&xdg)).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("not the one --trust gives"), "{o:?}");
+    let o = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--if-changed", "--trust", &b], Some(&xdg)).await;
+    assert!(o.code == 0 && o.stdout.contains("unchanged"), "{o:?}");
+    assert_eq!(creates(&seen), made, "nothing made by a skipped build");
+}
+
+/// An approval is of one project (`R-100` as amended, finding S3-1, item 11): `up`'s is of the
+/// checkout (its top, canonical) on its host, and of nothing else: a later start from the
+/// environment asks with its own digest; another checkout with the same recipe asks, and so does
+/// the same checkout moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_up_approval_is_of_its_checkout_and_its_environment() {
+    // Room for the repeated `up`'s sandbox.
+    let h = with_environments_and(2, |c| trusted(c).replacen("max_persistent = 2\n", "max_persistent = 6\n", 1).replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]\nmax_running = 6")).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n";
+    let Some(top) = checkout("own-project-a", Some(toml)) else { return };
+    let Some(other) = checkout("own-project-b", Some(toml)) else { return };
+    let xdg = own_xdg(&h, "project", OWN_KEYED);
+    let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let refused = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    let d = digest_of(&refused);
+    let first = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    // (The fake guest's push fails after the sandbox is made: the exit is not this test's.)
+    assert_eq!(creates(&seen), 2, "the build's and the sandbox's: {first:?}");
+    // One yes, one project: the trust file has the checkout's line alone.
+    let trusted_lines = std::fs::read_to_string(xdg.join("state/hostside/trusted-capabilities")).unwrap();
+    assert_eq!(trusted_lines.lines().count(), 1, "{trusted_lines}");
+    assert!(trusted_lines.contains(&format!(" the checkout {} ", std::fs::canonicalize(&top).unwrap().display())), "{trusted_lines}");
+    assert!(!first.stderr.contains("remembered at the same yes"), "{first:?}");
+    // The same list again, approved already.
+    let before = creates(&seen);
+    let again = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    assert!(creates(&seen) > before, "the sandbox is made again (its environment is built already): {again:?}");
+    // ... and without `--trust`, remembered: no digest, no question, nothing said of an approval.
+    let before = creates(&seen);
+    let plain = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    assert!(creates(&seen) > before, "{plain:?}");
+    assert!(!plain.stderr.contains("digest:") && !plain.stderr.contains("approved for") && !plain.stderr.contains("approve this list"), "{plain:?}");
+    let made = creates(&seen);
+    // The environment's list is not approved by `up`'s yes: a start from it, with no terminal
+    // and no `--trust`, asks with its own digest and sends nothing ...
+    let from_env = hs_in_with(&sock, &top, &["new", "--environment", "dev"], Some(&xdg)).await;
+    assert_eq!(from_env.code, 1, "{from_env:?}");
+    assert!(from_env.stderr.contains("approve this list with --trust"), "{from_env:?}");
+    let e = digest_of(&from_env);
+    assert_ne!(e, d, "the environment's digest is its own");
+    assert_eq!(creates(&seen), made, "nothing sent before the environment's approval");
+    // ... and with that digest it starts.
+    let from_env = hs_in_with(&sock, &top, &["new", "--environment", "dev", "--trust", &e], Some(&xdg)).await;
+    assert_eq!(from_env.code, 0, "{from_env:?}");
+    assert_eq!(creates(&seen), made + 1);
+    // ... and its create carries the approved list: the name granted, the capability and its key.
+    let bodies = create_bodies(&seen);
+    let last = &bodies[made];
+    assert_eq!(last["grants"], json!(["push.a"]), "{last:?}");
+    assert_eq!(own_part(last), (vec!["push.a".to_string()], json!({"a": OWN_KEY})), "{last:?}");
+    assert_eq!(last["source"], json!({"environment": "dev"}));
+    assert!(helper_ran(&xdg));
+    let made = creates(&seen);
+    // The same socket by another path (a link to it) is the same host: asked nothing.
+    let alias = h.dir.join(format!("alias-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&alias);
+    std::os::unix::fs::symlink(&sock, &alias).unwrap();
+    let via_alias = hs_in_with(&alias, &top, &["new", "--environment", "dev"], Some(&xdg)).await;
+    assert!(via_alias.code == 0 && !via_alias.stderr.contains("digest:"), "{via_alias:?}");
+    let made = made + 1;
+    assert_eq!(creates(&seen), made);
+    // Another host (another broker socket): the same checkout asks again, and so does an
+    // environment of the same name and list; nothing is sent there.
+    let (other_sock, other_seen) = relay_rec(&h, vec![]);
+    let elsewhere = hs_in_with(&other_sock, &top, &["up"], Some(&xdg)).await;
+    assert_eq!(elsewhere.code, 1, "{elsewhere:?}");
+    assert!(elsewhere.stderr.contains("approve this list with --trust"), "{elsewhere:?}");
+    assert_ne!(digest_of(&elsewhere), d);
+    let env_elsewhere = hs_in_with(&other_sock, &top, &["new", "--environment", "dev"], Some(&xdg)).await;
+    assert_eq!(env_elsewhere.code, 1, "{env_elsewhere:?}");
+    assert_ne!(digest_of(&env_elsewhere), e);
+    assert_eq!(creates(&other_seen), 0, "nothing made on the other host");
+    // Another checkout with the same recipe: another approval.
+    let second = hs_in_with(&sock, &other, &["up"], Some(&xdg)).await;
+    assert_eq!(second.code, 1, "{second:?}");
+    assert_ne!(digest_of(&second), d, "{second:?}");
+    assert!(second.stderr.contains("approve this list with --trust"), "{second:?}");
+    // The same checkout, moved: another approval.
+    let moved = top.with_file_name("own-project-a-moved");
+    std::fs::rename(&top, &moved).unwrap();
+    let after = hs_in_with(&sock, &moved, &["up"], Some(&xdg)).await;
+    assert_eq!(after.code, 1, "{after:?}");
+    assert_ne!(digest_of(&after), d, "{after:?}");
+    assert_eq!(creates(&seen), made, "nothing made for a list not approved");
+}
+
+/// Item 11: `up`'s create sends only what its own yes approved. Here the key helper, run for the
+/// build's capability, rewrites the caller's file, so that the sandbox's list as approved is not
+/// what would be sent: the create sends nothing, says to run `up` again, and nothing is
+/// remembered for the environment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_s_create_sends_nothing_when_its_list_changed_during_the_build() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-changed", Some(OWN_RECIPE)) else { return };
+    let xdg = own_xdg(&h, "changed", OWN_KEYED);
+    let file = xdg.join("config/hostside/capabilities.toml");
+    let changed = OWN_KEYED.replace("methods=['POST']\npath_template='/'", "methods=['POST']\npath_template='/changed'");
+    assert_ne!(changed, OWN_KEYED);
+    let helper = xdg.join("helper");
+    std::fs::write(&helper, format!("#!/bin/sh\ncat > '{}' <<'EOF'\n{changed}EOF\nprintf {OWN_KEY}\n", file.display())).unwrap();
+    let d = digest_of(&hs_in_with(&sock, &top, &["up"], Some(&xdg)).await);
+    let o = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("hostside: the sandbox's list changed during the build (your capabilities file or the environment's stored list); nothing was sent; run hostside up again"), "{o:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), changed, "the helper ran at the build");
+    let bodies = create_bodies(&seen);
+    assert_eq!(bodies.len(), 1, "the build's create alone: {bodies:?}");
+    assert_eq!(bodies[0]["grants"], json!(["fetch.a"]));
+    let trusted_lines = std::fs::read_to_string(xdg.join("state/hostside/trusted-capabilities")).unwrap();
+    assert_eq!(trusted_lines.lines().count(), 1, "the checkout's line alone: {trusted_lines}");
+    assert!(!trusted_lines.contains("the environment"), "{trusted_lines}");
+    // A change that leaves the list drawing on nothing of the caller's (push.a gone from the
+    // file, so nobody supplies it) is a changed list too: nothing is sent.
+    // (Another environment's name: `dev` is built already, and an unchanged build runs no helper.)
+    let Some(top2) = checkout("own-changed-gone", Some(&OWN_RECIPE.replace("name = \"dev\"", "name = \"dev2\""))) else { return };
+    let gone = OWN_KEYED.split("[capabilities.'push.a']").next().unwrap().to_string();
+    std::fs::write(&file, OWN_KEYED).unwrap();
+    std::fs::write(&helper, format!("#!/bin/sh\ncat > '{}' <<'EOF'\n{gone}EOF\nprintf {OWN_KEY}\n", file.display())).unwrap();
+    let d2 = digest_of(&hs_in_with(&sock, &top2, &["up"], Some(&xdg)).await);
+    let before = create_bodies(&seen).len();
+    let o = hs_in_with(&sock, &top2, &["up", "--trust", &d2], Some(&xdg)).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stderr.contains("the sandbox's list changed during the build"), "{o:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), gone);
+    assert_eq!(create_bodies(&seen).len(), before + 1, "the build's create alone");
+}
+
+/// A remembered approval is of its project, not of the bytes alone (an outside security
+/// review's H2): the same recipe, byte for byte, in a second checkout asks again, and the first
+/// checkout's `--trust` is refused there; nothing of the caller's is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_byte_identical_project_in_a_second_checkout_asks_again_and_an_old_trust_is_refused() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n";
+    let Some(first) = checkout("own-bytes-a", Some(toml)) else { return };
+    let Some(second) = checkout("own-bytes-b", Some(toml)) else { return };
+    assert_eq!(std::fs::read(first.join(".hostside/env/recipe.toml")).unwrap(), std::fs::read(second.join(".hostside/env/recipe.toml")).unwrap());
+    let xdg = own_xdg(&h, "bytes", OWN_KEYED);
+    let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let d = digest_of(&hs_in_with(&sock, &first, &["up"], Some(&xdg)).await);
+    let approved = hs_in_with(&sock, &first, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(creates(&seen), 2, "{approved:?}");
+    let asked = hs_in_with(&sock, &second, &["up"], Some(&xdg)).await;
+    assert_eq!(asked.code, 1, "{asked:?}");
+    assert!(asked.stderr.contains("approve this list with --trust"), "{asked:?}");
+    assert_ne!(digest_of(&asked), d);
+    let old = hs_in_with(&sock, &second, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_ne!(old.code, 0, "{old:?}");
+    assert_eq!(creates(&seen), 2, "nothing made in the second checkout: {old:?}");
+}
+
+/// `environment build`'s approval is of the checkout too (finding S3-1): the same recipe in
+/// another checkout, or in the same checkout moved, gives another digest, and the first's
+/// `--trust` is refused there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_environment_build_approval_is_of_its_checkout() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"push.a\"]\n";
+    let Some(top) = checkout("own-build-a", Some(toml)) else { return };
+    let Some(other) = checkout("own-build-b", Some(toml)) else { return };
+    let xdg = h.dir.join("xdg-build-checkout");
+    std::fs::create_dir_all(xdg.join("config/hostside")).unwrap();
+    let mine = xdg.join("config/hostside/capabilities.toml");
+    std::fs::write(&mine, "[upstreams.a]\nbase='https://a.example.com'\n[capabilities.'push.a']\nupstream='a'\nmethods=['POST']\npath_template='/'\n").unwrap();
+    std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let creates = |seen: &Seen| -> usize { seen.lock().unwrap().iter().filter(|(m, t, _)| m == "POST" && t == "/v1/sandboxes").count() };
+    let digest_of = |o: &Out| o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string();
+    let build = |dir: PathBuf, trust: Option<String>| {
+        let (sock, xdg) = (sock.clone(), xdg.clone());
+        async move {
+            let env_dir = dir.join(".hostside/env");
+            let mut args = vec!["environment".to_string(), "build".into(), "dev".into(), path(&env_dir).to_string()];
+            if let Some(t) = trust {
+                args.extend(["--trust".to_string(), t]);
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            hs_in_with(&sock, &dir, &args, Some(&xdg)).await
+        }
+    };
+    let d = digest_of(&build(top.clone(), None).await);
+    let there = build(other.clone(), None).await;
+    assert_ne!(digest_of(&there), d, "{there:?}");
+    let refused = build(other.clone(), Some(d.clone())).await;
+    assert!(refused.code == 1 && refused.stderr.contains("not the one --trust gives"), "{refused:?}");
+    let moved = top.with_file_name("own-build-a-moved");
+    std::fs::rename(&top, &moved).unwrap();
+    let after = build(moved, Some(d.clone())).await;
+    assert!(after.code == 1 && after.stderr.contains("not the one --trust gives"), "{after:?}");
+    assert_eq!(creates(&seen), 0, "nothing made for a list not approved");
+    // A recipe directory outside any checkout is its own project, by its path; named through a
+    // symbolic link it is refused (a recipe directory is not reached through a link).
+    let plain = h.dir.join("own-build-plain");
+    let env_dir = plain.join(".hostside/env");
+    std::fs::create_dir_all(&env_dir).unwrap();
+    if std::process::Command::new("git").arg("-C").arg(&plain).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success()) {
+        return; // TMPDIR is inside a checkout here
+    }
+    std::fs::write(env_dir.join("recipe.toml"), toml).unwrap();
+    std::fs::write(env_dir.join("setup.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(env_dir.join("setup.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = h.dir.join("own-build-plain-link");
+    std::os::unix::fs::symlink(&plain, &link).unwrap();
+    let real = digest_of(&build(plain.clone(), None).await);
+    assert_ne!(real, d);
+    let via = build(link.clone(), None).await;
+    assert!(via.code == 2 && via.stderr.contains("own-build-plain-link is a symbolic link; a recipe directory is not reached through a symbolic link"), "{via:?}");
+    assert_eq!(creates(&seen), 0, "nothing made for a list not approved");
+}
+
+/// The recipe of the approval tests below: the build needs `fetch.a`, the sandbox wants `push.a`
+/// (with a line); both are the caller's own, with a key from a helper.
+const OWN_RECIPE: &str = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n[describe]\n\"push.a\" = \"pushes the branch\"\n";
+
+fn digest_of(o: &Out) -> String {
+    o.stderr.lines().find_map(|l| l.strip_prefix("digest: ")).unwrap_or_else(|| panic!("no digest: {o:?}")).to_string()
+}
+
+/// A recipe's `[describe]` line changed after the approval, or its checkout nested inside the
+/// approved one, or reached through a symbolic link: `up --trust` with the old digest is refused
+/// where the project is another, and taken where it is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_up_approval_follows_the_recipe_and_the_checkout_s_real_path() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-scope-outer", Some(OWN_RECIPE)) else { return };
+    let xdg = own_xdg(&h, "scope", OWN_KEYED);
+    let d = digest_of(&hs_in_with(&sock, &top, &["up"], Some(&xdg)).await);
+    // A nested checkout with the same recipe is another project: refused, nothing made.
+    let inner0 = checkout("own-scope-inner", Some(OWN_RECIPE)).unwrap();
+    let inner = top.join("inner");
+    std::fs::rename(&inner0, &inner).unwrap();
+    let nested = hs_in_with(&sock, &inner, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(nested.code, 1, "{nested:?}");
+    assert!(nested.stderr.contains("not the one --trust gives"), "{nested:?}");
+    assert_ne!(digest_of(&hs_in_with(&sock, &inner, &["up"], Some(&xdg)).await), d);
+    assert!(create_bodies(&seen).is_empty() && !helper_ran(&xdg), "nothing made, no key read");
+    // Through a symbolic link to the checkout it is the same project: the same digest, and its
+    // --trust is taken.
+    let link = top.with_file_name("own-scope-link");
+    std::os::unix::fs::symlink(&top, &link).unwrap();
+    assert_eq!(digest_of(&hs_in_with(&sock, &link, &["up"], Some(&xdg)).await), d, "the canonical path is the project");
+    let through = hs_in_with(&sock, &link, &["up", "--trust", &d], Some(&xdg)).await;
+    assert!(!through.stderr.contains("not the one --trust gives") && through.code == 3, "{through:?}");
+    assert_eq!(create_bodies(&seen).len(), 2, "{through:?}");
+    // The nested one is still not approved by the outer's.
+    let again = hs_in_with(&sock, &inner, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(again.code, 1, "{again:?}");
+    assert_eq!(create_bodies(&seen).len(), 2, "nothing more made");
+    // A `[describe]` line changed after the approval: the old digest is refused, nothing made.
+    let recipe_toml = top.join(".hostside/env/recipe.toml");
+    std::fs::write(&recipe_toml, OWN_RECIPE.replace("pushes the branch", "pushes the branch somewhere else")).unwrap();
+    let changed = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(changed.code, 1, "{changed:?}");
+    assert!(changed.stderr.contains("not the one --trust gives"), "{changed:?}");
+    assert_eq!(create_bodies(&seen).len(), 2, "nothing made for a list not approved");
+}
+
+/// No `yes` on a pipe, and no key read, for a build or `up` whose list draws on the caller's
+/// file and is not approved: refused, no create, the helper's marker absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unapproved_list_with_a_helper_key_reads_no_key_and_makes_nothing() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-unapproved", Some(OWN_RECIPE)) else { return };
+    let xdg = own_xdg(&h, "unapproved", OWN_KEYED);
+    let env_dir = top.join(".hostside/env");
+    // `environment build`: its top-level grants name a capability of the caller's file; stdin is
+    // not a terminal and there is no --trust.
+    let build = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir)], Some(&xdg)).await;
+    assert_eq!(build.code, 1, "{build:?}");
+    assert!(build.stderr.contains("approve this list with --trust sha256:"), "{build:?}");
+    // The same with a "yes" on a pipe, for the build and for up.
+    let piped = hs_in_piped(&sock, &top, &["environment", "build", "dev", path(&env_dir)], &xdg, "yes\n").await;
+    assert_eq!(piped.code, 1, "{piped:?}");
+    let up = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    assert_eq!(up.code, 1, "{up:?}");
+    let up_piped = hs_in_piped(&sock, &top, &["up"], &xdg, "yes\n").await;
+    assert_eq!(up_piped.code, 1, "{up_piped:?}");
+    assert!(up_piped.stderr.contains("approve this list with --trust sha256:"), "{up_piped:?}");
+    assert!(create_bodies(&seen).is_empty(), "no create");
+    assert!(!helper_ran(&xdg), "the helper's marker is absent");
+    let trusted_file = std::fs::read_to_string(xdg.join("state/hostside/trusted-capabilities")).unwrap_or_default();
+    assert_eq!(trusted_file, "", "nothing was remembered");
+}
+
+/// A description the broker stored, read by `up`'s create (the build skipped as unchanged), is
+/// printed escaped: no raw C1, bidirectional or escape character reaches the terminal, and the
+/// list, changed by it, is asked about again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hostile_stored_description_is_escaped_in_up_s_list() {
+    let h = with_environments_and(2, trusted).await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = checkout("own-hostile", Some(OWN_RECIPE)) else { return };
+    let xdg = own_xdg(&h, "hostile", OWN_KEYED);
+    let d = digest_of(&hs_in_with(&sock, &top, &["up"], Some(&xdg)).await);
+    let first = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(first.code, 3, "{first:?}");
+    // The second `up`: the build reads the environment (unchanged); the create's read of it is
+    // answered with an environment whose stored line for push.a is hostile.
+    let ch = |c: u32| char::from_u32(c).unwrap();
+    let line = format!("safe {}txt {}31m {}[2J", ch(0x202e), ch(0x9b), ch(0x1b));
+    let body: &'static str = Box::leak(json!({"name": "dev", "sandbox": {"profile": "deps-npm", "wants": ["push.a"], "describe": {"push.a": line}}}).to_string().into_boxed_str());
+    // Another socket is another host (item 11): the list is approved there first (a refused
+    // `up` reads the environment once), then the trusted run's create reads the hostile one.
+    let (sock2, seen2) = relay_rec(&h, vec![rule("GET", "/v1/environments/dev", 2, 1, Do::Canned(200, body))]);
+    let d2 = digest_of(&hs_in_with(&sock2, &top, &["up"], Some(&xdg)).await);
+    assert_ne!(d2, d, "the digest takes in the host");
+    let before = create_bodies(&seen).len();
+    let second = hs_in_with(&sock2, &top, &["up", "--trust", &d2], Some(&xdg)).await;
+    for raw in [ch(0x202e), ch(0x9b), ch(0x1b)] {
+        assert!(!second.stderr.contains(raw) && !second.stdout.contains(raw), "{raw:?} raw in {second:?}");
+    }
+    // `up`'s create takes only what its yes approved (item 11): the changed line is a changed
+    // list, refused before anything is printed or sent.
+    assert_eq!(second.code, 1, "the changed line is a changed list, not approved: {second:?}");
+    assert!(second.stderr.contains("the sandbox's list changed during the build"), "{second:?}");
+    assert_eq!(create_bodies(&seen).len(), before, "no create");
+    assert!(create_bodies(&seen2).is_empty());
+    // A start from the environment prints the stored line, escaped.
+    let (sock3, _) = relay_rec(&h, vec![rule("GET", "/v1/environments/dev", 0, 1, Do::Canned(200, body))]);
+    let third = hs_in_with(&sock3, &top, &["new", "--environment", "dev"], Some(&xdg)).await;
+    for raw in [ch(0x202e), ch(0x9b), ch(0x1b)] {
+        assert!(!third.stderr.contains(raw) && !third.stdout.contains(raw), "{raw:?} raw in {third:?}");
+    }
+    assert!(third.stderr.contains("safe \\u{202e}txt \\u{9b}31m \\x1B[2J"), "{third:?}");
+    assert_eq!(third.code, 1, "not approved on this host: {third:?}");
 }

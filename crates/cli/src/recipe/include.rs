@@ -105,35 +105,66 @@ pub(super) fn peek(root: &fs::File) -> Peek {
     }
 }
 
-/// The top of the git checkout that holds `dir` (`git rev-parse --show-toplevel`), or why not.
+/// The top of the git checkout that holds `dir`, or why not (items 10, 12): the nearest
+/// directory, from `dir`'s real path upward, in which the file system resolves the name `.git`
+/// (one `fstatat` without following a link, from a search-only descriptor: any kind of file is
+/// a marker; no such name, go up; any other error, refused). No listing and no case folding: a
+/// file system that ignores case finds `.GIT` by itself, as git's lookup does, and on one that
+/// does not, `.GIT` is no repository to git or to us. Content inside a checkout can only add a
+/// nearer marker, which makes the top smaller, never larger. Git is asked too, with every `GIT_*` variable
+/// of the caller's removed, and its top of the work tree must be that same directory; when it
+/// says anything else (a `.git` file naming an enclosing repository, `core.worktree`, a bare
+/// repository) it is refused: git's answer never moves the top. The text is not escaped: it is
+/// a line's, and the line is escaped where it is printed.
 pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
-    let shown = crate::display::escaped_path(dir);
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("git could not be run to find the checkout of {shown}: {e}"))?;
-    if out.status.success() {
-        let mut top = out.stdout;
-        while top.last() == Some(&b'\n') {
-            top.pop();
+    let shown = dir.display().to_string();
+    let real = fs::canonicalize(dir).map_err(|e| format!("{shown}: {e}"))?;
+    let top = nearest_marker(&real, &shown)?.ok_or_else(|| format!("{shown} is not in a git checkout"))?;
+    let mut git = std::process::Command::new("git");
+    git.arg("-C").arg(&real).args(["rev-parse", "--show-toplevel"]).stdin(std::process::Stdio::null());
+    for (k, _) in std::env::vars_os() {
+        if k.as_bytes().starts_with(b"GIT_") {
+            git.env_remove(&k);
         }
-        if top.is_empty() {
-            return Err(format!("{shown} is not in a git checkout"));
+    }
+    let out = git.output().map_err(|e| format!("git could not be run to find the checkout of {shown}: {e}"))?;
+    // Git's whole answer is the path, less exactly one final line feed: a path may hold a line
+    // feed, and its first line alone is another path. An empty answer is none.
+    let answer = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    let said = (!answer.is_empty()).then(|| std::path::PathBuf::from(OsStr::from_bytes(answer)));
+    match said.filter(|_| out.status.success()).and_then(|t| fs::canonicalize(t).ok()) {
+        Some(t) if t == top => Ok(top),
+        _ => Err(format!(
+            "{shown} is not in a git checkout of its own: the nearest directory with a .git is {}, and git does not take it for the top of its work tree (a .git file naming another repository, core.worktree, or a bare repository)",
+            top.display()
+        )),
+    }
+}
+
+/// The nearest directory of `real` (a canonical path), itself first, in which the name `.git`
+/// resolves: each directory opened from `/` with search permission alone, each probed by name.
+/// `None` when none has it; the line when a directory on the way cannot be opened or probed.
+fn nearest_marker(real: &Path, shown: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let mut levels = vec![(std::path::PathBuf::from("/"), open_at(libc::AT_FDCWD, b"/", SEARCH | libc::O_DIRECTORY).map_err(|e| format!("{shown}: /: {e}"))?)];
+    for part in real.components().skip(1) {
+        let (path, fd) = levels.last().expect("the root is first");
+        let path = path.join(part);
+        let next = open_at(fd.as_raw_fd(), part.as_os_str().as_bytes(), SEARCH | libc::O_DIRECTORY).map_err(|e| format!("{shown} is not in a git checkout of its own: {} could not be examined ({e})", path.display()))?;
+        levels.push((path, next));
+    }
+    for (path, fd) in levels.iter().rev() {
+        match lstat_at(fd.as_raw_fd(), b".git") {
+            Ok(_) => return Ok(Some(path.clone())),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(format!("{shown} is not in a git checkout of its own: {} could not be examined ({e})", path.display())),
         }
-        return Ok(std::path::PathBuf::from(OsStr::from_bytes(&top)));
     }
-    let said = String::from_utf8_lossy(&out.stderr);
-    let line = said.lines().next().unwrap_or("").trim();
-    if line.contains("not a git repository") {
-        Err(format!("{shown} is not in a git checkout"))
-    } else {
-        Err(format!("git could not find the checkout of {shown}: {}", crate::display::escape_display(line)))
-    }
+    Ok(None)
+}
+
+/// A name that is `.git` without regard to ASCII case: never entered, read or sent by a walk.
+pub(super) fn is_dot_git(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b".git")
 }
 
 /// The files `include` took, ready to join the walk's entries.
@@ -152,7 +183,8 @@ pub(super) struct Found {
 /// The include step of a read: nothing when the recipe has no `include` and none was asked for;
 /// the files when it has; lines (each a problem) when it cannot be done. `peek` is the first
 /// look at recipe.toml, `nodes` the recipe directory's own entries.
-pub(super) fn phase(dir: &Path, shown: &str, source: Option<Source<'_>>, peek: &Peek, nodes: &[Entry], lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Option<Found>, Vec<String>> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<Source<'_>>, peek: &Peek, nodes: &[Entry], lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Option<Found>, Vec<String>> {
     if peek.patterns.is_empty() {
         return match source {
             Some(Source::Given(s)) if peek.ok && !peek.has_key => Err(vec![format!("--source {}: recipe.toml has no include, so no file is read from there", s.display())]),
@@ -177,13 +209,9 @@ pub(super) fn phase(dir: &Path, shown: &str, source: Option<Source<'_>>, peek: &
         Ok(_) => return Err(vec![format!("{src_shown}: not a directory")]),
         Err(e) => return Err(vec![format!("{src_shown}: {e}")]),
     };
-    // Opened once, and not through a link at its last part; this descriptor is the root of the
-    // walk and of every read.
-    let root = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&real)
-        .map_err(|e| vec![format!("{src_shown}: {e}")])?;
+    // Opened once, from `/`, a component at a time and through no link (a link put on the way
+    // since it was resolved is refused); this descriptor is the root of the walk and of every read.
+    let root = open_physical(&real, &src_shown).map_err(|line| vec![line])?;
     let mut compiled = Vec::new();
     for p in &peek.patterns {
         compiled.push((p.clone(), parts(p).map_err(|why| vec![format!("recipe.toml: include: {why}")])?));
@@ -203,7 +231,7 @@ pub(super) fn phase(dir: &Path, shown: &str, source: Option<Source<'_>>, peek: &
             } else {
                 open_rel(root.as_raw_fd(), &rel, libc::O_RDONLY | libc::O_DIRECTORY).ok()
             };
-            let recipe_id = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(dir).ok().and_then(|f| ident(f.as_raw_fd()));
+            let recipe_id = ident(recipe.as_raw_fd());
             if opened.as_ref().and_then(|o| ident(o.as_raw_fd())) == recipe_id && recipe_id.is_some() {
                 if rel.is_empty() {
                     everything = recipe_id == Some(root_id);
@@ -312,7 +340,7 @@ fn walk(root: &fs::File, shown: &str, pats: &[(String, Vec<Part>)], skip: Option
             }
         };
         for name in names {
-            if name == b".git" {
+            if is_dot_git(&name) {
                 continue;
             }
             let mut path = rel.clone();

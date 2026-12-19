@@ -531,10 +531,13 @@ async fn put_from_a_sandbox_made_from_itself() {
     assert_eq!(put(&h, "assistant", "f", from(&child)).await.status, 201);
 }
 
-/// R-51: defaults that name no grants are judged by the client's `default_grant_set`; the same
-/// `PUT` with `"grants": []` in its defaults is made.
+/// Proposal 0016, `R-106`: defaults that name no grants are not judged at the `PUT` (the
+/// environment has no list); a create from it that names none gets the client's
+/// `default_grant_set`, judged against the record's limit (`R-55`), and is `broker_widen` under
+/// `tighten-only` from a sandbox with no grants; the create that names none (`"grants": []`)
+/// is made. Defaults that write a list are judged at the `PUT` against the limit.
 #[tokio::test]
-async fn put_defaults_without_grants_judge_the_default_set() {
+async fn put_defaults_without_grants_leave_the_default_set_to_the_create() {
     let h = start_with(|s| {
         let s = assistant_has(envs(2)(s), "default_grant_set = \"fetch\"");
         format!("{s}{}", grants("assistant"))
@@ -542,13 +545,18 @@ async fn put_defaults_without_grants_judge_the_default_set() {
     .await;
     let s = kept(&h, "assistant", json!({"grants": []})).await;
     assert_eq!(h.sql::<String>(&format!("SELECT COALESCE(grants, '[]') FROM sandboxes WHERE name = '{s}'")), "[]");
-    let r = put(&h, "assistant", "e", from(&s)).await;
-    assert_eq!(rc(&r), (403, "broker_widen".into()), "{}", text(&r));
     let mut b = from(&s);
-    b["sandbox"] = json!({"grants": []});
+    b["sandbox"] = json!({"grants": ["git.fetch"]});
     let r = put(&h, "assistant", "e", b).await;
+    assert_eq!(rc(&r), (403, "broker_widen".into()), "a written list past the limit: {}", text(&r));
+    let r = put(&h, "assistant", "e", from(&s)).await;
     assert_eq!(r.status, 201, "{}", text(&r));
-    assert_eq!(r.json()["sandbox"], json!({"grants": []}));
+    assert_eq!(r.json()["sandbox"], json!({}));
+    let r = create_from(&h, "assistant", "e", json!({})).await;
+    assert_eq!(rc(&r), (403, "broker_widen".into()), "the default set past the limit, at the create: {}", text(&r));
+    let r = create_from(&h, "assistant", "e", json!({"grants": []})).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    assert_eq!(r.json()["grants"], json!([]));
 }
 
 /// R-51: with the runner holding its answer to a create from an environment, a `PUT` over that

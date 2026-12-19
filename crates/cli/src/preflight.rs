@@ -41,6 +41,12 @@ fn list(items: &[String]) -> String {
     }
 }
 
+/// Whether the client may send capabilities of its own, as its status says: a trusted client
+/// that may name its own hosts (no `profiles` written) and has no `widen` rule.
+pub fn may_own(st: &Value) -> bool {
+    st.get("trusted").and_then(Value::as_bool) == Some(true) && st.get("own_hosts").and_then(Value::as_bool) == Some(true) && st.get("profile_rule").is_none()
+}
+
 /// The line for a status from a broker before HS-89, which has no `allow_all_profiles`.
 pub fn too_old(status: &Value) -> Option<String> {
     (!status.get("allow_all_profiles").is_some_and(Value::is_array)).then(|| "the broker is too old to build from a recipe (its status has no allow_all_profiles)".to_string())
@@ -84,8 +90,16 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
         bad(&mut v, "sandbox.grant_set", format!("{s} is not one of your grant sets ({})", list(&set_names)));
     }
     let known_defaults: Vec<&String> = r.sandbox.grants.iter().flatten().filter(|g| grants.contains(g)).collect();
-    for g in r.sandbox.grants.iter().flatten().filter(|g| !grants.contains(g)) {
-        bad(&mut v, "sandbox.grants", format!("{g} is not one of your grants ({})", list(&grants)));
+    // A client that may send its own capabilities may name one the menu lacks: the build's create
+    // and each create from the environment say who supplies it (proposal 0016, `R-106`). `wants`
+    // are judged by nobody here: a name nobody supplies is left out.
+    if !may_own(st) {
+        for g in r.grants.iter().flatten().filter(|g| !grants.contains(g)) {
+            bad(&mut v, "grants", format!("{g} is not one of your grants ({})", list(&grants)));
+        }
+        for g in r.sandbox.grants.iter().flatten().filter(|g| !grants.contains(g)) {
+            bad(&mut v, "sandbox.grants", format!("{g} is not one of your grants ({})", list(&grants)));
+        }
     }
     // 3. An upload is refused under a profile that allows every host.
     // Only a build list of one: the union of two or more is the broker's to judge at the create.
@@ -149,7 +163,7 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
     // client's status names no rule unless its config writes one: the broker does not judge its
     // defaults against the build's, and nor does this.
     if !trusted || st.get("profile_rule").is_some() {
-        widen(&mut v, r, st, &WidenFacts { sets: &sets, set_grants: &set_grants, build_set_known, default_set_known, known_defaults: &known_defaults });
+        widen(&mut v, r, st, &WidenFacts { set_grants: &set_grants, build_set_known, default_set_known, known_defaults: &known_defaults });
     }
     // 9. The upload's size.
     if let Some(cap) = caps.get("upload_max_bytes").and_then(Value::as_u64) {
@@ -173,23 +187,23 @@ pub fn check(r: &Recipe, name: &str, f: &Facts) -> Verdict {
 }
 
 struct WidenFacts<'a> {
-    sets: &'a serde_json::Map<String, Value>,
     set_grants: &'a dyn Fn(&str) -> Vec<String>,
     build_set_known: bool,
     default_set_known: bool,
     known_defaults: &'a [&'a String],
 }
 
-/// The rule the broker's `check_grant_switch_revoked` makes at the `PUT`: the build's grants are
-/// its `grant_set`'s, or none; the defaults' are `sandbox.grants`, `sandbox.grant_set`'s, or with
-/// neither the client's `default_grant_set`'s. Under `tighten-only` each default must be one of
-/// the build's; under `own-profiles` an explicit list must be empty or within the build's, and a
-/// set (named, or the default one) is always allowed.
+/// The rule the broker makes at the `PUT`: the build's grants are its top-level `grants` and its
+/// `grant_set`'s, or none; the defaults' are `sandbox.grants` or `sandbox.grant_set`'s. With
+/// neither nothing is judged (proposal 0016, `R-106`): what a create from it that names none gets
+/// (the supplied `wants`, or with no `wants` the default set) is judged at that create. Under `tighten-only` each default must be one of the build's;
+/// under `own-profiles` an explicit list must be empty or within the build's, and a named set is
+/// always allowed.
 fn widen(v: &mut Verdict, r: &Recipe, st: &Value, w: &WidenFacts) {
     if !w.build_set_known {
         return;
     }
-    let build: BTreeSet<String> = r.grant_set.as_deref().map(w.set_grants).unwrap_or_default().into_iter().collect();
+    let build: BTreeSet<String> = r.grant_set.as_deref().map(w.set_grants).unwrap_or_default().into_iter().chain(r.grants.iter().flatten().cloned()).collect();
     let has = |build: &BTreeSet<String>| format!("the build has {}", if build.is_empty() { "none".to_string() } else { build.iter().cloned().collect::<Vec<_>>().join(", ") });
     let tighten = st.get("profile_rule").and_then(Value::as_str) != Some("own-profiles");
     let d: &Defaults = &r.sandbox;
@@ -216,16 +230,7 @@ fn widen(v: &mut Verdict, r: &Recipe, st: &Value, w: &WidenFacts) {
                 }
             }
         }
-        (None, None) => {
-            let Some(default) = st.get("default_grant_set").and_then(Value::as_str).filter(|s| w.sets.contains_key(*s)) else { return };
-            let grants = (w.set_grants)(default);
-            if tighten && grants.iter().any(|g| !build.contains(g)) {
-                v.problems.push(format!(
-                    "recipe.toml: [sandbox] names no grants, so a sandbox made from it gets your default grant set {default} ({}), which the build does not have: add grants = [] to [sandbox], or build with that set",
-                    grants.join(", ")
-                ));
-            }
-        }
+        (None, None) => {}
     }
 }
 
@@ -250,6 +255,8 @@ mod tests {
             profile: "deps-rust".into(),
             allow: Vec::new(),
             grant_set: None,
+            grants: None,
+            describe: Default::default(),
             from: None,
             vcpus: None,
             mem: None,
@@ -321,6 +328,19 @@ mod tests {
         let mut r = recipe();
         r.sandbox.grant_set = Some("push".into());
         assert_eq!(lines(&r, &st), ["recipe.toml: sandbox.grant_set: push is not one of your grant sets (read, write)"], "an unknown set is not judged again under widen");
+        // The build's own list is judged as the sandbox's (proposal 0016, `R-93`); `wants` never.
+        let mut r = recipe();
+        r.grants = Some(vec!["gh.admin".into()]);
+        r.sandbox.wants = Some(vec!["tracker.write".into()]);
+        assert_eq!(lines(&r, &st), ["recipe.toml: grants: gh.admin is not one of your grants (gh.read, gh.write)"]);
+        // A client that may send its own capabilities names any: its own file may supply them.
+        let mut mine = st.clone();
+        mine["trusted"] = json!(true);
+        mine["own_hosts"] = json!(true);
+        mine.as_object_mut().unwrap().remove("profile_rule");
+        assert!(may_own(&mine) && !may_own(&st));
+        r.sandbox.grants = Some(vec!["repo.push".into()]);
+        assert_eq!(lines(&r, &mine), Vec::<String>::new());
         let none = json!({"profiles": [], "allow_all_profiles": [], "grants": [], "grant_sets": {}, "caps": {"environments_max": 1}, "usage": {}});
         let mut r = recipe();
         r.grant_set = Some("read".into());
@@ -440,13 +460,10 @@ mod tests {
         let mut r = recipe();
         r.sandbox.grant_set = Some("read".into());
         assert_eq!(lines(&r, &st), ["recipe.toml: sandbox.grant_set: under tighten-only a sandbox made from it may hold only the build's grants, and gh.read is not one (the build has none)"]);
-        // Neither key: the client's default grant set is what the PUT judges.
+        // Neither key: nothing is judged; the default set is a create's (proposal 0016, `R-106`).
         st["default_grant_set"] = json!("read");
         let r = recipe();
-        assert_eq!(
-            lines(&r, &st),
-            ["recipe.toml: [sandbox] names no grants, so a sandbox made from it gets your default grant set read (gh.read), which the build does not have: add grants = [] to [sandbox], or build with that set"]
-        );
+        assert!(lines(&r, &st).is_empty());
         let mut ok = recipe();
         ok.grant_set = Some("read".into());
         assert!(lines(&ok, &st).is_empty());
@@ -540,14 +557,12 @@ mod tests {
         let mut r = recipe();
         r.sandbox.grants = g(&[]);
         assert!(lines(&r, &st).is_empty());
-        // tighten-only with the default set wider than a non-empty build set.
+        // tighten-only with the default set wider than a non-empty build set: not judged here.
         st["profile_rule"] = json!("tighten-only");
         st["default_grant_set"] = json!("write");
         let mut r = recipe();
         r.grant_set = Some("read".into());
-        let got = lines(&r, &st);
-        assert_eq!(got.len(), 1);
-        assert!(got[0].contains("your default grant set write (gh.read, gh.write), which the build does not have"), "{got:?}");
+        assert!(lines(&r, &st).is_empty());
     }
 
     /// K8: the renamed caps are read by either name.

@@ -39,39 +39,9 @@ impl std::fmt::Debug for Own {
         f.write_str("Own")
     }
 }
-pub struct Resolved(pub Value, Option<Pending>);
-struct Pending {
-    file: File,
-    digest: String,
-    path: PathBuf,
-}
-impl Resolved {
-    pub fn remember(&mut self) -> Result<(), String> {
-        if let Some(pending) = self.1.take() {
-            pending.remember()?;
-        }
-        Ok(())
-    }
-}
-impl Pending {
-    fn remember(mut self) -> Result<(), String> {
-        use std::io::Write;
-        let days = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "cannot determine UTC date".to_string())?
-            .as_secs()
-            / 86400;
-        let date = civil_date(days as i64);
-        writeln!(
-            self.file,
-            "{} {} {}",
-            self.digest,
-            escaped_path(&self.path),
-            date
-        )
-        .map_err(|_| "cannot remember trusted capabilities".to_string())
-    }
-}
+/// A part as it is sent: the definitions with the keys read. Never printed (its `Debug` is
+/// redacted).
+pub struct Resolved(pub Value);
 use hostside_client::display::escape_display;
 pub(crate) use hostside_client::display::escaped_path;
 
@@ -119,14 +89,14 @@ impl Own {
             if !table[name].is_table() {
                 return Err(format!("{file}: [{name}] must be a table"));
             }
-            if table[name].as_table().unwrap().len() > 8 {
-                return Err(format!("{file}: [{name}] may contain at most 8 tables"));
-            }
         }
         let mut sources = BTreeMap::new();
         let upstreams = table.get_mut("upstreams").unwrap().as_table_mut().unwrap();
         for (name, val) in upstreams.iter_mut() {
             let shown_name = escape_display(name);
+            if !plain_name(name) {
+                return Err(format!("{file}: [upstreams.{shown_name}]: an upstream's name is 1 to 64 of a-z, 0-9, _ and -, the first a letter or a digit"));
+            }
             let u = val
                 .as_table_mut()
                 .ok_or_else(|| format!("{file}: [upstreams.{shown_name}] must be a table"))?;
@@ -207,8 +177,12 @@ impl Own {
         let names: Vec<String> = upstreams.keys().cloned().collect();
         for (name, val) in table["capabilities"].as_table().unwrap() {
             let shown_name = escape_display(name);
-            // A name is any name (proposal 0016, `R-86`): no prefix says whose it is. The broker
-            // judges it against the rule a grant's name keeps, before anything is made.
+            // A name is any name by the capability rule (proposal 0016, `R-86`): no prefix says
+            // whose it is. Judged here, so that a file with a name off the rule is refused at
+            // once, by every command that reads it, and never written by an import.
+            if !cap_name(name) {
+                return Err(format!("{file}: [capabilities.{shown_name}]: a capability's name is 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"));
+            }
             let cap = val
                 .as_table()
                 .ok_or_else(|| format!("{file}: [capabilities.{shown_name}] must be a table"))?;
@@ -272,8 +246,11 @@ impl Own {
                         format!("upstream {shown_name}: cannot open key file {shown_path}")
                     })?;
                     check_file(&f, &p, 0o077, allow_open)?;
+                    // No more than the check below can take, and a line feed (a key file
+                    // is named by a definition, perhaps an imported one: it may be any
+                    // large file of the caller's).
                     let mut b = Vec::new();
-                    f.read_to_end(&mut b).map_err(|_| {
+                    (&mut f).take(if app { 8192 } else { 4096 } + 2).read_to_end(&mut b).map_err(|_| {
                         format!("upstream {shown_name}: cannot read key file {shown_path}")
                     })?;
                     if !app {
@@ -320,7 +297,7 @@ impl Own {
         }
         let mut value = self.definitions.clone();
         value["keys"] = Value::Object(keys);
-        Ok(Resolved(value, None))
+        Ok(Resolved(value))
     }
 }
 fn trim_newline(bytes: &mut Vec<u8>) {
@@ -445,6 +422,20 @@ fn quote_arg(arg: &str) -> String {
     } else {
         format!("'{}'", arg.replace('\'', "'\\''"))
     }
+}
+
+/// The capability rule for a name (the broker's and the gateway's `valid_cap_name`).
+pub fn cap_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// The gateway's rule for an upstream's name (`valid_plain_name`): the capability rule
+/// without the dot.
+fn plain_name(s: &str) -> bool {
+    cap_name(s) && !s.contains('.')
 }
 
 #[cfg(test)]
@@ -583,20 +574,543 @@ fn trust_file(path: &Path) -> Result<File, String> {
     check_file(&file, path, 0o022, false)?;
     Ok(file)
 }
-fn ask(terminal: bool, reader: &mut impl std::io::BufRead) -> bool {
+fn ask(prompt: &str, terminal: bool, reader: &mut impl std::io::BufRead) -> bool {
     if !terminal {
         return false;
     }
-    eprint!("Send them? Only \"yes\" approves this file as it is now: ");
+    eprint!("{prompt}");
     let _ = std::io::Write::flush(&mut std::io::stderr());
     let mut answer = String::new();
     reader.read_line(&mut answer).is_ok() && answer.trim_end_matches(['\r', '\n']) == "yes"
 }
+
+/// Whether `prior` (the trusted-capabilities file) has a well-formed line for `digest`: the
+/// digest, a label, a date.
+fn remembered(prior: &str, digest: &str) -> bool {
+    prior.lines().any(|line| {
+        let line = line.trim();
+        let Some((first, rest)) = line.split_once(char::is_whitespace) else {
+            return false;
+        };
+        let Some((label, last)) = rest.rsplit_once(char::is_whitespace) else {
+            return false;
+        };
+        let last = last.trim();
+        first == digest
+            && !label.trim().is_empty()
+            && first.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+            && last.len() == 10
+            && last.as_bytes()[4] == b'-'
+            && last.as_bytes()[7] == b'-'
+            && last.bytes().enumerate().all(|(i, byte)| i == 4 || i == 7 || byte.is_ascii_digit())
+    })
+}
+
+/// One list's approval (proposal 0016, `R-100`), by its digest: remembered in the
+/// trusted-capabilities file under `label` once it is approved (by "yes", or by `--trust` with
+/// this digest), and asked again for any other digest. One approval is of one project (item
+/// 11): one line is written. The list itself is the caller's to print before this.
+pub struct Approval<'a> {
+    pub label: &'a str,
+    pub digest: &'a str,
+}
+
+impl Approval<'_> {
+    /// Asks (or takes `--trust`), and remembers.
+    pub fn ask(&self, trust: Option<&str>) -> Result<(), String> {
+        use std::io::IsTerminal;
+        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        self.ask_with(trust, terminal, &mut std::io::stdin().lock(), None)
+    }
+
+    /// Whether this digest was approved before (a well-formed line of the trusted-capabilities
+    /// file has it). Nothing is asked or written.
+    pub fn remembered(&self) -> Result<bool, String> {
+        self.remembered_in(None)
+    }
+
+    fn remembered_in(&self, state: Option<&Path>) -> Result<bool, String> {
+        let state = match state {
+            Some(path) => path.to_owned(),
+            None => state_path()?,
+        };
+        let mut prior = String::new();
+        trust_file(&state)?.read_to_string(&mut prior).map_err(|_| "cannot read trusted capabilities file".to_string())?;
+        Ok(remembered(&prior, self.digest))
+    }
+
+    fn ask_with(&self, trust: Option<&str>, terminal: bool, reader: &mut impl std::io::BufRead, state: Option<&Path>) -> Result<(), String> {
+        let digest = self.digest;
+        if trust.is_some_and(|t| t != digest) {
+            return Err(format!("nothing was sent; this list's digest is now {digest}, not the one --trust gives"));
+        }
+        let state = match state {
+            Some(path) => path.to_owned(),
+            None => state_path()?,
+        };
+        let mut file = trust_file(&state)?;
+        let mut prior = String::new();
+        file.read_to_string(&mut prior).map_err(|_| "cannot read trusted capabilities file".to_string())?;
+        if remembered(&prior, digest) {
+            return Ok(());
+        }
+        if trust.is_none() {
+            if !terminal {
+                return Err(format!("nothing was sent; approve this list with --trust {digest}"));
+            }
+            if !ask("Send them? Only \"yes\" approves this list as it is now: ", true, reader) {
+                return Err("nothing was sent".into());
+            }
+        }
+        let date = today()?;
+        use std::io::{Seek, Write};
+        // One write of whole lines, under the file's lock, after a line feed where an earlier
+        // write left a part line: two runs remembering at once neither interleave nor glue a
+        // line onto another (which would forget both).
+        file.lock().map_err(|_| "cannot lock trusted capabilities file".to_string())?;
+        let mut prior = String::new();
+        file.seek(std::io::SeekFrom::Start(0)).and_then(|_| file.read_to_string(&mut prior)).map_err(|_| "cannot read trusted capabilities file".to_string())?;
+        if remembered(&prior, digest) {
+            return Ok(());
+        }
+        let mut lines = String::new();
+        if !prior.is_empty() && !prior.ends_with('\n') {
+            lines.push('\n');
+        }
+        lines.push_str(&format!("{digest} {} {date}\n", escape_display(self.label)));
+        file.write_all(lines.as_bytes()).map_err(|_| "cannot remember trusted capabilities".to_string())
+    }
+}
+
+/// Today's UTC date, as the trusted-capabilities file writes it.
+fn today() -> Result<String, String> {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "cannot determine UTC date".to_string())?
+        .as_secs()
+        / 86400;
+    Ok(civil_date(days as i64))
+}
+
+/// The caller's own file (proposal 0016, `R-95`): `$XDG_CONFIG_HOME/hostside/capabilities.toml`,
+/// or `~/.config/hostside/capabilities.toml`.
+pub fn caller_path() -> Result<PathBuf, String> {
+    Ok(config_dir()?.join("hostside/capabilities.toml"))
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    match std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => expand("~/.config"),
+    }
+}
+
+/// The caller's own file, parsed (`R-95`, `R-99`): none when there is no such file. It is held to
+/// the rule of `helpers.toml`: a regular file of the caller's, not writable by group or others.
+/// Nothing of it is run: its keys are read only for what a start sends ([`Own::select`]).
+pub fn load_caller() -> Result<Option<(Own, PathBuf)>, String> {
+    let path = caller_path()?;
+    let mut file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(format!("cannot read {}", escaped_path(&path))),
+    };
+    check_file(&file, &path, 0o022, false)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| format!("cannot read {}", escaped_path(&path)))?;
+    Ok(Some((Own::parse(&path, &bytes)?, path)))
+}
+
+/// What one start sends at most (0013's limit of a part; proposal 0016, `R-98`).
+pub const PART_MAX: usize = 8;
+
 impl Own {
-    fn report(&self, show_commands: bool) -> Result<String, String> {
+    /// The capability names the file defines, sorted.
+    pub fn names(&self) -> Vec<String> {
+        self.definitions["capabilities"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.definitions["capabilities"].get(name).is_some()
+    }
+
+    /// These capabilities alone, with the upstreams they use and those upstreams' key sources
+    /// (`R-98`): nothing else of the file is sent or run. More than a part holds is refused with
+    /// the count. Every name must be one the file defines.
+    pub fn select(&self, names: &[String]) -> Result<Own, String> {
+        let chosen = self.select_unlimited(names)?;
+        let (caps, upstreams) = (chosen.names().len(), chosen.upstream_names().len());
+        if caps > PART_MAX || upstreams > PART_MAX {
+            return Err(format!("this start would send {caps} capabilities on {upstreams} upstreams of your capabilities file; a sandbox holds at most {PART_MAX} of each"));
+        }
+        Ok(chosen)
+    }
+
+    /// As [`Own::select`], for a table a person reads: with no limit.
+    pub fn select_unlimited(&self, names: &[String]) -> Result<Own, String> {
+        let mut caps = serde_json::Map::new();
+        let mut upstreams = serde_json::Map::new();
+        let mut sources = BTreeMap::new();
+        for n in names {
+            let cap = self.definitions["capabilities"].get(n).ok_or_else(|| format!("your capabilities file has no capability {}", escape_display(n)))?;
+            let up = cap["upstream"].as_str().unwrap_or_default().to_string();
+            caps.insert(n.clone(), cap.clone());
+            upstreams.insert(up.clone(), self.definitions["upstreams"][&up].clone());
+            if let Some(s) = self.sources.get(&up) {
+                sources.insert(up, s.clone());
+            }
+        }
+        Ok(Own {
+            definitions: serde_json::json!({"upstreams": upstreams, "capabilities": caps}),
+            sources,
+            helpers: RefCell::new(None),
+        })
+    }
+
+    /// A capability as an approval's digest takes it (`R-100`): its upstream and its capability
+    /// as they would be sent, and its key source (a helper's name and its command as
+    /// `helpers.toml` has it, a variable's name, a file's path; never a key). `None` for a name
+    /// the file does not define.
+    pub fn entry(&self, name: &str) -> Result<Option<Value>, String> {
+        let Some(cap) = self.definitions["capabilities"].get(name) else {
+            return Ok(None);
+        };
+        let up = cap["upstream"].as_str().unwrap_or_default();
+        let key = match self.sources.get(up) {
+            None => Value::Null,
+            Some(Source::Env(v)) => serde_json::json!({"env": v}),
+            Some(Source::File(f)) => serde_json::json!({"file": f}),
+            Some(Source::Helper(h)) => serde_json::json!({"helper": h, "command": helper_command(h, &self.helpers)?}),
+        };
+        Ok(Some(serde_json::json!({"upstream": self.definitions["upstreams"][up], "capability": cap, "key": key})))
+    }
+
+    /// A capability as `hostside capabilities review` compares it: its upstream, its capability
+    /// and its key source as written (a helper by its name). `None` for a name not defined.
+    pub fn written(&self, name: &str) -> Option<Value> {
+        let cap = self.definitions["capabilities"].get(name)?;
+        let up = cap["upstream"].as_str().unwrap_or_default();
+        let key = self.sources.get(up).map(|s| s.description());
+        Some(serde_json::json!({"upstream": self.definitions["upstreams"][up], "capability": cap, "key": key}))
+    }
+
+    /// The upstream names the file defines.
+    pub fn upstream_names(&self) -> Vec<String> {
+        self.definitions["upstreams"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The table of `report`, for a person: each capability with its methods, paths, host and
+    /// key source; with `show_commands` a helper's command too. A row each, as
+    /// `hostside capabilities` lists the caller's own file.
+    pub fn table(&self, show_commands: bool) -> Result<String, String> {
+        self.report(show_commands, false)
+    }
+
+    /// The table an approval prints (`R-100`): each row, a helper's command, and under each row
+    /// every other field its definition writes ([`Own::fields`]), so that what is approved is
+    /// what was printed.
+    pub fn approval_table(&self) -> Result<String, String> {
+        self.report(true, true)
+    }
+
+    /// Every field of capability `name`'s definition, its upstream's included, as `(field,
+    /// value)` in a fixed order: the capability's fields by name, then its upstream's as
+    /// `upstream.FIELD`, a table's fields flattened as `a.b`. Only what the definition writes: a
+    /// default is not listed. Both escaped for a terminal. The row is a summary of some of these,
+    /// and padded cells can run together, so every field is here, those the row shows too: two
+    /// definitions a digest tells apart never print the same lines. A key source is the row's,
+    /// and a key is never in a definition.
+    pub fn fields(&self, name: &str) -> Vec<(String, String)> {
+        let Some(cap) = self.definitions["capabilities"].get(name).and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let up_name = cap.get("upstream").and_then(Value::as_str).unwrap_or_default();
+        let up = self.definitions["upstreams"].get(up_name).and_then(Value::as_object);
+        let mut out = Vec::new();
+        let mut keys: Vec<&String> = cap.keys().collect();
+        keys.sort();
+        for k in keys {
+            flatten(&field_key(k), &cap[k], &mut out);
+        }
+        if let Some(u) = up {
+            let mut keys: Vec<&String> = u.keys().collect();
+            keys.sort();
+            for k in keys {
+                flatten(&format!("upstream.{}", field_key(k)), &u[k], &mut out);
+            }
+        }
+        out.into_iter().map(|(k, v)| (escape_display(&k), escape_display(&v))).collect()
+    }
+
+    /// What `review` compares, line by line: [`Own::fields`] and the key source as written.
+    fn compared(&self, name: &str) -> Vec<(String, String)> {
+        let mut out = self.fields(name);
+        let up = self.definitions["capabilities"][name]["upstream"].as_str().unwrap_or_default();
+        if let Some(s) = self.sources.get(up) {
+            // Not a name `field_key` writes bare: no field of a definition is taken for it.
+            out.push(("key source".into(), escape_display(&s.description())));
+        }
+        out
+    }
+}
+
+/// A string printed as it is: one no other value of a field prints as. Anything else is printed
+/// as JSON, which such a string never is.
+fn plain(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && !s.contains(',')
+        && !s.starts_with(['"', '[', '{'])
+        && serde_json::from_str::<Value>(s).is_err()
+}
+
+/// A field's name in a line: as it is, or quoted where it holds anything but letters, digits,
+/// `_` and `-` (so that `a.b` is always a table's field).
+fn field_key(k: &str) -> String {
+    if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        k.to_string()
+    } else {
+        Value::String(k.to_string()).to_string()
+    }
+}
+
+/// `v` as lines: a table's fields one by one under `prefix.`, a plain string as it is, a list of
+/// plain strings as `[a, b]`, anything else as JSON.
+fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::Object(o) if !o.is_empty() => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            for k in keys {
+                flatten(&format!("{prefix}.{}", field_key(k)), &o[k], out);
+            }
+        }
+        Value::String(s) if plain(s) => out.push((prefix.to_string(), s.clone())),
+        Value::Array(a) if !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(plain)) => {
+            out.push((prefix.to_string(), format!("[{}]", a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))))
+        }
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+/// `value` with every object's keys sorted, as one line of JSON: the form a digest is over.
+pub fn canonical(value: &Value) -> String {
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => {
+                let mut keys: Vec<&String> = o.keys().collect();
+                keys.sort();
+                let mut m = serde_json::Map::new();
+                for k in keys {
+                    m.insert(k.clone(), sorted(&o[k]));
+                }
+                Value::Object(m)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    // serde_json writes a map in its own order; the keys are written here one by one.
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(o) => {
+                let mut keys: Vec<&String> = o.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    write(&o[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(&sorted(value), &mut out);
+    out
+}
+
+/// `sha256:` and the hex digest of `bytes`.
+pub fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// `hostside capabilities import FILE` (proposal 0016, `R-109`): FILE read by the grammar of the
+/// caller's own file, printed, and asked about (or `--trust` FILE's digest); its tables added at
+/// the end of the caller's file as they are, in one step, after the file as it would be is
+/// checked. A name the caller's file has already is refused, and nothing is added.
+pub fn import(file: &Path, trust: Option<&str>) -> Result<Vec<String>, String> {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    import_with(file, trust, terminal, &mut std::io::stdin().lock())
+}
+
+fn import_with(file: &Path, trust: Option<&str>, terminal: bool, reader: &mut impl std::io::BufRead) -> Result<Vec<String>, String> {
+    let bytes = fs::read(file).map_err(|_| format!("cannot read {}", escaped_path(file)))?;
+    let offered = Own::parse(file, &bytes)?;
+    let dig = digest(&bytes);
+    if trust.is_some_and(|t| t != dig) {
+        return Err(format!("nothing was added; {} has other contents: its digest is now {dig}", escaped_path(file)));
+    }
+    let target = caller_path()?;
+    let mine = load_caller()?;
+    if let Some((own, _)) = &mine {
+        for n in offered.names() {
+            if own.has(&n) {
+                return Err(format!("nothing was added; {} has a capability {} already: edit it there, it is yours", escaped_path(&target), escape_display(&n)));
+            }
+        }
+        for n in offered.upstream_names() {
+            if own.upstream_names().contains(&n) {
+                return Err(format!("nothing was added; {} has an upstream {} already: edit it there, it is yours", escaped_path(&target), escape_display(&n)));
+            }
+        }
+    }
+    eprint!(
+        "hostside: {} offers:\n{}These would be added to {}. A sandbox you grant them to can call\nthose hosts through these routes, with the keys named.\ndigest: {dig}\n",
+        escaped_path(file),
+        offered.report(false, true)?,
+        escaped_path(&target)
+    );
+    if trust.is_none() {
+        if !terminal {
+            return Err(format!("nothing was added; approve this file with --trust {dig}"));
+        }
+        if !ask("Add them? Only \"yes\" adds them as they are now: ", true, reader) {
+            return Err("nothing was added".into());
+        }
+    }
+    // The file as it would be: the caller's bytes, then FILE's, parsed and checked whole, and
+    // holding exactly both files' tables (FILE's top-level keys would otherwise join the last
+    // table of the caller's file).
+    let mut after = match &mine {
+        Some(_) => fs::read(&target).map_err(|_| format!("cannot read {}", escaped_path(&target)))?,
+        None => Vec::new(),
+    };
+    if !after.is_empty() && !after.ends_with(b"\n") {
+        after.push(b'\n');
+    }
+    after.extend_from_slice(&bytes);
+    let joined = Own::parse(&target, &after)?;
+    let mut expected = mine.as_ref().map(|(o, _)| o.definitions.clone()).unwrap_or_else(|| serde_json::json!({"upstreams": {}, "capabilities": {}}));
+    for part in ["upstreams", "capabilities"] {
+        for (k, v) in offered.definitions[part].as_object().into_iter().flatten() {
+            expected[part][k] = v.clone();
+        }
+    }
+    let mut sources = mine.as_ref().map(|(o, _)| o.sources.clone()).unwrap_or_default();
+    sources.extend(offered.sources.clone());
+    if joined.definitions != expected || format!("{:?}", joined.sources) != format!("{sources:?}") {
+        return Err(format!(
+            "nothing was added; {} cannot be added as it is: write it as [upstreams.NAME] and [capabilities.NAME] tables",
+            escaped_path(file)
+        ));
+    }
+    write_whole(&target, &after)?;
+    Ok(offered.names())
+}
+
+/// Replaces `path` with `bytes` in one step: a file of the caller's (mode 0600) beside it,
+/// renamed over it. Its directory is made (0700) when there is none.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path.parent().ok_or_else(|| format!("{} has no directory", escaped_path(path)))?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_| format!("cannot create {}", escaped_path(dir)))?;
+    let tmp = dir.join(format!(".capabilities.toml.{}", std::process::id()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|_| format!("cannot write {}", escaped_path(&tmp)))?;
+    let wrote = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if wrote.is_err() || fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}; it is as it was", escaped_path(path)));
+    }
+    Ok(())
+}
+
+/// `hostside capabilities review FILE` (`R-109`): FILE's table, and for each capability whether
+/// the caller's own file has none of that name, the same one, or a different one (then both
+/// rows). The same is the same upstream, capability and key source. Nothing is changed.
+pub fn review(file: &Path) -> Result<String, String> {
+    let bytes = fs::read(file).map_err(|_| format!("cannot read {}", escaped_path(file)))?;
+    let offered = Own::parse(file, &bytes)?;
+    let mine = load_caller()?;
+    let mut out = format!("{} offers:\n{}", escaped_path(file), offered.report(false, true)?);
+    for n in offered.names() {
+        let shown = escape_display(&n);
+        let theirs = offered.written(&n);
+        match mine.as_ref().and_then(|(own, _)| own.written(&n)) {
+            None => out.push_str(&format!("{shown}: yours has none of that name\n")),
+            Some(m) if Some(&m) == theirs.as_ref() => out.push_str(&format!("{shown}: yours has the same\n")),
+            Some(_) => {
+                let (own, _) = mine.as_ref().expect("matched Some");
+                out.push_str(&format!(
+                    "{shown}: yours is different\n  in {}:\n{}  in yours:\n{}",
+                    escaped_path(file),
+                    offered.select_unlimited(std::slice::from_ref(&n))?.report(false, false)?,
+                    own.select_unlimited(std::slice::from_ref(&n))?.report(false, false)?
+                ));
+                out.push_str(&field_changes(&own.compared(&n), &offered.compared(&n), &escaped_path(file)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The fields that differ between `yours` and `theirs` ([`Own::fields`]), one line each,
+/// `field: YOURS -> THEIRS`, `(not written)` for a field one of them does not write; nothing
+/// when every field is the same.
+fn field_changes(yours: &[(String, String)], theirs: &[(String, String)], file: &str) -> String {
+    let mine: BTreeMap<&str, &str> = yours.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let other: BTreeMap<&str, &str> = theirs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut keys: Vec<&str> = mine.keys().chain(other.keys()).copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = String::new();
+    for k in keys {
+        let (a, b) = (mine.get(k), other.get(k));
+        if a != b {
+            out.push_str(&format!("    {k}: {} -> {}\n", a.unwrap_or(&"(not written)"), b.unwrap_or(&"(not written)")));
+        }
+    }
+    if out.is_empty() {
+        out
+    } else {
+        format!("  fields, yours -> {file}:\n{out}")
+    }
+}
+
+impl Own {
+    /// The table: a row for each capability; with `fields`, under each row every other field
+    /// its definition writes ([`Own::fields`]), indented.
+    fn report(&self, show_commands: bool, fields: bool) -> Result<String, String> {
         let mut rows = Vec::new();
+        let mut raw_names = Vec::new();
         if let Some(caps) = self.definitions["capabilities"].as_object() {
             for (name, cap) in caps {
+                raw_names.push(name.clone());
                 let upstream = cap["upstream"].as_str().unwrap_or("");
                 let u = &self.definitions["upstreams"][upstream];
                 let git = cap["kind"] == "git_fetch" || cap["kind"] == "git_push";
@@ -754,129 +1268,17 @@ impl Own {
         let (name_width, method_width, path_width, base_width) =
             (width(0) + 2, width(1) + 2, width(2) + 2, width(3) + 2);
         let mut out = String::new();
-        for (name, methods, paths, base, source) in rows {
+        for ((name, methods, paths, base, source), raw) in rows.into_iter().zip(raw_names) {
             out.push_str(&format!(
                 "  {name:<name_width$}{methods:<method_width$}{paths:<path_width$}{base:<base_width$}{source}\n"
             ));
-        }
-        Ok(out)
-    }
-    pub fn load(path: &Path, trust: Option<&str>, allow_open: bool) -> Result<Resolved, String> {
-        use std::io::IsTerminal;
-        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        Self::load_with_reader(
-            path,
-            trust,
-            allow_open,
-            terminal,
-            &mut std::io::stdin().lock(),
-            None,
-        )
-    }
-    pub fn load_for_renew(path: &Path, trust: Option<&str>, allow_open: bool) -> Result<Resolved, String> {
-        use std::io::IsTerminal;
-        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        Self::load_with_context(path, trust, allow_open, terminal, &mut std::io::stdin().lock(), None, true)
-    }
-    fn load_with_reader(
-        path: &Path,
-        trust: Option<&str>,
-        allow_open: bool,
-        terminal: bool,
-        reader: &mut impl std::io::BufRead,
-        state: Option<&Path>,
-    ) -> Result<Resolved, String> {
-        Self::load_with_context(path, trust, allow_open, terminal, reader, state, false)
-    }
-    fn load_with_context(
-        path: &Path,
-        trust: Option<&str>,
-        allow_open: bool,
-        terminal: bool,
-        reader: &mut impl std::io::BufRead,
-        state: Option<&Path>,
-        renew: bool,
-    ) -> Result<Resolved, String> {
-        use sha2::{Digest, Sha256};
-        let bytes = fs::read(path).map_err(|_| format!("cannot read {}", escaped_path(path)))?;
-        let own = Self::parse(path, &bytes)?;
-        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
-        let absolute =
-            fs::canonicalize(path).map_err(|_| format!("cannot find {}", escaped_path(path)))?;
-        if trust.is_some_and(|t| t != digest) {
-            return Err(format!(
-                "{} has other contents; its digest is now {digest}",
-                escaped_path(path)
-            ));
-        }
-        let state = match state {
-            Some(path) => path.to_owned(),
-            None => state_path()?,
-        };
-        let mut file = trust_file(&state)?;
-        let mut prior = String::new();
-        file.read_to_string(&mut prior)
-            .map_err(|_| "cannot read trusted capabilities file".to_string())?;
-        let known = prior.lines().any(|line| {
-            let line = line.trim();
-            let Some((first, rest)) = line.split_once(char::is_whitespace) else {
-                return false;
-            };
-            let Some((path, last)) = rest.rsplit_once(char::is_whitespace) else {
-                return false;
-            };
-            first == digest
-                && !path.trim().is_empty()
-                && first.strip_prefix("sha256:").is_some_and(|hex| {
-                    hex.len() == 64
-                        && hex
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                })
-                && last.trim().len() == 10
-                && last.trim().as_bytes()[4] == b'-'
-                && last.trim().as_bytes()[7] == b'-'
-                && last
-                    .trim()
-                    .bytes()
-                    .enumerate()
-                    .all(|(i, byte)| i == 4 || i == 7 || byte.is_ascii_digit())
-        });
-        let mut pending = None;
-        if !known {
-            if trust.is_none() {
-                eprintln!("hostside: {} asks for capabilities of this project's own:\n\n{}\nA sandbox made here can call those hosts through these routes, with the keys named. The keys are read\nfrom your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.\nfile: {}\ndigest: {digest}", escaped_path(path), own.report(true)?, escaped_path(&absolute));
-                if !terminal {
-                    return Err(format!(
-                        "nothing was sent; approve this file with --trust {digest}"
-                    ));
+            if fields {
+                for (k, v) in self.fields(&raw) {
+                    out.push_str(&format!("      {k}: {v}\n"));
                 }
-                if !ask(true, reader) {
-                    return Err("nothing was sent".into());
-                }
-                Pending {
-                    file,
-                    digest,
-                    path: absolute,
-                }
-                .remember()?;
-            } else {
-                pending = Some(Pending {
-                    file,
-                    digest,
-                    path: absolute,
-                });
             }
         }
-        let mut resolved = own.resolve(allow_open, Duration::from_secs(30))?;
-        resolved.1 = pending;
-        let heading = if renew {
-            "hostside: sending keys for a running sandbox; definitions are not sent. The keys go to the hosts the sandbox was started with:"
-        } else {
-            "hostside: sending this project's own capabilities:"
-        };
-        eprint!("{heading}\n{}", own.report(false)?);
-        Ok(resolved)
+        Ok(out)
     }
 }
 
@@ -942,20 +1344,20 @@ mod tests {
             err("[capabilities]\n'own.a' = 3"),
             "caps.toml: [capabilities.own.a] must be a table"
         );
+        // A file has no limit of eight (proposal 0016, `R-98`): a start's part has. Nine
+        // capabilities on nine upstreams read; selecting all of them is refused with the count.
         let many = (0..9)
-            .map(|n| format!("[upstreams.u{n}]\n"))
+            .map(|n| format!("[upstreams.u{n}]\nbase='https://u{n}.example.com'\n[capabilities.'c{n}']\nupstream='u{n}'\n"))
             .collect::<String>();
+        let own = Own::parse(Path::new("caps.toml"), many.as_bytes()).unwrap();
+        let names = own.names();
+        assert_eq!(names.len(), 9);
         assert_eq!(
-            err(&many),
-            "caps.toml: [upstreams] may contain at most 8 tables"
+            own.select(&names).err().unwrap(),
+            "this start would send 9 capabilities on 9 upstreams of your capabilities file; a sandbox holds at most 8 of each"
         );
-        let many = (0..9)
-            .map(|n| format!("[capabilities.'own.c{n}']\n"))
-            .collect::<String>();
-        assert_eq!(
-            err(&many),
-            "caps.toml: [capabilities] may contain at most 8 tables"
-        );
+        assert_eq!(own.select(&names[..8]).unwrap().names().len(), 8);
+        assert_eq!(own.select(&["c9".into()]).err().unwrap(), "your capabilities file has no capability c9");
         let auth_error = "caps.toml: [upstreams.a] auth must have exactly one source and only kind, header, env, file or helper";
         for auth in [
             "{}",
@@ -1056,56 +1458,83 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn load_approval_uses_injected_terminal_reader() {
-        let dir = std::env::temp_dir().join(format!("own-prompt-load-{}", std::process::id()));
+    fn an_approval_asks_once_and_is_remembered_with_its_label() {
+        let dir = std::env::temp_dir().join(format!("own-approval-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let caps = dir.join("caps");
-        fs::write(
-            &caps,
-            "[upstreams.a]\n[capabilities.'own.a']\nupstream='a'\n",
-        )
-        .unwrap();
         let trust = dir.join("state/trusted-capabilities");
-        let result =
-            Own::load_with_reader(&caps, None, false, true, &mut &b"no\n"[..], Some(&trust));
-        assert_eq!(result.unwrap_err(), "nothing was sent");
+        let d = digest(b"a list");
+        let approval = Approval { label: "/work/a project", digest: &d };
+        assert_eq!(approval.ask_with(None, true, &mut &b"no\n"[..], Some(&trust)).unwrap_err(), "nothing was sent");
         assert_eq!(fs::read_to_string(&trust).unwrap(), "");
-        let result =
-            Own::load_with_reader(&caps, None, false, true, &mut &b"yes\n"[..], Some(&trust))
-                .unwrap();
-        assert!(result.0["keys"].as_object().unwrap().is_empty());
-        assert!(fs::read_to_string(&trust).unwrap().starts_with("sha256:"));
+        assert_eq!(approval.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap_err(), format!("nothing was sent; approve this list with --trust {d}"));
+        assert_eq!(approval.ask_with(Some("sha256:other"), false, &mut &b""[..], Some(&trust)).unwrap_err(), format!("nothing was sent; this list's digest is now {d}, not the one --trust gives"));
+        approval.ask_with(None, true, &mut &b"yes\n"[..], Some(&trust)).unwrap();
+        let remembered = fs::read_to_string(&trust).unwrap();
+        assert_eq!(remembered.lines().count(), 1, "one yes, one project's line: {remembered}");
+        assert!(remembered.lines().next().unwrap().contains(" /work/a project "), "{remembered}");
+        // Remembered: asked no more, with no terminal and no --trust; and nothing written again.
+        approval.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap();
+        approval.ask_with(Some(&d), false, &mut &b""[..], Some(&trust)).unwrap();
+        assert_eq!(fs::read_to_string(&trust).unwrap(), remembered);
+        // --trust with this digest approves without asking, and is remembered.
+        let other = digest(b"another list");
+        Approval { label: "y", digest: &other }.ask_with(Some(&other), false, &mut &b""[..], Some(&trust)).unwrap();
+        assert!(fs::read_to_string(&trust).unwrap().contains(&format!("{other} y ")));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn trust_lines_escape_newlines_and_accept_spaces_but_ignore_malformed_lines() {
         let dir = std::env::temp_dir().join(format!("own-trust-lines-{}", std::process::id()));
-        let weird = dir.join("path\nsha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x 2026-01-01");
-        fs::create_dir_all(&weird).unwrap();
-        let caps = weird.join("caps with spaces.toml");
-        fs::write(
-            &caps,
-            "[upstreams.a]\n[capabilities.'own.a']\nupstream='a'\n",
-        )
-        .unwrap();
+        fs::create_dir_all(&dir).unwrap();
         let trust = dir.join("state/trusted-capabilities");
-        let resolved =
-            Own::load_with_reader(&caps, None, false, true, &mut &b"yes\n"[..], Some(&trust))
-                .unwrap();
-        assert!(resolved.0["keys"].as_object().unwrap().is_empty());
+        let d = digest(b"list");
+        let label = "path\nsha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x 2026-01-01";
+        Approval { label, digest: &d }.ask_with(None, true, &mut &b"yes\n"[..], Some(&trust)).unwrap();
         let remembered = fs::read_to_string(&trust).unwrap();
         assert_eq!(remembered.lines().count(), 1);
         assert!(remembered.contains(r"\nsha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x 2026-01-01"));
-
-        let digest = remembered.split_whitespace().next().unwrap();
-        fs::write(
-            &trust,
-            format!("not a trust line\n{digest} path with spaces 2026-01-01\n"),
-        )
-        .unwrap();
-        let resolved =
-            Own::load_with_reader(&caps, None, false, false, &mut &b""[..], Some(&trust)).unwrap();
-        assert!(resolved.0["keys"].as_object().unwrap().is_empty());
+        fs::write(&trust, format!("not a trust line\n{d} 2026-01-01\n{d} label with spaces 2026-01-01\n")).unwrap();
+        Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap();
+        fs::write(&trust, format!("{d} 2026-01-01\n{d} label 2026-1-01\n")).unwrap();
+        assert!(Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).is_err(), "no label, or a malformed date: not remembered");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_part_line_left_by_an_earlier_write_does_not_swallow_the_next_approval() {
+        let dir = std::env::temp_dir().join(format!("own-trust-part-{}", std::process::id()));
+        fs::create_dir_all(dir.join("state")).unwrap();
+        let trust = dir.join("state/trusted-capabilities");
+        let (a, b) = (digest(b"one list"), digest(b"another"));
+        // A write cut short: no line feed at the end.
+        fs::write(&trust, format!("{a} first 2026-01-01\nsha256:0123")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&trust, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        Approval { label: "second", digest: &b }.ask_with(Some(&b), false, &mut &b""[..], Some(&trust)).unwrap();
+        let text = fs::read_to_string(&trust).unwrap();
+        assert!(text.ends_with('\n') && text.lines().any(|l| l.starts_with(&format!("{b} second "))), "{text}");
+        // Both remembered, asked no more.
+        for d in [&a, &b] {
+            Approval { label: "x", digest: d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_huge_key_file_is_refused_by_its_size_without_being_read_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("own-key-huge-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key");
+        // Sparse: 1 GiB that takes no disk; read whole it would take 1 GiB of memory.
+        fs::File::create(&key).unwrap().set_len(1 << 30).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let text = format!("[upstreams.a]\nbase='https://a.example.com'\nauth={{kind='bearer',file='{}'}}\n[capabilities.c]\nupstream='a'\n", key.display());
+        let own = Own::parse(Path::new("/x/capabilities.toml"), text.as_bytes()).unwrap();
+        let started = Instant::now();
+        let err = own.select(&["c".to_string()]).unwrap().resolve(false, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("must supply 1 to 4096 bytes"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "read whole: {:?}", started.elapsed());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -1244,32 +1673,37 @@ mod tests {
     }
     #[test]
     fn prompt_exact_answers() {
-        assert!(ask(true, &mut &b"yes\n"[..]));
+        assert!(ask("", true, &mut &b"yes\n"[..]));
         for answer in ["no\n", "Yes\n", " yes\n", "yes \n", "\n"] {
-            assert!(!ask(true, &mut answer.as_bytes()));
+            assert!(!ask("", true, &mut answer.as_bytes()));
         }
-        assert!(!ask(false, &mut &b"yes\n"[..]));
+        assert!(!ask("", false, &mut &b"yes\n"[..]));
     }
 
     #[test]
     fn report_escapes_untrusted_cells_and_refusals() {
+        // A name off the rule is refused when the file is read (finding S3-3), and escaped there.
+        let bad = "[upstreams.\"g\\n h\"]\nkind = \"github_app\"\nprivate_key = { env = \"V\" }\n[capabilities.'own.x']\nkind = \"git_push\"\nupstream = \"g\\n h\"\n";
+        assert!(Own::parse(Path::new("caps"), bad.as_bytes()).unwrap_err().starts_with("caps: [upstreams.g\\n h]: an upstream's name is"));
+        let bad = "[upstreams.g]\nkind = \"github_app\"\nprivate_key = { env = \"V\" }\n[capabilities.\"own.repo\\nfetch\"]\nkind = \"git_push\"\nupstream = \"g\"\n";
+        assert!(Own::parse(Path::new("caps"), bad.as_bytes()).unwrap_err().starts_with("caps: [capabilities.own.repo\\nfetch]: a capability's name is"));
         let input = r#"
-[upstreams."g\n h"]
+[upstreams.g]
 kind = "github_app"
 api_base = "https://api\u001b.example"
 private_key = { env = "VAR\nNAME" }
-[capabilities."own.repo\nfetch"]
+[capabilities."own.repo-fetch"]
 kind = "git_push"
-upstream = "g\n h"
+upstream = "g"
 repos = ["org/re\npo", "org/\u202Erepo"]
 branch_prefix = "bot/\r"
 "#;
         let own = Own::parse(Path::new("caps"), input.as_bytes()).unwrap();
-        let row = "  own.repo\\nfetch  push  org/re\\npo, org/\\u{202e}repo branches bot/\\r*  https://api\\x1B.example  key: env VAR\\nNAME (GitHub App ?; installed for (none given))\n";
-        assert_eq!(own.report(false).unwrap(), row);
+        let row = "  own.repo-fetch  push  org/re\\npo, org/\\u{202e}repo branches bot/\\r*  https://api\\x1B.example  key: env VAR\\nNAME (GitHub App ?; installed for (none given))\n";
+        assert_eq!(own.report(false, false).unwrap(), row);
         assert_eq!(
             own.resolve(false, Duration::from_secs(1)).unwrap_err(),
-            "upstream g\\n h: environment variable VAR\\nNAME is unset or empty"
+            "upstream g: environment variable VAR\\nNAME is unset or empty"
         );
         let http = r#"
 [upstreams.h]
@@ -1283,7 +1717,7 @@ path_template = "/a\nb"
 "#;
         let own = Own::parse(Path::new("caps"), http.as_bytes()).unwrap();
         assert_eq!(
-            own.report(false).unwrap(),
+            own.report(false, false).unwrap(),
             "  own.http  GET\\tBAD  /a\\nb  https://host\\nrow  key: file /tmp/key\\nfile\n"
         );
         assert_eq!(
@@ -1292,11 +1726,11 @@ path_template = "/a\nb"
         );
         assert_eq!(
             Own::parse(Path::new("caps\nfile"), b"[upstreams.\"a\\nb\"]\n").unwrap_err(),
-            "caps\\nfile: upstream \"a\\nb\" is used by no capability"
+            "caps\\nfile: [upstreams.a\\nb]: an upstream's name is 1 to 64 of a-z, 0-9, _ and -, the first a letter or a digit"
         );
         assert_eq!(
             Own::parse(Path::new("caps"), b"[capabilities.\"bad\\nname\"]\n").unwrap_err(),
-            "caps: [capabilities.bad\\nname] upstream must name an upstream in this file"
+            "caps: [capabilities.bad\\nname]: a capability's name is 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"
         );
         assert_eq!(
             escape_display("\\\n\r\t\u{1b}\u{7f}\u{85}\u{200f}"),
@@ -1317,18 +1751,14 @@ path_template = "/a\nb"
     }
 
     #[test]
-    fn invalid_byte_paths_are_distinct_and_trust_entry_is_readable() {
+    fn invalid_byte_paths_are_distinct() {
         use std::os::unix::ffi::OsStringExt;
         let dir = std::env::temp_dir().join(format!("own-invalid-path-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(std::ffi::OsString::from_vec(b"caps\xff".to_vec()));
         let other = dir.join(std::ffi::OsString::from_vec(b"caps\xfe".to_vec()));
         assert_ne!(escaped_path(&path), escaped_path(&other));
-        fs::write(&path, b"[upstreams]\n[capabilities]\n").unwrap();
-        let trust = dir.join("state/trusted-capabilities");
-        Own::load_with_reader(&path, None, false, true, &mut &b"yes\n"[..], Some(&trust)).unwrap();
-        assert!(fs::read_to_string(&trust).unwrap().contains("caps\\xFF "));
-        Own::load_with_reader(&path, None, false, false, &mut &b""[..], Some(&trust)).unwrap();
+        assert!(escaped_path(&path).ends_with("caps\\xFF"), "{}", escaped_path(&path));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1349,7 +1779,7 @@ allow_prefixes = ["/x\ny"]
             toml::from_str("[helpers.\"h\\nname\"]\ncommand=['printf', \"x\\ty\"]\n").unwrap(),
         );
         assert_eq!(
-            own.report(true).unwrap(),
+            own.report(true, false).unwrap(),
             "  own.api  GET  /x\\ny*  https://a  key: helper h\\nname (printf 'x\\ty')\n"
         );
         assert_eq!(
@@ -1378,7 +1808,7 @@ allow_prefixes = ["/x\ny"]
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         let input = format!("[upstreams.gh]\nkind='github_app'\napp_id=123456\ninstallations={{example=7}}\napi_base='https://api.example.com'\ngit_base='https://git.example.com'\nprivate_key={{file='{}'}}\n[capabilities.'own.repo.fetch']\nkind='git_fetch'\nupstream='gh'\nrepos=['example/repo']\n[capabilities.'own.repo.push']\nkind='git_push'\nupstream='gh'\nrepos=['example/repo']\nbranch_prefix='bot/'\nallow_tags=true\nallow_delete=true\nallow_update_existing=true\n", key.display());
         let own = Own::parse(Path::new("caps"), input.as_bytes()).unwrap();
-        assert_eq!(own.report(false).unwrap(), format!("  own.repo.fetch  fetch  example/repo                                         https://api.example.com, git https://git.example.com  key: file {} (GitHub App 123456; installed for example)\n  own.repo.push   push   example/repo branches bot/*, tags, deletes, updates  https://api.example.com, git https://git.example.com  key: file {} (GitHub App 123456; installed for example)\n", key.display(), key.display()));
+        assert_eq!(own.report(false, false).unwrap(), format!("  own.repo.fetch  fetch  example/repo                                         https://api.example.com, git https://git.example.com  key: file {} (GitHub App 123456; installed for example)\n  own.repo.push   push   example/repo branches bot/*, tags, deletes, updates  https://api.example.com, git https://git.example.com  key: file {} (GitHub App 123456; installed for example)\n", key.display(), key.display()));
         let resolved = own.resolve(false, Duration::from_secs(1)).unwrap().0;
         assert_eq!(resolved["keys"]["gh"], pem);
         assert!(resolved["upstreams"]["gh"].get("private_key").is_none());
@@ -1401,10 +1831,10 @@ allow_prefixes = ["/x\ny"]
         let input = b"[upstreams.gh]\nkind='github_app'\napp_id=42\ninstallations={z=7,a=8}\nprivate_key={env='APP'}\n[capabilities.'own.repo.fetch']\nkind='git_fetch'\nupstream='gh'\n";
         let mut own = Own::parse(Path::new("caps"), input).unwrap();
         let expected = "  own.repo.fetch  fetch  all repos of a, z  https://api.github.com  key: env APP (GitHub App 42; installed for a, z)\n";
-        assert_eq!(own.report(false).unwrap(), expected);
+        assert_eq!(own.report(false, false).unwrap(), expected);
         own.definitions["capabilities"]["own.repo.fetch"]["repos"] = serde_json::json!([]);
         assert!(own
-            .report(false)
+            .report(false, false)
             .unwrap()
             .contains("(empty: the host refuses it)"));
         for invalid in [
@@ -1413,45 +1843,27 @@ allow_prefixes = ["/x\ny"]
             serde_json::json!(["a", 1]),
         ] {
             own.definitions["capabilities"]["own.repo.fetch"]["repos"] = invalid;
-            assert!(own.report(false).unwrap().contains("(none given)"));
+            assert!(own.report(false, false).unwrap().contains("(none given)"));
         }
         own.definitions["capabilities"]["own.repo.fetch"]["repos"] = serde_json::json!(["a/repo"]);
-        assert_eq!(own.report(false).unwrap(), "  own.repo.fetch  fetch  a/repo  https://api.github.com  key: env APP (GitHub App 42; installed for a, z)\n");
+        assert_eq!(own.report(false, false).unwrap(), "  own.repo.fetch  fetch  a/repo  https://api.github.com  key: env APP (GitHub App 42; installed for a, z)\n");
         own.definitions["upstreams"]["gh"]["installations"] = serde_json::json!("bad");
         own.definitions["capabilities"]["own.repo.fetch"]
             .as_object_mut()
             .unwrap()
             .remove("repos");
-        assert_eq!(own.report(false).unwrap(), "  own.repo.fetch  fetch  (none given)  https://api.github.com  key: env APP (GitHub App 42; installed for (none given))\n");
+        assert_eq!(own.report(false, false).unwrap(), "  own.repo.fetch  fetch  (none given)  https://api.github.com  key: env APP (GitHub App 42; installed for (none given))\n");
     }
 
     #[test]
     fn app_default_host_missing_scope_and_digest() {
-        use sha2::{Digest, Sha256};
         let dir = std::env::temp_dir().join(format!("own-app-digest-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("caps");
         let input = "[upstreams.gh]\nkind='github_app'\nprivate_key={env='UNUSED'}\n[capabilities.'own.push']\nkind='git_push'\nupstream='gh'\n";
         fs::write(&path, input).unwrap();
         let own = Own::parse(&path, input.as_bytes()).unwrap();
-        assert_eq!(own.report(false).unwrap(), "  own.push  push  (none given) branches (none given)  https://api.github.com  key: env UNUSED (GitHub App ?; installed for (none given))\n");
-        let digest = format!("sha256:{:x}", Sha256::digest(input.as_bytes()));
-        let error = Own::load_with_reader(
-            &path,
-            Some("sha256:wrong"),
-            false,
-            false,
-            &mut &b""[..],
-            Some(&dir.join("state")),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "{} has other contents; its digest is now {digest}",
-                path.display()
-            )
-        );
+        assert_eq!(own.report(false, false).unwrap(), "  own.push  push  (none given) branches (none given)  https://api.github.com  key: env UNUSED (GitHub App ?; installed for (none given))\n");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1518,7 +1930,7 @@ allow_prefixes = ["/x\ny"]
     fn report_columns_fit_longest_values() {
         let input = b"[upstreams.a]\nbase='https://example.com/this/path/is/much/longer/than/thirty'\n[upstreams.b]\nbase='https://b'\n[capabilities.'own.long-name']\nupstream='a'\nmethods=['GET']\n[capabilities.'own.b']\nupstream='b'\nmethods=['POST','GET']\n";
         let own = Own::parse(Path::new("caps"), input).unwrap();
-        assert_eq!(own.report(false).unwrap(), "  own.b          POST, GET    https://b                                                 no key\n  own.long-name  GET          https://example.com/this/path/is/much/longer/than/thirty  no key\n");
+        assert_eq!(own.report(false, false).unwrap(), "  own.b          POST, GET    https://b                                                 no key\n  own.long-name  GET          https://example.com/this/path/is/much/longer/than/thirty  no key\n");
     }
 
     #[test]
@@ -1530,7 +1942,7 @@ allow_prefixes = ["/x\ny"]
             own.definitions["capabilities"]["own.notes"]["kind"],
             "backend"
         );
-        assert_eq!(own.report(false).unwrap(), "  own.notes  GET, POST  (any path), /v1*  socket notes.sock (a program of yours on this host)  no key\n");
+        assert_eq!(own.report(false, false).unwrap(), "  own.notes  GET, POST  (any path), /v1*  socket notes.sock (a program of yours on this host)  no key\n");
         for extra in ["auth={kind='bearer',env='KEY'}", "private_key={env='KEY'}"] {
             let text = format!("[upstreams.tool]\nkind='unix'\n{extra}\n[capabilities.'own.notes']\nupstream='tool'\n");
             assert!(Own::parse(Path::new("caps"), text.as_bytes()).is_err());
@@ -1545,7 +1957,7 @@ allow_prefixes = ["/x\ny"]
             own.definitions["capabilities"]["own.api"]["allow_prefixes"],
             serde_json::json!(["/one", "/two"])
         );
-        assert_eq!(own.report(false).unwrap(), "  own.api    GET   /one*, /two*  https://example.com  no key\n  own.route  POST  /item/{id}    https://example.com  no key\n");
+        assert_eq!(own.report(false, false).unwrap(), "  own.api    GET   /one*, /two*  https://example.com  no key\n  own.route  POST  /item/{id}    https://example.com  no key\n");
     }
 
     #[test]
@@ -1553,13 +1965,13 @@ allow_prefixes = ["/x\ny"]
         let input = b"[upstreams.a]\nbase='https://example.com'\n[capabilities.'own.api']\nkind='http_api'\nupstream='a'\nmethods=['GET']\nallow_prefixes=['/']\n";
         let mut own = Own::parse(Path::new("caps"), input).unwrap();
         assert_eq!(
-            own.report(false).unwrap(),
+            own.report(false, false).unwrap(),
             "  own.api  GET  (any path)  https://example.com  no key\n"
         );
         own.definitions["capabilities"]["own.api"]["allow_prefixes"] =
             serde_json::json!(["/", "/v1"]);
         assert_eq!(
-            own.report(false).unwrap(),
+            own.report(false, false).unwrap(),
             "  own.api  GET  (any path), /v1*  https://example.com  no key\n"
         );
         for invalid in [
@@ -1570,7 +1982,7 @@ allow_prefixes = ["/x\ny"]
         ] {
             own.definitions["capabilities"]["own.api"]["allow_prefixes"] = invalid;
             assert_eq!(
-                own.report(false).unwrap(),
+                own.report(false, false).unwrap(),
                 "  own.api  GET  (none given)  https://example.com  no key\n"
             );
         }
@@ -1679,9 +2091,260 @@ allow_prefixes = ["/x\ny"]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
         assert!(check_file(&File::open(&path).unwrap(), &path, 0o022, false).is_err());
         assert_eq!(check_file(&File::open(&dir).unwrap(), &dir, 0o077, true).unwrap_err(), format!("{} must be a regular file owned by the caller; fix its ownership and run chmod 600 {}", dir.display(), dir.display()));
-        assert!(ask(true, &mut &b"yes\n"[..]));
-        assert!(!ask(true, &mut &b"YES\n"[..]));
-        assert!(!ask(false, &mut &b"yes\n"[..]));
+        assert!(ask("", true, &mut &b"yes\n"[..]));
+        assert!(!ask("", true, &mut &b"YES\n"[..]));
+        assert!(!ask("", false, &mut &b"yes\n"[..]));
         fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Every field of a definition the approval's digest covers, by the keys the gateway takes
+    /// (crates/cap-gateway/src/own.rs: a key added there fails here until a fixture has it), in
+    /// a definition that writes them all, for each kind.
+    fn gateway_keys(name: &str) -> Vec<String> {
+        let src = include_str!("../../cap-gateway/src/own.rs");
+        let line = src.lines().find(|l| l.starts_with(&format!("const {name}: "))).unwrap_or_else(|| panic!("the gateway has no {name}"));
+        let list = &line[line.find("= [").unwrap() + 3..line.rfind(']').unwrap()];
+        let mut keys: Vec<String> = list.split(',').map(|k| k.trim().trim_matches('"').to_string()).filter(|k| !k.is_empty()).collect();
+        keys.sort();
+        keys
+    }
+
+    fn full_fixtures() -> Vec<(&'static str, Value)> {
+        let ceiling = serde_json::json!({"per_minute": 60, "concurrent": 4, "body_max_bytes": 1024, "response_max_bytes": 2048, "max_secs": 30});
+        let mut push_ceiling = ceiling.clone();
+        push_ceiling["pack_max_bytes"] = serde_json::json!(4096);
+        let http = serde_json::json!({"kind": "http", "base": "https://api.example.com", "auth": {"kind": "header", "header": "X-Key"}, "timeout_secs": 30});
+        let unix = serde_json::json!({"kind": "unix", "socket": "notes.sock", "timeout_secs": 30});
+        let app = serde_json::json!({"kind": "github_app", "app_id": 42, "installations": {"example": 7}, "api_base": "https://api.example.com", "git_base": "https://git.example.com", "timeout_secs": 30});
+        vec![
+            ("CAPABILITY_KEYS", serde_json::json!({"upstreams": {"api": http}, "capabilities": {"issue.write": {"kind": "http_route", "description": "files an issue", "upstream": "api", "methods": ["POST"], "path_template": "/repos/{owner}/issues", "allow_headers": ["accept"], "allow_query_keys": ["q"], "ceiling": ceiling, "body_keys": ["title", "body"], "no_mentions": true, "body_values": {"state": ["open"]}, "body_require": ["title"]}}})),
+            ("API_KEYS", serde_json::json!({"upstreams": {"api": http}, "capabilities": {"tracker.read": {"kind": "http_api", "description": "reads the tracker", "upstream": "api", "methods": ["GET"], "allow_prefixes": ["/v1"], "allow_query": {"page": ["1"]}, "allow_query_keys": ["q"], "allow_headers": ["accept"], "ceiling": ceiling}}})),
+            ("BACKEND_KEYS", serde_json::json!({"upstreams": {"notes": unix}, "capabilities": {"notes.read": {"kind": "backend", "description": "reads notes", "upstream": "notes", "methods": ["GET"], "allow_prefixes": ["/"], "allow_query": {"page": ["1"]}, "allow_query_keys": ["q"], "ceiling": ceiling}}})),
+            ("FETCH_KEYS", serde_json::json!({"upstreams": {"gh": app}, "capabilities": {"repo.fetch": {"kind": "git_fetch", "description": "fetches", "upstream": "gh", "permissions": {"contents": "read"}, "repos": ["example/repo"], "ceiling": ceiling}}})),
+            ("PUSH_KEYS", serde_json::json!({"upstreams": {"gh": app}, "capabilities": {"repo.push": {"kind": "git_push", "description": "pushes", "upstream": "gh", "permissions": {"contents": "write", "pull_requests": "write"}, "repos": ["example/repo"], "branch_prefix": "bot/", "allow_tags": true, "tag_prefix": "v", "allow_delete": false, "allow_update_existing": true, "protected_refs": ["refs/heads/main"], "ceiling": push_ceiling}}})),
+        ]
+    }
+
+    fn own_of(definitions: Value) -> Own {
+        let mut sources = BTreeMap::new();
+        for up in definitions["upstreams"].as_object().unwrap().keys() {
+            sources.insert(up.clone(), Source::Env("OWN_KEY_VAR".into()));
+        }
+        Own { definitions, sources, helpers: RefCell::new(None) }
+    }
+
+    /// Every leaf of `v` (a table's fields by path), and every table on the way.
+    fn paths(v: &Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        if let Value::Object(o) = v {
+            for (k, x) in o {
+                at.push(k.clone());
+                out.push(at.clone());
+                paths(x, at, out);
+                at.pop();
+            }
+        }
+    }
+
+    fn changed(v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(format!("{s}x")),
+            Value::Number(n) => serde_json::json!(n.as_u64().unwrap() + 1),
+            Value::Bool(b) => Value::Bool(!b),
+            Value::Array(a) => {
+                let mut a = a.clone();
+                a.push(serde_json::json!("extra"));
+                Value::Array(a)
+            }
+            Value::Object(o) => {
+                let mut o = o.clone();
+                o.insert("extra".into(), serde_json::json!(1));
+                Value::Object(o)
+            }
+            Value::Null => serde_json::json!(1),
+        }
+    }
+
+    fn at_mut<'a>(v: &'a mut Value, path: &[String]) -> &'a mut Value {
+        path.iter().fold(v, |v, k| &mut v[k])
+    }
+
+    #[test]
+    fn the_fixtures_write_every_field_the_gateway_takes() {
+        let fixtures = full_fixtures();
+        for (consts, defs) in &fixtures {
+            let (name, cap) = defs["capabilities"].as_object().unwrap().iter().next().unwrap();
+            let mut keys: Vec<String> = cap.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, gateway_keys(consts), "{name} writes every key of {consts}");
+            let up = &defs["upstreams"][cap["upstream"].as_str().unwrap()];
+            let mut up_keys: Vec<String> = up.as_object().unwrap().keys().cloned().collect();
+            up_keys.sort();
+            let up_const = match up["kind"].as_str() { Some("github_app") => "APP_KEYS", Some("unix") => "UNIX_KEYS", _ => "UPSTREAM_KEYS" };
+            assert_eq!(up_keys, gateway_keys(up_const), "{name}'s upstream writes every key of {up_const}");
+            if let Some(auth) = up.get("auth") {
+                let mut a: Vec<String> = auth.as_object().unwrap().keys().cloned().collect();
+                a.sort();
+                assert_eq!(a, gateway_keys("AUTH_KEYS"));
+            }
+        }
+        let mut ceiling: Vec<String> = fixtures[4].1["capabilities"]["repo.push"]["ceiling"].as_object().unwrap().keys().cloned().collect();
+        ceiling.sort();
+        assert_eq!(ceiling, gateway_keys("CEILING_KEYS"));
+    }
+
+    /// What an approval covers is what was printed (`R-100`): two definitions that differ in
+    /// any one field the digest covers (changed, left out, or another type) print differently
+    /// at the approval and in `review`, and review names the field.
+    #[test]
+    fn every_field_the_digest_covers_is_printed() {
+        for (consts, defs) in full_fixtures() {
+            let base = own_of(defs.clone());
+            let name = base.names()[0].clone();
+            let up = defs["capabilities"][&name]["upstream"].as_str().unwrap().to_string();
+            let mut all = Vec::new();
+            let cap_root = vec!["capabilities".to_string(), name.clone()];
+            let up_root = vec!["upstreams".to_string(), up.clone()];
+            for root in [&cap_root, &up_root] {
+                let mut found = Vec::new();
+                paths(&defs[&root[0]][&root[1]], &mut Vec::new(), &mut found);
+                all.extend(found.into_iter().map(|p| root.iter().cloned().chain(p).collect::<Vec<_>>()));
+            }
+            assert!(all.len() > 8, "{consts}: {all:?}");
+            let shown = base.approval_table().unwrap();
+            let digest_of = |o: &Own| canonical(&o.entry(&name).unwrap().unwrap());
+            for path in &all {
+                let mut variants = Vec::new();
+                let mut c = defs.clone();
+                let leaf = at_mut(&mut c, path);
+                *leaf = changed(leaf);
+                variants.push(("changed", c));
+                let mut c = defs.clone();
+                at_mut(&mut c, &path[..path.len() - 1]).as_object_mut().unwrap().remove(path.last().unwrap());
+                variants.push(("left out", c));
+                let mut c = defs.clone();
+                let leaf = at_mut(&mut c, path);
+                let other_type = match leaf.take() {
+                    Value::Array(a) if a.len() == 1 => a[0].clone(),
+                    Value::String(s) => Value::Array(vec![Value::String(s)]),
+                    Value::Number(n) => Value::String(n.to_string()),
+                    Value::Bool(b) => Value::String(b.to_string()),
+                    other => serde_json::json!([other]),
+                };
+                *leaf = other_type;
+                variants.push(("another type", c));
+                for (how, c) in variants {
+                    if path.len() == 3 && path[2] == "upstream" && how != "changed" {
+                        continue; // the capability's upstream: not a definition the file can hold otherwise
+                    }
+                    let v = own_of(c);
+                    assert_ne!(digest_of(&v), digest_of(&base), "{consts} {path:?} {how}: the digest covers it");
+                    assert_ne!(v.approval_table().unwrap(), shown, "{consts} {path:?} {how}: the approval prints it");
+                    let fields = field_changes(&base.compared(&name), &v.compared(&name), "FILE");
+                    assert!(!fields.is_empty(), "{consts} {path:?} {how}: review names it");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_prints_as_no_other_value_of_its_field() {
+        for (a, b) in [
+            (serde_json::json!("GET"), serde_json::json!(["GET"])),
+            (serde_json::json!("8"), serde_json::json!(8)),
+            (serde_json::json!("true"), serde_json::json!(true)),
+            (serde_json::json!("a, b"), serde_json::json!(["a", "b"])),
+            (serde_json::json!(["a, b"]), serde_json::json!(["a", "b"])),
+            (serde_json::json!("[a, b]"), serde_json::json!(["a", "b"])),
+            (serde_json::json!(""), serde_json::json!([])),
+            (serde_json::json!(" x"), serde_json::json!("x")),
+            (serde_json::json!({}), serde_json::json!([])),
+            (serde_json::json!({"a": {"b": 1}}), serde_json::json!({"a.b": 1})),
+        ] {
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            flatten("f", &a, &mut x);
+            flatten("f", &b, &mut y);
+            assert_ne!(x, y, "{a} and {b}");
+        }
+    }
+
+    #[test]
+    fn a_github_app_capability_prints_every_field_at_the_approval() {
+        let defs = full_fixtures().remove(4).1;
+        assert_eq!(own_of(defs).approval_table().unwrap(), GOLDEN_APP);
+    }
+
+    #[test]
+    fn an_http_api_capability_prints_every_field_at_the_approval() {
+        let defs = full_fixtures().remove(1).1;
+        assert_eq!(own_of(defs).approval_table().unwrap(), GOLDEN_API);
+    }
+
+    #[test]
+    fn review_names_each_field_that_differs_and_only_those() {
+        let defs = full_fixtures().remove(1).1;
+        let mut other = defs.clone();
+        other["capabilities"]["tracker.read"]["allow_headers"] = serde_json::json!(["accept", "x-trace"]);
+        other["capabilities"]["tracker.read"]["ceiling"]["concurrent"] = serde_json::json!(8);
+        other["capabilities"]["tracker.read"]["methods"] = serde_json::json!(["POST"]);
+        other["upstreams"]["api"]["base"] = serde_json::json!("https://b.example.com");
+        other["upstreams"]["api"]["auth"].as_object_mut().unwrap().remove("header");
+        let (a, mut b) = (own_of(defs), own_of(other));
+        b.sources.insert("api".into(), Source::File("~/keys/api".into()));
+        assert_eq!(
+            field_changes(&a.compared("tracker.read"), &b.compared("tracker.read"), "team.toml"),
+            "  fields, yours -> team.toml:\n    allow_headers: [accept] -> [accept, x-trace]\n    ceiling.concurrent: 4 -> 8\n    key source: env OWN_KEY_VAR -> file ~/keys/api\n    methods: [GET] -> [POST]\n    upstream.auth.header: X-Key -> (not written)\n    upstream.base: https://api.example.com -> https://b.example.com\n"
+        );
+        assert_eq!(field_changes(&b.compared("tracker.read"), &a.compared("tracker.read"), "team.toml").lines().nth(5), Some("    upstream.auth.header: (not written) -> X-Key"));
+        assert_eq!(field_changes(&a.compared("tracker.read"), &a.compared("tracker.read"), "team.toml"), "");
+    }
+
+    /// Row cells are padded with spaces and summarise: values that run together there, or that
+    /// print as a caption, still print differently under the row (an outside review's pairs).
+    #[test]
+    fn definitions_whose_rows_print_alike_differ_under_them() {
+        let route = |methods: Value, path: &str| serde_json::json!({"upstreams": {"api": {"base": "https://api.example.com"}}, "capabilities": {"r": {"kind": "http_route", "upstream": "api", "methods": methods, "path_template": path}}});
+        let push = |repos: Value, prefix: &str| serde_json::json!({"upstreams": {"gh": {"kind": "github_app", "app_id": 1, "installations": {"example": 7}}}, "capabilities": {"p": {"kind": "git_push", "upstream": "gh", "repos": repos, "branch_prefix": prefix}}});
+        for (a, b) in [
+            (route(serde_json::json!(["GET"]), "/x  /y"), route(serde_json::json!(["GET  /x"]), "/y")),
+            (push(serde_json::json!(["x branches y"]), "z"), push(serde_json::json!(["x"]), "y branches z")),
+            (push(serde_json::json!(["all repos of example"]), "b/"), {
+                let mut d = push(serde_json::json!([]), "b/");
+                d["capabilities"]["p"].as_object_mut().unwrap().remove("repos");
+                d
+            }),
+        ] {
+            let (x, y) = (own_of(a), own_of(b));
+            let name = x.names()[0].clone();
+            assert_ne!(canonical(&x.entry(&name).unwrap().unwrap()), canonical(&y.entry(&name).unwrap().unwrap()));
+            assert_ne!(x.approval_table().unwrap(), y.approval_table().unwrap());
+            assert!(!field_changes(&x.compared(&name), &y.compared(&name), "FILE").is_empty());
+        }
+    }
+
+    /// A definition's own field named `key` is not taken for the key source in review.
+    #[test]
+    fn a_field_named_key_is_compared_as_a_field() {
+        let mut a = full_fixtures().remove(1).1;
+        let mut b = a.clone();
+        a["capabilities"]["tracker.read"]["key"] = serde_json::json!("a");
+        b["capabilities"]["tracker.read"]["key"] = serde_json::json!("b");
+        let (a, b) = (own_of(a), own_of(b));
+        assert_eq!(field_changes(&a.compared("tracker.read"), &b.compared("tracker.read"), "FILE"), "  fields, yours -> FILE:\n    key: a -> b\n");
+    }
+
+    #[test]
+    fn key_sources_print_and_compare_apart() {
+        let defs = full_fixtures().remove(1).1;
+        let (a, mut b, mut c) = (own_of(defs.clone()), own_of(defs.clone()), own_of(defs));
+        b.sources.insert("api".into(), Source::Env("OTHER_VAR".into()));
+        c.sources.insert("api".into(), Source::File("OWN_KEY_VAR".into()));
+        for (x, y) in [(&a, &b), (&a, &c), (&b, &c)] {
+            assert_ne!(x.approval_table().unwrap(), y.approval_table().unwrap());
+            assert_ne!(canonical(&x.entry("tracker.read").unwrap().unwrap()), canonical(&y.entry("tracker.read").unwrap().unwrap()));
+            assert!(!field_changes(&x.compared("tracker.read"), &y.compared("tracker.read"), "FILE").is_empty());
+        }
+    }
+
+    const GOLDEN_APP: &str = "  repo.push  push  example/repo branches bot/*, tags, updates  https://api.example.com, git https://git.example.com  key: env OWN_KEY_VAR (GitHub App 42; installed for example)\n      allow_delete: false\n      allow_tags: true\n      allow_update_existing: true\n      branch_prefix: bot/\n      ceiling.body_max_bytes: 1024\n      ceiling.concurrent: 4\n      ceiling.max_secs: 30\n      ceiling.pack_max_bytes: 4096\n      ceiling.per_minute: 60\n      ceiling.response_max_bytes: 2048\n      description: pushes\n      kind: git_push\n      permissions.contents: write\n      permissions.pull_requests: write\n      protected_refs: [refs/heads/main]\n      repos: [example/repo]\n      tag_prefix: v\n      upstream: gh\n      upstream.api_base: https://api.example.com\n      upstream.app_id: 42\n      upstream.git_base: https://git.example.com\n      upstream.installations.example: 7\n      upstream.kind: github_app\n      upstream.timeout_secs: 30\n";
+    const GOLDEN_API: &str = "  tracker.read  GET  /v1*  https://api.example.com  key: env OWN_KEY_VAR\n      allow_headers: [accept]\n      allow_prefixes: [/v1]\n      allow_query.page: [\"1\"]\n      allow_query_keys: [q]\n      ceiling.body_max_bytes: 1024\n      ceiling.concurrent: 4\n      ceiling.max_secs: 30\n      ceiling.per_minute: 60\n      ceiling.response_max_bytes: 2048\n      description: reads the tracker\n      kind: http_api\n      methods: [GET]\n      upstream: api\n      upstream.auth.header: X-Key\n      upstream.auth.kind: header\n      upstream.base: https://api.example.com\n      upstream.kind: http\n      upstream.timeout_secs: 30\n";
 }

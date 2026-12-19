@@ -30,6 +30,11 @@ pub struct Global {
                      shell: 255, as for any failure of theirs)."
     )]
     pub sock: Option<String>,
+    /// The socket as [`sock`](Self::sock), `$HOSTSIDE_SOCK` or the default gives it, resolved
+    /// and canonicalised once for the command: the one path both an approval's host and every
+    /// connection use (item 11).
+    #[arg(skip)]
+    pub resolved_sock: std::cell::OnceCell<Result<std::path::PathBuf, String>>,
 
     #[arg(
         long,
@@ -174,23 +179,29 @@ impl GrantArgs {
     }
 }
 
-/// `new`'s options: only what is given is sent.
+/// The options of a start that may draw on the caller's own capabilities file (proposal 0016,
+/// `R-95`, `R-100`, `R-101`).
 #[derive(Debug, Default, Clone, PartialEq, clap::Args)]
 pub struct OwnArgs {
-    #[arg(long, value_name = "FILE", help = "send this project's own capabilities")]
-    pub own: Option<std::path::PathBuf>,
-    #[arg(long, value_name = "DIGEST", requires = "own", help = "approve the file with this SHA-256 digest")]
+    #[arg(
+        long,
+        value_name = "DIGEST",
+        help = "approve the list printed with this digest, for a script",
+        long_help = "Approves the list a start prints, when it draws on your capabilities file, \
+                     by the digest it printed: for a script, where no one can type yes. A list \
+                     with another digest is refused, and nothing is sent; so is --trust where \
+                     nothing is drawn from your file."
+    )]
     pub trust: Option<String>,
-    #[arg(long, requires = "own", help = "allow a key file readable by group or others")]
+    #[arg(long, help = "allow a key file readable by group or others")]
     pub allow_open_key_file: bool,
     #[arg(
         long,
         value_name = "NAME",
-        requires = "own",
-        help = "send this capability of FILE without granting it; repeat for more",
-        long_help = "A capability of FILE to send and not grant: the sandbox holds it, and the \
-                     guest cannot call it until `hostside grants BOX --add NAME` grants it. Every \
-                     other capability of FILE is granted. Give the flag again for more."
+        help = "send this capability of yours without granting it; repeat for more",
+        long_help = "A capability of your capabilities file to send and not grant: the sandbox \
+                     holds it, and the guest cannot call it until `hostside grants BOX --add NAME` \
+                     grants it. Give the flag again for more."
     )]
     pub hold: Vec<String>,
 }
@@ -615,11 +626,13 @@ pub enum Commands {
                          once it has stopped, whatever the environment's default says. Not with --keep."
         )]
         no_keep: bool,
-        #[arg(long, value_name = "DIGEST", help = "approve the project capabilities file with this SHA-256 digest")]
+        #[arg(long, value_name = "DIGEST", help = "approve the list printed with this digest, for a script")]
         trust: Option<String>,
         #[arg(long, help = "allow a key file readable by group or others")]
         allow_open_key_file: bool,
-        #[arg(long, value_name = "NAME", help = "send this capability of .hostside/capabilities.toml without granting it; repeat for more")]
+        #[arg(long, value_name = "NAME", help = "grant the sandbox this capability too; repeat for more")]
+        grant: Vec<String>,
+        #[arg(long, value_name = "NAME", help = "send this capability of yours without granting it; repeat for more")]
         hold: Vec<String>,
     },
 
@@ -978,15 +991,33 @@ pub enum Commands {
 
     #[command(
         about = "Renew a running sandbox's own keys",
-        long_about = "Reads and approves a project capabilities file, resolves its key sources, and replaces the keys of a running sandbox. Definitions are not sent: the keys go to the hosts the sandbox was started with.\n\n\
-                      hostside renew sw-dev-1 --own .hostside/capabilities.toml",
-        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a usage error."
+        long_about = "Looks up the capabilities the running sandbox holds from you in your capabilities file, reads their keys again, and sends them with the definitions as the file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, and the way on is hostside stop, then hostside resume. Nothing is asked.\n\n\
+                      hostside renew sw-dev-1",
+        after_long_help = "Exit status: 0; 1 the broker refused, could not be reached, your capabilities file no longer has a capability the sandbox holds, or a definition changed; 2 a usage error."
     )]
     Renew {
         #[arg(value_name = "BOX", help = "the running sandbox")]
         name: String,
-        #[command(flatten)]
-        own: OwnArgs,
+        #[arg(long, help = "allow a key file readable by group or others")]
+        allow_open_key_file: bool,
+    },
+
+    #[command(
+        about = "Your own capabilities: list them, import a file's, or review one",
+        long_about = "Your capabilities file is $XDG_CONFIG_HOME/hostside/capabilities.toml, or \
+                      ~/.config/hostside/capabilities.toml. With no more, this prints what it \
+                      has. `import FILE` adds a file's capabilities to it, once you approve them; \
+                      `review FILE` compares a file's with yours and changes nothing.\n\
+                      \n\
+                      hostside capabilities\n\
+                      hostside capabilities review docs/capabilities.toml\n\
+                      hostside capabilities import docs/capabilities.toml",
+        after_long_help = "Exit status: 0; 1 a file could not be read, was refused, or was not approved; 2 a usage error.",
+        args_conflicts_with_subcommands = true
+    )]
+    Capabilities {
+        #[command(subcommand)]
+        cmd: Option<CapabilitiesCommands>,
     },
 
     #[command(
@@ -1462,7 +1493,42 @@ pub enum GitCommands {
     },
 }
 
-/// The commands under `environment`.
+/// The commands under `capabilities` (proposal 0016, `R-109`).
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum CapabilitiesCommands {
+    #[command(
+        about = "Add a file's capabilities to yours, once you approve them",
+        long_about = "Reads FILE as your capabilities file is read, prints each capability with \
+                      its methods, paths, host and key source, and asks; only yes adds them, at \
+                      the end of your file, as they are. A capability or an upstream whose name \
+                      your file has already is refused, and nothing is added. A key source in \
+                      FILE is a name: a helper you define, a variable, a path.\n\
+                      \n\
+                      hostside capabilities import docs/capabilities.toml",
+        after_long_help = "Exit status: 0 added; 1 refused or not approved; 2 a usage error."
+    )]
+    Import {
+        #[arg(value_name = "FILE", help = "the file whose capabilities to add")]
+        file: std::path::PathBuf,
+        #[arg(long, value_name = "DIGEST", help = "approve FILE by this digest of its bytes, for a script")]
+        trust: Option<String>,
+    },
+    #[command(
+        about = "Compare a file's capabilities with yours; change nothing",
+        long_about = "Prints FILE's capabilities as import does, and for each whether your file \
+                      has none of that name, the same one (the same upstream, capability and key \
+                      source), or a different one, then both.\n\
+                      \n\
+                      hostside capabilities review docs/capabilities.toml",
+        after_long_help = "Exit status: 0; 1 a file could not be read or was refused; 2 a usage error."
+    )]
+    Review {
+        #[arg(value_name = "FILE", help = "the file to compare with yours")]
+        file: std::path::PathBuf,
+    },
+}
+
+/// The commands under `notices`.
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum NoticesCommands {
     #[command(
@@ -1483,6 +1549,7 @@ pub enum NoticesCommands {
     },
 }
 
+/// The commands under `environment`.
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum EnvCommands {
     #[command(
@@ -1491,15 +1558,15 @@ pub enum EnvCommands {
                       replaces the one of that name. Nothing is copied: the sandbox's workspace \
                       becomes the environment's disk, and the sandbox is deleted. The options \
                       are the defaults of the sandboxes made from it, each sent only when \
-                      given; without a grant option they get your client's default grant set \
-                      (under `tighten-only`, from a sandbox with no grants, that can be \
-                      refused as broker_widen, and --no-grants is the way through). Prints one \
-                      line: the name, its build and whether it was made or replaced \
-                      (`rust-base  build 7  made`); with --json, the environment as it \
-                      came.\n\
+                      given. Capabilities are not carried: what the sandbox was granted is not \
+                      the environment's, and a sandbox made from it gets what a start names \
+                      (--grant NAME, a recipe's lists) or else your client's default grant set; \
+                      a line on stderr says so. Prints one line: the name, its build and \
+                      whether it was made or replaced (`rust-base  build 7  made`); with \
+                      --json, the environment as it came.\n\
                       \n\
                       hostside stop sw-dev-1\n\
-                      hostside environment save rust-base sw-dev-1 --profile deps-rust --no-grants --mem 1536M\n\
+                      hostside environment save rust-base sw-dev-1 --profile deps-rust --mem 1536M\n\
                       \n\
                       Watch for: a refusal other than broker_upstream or broker_internal \
                       means this attempt sealed nothing, and the sandbox is as it was and \
@@ -1563,8 +1630,8 @@ pub enum EnvCommands {
             value_name = "SOURCE",
             help = "where the recipe's `include` files are read from (default: the top of the git checkout that holds DIR)",
             long_help = "The directory the recipe's `include` patterns are relative to. Left \
-                         out, it is the top of the git checkout that holds DIR (`git rev-parse \
-                         --show-toplevel`); a recipe with an `include` and no checkout there \
+                         out, it is the top of the git checkout that holds DIR (the nearest \
+                         directory with a `.git`, which git must take for its top too); a recipe with an `include` and no checkout there \
                          is refused, naming this flag. Given for a recipe that has no \
                          `include`, it is refused, since nothing would be read from it."
         )]
@@ -1590,6 +1657,19 @@ pub enum EnvCommands {
             long_help = "Wait for room for the build sandbox: a duration as for --timeout, at most 1h. If its create has not answered after two seconds, hostside says that the call may be waiting and that hostside status shows it."
         )]
         wait_ms: Option<u64>,
+        #[arg(
+            long,
+            value_name = "DIGEST",
+            conflicts_with = "dry_run",
+            help = "approve the build's list printed with this digest, for a script",
+            long_help = "Approves the build's list, when the recipe's top-level grants draw on your \
+                         capabilities file, by the digest it printed: for a script, where no one can \
+                         type yes. A list with another digest is refused, and nothing is sent; so is \
+                         --trust where nothing is drawn from your file."
+        )]
+        trust: Option<String>,
+        #[arg(long, conflicts_with = "dry_run", help = "allow a key file readable by group or others")]
+        allow_open_key_file: bool,
     },
 
     #[command(
@@ -1672,9 +1752,6 @@ pub struct EnvSaveOpts {
     )]
     pub allow: Vec<String>,
 
-    #[command(flatten)]
-    pub grants: GrantArgs,
-
     #[arg(
         long,
         value_name = "N",
@@ -1734,7 +1811,6 @@ pub struct EnvSave {
     pub profiles: Vec<String>,
     /// Host names of the client's own (`--allow`), sent as `sandbox.allow`.
     pub allow: Vec<String>,
-    pub grants: Option<GrantSel>,
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
     pub timeout_ms: Option<u64>,
@@ -1744,8 +1820,8 @@ pub struct EnvSave {
 
 impl EnvSaveOpts {
     fn into_save(self) -> EnvSave {
-        let EnvSaveOpts { name, sandbox, profiles, allow, grants, vcpus, mem_mib, timeout_ms, keep, no_keep } = self;
-        EnvSave { name, sandbox, profiles, allow, grants: grants.select(), vcpus, mem_mib, timeout_ms, keep: keep_of(keep), no_keep }
+        let EnvSaveOpts { name, sandbox, profiles, allow, vcpus, mem_mib, timeout_ms, keep, no_keep } = self;
+        EnvSave { name, sandbox, profiles, allow, vcpus, mem_mib, timeout_ms, keep: keep_of(keep), no_keep }
     }
 }
 
@@ -1855,7 +1931,11 @@ pub enum Cmd {
     /// `grants BOX --add NAME --remove NAME`: the sandbox's granted names with these added and
     /// taken out (proposal 0016, `R-110`).
     GrantsEdit { name: String, add: Vec<String>, remove: Vec<String> },
-    Renew { name: String, own: OwnArgs },
+    Renew { name: String, allow_open_key_file: bool },
+    /// `capabilities`: the caller's own file's table.
+    Capabilities,
+    CapabilitiesImport { file: std::path::PathBuf, trust: Option<String> },
+    CapabilitiesReview { file: std::path::PathBuf },
     Extend { name: String, ms: Option<u64> },
     Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, own: OwnArgs },
     Protect { name: String },
@@ -1866,8 +1946,8 @@ pub enum Cmd {
     EnvironmentLs,
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
-    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool },
-    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, hold: Vec<String> },
+    EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool, trust: Option<String>, allow_open_key_file: bool },
+    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, grant: Vec<String>, hold: Vec<String> },
     GitPush(GitPush),
     GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
@@ -2073,8 +2153,6 @@ pub fn command() -> Command {
     cmd = cmd.mut_subcommand("grants", |c| {
         c.group(selection).override_usage("hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants|--add <NAME>|--remove <NAME>>")
     });
-    // `renew` sends keys alone: it takes the file, and nothing of what a start grants.
-    cmd = cmd.mut_subcommand("renew", |c| c.mut_arg("own", |a| a.required(true)).mut_arg("hold", |a| a.hide(true)));
     // `profile` needs a network: profiles, host names, or both (HS-158). A group, so that the usage
     // and the error name both.
     let network = ArgGroup::new("network").required(true).multiple(true).args(["profiles", "allow"]);
@@ -2161,6 +2239,9 @@ where
             if cli.g.json && matches!(c, Cmd::Up { .. }) {
                 return Err(usage(cmd, "up", ErrorKind::ArgumentConflict, "--json is not taken: up prints a sandbox's name; run the steps (environment build, new, git push) for their JSON"));
             }
+            if cli.g.json && matches!(c, Cmd::Capabilities | Cmd::CapabilitiesImport { .. } | Cmd::CapabilitiesReview { .. }) {
+                return Err(usage(cmd, "capabilities", ErrorKind::ArgumentConflict, "--json is not taken: capabilities prints a table for a person"));
+            }
             Some(c)
         }
         None => None,
@@ -2201,6 +2282,7 @@ impl Commands {
             Commands::Profile { name, .. } => vec![box_of(&["profile"], name)],
             Commands::Grants { name, .. } => vec![box_of(&["grants"], name)],
             Commands::Renew { name, .. } => vec![box_of(&["renew"], name)],
+            Commands::Capabilities { .. } => Vec::new(),
             Commands::Extend { name, .. } => vec![box_of(&["extend"], name)],
             Commands::Resume { name, .. } => vec![box_of(&["resume"], name)],
             Commands::Protect { name } => vec![box_of(&["protect"], name)],
@@ -2235,7 +2317,7 @@ impl Commands {
             Commands::Show { name } => Cmd::Show { name },
             Commands::Status => Cmd::Status,
             Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
-            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, hold } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, hold },
+            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, hold } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, grant, hold },
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
@@ -2266,7 +2348,10 @@ impl Commands {
                 name,
                 sel: grants.select().expect("clap required one of the five"),
             },
-            Commands::Renew { name, own } => Cmd::Renew { name, own },
+            Commands::Renew { name, allow_open_key_file } => Cmd::Renew { name, allow_open_key_file },
+            Commands::Capabilities { cmd: None } => Cmd::Capabilities,
+            Commands::Capabilities { cmd: Some(CapabilitiesCommands::Import { file, trust }) } => Cmd::CapabilitiesImport { file, trust },
+            Commands::Capabilities { cmd: Some(CapabilitiesCommands::Review { file }) } => Cmd::CapabilitiesReview { file },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
             Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select(), own },
             Commands::Protect { name } => Cmd::Protect { name },
@@ -2278,7 +2363,7 @@ impl Commands {
                 EnvCommands::Ls => Cmd::EnvironmentLs,
                 EnvCommands::Show { name } => Cmd::EnvironmentShow { name },
                 EnvCommands::Rm { name } => Cmd::EnvironmentRm { name },
-                EnvCommands::Build { name, dir, if_changed, wait_ms, source, dry_run } => Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms, source, dry_run },
+                EnvCommands::Build { name, dir, if_changed, wait_ms, source, dry_run, trust, allow_open_key_file } => Cmd::EnvironmentBuild { name, dir, if_changed, wait_ms, source, dry_run, trust, allow_open_key_file },
             },
             Commands::Git { dir, cmd } => {
                 let dir = dir.unwrap_or_else(|| ".".into());
@@ -2361,7 +2446,7 @@ const ALIASES: &[&str] = &["start", "env"];
 
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "stop",
-    "rm", "environment", "git", "forward", "shell", "schema", "completions", "help",
+    "rm", "environment", "git", "forward", "shell", "schema", "completions", "help", "capabilities",
 ];
 
 /// `argv` (the program's name first) with `--eli5` where it prints the help meant: one before
@@ -2999,13 +3084,13 @@ mod tests {
 
     #[test]
     fn up_parses_and_refuses_json() {
-        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
-        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
-        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
-        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
-        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, hold: vec![] });
+        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
+        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
+        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
+        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
+        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
         assert!(err("up --keep --no-keep").contains("cannot be used with"), "{}", err("up --keep --no-keep"));
-        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, hold: vec![] });
+        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
         // The task's rule is `new`'s, and so is the wait's.
         assert!(err("up --task Review").contains("a label is 1 to 64 of a-z, 0-9 and -"), "{}", err("up --task Review"));
         assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));
@@ -3019,6 +3104,39 @@ mod tests {
         }
         // The socket is a global, as everywhere.
         assert_eq!(p("up --sock /x").unwrap().0.sock.as_deref(), Some("/x"));
+    }
+
+    #[test]
+    fn the_caller_s_own_capabilities_on_the_command_line() {
+        // A start takes --grant and --hold, and no file (proposal 0016, `R-95`, `R-101`).
+        assert_eq!(
+            cmd("up --grant a.read --grant b.write --hold c --trust sha256:d --allow-open-key-file"),
+            Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: Some("sha256:d".into()), allow_open_key_file: true, grant: vec!["a.read".into(), "b.write".into()], hold: vec!["c".into()] }
+        );
+        for line in ["new --own caps.toml", "resume sw-a-1 --own caps.toml", "renew sw-a-1 --own caps.toml", "up --own caps.toml"] {
+            assert!(err(line).contains("unexpected argument '--own'"), "{line}: {}", err(line));
+        }
+        match cmd("new --hold c --trust sha256:d") {
+            Cmd::New(n) => assert_eq!(n.own, OwnArgs { trust: Some("sha256:d".into()), allow_open_key_file: false, hold: vec!["c".into()] }),
+            c => panic!("{c:?}"),
+        }
+        // Renew needs no file: the sandbox's names are looked up in the caller's own.
+        assert_eq!(cmd("renew sw-a-1"), Cmd::Renew { name: "sw-a-1".into(), allow_open_key_file: false });
+        assert!(err("renew sw-a-1 --hold c").contains("unexpected argument '--hold'"), "{}", err("renew sw-a-1 --hold c"));
+        // `capabilities`, its import and its review; a table for a person, so no --json.
+        assert_eq!(cmd("capabilities"), Cmd::Capabilities);
+        assert_eq!(cmd("capabilities import team.toml --trust sha256:d"), Cmd::CapabilitiesImport { file: "team.toml".into(), trust: Some("sha256:d".into()) });
+        assert_eq!(cmd("capabilities review team.toml"), Cmd::CapabilitiesReview { file: "team.toml".into() });
+        assert!(err("capabilities import").contains("<FILE>"), "{}", err("capabilities import"));
+        for line in ["--json capabilities", "capabilities review f --json"] {
+            assert!(err(line).contains("--json is not taken: capabilities prints a table"), "{line}: {}", err(line));
+        }
+        // The build takes --trust for its own list, not with --dry-run.
+        match cmd("environment build e env --trust sha256:d") {
+            Cmd::EnvironmentBuild { trust, .. } => assert_eq!(trust.as_deref(), Some("sha256:d")),
+            c => panic!("{c:?}"),
+        }
+        assert!(err("environment build e env --dry-run --trust sha256:d").contains("cannot be used with"));
     }
 
     #[test]
@@ -3054,23 +3172,23 @@ mod tests {
         assert_eq!(cmd("environment rm rust-base"), Cmd::EnvironmentRm { name: "rust-base".into() });
         assert_eq!(
             cmd("environment build rust-web ./env/rust-web"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false, wait_ms: None, source: None, dry_run: false }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "./env/rust-web".into(), if_changed: false, wait_ms: None, source: None, dry_run: false, trust: None, allow_open_key_file: false }
         );
         assert_eq!(
             cmd("environment build rust-web env --if-changed"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true, wait_ms: None, source: None, dry_run: false }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: true, wait_ms: None, source: None, dry_run: false, trust: None, allow_open_key_file: false }
         );
         assert_eq!(
             cmd("environment build rust-web env --wait 1h"),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: Some(3_600_000), source: None, dry_run: false }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: Some(3_600_000), source: None, dry_run: false, trust: None, allow_open_key_file: false }
         );
         assert_eq!(
             cmd("environment build rust-web env --source ../.."),
-            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: None, source: Some("../..".into()), dry_run: false }
+            Cmd::EnvironmentBuild { name: "rust-web".into(), dir: "env".into(), if_changed: false, wait_ms: None, source: Some("../..".into()), dry_run: false, trust: None, allow_open_key_file: false }
         );
         assert_eq!(
             cmd("environment build x env --dry-run --source s"),
-            Cmd::EnvironmentBuild { name: "x".into(), dir: "env".into(), if_changed: false, wait_ms: None, source: Some("s".into()), dry_run: true }
+            Cmd::EnvironmentBuild { name: "x".into(), dir: "env".into(), if_changed: false, wait_ms: None, source: Some("s".into()), dry_run: true, trust: None, allow_open_key_file: false }
         );
         for bad in ["--if-changed", "--wait 1m"] {
             assert!(err(&format!("environment build x env --dry-run {bad}")).contains("cannot be used with"), "{bad}");
@@ -3094,12 +3212,11 @@ mod tests {
             Cmd::EnvironmentSave(EnvSave { name: "rust-base".into(), sandbox: "sw-dev-1".into(), ..EnvSave::default() })
         );
         assert_eq!(
-            cmd("environment save rust-base sw-dev-1 --profile deps-rust --no-grants --vcpus 2 --mem 1536M --timeout 30m --keep 7d"),
+            cmd("environment save rust-base sw-dev-1 --profile deps-rust --vcpus 2 --mem 1536M --timeout 30m --keep 7d"),
             Cmd::EnvironmentSave(EnvSave {
                 name: "rust-base".into(),
                 sandbox: "sw-dev-1".into(),
                 profiles: vec!["deps-rust".into()],
-                grants: Some(GrantSel::None),
                 vcpus: Some(2),
                 mem_mib: Some(1536),
                 timeout_ms: Some(1_800_000),
@@ -3124,8 +3241,10 @@ mod tests {
         assert!(err("environment save e b --no-keep --keep 1d").contains("cannot be used with"));
         let bad_keep = err("environment save --keep rust-base sw-dev-1");
         assert!(bad_keep.contains("rust-base") && bad_keep.contains("not a duration"), "{bad_keep}");
-        // The grant options are one choice, as for new; a global is taken anywhere.
-        assert!(err("environment save e b --grant a --no-grants").contains("cannot be used with"));
+        // Proposal 0016, `R-106`: save takes no list of capabilities; a global is taken anywhere.
+        for flag in ["--grant a", "--grant-set work", "--no-grants"] {
+            assert!(err(&format!("environment save e b {flag}")).contains("unexpected argument"), "{flag}: {}", err(&format!("environment save e b {flag}")));
+        }
         let (g, c) = p("environment ls --json").unwrap();
         assert_eq!((g.json, c), (true, Some(Cmd::EnvironmentLs)));
         // A subcommand is needed, and a stranger is not one.

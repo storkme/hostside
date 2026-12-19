@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     protected        INTEGER NOT NULL DEFAULT 0, -- the client protected it (a template): no resume or delete by the client, no time expiry, reclaimed last
     logs_until       INTEGER,         -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
     network          TEXT,            -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
-    own              TEXT             -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
+    own              TEXT,            -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
+    describe         TEXT             -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -176,6 +177,9 @@ const ADDED: &[(&str, &str, &str)] = &[
     // stage 2): a JSON array of strings sorted; NULL for none. A database from before it has
     // none anywhere, which reads as no names.
     ("sandboxes", "own", "TEXT"),
+    // The environment's lines for the names a sandbox was made with (proposal 0016, `R-108`): a
+    // JSON object; NULL for none, as every row from before it reads.
+    ("sandboxes", "describe", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -261,9 +265,24 @@ pub struct Row {
     /// ([`Row::own_names`]). The names remain after a session stops. The names alone: no definition and no key is kept anywhere
     /// (H-56).
     pub own: Option<String>,
+    /// The lines the environment it was made from gave its names (proposal 0016, `R-108`), as at
+    /// the create: a JSON object, name to line, for the names granted or held then; NULL for none.
+    /// Kept across every end, as the names are.
+    pub describe: Option<String>,
 }
 
 impl Row {
+    /// [`Row::describe`]'s lines for the names it has now, granted or held.
+    pub fn describe_now(&self) -> serde_json::Map<String, serde_json::Value> {
+        let names: Vec<String> = self.grant_names().into_iter().chain(self.own_names()).collect();
+        self.describe
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(d).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(n, _)| names.contains(n))
+            .collect()
+    }
     /// The create's `env`, parsed.
     pub fn env_map(&self) -> serde_json::Map<String, serde_json::Value> {
         self.env
@@ -342,7 +361,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -388,6 +407,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         allow: r.get(39)?,
         audit_asked: r.get(40)?,
         own: r.get(41)?,
+        describe: r.get(42)?,
     })
 }
 
@@ -851,6 +871,14 @@ impl Db {
     pub fn set_own(&self, id: i64, names: &[String]) -> rusqlite::Result<()> {
         let kept = (!names.is_empty()).then(|| serde_json::to_string(names).unwrap_or_else(|_| "[]".into()));
         self.conn.execute("UPDATE sandboxes SET own = ?1 WHERE id = ?2", params![kept, id])?;
+        Ok(())
+    }
+
+    /// The environment's lines for the names a sandbox was made with (proposal 0016, `R-108`);
+    /// none (NULL) for an empty map.
+    pub fn set_describe(&self, id: i64, lines: &serde_json::Map<String, serde_json::Value>) -> rusqlite::Result<()> {
+        let kept = (!lines.is_empty()).then(|| serde_json::Value::Object(lines.clone()).to_string());
+        self.conn.execute("UPDATE sandboxes SET describe = ?1 WHERE id = ?2", params![kept, id])?;
         Ok(())
     }
 

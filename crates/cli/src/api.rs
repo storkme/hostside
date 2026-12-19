@@ -25,6 +25,9 @@ pub enum Error {
     Broker { status: u16, code: String, message: String, extra: Vec<(String, String)>, raw: Bytes },
     /// Anything else: a broken connection, an answer that does not read.
     Other(String),
+    /// A usage error found only once the broker was asked (a flag against an environment's
+    /// list, proposal 0016 `R-107`): exit status 2, nothing sent.
+    Usage(String),
 }
 
 impl Error {
@@ -101,7 +104,7 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::Other(s) => f.write_str(s),
+            Error::Other(s) | Error::Usage(s) => f.write_str(s),
         }
     }
 }

@@ -159,50 +159,75 @@ fn db_bytes(h: &H) -> Vec<u8> {
     all
 }
 
+/// A renewal's part (proposal 0016, `R-112`): [`own`]'s definitions with `keys`.
+fn renewal(keys: Value) -> Value {
+    let mut v = own(None);
+    v["keys"] = keys;
+    v
+}
+
 #[tokio::test]
-async fn renew_sends_only_keys_and_audits_names_and_refusals_leave_the_guest_running() {
+async fn renew_sends_the_part_and_audits_names_and_refusals_leave_the_guest_running() {
     let h = start_with(may).await;
     let made = create(&h, ME, json!({"own": own(None), "persistent": true})).await;
     assert_eq!(made.status, 201);
     let name = made.json()["name"].as_str().unwrap().to_owned();
     let path = sb(&name, "/own/keys");
-    for body in [json!({}), json!({"keys": []}), json!({"keys": {"search": 1}}), json!({"keys": {}, "own": {}})] {
-        let r = h.call(ME, "PUT", &path, Some(body)).await;
-        assert_eq!((r.status, r.code()), (400, "broker_bad_request".into()));
+    // HS-197's body, keys alone, is refused naming what it lacks; so is any other body that
+    // leaves a table out, and one that does not pass a create's rules for a part.
+    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": "OWN-RENEW-KEY-a1"}}))).await;
+    assert_eq!((r.status, r.code()), (400, "broker_bad_request".into()));
+    assert!(text(&r).contains("upstreams, capabilities and keys; it has no upstreams and no capabilities"), "{}", text(&r));
+    assert!(!text(&r).contains("OWN-RENEW-KEY-a1"));
+    let mut no_keys = own(None);
+    no_keys.as_object_mut().unwrap().remove("keys");
+    for body in [json!({}), no_keys, renewal(json!([])), renewal(json!({"search": 1})), {
+        let mut v = own(None);
+        v["own"] = json!({});
+        v
+    }] {
+        let r = h.call(ME, "PUT", &path, Some(body.clone())).await;
+        assert_eq!((r.status, r.code()), (400, "broker_bad_request".into()), "{body}");
     }
-    let r = h.call(OTHER, "PUT", &path, Some(json!({"keys": {}}))).await;
-    assert_eq!((r.status, r.code()), (403, "broker_refused".into()));
+    assert_eq!(h.reqs_to("PUT", "/own/keys").len(), 0, "nothing refused reached the runner");
+    // A client that may not send a part is refused as at a create, whatever the body holds.
+    for body in [renewal(json!({})), json!({"keys": {}})] {
+        let r = h.call(OTHER, "PUT", &path, Some(body)).await;
+        assert_eq!((r.status, r.code()), (403, "broker_refused".into()));
+    }
     let keys = json!({"search": "OWN-RENEW-KEY-a1"});
-    let before = h.reqs_to("PUT", "/own/keys").len();
-    let too_large = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": "a".repeat(65536)}}))).await;
-    assert_eq!((too_large.status, too_large.code()), (400, "broker_bad_request".into()));
-    assert_eq!(too_large.json()["error"]["message"], "this request is too big for the host's runner once its keys are written out");
-    assert_eq!(h.reqs_to("PUT", "/own/keys").len(), before);
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": keys}))).await;
+    let too_large = h.call(ME, "PUT", &path, Some(renewal(json!({"search": "a".repeat(65536)})))).await;
+    assert_eq!((too_large.status, too_large.code()), (413, "broker_too_large".into()), "{}", text(&too_large));
+    assert_eq!(h.reqs_to("PUT", "/own/keys").len(), 0);
+    let r = h.call(ME, "PUT", &path, Some(renewal(keys.clone()))).await;
     assert_eq!(r.status, 204);
-    assert_eq!(bodies(&h, "PUT", "/own/keys").last().unwrap(), &json!({"keys": keys}));
+    assert_eq!(bodies(&h, "PUT", "/own/keys").last().unwrap(), &json!({"own": renewal(keys.clone())}));
     let rows = audited(&h, "own_keys");
     assert_eq!(rows.iter().filter(|r| r.details.get("upstreams").is_some()).count(), 1);
     assert_eq!(rows.last().unwrap().details, json!({"upstreams": ["search"]}));
     assert!(!db_bytes(&h).windows(b"OWN-RENEW-KEY-a1".len()).any(|w| w == b"OWN-RENEW-KEY-a1"));
-    h.fake.lock().unwrap().own = Own::Refused { r#where: "key unknown".into(), word: "no_upstream".into() };
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"unknown": "OWN-RENEW-KEY-b1"}}))).await;
-    assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()));
-    assert_eq!(r.json()["error"]["word"], "no_upstream");
+    // The gateway's `changed`: definitions not the ones held. 422 with the place and the word.
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "upstream search".into(), word: "changed".into() };
+    let mut moved = renewal(keys.clone());
+    moved["upstreams"]["search"]["base"] = json!("https://elsewhere.example.com/v1");
+    let r = h.call(ME, "PUT", &path, Some(moved)).await;
+    assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()), "{}", text(&r));
+    assert_eq!((r.json()["error"]["where"].as_str(), r.json()["error"]["word"].as_str()), (Some("upstream search"), Some("changed")));
+    assert_eq!(h.status_of(&name), "running");
     h.fake.lock().unwrap().own = Own::Refused { r#where: "key search".into(), word: "key".into() };
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": {"search": "a".repeat(4097)}}))).await;
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": "a".repeat(4097)})))).await;
     assert_eq!((r.status, r.code()), (422, "broker_own_refused".into()));
     assert_eq!(r.json()["error"]["word"], "key");
     h.fake.lock().unwrap().own = Own::Take;
     h.fake.lock().unwrap().fail_next = Some((500, json!({"error": {"code": "internal", "message": "OWN-RENEW-KEY-b1"}})));
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": keys}))).await;
+    let r = h.call(ME, "PUT", &path, Some(renewal(keys.clone()))).await;
     assert_eq!((r.status, r.code()), (502, "broker_upstream".into()));
     assert_eq!(h.status_of(&name), "running");
     assert!(!text(&r).contains("OWN-RENEW-KEY-b1"));
     // An answer the broker cannot read is no answer: 502 `broker_upstream` with no runner status,
     // the guest left running, nothing of the body said back.
     h.fake.lock().unwrap().fail_next_raw = Some((500, b"not an answer OWN-RENEW-KEY-b1".to_vec()));
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": keys}))).await;
+    let r = h.call(ME, "PUT", &path, Some(renewal(keys.clone()))).await;
     assert_eq!((r.status, r.code()), (502, "broker_upstream".into()), "{}", text(&r));
     assert_eq!(r.json()["error"]["message"], "the runner did not answer a key renewal");
     assert!(r.json()["error"]["upstream_status"].is_null(), "{}", text(&r));
@@ -210,10 +235,10 @@ async fn renew_sends_only_keys_and_audits_names_and_refusals_leave_the_guest_run
     assert!(!text(&r).contains("OWN-RENEW-KEY-b1"));
     let bare = create(&h, ME, json!({"persistent": true})).await;
     let bare_name = bare.json()["name"].as_str().unwrap().to_owned();
-    let r = h.call(ME, "PUT", &sb(&bare_name, "/own/keys"), Some(json!({"keys": {}}))).await;
+    let r = h.call(ME, "PUT", &sb(&bare_name, "/own/keys"), Some(renewal(json!({})))).await;
     assert_eq!((r.status, r.code()), (403, "broker_refused".into()));
     h.stop(ME, &name).await;
-    let r = h.call(ME, "PUT", &path, Some(json!({"keys": keys}))).await;
+    let r = h.call(ME, "PUT", &path, Some(renewal(keys))).await;
     assert_eq!((r.status, r.code()), (409, "broker_not_running".into()));
     assert!(text(&r).contains("resume") && text(&r).contains("own"));
 }
@@ -226,7 +251,7 @@ async fn renew_a_session_with_no_guest_says_a_resume_carries_own() {
     h.db().execute("UPDATE sandboxes SET runner = NULL WHERE name = ?1", [&missing_runner]).unwrap();
     h.fake.lock().unwrap().vms.clear();
     for name in [&missing_runner, &missing_guest] {
-        let r = h.call(ME, "PUT", &sb(name, "/own/keys"), Some(json!({"keys": {"search": "OWN-RENEW-KEY-a1"}}))).await;
+        let r = h.call(ME, "PUT", &sb(name, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
         assert_eq!((r.status, r.code()), (409, "broker_not_running".into()));
         assert!(text(&r).contains("resume") && text(&r).contains("own"));
     }
@@ -237,7 +262,7 @@ async fn renew_on_an_old_runner_reports_the_missing_route() {
     let h = start_with(may).await;
     let name = h.create(ME, json!({"own": own(None)})).await;
     h.fake.lock().unwrap().fail_next = Some((404, json!({"error": {"code": "not_found", "message": "no such call"}})));
-    let r = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some(json!({"keys": {"search": "OWN-RENEW-KEY-a1"}}))).await;
+    let r = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
     // The old-runner path's answer, as a create's and a resume's own is: 502 `broker_upstream`
     // with the sentence that says what the host lacks (there is no `broker_runner_old` code).
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));

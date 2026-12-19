@@ -2057,12 +2057,20 @@ async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
     // guest lookup's `not_found`, whose message is not the router's `no such call`.
     let generation = st.lock().unwrap().slots[&1]["generation"].clone();
     for id in ["v-cap", "v-fast"] {
-        let (status, _, body) = http(&sock, "PUT", &format!("/v1/vms/{id}/own/keys"), Some(r#"{"keys":{"search":"OWN-RENEW-KEY-a1"}}"#), &[]);
+        let (status, _, body) = http(&sock, "PUT", &format!("/v1/vms/{id}/own/keys"), Some(r#"{"own":{"upstreams":{},"capabilities":{},"keys":{"search":"OWN-RENEW-KEY-a1"}}}"#), &[]);
         assert_eq!((status, json(&body)["error"]["code"].as_str()), (409, Some("no_own")), "{id}: {}", String::from_utf8_lossy(&body));
         assert!(!String::from_utf8_lossy(&body).contains("OWN-RENEW-KEY-a1"), "{id}");
     }
     assert_eq!(st.lock().unwrap().slots[&1]["generation"], generation, "a refused renewal sends no set");
-    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-none/own/keys", Some(r#"{"keys":{}}"#), &[]);
+    // Proposal 0016, `R-112`: a body of keys alone (HS-197's) is not a renewal's: `bad_request`,
+    // nothing sent; nor is an `own` that is not an object.
+    for old in [r#"{"keys":{"search":"OWN-RENEW-KEY-a1"}}"#, r#"{"own":"OWN-RENEW-KEY-a1"}"#] {
+        let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-cap/own/keys", Some(old), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str()), (400, Some("bad_request")), "{}", String::from_utf8_lossy(&body));
+        assert!(!String::from_utf8_lossy(&body).contains("OWN-RENEW-KEY-a1"));
+    }
+    assert_eq!(st.lock().unwrap().slots[&1]["generation"], generation, "a refused renewal sends no set");
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-none/own/keys", Some(r#"{"own":{}}"#), &[]);
     assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
     assert_eq!((json(&body)["error"]["code"].as_str(), json(&body)["error"]["message"].as_str()), (Some("not_found"), Some("no such guest")));
 
@@ -2110,7 +2118,7 @@ async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
     assert!(json(&body)["last_end"]["usage"].get("caps").is_none());
 
     // HS-197: a stopped guest's renewal is `conflict`.
-    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-cap/own/keys", Some(r#"{"keys":{}}"#), &[]);
+    let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-cap/own/keys", Some(r#"{"own":{}}"#), &[]);
     assert_eq!((status, json(&body)["error"]["code"].as_str()), (409, Some("conflict")), "{}", String::from_utf8_lossy(&body));
 
     // Start v-cap again, then stop it and verify a separate CapRegistry drop wipes active slots on EOF.

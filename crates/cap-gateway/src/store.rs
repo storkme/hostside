@@ -60,8 +60,11 @@ pub struct AuditRow {
     pub client: String,
     pub sandbox: String,
     pub session: String,
-    /// A menu name, or `(others)`.
+    /// A capability's name, or `(others)`.
     pub capability: String,
+    /// Who supplied the capability (proposal 0016, `R-104`): none for `(others)`, and for a
+    /// row kept before the column was.
+    pub supplier: Option<crate::own::Supplier>,
     pub method: String,
     /// The path asked for under the capability, for a call that got as far
     /// as its grant; empty for one that did not.
@@ -239,7 +242,19 @@ fn open_private(path: &Path) -> io::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL").map_err(io::Error::other)?;
     conn.pragma_update(None, "synchronous", "NORMAL").map_err(io::Error::other)?;
     conn.execute_batch(SCHEMA).map_err(io::Error::other)?;
+    add_supplier_column(&conn).map_err(io::Error::other)?;
     Ok(conn)
+}
+
+/// The audit's `supplier` column (proposal 0016, `R-104`), added to a database made before it:
+/// `host`, `client`, or NULL. A release from before it names its columns when it writes, so a
+/// rollback still writes rows here (with NULL in it).
+fn add_supplier_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has = conn.prepare("SELECT 1 FROM pragma_table_info('cap_audit') WHERE name = 'supplier'")?.exists([])?;
+    if !has {
+        conn.execute_batch("ALTER TABLE cap_audit ADD COLUMN supplier TEXT")?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -432,8 +447,8 @@ fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units:
                 let (client, sandbox, session, capability, method, outcome) =
                     (short(&row.client), short(&row.sandbox), short(&row.session), short(&row.capability), short(&row.method), short(&row.outcome));
                 let kept = conn.execute(
-                    "INSERT INTO cap_audit(ts_ms, caller, agent, sandbox, session, capability, method, target, outcome, end, status, duration_ms, req_bytes, resp_bytes)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    "INSERT INTO cap_audit(ts_ms, caller, agent, sandbox, session, capability, method, target, outcome, end, status, duration_ms, req_bytes, resp_bytes, supplier)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         row.ts_ms,
                         row.caller,
@@ -448,7 +463,8 @@ fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units:
                         row.status,
                         row.duration_ms.min(i64::MAX as u64) as i64,
                         row.req_bytes.min(i64::MAX as u64) as i64,
-                        row.resp_bytes.min(i64::MAX as u64) as i64
+                        row.resp_bytes.min(i64::MAX as u64) as i64,
+                        row.supplier.map(crate::own::Supplier::word)
                     ],
                 );
                 if kept.is_err() {
@@ -482,13 +498,19 @@ pub struct Query {
 /// The audit's rows, newest last, read through a connection of the reader's own.
 pub fn read(path: &Path, q: &Query) -> io::Result<Vec<AuditRow>> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io::Error::other)?;
-    let mut st = conn
-        .prepare(
-            "SELECT ts_ms, caller, agent, sandbox, session, capability, method, target, outcome, end, status, duration_ms, req_bytes, resp_bytes
-             FROM cap_audit WHERE ts_ms >= ?1 AND (?2 IS NULL OR agent = ?2) AND (?3 IS NULL OR sandbox = ?3)
-             ORDER BY id DESC LIMIT ?4",
-        )
-        .map_err(io::Error::other)?;
+    // A database the gateway has not opened since the column came (it adds it at its start) has
+    // none: read so, every row's supplier none. The reader opens it read-only and adds nothing.
+    let has_supplier: bool = conn
+        .query_row("SELECT count(*) FROM pragma_table_info('cap_audit') WHERE name = 'supplier'", [], |r| r.get::<_, i64>(0))
+        .map_err(io::Error::other)?
+        > 0;
+    let sql = format!(
+        "SELECT ts_ms, caller, agent, sandbox, session, capability, method, target, outcome, end, status, duration_ms, req_bytes, resp_bytes, {}
+         FROM cap_audit WHERE ts_ms >= ?1 AND (?2 IS NULL OR agent = ?2) AND (?3 IS NULL OR sandbox = ?3)
+         ORDER BY id DESC LIMIT ?4",
+        if has_supplier { "supplier" } else { "NULL" }
+    );
+    let mut st = conn.prepare(&sql).map_err(io::Error::other)?;
     let rows = st
         .query_map(params![q.since_ms, q.client, q.sandbox, q.limit], |r| {
             Ok(AuditRow {
@@ -506,6 +528,11 @@ pub fn read(path: &Path, q: &Query) -> io::Result<Vec<AuditRow>> {
                 duration_ms: r.get::<_, i64>(11)?.max(0) as u64,
                 req_bytes: r.get::<_, i64>(12)?.max(0) as u64,
                 resp_bytes: r.get::<_, i64>(13)?.max(0) as u64,
+                supplier: match r.get::<_, Option<String>>(14)?.as_deref() {
+                    Some("host") => Some(crate::own::Supplier::Host),
+                    Some("client") => Some(crate::own::Supplier::Client),
+                    _ => None,
+                },
             })
         })
         .map_err(io::Error::other)?;
@@ -527,6 +554,7 @@ mod tests {
             sandbox: sandbox.into(),
             session: "s-1".into(),
             capability: "a.read".into(),
+            supplier: Some(crate::own::Supplier::Host),
             method: "GET".into(),
             target: "/read".into(),
             outcome: outcome.into(),

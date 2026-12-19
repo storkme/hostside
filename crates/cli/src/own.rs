@@ -207,11 +207,8 @@ impl Own {
         let names: Vec<String> = upstreams.keys().cloned().collect();
         for (name, val) in table["capabilities"].as_table().unwrap() {
             let shown_name = escape_display(name);
-            if !name.starts_with("own.") {
-                return Err(format!(
-                    "{file}: [capabilities.{shown_name}] name must start with own."
-                ));
-            }
+            // A name is any name (proposal 0016, `R-86`): no prefix says whose it is. The broker
+            // judges it against the rule a grant's name keeps, before anything is made.
             let cap = val
                 .as_table()
                 .ok_or_else(|| format!("{file}: [capabilities.{shown_name}] must be a table"))?;
@@ -911,8 +908,10 @@ mod tests {
         );
         assert_eq!(
             Own::parse(path, b"[capabilities.x]\nupstream='a'").unwrap_err(),
-            "caps.toml: [capabilities.x] name must start with own."
+            "caps.toml: [capabilities.x] upstream must name an upstream in this file",
+            "an unprefixed name is a name like any other"
         );
+        assert!(Own::parse(path, b"[upstreams.a]\n[capabilities.search]\nupstream='a'").is_ok());
         assert_eq!(
             Own::parse(path, b"[capabilities.'own.x']\nupstream='a'").unwrap_err(),
             "caps.toml: [capabilities.own.x] upstream must name an upstream in this file"
@@ -1297,7 +1296,7 @@ path_template = "/a\nb"
         );
         assert_eq!(
             Own::parse(Path::new("caps"), b"[capabilities.\"bad\\nname\"]\n").unwrap_err(),
-            "caps: [capabilities.bad\\nname] name must start with own."
+            "caps: [capabilities.bad\\nname] upstream must name an upstream in this file"
         );
         assert_eq!(
             escape_display("\\\n\r\t\u{1b}\u{7f}\u{85}\u{200f}"),
@@ -1585,7 +1584,6 @@ allow_prefixes = ["/x\ny"]
             ("address", "the upstream must use HTTPS and a public host name, unless the operator set [own] allow_private"),
             ("too_many", "at most 8 upstreams and 8 capabilities are allowed"),
             ("kind", "upstreams must be http, github_app or unix and capabilities http_route, http_api, git_fetch, git_push or backend"),
-            ("prefix", "capability names must start with own. and have a suffix"),
             ("key", "HTTP keys must be header values of 1 to 4096 bytes; GitHub App keys must be RSA PEMs of 1 to 8192 bytes"),
             ("no_key", "an authenticated upstream needs a key"),
             ("upstream", "the capability must name an upstream in this file"),

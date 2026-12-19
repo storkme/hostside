@@ -106,7 +106,7 @@ impl Drop for Rig {
 
 /// A menu with one upstream, `engine`, and one capability over it; a client on the host
 /// holding the capability. The two guests' own parts name an upstream `engine` too, and a
-/// capability `own.search.query`: the same names, three keys.
+/// capability `search.query`: the same names, three keys.
 fn config_text(dir: &Path, authority: &str) -> String {
     let d = dir.to_str().unwrap();
     let uid = common::uid();
@@ -301,12 +301,12 @@ impl Runner {
 
 // ------------------------------------------------------------------ the parts
 
-/// An own part with one bearer upstream `engine` and one capability `own.search.query`: a
+/// An own part with one bearer upstream `engine` and one capability `search.query`: a
 /// route `path/{id}` under it.
 fn part(base: &str, path: &str, key: &str) -> Value {
     json!({
         "upstreams": { "engine": { "kind": "http", "base": base, "auth": { "kind": "bearer" } } },
-        "capabilities": { "own.search.query": { "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": format!("{path}/{{id}}") } },
+        "capabilities": { "search.query": { "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": format!("{path}/{{id}}") } },
         "keys": { "engine": key },
     })
 }
@@ -325,7 +325,7 @@ fn template(path: &str) -> String {
 
 /// A call under the own capability, to its route `path/{id}`.
 fn own_call(path: &str, id: u32) -> String {
-    format!("/call/own.search.query{path}/{id}")
+    format!("/call/search.query{path}/{id}")
 }
 
 /// A call to the menu's capability over the host's upstream, on its route.
@@ -362,12 +362,12 @@ async fn two_guests_and_the_host_reach_three_engines_of_the_same_name_by_their_o
     let (base_a, base_b) = (format!("http://{}", hub_a.authority()), format!("http://{}", hub_b.authority()));
     let (a, b) = (part(&base_a, "/static/a", KEY_A), header_part(&base_b, "/static/b", "X-Internal-Key", KEY_B));
     for p in [&a, &b] {
-        assert_eq!(p["capabilities"]["own.search.query"]["ceiling"], json!(null));
+        assert_eq!(p["capabilities"]["search.query"]["ceiling"], json!(null));
     }
     let mut a = a;
     let mut b = b;
     for p in [&mut a, &mut b] {
-        p["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000, "concurrent": 64});
+        p["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 1000, "concurrent": 64});
     }
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(a)).await, json!({"ok": true}));
     assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(b)).await, json!({"ok": true}));
@@ -429,9 +429,9 @@ async fn two_guests_and_the_host_reach_three_engines_of_the_same_name_by_their_o
     // address or the upstream's name is in it.
     for (front, path) in [(&rig.front_a, "/static/a"), (&rig.front_b, "/static/b")] {
         let holds = rig.get(front, "/_grants").await.json();
-        let cap = &holds["capabilities"]["own.search.query"];
+        let cap = &holds["capabilities"]["search.query"];
         assert_eq!(cap["kind"], "http_route");
-        assert_eq!(cap["call"], "/call/own.search.query");
+        assert_eq!(cap["call"], "/call/search.query");
         assert_eq!(cap["path"], template(path));
         assert_eq!(cap["methods"], json!(["GET"]));
         assert_eq!(cap["limits"]["per_minute"], 1000, "the ceiling the part wrote: {cap}");
@@ -445,7 +445,7 @@ async fn two_guests_and_the_host_reach_three_engines_of_the_same_name_by_their_o
         }
     }
     let holds = rig.get(&rig.host, "/_grants").await.json();
-    assert!(holds["capabilities"].get("own.search.query").is_none(), "the host holds no own capability: {holds}");
+    assert!(holds["capabilities"].get("search.query").is_none(), "the host holds no own capability: {holds}");
     assert!(holds["capabilities"]["hub.search"].get("used_today").is_some(), "a menu's counts its day: {holds}");
 }
 
@@ -456,7 +456,7 @@ async fn an_own_name_is_granted_to_its_slot_alone() {
     let base = format!("http://{}", rig.hub.authority());
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&base, "/static/a", KEY_A))).await, json!({"ok": true}));
     // A grant of the menu under an own name is the menu's refusal, and nothing of the own part's.
-    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"own.search.query": {}}), None).await["error"], "grant own.search.query: unknown_capability");
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"search.query": {}}), None).await["error"], "grant search.query: unknown_capability");
 
     // The other guest, the client on the host: not granted, and nothing is sent.
     let sent = rig.hub.calls().len();
@@ -481,40 +481,87 @@ async fn an_own_name_is_granted_to_its_slot_alone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_name_under_the_prefix_is_never_looked_up_in_the_menu_however_it_is_built() {
-    // A menu built past the loader, which refuses a name under `own.` (`H-58`): it holds `own.x`, a
-    // route on the host's upstream, and the client on the host holds it as a grant. No caller may
-    // reach it by that name: the prefix is looked at first, and such a name is resolved in the
-    // caller's slot's own set alone.
-    let rig = Rig::with_menu(true, None, &["own.x"]).await;
+async fn a_clients_capability_named_as_the_menus_is_the_clients_in_its_sandbox_and_nowhere_else() {
+    // Proposal 0016, `R-88`: the menu has `search.query` (a route on the host's upstream, with
+    // the host's key), and sandbox A's own part has a capability of that name too. In A the name
+    // is the client's: called, listed, counted, kept in the audit and labelled as the client's,
+    // with nothing of the menu's. In B, granted the menu's, and for the client on the host, the
+    // name is the menu's, as before.
+    let rig = Rig::with_menu(true, None, &["search.query"]).await;
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
-    let path = "/call/own.x/static/host/1";
-    let sent = rig.hub.calls().len();
-    // A slot with no own set, a uid no slot has, and the client on the host (the grant in hand):
-    // not granted, and the host's upstream is not reached.
-    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), None).await, json!({"ok": true}));
-    for front in [&rig.front_a, &rig.front_b, &rig.host] {
-        assert_eq!(rig.get(front, path).await.refusal(), (403, "not_granted"), "{}", front.display());
-    }
-    assert_eq!(rig.hub.calls().len(), sent, "the host's upstream was reached");
-    // A slot with an own set that lacks `own.x`: the same, and its own capability still answers.
     let base = format!("http://{}", rig.hub.authority());
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part(&base, "/static/a", KEY_A))).await, json!({"ok": true}));
-    assert_eq!(rig.get(&rig.front_a, path).await.refusal(), (403, "not_granted"));
-    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 0)).await.status, 200);
-    // A grant of it is the menu's refusal, as ever: the table looks the name up in nothing.
-    let reply = runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"own.x": {}}), None).await;
-    assert_eq!(reply["error"], "grant own.x: unknown_capability");
-    // `/_grants` lists the name for no one: the client on the host has the menu's other entry alone.
-    let holds = rig.get(&rig.host, "/_grants").await.json();
-    assert!(holds["capabilities"].get("own.x").is_none() && holds["capabilities"].get("hub.search").is_some(), "{holds}");
-    let holds = rig.get(&rig.front_b, "/_grants").await.json();
-    assert!(holds["capabilities"].get("own.x").is_none(), "{holds}");
-    // The one call the stand-in was sent is the slot's own, with its own key.
-    let calls = rig.hub.calls();
-    assert_eq!(calls.len(), sent + 1, "{calls:?}");
-    assert_eq!(calls.last().unwrap().path, "/static/a/0");
-    assert_eq!(calls.last().unwrap().header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
+    assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"search.query": {}}), None).await, json!({"ok": true}));
+
+    // A's call goes by its own definition and its own key; the menu's path is not its.
+    let r = rig.get(&rig.front_a, &own_call("/static/a", 1)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(rig.hub.calls().last().unwrap().header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
+    let sent = rig.hub.calls().len();
+    assert_ne!(rig.get(&rig.front_a, "/call/search.query/static/host/1").await.status, 200, "the menu's route is not A's");
+    assert_eq!(rig.hub.calls().len(), sent, "nothing went out with the host's key for A");
+    // B, and the client on the host, call the menu's, with the host's key.
+    for front in [&rig.front_b, &rig.host] {
+        let r = rig.get(front, "/call/search.query/static/host/2").await;
+        assert_eq!(r.status, 200, "{}: {}", front.display(), r.text());
+        assert_eq!(rig.hub.calls().last().unwrap().header("authorization"), Some(format!("Bearer {HOST_KEY}").as_str()));
+    }
+
+    // `GET /_grants`: A's is the client's, with its own route and no day; B's is the host's.
+    let a = rig.get(&rig.front_a, "/_grants").await.json();
+    let cap = &a["capabilities"]["search.query"];
+    assert_eq!(cap["supplier"], "client", "{a}");
+    assert_eq!(cap["call"], "/call/search.query");
+    assert!(cap.get("used_today").is_none(), "{a}");
+    assert_eq!(a["capabilities"].as_object().unwrap().len(), 1, "{a}");
+    let b = rig.get(&rig.front_b, "/_grants").await.json();
+    assert_eq!(b["capabilities"]["search.query"]["supplier"], "host", "{b}");
+    assert!(b["capabilities"]["search.query"].get("used_today").is_some(), "{b}");
+
+    // In one slot a name is one capability: a grant of the menu's beside an own capability of
+    // that name is refused whole, with the part or without it, and the slot keeps what it held.
+    let both = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), Some(part(&base, "/static/a", KEY_A))).await;
+    assert_eq!(both["error"], "grant search.query: bad_grant", "{both}");
+    let kept = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), None).await;
+    assert_eq!(kept["error"], "grant search.query: bad_grant", "{kept}");
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.status, 200, "A still holds its own");
+    // A part given to B beside its grant of that name: the same.
+    let b_both = runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({"search.query": {}}), Some(part(&base, "/static/b", KEY_B))).await;
+    assert_eq!(b_both["error"], "grant search.query: bad_grant", "{b_both}");
+
+    // The audit, the metrics and the counters say who supplied each call.
+    let rows = rig.audit(5).await;
+    let of = |sandbox: &str| rows.iter().filter(|r| r.sandbox == sandbox && r.capability == "search.query" && r.outcome == "granted").map(|r| r.supplier).collect::<Vec<_>>();
+    assert_eq!(of("sw-a-1"), vec![Some(own::Supplier::Client); 2], "{rows:?}");
+    assert_eq!(of("sw-a-2"), vec![Some(own::Supplier::Host)], "{rows:?}");
+    let metrics = rig.metrics();
+    assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 2"), "{metrics}");
+    assert!(metrics.contains("capability=\"search.query\",outcome=\"granted\"} 1"), "B's alone: {metrics}");
+    assert_eq!(runner.clear(SLOT_A).await["caps"]["search.query"]["supplier"], "client");
+    assert_eq!(runner.clear(SLOT_B).await["caps"]["search.query"]["supplier"], "host");
+}
+
+/// A name that changes supplier in one sandbox (the menu's, then the client's) is another
+/// capability: its minute's window and its counts start afresh (proposal 0016, `R-88`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_changes_supplier_has_windows_and_counts_of_its_own() {
+    let rig = Rig::with_menu(true, None, &["search.query"]).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), None).await, json!({"ok": true}));
+    for i in 0..3 {
+        assert_eq!(rig.get(&rig.front_a, &format!("/call/search.query/static/host/{i}")).await.status, 200);
+    }
+    // The same sandbox, now holding a capability of that name of its client's with a minute of two.
+    let mut tight = part(&base, "/static/a", KEY_A);
+    tight["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 4});
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(tight)).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.status, 200, "the menu's three calls are not the client's minute");
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.status, 200);
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 3)).await.refusal(), (429, "rate_limit"));
+    // The counts are the client's alone: the host's three are not given to it.
+    let caps = runner.clear(SLOT_A).await["caps"].clone();
+    assert_eq!(caps["search.query"], json!({"granted": 2, "refused": {"rate_limit": 1}, "supplier": "client"}), "{caps}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -523,8 +570,8 @@ async fn two_own_names_are_one_label_in_the_metrics_and_neither_name_is_in_them(
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     let base = format!("http://{}", rig.hub.authority());
     let mut two = part(&base, "/static/a", KEY_A);
-    two["capabilities"]["own.search.items"] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/static/items/{id}" });
-    for name in ["own.search.query", "own.search.items"] {
+    two["capabilities"]["search.items"] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/static/items/{id}" });
+    for name in ["search.query", "search.items"] {
         two["capabilities"][name]["ceiling"] = json!({"per_minute": 1000});
     }
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(two)).await, json!({"ok": true}));
@@ -533,21 +580,21 @@ async fn two_own_names_are_one_label_in_the_metrics_and_neither_name_is_in_them(
         assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", i)).await.status, 200);
     }
     for i in 0..3 {
-        assert_eq!(rig.get(&rig.front_a, &format!("/call/own.search.items/static/items/{i}")).await.status, 200);
+        assert_eq!(rig.get(&rig.front_a, &format!("/call/search.items/static/items/{i}")).await.status, 200);
     }
-    assert_eq!(rig.get(&rig.front_a, "/call/own.search.none/x").await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.get(&rig.front_a, "/call/search.none/x").await.refusal(), (403, "not_granted"));
     // The metrics: the five under one label, and none of the names anywhere in the text.
     let metrics = rig.metrics();
     assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 5"), "{metrics}");
     assert!(metrics.contains("capability=\"(others)\",outcome=\"not_granted\"} 1"), "{metrics}");
-    for name in ["own.search.query", "own.search.items", "own.search.none"] {
+    for name in ["search.query", "search.items", "search.none"] {
         assert!(!metrics.contains(name), "the metrics say {name:?}: {metrics}");
     }
     // The slot's counters, by the runner's `clear`, do answer each name under itself.
     let caps = runner.clear(SLOT_A).await["caps"].clone();
-    assert_eq!(caps["own.search.query"]["granted"], 2, "{caps}");
-    assert_eq!(caps["own.search.items"]["granted"], 3, "{caps}");
-    assert!(caps.get("own.search.none").is_none(), "{caps}");
+    assert_eq!(caps["search.query"]["granted"], 2, "{caps}");
+    assert_eq!(caps["search.items"]["granted"], 3, "{caps}");
+    assert!(caps.get("search.none").is_none(), "{caps}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -556,7 +603,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     let base = format!("http://{}", rig.hub.authority());
     let mut held = part(&base, "/static/held", KEY_A);
-    held["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000});
+    held["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 1000});
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
     assert_eq!(rig.get(&rig.front_a, &own_call("/static/held", 0)).await.status, 200);
 
@@ -571,10 +618,8 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     many(&mut too_many);
     let mut bad_kind = held.clone();
     bad_kind["upstreams"]["engine"]["kind"] = json!("unknown");
-    let mut no_prefix = held.clone();
-    no_prefix["capabilities"] = json!({ "search.query": held["capabilities"]["own.search.query"].clone() });
     let mut nowhere = held.clone();
-    nowhere["capabilities"]["own.search.query"]["upstream"] = json!("nowhere");
+    nowhere["capabilities"]["search.query"]["upstream"] = json!("nowhere");
     let mut key_nowhere = held.clone();
     key_nowhere["keys"]["elsewhere"] = json!(KEY_B);
     // A key for an upstream that has no `auth`: no key is its own, so none belongs.
@@ -584,23 +629,23 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     let mut nine_caps = held.clone();
     nine_caps["capabilities"] = json!({});
     for i in 0..9 {
-        nine_caps["capabilities"][format!("own.c{i}")] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/x/{id}" });
+        nine_caps["capabilities"][format!("c{i}")] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/x/{id}" });
     }
     let mut roots = held.clone();
     roots["upstreams"]["engine"]["ca_file"] = json!("/etc/hostside-gateway/own-ca.pem");
     let mut backend = held.clone();
-    backend["capabilities"]["own.search.query"] = json!({"kind":"backend", "upstream":"engine", "methods":["GET"], "allow_prefixes":["/"]});
+    backend["capabilities"]["search.query"] = json!({"kind":"backend", "upstream":"engine", "methods":["GET"], "allow_prefixes":["/"]});
     let mut no_key = held.clone();
     no_key["keys"] = json!({});
     let mut long_key = held.clone();
     long_key["keys"]["engine"] = json!(format!("{}{}", KEY_A, "x".repeat(4096)));
     let mut per_day = held.clone();
-    per_day["capabilities"]["own.search.query"]["ceiling"] = json!({"per_day": 5});
+    per_day["capabilities"]["search.query"]["ceiling"] = json!({"per_day": 5});
     let mut not_allowed = held.clone();
     not_allowed["upstreams"]["engine"]["allow_private"] = json!(true);
     let mut credential_header = header_part(&base, "/static/held", "X-Internal-Key", KEY_A);
-    credential_header["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000});
-    credential_header["capabilities"]["own.search.query"]["allow_headers"] = json!(["x-internal-key"]);
+    credential_header["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 1000});
+    credential_header["capabilities"]["search.query"]["allow_headers"] = json!(["x-internal-key"]);
 
     let cases: Vec<(&str, Value)> = vec![
         ("not_a_part", json!(5)),
@@ -609,7 +654,6 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
         ("too_many", nine_caps),
         ("kind", bad_kind),
         ("kind", backend),
-        ("prefix", no_prefix),
         ("upstream", nowhere),
         ("no_upstream", key_nowhere),
         ("key", stray_key),
@@ -648,7 +692,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(odd)).await;
     assert_eq!(reply["error"], "own: upstream (name): bad_definition");
     let mut odd = held.clone();
-    odd["capabilities"] = json!({ "Own.x": held["capabilities"]["own.search.query"].clone() });
+    odd["capabilities"] = json!({ "Own.x": held["capabilities"]["search.query"].clone() });
     let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(odd)).await;
     assert_eq!(reply["error"], "own: capability (name): bad_definition");
     let mut odd = held.clone();
@@ -658,7 +702,7 @@ async fn every_refusal_refuses_the_whole_set_and_the_slot_keeps_what_it_held() {
     assert!(rig.own_of(UID_A).is_some_and(|s| Arc::ptr_eq(&s, &kept)));
 
     // Every word the gateway may say is one of the closed list, and the log's line ends with it.
-    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "prefix", "socket", "too_many", "untrusted", "upstream"];
+    let words = ["address", "bad_definition", "key", "kind", "no_key", "no_upstream", "not_a_part", "not_allowed", "per_day", "socket", "too_many", "untrusted", "upstream"];
     assert_eq!(own::WORDS, words);
     let log = logged();
     let said: Vec<&str> = log
@@ -692,26 +736,26 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     let mut held = header_part(&base, &format!("/static/{prefix}"), header, key);
     held["upstreams"]["api-private"] = json!({"kind":"http", "base":api_base, "auth":{"kind":"bearer"}});
     held["keys"]["api-private"] = json!(api_key);
-    held["capabilities"]["own.api"] = json!({"kind":"http_api", "upstream":"api-private", "description":api_description, "methods":["GET"], "allow_prefixes":[api_prefix], "allow_headers":[api_header], "allow_query_keys":[api_query]});
+    held["capabilities"]["api"] = json!({"kind":"http_api", "upstream":"api-private", "description":api_description, "methods":["GET"], "allow_prefixes":[api_prefix], "allow_headers":[api_header], "allow_query_keys":[api_query]});
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
     let mut refused = held.clone();
-    refused["capabilities"]["own.search.query"]["allow_headers"] = json!([header]);
+    refused["capabilities"]["search.query"]["allow_headers"] = json!([header]);
     let reply = runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(refused)).await;
-    assert_eq!(reply["error"], "own: capability own.search.query: not_allowed");
+    assert_eq!(reply["error"], "own: capability search.query: not_allowed");
 
     let mut heard = Vec::new();
     for i in 0..3 {
         heard.push(rig.send(&rig.front_a, &own_call(&format!("/static/{prefix}"), i), &CALLERS_HEADERS).await);
         assert_eq!(heard.last().unwrap().status, 200);
     }
-    let api_answer = rig.get(&rig.front_a, &format!("/call/own.api{api_path}")).await;
+    let api_answer = rig.get(&rig.front_a, &format!("/call/api{api_path}")).await;
     assert_eq!(api_answer.status, 200);
     assert_eq!(api_hub.calls()[0].header("authorization"), Some(format!("Bearer {api_key}").as_str()));
-    let api_refusal = rig.get(&rig.front_a, "/call/own.api/outside").await;
+    let api_refusal = rig.get(&rig.front_a, "/call/api/outside").await;
     assert_eq!(api_refusal.refusal(), (403, "scope"));
     assert_eq!(api_hub.calls().len(), 1);
     let grants = rig.get(&rig.front_a, "/_grants").await;
-    let api_grant = &grants.json()["capabilities"]["own.api"];
+    let api_grant = &grants.json()["capabilities"]["api"];
     assert_eq!(api_grant["description"], api_description);
     assert_eq!(api_grant["paths"], json!([api_prefix]));
     assert_eq!(api_grant["headers"], json!([api_header]));
@@ -746,12 +790,12 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
         for secret in api_secrets { assert!(!text.contains(secret), "{what} holds {secret}"); }
     };
     clean_api("the audit apart from the called target", &audit.replace(&api_path, "<called-path>"));
-    assert!(rows.iter().any(|r| r.capability == "own.api" && r.target == api_path && r.outcome == "granted"));
+    assert!(rows.iter().any(|r| r.capability == "api" && r.target == api_path && r.outcome == "granted"));
     clean("the API answer", &api_answer.text());
     clean("the API refusal", &api_refusal.text());
     clean_api("the API answer apart from its echoed target", &api_answer.text().replace(&api_path, "<called-path>"));
     clean_api("the API refusal", &api_refusal.text());
-    let own: Vec<&store::AuditRow> = rows.iter().filter(|r| r.capability == "own.search.query").collect();
+    let own: Vec<&store::AuditRow> = rows.iter().filter(|r| r.capability == "search.query").collect();
     assert_eq!(own.len(), 4, "{rows:?}");
     assert!(own.iter().all(|r| r.caller == "vm" && r.client == "agent-a" && r.sandbox == "sw-a-1"), "{own:?}");
     assert_eq!(own.iter().filter(|r| r.outcome == "granted" && r.target == "/static/private-path/0").count(), 1, "{own:?}");
@@ -760,13 +804,13 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     clean("the metrics", &metrics);
     clean_api("the metrics", &metrics);
     assert!(metrics.contains("capability=\"own.*\",outcome=\"granted\"} 5"), "three route answers, the redirect, and the API answer: {metrics}");
-    assert!(!metrics.contains("own.search.query"), "{metrics}");
+    assert!(!metrics.contains("search.query"), "{metrics}");
     // The log: the gateway's lines say closed words and counts.
     let log = logged();
     clean("the log", &log);
     clean_api("the log", &log);
     for line in log.lines().filter(|l| l.contains("hostside_gateway")) {
-        for s in ["own.search.query", "://", "/call/", "/items/", "engine", "set refused own"] {
+        for s in ["search.query", "://", "/call/", "/items/", "engine", "set refused own"] {
             assert!(!line.contains(s), "the log says {s:?}: {line}");
         }
     }
@@ -780,11 +824,11 @@ async fn nothing_of_a_definition_reaches_a_refusal_the_log_the_audit_the_metrics
     }
     // What the table holds prints nothing of it either, nor what the set hands out for a call.
     let own = rig.gw.table.held_by(UID_A).unwrap().own;
-    assert_eq!(own.as_deref().and_then(|s| s.lookup("own.search.query")).map(|(c, _)| format!("{c:?} {c:#?}")), Some("OwnCapability(..) OwnCapability(..)".to_string()));
-    let debug = format!("{own:?} {own:#?} {:?}", own.as_deref().and_then(|s| s.lookup("own.search.query")));
+    assert_eq!(own.as_deref().and_then(|s| s.lookup("search.query")).map(|(c, _)| format!("{c:?} {c:#?}")), Some("OwnCapability(..) OwnCapability(..)".to_string()));
+    let debug = format!("{own:?} {own:#?} {:?}", own.as_deref().and_then(|s| s.lookup("search.query")));
     clean("the table's Debug", &debug);
     clean_api("the table's Debug", &debug);
-    let api_debug = format!("{:?}", own.as_deref().and_then(|s| s.lookup("own.api")));
+    let api_debug = format!("{:?}", own.as_deref().and_then(|s| s.lookup("api")));
     clean("the API lookup Debug", &api_debug);
     clean_api("the API lookup Debug", &api_debug);
     assert_eq!(format!("{own:?}"), "Some(OwnSet(..))");
@@ -874,7 +918,7 @@ async fn a_keys_only_swap_keeps_the_minute_and_the_concurrency_honest() {
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     let base = format!("http://{}", rig.hub.authority());
     let mut held = part(&base, "/static/a", KEY_A);
-    held["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 1});
+    held["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 1});
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(held.clone())).await, json!({"ok": true}));
 
     // A call in flight under the set holds the capability's one concurrency permit.
@@ -917,7 +961,7 @@ async fn a_call_still_running_under_an_old_set_after_a_swap_is_ended_by_a_change
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(part_b.clone())).await, json!({"ok": true}));
     let cut = Instant::now();
     let mut changed = part_b.clone();
-    changed["capabilities"]["own.search.query"]["description"] = json!("changed definition");
+    changed["capabilities"]["search.query"]["description"] = json!("changed definition");
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(changed)).await, json!({"ok": true}));
     assert!(ended(&mut waiting, cut).await);
     assert!(rig.own_of(UID_A).is_some(), "the slot holds the changed set");
@@ -996,7 +1040,7 @@ async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them()
     until("the call is with the API", || rig.hub.calls().len() == 3).await;
     let cut = Instant::now();
     let mut other = held.clone();
-    other["capabilities"]["own.search.query"]["description"] = json!("changed definition");
+    other["capabilities"]["search.query"]["description"] = json!("changed definition");
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(other)).await, json!({"ok": true}));
     assert!(ended(&mut waiting, cut).await);
     assert!(!Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
@@ -1014,7 +1058,7 @@ async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them()
     assert_eq!(rig.get(&rig.front_a, &host_call(4)).await.status, 200);
     until("the ended calls free their places", || rig.gw.quotas.inflight() == 0).await;
     let rows = rig.audit(6).await;
-    assert_eq!(rows.iter().filter(|r| r.outcome == "refused:revoked" && r.capability == "own.search.query").count(), 2, "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.outcome == "refused:revoked" && r.capability == "search.query").count(), 2, "{rows:?}");
 }
 
 /// A call cut by its set's end: over in under a second, `403 revoked`.
@@ -1074,7 +1118,7 @@ async fn an_own_call_counts_no_day_and_holds_its_minute_and_its_concurrency() {
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     let base = format!("http://{}", rig.hub.authority());
     let mut held = part(&base, "/static/a", KEY_A);
-    held["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 1000, "concurrent": 8});
+    held["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 1000, "concurrent": 8});
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
     // Sixty calls: more than any kind's day, and the day store is never asked.
     for i in 0..60 {
@@ -1082,16 +1126,16 @@ async fn an_own_call_counts_no_day_and_holds_its_minute_and_its_concurrency() {
     }
     assert_eq!(rig.get(&rig.front_a, &host_call(0)).await.status, 200);
     let rows = rig.audit(61).await;
-    assert_eq!(rows.iter().filter(|r| r.capability == "own.search.query" && r.outcome == "granted").count(), 60);
+    assert_eq!(rows.iter().filter(|r| r.capability == "search.query" && r.outcome == "granted").count(), 60);
     let days = rig.gw.store.used_today("agent-a").await;
     assert_eq!(days.get("hub.search"), Some(&1), "a menu's call counts its day: {days:?}");
-    assert!(!days.contains_key("own.search.query"), "an own call counts no day: {days:?}");
+    assert!(!days.contains_key("search.query"), "an own call counts no day: {days:?}");
     let holds = rig.get(&rig.front_a, "/_grants").await.json();
-    assert!(holds["capabilities"]["own.search.query"].get("used_today").is_none());
+    assert!(holds["capabilities"]["search.query"].get("used_today").is_none());
 
     // The minute's and the concurrency's are the kind's, held per sandbox and name as a menu's are.
     let mut tight = part(&base, "/static/t", KEY_A);
-    tight["capabilities"]["own.search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 1});
+    tight["capabilities"]["search.query"]["ceiling"] = json!({"per_minute": 2, "concurrent": 1});
     assert_eq!(runner.set(SLOT_B, UID_B, "sw-a-2", true, json!({}), Some(tight)).await, json!({"ok": true}));
     rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
     let mut waiting = UnixStream::connect(&rig.front_b).await.unwrap();
@@ -1108,7 +1152,7 @@ async fn an_own_call_counts_no_day_and_holds_its_minute_and_its_concurrency() {
     assert_eq!(rig.get(&rig.front_b, &own_call("/static/t", 3)).await.refusal(), (429, "rate_limit"));
     // The counters answer a `clear` under the own name, as a menu's do.
     let caps = runner.clear(SLOT_B).await["caps"].clone();
-    assert!(caps.get("own.search.query").is_some(), "{caps}");
+    assert!(caps.get("search.query").is_some(), "{caps}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1191,7 +1235,7 @@ fn logged_at_start(file: &Path) -> Vec<String> {
 }
 
 #[test]
-fn the_menu_refuses_a_name_under_the_prefix_at_the_load_and_at_the_check() {
+fn the_menu_may_name_a_capability_own_dot_anything_at_the_load_and_at_the_check() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_str().unwrap();
     let text = |cap: &str| {
@@ -1212,17 +1256,12 @@ path_template = "/x"
 "#
         )
     };
-    let own = written(dir.path(), &text("\"own.x\""));
-    let problems = Config::load(&own).unwrap_err();
-    let said = problems.iter().any(|p| p == "capabilities.\"own.x\": a name may not begin \"own.\": the prefix is a trusted client's own capabilities', sent with its sandbox's registration and held there alone");
-    assert!(said, "{problems:?}");
-    let out = check(&own);
-    assert!(!out.status.success());
-    assert!(lines(&out.stderr).iter().any(|l| l.starts_with("hostside-gateway: capabilities.\"own.x\": a name may not begin \"own.\":")), "{}", String::from_utf8_lossy(&out.stderr));
-    // The same name without the prefix is the menu's, as before.
-    let fine = written(dir.path(), &text("\"search.x\""));
-    assert_eq!(Config::load(&fine).unwrap().warnings, Vec::<String>::new());
-    assert!(check(&fine).status.success());
+    // Proposal 0016, `R-102`: the prefix is a name like any other, at the load and at the check.
+    for name in ["\"own.x\"", "\"search.x\""] {
+        let file = written(dir.path(), &text(name));
+        assert_eq!(Config::load(&file).unwrap().warnings, Vec::<String>::new(), "{name}");
+        assert!(check(&file).status.success(), "{name}");
+    }
 }
 
 #[test]
@@ -1271,25 +1310,25 @@ async fn own_api_and_route_use_their_own_upstreams() {
     let mut p = part(&base_a, "/static/a", KEY_A);
     p["upstreams"]["other"] = json!({"kind":"http", "base":base_b, "auth":{"kind":"bearer"}});
     p["keys"]["other"] = json!(KEY_B);
-    p["capabilities"]["own.api"] = json!({"kind":"http_api", "upstream":"other", "methods":["GET"], "allow_prefixes":["/static/api"], "allow_query_keys":["ok"], "allow_headers":["accept"]});
+    p["capabilities"]["api"] = json!({"kind":"http_api", "upstream":"other", "methods":["GET"], "allow_prefixes":["/static/api"], "allow_query_keys":["ok"], "allow_headers":["accept"]});
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     for (field, value, word) in [("ceiling", json!({"per_day":1}), "per_day"), ("unknown", json!(true), "not_allowed")] {
         let mut bad = p.clone();
-        bad["capabilities"]["own.api"][field] = value;
-        assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(bad)).await["error"], format!("own: capability own.api: {word}"));
+        bad["capabilities"]["api"][field] = value;
+        assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(bad)).await["error"], format!("own: capability api: {word}"));
     }
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await, json!({"ok":true}));
     let holds = rig.get(&rig.front_a, "/_grants").await.json();
-    assert_eq!(holds["capabilities"]["own.api"]["paths"], json!(["/static/api"]));
+    assert_eq!(holds["capabilities"]["api"]["paths"], json!(["/static/api"]));
     for secret in [&base_a, &base_b, &KEY_A.to_string(), &KEY_B.to_string()] { assert!(!holds.to_string().contains(secret)); }
-    assert_eq!(rig.get(&rig.front_a, "/call/own.search.query/static/a/1").await.status, 200);
-    assert_eq!(rig.send(&rig.front_a, "/call/own.api/static/api/1?ok=yes", &[("x-unlisted", "no")]).await.status, 200);
+    assert_eq!(rig.get(&rig.front_a, "/call/search.query/static/a/1").await.status, 200);
+    assert_eq!(rig.send(&rig.front_a, "/call/api/static/api/1?ok=yes", &[("x-unlisted", "no")]).await.status, 200);
     assert_eq!(a.calls()[0].header("authorization"), Some(format!("Bearer {KEY_A}").as_str()));
     assert_eq!(b.calls()[0].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()));
     assert!(b.calls()[0].header("x-unlisted").is_none());
-    assert_eq!(rig.get(&rig.front_a, "/call/own.api/static/no").await.refusal(), (403, "scope"));
-    assert_eq!(rig.get(&rig.front_a, "/call/own.api/static/api/1?no=1").await.refusal(), (400, "bad_request"));
-    assert_eq!(call(&rig.front_a, &request("POST", "/call/own.api/static/api/1", &[], b"")).await.refusal(), (405, "bad_request"));
+    assert_eq!(rig.get(&rig.front_a, "/call/api/static/no").await.refusal(), (403, "scope"));
+    assert_eq!(rig.get(&rig.front_a, "/call/api/static/api/1?no=1").await.refusal(), (400, "bad_request"));
+    assert_eq!(call(&rig.front_a, &request("POST", "/call/api/static/api/1", &[], b"")).await.refusal(), (405, "bad_request"));
     assert_eq!(b.calls().len(), 1);
 }
 
@@ -1328,16 +1367,16 @@ async fn mcp_over_an_own_route() {
         }
     });
     let mut p = part(&format!("http://{addr}"), "/static/a", KEY_A);
-    p["capabilities"]["own.search.query"] = json!({"kind":"http_route", "upstream":"engine", "methods":["POST","GET","DELETE"], "path_template":"/mcp", "allow_headers":["content-type","accept","mcp-session-id","mcp-protocol-version"], "ceiling":{"per_minute":100}});
+    p["capabilities"]["search.query"] = json!({"kind":"http_route", "upstream":"engine", "methods":["POST","GET","DELETE"], "path_template":"/mcp", "allow_headers":["content-type","accept","mcp-session-id","mcp-protocol-version"], "ceiling":{"per_minute":100}});
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({}), Some(p)).await, json!({"ok":true}));
-    let init = call(&rig.front_a, &request("POST", "/call/own.search.query/mcp", &[("content-type", "application/json"), ("accept", "application/json")], br#"{"method":"initialize"}"#)).await;
+    let init = call(&rig.front_a, &request("POST", "/call/search.query/mcp", &[("content-type", "application/json"), ("accept", "application/json")], br#"{"method":"initialize"}"#)).await;
     assert_eq!(init.header("mcp-session-id"), Some("session-1"));
     assert_eq!(init.json(), json!({}));
     let init_seen = seen_rx.recv().await.unwrap();
     assert!(init_seen.contains("content-type: application/json") && init_seen.contains("accept: application/json"));
     let mut stream = UnixStream::connect(&rig.front_a).await.unwrap();
-    stream.write_all(&request("POST", "/call/own.search.query/mcp", &[("mcp-session-id", "session-1"), ("mcp-protocol-version", "2025-03-26"), ("accept", "text/event-stream")], b"{}")).await.unwrap();
+    stream.write_all(&request("POST", "/call/search.query/mcp", &[("mcp-session-id", "session-1"), ("mcp-protocol-version", "2025-03-26"), ("accept", "text/event-stream")], b"{}")).await.unwrap();
     let second = seen_rx.recv().await.unwrap();
     for h in ["mcp-session-id: session-1", "mcp-protocol-version: 2025-03-26", "accept: text/event-stream", &format!("authorization: bearer {}", KEY_A.to_ascii_lowercase())] { assert!(second.contains(h), "{h}: {second}"); }
     let mut first = Vec::new();
@@ -1347,7 +1386,7 @@ async fn mcp_over_an_own_route() {
     tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut first)).await.expect("the MCP stream did not end").unwrap();
     assert!(String::from_utf8_lossy(&first).contains("data: 2"));
     for method in ["GET", "DELETE"] {
-        assert_eq!(call(&rig.front_a, &request(method, "/call/own.search.query/mcp", &[], b"")).await.status, 200);
+        assert_eq!(call(&rig.front_a, &request(method, "/call/search.query/mcp", &[], b"")).await.status, 200);
         assert!(seen_rx.recv().await.unwrap().starts_with(&method.to_ascii_lowercase()));
     }
     server.await.unwrap();

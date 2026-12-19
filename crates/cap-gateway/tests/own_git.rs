@@ -64,41 +64,41 @@ fn git_definitions_use_the_menu_rules() {
     let setting = Setting::default();
     for cap in [fetch(), push()] {
         let mut part = app();
-        part["capabilities"]["own.git"] = cap;
+        part["capabilities"]["repo.git"] = cap;
         assert!(own::judge(&part, &setting).is_ok());
-        part["capabilities"]["own.git"]["repos"] = json!(["other/one"]);
-        assert_eq!(refusal(&part, &setting), "own: capability own.git: bad_definition");
-        part["capabilities"]["own.git"]["repos"] = json!(["example-org/one"]);
-        part["capabilities"]["own.git"]["ceiling"] = json!({"per_day":1});
-        assert_eq!(refusal(&part, &setting), "own: capability own.git: per_day");
-        part["capabilities"]["own.git"]["ceiling"] = json!({"extra":1});
-        assert_eq!(refusal(&part, &setting), "own: capability own.git: not_allowed");
-        part["capabilities"]["own.git"]["ceiling"] = json!({});
-        part["capabilities"]["own.git"]["permissions"] = json!({});
-        assert_eq!(refusal(&part, &setting), "own: capability own.git: bad_definition");
+        part["capabilities"]["repo.git"]["repos"] = json!(["other/one"]);
+        assert_eq!(refusal(&part, &setting), "own: capability repo.git: bad_definition");
+        part["capabilities"]["repo.git"]["repos"] = json!(["example-org/one"]);
+        part["capabilities"]["repo.git"]["ceiling"] = json!({"per_day":1});
+        assert_eq!(refusal(&part, &setting), "own: capability repo.git: per_day");
+        part["capabilities"]["repo.git"]["ceiling"] = json!({"extra":1});
+        assert_eq!(refusal(&part, &setting), "own: capability repo.git: not_allowed");
+        part["capabilities"]["repo.git"]["ceiling"] = json!({});
+        part["capabilities"]["repo.git"]["permissions"] = json!({});
+        assert_eq!(refusal(&part, &setting), "own: capability repo.git: bad_definition");
     }
     // No repo ceiling means all installed owners, even beyond a grant's list limit.
     let mut many = app();
     let installations: serde_json::Map<String, Value> = (1..=257).map(|n| (format!("owner{n}"), json!(n))).collect();
     many["upstreams"]["gh"]["installations"] = json!(installations);
-    many["capabilities"]["own.git"] = json!({"kind":"git_fetch", "upstream":"gh", "permissions":{"contents":"read"}});
+    many["capabilities"]["repo.git"] = json!({"kind":"git_fetch", "upstream":"gh", "permissions":{"contents":"read"}});
     assert!(own::judge(&many, &setting).is_ok());
     let mut part = app();
     part["upstreams"]["web"] = json!({"kind":"http", "base":"https://example.com"});
-    part["capabilities"]["own.git"] = fetch();
-    part["capabilities"]["own.git"]["upstream"] = json!("web");
-    assert_eq!(refusal(&part, &setting), "own: capability own.git: kind");
-    part["capabilities"]["own.git"] = json!({"kind":"http_route", "upstream":"gh", "methods":["GET"], "path_template":"/x"});
-    assert_eq!(refusal(&part, &setting), "own: capability own.git: kind");
-    part["capabilities"]["own.git"] = json!({"kind":"http_api", "upstream":"gh", "methods":["GET"], "allow_prefixes":["/"]});
-    assert_eq!(refusal(&part, &setting), "own: capability own.git: kind");
-    part["capabilities"]["own.git"] = push();
-    part["capabilities"]["own.git"].as_object_mut().unwrap().remove("branch_prefix");
-    assert_eq!(refusal(&part, &setting), "own: capability own.git: bad_definition");
+    part["capabilities"]["repo.git"] = fetch();
+    part["capabilities"]["repo.git"]["upstream"] = json!("web");
+    assert_eq!(refusal(&part, &setting), "own: capability repo.git: kind");
+    part["capabilities"]["repo.git"] = json!({"kind":"http_route", "upstream":"gh", "methods":["GET"], "path_template":"/x"});
+    assert_eq!(refusal(&part, &setting), "own: capability repo.git: kind");
+    part["capabilities"]["repo.git"] = json!({"kind":"http_api", "upstream":"gh", "methods":["GET"], "allow_prefixes":["/"]});
+    assert_eq!(refusal(&part, &setting), "own: capability repo.git: kind");
+    part["capabilities"]["repo.git"] = push();
+    part["capabilities"]["repo.git"].as_object_mut().unwrap().remove("branch_prefix");
+    assert_eq!(refusal(&part, &setting), "own: capability repo.git: bad_definition");
     for (field, value) in [("tag_prefix", json!("release/")), ("allow_delete", json!(true)), ("protected_refs", json!(["not-a-ref"]))] {
-        part["capabilities"]["own.git"] = push();
-        part["capabilities"]["own.git"][field] = value;
-        assert_eq!(refusal(&part, &setting), "own: capability own.git: bad_definition", "{field}");
+        part["capabilities"]["repo.git"] = push();
+        part["capabilities"]["repo.git"][field] = value;
+        assert_eq!(refusal(&part, &setting), "own: capability repo.git: bad_definition", "{field}");
     }
 }
 
@@ -213,17 +213,17 @@ permissions = {{ contents = "read" }}
         part["upstreams"]["gh"]["api_base"] = json!(format!("http://{}", self.hub.authority()));
         part["upstreams"]["gh"]["git_base"] = json!(format!("http://{}", self.hub.authority()));
         part["keys"]["gh"] = json!(key);
-        part["capabilities"]["own.fetch"] = fetch();
-        part["capabilities"]["own.push"] = push();
-        part["capabilities"]["own.push"]["allow_update_existing"] = json!(update);
+        part["capabilities"]["repo.fetch"] = fetch();
+        part["capabilities"]["repo.push"] = push();
+        part["capabilities"]["repo.push"]["allow_update_existing"] = json!(update);
         part["upstreams"]["gh"]["installations"]["example-org"] = json!(installation);
         if upstream != "gh" {
             let def = part["upstreams"].as_object_mut().unwrap().remove("gh").unwrap();
             part["upstreams"][upstream] = def;
             part["keys"].as_object_mut().unwrap().remove("gh");
             part["keys"][upstream] = json!(key);
-            part["capabilities"]["own.fetch"]["upstream"] = json!(upstream);
-            part["capabilities"]["own.push"]["upstream"] = json!(upstream);
+            part["capabilities"]["repo.fetch"]["upstream"] = json!(upstream);
+            part["capabilities"]["repo.push"]["upstream"] = json!(upstream);
         }
         let uid = [UID_A, UID_B][slot];
         let raw: RawSlot = serde_json::from_value(json!({"slot":slot+1,"uid":uid,"generation":1,
@@ -270,7 +270,7 @@ async fn own_git_calls_push_policy_and_token_isolation() {
     let key_b = second_key();
     rig.set(0, 201, &key_a);
     rig.set(1, 202, &key_b);
-    let own_fetch = "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack";
+    let own_fetch = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
     let host_fetch = "/call/host.fetch/example-org/one/info/refs?service=git-upload-pack";
     for (slot, path) in [(0, own_fetch), (1, own_fetch), (0, host_fetch)] {
         let response = rig.send(slot, "GET", path, b"").await;
@@ -306,7 +306,7 @@ async fn own_git_calls_push_policy_and_token_isolation() {
 
     let new = rig.new_commit();
     let pack = rig.pack(&new);
-    let path = "/call/own.push/example-org/one/git-receive-pack";
+    let path = "/call/repo.push/example-org/one/git-receive-pack";
     let good = push_body(ZERO, &new, "refs/heads/bot/test", &pack);
     let response = rig.send(0, "POST", path, &good).await;
     assert_eq!(response.status, 200, "{}", response.text());
@@ -322,17 +322,17 @@ async fn own_git_calls_push_policy_and_token_isolation() {
     let mut want = pkt(format!("want {} ofs-delta\n", rig.head).as_bytes());
     want.extend_from_slice(b"0000");
     want.extend(pkt(b"done\n"));
-    let response = rig.send(0, "POST", "/call/own.fetch/example-org/one/git-upload-pack", &want).await;
+    let response = rig.send(0, "POST", "/call/repo.fetch/example-org/one/git-upload-pack", &want).await;
     assert_eq!(response.status, 200, "{}", response.text());
     assert!(response.body.windows(4).any(|window| window == b"PACK"));
     assert_eq!(rig.hub.calls().last().unwrap().header("authorization"), Some(issued[3].basic().as_str()));
     rig.gw.store.flush().await;
     let rows = hostside_gateway::store::read(&rig.dir.path().join("audit.db"), &hostside_gateway::store::Query { limit: 100, ..Default::default() }).unwrap();
-    assert!(rows.iter().any(|r| r.capability == "own.fetch" && r.target == "example-org/one" && r.outcome == "granted"));
-    assert!(rows.iter().any(|r| r.capability == "own.push" && r.target == "example-org/one" && r.outcome == "granted"));
+    assert!(rows.iter().any(|r| r.capability == "repo.fetch" && r.target == "example-org/one" && r.outcome == "granted"));
+    assert!(rows.iter().any(|r| r.capability == "repo.push" && r.target == "example-org/one" && r.outcome == "granted"));
     let metrics = rig.gw.metrics.render(rig.gw.table.len(), rig.gw.quotas.inflight(), rig.gw.net.minter.counts(), rig.gw.net.minter.repeats());
     assert!(metrics.contains("capability=\"own.*\""));
-    assert!(!metrics.contains("capability=\"own.fetch\""));
+    assert!(!metrics.contains("capability=\"repo.fetch\""));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -341,7 +341,7 @@ async fn a_keys_only_swap_serves_no_token_minted_under_the_old_key() {
     let key_a = common::app_pem();
     let key_b = second_key();
     rig.set(0, 100, &key_a);
-    let own_fetch = "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack";
+    let own_fetch = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
     assert_eq!(rig.send(0, "GET", own_fetch, b"").await.status, 200);
     let issued = rig.hub.issued();
     assert_eq!(issued.len(), 1);
@@ -365,9 +365,9 @@ fn own_routes_cannot_reach_the_shared_pull_memo() {
     let setting = Setting::default();
     for forbidden in ["github_owner_placeholder", "github_repo_placeholder", "github_pull_head_prefix", "github_pull_placeholder", "github_pull_head_key", "permissions", "repos"] {
         let mut part = app();
-        part["capabilities"]["own.route"] = json!({"kind":"http_route", "upstream":"gh", "methods":["GET"], "path_template":"/repos/{owner}/{repo}/pulls/{number}"});
-        part["capabilities"]["own.route"][forbidden] = json!("secret");
-        assert_eq!(refusal(&part, &setting), "own: capability own.route: not_allowed", "{forbidden}");
+        part["capabilities"]["repo.route"] = json!({"kind":"http_route", "upstream":"gh", "methods":["GET"], "path_template":"/repos/{owner}/{repo}/pulls/{number}"});
+        part["capabilities"]["repo.route"][forbidden] = json!("secret");
+        assert_eq!(refusal(&part, &setting), "own: capability repo.route: not_allowed", "{forbidden}");
     }
 }
 
@@ -392,28 +392,28 @@ async fn grants_debug_logs_and_clear_keep_app_secrets_private() {
     let rig = Rig::with_installation(987654321).await;
     let key = second_key();
     rig.set_custom(0, 74129873, &key, "unique-app-upstream", 987654321, false);
-    let result = rig.send(0, "GET", "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack", b"").await;
+    let result = rig.send(0, "GET", "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack", b"").await;
     assert_eq!(result.status, 200);
     let token = rig.hub.issued()[0].token.clone();
     let page = rig.send(0, "GET", "/_grants", b"").await;
     assert_eq!(page.status, 200);
-    assert_eq!(page.json()["capabilities"]["own.fetch"]["kind"], "git_fetch");
-    assert_eq!(page.json()["capabilities"]["own.push"]["kind"], "git_push");
-    assert_eq!(page.json()["capabilities"]["own.fetch"]["remote"], "cap::github/<owner>/<repo>");
+    assert_eq!(page.json()["capabilities"]["repo.fetch"]["kind"], "git_fetch");
+    assert_eq!(page.json()["capabilities"]["repo.push"]["kind"], "git_push");
+    assert_eq!(page.json()["capabilities"]["repo.fetch"]["remote"], "cap::github/<owner>/<repo>");
     // The menu Git entry shows the same remote and no installation id either.
     assert_eq!(page.json()["capabilities"]["host.fetch"]["remote"], "cap::github/<owner>/<repo>");
     let set = rig.gw.table.held_by(UID_A).unwrap().own.unwrap();
-    let debug = format!("{set:?} {:?}", set.lookup("own.fetch"));
+    let debug = format!("{set:?} {:?}", set.lookup("repo.fetch"));
     let mut bad = app();
     let up = bad["upstreams"].as_object_mut().unwrap().remove("gh").unwrap();
     bad["upstreams"]["unique-app-upstream"] = up;
     bad["upstreams"]["unique-app-upstream"]["installations"]["example-org"] = json!(987654321);
     bad["keys"] = json!({"unique-app-upstream": key});
-    bad["capabilities"]["own.fetch"] = fetch();
-    bad["capabilities"]["own.fetch"]["upstream"] = json!("unique-app-upstream");
-    bad["capabilities"]["own.fetch"]["extra"] = json!("private-definition-unique");
+    bad["capabilities"]["repo.fetch"] = fetch();
+    bad["capabilities"]["repo.fetch"]["upstream"] = json!("unique-app-upstream");
+    bad["capabilities"]["repo.fetch"]["extra"] = json!("private-definition-unique");
     let err = own::judge(&bad, &Setting::default()).unwrap_err();
-    assert_eq!(err.to_string(), "own: capability own.fetch: not_allowed");
+    assert_eq!(err.to_string(), "own: capability repo.fetch: not_allowed");
     // Send a refused set through the real registration handler, which logs the refusal.
     let sock = rig.dir.path().join("registration");
     let listener = UnixListener::bind(&sock).unwrap();
@@ -426,7 +426,7 @@ async fn grants_debug_logs_and_clear_keep_app_secrets_private() {
         let mut line = serde_json::to_vec(&message).unwrap(); line.push(b'\n');
         write.write_all(&line).await.unwrap();
         let mut answer = String::new(); read.read_line(&mut answer).await.unwrap();
-        if message["op"] == "set" { assert_eq!(serde_json::from_str::<Value>(&answer).unwrap()["error"], "own: capability own.fetch: not_allowed"); }
+        if message["op"] == "set" { assert_eq!(serde_json::from_str::<Value>(&answer).unwrap()["error"], "own: capability repo.fetch: not_allowed"); }
     }
     let log = String::from_utf8_lossy(&LOG.lock().unwrap()).to_string();
     for secret in [&key, &token, "74129873", "987654321", "unique-app-upstream", "private-definition-unique", &rig.hub.authority()] {
@@ -439,7 +439,7 @@ async fn grants_debug_logs_and_clear_keep_app_secrets_private() {
     // so its eventual disconnect cannot race the newly registered slot.
     rig.gw.table.clear(1, 1).unwrap();
     rig.set_custom(0, 74129873, &key, "unique-app-upstream", 987654321, false);
-    assert_eq!(rig.send(0, "GET", "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack", b"").await.status, 200);
+    assert_eq!(rig.send(0, "GET", "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack", b"").await.status, 200);
     assert_eq!(rig.hub.issued().len(), 2);
     assert_ne!(rig.hub.issued()[1].token, token);
     drop(write);
@@ -452,7 +452,7 @@ async fn updating_an_existing_branch_requires_the_policy_to_allow_it() {
     let key = common::app_pem();
     rig.set(0, 201, &key);
     let first = rig.new_commit();
-    let path = "/call/own.push/example-org/one/git-receive-pack";
+    let path = "/call/repo.push/example-org/one/git-receive-pack";
     assert_eq!(rig.send(0, "POST", path, &push_body(ZERO, &first, "refs/heads/bot/update", &rig.pack(&first))).await.status, 200);
     let second = rig.new_commit();
     let body = push_body(&first, &second, "refs/heads/bot/update", &rig.pack(&second));
@@ -476,7 +476,7 @@ async fn replace_or_clear_cancels_a_call_waiting_for_a_token() {
         let gate = Arc::new(tokio::sync::Notify::new());
         rig.hub.knob(|k| k.mint_gate = Some(Arc::clone(&gate)));
         let front = rig.fronts[0].clone();
-        let path = "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack";
+        let path = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
         let waiting = tokio::spawn(async move { common::call(&front, &common::request("GET", path, &[], b"")).await });
         common::until("the old token request reaches the stand-in", || !rig.hub.mints().is_empty()).await;
         if clear {
@@ -521,7 +521,7 @@ async fn replace_or_clear_cancels_a_call_holding_a_cached_token() {
         let old_key = common::app_pem();
         let new_key = second_key();
         rig.set(0, 301, &old_key);
-        let advertisement = "/call/own.fetch/example-org/one/info/refs?service=git-upload-pack";
+        let advertisement = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
         assert_eq!(tokio::time::timeout(limit, rig.send(0, "GET", advertisement, b"")).await.unwrap().status, 200);
         let old = rig.hub.issued()[0].clone();
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -531,7 +531,7 @@ async fn replace_or_clear_cancels_a_call_holding_a_cached_token() {
         want.extend_from_slice(b"0000");
         want.extend(pkt(b"done\n"));
         let waiting = tokio::spawn(async move {
-            common::call(&front, &common::request("POST", "/call/own.fetch/example-org/one/git-upload-pack", &[("Content-Type", "application/x-git-upload-pack-request")], &want)).await
+            common::call(&front, &common::request("POST", "/call/repo.fetch/example-org/one/git-upload-pack", &[("Content-Type", "application/x-git-upload-pack-request")], &want)).await
         });
         tokio::time::timeout(limit, common::until("cached token reaches upload-pack", || rig.hub.calls().len() == 2)).await.unwrap();
         assert_eq!(rig.hub.calls()[1].header("authorization"), Some(old.basic().as_str()));

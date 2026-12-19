@@ -1,4 +1,4 @@
-//! `git-remote-cap`: pure-std Git remote helper for `cap::github/<owner>/<repo>` and `cap::own.<stem>/<owner>/<repo>`.
+//! `git-remote-cap`: pure-std Git remote helper for `cap::github/<owner>/<repo>` and `cap::<stem>/<owner>/<repo>`.
 //!
 //! Reads `HOSTSIDE_CAP_SOCK` (default `/run/hostside/cap.sock`), validates the remote URL,
 //! and speaks the Git remote-helper protocol (`capabilities`, `option`, `list`,
@@ -12,8 +12,10 @@
 //! * push: `GET /call/git.push/<owner>/<repo>/info/refs?service=git-receive-pack`
 //!   then `POST /call/git.push/<owner>/<repo>/git-receive-pack`.
 //!
-//! An `own.<stem>` remote uses `own.<stem>.fetch` and `own.<stem>.push`
-//! in the same routes, with no fallback to the menu names.
+//! A `<stem>` remote uses `<stem>.fetch` and `<stem>.push` in the same routes,
+//! whoever supplies them (proposal 0016, `R-89`), with no fallback to the
+//! `git.` names. `github` is not a stem: `cap::github/…` is the pair
+//! `git.fetch` and `git.push`, as it was before stems (`K-163`).
 //!
 //! A push's pack is thin (deltas against objects the server has) unless the server's
 //! receive-pack advertisement carries `no-thin`: gitprotocol-capabilities(5), section
@@ -155,26 +157,30 @@ impl Remote {
     fn push_base(&self) -> Result<String, String> { self.base("push") }
 }
 
-/// Validates `github/<owner>/<repo>` (with optional `cap::` prefix). At most
+/// Validates `github/<owner>/<repo>` or `<stem>/<owner>/<repo>` (with optional `cap::` prefix).
+/// A stem is a capability's name without its last part: `<stem>.push` is a name by the
+/// gateway's rule (`^[a-z0-9][a-z0-9._-]{0,63}$`); `<stem>.fetch`, a byte longer, is judged when
+/// it is used. At most
 /// one trailing `.git` is stripped from `<repo>`, so `repo` and `repo.git`
 /// name the same thing and the gateway is always sent the stripped form.
 fn parse_github_url(raw: &str) -> Result<Remote, String> {
-    const INVALID: &str = "invalid url: expected cap::github/<owner>/<repo> or cap::own.<stem>/<owner>/<repo>";
+    const INVALID: &str = "invalid url: expected cap::github/<owner>/<repo> or cap::<stem>/<owner>/<repo>";
     let stripped = raw.strip_prefix("cap::").unwrap_or(raw);
     let mut parts = stripped.split('/');
     let host = parts.next().unwrap_or("");
     let owner = parts.next().ok_or(INVALID)?;
     let repo = parts.next().ok_or(INVALID)?;
-    let own = host.strip_prefix("own.").is_some_and(|suffix| !suffix.is_empty())
+    let stem = host != "github"
+        && host.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && host.len() + ".push".len() <= 64
         && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    if parts.next().is_some() || (host != "github" && !own) {
+    if parts.next().is_some() || (host != "github" && !stem) {
         return Err(INVALID.into());
     }
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
     validate_segment(owner, "owner").map_err(|_| INVALID)?;
     validate_segment(repo, "repo").map_err(|_| INVALID)?;
-    Ok(Remote { stem: own.then(|| host.to_string()), owner: owner.to_string(), repo: repo.to_string() })
+    Ok(Remote { stem: stem.then(|| host.to_string()), owner: owner.to_string(), repo: repo.to_string() })
 }
 
 /// `[A-Za-z0-9._-]{1,128}`, and neither `.` nor `..`: what the gateway takes.
@@ -2177,6 +2183,9 @@ mod tests {
         assert_eq!(r.fetch_base().unwrap(), "/call/git.fetch/octo/repo");
         assert_eq!(r.push_base().unwrap(), "/call/git.push/octo/repo");
 
+        // Another first segment is a stem (proposal 0016, `R-89`), never `github`'s pair.
+        assert_eq!(parse_github_url("gitlab/octo/repo").unwrap().fetch_base().unwrap(), "/call/gitlab.fetch/octo/repo");
+
         let too_long = format!("github/octo/{}", "r".repeat(129));
         let owner_too_long = format!("github/{}/repo", "o".repeat(129));
         for bad in [
@@ -2186,7 +2195,6 @@ mod tests {
             "github/octo/",
             "github//repo",
             "github/octo/repo/extra",
-            "gitlab/octo/repo",
             "https://github.com/octo/repo",
             "github/../repo",
             "github/octo/..",
@@ -2213,23 +2221,33 @@ mod tests {
     }
 
     #[test]
-    fn own_remote_routes_and_invalid_forms() {
+    fn stem_remote_routes_and_invalid_forms() {
+        // Proposal 0016, `R-89`: any stem, whoever supplies the pair.
+        let r = parse_github_url("cap::repo/example-org/app.git").unwrap();
+        assert_eq!(r.stem.as_deref(), Some("repo"));
+        assert_eq!(r.fetch_base().unwrap(), "/call/repo.fetch/example-org/app");
+        assert_eq!(r.push_base().unwrap(), "/call/repo.push/example-org/app");
+        let dotted = parse_github_url("cap::team.forge/o/r").unwrap();
+        assert_eq!(dotted.fetch_base().unwrap(), "/call/team.forge.fetch/o/r");
+        // `own.` has no meaning of its own: `own.repo` is a stem like any other, for a pair a
+        // client named `own.repo.fetch` and `own.repo.push`.
         let r = parse_github_url("cap::own.repo/example-org/app.git").unwrap();
         assert_eq!(r.stem.as_deref(), Some("own.repo"));
         assert_eq!(r.fetch_base().unwrap(), "/call/own.repo.fetch/example-org/app");
-        assert_eq!(r.push_base().unwrap(), "/call/own.repo.push/example-org/app");
-        for url in ["cap::repo/o/r", "cap::own.X/o/r", "cap::own./o/r", "cap::own.x/o"] {
-            assert_eq!(parse_github_url(url).unwrap_err(), "invalid url: expected cap::github/<owner>/<repo> or cap::own.<stem>/<owner>/<repo>");
+        for url in ["cap::Repo/o/r", "cap::.repo/o/r", "cap::-repo/o/r", "cap::re po/o/r", "cap::repo/o", "cap::/o/r", "cap::repo/o/r/x"] {
+            assert_eq!(parse_github_url(url).unwrap_err(), "invalid url: expected cap::github/<owner>/<repo> or cap::<stem>/<owner>/<repo>", "{url}");
         }
-        let valid = format!("own.{}/o/r", "x".repeat(54));
+        let valid = format!("{}/o/r", "x".repeat(58));
         assert!(parse_github_url(&valid).is_ok());
-        let push_only = parse_github_url(&format!("own.{}/o/r", "x".repeat(55))).unwrap();
+        let push_only = parse_github_url(&format!("{}/o/r", "x".repeat(59))).unwrap();
         assert_eq!(push_only.push_base().unwrap().split('/').nth(2).unwrap().len(), 64);
         assert_eq!(push_only.fetch_base().unwrap_err(), "fetch capability name exceeds 64 bytes");
         assert_eq!(list_for_fetch(Path::new("/no-such-socket"), &push_only).unwrap_err(), "fetch capability name exceeds 64 bytes");
         assert_ne!(list_for_push(Path::new("/no-such-socket"), &push_only).err().unwrap(), "fetch capability name exceeds 64 bytes");
-        assert!(parse_github_url(&format!("own.{}/o/r", "x".repeat(56))).is_err());
+        assert!(parse_github_url(&format!("{}/o/r", "x".repeat(60))).is_err());
+        // `github` is not a stem (`K-163`): the pair `git.fetch` and `git.push`.
         let github = parse_github_url("cap::github/o/r").unwrap();
+        assert_eq!(github.stem, None);
         assert_eq!(github.fetch_base().unwrap(), "/call/git.fetch/o/r");
         assert_eq!(github.push_base().unwrap(), "/call/git.push/o/r");
     }

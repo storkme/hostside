@@ -550,8 +550,8 @@ async fn every_refusal_has_its_word_and_the_counters_keep_them() {
     assert_eq!(
         as_json,
         json!({
-            "tool.echo": {"granted": 2, "refused": {"bad_request": 3, "scope": 3, "too_large": 3}},
-            "tool.slow": {"granted": 0, "refused": {"not_granted": 1}},
+            "tool.echo": {"granted": 2, "refused": {"bad_request": 3, "scope": 3, "too_large": 3}, "supplier": "host"},
+            "tool.slow": {"granted": 0, "refused": {"not_granted": 1}, "supplier": "host"},
             "(others)": {"granted": 0, "refused": {"not_granted": 2, "bad_request": 11, "other": 3}},
         })
     );

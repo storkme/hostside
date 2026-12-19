@@ -269,10 +269,6 @@ fn only(body: &Map<String, Value>, fields: &[&str]) -> Result<(), BrokerError> {
     }
 }
 
-/// The prefix of every capability a client names as its own (`own::PREFIX` in the
-/// gateway, crates/cap-gateway/src/own.rs).
-pub const OWN_PREFIX: &str = "own.";
-
 /// The most upstreams, and the most capabilities, one part may name (`own::MOST` in the
 /// gateway).
 pub const OWN_MOST: usize = 8;
@@ -303,8 +299,8 @@ pub const OWN_TOO_BIG: &str = "own is over 48 KiB (49152 bytes) written compactl
 ///
 /// The shape: an object; nothing in it but `upstreams`, `capabilities` and `keys`, each an
 /// object (absent: empty); at most [`OWN_MOST`] upstreams and at most [`OWN_MOST`]
-/// capabilities; every capability named `own.<name>`, more than the prefix alone and the
-/// whole a grant's name; every `keys` name an `upstreams` name; at most [`OWN_MAX`] bytes
+/// capabilities; every capability named by a grant's rule for a name, with no prefix
+/// (proposal 0016, `R-86`); every `keys` name an `upstreams` name; at most [`OWN_MAX`] bytes
 /// written compactly.
 /// Nothing of it is quoted: no sentence repeats a key, a name or a byte of it.
 pub fn take_own(a: &ClientCfg, m: &mut Map<String, Value>) -> Result<Option<crate::runner::OwnBody>, BrokerError> {
@@ -350,7 +346,7 @@ fn check_own(v: &Value) -> Result<(), BrokerError> {
     }
     if capabilities.keys().any(|n| !own_name_ok(n)) {
         return Err(BrokerError::bad(
-            "each capability in own must be named own.<name>: more than own. alone, and the whole a grant's name (^[a-z0-9][a-z0-9._-]{0,63}$)",
+            "each capability in own must be named as a grant is (^[a-z0-9][a-z0-9._-]{0,63}$)",
         ));
     }
     if keys.keys().any(|k| !upstreams.contains_key(k)) {
@@ -362,11 +358,11 @@ fn check_own(v: &Value) -> Result<(), BrokerError> {
     Ok(())
 }
 
-/// A capability of a client's own, as the gateway names one: `own.` and more than the
-/// prefix alone, the whole a grant's name ([`crate::config::valid_cap_name`], the broker's
-/// copy of the menu's rule for a capability).
+/// A capability of a client's own, as the gateway names one: a grant's name
+/// ([`crate::config::valid_cap_name`], the broker's copy of the menu's rule for a capability),
+/// with no prefix (proposal 0016, `R-86`): `own.x` is a name like any other.
 pub fn own_name_ok(name: &str) -> bool {
-    name.strip_prefix(OWN_PREFIX).is_some_and(|rest| !rest.is_empty()) && crate::config::valid_cap_name(name)
+    crate::config::valid_cap_name(name)
 }
 
 /// A name as the gateway's menu takes an upstream's or a key's (`valid_plain_name`,
@@ -557,11 +553,14 @@ pub fn judge_network(a: &ClientCfg, m: &Map<String, Value>, prefix: &str) -> Res
     Ok(Some((sorted, names, union)))
 }
 
+/// A create's plan. `own` is the names of the create's own part (proposal 0013), for the rules
+/// that read a name as the client's capability where the part has it (proposal 0016, `R-88`).
 pub fn plan_create(
     cfg: &Config,
     client: &str,
     secrets: &Secrets,
     m: &Map<String, Value>,
+    own: &[String],
 ) -> Result<CreatePlan, BrokerError> {
     let a = &cfg.clients[client];
     only(m, CREATE_FIELDS)?;
@@ -628,12 +627,17 @@ pub fn plan_create(
         },
         Some(_) => return Err(source_shape()),
     };
-    let (grants, grant_set) = match parse_grant_selection(a, m)? {
+    let (grants, grant_set) = match parse_grant_selection(a, m, own)? {
         Some((g, gs)) => (g, gs),
-        None => (a.default_grants(), a.default_grant_set.clone()),
+        None => {
+            // The default grant set is a grant set (`R-88`): it never selects a client's capability.
+            let default = a.default_grants();
+            own_in_grant_set(&default, own)?;
+            (default, a.default_grant_set.clone())
+        }
     };
-    let scopes = crate::narrow::effective(a, &[], &grants, crate::narrow::parse(m)?, &Default::default())?;
-    let limits = crate::sandbox_limits::effective(a, &[], &grants, crate::sandbox_limits::parse(m)?, &Default::default())?;
+    let scopes = crate::narrow::effective(a, &[], &grants, crate::narrow::parse(m, own)?, &Default::default())?;
+    let limits = crate::sandbox_limits::effective(a, &[], &grants, crate::sandbox_limits::parse(m, own)?, &Default::default())?;
     Ok(CreatePlan {
         profiles,
         names,
@@ -789,7 +793,7 @@ pub fn plan_defaults_judged(
     if defaults.contains_key("snapshot_expiry_ms") && persistent != Some(true) {
         return Err(BrokerError::refused("sandbox.snapshot_expiry_ms needs sandbox.persistent: true"));
     }
-    let (grants, grant_set) = match parse_grant_selection(a, defaults)? {
+    let (grants, grant_set) = match parse_grant_selection(a, defaults, &[])? {
         Some(sel) => sel,
         None => (a.default_grants(), a.default_grant_set.clone()),
     };
@@ -1105,30 +1109,55 @@ pub fn own_after_revoke(msg: impl Into<String>) -> BrokerError {
     widen_err(msg)
 }
 
-/// The refusal of a grant named `own.…` (proposal 0013, stage 2): one fixed sentence, naming
-/// the rule alone, wherever a request or the config names a grant ([`own_grant`]).
-pub const OWN_GRANT: &str =
-    "a grant may not be named own.<name>: that prefix is a client's own capabilities, sent as own with a sandbox and never granted";
+/// The refusal of a `narrow` or a `limits` that names a capability the sandbox's own part has
+/// (proposal 0016, `R-88`): one fixed sentence, `broker_refused` (403). In that sandbox the name
+/// is the client's capability, which has no scope and no limits of the menu's to narrow; what
+/// tells it is the supplier, never the name's spelling ([`own_narrowed`]).
+pub const OWN_NARROWED: &str =
+    "narrow and limits are of grants from the host's menu; a capability the sandbox's own part has is the client's, and takes neither";
 
-/// A grant name starting [`OWN_PREFIX`] in a request: [`OWN_GRANT`], `broker_refused` (403), a
-/// forbidden value, whatever else the name is and before it is looked up in the client's grants
-/// (which cannot hold it: the config refuses it, [`crate::config::Config::problems`]).
-pub fn own_grant() -> BrokerError {
-    BrokerError::refused(OWN_GRANT)
+/// [`OWN_NARROWED`] where `keys` (a `narrow`'s or a `limits`' keys) has a name of `own`, the names
+/// of the sandbox's own part.
+pub fn own_narrowed<'a>(mut keys: impl Iterator<Item = &'a String>, own: &[String]) -> Result<(), BrokerError> {
+    if keys.any(|k| own.contains(k)) {
+        return Err(BrokerError::refused(OWN_NARROWED));
+    }
+    Ok(())
 }
 
-/// Whether a grant name is one a grant may not have: it starts with [`OWN_PREFIX`].
-pub fn is_own_grant(name: &str) -> bool {
-    name.starts_with(OWN_PREFIX)
+/// The refusal of a grant set, named or the client's default, that has a name the sandbox's own
+/// part has (proposal 0016, `R-88`; the sentence of `R-90`): a grant set selects capabilities
+/// of the host's menu only, so a list that would select a client's must be written out.
+/// One fixed sentence, `broker_refused` (403). A resume that sends an own part and no `grants`
+/// selects its stored grants, which are a list of the menu's too: the same refusal where one of
+/// them is a name the part has.
+pub const OWN_IN_GRANT_SET: &str =
+    "a grant set, or a resume's stored grants, selects capabilities of the host's menu only, and this sandbox's own part has a capability of a name it has: write grants out";
+
+/// [`OWN_IN_GRANT_SET`] where `selected` (a grant set's names) has a name of `own`.
+pub fn own_in_grant_set(selected: &[String], own: &[String]) -> Result<(), BrokerError> {
+    if selected.iter().any(|n| own.contains(n)) {
+        return Err(BrokerError::refused(OWN_IN_GRANT_SET));
+    }
+    Ok(())
 }
 
 pub type GrantSelection = (Vec<String>, Option<String>);
 
 /// Parses `"grants"` or `"grant_set"` from a request body (`R-10`, `H-12`).
 /// Returns `Ok(None)` if neither field is present.
+///
+/// `own` is the names of the sandbox's own part (proposal 0013), for the request's session: in
+/// that sandbox each is the client's capability (proposal 0016, `R-88`). A `grants` list may name
+/// one, and it is taken as the client's: it is never looked up in the client's grants, and is
+/// not in the list this returns, which is the menu's grants alone (every capability of the part
+/// is granted with the sandbox, as before stage 2). A name of neither is refused as an unknown
+/// grant is, whatever its spelling (`R-102`). A `grant_set` that has a name of `own` is refused,
+/// [`OWN_IN_GRANT_SET`].
 pub fn parse_grant_selection(
     a: &ClientCfg,
     m: &Map<String, Value>,
+    own: &[String],
 ) -> Result<Option<GrantSelection>, BrokerError> {
     match (m.get("grants"), m.get("grant_set")) {
         (None, None) => Ok(None),
@@ -1144,8 +1173,8 @@ pub fn parse_grant_selection(
                 let s = item.as_str().ok_or_else(|| {
                     BrokerError::bad("grants must be an array of capability names (strings)")
                 })?;
-                if is_own_grant(s) {
-                    return Err(own_grant());
+                if own.iter().any(|o| o == s) {
+                    continue;
                 }
                 if !a.grants.contains_key(s) {
                     return Err(widen_err(format!(
@@ -1166,6 +1195,7 @@ pub fn parse_grant_selection(
                 )));
             };
             let sorted: Vec<String> = list.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            own_in_grant_set(&sorted, own)?;
             Ok(Some((sorted, Some(name.to_string()))))
         }
     }
@@ -1659,7 +1689,7 @@ mod tests {
         Secrets::new(&[]).unwrap()
     }
     fn plan(client: &str, body: Value) -> Result<CreatePlan, BrokerError> {
-        plan_create(&cfg(), client, &secrets(), body.as_object().unwrap())
+        plan_create(&cfg(), client, &secrets(), body.as_object().unwrap(), &[])
     }
     fn refused(client: &str, body: Value) -> &'static str {
         plan(client, body).unwrap_err().code
@@ -1748,7 +1778,7 @@ mod tests {
             "timeout_max_ms = 600000\n        timeout_default_ms = 480000",
         ))
         .unwrap();
-        let omitted = plan_create(&c, "assistant", &secrets(), json!({}).as_object().unwrap()).unwrap();
+        let omitted = plan_create(&c, "assistant", &secrets(), json!({}).as_object().unwrap(), &[]).unwrap();
         assert_eq!(omitted.timeout_ms, 480_000, "uses client timeout_default_ms when omitted");
 
         let explicit = plan_create(
@@ -1756,6 +1786,7 @@ mod tests {
             "assistant",
             &secrets(),
             json!({"timeout_ms": 120_000}).as_object().unwrap(),
+            &[],
         )
         .unwrap();
         assert_eq!(explicit.timeout_ms, 120_000, "explicit timeout_ms overrides default");
@@ -1765,6 +1796,7 @@ mod tests {
             "assistant",
             &secrets(),
             json!({"timeout_ms": 9_999_999}).as_object().unwrap(),
+            &[],
         )
         .unwrap();
         assert_eq!(clamped.timeout_ms, 600_000, "explicit timeout_ms still clamps to timeout_max_ms");
@@ -1821,9 +1853,9 @@ mod tests {
         // The default max is 0: no expiry at all. An omitted
         // `snapshot_expiry_ms` stores none; an explicit one is kept as asked.
         let cfg = Config::parse(&CFG.replace("snapshot_expiration_max_ms = 604800000\n", "")).unwrap();
-        let p = plan_create(&cfg, "assistant", &secrets(), json!({"persistent": true}).as_object().unwrap()).unwrap();
+        let p = plan_create(&cfg, "assistant", &secrets(), json!({"persistent": true}).as_object().unwrap(), &[]).unwrap();
         assert_eq!(p.snapshot_expiry_ms, 0, "no expiry by default");
-        let p = plan_create(&cfg, "assistant", &secrets(), json!({"persistent": true, "snapshot_expiry_ms": 99 * 86_400_000u64}).as_object().unwrap()).unwrap();
+        let p = plan_create(&cfg, "assistant", &secrets(), json!({"persistent": true, "snapshot_expiry_ms": 99 * 86_400_000u64}).as_object().unwrap(), &[]).unwrap();
         assert_eq!(p.snapshot_expiry_ms, 99 * 86_400_000, "an explicit one is not clamped to 0");
         let git = json!({"profile": "open", "source": {"git": {"url": "https://github.com/o/r", "depth": 3, "revision": "main"}}});
         let p = plan("assistant", git).unwrap();
@@ -2117,12 +2149,12 @@ mod tests {
         }
         for client in ["assistant", "bot"] {
             let body = json!({"env": {"ANTHROPIC_API_KEY": key}});
-            let e = plan_create(&c, client, &s, body.as_object().unwrap()).unwrap_err();
+            let e = plan_create(&c, client, &s, body.as_object().unwrap(), &[]).unwrap_err();
             assert_eq!(e.code, "broker_secret", "{client}");
         }
         // The persistent-sandbox refusal of a create's env is untouched.
         let body = json!({"persistent": true, "env": {"ANTHROPIC_API_KEY": "plain"}});
-        assert_eq!(plan_create(&c, "assistant", &s, body.as_object().unwrap()).unwrap_err().code, "broker_refused");
+        assert_eq!(plan_create(&c, "assistant", &s, body.as_object().unwrap(), &[]).unwrap_err().code, "broker_refused");
         // An upload is checked whoever the client is.
         assert_eq!(s.check_targz(&gz(key.as_bytes()), 1 << 20).unwrap_err().code, "broker_secret");
         // No message holds a value.
@@ -2476,39 +2508,56 @@ mod tests {
         let bot = &c.clients["bot"];
 
         // parse_grant_selection: none, grants array, grant_set, rejections.
-        assert_eq!(parse_grant_selection(assistant, json!({}).as_object().unwrap()).unwrap(), None);
+        assert_eq!(parse_grant_selection(assistant, json!({}).as_object().unwrap(), &[]).unwrap(), None);
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grants": ["gh.write", "gh.read", "gh.write"]}).as_object().unwrap()).unwrap(),
+            parse_grant_selection(assistant, json!({"grants": ["gh.write", "gh.read", "gh.write"]}).as_object().unwrap(), &[]).unwrap(),
             Some((vec!["gh.read".into(), "gh.write".into()], None))
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grant_set": "read"}).as_object().unwrap()).unwrap(),
+            parse_grant_selection(assistant, json!({"grant_set": "read"}).as_object().unwrap(), &[]).unwrap(),
             Some((vec!["gh.read".into()], Some("read".into())))
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grants": [], "grant_set": "read"}).as_object().unwrap()).unwrap_err().code,
+            parse_grant_selection(assistant, json!({"grants": [], "grant_set": "read"}).as_object().unwrap(), &[]).unwrap_err().code,
             "broker_bad_request"
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grants": [{"scope": {}}]}).as_object().unwrap()).unwrap_err().code,
+            parse_grant_selection(assistant, json!({"grants": [{"scope": {}}]}).as_object().unwrap(), &[]).unwrap_err().code,
             "broker_bad_request"
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grants": "gh.read"}).as_object().unwrap()).unwrap_err().code,
+            parse_grant_selection(assistant, json!({"grants": "gh.read"}).as_object().unwrap(), &[]).unwrap_err().code,
             "broker_bad_request"
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grant_set": 123}).as_object().unwrap()).unwrap_err().code,
+            parse_grant_selection(assistant, json!({"grant_set": 123}).as_object().unwrap(), &[]).unwrap_err().code,
             "broker_bad_request"
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grants": ["unknown.cap"]}).as_object().unwrap()).unwrap_err().code,
+            parse_grant_selection(assistant, json!({"grants": ["unknown.cap"]}).as_object().unwrap(), &[]).unwrap_err().code,
             "broker_widen"
         );
         assert_eq!(
-            parse_grant_selection(assistant, json!({"grant_set": "unknown_set"}).as_object().unwrap()).unwrap_err().code,
+            parse_grant_selection(assistant, json!({"grant_set": "unknown_set"}).as_object().unwrap(), &[]).unwrap_err().code,
             "broker_widen"
         );
+
+        // A name of the sandbox's own part is the client's (proposal 0016, `R-88`, `R-102`): taken
+        // in `grants` and left out of the menu's list, whether or not the menu has it too; a name
+        // of neither is unknown, whatever its spelling; a grant set that has one is refused.
+        let own = ["gh.read".to_string(), "tracker.read".to_string()];
+        assert_eq!(
+            parse_grant_selection(assistant, json!({"grants": ["gh.write", "gh.read", "tracker.read"]}).as_object().unwrap(), &own).unwrap(),
+            Some((vec!["gh.write".into()], None))
+        );
+        assert_eq!(parse_grant_selection(assistant, json!({"grants": ["tracker.read"]}).as_object().unwrap(), &own).unwrap(), Some((vec![], None)));
+        for name in ["tracker.write", "own.tracker.read"] {
+            let e = parse_grant_selection(assistant, json!({"grants": [name]}).as_object().unwrap(), &own).unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), ("broker_widen", format!("capability grant {name:?} is not configured for this client").as_str()));
+        }
+        let e = parse_grant_selection(assistant, json!({"grant_set": "read"}).as_object().unwrap(), &own).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("broker_refused", OWN_IN_GRANT_SET));
+        assert!(parse_grant_selection(assistant, json!({"grant_set": "read"}).as_object().unwrap(), &["tracker.read".to_string()]).is_ok());
 
         // TightenOnly: subset allowed, widening refused, removed config grant drops out of cur.
         assert_eq!(
@@ -2801,7 +2850,7 @@ mod tests {
     "#;
 
     fn tplan(client: &str, body: Value) -> Result<CreatePlan, BrokerError> {
-        plan_create(&Config::parse(TRUSTED).unwrap(), client, &secrets(), body.as_object().unwrap())
+        plan_create(&Config::parse(TRUSTED).unwrap(), client, &secrets(), body.as_object().unwrap(), &[])
     }
 
     #[test]
@@ -2942,10 +2991,13 @@ mod tests {
         let nine = |from: usize| (from..from + 9).map(|i| (format!("own.c{i}"), json!({"upstream": "search"}))).collect::<serde_json::Map<String, Value>>();
         say("maker", json!({"capabilities": nine(0)}), "broker_bad_request", "own may name at most 8 upstreams and at most 8 capabilities");
         say("maker", json!({"upstreams": {"a": {}, "b": {}, "c": {}, "d": {}, "e": {}, "f": {}, "g": {}, "h": {}, "i": {}}}), "broker_bad_request", "own may name at most 8 upstreams and at most 8 capabilities");
-        // (The gateway's rule is over the whole name: `own.-a` and `own..a` are names it takes, so
-        // the broker takes them too; only the prefix and the rule are judged here.)
-        for name in ["search", "own", "Search", "own.Search", "own.a b", "own.a/b", "own.é", &format!("own.{}", "a".repeat(61))] {
-            say("maker", json!({"capabilities": {name: {}}}), "broker_bad_request", "each capability in own must be named own.<name>: more than own. alone, and the whole a grant's name (^[a-z0-9][a-z0-9._-]{0,63}$)");
+        // (The gateway's rule is over the whole name, with no prefix (proposal 0016, `R-86`):
+        // `search`, `own.x` and `own..a` are names it takes, so the broker takes them too.)
+        for name in ["", "Search", "own.Search", "own.a b", "own.a/b", "own.é", "-a", &"a".repeat(65)] {
+            say("maker", json!({"capabilities": {name: {}}}), "broker_bad_request", "each capability in own must be named as a grant is (^[a-z0-9][a-z0-9._-]{0,63}$)");
+        }
+        for name in ["search", "own", "own.x", "own..a", "git.fetch", &"a".repeat(64)] {
+            assert!(take("maker", json!({"capabilities": {name: {}}})).is_ok(), "{name}");
         }
         say("maker", json!({"keys": {"nowhere": "v1"}}), "broker_bad_request", "each name in own's keys must name an upstream of own's upstreams");
         // 48 KiB as the broker writes it, compact: one byte more is refused, and the sentence says
@@ -2998,8 +3050,44 @@ mod tests {
         assert_eq!(own_names(&v), ["own.a", "own.m", "own.z"]);
         assert_eq!(own_names(&json!({})), Vec::<String>::new());
         assert_eq!(own_names(&json!({"capabilities": []})), Vec::<String>::new());
-        for (name, ok) in [("own.search", true), ("own.a-b_2", true), ("own.a.b", true), (&format!("own.{}", "a".repeat(60)), true), ("search", false), ("own", false), ("own.", false), ("Own.search", false), ("own.Search", false), ("own.a b", false), (&format!("own.{}", "a".repeat(61)), false)] {
+        for (name, ok) in [("own.search", true), ("own.a-b_2", true), ("own.a.b", true), (&format!("own.{}", "a".repeat(60)), true), ("search", true), ("own", true), ("own.", true), ("git.fetch", true), ("Own.search", false), ("own.Search", false), ("own.a b", false), (&format!("own.{}", "a".repeat(61)), false), ("", false)] {
             assert_eq!(own_name_ok(name), ok, "{name:?}");
+        }
+    }
+
+    /// A create's names where its own part has them (proposal 0016, `R-88`): the default grant
+    /// set never selects one, and a `narrow` or a `limits` that names one is refused in one fixed
+    /// sentence, by the part and never by the name's spelling.
+    #[test]
+    fn a_create_reads_a_name_its_own_part_has_as_the_clients() {
+        let text = format!(
+            "{CFG}\n\
+            [clients.assistant.grants.\"gh.read\"]\n\
+            [clients.assistant.grants.\"gh.write\"]\n\
+            [clients.assistant.grant_sets]\n\
+            read = [\"gh.read\"]\n"
+        );
+        let mut c = Config::parse(&text).unwrap();
+        let plan = |c: &Config, body: Value, own: &[&str]| {
+            let own: Vec<String> = own.iter().map(|s| s.to_string()).collect();
+            plan_create(c, "assistant", &secrets(), body.as_object().unwrap(), &own)
+        };
+        // With no default set, a create with no list grants no menu capability, whatever its part has.
+        assert_eq!(plan(&c, json!({}), &["gh.read"]).unwrap().grants, Vec::<String>::new());
+        // The default set selects the menu's alone: one that has a name of the part is refused.
+        c.clients.get_mut("assistant").unwrap().default_grant_set = Some("read".into());
+        assert_eq!(plan(&c, json!({}), &["tracker.read"]).unwrap().grants, ["gh.read"]);
+        let e = plan(&c, json!({}), &["gh.read"]).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("broker_refused", OWN_IN_GRANT_SET));
+        // Written out, the name is the client's, and the menu's of that name is not granted.
+        assert_eq!(plan(&c, json!({"grants": ["gh.read", "gh.write"]}), &["gh.read"]).unwrap().grants, ["gh.write"]);
+        // A narrow or a limits of a name the part has: refused, as the client's; of a menu grant: as before.
+        for field in ["narrow", "limits"] {
+            let value = if field == "narrow" { json!({"gh.read": {}}) } else { json!({"gh.read": {"per_minute": 1}}) };
+            let e = plan(&c, json!({"grants": ["gh.read"], field: value.clone()}), &["gh.read"]).unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), ("broker_refused", OWN_NARROWED), "{field}");
+            let e = plan(&c, json!({"grants": ["gh.write"], field: {"own.x": {}}}), &[]).unwrap_err();
+            assert_ne!(e.message, OWN_NARROWED, "{field}: a name's spelling decides nothing");
         }
     }
 
@@ -3071,7 +3159,6 @@ mod tests {
         let mut theirs = gateway.clone();
         theirs.sort_unstable();
         assert_eq!(mine, theirs, "error::own_word::ALL is a copy of the gateway's own::WORDS");
-        assert!(own.contains(&format!("pub const PREFIX: &str = {:?};", OWN_PREFIX)), "the prefix is the gateway's");
         assert!(own.contains(&format!("pub const MOST: usize = {OWN_MOST};")), "the most is the gateway's");
         for shape in ["own: part: {word}", "own: {kind} {name}: {word}", "own: {kind} (name): {word}"] {
             assert!(own.contains(&format!("\"{shape}\"")), "the gateway words a refusal as `{shape}` no more");

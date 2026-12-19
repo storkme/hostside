@@ -81,7 +81,6 @@ impl fmt::Display for Error {
                         "socket" => "the operator has not set [own] sockets, or this client has no directory there",
                         "too_many" => "at most 8 upstreams and 8 capabilities are allowed",
                         "kind" => "upstreams must be http, github_app or unix and capabilities http_route, http_api, git_fetch, git_push or backend",
-                        "prefix" => "capability names must start with own. and have a suffix",
                         "key" => "HTTP keys must be header values of 1 to 4096 bytes; GitHub App keys must be RSA PEMs of 1 to 8192 bytes",
                         "no_key" => "an authenticated upstream needs a key",
                         "upstream" => "the capability must name an upstream in this file",

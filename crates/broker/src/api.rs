@@ -539,8 +539,11 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     });
     // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
     o = profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()));
-    if show_grants {
-        o["grants"] = json!(r.grant_names());
+    // Shown to a client with grants on its menu, and to any whose sandbox is granted a name,
+    // its own capabilities among them.
+    let granted = granted_names(r, status == "running");
+    if show_grants || !granted.is_empty() {
+        o["grants"] = json!(granted);
     }
     if r.held {
         o["held"] = json!(true);
@@ -572,6 +575,21 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         }
     }
     o
+}
+
+/// What a sandbox is granted, by name, sorted (proposal 0016, `R-104`): its grants of the host's
+/// menu, and, while it runs, the client's own capabilities its session holds, every one of which
+/// is granted with the sandbox. A name's supplier follows from whether the object's `own` has it.
+pub(crate) fn granted_names(r: &Row, running: bool) -> Vec<String> {
+    let own = if running { r.own_names() } else { Vec::new() };
+    with_own(&r.grant_names(), &own)
+}
+
+/// Names granted, sorted: grants of the host's menu and the client's own capabilities, every
+/// one of which is granted with its sandbox in this stage. Every list of granted names, on a
+/// sandbox object and on an audit row, is this; the `own` beside it says which are the client's.
+pub(crate) fn with_own(menu: &[String], own: &[String]) -> Vec<String> {
+    menu.iter().chain(own).cloned().collect::<std::collections::BTreeSet<String>>().into_iter().collect()
 }
 
 /// A running guest's `pong`, in 2 s or not at all.
@@ -949,7 +967,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         }
     }
     let disk_stated = m.contains_key("disk_mb") || m.contains_key("disk_mib");
-    let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m)?;
+    // In this sandbox a name its own part has is the client's capability (proposal 0016, `R-88`).
+    let own_names = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
+    let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m, &own_names)?;
     // A trusted client with no `widen`: a change `tighten-only` would have refused.
     let mut widened = false;
     if let Some((env, _)) = &from_env {
@@ -1334,8 +1354,13 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         if let Some((env, build)) = &origin {
             o.insert("environment".into(), json!({"name": env, "build": build}));
         }
-        if a.has_caps() || !plan.grants.is_empty() {
-            o.insert("grants".into(), json!(plan.grants));
+        // The client's own capabilities the sandbox was made with: their names, sorted, and
+        // nothing else of the part (H-56). At most eight, of at most 68 bytes each, by the
+        // field's own check: no cap of its own.
+        let own = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
+        let granted = with_own(&plan.grants, &own);
+        if a.has_caps() || !granted.is_empty() {
+            o.insert("grants".into(), json!(granted));
         }
         if !plan.scopes.is_empty() {
             o.insert("scopes".into(), Value::Object(plan.scopes.clone()));
@@ -1343,10 +1368,6 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         if !plan.limits.is_empty() {
             o.insert("limits".into(), Value::Object(plan.limits.clone()));
         }
-        // The client's own capabilities the sandbox was made with: their names, sorted, and
-        // nothing else of the part (H-56). At most eight, of at most 68 bytes each, by the
-        // field's own check: no cap of its own.
-        let own = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
         if !own.is_empty() {
             o.insert("own".into(), json!(own));
         }
@@ -1773,18 +1794,27 @@ async fn sandbox_op(
                     "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\" and \"limits\"",
                 ));
             }
-            let Some((req, req_set)) = rules::parse_grant_selection(a, &m)? else {
+            // In this sandbox a name its session's own part has is the client's capability
+            // (proposal 0016, `R-88`): taken as the client's, never the menu's. Judged on the row
+            // as it is now, and again once its turn is held, on the row as it then stands.
+            if rules::parse_grant_selection(a, &m, &row.own_names())?.is_none() {
+                return Err(BrokerError::bad(
+                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}",
+                ));
+            }
+            let (_held, row) = locked(ctx, &row).await?;
+            session(&row)?;
+            let own = row.own_names();
+            let Some((req, req_set)) = rules::parse_grant_selection(a, &m, &own)? else {
                 return Err(BrokerError::bad(
                     "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}",
                 ));
             };
-            let (_held, row) = locked(ctx, &row).await?;
-            session(&row)?;
             let cur = row.grant_names();
             let cur_scopes = row.grant_scopes()?;
-            let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m)?, &cur_scopes)?;
+            let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m, &own)?, &cur_scopes)?;
             let cur_limits = row.grant_limits()?;
-            let limits = sandbox_limits::effective(a, &cur, &req, sandbox_limits::parse(&m)?, &cur_limits)?;
+            let limits = sandbox_limits::effective(a, &cur, &req, sandbox_limits::parse(&m, &own)?, &cur_limits)?;
             let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
             let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
             if !row.cap_enabled && !next.is_empty() {
@@ -1840,7 +1870,12 @@ async fn sandbox_op(
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
                 app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), "added egress grant");
             }
-            let mut details = json!({"from": cur, "to": next});
+            let mut details = json!({"from": with_own(&cur, &own), "to": with_own(&next, &own)});
+            // The names the session holds from its client at this change (proposal 0016,
+            // `R-104`): a name's supplier follows from whether `own` has it.
+            if !own.is_empty() {
+                details["own"] = json!(own);
+            }
             if scopes != cur_scopes {
                 details["scopes"] = Value::Object(scopes.clone());
             }
@@ -3053,7 +3088,15 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let disk = rules::either(&m, "disk_mb", "disk_mib")?;
     let cur_grants = row.grant_names();
     let mut widened = false;
-    let named_grants = rules::parse_grant_selection(a, &m)?;
+    // The names of the session's own part: the part this resume boots with, or, for a resume of
+    // a running sandbox (which boots nothing), the part its session has. In this sandbox each is
+    // the client's capability (proposal 0016, `R-88`).
+    let session_own = match own_part {
+        Some(part) => rules::own_names(part.get()),
+        None if row.status == "running" => row.own_names(),
+        None => Vec::new(),
+    };
+    let named_grants = rules::parse_grant_selection(a, &m, &session_own)?;
     let grants_named = named_grants.is_some();
     let active_grants = match named_grants {
         Some((req_grants, _)) => {
@@ -3061,20 +3104,22 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             widened |= w;
             names
         }
-        None => cur_grants
-            .iter()
-            .filter(|g| a.grants.contains_key(*g))
-            .cloned()
-            .collect(),
+        None => {
+            let stored: Vec<String> = cur_grants.iter().filter(|g| a.grants.contains_key(*g)).cloned().collect();
+            // The stored grants are a list of the menu's: one the part has a name of is refused,
+            // as a grant set's would be; a resume that means the client's writes grants out.
+            rules::own_in_grant_set(&stored, &session_own)?;
+            stored
+        }
     };
     // The stored scopes stay unless a narrow takes keys of them further in; it may not
     // take a key past what is stored.
     let cur_scopes = row.grant_scopes()?;
-    let scopes = narrow::effective(a, &cur_grants, &active_grants, narrow::parse(&m)?, &cur_scopes)?;
+    let scopes = narrow::effective(a, &cur_grants, &active_grants, narrow::parse(&m, &session_own)?, &cur_scopes)?;
     // The sandbox's own limits: kept unless the request gives them, and judged again against the
     // client's grant now. Raising or removing one is not a widen (SPEC.md, *Limits for one sandbox*).
     let cur_limits = row.grant_limits()?;
-    let limits = sandbox_limits::effective(a, &cur_grants, &active_grants, sandbox_limits::parse(&m)?, &cur_limits)?;
+    let limits = sandbox_limits::effective(a, &cur_grants, &active_grants, sandbox_limits::parse(&m, &session_own)?, &cur_limits)?;
     if narrow::widens(a, &cur_grants, &cur_scopes, &active_grants, &scopes) {
         // A trusted client with no `widen` may; a revoked sandbox never.
         if row.revoked || a.widen_rule().is_some() {
@@ -3314,8 +3359,12 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     }
     info!(sandbox = %row.name, profile = %profiles::network_text(&list, &own), "resumed");
     let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to.or(*grew_disk)}), &list, &own);
-    if cap_enabled || !active_grants.is_empty() || grants_named {
-        details["grants"] = json!(active_grants);
+    // What the sandbox holds from its client after this resume: the part it booted with, or,
+    // for a running sandbox, its session's (proposal 0016, `R-104`).
+    let held = if already_running { session_own.clone() } else { own_caps.clone() };
+    let granted = with_own(&active_grants, &held);
+    if cap_enabled || !granted.is_empty() || grants_named {
+        details["grants"] = json!(granted);
     }
     if scopes != cur_scopes {
         details["scopes"] = Value::Object(scopes.clone());
@@ -3326,9 +3375,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     if widened {
         details["widened"] = json!(true);
     }
-    // The client's own capabilities this resume gave the sandbox: their names on the audit row.
-    if !own_caps.is_empty() {
-        details["own"] = json!(own_caps);
+    // The client's own capabilities the sandbox holds after this resume: their names on the row.
+    if !held.is_empty() {
+        details["own"] = json!(held);
     }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await

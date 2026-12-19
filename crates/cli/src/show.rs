@@ -53,12 +53,23 @@ pub fn network(v: &Value) -> String {
         };
         // What the name check's `log` mode would have refused: a column only when something has one.
         let warned = m.values().any(|c| c.get("warned").and_then(Value::as_object).is_some_and(|w| !w.is_empty()));
-        let mut rows = vec![vec![head.to_string(), "GRANTED".into(), "REFUSED".into()]];
+        // Who supplied a capability, `host` or `client` (proposal 0016, `R-87`): a column when
+        // the broker says it; none for `(others)`, nor from a broker from before it was said.
+        let supplied = m.values().any(|c| c.get("supplier").and_then(Value::as_str).is_some());
+        let mut rows = vec![vec![head.to_string()]];
+        if supplied {
+            rows[0].push("SUPPLIER".into());
+        }
+        rows[0].extend(["GRANTED".into(), "REFUSED".into()]);
         if warned {
             rows[0].push("WARNED".into());
         }
         for (name, c) in m {
-            let mut row = vec![name.clone(), u(c, "granted").unwrap_or(0).to_string(), words(c, "refused")];
+            let mut row = vec![name.clone()];
+            if supplied {
+                row.push(dash(c.get("supplier").and_then(Value::as_str).map(String::from)));
+            }
+            row.extend([u(c, "granted").unwrap_or(0).to_string(), words(c, "refused")]);
             if warned {
                 row.push(words(c, "warned"));
             }
@@ -115,6 +126,18 @@ fn network_text(v: &Value) -> String {
 
 fn mib(n: Option<u64>) -> Option<String> {
     n.map(|n| fmt_bytes(n * MIB))
+}
+
+/// A sandbox's granted names, each with who supplied it (proposal 0016, `R-87`): `client` when
+/// its `own` has the name, else `host`.
+fn granted(b: &Value) -> Option<String> {
+    let a = b.get("grants")?.as_array()?;
+    if a.is_empty() {
+        return Some("(none)".into());
+    }
+    let own: Vec<&str> = b.get("own").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let each = |n: &str| format!("{n} ({})", if own.contains(&n) { "client" } else { "host" });
+    Some(a.iter().filter_map(Value::as_str).map(each).collect::<Vec<_>>().join(", "))
 }
 
 fn names(v: Option<&Value>) -> Option<String> {
@@ -306,7 +329,7 @@ pub fn sandbox(b: &Value) -> String {
     if let Some(a) = b.get("allow").filter(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
         add("allow", names(Some(a)).unwrap_or_default());
     }
-    if let Some(g) = names(b.get("grants")) {
+    if let Some(g) = granted(b) {
         add("grants", g);
     }
     if let Some(own) = names(b.get("own")) {
@@ -394,7 +417,7 @@ pub fn stopped(b: &Value) -> String {
 /// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
     let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", network_text(b))];
-    if let Some(g) = names(b.get("grants")) {
+    if let Some(g) = granted(b) {
         parts.push(format!("grants {g}"));
     }
     if let Some(t) = b.get("expires_at").and_then(Value::as_str) {
@@ -715,6 +738,31 @@ mod tests {
              NAME                GRANTED  REFUSED  WARNED\n\
              github.com          1        -        -\n\
              registry.npmjs.org  4        -        tls_name 2\n"
+        );
+    }
+
+    /// Proposal 0016, `R-87`: each granted name says its supplier, in `show` and in a change's
+    /// line, and a session's capabilities say theirs in `network`.
+    #[test]
+    fn every_granted_name_says_who_supplied_it() {
+        let b = json!({"name": "b", "status": "running", "grants": ["a.read", "git.fetch"], "own": ["git.fetch"]});
+        let shown = sandbox(&b);
+        assert!(shown.lines().any(|l| l.starts_with("grants ") && l.ends_with("a.read (host), git.fetch (client)")), "{shown}");
+        assert!(shown.lines().any(|l| l.starts_with("own ") && l.ends_with("git.fetch")), "{shown}");
+        assert!(changed(&b).contains("grants a.read (host), git.fetch (client)"), "{}", changed(&b));
+        let v = json!({"live": true, "names": {}, "caps": {
+            "git.fetch": {"granted": 2, "refused": {}, "supplier": "client"},
+            "a.read": {"granted": 1, "refused": {}, "supplier": "host"},
+            "(others)": {"granted": 0, "refused": {"not_granted": 1}}}});
+        assert!(
+            network(&v).ends_with(
+                "CAPABILITY  SUPPLIER  GRANTED  REFUSED\n\
+                 (others)    -         0        not_granted 1\n\
+                 a.read      host      1        -\n\
+                 git.fetch   client    2        -\n"
+            ),
+            "{}",
+            network(&v)
         );
     }
 

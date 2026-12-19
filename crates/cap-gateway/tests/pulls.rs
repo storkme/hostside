@@ -744,7 +744,7 @@ async fn a_lookup_is_a_counted_call_whether_it_admits_or_refuses() {
     assert_eq!((count("refused:scope"), count("granted"), count("refused:quota")), (5, 1, 3));
     // And the session's counters, which the broker keeps whole.
     let caps = serde_json::to_value(rig.reg.clear(3).await).unwrap();
-    assert_eq!(caps, json!({"pr.read": {"granted": 1, "refused": {"scope": 5, "quota": 3}}}));
+    assert_eq!(caps, json!({"pr.read": {"granted": 1, "refused": {"scope": 5, "quota": 3}, "supplier": "host"}}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1126,9 +1126,9 @@ async fn a_body_the_rules_refuse_never_arrives_and_one_they_pass_arrives_byte_fo
     // `content` is a word the broker's audit keeps.
     let caps = serde_json::to_value(rig.reg.clear(3).await).unwrap();
     assert_eq!(caps["pr.comment"]["refused"], json!({"content": 1 + n}));
-    assert_eq!(caps["pr.comment.loud"], json!({"granted": 1, "refused": {"content": 2}}));
+    assert_eq!(caps["pr.comment.loud"], json!({"granted": 1, "refused": {"content": 2}, "supplier": "host"}));
     assert_eq!(caps["pr.close"]["refused"], json!({"content": bad_closes.len()}));
-    assert_eq!(caps["pr.open"], json!({"granted": 1, "refused": {"content": opens, "scope": outside.len()}}));
+    assert_eq!(caps["pr.open"], json!({"granted": 1, "refused": {"content": opens, "scope": outside.len()}, "supplier": "host"}));
     let (kept, _) = hostsided::audit::caps(&caps);
     assert_eq!(kept, caps, "the broker's audit drops nothing the gateway counted");
     assert!(hostside_gateway::table::WORDS.contains(&"content") && hostsided::audit::CAP_WORDS.contains(&"content"));

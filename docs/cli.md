@@ -211,6 +211,11 @@ sandbox with hosts of its own (`--allow`) has them after its profiles
 there, each after a `+` (`github+api.example.com`,
 `deny-all+api.example.com`): a profile's name has no dot and a host name
 has one, so the two read apart. `show` also has an `allow` line with the hosts alone, joined by `, `.
+`show`'s `grants` line, and the one line `grants` and `resume` print, mark
+each granted name with who supplied it: `a.read (host)` for a grant of the
+host's menu, `notes (client)` for one of your own capabilities (the
+sandbox's `own`, which `show` lists on its `own` line too: SPEC.md, *A
+client's own capabilities*).
 `ls`'s `EXPIRES` is when the sandbox next goes away by itself: a running one
 stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
 `-` means it has no expiry; a kept disk with none can still be reclaimed
@@ -502,7 +507,9 @@ deleted (until its `logs_until`). A first line says which and what the
 counts cover: every count since the session started, across any profile
 changes (a name refused before a move to a profile that allows it keeps its
 refusals in the count, beside the grants since). Then the names
-as columns, then the capabilities if any were called; `--json` prints the
+as columns, then the capabilities if any were called, each with its
+`SUPPLIER` (`host`, the menu's; `client`, the sandbox's own; `-` for
+`(others)`) when the broker says it; `--json` prints the
 broker's `{"live", "names", "caps"}`. A sandbox past its time is
 `broker_not_found`; one whose end kept no counts (a guest the host lost, or
 counts the host lost: a runner's restart, a proxy or a gateway that never
@@ -519,8 +526,8 @@ NAME                GRANTED  REFUSED
 pastebin.com        0        not_allowed 3
 registry.npmjs.org  41       -
 
-CAPABILITY  GRANTED  REFUSED
-github.pr   2        too_large 1
+CAPABILITY  SUPPLIER  GRANTED  REFUSED
+github.pr   host      2        too_large 1
 ```
 
 **`notices [--box BOX] [--wait DURATION]`**, **`notices ack ID...`**: the notices the

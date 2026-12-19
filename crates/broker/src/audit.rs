@@ -517,11 +517,16 @@ fn cap_shaped(s: &str) -> bool {
 /// The only words a `warned` map holds: the name check's four.
 pub const WARNED_WORDS: [&str; 4] = ["tls_name", "tls_no_name", "tls_ech", "not_tls"];
 
+/// The words a capability's `supplier` may be (proposal 0016, `R-104`): kept as the gateway
+/// says it when it is one of them, and left out otherwise.
+pub const SUPPLIERS: [&str; 2] = ["host", "client"];
+
 fn sanitize_usage_counts(
     given: &Value,
     shape: fn(&str) -> bool,
     allowed_words: &'static [&'static str],
     warned_words: &'static [&'static str],
+    keep_supplier: bool,
 ) -> (Value, BTreeMap<&'static str, u64>) {
     let mut kept = Map::new();
     let mut by_word: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -550,6 +555,11 @@ fn sanitize_usage_counts(
         if !warned.is_empty() {
             entry["warned"] = Value::Object(warned);
         }
+        if keep_supplier {
+            if let Some(supplier) = counts.get("supplier").and_then(Value::as_str).and_then(|s| SUPPLIERS.into_iter().find(|w| *w == s)) {
+                entry["supplier"] = json!(supplier);
+            }
+        }
         kept.insert(name.clone(), entry);
     }
     (Value::Object(kept), by_word)
@@ -562,14 +572,14 @@ fn sanitize_usage_counts(
 /// keys, the proxy's closed words and whole counts are kept, at most
 /// [`NAMES_MAX`] names.
 pub fn names(given: &Value) -> (Value, BTreeMap<&'static str, u64>) {
-    sanitize_usage_counts(given, name_shaped, &PROXY_WORDS, &WARNED_WORDS)
+    sanitize_usage_counts(given, name_shaped, &PROXY_WORDS, &WARNED_WORDS, false)
 }
 
 /// A session's capability counters as `last_end.usage.caps` gives them,
 /// bounded at [`NAMES_MAX`] valid capability names (or `"(others)"`) and
-/// closed [`CAP_WORDS`].
+/// closed [`CAP_WORDS`], each with who supplied it ([`SUPPLIERS`]) where the gateway says so.
 pub fn caps(given: &Value) -> (Value, BTreeMap<&'static str, u64>) {
-    sanitize_usage_counts(given, cap_shaped, &CAP_WORDS, &[])
+    sanitize_usage_counts(given, cap_shaped, &CAP_WORDS, &[], true)
 }
 
 #[cfg(test)]
@@ -594,6 +604,25 @@ mod tests {
             kind: "attached".into(),
             timed_out: false,
         }
+    }
+
+    /// A capability's supplier is kept as the gateway says it, one of two words, and a name's
+    /// is not: a proxy's names have none (proposal 0016, `R-104`).
+    #[test]
+    fn a_capability_keeps_its_supplier_and_nothing_else_does() {
+        let given = json!({
+            "git.fetch": {"granted": 2, "refused": {}, "supplier": "client"},
+            "a.read": {"granted": 1, "refused": {"quota": 1}, "supplier": "host"},
+            "b.read": {"granted": 1, "refused": {}, "supplier": "someone"},
+            "(others)": {"granted": 0, "refused": {"not_granted": 1}},
+        });
+        let (kept, _) = caps(&given);
+        assert_eq!(kept["git.fetch"]["supplier"], "client");
+        assert_eq!(kept["a.read"]["supplier"], "host");
+        assert!(kept["b.read"].get("supplier").is_none(), "{kept}");
+        assert!(kept["(others)"].get("supplier").is_none(), "{kept}");
+        let (names_kept, _) = names(&json!({"a.example.com": {"granted": 1, "refused": {}, "supplier": "host"}}));
+        assert!(names_kept["a.example.com"].get("supplier").is_none(), "{names_kept}");
     }
 
     #[test]

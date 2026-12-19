@@ -10,12 +10,13 @@
 //!    is refused, not ignored: a guest's front strips them, so one that
 //!    arrives means something upstream of here is not what it should be.
 //! 3. **The path**, in the one plain form (`crate::path`).
-//! 4. **The menu**, then **the grant**; or **the sandbox's own set**. The
-//!    prefix decides first: a name under `own.` (which the menu refuses,
-//!    `H-58`; proposal 0013, `crate::own`) is looked up in the caller's
-//!    slot's own set alone, whoever the caller is, and nowhere else; any
-//!    other name in the menu alone. Found in an own set, a capability goes
-//!    by that set's upstreams and keys.
+//! 4. **The sandbox's own set**, then **the menu** and **the grant**. A
+//!    name the caller's slot's own set has (proposal 0013, `crate::own`) is
+//!    the client's capability in that sandbox, whatever its spelling, and
+//!    nothing of the menu's of that name is looked at (proposal 0016,
+//!    `R-88`); any other name is looked up in the menu alone. Found in an
+//!    own set, a capability goes by that set's upstreams and keys. A host
+//!    caller has no own set.
 //! 5. **What this kind of capability takes**: method, path, query, and for
 //!    the kinds whose scope the gateway enforces, the scope (`crate::plan`).
 //!    Then the size.
@@ -64,7 +65,7 @@ use crate::config::{Capability, Upstream};
 use crate::gitpkt::{self, PushError};
 use crate::metrics::Metrics;
 use crate::net::Net;
-use crate::own::{self, OwnSet};
+use crate::own::{self, OwnSet, Supplier};
 use crate::path::{self, PathError};
 use crate::plan::{self, Asked, Payload};
 use crate::pull;
@@ -318,11 +319,12 @@ impl Gateway {
         None
     }
 
-    fn count(&self, who: &Who, key: &str, refused: Option<&'static str>) {
+    /// Counts one call under `key`, with who supplied it (none for [`OTHERS`]).
+    fn count(&self, who: &Who, key: &str, supplier: Option<Supplier>, refused: Option<&'static str>) {
         if let Who::Vm { uid, principal, .. } = &who {
-            self.table.count(*uid, principal, key, refused);
+            self.table.count(*uid, principal, key, supplier, refused);
         }
-        self.metrics.count(&who.account(), key, refused.unwrap_or("granted"));
+        self.metrics.count(&who.account(), key, supplier, refused.unwrap_or("granted"));
     }
 
     /// A refusal: counted, kept in the audit, and answered. `counted` is
@@ -330,8 +332,8 @@ impl Gateway {
     /// the minute's limit on refusal rows to drop (`Store::audit_counted`),
     /// since its upstream may have carried it out.
     #[allow(clippy::too_many_arguments)]
-    fn refused(&self, who: &Who, key: &str, method: &Method, target: &str, r: Refusal, started: Instant, req_bytes: u64, counted: bool) -> Response<RespBody> {
-        self.count(who, key, Some(r.word));
+    fn refused(&self, who: &Who, key: &str, supplier: Option<Supplier>, method: &Method, target: &str, r: Refusal, started: Instant, req_bytes: u64, counted: bool) -> Response<RespBody> {
+        self.count(who, key, supplier, Some(r.word));
         let keep = if counted { Store::audit_counted } else { Store::audit };
         keep(&self.store, AuditRow {
             ts_ms: store::now_ms(),
@@ -340,6 +342,7 @@ impl Gateway {
             sandbox: who.sandbox().to_string(),
             session: who.session().to_string(),
             capability: key.to_string(),
+            supplier,
             method: audit_method(method),
             target: target.to_string(),
             outcome: format!("refused:{}", r.word),
@@ -355,26 +358,26 @@ impl Gateway {
     async fn grants_page(&self, who: &Who, holds: &[(String, Arc<Held>)]) -> Response<RespBody> {
         let used = self.store.used_today(&who.account()).await;
         let mut caps = serde_json::Map::new();
-        for (name, held) in holds {
-            // A name under `own.` is never looked up in the menu (`H-58`), whatever holds
-            // it: a grant cannot (the loader refuses the name), and a slot's own
-            // capabilities are listed from its own set, below.
-            if name.starts_with(own::PREFIX) {
-                continue;
-            }
-            let Some(entry) = self.menu.get(name) else { continue };
-            caps.insert(name.clone(), capability_json(entry, name, held, Some(used.get(name).copied().unwrap_or(0))));
-        }
-        // The sandbox's own capabilities (proposal 0013) show as a menu's do, by the same
-        // words; a call of their own takes no unit of a day, so there is no count to show.
         let own = match who {
             Who::Vm { own, .. } => own.as_deref(),
             Who::Host(_) => None,
         };
+        // The sandbox's own capabilities (proposal 0013) show as a menu's do, by the same
+        // words, with who supplied each (proposal 0016, `R-87`); a call of their own takes no
+        // unit of a day, so there is no count to show.
         if let Some(own) = own {
             for (name, (entry, held)) in own.caps() {
-                caps.insert(name.to_string(), capability_json(entry, name, held, None));
+                caps.insert(name.to_string(), capability_json(entry, name, held, Supplier::Client, None));
             }
+        }
+        for (name, held) in holds {
+            // A name the own set has is the client's in this sandbox (`R-88`): nothing of the
+            // menu's of that name is shown. (The table refuses a `set` that would hold both.)
+            if caps.contains_key(name) {
+                continue;
+            }
+            let Some(entry) = self.menu.get(name) else { continue };
+            caps.insert(name.clone(), capability_json(entry, name, held, Supplier::Host, Some(used.get(name).copied().unwrap_or(0))));
         }
         let mut page = json!({ "caller": who.kind(), "client": who.client(), "capabilities": caps });
         if let Who::Vm { principal, .. } = &who {
@@ -386,10 +389,11 @@ impl Gateway {
 }
 
 /// One capability of `GET /_grants`: what a menu's entry says of itself, as its
-/// kind shows it. `used_today` is `None` for one that counts no day.
-fn capability_json(entry: &Capability, name: &str, held: &Held, used_today: Option<u64>) -> Value {
+/// kind shows it, and who supplied it. `used_today` is `None` for one that counts no day.
+fn capability_json(entry: &Capability, name: &str, held: &Held, supplier: Supplier, used_today: Option<u64>) -> Value {
     let mut cap = json!({
         "kind": entry.kind().name(),
+        "supplier": supplier.word(),
         "description": entry.description(),
         "call": format!("/call/{name}"),
         "limits": held.grant.limits,
@@ -490,7 +494,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
             (Who::Host(client), holds)
         }
     };
-    let early = |r: Refusal| gw.refused(&who, OTHERS, &method, "", r, started, 0, false);
+    let early = |r: Refusal| gw.refused(&who, OTHERS, None, &method, "", r, started, 0, false);
 
     if req.version() != Version::HTTP_11 {
         return early(refusal("bad_request", StatusCode::BAD_REQUEST, "HTTP/1.1 only"));
@@ -519,34 +523,33 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Err(PathError::NotACall) => return early(refusal("bad_request", StatusCode::NOT_FOUND, "calls are /call/<capability>/…; GET /_grants lists what you hold")),
     };
 
-    // 4. The menu, then the grant; or the sandbox's own set. The prefix decides
-    // first, and each is looked up in its own place alone. A name under `own.`
-    // (`H-58`: the menu refuses it, so it is never there) is looked up in the
-    // caller's slot's own set, and nowhere else, whoever the caller is: a host
-    // caller has no own set, and a slot whose set lacks the name is refused.
-    // Any other name is looked up in the menu, and never in an own set.
+    // 4. The sandbox's own set, then the menu and the grant. A name the caller's
+    // slot's own set has is the client's capability in that sandbox, whatever its
+    // spelling, and is looked up there alone (proposal 0016, `R-88`): nothing of
+    // the menu's of that name attaches to it. Any other name is looked up in the
+    // menu. A host caller has no own set. Where it was found is its supplier,
+    // which every count and row of the call carries (`R-103`, `R-104`).
     // What the set holds is behind wrappers that print nothing of it (a client's
     // definition, `H-60`): the menu's types are taken here, by the deref, at the
     // point of use, and are stored and formatted nowhere.
     let cap = call.cap;
     let host_caller = matches!(who, Who::Host(_));
-    let is_own = cap.starts_with(own::PREFIX);
-    let (entry, held, net, upstreams): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>) = if is_own {
-        let own = match &who {
-            Who::Vm { own, .. } => own.as_deref(),
-            Who::Host(_) => None,
-        };
-        let found = own.and_then(|set| set.lookup(cap).map(|(entry, held)| (entry, held, set)));
-        match found {
-            Some((entry, held, set)) => (entry, Arc::clone(held), &set.net, &set.upstreams),
-            None => return early(not_granted(cap, host_caller)),
+    let own_set = match &who {
+        Who::Vm { own, .. } => own.as_deref(),
+        Who::Host(_) => None,
+    };
+    let found_own = own_set.and_then(|set| set.lookup(cap).map(|(entry, held)| (entry, held, set)));
+    let supplier = if found_own.is_some() { Supplier::Client } else { Supplier::Host };
+    let is_own = supplier == Supplier::Client;
+    let (entry, held, net, upstreams): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>) = match found_own {
+        Some((entry, held, set)) => (entry, Arc::clone(held), &set.net, &set.upstreams),
+        None => {
+            let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
+            let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
+                return gw.refused(&who, cap, Some(supplier), &method, "", not_granted(cap, host_caller), started, 0, false);
+            };
+            (entry, held, &gw.net, &gw.upstreams)
         }
-    } else {
-        let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
-        let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
-            return gw.refused(&who, cap, &method, "", not_granted(cap, host_caller), started, 0, false);
-        };
-        (entry, held, &gw.net, &gw.upstreams)
     };
 
     // 5. What this kind of capability takes, then the size.
@@ -565,15 +568,15 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     let asked = Asked { method: &method, rest: call.rest, query: uri.query(), headers: req.headers() };
     let mut planned = match plan::plan(net, upstreams, entry, &held.grant, &asked, &stamps) {
         Ok(p) => p,
-        Err(r) => return gw.refused(&who, cap, &method, call.rest, r, started, 0, false),
+        Err(r) => return gw.refused(&who, cap, Some(supplier), &method, call.rest, r, started, 0, false),
     };
     if is_own {
         if let plan::Dest::Unix { socket, timeout } = &planned.dest {
             let Who::Vm { principal, own: Some(set), .. } = &who else {
-                return gw.refused(&who, cap, &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
+                return gw.refused(&who, cap, Some(supplier), &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
             };
             let Some((directory, gateway_uid)) = &set.socket_dir else {
-                return gw.refused(&who, cap, &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
+                return gw.refused(&who, cap, Some(supplier), &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
             };
             planned.dest = plan::Dest::OwnUnix {
                 directory: directory.clone(), gateway_uid: *gateway_uid, socket: socket.clone(), timeout: *timeout,
@@ -583,7 +586,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     }
     // From here the audit's target is the plan's: a path, or a repository.
     let target = planned.target.clone();
-    let no = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, 0, false);
+    let no = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, 0, false);
     let limits = held.grant.limits;
     if req.body().size_hint().lower() > limits.body_max_bytes {
         return no(backend::TOO_LARGE);
@@ -592,7 +595,12 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     // 6. The limits: in flight and this minute. (Today's is taken last of
     // all, below: the day counts calls that were sent on, so a caller's
     // refused requests cannot spend what its client's other sandboxes share.)
-    let permit = match gw.quotas.admit(&who.quota_key(), cap, limits.concurrent, limits.per_minute, started) {
+    // The windows are kept by caller and capability across a stop and a resume. A client's
+    // capability is another than the menu's of its name (`R-88`), so it has windows of its
+    // own: when a name changes supplier at a resume, one's calls never count against the other's.
+    // (`:` is in no name.)
+    let window = if is_own { format!("client:{cap}") } else { cap.to_string() };
+    let permit = match gw.quotas.admit(&who.quota_key(), &window, limits.concurrent, limits.per_minute, started) {
         Ok(p) => p,
         Err(Denied::Concurrency) => return no(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "too many of this capability's calls are in flight")),
         Err(Denied::RateLimit) => return no(refusal("rate_limit", StatusCode::TOO_MANY_REQUESTS, "this capability's calls per minute are used up")),
@@ -677,10 +685,10 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
             Payload::Whole(whole)
         }
     };
-    let refused_after = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, sent.load(Ordering::Relaxed), false);
+    let refused_after = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, sent.load(Ordering::Relaxed), false);
     // A refusal of a call that has taken a unit of its day: its row is kept
     // whatever its caller's other refusals this minute.
-    let refused_counted = |r: Refusal| gw.refused(&who, cap, &method, &target, r, started, sent.load(Ordering::Relaxed), true);
+    let refused_counted = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, sent.load(Ordering::Relaxed), true);
 
     // A push: every ref it names, judged before its upstream hears of it.
     if let Some(policy) = &planned.push {
@@ -737,6 +745,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         gw: Arc::clone(&gw),
         who: who.clone(),
         cap: cap.to_string(),
+        supplier,
         row: Some(AuditRow {
             ts_ms: store::now_ms(),
             caller: who.kind(),
@@ -744,6 +753,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
             sandbox: who.sandbox().to_string(),
             session: who.session().to_string(),
             capability: cap.to_string(),
+            supplier: Some(supplier),
             method: audit_method(&method),
             target: target.clone(),
             outcome: "granted".into(),
@@ -828,7 +838,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     }
     let room = room.unwrap_or(0);
 
-    gw.count(&who, cap, None);
+    gw.count(&who, cap, Some(supplier), None);
     let (parts, body) = fwd.response.into_parts();
     let mut row = pending.take_row();
     row.end = "ok";
@@ -937,6 +947,7 @@ struct Pending {
     gw: Arc<Gateway>,
     who: Who,
     cap: String,
+    supplier: Supplier,
     row: Option<AuditRow>,
     started: Instant,
     sent: Arc<AtomicU64>,
@@ -956,7 +967,7 @@ impl Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         let Some(mut row) = self.row.take() else { return };
-        self.gw.count(&self.who, &self.cap, None);
+        self.gw.count(&self.who, &self.cap, Some(self.supplier), None);
         row.duration_ms = self.started.elapsed().as_millis() as u64;
         row.req_bytes = self.sent.load(Ordering::Relaxed);
         self.gw.store.audit(row);

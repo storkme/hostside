@@ -32,8 +32,7 @@ const NOT_AN_OBJECT: &str = "own must be a JSON object";
 const A_FOURTH_KEY: &str = "own may only contain upstreams, capabilities and keys";
 const PART_NOT_AN_OBJECT: &str = "own's upstreams, capabilities and keys must each be a JSON object, or absent";
 const NINE: &str = "own may name at most 8 upstreams and at most 8 capabilities";
-const NOT_OWN_DOT: &str =
-    "each capability in own must be named own.<name>: more than own. alone, and the whole a grant's name (^[a-z0-9][a-z0-9._-]{0,63}$)";
+const NOT_A_NAME: &str = "each capability in own must be named as a grant is (^[a-z0-9][a-z0-9._-]{0,63}$)";
 const KEY_FOR_NO_UPSTREAM: &str = "each name in own's keys must name an upstream of own's upstreams";
 const TOO_BIG: &str = "own is over 48 KiB (49152 bytes) written compactly, as the broker sends it to the runner";
 /// The answer to a create's or a start's body over the runner's 64 KiB, built as it is sent: never sent.
@@ -79,8 +78,8 @@ fn own(size: Option<usize>) -> Value {
     let mut v = json!({
         "upstreams": {"search": {"kind": "http", "base": format!("https://{HOST}/v1"), "auth": {"kind": "bearer"}}},
         "capabilities": {
-            "own.search": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH},
-            "own.weather": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/weather"},
+            "search.items": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH},
+            "weather.now": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/weather"},
         },
         "keys": {"search": key()},
     });
@@ -329,14 +328,14 @@ async fn own_takes_upstreams_capabilities_and_keys_alone() {
         h.sql_exec("DELETE FROM audit", []);
     }
     // Each part absent is empty: a part of capabilities alone is taken.
-    let name = h.create(ME, json!({"own": json!({"capabilities": {"own.search": {"upstream": "search"}}})})).await;
-    assert_eq!(bodies(&h, "POST", "/v1/vms")[0]["own"], json!({"capabilities": {"own.search": {"upstream": "search"}}}), "{name}");
+    let name = h.create(ME, json!({"own": json!({"capabilities": {"search.items": {"upstream": "search"}}})})).await;
+    assert_eq!(bodies(&h, "POST", "/v1/vms")[0]["own"], json!({"capabilities": {"search.items": {"upstream": "search"}}}), "{name}");
 }
 
 #[tokio::test]
 async fn own_names_at_most_eight_upstreams_and_eight_capabilities() {
     let h = start_with(may).await;
-    let caps = |from: usize| (from..from + 9).map(|i| (format!("own.c{i}"), json!({"upstream": "search"}))).collect::<serde_json::Map<String, Value>>();
+    let caps = |from: usize| (from..from + 9).map(|i| (format!("c{i}"), json!({"upstream": "search"}))).collect::<serde_json::Map<String, Value>>();
     refused(&h, ME, json!({"own": {"capabilities": caps(0)}}), 400, "broker_bad_request", NINE).await;
     h.sql_exec("DELETE FROM audit", []);
     let ups = (0..9).map(|i| (format!("u{i}"), json!({"kind": "http", "base": "https://api.ownsandbox.example"}))).collect::<serde_json::Map<String, Value>>();
@@ -344,14 +343,19 @@ async fn own_names_at_most_eight_upstreams_and_eight_capabilities() {
 }
 
 #[tokio::test]
-async fn own_capabilities_are_named_own_dot_something() {
+async fn own_capabilities_are_named_as_grants_are_with_no_prefix() {
     let h = start_with(may).await;
-    for name in ["search", "own", "own.Search", "own.a b"] {
-        refused(&h, ME, json!({"own": {"capabilities": {name: {}}}}), 400, "broker_bad_request", NOT_OWN_DOT).await;
+    for name in ["Search", "own.Search", "own.a b", ""] {
+        refused(&h, ME, json!({"own": {"capabilities": {name: {}}}}), 400, "broker_bad_request", NOT_A_NAME).await;
         h.sql_exec("DELETE FROM audit", []);
     }
+    // Proposal 0016, `R-86`: any name by the rule, `own.x` among them.
+    for name in ["search", "own", "own.x"] {
+        let r = create(&h, ME, json!({"own": {"capabilities": {name: {"upstream": "search"}}}})).await;
+        assert_eq!(r.status, 201, "{name}: {}", text(&r));
+    }
     // A name the gateway's rule takes is taken: the gateway judges the definition.
-    let eight = (0..8).map(|i| (format!("own.c{i}"), json!({"upstream": "search"}))).collect::<serde_json::Map<String, Value>>();
+    let eight = (0..8).map(|i| (format!("c{i}"), json!({"upstream": "search"}))).collect::<serde_json::Map<String, Value>>();
     let r = create(&h, ME, json!({"own": {"capabilities": eight}})).await;
     assert_eq!(r.status, 201, "{}", text(&r));
 }
@@ -533,9 +537,9 @@ async fn a_trusted_create_carries_the_part_to_the_runner_and_keeps_it_nowhere() 
     assert_eq!(asked[0]["grants"], json!({}), "no grant, as the client has none: {}", asked[0]);
     // The answer, the object, the database and its audit rows hold the names alone (the object and
     // the row say them since stage 2: the names, and nothing else of the part).
-    assert_eq!(o["own"], json!(["own.search", "own.weather"]), "the names, sorted, and no other key of its own: {o}");
+    assert_eq!(o["own"], json!(["search.items", "weather.now"]), "the names, sorted, and no other key of its own: {o}");
     assert_eq!(o.as_object().unwrap().keys().filter(|k| k.starts_with("own")).count(), 1, "{o}");
-    assert_eq!(h.sql::<String>(&format!("SELECT own FROM sandboxes WHERE name = '{name}'")), r#"["own.search","own.weather"]"#, "the row keeps the names alone, sorted");
+    assert_eq!(h.sql::<String>(&format!("SELECT own FROM sandboxes WHERE name = '{name}'")), r#"["search.items","weather.now"]"#, "the row keeps the names alone, sorted");
     for n in needles() {
         assert!(!text(&r).contains(&n), "the answer holds {n:?}");
     }
@@ -543,13 +547,14 @@ async fn a_trusted_create_carries_the_part_to_the_runner_and_keeps_it_nowhere() 
     let rows = audited(&h, "create");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].sandbox.as_deref(), Some(name.as_str()));
-    assert_eq!(rows[0].details["own"], json!(["own.search", "own.weather"]), "the names, sorted: {}", rows[0].details);
-    assert!(rows[0].details.get("grants").is_none(), "{}", rows[0].details);
+    assert_eq!(rows[0].details["own"], json!(["search.items", "weather.now"]), "the names, sorted: {}", rows[0].details);
+    // Every own capability is granted with the sandbox: the row's grants say them (proposal 0016, `R-104`).
+    assert_eq!(rows[0].details["grants"], json!(["search.items", "weather.now"]), "{}", rows[0].details);
     nothing_stored(&h);
     // The admin's line says the names and nothing more.
     let args = || ["--config".to_string(), h.config.to_str().unwrap().to_string(), "--kind".into(), "create".into()];
     let line = hostsided::admin::audit(&args(), hostsided::now_ms()).unwrap();
-    assert!(line.contains(&name) && line.contains("own capabilities own.search,own.weather") && !line.contains(HOST), "{line}");
+    assert!(line.contains(&name) && line.contains("own capabilities search.items,weather.now") && !line.contains(HOST), "{line}");
 }
 
 #[tokio::test]
@@ -566,7 +571,7 @@ async fn a_resume_of_a_stopped_sandbox_carries_the_part_and_one_without_it_carri
     assert_eq!(h.sql::<i64>(&format!("SELECT cap_enabled FROM sandboxes WHERE name = '{name}'")), 1);
     let rows = audited(&h, "resume");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].details["own"], json!(["own.search", "own.weather"]), "{}", rows[0].details);
+    assert_eq!(rows[0].details["own"], json!(["search.items", "weather.now"]), "{}", rows[0].details);
     nothing_stored(&h);
     // Nothing is restored: a resume without the field boots without it.
     h.stop(ME, &name).await;
@@ -594,7 +599,7 @@ async fn a_resume_of_a_running_sandbox_takes_no_own() {
     assert_eq!(rows[0].details, json!({"refused": "broker_not_running"}), "{}", rows[0].details);
     // A guest booted with the part keeps it for its session: the object says its names while it runs.
     let r = h.call(ME, "GET", &sb(&name, ""), None).await;
-    assert_eq!(r.json()["own"], json!(["own.search", "own.weather"]), "the session keeps its own: {}", text(&r));
+    assert_eq!(r.json()["own"], json!(["search.items", "weather.now"]), "the session keeps its own: {}", text(&r));
 }
 
 #[tokio::test]
@@ -643,12 +648,12 @@ async fn a_copy_carries_only_what_its_own_create_sends() {
     assert_eq!(audited(&h, "create").len(), 2);
     assert_eq!(audited(&h, "create")[1].details.get("own"), None);
     // With the field: its own, as any create's.
-    let r = create(&h, ME, json!({"source": {"from": name}, "persistent": true, "own": json!({"capabilities": {"own.copy": {}}})})).await;
+    let r = create(&h, ME, json!({"source": {"from": name}, "persistent": true, "own": json!({"capabilities": {"copy": {}}})})).await;
     assert_eq!(r.status, 201, "{}", text(&r));
     let asked = bodies(&h, "POST", "/v1/vms");
-    assert_eq!(asked[2]["own"], json!({"capabilities": {"own.copy": {}}}));
+    assert_eq!(asked[2]["own"], json!({"capabilities": {"copy": {}}}));
     assert_eq!(asked[2]["cap_enabled"], true);
-    assert_eq!(audited(&h, "create")[2].details["own"], json!(["own.copy"]));
+    assert_eq!(audited(&h, "create")[2].details["own"], json!(["copy"]));
 }
 
 #[tokio::test]
@@ -678,7 +683,7 @@ async fn a_resume_whose_part_the_gateway_refuses_fails_whole_and_its_disk_growth
     let h = start_with(may).await;
     let name = h.create(ME, json!({"persistent": true, "disk_mib": 1024})).await;
     h.stop(ME, &name).await;
-    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability own.search".into(), word: "per_day".into() };
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability search.items".into(), word: "per_day".into() };
     let r = resume(&h, ME, &name, json!({"disk_mib": 2048, "own": own(None)})).await;
     assert_eq!((r.status, r.code().as_str()), (422, "broker_own_refused"), "{}", text(&r));
     assert_eq!(h.status_of(&name), "stopped", "the session fails whole");
@@ -709,15 +714,15 @@ async fn a_resume_whose_part_the_gateway_refuses_fails_whole_and_its_disk_growth
 #[tokio::test]
 async fn the_gateway_s_refusal_of_a_part_is_answered_in_closed_words() {
     let h = start_with(may).await;
-    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability own.search".into(), word: "per_day".into() };
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability search.items".into(), word: "per_day".into() };
     let r = create(&h, ME, json!({"own": own(None)})).await;
     assert_eq!((r.status, r.code().as_str()), (422, "broker_own_refused"), "{}", text(&r));
     assert_eq!(
         r.json()["error"],
         json!({
             "code": "broker_own_refused",
-            "message": "the sandbox's own capabilities were refused at capability own.search: per_day",
-            "where": "capability own.search",
+            "message": "the sandbox's own capabilities were refused at capability search.items: per_day",
+            "where": "capability search.items",
             "word": "per_day",
         })
     );
@@ -734,12 +739,12 @@ async fn the_gateway_s_refusal_of_a_part_is_answered_in_closed_words() {
     h.stop(ME, &name).await;
     let r = resume(&h, ME, &name, json!({"own": own(None)})).await;
     assert_eq!((r.status, r.code().as_str()), (422, "broker_own_refused"), "{}", text(&r));
-    assert_eq!(r.json()["error"]["where"], "capability own.search");
+    assert_eq!(r.json()["error"]["where"], "capability search.items");
     assert_eq!(r.json()["error"]["word"], "per_day");
     assert_eq!(h.status_of(&name), "stopped");
 
     // The other closed places pass as they are.
-    for (place, word) in [("part", "not_a_part"), ("upstream (name)", "bad_definition"), ("key search", "no_key"), ("capability own.search", "prefix")] {
+    for (place, word) in [("part", "not_a_part"), ("upstream (name)", "bad_definition"), ("key search", "no_key"), ("capability search.items", "kind")] {
         h.fake.lock().unwrap().own = Own::Refused { r#where: place.into(), word: word.into() };
         let r = create(&h, ME, json!({"own": own(None)})).await;
         assert_eq!((r.status, r.code().as_str()), (422, "broker_own_refused"), "{place}: {}", text(&r));
@@ -751,12 +756,12 @@ async fn the_gateway_s_refusal_of_a_part_is_answered_in_closed_words() {
 async fn an_own_refusal_off_the_gateway_s_forms_is_a_plain_failure() {
     let h = start_with(may).await;
     for (place, word) in [
-        ("capability own.search", "per day"),
-        ("capability own.search", "s3cr3t"),
+        ("capability search.items", "per day"),
+        ("capability search.items", "s3cr3t"),
         ("capability Own.Search", "per_day"),
         ("upstream api.ownsandbox.example/v1?key=1", "no_key"),
         ("", "per_day"),
-        ("capability own.search", ""),
+        ("capability search.items", ""),
     ] {
         h.fake.lock().unwrap().own = Own::Refused { r#where: place.into(), word: word.into() };
         let r = create(&h, ME, json!({"own": own(None)})).await;

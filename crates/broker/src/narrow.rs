@@ -151,15 +151,14 @@ fn check_key(key: &str, val: &Value, ceil: Option<&Value>) -> Result<(), Fail> {
     }
 }
 
-/// The request's `narrow`, if it has one: an object. A key that names a grant `own.…` is
-/// refused as every place a request names a grant is ([`crate::rules::own_grant`]).
-pub fn parse(m: &Map<String, Value>) -> Result<Option<&Map<String, Value>>, BrokerError> {
+/// The request's `narrow`, if it has one: an object. A key that names a capability of `own`, the
+/// names of the sandbox's own part, is refused: in that sandbox the name is the client's
+/// capability (proposal 0016, `R-88`; [`crate::rules::OWN_NARROWED`]).
+pub fn parse<'a>(m: &'a Map<String, Value>, own: &[String]) -> Result<Option<&'a Map<String, Value>>, BrokerError> {
     match m.get("narrow") {
         None => Ok(None),
         Some(Value::Object(n)) => {
-            if n.keys().any(|c| crate::rules::is_own_grant(c)) {
-                return Err(crate::rules::own_grant());
-            }
+            crate::rules::own_narrowed(n.keys(), own)?;
             Ok(Some(n))
         }
         Some(_) => Err(BrokerError::bad(

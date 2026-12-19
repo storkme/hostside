@@ -211,7 +211,7 @@ fn audit(args: &[&str]) -> i32 {
         Ok(rows) => {
             for r in rows {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{} {}\t{}\t{}\t{}\t{}ms\t{}>\t<{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{} {}\t{}\t{}\t{}\t{}ms\t{}>\t<{}\t{}",
                     r.ts_ms,
                     r.caller,
                     shown(&r.client),
@@ -225,7 +225,11 @@ fn audit(args: &[&str]) -> i32 {
                     r.status,
                     r.duration_ms,
                     r.req_bytes,
-                    r.resp_bytes
+                    r.resp_bytes,
+                    // Who supplied the capability (proposal 0016, `R-104`), last so that every
+                    // column before it stays where it was: `-` for a row with none (a call to no
+                    // capability, or a row from before the column).
+                    r.supplier.map(|s| s.word()).unwrap_or("-")
                 );
             }
             0

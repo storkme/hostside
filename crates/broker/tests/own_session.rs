@@ -20,8 +20,6 @@ const HOST: &str = "api.ownsandbox.example";
 const PATH: &str = "/items/{id}";
 const REVOKED_RESUME: &str = "this sandbox was revoked by an operator: a resume may not give it the client's own capabilities";
 const REVOKED_COPY: &str = "source.from is a sandbox an operator revoked: a copy of it may not carry the client's own capabilities";
-/// SPEC.md, *A client's own capabilities*: the one sentence, wherever a grant is named `own.…`.
-const OWN_GRANT: &str = "a grant may not be named own.<name>: that prefix is a client's own capabilities, sent as own with a sandbox and never granted";
 
 // ------------------------------------------------------------------ the config
 
@@ -43,20 +41,20 @@ fn key() -> String {
     format!("{}{}", "t_", "0wn-K9e2F6a1B4c7D8e3F5a0")
 }
 
-/// A part with two capabilities: the names are kept sorted, `own.search` before `own.weather`.
+/// A part with two capabilities: the names are kept sorted, `search.items` before `weather.now`.
 fn own() -> Value {
     json!({
         "upstreams": {"search": {"kind": "http", "base": format!("https://{HOST}/v1"), "auth": {"kind": "bearer"}}},
         "capabilities": {
-            "own.weather": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/weather"},
-            "own.search": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH},
+            "weather.now": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/weather"},
+            "search.items": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH},
         },
         "keys": {"search": key()},
     })
 }
 
 fn names() -> Value {
-    json!(["own.search", "own.weather"])
+    json!(["search.items", "weather.now"])
 }
 
 fn needles() -> [String; 3] {
@@ -151,15 +149,21 @@ async fn the_object_the_fleet_list_and_the_row_say_the_names_while_the_session_r
     assert_eq!(r.status, 201, "{}", text(&r));
     let with = r.json()["name"].as_str().unwrap().to_string();
     assert_eq!(r.json()["own"], names(), "the create's answer: {}", text(&r));
-    assert_eq!(kept(&h, &with).as_deref(), Some(r#"["own.search","own.weather"]"#), "the row: the names alone, sorted");
+    assert_eq!(kept(&h, &with).as_deref(), Some(r#"["search.items","weather.now"]"#), "the row: the names alone, sorted");
     assert_eq!(get(&h, &with).await["own"], names());
     assert_eq!(listed(&h, &with).await["own"], names());
     assert_eq!(controlled(&h, &with).await["own"], names(), "the control socket's view says the same names");
+    // The client has no grant on the host's menu, and the sandbox is still granted names: its
+    // object says `grants`, the client's names in it (proposal 0016, `R-104`).
+    assert_eq!(r.json()["grants"], names(), "the create's answer: {}", text(&r));
+    assert_eq!(get(&h, &with).await["grants"], names());
+    assert_eq!(listed(&h, &with).await["grants"], names());
     // A sandbox made without the field has no key anywhere, and NULL in the row.
     let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"persistent": true}))).await;
     assert_eq!(r.status, 201, "{}", text(&r));
     let bare = r.json()["name"].as_str().unwrap().to_string();
     assert!(r.json().get("own").is_none(), "no key at all: {}", text(&r));
+    assert!(r.json().get("grants").is_none(), "no menu grant and no name granted: no key: {}", text(&r));
     assert!(get(&h, &bare).await.get("own").is_none());
     assert!(listed(&h, &bare).await.get("own").is_none());
     assert!(controlled(&h, &bare).await.get("own").is_none());
@@ -210,7 +214,7 @@ async fn a_deadline_a_crash_and_a_guest_gone_take_the_names_with_the_session() {
     let h = start_with(may).await;
     let name = h.create(ME, json!({"own": own(), "persistent": true})).await;
     let vm = h.vm_id(&name);
-    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["own.search","own.weather"]"#));
+    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["search.items","weather.now"]"#));
     // The deadline: the runner ended the guest; the sweep records the end.
     {
         let mut f = h.fake.lock().unwrap();
@@ -247,11 +251,11 @@ async fn a_deadline_a_crash_and_a_guest_gone_take_the_names_with_the_session() {
 async fn a_call_the_runner_refuses_for_the_part_writes_no_names_ever() {
     use common::fake_runner::Own;
     let h = start_with(may).await;
-    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability own.search".into(), word: "per_day".into() };
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability search.items".into(), word: "per_day".into() };
     let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"own": own(), "persistent": true}))).await;
     assert_eq!((r.status, r.code().as_str()), (422, "broker_own_refused"), "{}", text(&r));
     assert_eq!(h.sql::<i64>("SELECT count(*) FROM sandboxes WHERE own IS NOT NULL"), 0);
-    assert!(!holds(&db_bytes(&h), "own.search") && !holds(&db_bytes(&h), "own.weather"), "no name anywhere, the audit rows included");
+    assert!(!holds(&db_bytes(&h), "search.items") && !holds(&db_bytes(&h), "weather.now"), "no name anywhere, the audit rows included");
     // The same from a runner from before the field, for a create and for a resume.
     let name = h.create(ME, json!({"persistent": true})).await;
     h.stop(ME, &name).await;
@@ -260,7 +264,7 @@ async fn a_call_the_runner_refuses_for_the_part_writes_no_names_ever() {
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
     assert_eq!(h.status_of(&name), "stopped");
     assert_eq!(h.sql::<i64>("SELECT count(*) FROM sandboxes WHERE own IS NOT NULL"), 0);
-    assert!(!holds(&db_bytes(&h), "own.search"), "no name anywhere");
+    assert!(!holds(&db_bytes(&h), "search.items"), "no name anywhere");
 }
 
 // ------------------------------------------------------------------ the revoke
@@ -275,7 +279,7 @@ async fn a_call_the_runner_refuses_for_the_part_writes_no_names_ever() {
 async fn a_revoke_of_a_running_session_with_own_capabilities_sends_revoke_and_names_what_it_removed() {
     let h = start_ctl_with(may).await;
     let name = h.create(ME, json!({"own": own(), "persistent": true})).await;
-    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["own.search","own.weather"]"#));
+    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["search.items","weather.now"]"#));
     let r = revoke(&h, &name).await;
     assert_eq!(r.status, 200, "{}", text(&r));
     let v = r.json();
@@ -293,9 +297,10 @@ async fn a_revoke_of_a_running_session_with_own_capabilities_sends_revoke_and_na
     assert!(controlled(&h, &name).await.get("own").is_none());
     assert_eq!(h.status_of(&name), "running", "and the session runs on");
     // The audit row of the grants names what was removed; the admin's line says it.
-    assert_eq!(last_audit(&h, "grants", &name), json!({"from": [], "to": [], "by": "control", "own": ["own.search", "own.weather"]}));
+    // Its `own` would be the names held after, which are none: those taken are `own_revoked`.
+    assert_eq!(last_audit(&h, "grants", &name), json!({"from": ["search.items", "weather.now"], "to": [], "by": "control", "own_revoked": ["search.items", "weather.now"]}));
     let line = admin_line(&h, "grants");
-    assert!(line.contains(&name) && line.contains("[] -> [] (by control), own capabilities own.search,own.weather removed"), "{line}");
+    assert!(line.contains(&name) && line.contains("search.items,weather.now -> [] (by control), own capabilities search.items,weather.now removed"), "{line}");
     // A second revoke changes nothing and removed nothing, but asks the runner again, with
     // `revoke`: capabilities remain enabled for this session.
     let again = revoke(&h, &name).await;
@@ -331,7 +336,7 @@ async fn a_revoke_of_a_running_session_with_own_capabilities_sends_revoke_and_na
     // The client's line (`hostsided control revoke`) says it too, for another such session.
     let cli = h.create(ME, json!({"own": own()})).await;
     let line = hostsided::control::cli(&["revoke".into(), cli.clone(), "--socket".into(), h.csock().display().to_string()]).await.unwrap();
-    assert!(line.contains("revoked, profile deny-all; own capabilities removed: own.search,own.weather"), "{line}");
+    assert!(line.contains("revoked, profile deny-all; own capabilities removed: search.items,weather.now"), "{line}");
     assert_eq!(grants_calls(&h).last().unwrap().clone(), json!({"grants": {}, "revoke": true}));
     assert_eq!(kept(&h, &cli), None);
     // `hostsided control ls --json` says none for any of them now.
@@ -390,9 +395,9 @@ async fn a_revoke_the_runner_does_not_confirm_fails_closed_and_the_names_go_with
     let stopped = notices.iter().find(|n| n["type"] == "stopped").unwrap();
     assert_eq!((stopped["reason"].as_str(), stopped["sandbox"].as_str()), (Some("control"), Some(name.as_str())));
     let row = last_audit(&h, "stop", &name);
-    assert_eq!(row, json!({"by": "control", "reason": "revoke_fallback", "own": ["own.search", "own.weather"]}), "{row}");
+    assert_eq!(row, json!({"by": "control", "reason": "revoke_fallback", "own_revoked": ["search.items", "weather.now"]}), "{row}");
     let line = admin_line(&h, "stop");
-    assert!(line.trim_end().ends_with(", own capabilities own.search,own.weather removed"), "{line}");
+    assert!(line.trim_end().ends_with(", own capabilities search.items,weather.now removed"), "{line}");
     assert!(line.contains(&name), "{line}");
     let m = h.metrics().await;
     assert!(m.contains("hostside_control_actions_total{action=\"revoke_stop\"} 1"), "{m}");
@@ -431,7 +436,8 @@ async fn failed_stop_keeps_own_names_until_revoke_succeeds() {
     assert!(r.json().get("own_removed").is_none());
     assert_eq!(h.sql::<i64>(&format!("SELECT revoked FROM sandboxes WHERE name = '{name}'")), 1);
     assert_eq!(h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'")), "deny-all");
-    assert_eq!(get(&h, &name).await["grants"], json!([]));
+    // Still running, the session holds its own capabilities, so the object says them as granted.
+    assert_eq!(get(&h, &name).await["grants"], names());
     assert_eq!(get(&h, &name).await["own"], names());
     assert_eq!(controlled(&h, &name).await["own"], names());
     assert!(kept(&h, &name).is_some());
@@ -441,7 +447,8 @@ async fn failed_stop_keeps_own_names_until_revoke_succeeds() {
     let r = revoke(&h, &name).await;
     assert_eq!(r.status, 200, "{}", text(&r));
     assert_eq!(r.json()["own_removed"], names());
-    assert_eq!(last_audit(&h, "grants", &name)["own"], names());
+    assert_eq!(last_audit(&h, "grants", &name)["own_revoked"], names());
+    assert!(last_audit(&h, "grants", &name).get("own").is_none());
     assert_eq!(kept(&h, &name), None);
 }
 
@@ -481,66 +488,103 @@ async fn a_revoke_of_a_stopped_sandbox_sends_nothing_and_the_field_is_refused_fr
     assert_eq!(h.reqs().len(), before, "and nothing was sent for the refused resume either");
 }
 
-// ------------------------------------------------------------------ a grant may not be named own.…
+// ------------------------------------------------------------------ one name, one capability
 
-/// One refusal, `broker_refused` (403) with the code and the sentence alone, naming nothing of
-/// the request, wherever a request names a grant `own.…`: a create's, a resume's and a grants
-/// change's `grants`, a `narrow`'s key and a `limits`' key. Nothing reaches the runner.
+/// A part whose one capability is named as a grant of the menu's is: `git.push`.
+fn own_git_push() -> Value {
+    json!({
+        "upstreams": {"search": {"kind": "http", "base": format!("https://{HOST}/v1"), "auth": {"kind": "bearer"}}},
+        "capabilities": {"git.push": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH}},
+        "keys": {"search": key()},
+    })
+}
+
+const OWN_NARROWED: &str = "narrow and limits are of grants from the host's menu; a capability the sandbox's own part has is the client's, and takes neither";
+const OWN_IN_GRANT_SET: &str = "a grant set, or a resume's stored grants, selects capabilities of the host's menu only, and this sandbox's own part has a capability of a name it has: write grants out";
+
+/// Proposal 0016, `R-88`: in one sandbox a name is one capability. Where the sandbox's own part
+/// has a name, it is the client's: a `grants` that names it takes the client's and nothing of the
+/// menu's (the runner is sent no grant of it, the row stores none), a `narrow` or a `limits` that
+/// names it is refused, and a grant set that selects it is refused. A name the part does not have
+/// is a grant of the menu's whatever its spelling (`R-102`): `own.x` is an unknown grant, and a
+/// config may name a grant `own.x`.
 #[tokio::test]
-async fn a_grant_named_own_dot_is_refused_in_one_sentence_everywhere_a_request_names_a_grant() {
-    let h = start_with(with_git_push).await;
-    let refused = |r: &Resp, what: &str| {
-        assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"), "{what}: {}", text(r));
-        assert_eq!(r.json()["error"], json!({"code": "broker_refused", "message": OWN_GRANT}), "{what}: {}", text(r));
+async fn a_name_the_own_part_has_is_the_client_s_in_that_sandbox() {
+    let h = start_ctl_with(|s| with_git_push(s).replacen("[clients.chatbot-a]\n", "[clients.chatbot-a]\ngrant_sets = { push = [\"git.push\"] }\n", 1)).await;
+    let says = |r: &Resp, status: u16, code: &str, message: &str, what: &str| {
+        assert_eq!((r.status, r.code().as_str()), (status, code), "{what}: {}", text(r));
+        assert_eq!(r.json()["error"]["message"], message, "{what}: {}", text(r));
     };
     let before = h.reqs().len();
-    // A create's grants, narrow and limits.
-    for body in [
-        json!({"grants": ["own.x"]}),
-        json!({"grants": ["git.push", "own.x"]}),
-        json!({"grants": ["git.push"], "narrow": {"own.x": {"repos": ["org/repo"]}}}),
-        json!({"grants": ["git.push"], "limits": {"own.x": {"per_minute": 1}}}),
-        json!({"narrow": {"own.x": {}}}),
+    for (body, message) in [
+        (json!({"own": own_git_push(), "grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/repo"]}}}), OWN_NARROWED),
+        (json!({"own": own_git_push(), "grants": ["git.push"], "limits": {"git.push": {"per_minute": 1}}}), OWN_NARROWED),
+        (json!({"own": own_git_push(), "grant_set": "push"}), OWN_IN_GRANT_SET),
     ] {
         let r = h.call(ME, "POST", "/v1/sandboxes", Some(body.clone())).await;
-        refused(&r, &format!("a create with {body}"));
+        says(&r, 403, "broker_refused", message, &format!("a create with {body}"));
+    }
+    // A name of neither the part nor the menu is unknown, whatever its spelling.
+    for name in ["own.x", "search.items"] {
+        let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"grants": [name]}))).await;
+        says(&r, 403, "broker_widen", &format!("capability grant {name:?} is not configured for this client"), name);
     }
     assert_eq!(h.sql::<i64>("SELECT count(*) FROM sandboxes"), 0, "nothing was made");
     assert_eq!(h.reqs().len(), before, "and the runner was asked for none of them");
-    // A resume's, and a grants change's.
-    let name = h.create(ME, json!({"grants": ["git.push"], "persistent": true})).await;
-    h.stop(ME, &name).await;
-    for body in [
-        json!({"grants": ["own.x"]}),
-        json!({"grants": ["git.push"], "narrow": {"own.x": {}}}),
-        json!({"grants": ["git.push"], "limits": {"own.x": {"per_minute": 1}}}),
-    ] {
-        let r = resume(&h, &name, body.clone()).await;
-        refused(&r, &format!("a resume with {body}"));
-    }
-    assert_eq!(h.status_of(&name), "stopped");
+
+    // `grants` naming it: the client's. The runner is sent the part and no grant of that name.
+    let name = h.create(ME, json!({"own": own_git_push(), "grants": ["git.push"], "persistent": true})).await;
+    let asked = h.reqs_to("POST", "/v1/vms");
+    let sent = asked.last().unwrap().json();
+    assert!(sent["grants"].get("git.push").is_none(), "no grant of the menu's of that name: {sent}");
+    assert!(sent["own"]["capabilities"].get("git.push").is_some(), "{sent}");
+    assert_eq!(h.sql::<String>(&format!("SELECT grants FROM sandboxes WHERE name = '{name}'")), "[]", "the row stores no grant of the client's name");
+    let o = get(&h, &name).await;
+    assert_eq!((o["grants"].clone(), o["own"].clone()), (json!(["git.push"]), json!(["git.push"])), "granted, and the client's: {o}");
+    assert_eq!(controlled(&h, &name).await["grants"], json!(["git.push"]));
+
+    // A grants change naming it: the client's again, and the change's row says whose.
+    let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": ["git.push"]}))).await;
+    assert_eq!(r.status, 200, "{}", text(&r));
+    assert_eq!(grants_calls(&h).last().unwrap().clone(), json!({"grants": {}}), "no grant of the menu's of that name");
+    let row = last_audit(&h, "grants", &name);
+    assert_eq!((row["from"].clone(), row["to"].clone(), row["own"].clone()), (json!(["git.push"]), json!(["git.push"]), json!(["git.push"])), "granted names, and whose: {row}");
+    assert_eq!(last_audit(&h, "create", &name)["grants"], json!(["git.push"]));
+    // A resume of the running sandbox boots nothing; its row says what the session holds.
     let r = resume(&h, &name, json!({})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    for body in [
-        json!({"grants": ["own.x"]}),
-        json!({"grants": [], "narrow": {"own.x": {}}}),
-        json!({"grants": ["git.push"], "limits": {"own.x": {"per_minute": 1}}}),
+    let row = last_audit(&h, "resume", &name);
+    assert_eq!((row["grants"].clone(), row["own"].clone()), (json!(["git.push"]), json!(["git.push"])), "{row}");
+    for (body, code, message) in [
+        (json!({"grants": [], "narrow": {"git.push": {}}}), "broker_refused", OWN_NARROWED),
+        (json!({"grant_set": "push"}), "broker_refused", OWN_IN_GRANT_SET),
+        (json!({"grants": ["own.x"]}), "broker_widen", "capability grant \"own.x\" is not configured for this client"),
     ] {
         let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(body.clone())).await;
-        refused(&r, &format!("a grants change with {body}"));
+        says(&r, 403, code, message, &format!("a grants change with {body}"));
     }
-    assert_eq!(h.reqs_to("PUT", "/grants").len(), 0, "the runner was asked for none of them");
-    assert_eq!(h.sql::<String>(&format!("SELECT grants FROM sandboxes WHERE name = '{name}'")), r#"["git.push"]"#, "and the row's grants stand");
-    // The same name in the config (a client's grant, a grant set's entry): refused at load and by
-    // `--check-config`, as other bad grant names are, in the same sentence (the config's own
-    // tests in `config.rs` have the load; this is the command).
+
+    // Stopped, it has no part: the name is the menu's again, and the object says the row's grants.
+    h.stop(ME, &name).await;
+    assert_eq!(get(&h, &name).await["grants"], json!([]));
+    // A resume that boots the part again with the stored grants is judged the same way.
+    let r = resume(&h, &name, json!({"own": own_git_push(), "grants": ["git.push"], "limits": {"git.push": {"per_minute": 1}}})).await;
+    says(&r, 403, "broker_refused", OWN_NARROWED, "a resume with limits");
+    let r = resume(&h, &name, json!({"grants": ["git.push"]})).await;
+    assert_eq!(r.status, 200, "a resume with no part grants the menu's: {}", text(&r));
+    assert_eq!(h.sql::<String>(&format!("SELECT grants FROM sandboxes WHERE name = '{name}'")), r#"["git.push"]"#);
+    h.stop(ME, &name).await;
+    let r = resume(&h, &name, json!({"own": own_git_push()})).await;
+    says(&r, 403, "broker_refused", OWN_IN_GRANT_SET, "a resume whose stored grants name the part's");
+    assert_eq!(h.status_of(&name), "stopped");
+
+    // A config may name a grant `own.x` (R-102): `--check-config` takes it.
     let mut cfg = may(base_config("/nonexistent.sock", "/nonexistent", 0));
     cfg = cfg.replacen("[clients.chatbot-a]\n", "[clients.chatbot-a]\ngrants.\"own.x\" = { scope = {} }\n", 1);
     let path = h.dir.join("own-grant.toml");
     std::fs::write(&path, &cfg).unwrap();
     let (code, _out, err) = check_config(&path);
-    assert_ne!(code, Some(0), "`--check-config` refuses it: {err}");
-    assert!(err.contains(&format!("client {ME}: {OWN_GRANT}")) && !err.contains("\"own.x\""), "{err}");
+    assert_eq!(code, Some(0), "`--check-config` takes it: {err}");
 }
 
 /// A grants change on a running session with own capabilities is a grants change: the runner gets
@@ -549,14 +593,22 @@ async fn a_grant_named_own_dot_is_refused_in_one_sentence_everywhere_a_request_n
 async fn a_grants_change_leaves_a_session_s_own_capabilities_and_the_row_s_names_alone() {
     let h = start_ctl_with(with_git_push).await;
     let name = h.create(ME, json!({"grants": ["git.push"], "own": own()})).await;
-    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["own.search","own.weather"]"#));
+    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["search.items","weather.now"]"#));
+    // Granted: the menu's and the client's, one list, sorted; `own` says which are the client's.
+    let all = json!(["git.push", "search.items", "weather.now"]);
+    assert_eq!(get(&h, &name).await["grants"], all);
+    assert_eq!(controlled(&h, &name).await["grants"], all);
+    assert_eq!(last_audit(&h, "create", &name)["grants"], all);
     let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": []}))).await;
     assert_eq!(r.status, 200, "{}", text(&r));
     assert_eq!(r.json()["own"], names(), "the answer still says them");
+    assert_eq!(r.json()["grants"], names(), "the client's stay granted");
+    let row = last_audit(&h, "grants", &name);
+    assert_eq!((row["from"].clone(), row["to"].clone(), row["own"].clone()), (all.clone(), names(), names()), "{row}");
     let asked = grants_calls(&h);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0], json!({"grants": {}}), "a grants change, no revoke in it");
-    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["own.search","own.weather"]"#), "the row's names are as they were");
+    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["search.items","weather.now"]"#), "the row's names are as they were");
     assert_eq!(controlled(&h, &name).await["own"], names());
     // Back again, with a narrow: the same.
     let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": ["git.push"], "narrow": {"git.push": {"repos": ["org/repo"]}}}))).await;
@@ -564,10 +616,14 @@ async fn a_grants_change_leaves_a_session_s_own_capabilities_and_the_row_s_names
     assert_eq!(r.json()["own"], names());
     assert_eq!(grants_calls(&h).len(), 2);
     assert!(grants_calls(&h).iter().all(|b| b.get("revoke").is_none()), "{:?}", grants_calls(&h));
-    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["own.search","own.weather"]"#));
+    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["search.items","weather.now"]"#));
     assert_eq!(h.status_of(&name), "running");
-    // A revoke, now, is the revoke: `revoke: true`, and the names go.
+    // A revoke, now, is the revoke: `revoke: true`, and the names go. Its row says everything
+    // that was granted before it, the client's among the menu's.
     revoke(&h, &name).await;
+    let row = last_audit(&h, "grants", &name);
+    assert_eq!((row["from"].clone(), row["to"].clone(), row["own_revoked"].clone()), (all, json!([]), names()), "{row}");
+    assert!(row.get("own").is_none(), "none is held after: {row}");
     assert_eq!(grants_calls(&h).last().unwrap().clone(), json!({"grants": {}, "revoke": true}));
     assert_eq!(kept(&h, &name), None);
 }
@@ -595,5 +651,5 @@ async fn a_database_from_before_the_column_opens_and_reads_as_no_names() {
     // A session booted now keeps its names as ever, on the same database.
     let name = h.create(ME, json!({"own": own()})).await;
     assert_eq!(get(&h, &name).await["own"], names());
-    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["own.search","own.weather"]"#));
+    assert_eq!(kept(&h, &name).as_deref(), Some(r#"["search.items","weather.now"]"#));
 }

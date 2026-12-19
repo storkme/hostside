@@ -347,10 +347,16 @@ fn what_base(r: &AuditRow) -> String {
             if d["by"] == "control" {
                 out += " (by control)";
             }
-            // A revoke's row: the client's own capabilities it removed with the grants, by name.
+            // The client's own capabilities held after the change (proposal 0016, `R-104`), by
+            // name; a revoke's names those it took as `own_revoked` (a row from before, as `own`).
             let own = names(&d["own"]);
-            if !own.is_empty() {
+            let revoked = names(&d["own_revoked"]);
+            if !revoked.is_empty() {
+                out += &format!(", own capabilities {revoked} removed");
+            } else if !own.is_empty() && d["by"] == "control" {
                 out += &format!(", own capabilities {own} removed");
+            } else if !own.is_empty() {
+                out += &format!(", own capabilities {own}");
             }
             out
         }
@@ -395,8 +401,11 @@ fn what_base(r: &AuditRow) -> String {
                 out += if d["held"] == true { " (by control, held)" } else { " (by control)" };
             }
             // A revoke that stopped the guest: the client's own capabilities that went with the
-            // session, by name.
-            let own = names(&d["own"]);
+            // session, by name (`own_revoked`; a row from before has them as `own`).
+            let own = match names(&d["own_revoked"]) {
+                s if s.is_empty() => names(&d["own"]),
+                s => s,
+            };
             if !own.is_empty() {
                 out += &format!(", own capabilities {own} removed");
             }
@@ -478,6 +487,30 @@ fn what_base(r: &AuditRow) -> String {
                 .unwrap_or_default();
             if !shown.is_empty() {
                 out += &format!("; names: {}", shown.join("; "));
+            }
+            // Each capability called, with who supplied it after its name (proposal 0016, `R-104`):
+            // a client's may carry a menu's name.
+            let caps: Vec<String> = d["caps"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(name, c)| {
+                            let mut s = clean(name);
+                            if let Some(supplier) = c["supplier"].as_str() {
+                                s += &format!(" {}", clean(supplier));
+                            }
+                            s += &format!(" {}", text(&c["granted"]));
+                            let refused: Vec<String> = c["refused"].as_object().map(|w| w.iter().map(|(k, n)| format!("{} {}", clean(k), text(n))).collect()).unwrap_or_default();
+                            if !refused.is_empty() {
+                                s += &format!(" (refused: {})", refused.join(", "));
+                            }
+                            s
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !caps.is_empty() {
+                out += &format!("; capabilities: {}", caps.join("; "));
             }
             // HS-111: the setting the session ran with, and its records' state.
             out += &format!("; connections {}", text(&d["connections"]));
@@ -929,6 +962,34 @@ mod tests {
         // None: nothing is said.
         assert_eq!(what(&mk(kind::CREATE, json!({"persistent": true, "vcpus": 1, "mem_mb": 512, "disk_mb": 1024, "profiles": ["github"]}))), "profile github, persistent, 1 vcpu, 512 MiB, disk 1024 MiB");
         assert_eq!(what(&mk(kind::RESUME, json!({"was": "stopped", "profiles": ["github"]}))), "was stopped, profile github");
+    }
+
+    /// A session's capabilities, each with who supplied it after its name, and a grants change
+    /// with the names the session held from its client (proposal 0016, `R-104`).
+    #[test]
+    fn what_says_each_capability_s_supplier_after_its_name() {
+        let mk = |kind: &str, details: Value| AuditRow { id: 1, at: 0, client: "maker".into(), sandbox: Some("sw-maker-1".into()), kind: kind.into(), details };
+        let ended = what(&mk(
+            kind::SESSION,
+            json!({"session": "s-1", "end": "stop", "runner_reason": "halt", "usage": {}, "connections": "off", "caps": {
+                "git.fetch": {"granted": 2, "refused": {}, "supplier": "client"},
+                "a.read": {"granted": 1, "refused": {"quota": 1}, "supplier": "host"},
+                "(others)": {"granted": 0, "refused": {"not_granted": 1}},
+            }}),
+        ));
+        assert!(ended.contains("; capabilities: (others) 0 (refused: not_granted 1); a.read host 1 (refused: quota 1); git.fetch client 2;"), "{ended}");
+        let changed = what(&mk(kind::GRANTS, json!({"from": ["a.read", "git.fetch"], "to": ["git.fetch"], "own": ["git.fetch"]})));
+        assert_eq!(changed, "a.read,git.fetch -> git.fetch, own capabilities git.fetch");
+        let revoked = what(&mk(kind::GRANTS, json!({"from": ["a.read", "git.fetch"], "to": [], "by": "control", "own_revoked": ["git.fetch"]})));
+        assert_eq!(revoked, "a.read,git.fetch -> [] (by control), own capabilities git.fetch removed");
+        let older = what(&mk(kind::GRANTS, json!({"from": ["a.read"], "to": [], "by": "control", "own": ["git.fetch"]})));
+        assert_eq!(older, "a.read -> [] (by control), own capabilities git.fetch removed", "a row from before own_revoked");
+        // A revoke's fallback stop row, and one from before `own_revoked`.
+        let stopped = what(&mk(kind::STOP, json!({"was": "running", "by": "control", "reason": "revoke_fallback", "own_revoked": ["git.fetch"]})));
+        assert_eq!(stopped, "was running (by control), own capabilities git.fetch removed");
+        let older = what(&mk(kind::STOP, json!({"was": "running", "by": "control", "reason": "revoke_fallback", "own": ["git.fetch"]})));
+        assert_eq!(older, "was running (by control), own capabilities git.fetch removed", "a stop row from before own_revoked");
+        assert_eq!(what(&mk(kind::STOP, json!({"was": "running"}))), "was running");
     }
 
     #[test]

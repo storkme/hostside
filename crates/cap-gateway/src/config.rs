@@ -1231,12 +1231,6 @@ impl Config {
             bad.extend(check_upstream(name, up, &paths).into_iter().map(|f| f.message));
         }
         for (name, cap) in &self.capabilities {
-            // `own.` is the prefix of a trusted client's own capabilities (proposal 0013, `H-58`):
-            // they are sent with a sandbox's registration and held by that sandbox alone, never by
-            // the menu, so a menu entry under it would be refused by every call.
-            if name.starts_with(crate::own::PREFIX) {
-                bad.push(format!("capabilities.{name:?}: a name may not begin {:?}: the prefix is a trusted client's own capabilities', sent with its sandbox's registration and held there alone", crate::own::PREFIX));
-            }
             bad.extend(check_capability(&self.upstreams, name, cap).into_iter().map(|f| f.message));
         }
         let mut uids: BTreeMap<u32, &str> = BTreeMap::new();

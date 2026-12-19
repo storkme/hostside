@@ -272,6 +272,78 @@ fn audit_says_the_old_names_warning_as_the_check_does() {
     assert_eq!((out.stdout.as_slice(), out.stderr.as_slice()), (b"".as_slice(), b"".as_slice()));
 }
 
+/// Proposal 0016, `R-104`: each row says who supplied its capability, in a last column so that
+/// every column before it stays where it was; `-` for a row with none.
+#[test]
+fn audit_prints_each_row_s_supplier_last() {
+    use hostside_gateway::own::Supplier;
+    use hostside_gateway::store::{AuditRow, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("audit.db"), 30).unwrap();
+    let row = |ts_ms: i64, capability: &str, supplier: Option<Supplier>| AuditRow {
+        ts_ms,
+        caller: "vm",
+        client: "dev".into(),
+        sandbox: "sb".into(),
+        session: "s1".into(),
+        capability: capability.into(),
+        supplier,
+        method: "GET".into(),
+        target: "/x".into(),
+        outcome: "granted".into(),
+        end: "ok",
+        status: 200,
+        duration_ms: 1,
+        req_bytes: 2,
+        resp_bytes: 3,
+    };
+    let now = hostside_gateway::store::now_ms();
+    store.audit(row(now, "git.fetch", Some(Supplier::Client)));
+    store.audit(row(now + 1, "git.fetch", Some(Supplier::Host)));
+    store.audit(row(now + 2, "(others)", None));
+    store.flush_blocking();
+    drop(store);
+    let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
+    let out = Command::new(BIN).arg("audit").arg("--config").arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rows: Vec<Vec<String>> = lines(&out.stdout).iter().map(|l| l.split('\t').map(String::from).collect()).collect();
+    let mut seen: Vec<(String, String)> = rows.iter().map(|r| (r[5].clone(), r.last().unwrap().clone())).collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [("(others)", "-"), ("git.fetch", "client"), ("git.fetch", "host")].map(|(a, b)| (a.to_string(), b.to_string())),
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|r| r.len() == 14), "{rows:?}");
+}
+
+/// An audit database the gateway has not opened since the supplier column came is read as it is:
+/// every row's supplier `-`, and the database left without the column.
+#[test]
+fn audit_reads_a_database_from_before_the_supplier_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = hostside_gateway::store::Store::open(&dir.path().join("audit.db"), 30).unwrap();
+    store.flush_blocking();
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.path().join("audit.db")).unwrap();
+    conn.execute_batch("ALTER TABLE cap_audit DROP COLUMN supplier").unwrap();
+    conn.execute(
+        "INSERT INTO cap_audit (ts_ms, caller, agent, sandbox, session, capability, method, target, outcome, end, status, duration_ms, req_bytes, resp_bytes) VALUES (?1, 'vm', 'dev', 'sb', 's1', 'git.fetch', 'GET', '/x', 'granted', 'ok', 200, 1, 2, 3)",
+        [hostside_gateway::store::now_ms()],
+    )
+    .unwrap();
+    drop(conn);
+    let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
+    let out = Command::new(BIN).arg("audit").arg("--config").arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rows = lines(&out.stdout);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].starts_with(|c: char| c.is_ascii_digit()) && rows[0].ends_with("\t-") && rows[0].contains("\tgit.fetch\t"), "{rows:?}");
+    let conn = rusqlite::Connection::open(dir.path().join("audit.db")).unwrap();
+    let has: i64 = conn.query_row("SELECT count(*) FROM pragma_table_info('cap_audit') WHERE name = 'supplier'", [], |r| r.get(0)).unwrap();
+    assert_eq!(has, 0, "the reader added nothing");
+}
+
 #[test]
 fn a_grant_is_judged_against_the_default_ceiling() {
     let dir = tempfile::tempdir().unwrap();

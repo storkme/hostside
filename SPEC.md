@@ -439,12 +439,16 @@ answer, the list, a show and `/v1/status`.
   deletes the sandbox then (see *Sweep*).
 
 `grants` is present in the sandbox object when this client has configured
-grants, or when this sandbox has stored grant names. It is an array of active
-grant names, including `[]`; otherwise the key is omitted. The same rule
+grants, or when this sandbox is granted a name. It is an array of the names
+granted, sorted, including `[]`; otherwise the key is omitted. While the
+sandbox runs, the client's own capabilities its session holds are among
+them, as each is granted with its sandbox; `own` beside it says which they
+are, so a name's supplier (`host`, the menu's, or `client`) follows from
+whether `own` has it (proposal 0016, `R-104`). The same rule
 applies to sandbox objects nested in `/v1/status` and in the sandbox list.
 
 `own` is the names of the client's own capabilities the running session has
-(*A client's own capabilities*), sorted, `"own": ["own.search", "own.weather"]`,
+(*A client's own capabilities*), sorted, `"own": ["search.items", "weather.now"]`,
 and is present only while the sandbox runs and the session has some: a
 stopped one, a gone one and a session booted without the field have no key,
 in every object (a create's answer, a resume's, the list, a show and
@@ -727,7 +731,7 @@ and bounds, but read from the runner, never from the audit:
            "pastebin.com": {"granted": 0, "refused": {"not_allowed": 3}},
            "files.pythonhosted.org": {"granted": 7, "refused": {}, "warned": {"tls_name": 1}},
            "(others)": {"granted": 0, "refused": {"not_allowed": 12}}},
- "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}}}}
+ "caps": {"github.pr": {"granted": 2, "refused": {"too_large": 1}, "supplier": "host"}}}
 ```
 
 - **`live: true`** is the running session's, read now: the proxy's counters
@@ -751,7 +755,10 @@ and bounds, but read from the runner, never from the audit:
   closed words, whole counts, bounds and `(others)` as `refused`; with no
   warning anywhere the answer is as it was. **`caps`** are capability names, by the gateway's
   words (`too_large`, `rate_limit`, …); `{}` for a sandbox without
-  capabilities. Both are the guest's choosing: kept as the audit keeps them
+  capabilities. Each has **`supplier`**, `host` (the operator's menu) or
+  `client` (the sandbox's own capabilities), as the gateway says it
+  (proposal 0016, `R-104`); `(others)` has none, nor a count from a gateway
+  or a session from before it was said. Both are the guest's choosing: kept as the audit keeps them
   (name-shaped keys, closed words, whole counts; `names` within 20 KiB of
   JSON and `caps` within 8 KiB, the rest folded into `(others)`), never
   logged, never in a notice.
@@ -979,7 +986,7 @@ which may name a path of its host's, stays in the broker's log).
 |---|---|---|
 | `broker_bad_request` | 400 | malformed JSON, a bad ID, a bad field type; a keys renewal body with another top-level key or without `keys` as an object of strings; a create or resume `wait_ms` that is not a whole number from 1 to 3600000; a body the agent judged malformed (a path not under `/work`); a trusted client's `vcpus`, `mem_mib`, `disk_mib`, `timeout_ms` or extend `ms` past any runner's ceiling (*Trusted clients*: the message names the ceiling); a request's body that did not arrive within 60 s; a session or an extend longer than the host allows one session (the runner's `too_long`; the message names the host's most, so the client asks for less); a guest over a host maximum (the runner's `too_big`; its message names that maximum); a create's or a resume's body over the runner's 64 KiB once its names, grants and own capabilities are written out, refused by the broker before that body is sent (one fixed sentence: `this request is too big for the host's runner once its names, grants and own capabilities are written out`; a resume's disk growth, if it asked for one, has been made by then and stays made; *A client's own capabilities*); a keys renewal body over the runner's 64 KiB once written out, refused before it is sent (`this request is too big for the host's runner once its keys are written out`); an environment's name off its rule in a path (in a create's `source` it is `broker_refused`), both keys of one pair in its defaults, an environment `PUT` whose sandbox was made from that environment, a create's `disk_mib` below its environment's (*Environments*); `profile` with `profiles`, a `profiles` that is not one to eight names with none twice, a profile that stands alone named with another, a list whose union holds more than 100 names (*Profiles that compose*); an `allow` that is not an array of one or more strings, an entry of it that is not a host name or a `*.` entry (the message names the rule's word), a profile that allows every host named with `allow`, a union of profiles and names of more than 100 (*A client's own hosts*) |
 | `broker_unknown_profile` | 400 | a profile it names, alone or in a list, isn't one of this client's; the message names the first that is not and lists the client's own, as `/v1/status` gives them in `profiles`: `no profile "nosuch" for this client (has: deny-all, deps-npm)` |
-| `broker_refused` | 403 | a keys renewal by a client that may not send `own`, or on a running sandbox without an own part; a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*); a resume of a sandbox that is not persistent (`a non-persistent sandbox has nothing to resume`); `allow` from a client that may not name its own hosts (one without the key, or a trusted one whose config writes `profiles`), in a create, a profile change or an environment's defaults (*A client's own hosts*); an `own` from a client that may not send it (one without `trusted`, or a trusted one whose config writes `profiles` or `widen`), on a create or a resume, whatever the part holds; a grant named `own.…` in a create's or a resume's `grants`, in `PUT …/grants`, in a `narrow`, in a `limits` or in a grant set, in one fixed sentence (*A client's own capabilities*) |
+| `broker_refused` | 403 | a keys renewal by a client that may not send `own`, or on a running sandbox without an own part; a forbidden field or value (env on persistent, an unknown create field, a `source` that isn't one of git, from and environment, `42` included, a `source.from` or `source.environment` that is not a name, an unknown key in an environment's defaults, …); an upload the agent refused whole (`reason`: `escape`, `unsupported_entry`); an environment `PUT` whose sandbox is not stopped, in the table or on the runner, or was revoked; a create from an environment whose disk is on another runner than its client's now; a resume of a sandbox whose guest an unfinished environment `PUT` sealed (*Environments*); a resume of a sandbox that is not persistent (`a non-persistent sandbox has nothing to resume`); `allow` from a client that may not name its own hosts (one without the key, or a trusted one whose config writes `profiles`), in a create, a profile change or an environment's defaults (*A client's own hosts*); an `own` from a client that may not send it (one without `trusted`, or a trusted one whose config writes `profiles` or `widen`), on a create or a resume, whatever the part holds; a `narrow` or a `limits` that names a capability the sandbox's own part has, and a grant set (or a resume's stored grants) that selects one, each in one fixed sentence (*A client's own capabilities*) |
 | `broker_widen` | 403 | (for a trusted client with no `widen`, only a grant not configured, a `narrow` past the configured scope, and any widening of a sandbox the operator revoked: *Trusted clients*) a profile change the client's `widen` rule doesn't allow, a list's judged by its union (*Profiles that compose*); a create from an environment, or an environment's defaults, wider than its sandbox allows (*Environments*); an `own` on a resume or a create's `source.from` of a sandbox an operator revoked, in one fixed sentence each (*A client's own capabilities*) |
 | `broker_quota` | 403 | a cap is reached; `cap` says which (below). Always 403, never 429. A create or resume without `wait_ms` is refused at once when its room is unavailable; one with it may wait only for `running` or `capacity` room, as below |
 | `broker_secret` | 403 | a secret shape in env or args, or in an upload from a client whose `uploads_secret_check` is on; never the first two for a trusted client, whose shapes are recorded (*Trusted clients*) |
@@ -1763,9 +1770,12 @@ For the CLI project file and approval, see [project capabilities](docs/capabilit
 
 *Since 2026-12-18 (proposal 0013, stage 1: the broker's first half, and its
 second half, which keeps the capabilities' names with the running session,
-shows them, takes them back at a revoke and refuses `own.…` as a grant's
-name; the design is the proposal's, and [docs/cap.md](docs/cap.md), *A
-trusted client's own capabilities*, gives the part and the gateway's rules).*
+shows them and takes them back at a revoke; the design is the proposal's,
+and [docs/cap.md](docs/cap.md), *A trusted client's own capabilities*, gives
+the part and the gateway's rules). Proposal 0016, stage 1 (2026-12-18): a
+name is a name, with no prefix, and in one sandbox a name is one
+capability; the supplier (`host` or `client`), never the spelling, says
+whose it is.*
 A **trusted** client may send capabilities **of its own** for one sandbox:
 HTTP routes and APIs it holds the keys of, Git capabilities over its GitHub App,
 and socket tools, reached through the gateway. Own definitions support `http`,
@@ -1776,9 +1786,11 @@ peer's uid against the directory owner before writing (see [docs/cap.md](docs/ca
 *Socket tools*). They are
 the client's, not the operator's: the operator names none and judges none
 of them, and each is held for one sandbox's session alone (`H-55`). An own
-capability is not a grant (`NG-70`). The field is `own`, on a create and on
+capability is not one of the menu's grants (`NG-70`): each is granted with
+its sandbox, and nothing of the menu attaches to it. The field is `own`, on a create and on
 a resume that boots, and its shape is docs/cap.md's: `upstreams` (at most 8),
-`capabilities` (at most 8, each named `own.<name>`) and `keys` (one for each
+`capabilities` (at most 8, each named by the rule a grant's name keeps, with
+no prefix: `own.x` and `search` alike) and `keys` (one for each
 authenticated HTTP upstream or GitHub App, and for no other). The CLI can send it from a project capabilities file.
 
 **Who may send it:** a client with `trusted = true` whose config writes
@@ -1816,9 +1828,10 @@ that quotes nothing of the field:
 1. Who may, as above (403, `broker_refused`).
 2. The shape (400, `broker_bad_request`): a JSON object holding
    `upstreams`, `capabilities` and `keys` alone, each an object or absent;
-   at most 8 upstreams and 8 capabilities; each capability named
-   `own.<name>`, more than the prefix alone and the whole a grant's name
-   (`^[a-z0-9][a-z0-9._-]{0,63}$`); each key naming an upstream of the part.
+   at most 8 upstreams and 8 capabilities; each capability named as a
+   grant is (`^[a-z0-9][a-z0-9._-]{0,63}$`), with no prefix required:
+   `each capability in own must be named as a grant is
+   (^[a-z0-9][a-z0-9._-]{0,63}$)`; each key naming an upstream of the part.
    The definitions themselves are the gateway's to judge, at the boot.
 3. The size (413, `broker_too_large`): at most 48 KiB (49,152 bytes) for
    the part, **written compactly**: the bytes the broker sends the runner
@@ -1846,8 +1859,10 @@ that quotes nothing of the field:
 | resume of a stopped sandbox | it has those the resume sends, and no others: the host kept nothing to restore (which differs from a sandbox's network, which a resume keeps) |
 | resume of a running sandbox | the field is refused, `broker_not_running` (409): a resume does not change the running session's own capabilities |
 | a copy of a stopped sandbox | it has those its own create sends; nothing comes from the source |
-| `PUT …/grants`, `narrow`, a grant set | not applied to them, and a change of grants leaves a session's own capabilities, and the row's names of them, as they are: the runner gets a grants call without `revoke` |
-| a grant *named* `own.…` | refused wherever a request or the config names a grant: in a create's or a resume's `grants`, in `PUT …/grants`, in a `narrow`, in a `limits`, in a grant set, and in the config (a client's `grants` and its grant sets, at load and by `--check-config`). An own capability is not a grant (`NG-70`): 403 `broker_refused`, in one fixed sentence that names the rule alone, `a grant may not be named own.<name>: that prefix is a client's own capabilities, sent as own with a sandbox and never granted` (the config's line names the client, and the grant set, before it) |
+| a name in `grants` (a create's, a resume's, `PUT …/grants`) | **one name, one capability** (proposal 0016, `R-88`): a name the sandbox's own part has (the part the create or the resume sends; for `PUT …/grants`, or a resume of a running sandbox, the session's) is the client's capability. It is taken as granted with the sandbox, and is neither stored nor sent to the runner as a menu grant: nothing the config says of a menu capability of that name (its ceiling, its scope, its daily count, its limits) attaches to it, and the gateway refuses a registration that grants both (`grant <name>: bad_grant`). A name the part does not have is the menu's, judged as ever: one the client is not configured with is `broker_widen` (403), "not configured for this client", whatever its spelling (`R-102`). A change of grants leaves a session's own capabilities, and the row's names of them, as they are: the runner gets a grants call without `revoke` |
+| a `narrow` or a `limits` naming one | 403 `broker_refused`, in one fixed sentence: `narrow and limits are of grants from the host's menu; a capability the sandbox's own part has is the client's, and takes neither`. The test is the part, never the name's spelling: a `narrow` of a menu grant named `own.x` is judged as any |
+| a grant set naming one | a grant set (a create's `grant_set`, the client's default one when a create has no `grants`, a `PUT …/grants` `grant_set`), and a resume's stored grants when it writes no `grants`, select capabilities of the host's menu only: one that has a name the sandbox's own part has is 403 `broker_refused`, `a grant set, or a resume's stored grants, selects capabilities of the host's menu only, and this sandbox's own part has a capability of a name it has: write grants out` |
+| a grant or a grant set in the config named `own.…` | taken, as any name (`R-102`) |
 | a stop, a deadline, a crash the sweep sees, a guest the runner no longer lists, a delete | the names go with the session: the row keeps none and the object says none from then on. Nothing is restored: a resume that boots gives the sandbox those the resume sends |
 | a revoke | they are removed with the sandbox's grants, by the runner: the grants call of a revoke of a *running* session is `PUT /v1/vms/{id}/grants` with `{"grants": {}, "revoke": true}`, when capabilities are enabled, grants are present, or own names are present, and the runner takes the session's own capabilities back with its grants. A sandbox made without capabilities has no registration and is sent no grants call (its proxy list is still swapped to `deny-all`). A runner that does not confirm the call (any error; a runner from before the field, which refuses `revoke` as an unknown field with `bad_request`, among them) is the revoke's fail-closed path, as a refused swap is: the guest is stopped (*Control socket*). The row's names are cleared only when the call is confirmed or the guest stops; if stopping fails they remain visible while the revoked mark, empty grants and deny-all profile are persisted. The revoke's answer names what it removed as `own_removed` (sorted; absent when there was none), as its audit row and `hostsided audit`'s line do. From then on the field is refused for a resume of that sandbox and for a create from it: `broker_widen` (403), as every other way to add to a sandbox the operator revoked is, in one fixed sentence each (*Refusals*) |
 | an environment's `[sandbox]` defaults | cannot hold them: `sandbox.own` there is refused at the `PUT`, as every key off the defaults' closed list is (*Environments*); `hostside up` will send them with the create |
@@ -1861,9 +1876,18 @@ anywhere (`H-56`): not in
 the sandbox's row, not in a log line, not in an error. The audit's `create`
 and `resume` rows carry the capabilities' names, sorted, as `details.own`
 (*The audit*), and `hostsided audit` ends its create and resume lines
-with `own capabilities own.a,own.b`; a revoke's `grants` row and the row of
-its fallback stop carry the names it removed, and their lines end with
-`own capabilities own.a,own.b removed`.
+with `own capabilities notes,search`; a revoke's `grants` row and the row of
+its fallback stop carry the names it removed as `own_revoked` (a row's
+`own` is the names held after, and after a revoke none is), and their lines end with
+`own capabilities notes,search removed`. Every list of granted names on a
+row (a create's and a resume's `grants`, a grants row's `from` and `to`)
+has the client's names among the menu's, and `own` beside it is every name
+held from the client: on a create's row, a resume's (whether it boots or
+not) and a grants row (proposal 0016, `R-104`); `hostsided audit` ends a
+grants change's line with `own capabilities notes,search`. A session's
+row keeps each capability's `supplier` in its `caps`, and `hostsided
+audit` prints the supplier after each name (`capabilities: notes client 2;
+a.read host 1`).
 
 **The names are kept with the running session** (the second half). From the
 moment a create or a resume that boots *succeeds*, the sandbox's row keeps
@@ -1879,9 +1903,9 @@ before the column reads as no names for every row.
 **The gateway's refusal.** The gateway judges each definition when the
 runner registers the sandbox, as it judges its own menu's. A refusal ends
 the call: `broker_own_refused` (422, *Refusals*) with `where` (the part, an
-upstream, a key or a capability: `capability own.search.query` names the
+upstream, a key or a capability: `capability search.query` names the
 one refused) and `word`, one of the closed list docs/cap.md gives
-(`untrusted`, `not_a_part`, `too_many`, `bad_definition`, `kind`, `prefix`,
+(`untrusted`, `not_a_part`, `too_many`, `bad_definition`, `kind`,
 `not_allowed`, `address`, `no_key`, `no_upstream`, `upstream`, `key`,
 `per_day`, `socket`), which quotes nothing of a definition. Both reach the client
 only in the gateway's own forms; anything else the runner says of a part is
@@ -3260,13 +3284,8 @@ and `deny-all`.
 non-whitespace ASCII path of at most 256 bytes with no `..` and no double
 quote. `bundle` must
 match `^[a-z0-9][a-z0-9-]{0,39}$`. `grants` is a table of names matching
-`^[a-z0-9][a-z0-9._-]{0,63}$`, and none may be named `own.…` (since
-2026-12-18: that prefix is a client's own capabilities, which are never
-granted; `--check-config` and the load refuse such a grant, in a client's
-`grants` and in a `grant_sets` entry alike, `client <name>: a grant may not
-be named own.<name>: that prefix is a client's own capabilities, sent as own
-with a sandbox and never granted`, once per name in a set;
-*A client's own capabilities*); each grant's `limits` must be a TOML table of
+`^[a-z0-9][a-z0-9._-]{0,63}$`, `own.…` among them (proposal 0016, `R-102`:
+no prefix says whose a capability is; *A client's own capabilities*); each grant's `limits` must be a TOML table of
 the keys the gateway takes (`per_day`, `per_minute`, `concurrent`,
 `body_max_bytes`, `response_max_bytes`; docs/cap.md, *Grants*), each a whole
 number, and no other key: `--check-config` refuses any other, one line per
@@ -3298,8 +3317,7 @@ it), and each grant names it. A scope's name is under the grant's rule, and
 is resolved when the config is loaded, so everything past the config (the
 stored grants, the runner, the gateway, `/v1`) sees the table as though it
 were written on the grant. `grant_sets` names must be ordinary
-client ids and may contain only configured grants (and no `own.…` name, as
-above: `client <name>: grant_set "<set>": a grant may not be named …`).
+client ids and may contain only configured grants.
 `default_grant_set` must
 name one of those sets. `secret_env_allow` and `uploads_secret_check` are
 described under *Secret-shape check*. The `audit_connections` boolean
@@ -4142,7 +4160,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `files_get` | `path`, `size` (the file's, as the agent gave it) |
 | `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*), and `from_allow` and `to_allow`, the sandbox's own hosts before and after, each for a side that has any (*A client's own hosts*); a control revoke's row has the names before as `from_allow` and none after; a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
-| `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox; a revoke's fallback stop has `own` with the names it took from the session, when there were any |
+| `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox; a revoke's fallback stop has `own_revoked` with the names it took from the session, when there were any |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
@@ -4150,7 +4168,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
 | `connection` | one connection attempt of a session that kept its records (HS-111): `session`, `host` (normalised hostname or null), `port` (or null), `outcome` (a word of the closed vocabulary), `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the attempt's start; shown only with `--kind connection` |
 | `connection_total` | a session's total of the connection attempts without a row of their own (HS-111), one row when any were omitted: `session`, `count`, `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the earliest start among them |
-| `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a control revoke has `by: "control"`, and `own` (the names of the client's own capabilities it took from the running session, sorted) when it took any (*A client's own capabilities*); a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
+| `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a control revoke has `by: "control"`, and `own_revoked` (the names of the client's own capabilities it took, sorted) when it took any, and no `own` (*A client's own capabilities*); a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
 | `own_keys` | a successful key renewal: `upstreams`, the renewed upstream names sorted; never keys (*A client's own capabilities*) |
 | `stream` | the target `unix` path or `port`; never its bytes |
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
@@ -4349,17 +4367,17 @@ were none, whether the session ran or not: a stop has taken them already),
 and the sandbox's profiles after it by the key
 rule (*Profiles that compose*): `"profile": "deny-all", "profiles":
 ["deny-all"]`. The audit's `grants` row of a revoke that removed own
-capabilities carries their names as `own`, and a `stop` row of the
-fallback does too; `hostsided audit` ends both lines with
-`own capabilities own.a,own.b removed`, and `hostsided control revoke`
-prints `revoked, profile deny-all; own capabilities removed: own.a,own.b`
+capabilities carries their names as `own_revoked` (and no `own`: none is
+held after), and a `stop` row of the fallback does too; `hostsided audit` ends both lines with
+`own capabilities notes,search removed`, and `hostsided control revoke`
+prints `revoked, profile deny-all; own capabilities removed: notes,search`
 (*A client's own capabilities*).
 
 Everything the socket does is kept in the private audit (*The audit*) with
 `"by": "control"`: a `profile` row for a swap or a forced close, a `grants`
 row when stored grants or the session's own capabilities were cut (the
-latter's names as `own`, *The audit*), and a `stop` row for a stop (`reason:
-"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox, `own` with the names a fallback took from the session), a `release` row for a release that cleared a hold, a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one, and an `environment_delete` row for an environment's delete. The client hears the usual
+latter's names as `own_revoked`, *The audit*), and a `stop` row for a stop (`reason:
+"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox, `own_revoked` with the names a fallback took from the session), a `release` row for a release that cleared a hold, a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one, and an `environment_delete` row for an environment's delete. The client hears the usual
 notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`),
 `stopped` (reason `control`) or `environment_deleted` (reason `control`).
 

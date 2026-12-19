@@ -70,6 +70,10 @@ pub struct CapCounts {
     pub granted: u64,
     #[serde(default)]
     pub refused: BTreeMap<String, u64>,
+    /// Who supplied the capability, `host` or `client` (proposal 0016, `R-104`), as the gateway
+    /// says it; none for `(others)`, and from a gateway or a record from before it was said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

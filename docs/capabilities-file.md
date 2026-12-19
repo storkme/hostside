@@ -2,7 +2,7 @@
 
 A project can give a sandbox narrow routes to its own services without putting keys in the sandbox. Put `.hostside/capabilities.toml` at the checkout root, alongside `.hostside/env/`. `hostside up` reads it before building; `hostside new --own FILE` and `hostside resume BOX --own FILE` read a file explicitly. Resume must send the definitions and keys again. A resume of a running sandbox cannot change them.
 
-The `[upstreams.NAME]` and `[capabilities."own.NAME"]` tables use the HTTP, GitHub App and Unix upstream, HTTP route, HTTP API, git and backend capability keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs, git and socket tools are supported; `per_day` is not. HTTP upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
+The `[upstreams.NAME]` and `[capabilities.NAME]` tables use the HTTP, GitHub App and Unix upstream, HTTP route, HTTP API, git and backend capability keys in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). A capability's name is any name by the capability rule (`a-z`, `0-9`, `.`, `_` and `-`, up to 64 bytes, the first a letter or a digit); no prefix is needed, and `own.` is a part of a name like any other. It may be the name of a capability on the host's menu: in that sandbox the name is then yours, and the menu's capability of that name is not granted with it, nor may a `narrow`, a `limits` or a grant set name it. Each capability names an upstream in this file, and every upstream must be used. There can be at most eight of each. HTTP routes, APIs, git and socket tools are supported; `per_day` is not. HTTP upstreams must use HTTPS to public names unless the operator set `[own] allow_private`. Only a trusted client with neither `profiles` nor `widen` configured can send these capabilities.
 
 An upstream may omit `auth`, or specify `kind = "bearer"` or `kind = "header"` (the latter also needs `header`) and exactly one key source:
 
@@ -34,7 +34,7 @@ group. The socket is a name, not a path, and no key or auth is supplied.
 kind = "unix"
 socket = "notes.sock"
 
-[capabilities."own.notes"]
+[capabilities."notes"]
 kind = "backend"
 upstream = "notes"
 methods = ["GET"]
@@ -55,13 +55,13 @@ app_id = 123456
 installations = { "example-org" = 7654321 }
 private_key = { file = "~/.config/keys/example-app.private-key.pem" }
 
-[capabilities."own.repo.fetch"]
+[capabilities."repo.fetch"]
 kind = "git_fetch"
 upstream = "gh"
 permissions = { contents = "read" }
 repos = ["example-org/example-repo"]
 
-[capabilities."own.repo.push"]
+[capabilities."repo.push"]
 kind = "git_push"
 upstream = "gh"
 permissions = { contents = "write" }
@@ -73,13 +73,13 @@ branch_prefix = "bot/"
 
 Omitting `repos` permits every repository of every owner in `installations`; the approval and sending tables show those owners as `all repos of …`. An empty `repos` list is shown as `(empty: the host refuses it)`; omit the key to grant all installed owners. Anything outside printable ASCII is shown escaped, so two different values never look alike. The tables also show fetch or push, push branch prefix and enabled tag, delete and update permissions, and the key source, App ID and installed owners. The host column shows `api_base` (default `https://api.github.com`) because the key signs a token request sent there; it also shows `git_base` when supplied. Inspect both before approving. A push requires a nonempty branch prefix; tags, deletes and updates default to false.
 
-The App key can do everything its installation permits; the sandbox gets only what its capabilities allow. The host's programs hold the key in memory while the sandbox runs and write it nowhere. The gateway mints short-lived tokens that never enter the guest. Name a pair `own.<stem>.fetch` and `own.<stem>.push`, then clone with `git clone cap::own.<stem>/<owner>/<repo>`. A fetch capability alone is fine; a push without its matching capability is `not_granted`. See the [git capability guide](cap.md#git).
+The App key can do everything its installation permits; the sandbox gets only what its capabilities allow. The host's programs hold the key in memory while the sandbox runs and write it nowhere. The gateway mints short-lived tokens that never enter the guest. Name a pair `<stem>.fetch` and `<stem>.push`, then clone with `git clone cap::<stem>/<owner>/<repo>` (any stem but `github`, whose form is the host's `git.fetch` and `git.push`). A fetch capability alone is fine; a push without its matching capability is `not_granted`. See the [git capability guide](cap.md#git).
 
 ## Approval and refusals
 
 A project can choose both a key and the host to receive it. Before approving, check the capability names, methods, hosts, key sources and helper commands shown. In the table a path ending `*` means every path under that prefix by whole segments (`/v1*` is `/v1` and `/v1/…`, not `/v10`); `(any path)` means the whole API. The first time, or when the bytes change, the CLI shows the file, SHA-256 digest and table and asks; only `yes` approves. With no terminal it sends nothing and prints `--trust DIGEST` for scripts. `--trust` must match the current bytes. Approvals are remembered in `$XDG_STATE_HOME/hostside/trusted-capabilities`, or `~/.local/state/hostside/trusted-capabilities`; a changed file asks again. The directory must be owned by you and not writable by group or others, and the file must be owned by you and not writable by group or others. Fix their ownership and permissions if refused.
 
-A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, name without `own.`, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset `HOME`, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from `--trust`, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). These failures stop `up` before its build or create.
+A malformed TOML file, unknown top-level table, too many tables, missing or unused upstream, invalid auth source or relative file path is refused: fix the named part. An unset or empty variable, unset `HOME`, missing or unreadable key file, invalid key, missing helper, invalid helper configuration, failed or timed-out helper also stops the command: set or repair the named source. If a file's digest differs from `--trust`, inspect the new contents and use its new digest. If approval is declined or unavailable, inspect the table and approve interactively or use the printed digest. If the broker or gateway refuses the client or definition, check the client policy and the named rule in [the gateway reference](cap.md#a-trusted-clients-own-capabilities). These failures stop `up` before its build or create.
 
 The following refusals have these remedies:
 
@@ -107,7 +107,7 @@ kind = "http"
 base = "https://tracker.example.com"
 auth = { kind = "bearer", file = "~/.config/keys/tracker" }
 
-[capabilities."own.search.query"]
+[capabilities."search.query"]
 kind = "http_route"
 upstream = "search"
 methods = ["GET"]
@@ -115,14 +115,14 @@ path_template = "/v1/search"
 allow_query_keys = ["q"]
 ceiling = { per_minute = 20, concurrent = 2 }
 
-[capabilities."own.tracker.list"]
+[capabilities."tracker.list"]
 kind = "http_route"
 upstream = "tracker"
 methods = ["GET"]
 path_template = "/v1/issues"
 ceiling = { per_minute = 20, concurrent = 2 }
 
-[capabilities."own.tracker.api"]
+[capabilities."tracker.api"]
 kind = "http_api"
 upstream = "tracker"
 methods = ["GET"]
@@ -134,9 +134,9 @@ On first use, `hostside up` prints the following to stderr (paths and digest dep
 ```text
 hostside: /project/.hostside/capabilities.toml asks for capabilities of this project's own:
 
-  own.search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
-  own.tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
-  own.tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
+  search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+  tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
+  tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
 
 A sandbox made here can call those hosts through these routes, with the keys named. The keys are read
 from your environment and files, sent to this host's hostside for the sandbox's life, and stored nowhere.
@@ -144,15 +144,15 @@ file: /project/.hostside/capabilities.toml
 digest: sha256:<digest>
 Send them? Only "yes" approves this file as it is now: yes
 hostside: sending this project's own capabilities:
-  own.search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
-  own.tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
-  own.tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
+  search.query  GET  /v1/search   https://search.example.com   key: env SEARCH_KEY
+  tracker.api   GET  /v1/issues*  https://tracker.example.com  key: file ~/.config/keys/tracker
+  tracker.list  GET  /v1/issues   https://tracker.example.com  key: file ~/.config/keys/tracker
 ```
 
 The build and create follow. Inside the sandbox, call the route and inspect available grants:
 
 ```sh
-curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/call/own.search.query?q=example'
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/call/search.query?q=example'
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/_grants'
 ```
 
@@ -167,7 +167,7 @@ kind = "http"
 base = "https://mcp.example.com"
 auth = { kind = "bearer", env = "MCP_KEY" }
 
-[capabilities."own.mcp"]
+[capabilities."mcp"]
 kind = "http_route"
 upstream = "mcp"
 methods = ["POST", "GET", "DELETE"]
@@ -175,8 +175,8 @@ path_template = "/mcp"
 allow_headers = ["content-type", "accept", "mcp-session-id", "mcp-protocol-version"]
 ```
 
-Point the guest's MCP client at `http://localhost/call/own.mcp/mcp` over
-`$HOSTSIDE_CAP_SOCK`, or at `$HOSTSIDE_CAP_URL/call/own.mcp/mcp` (or use
+Point the guest's MCP client at `http://localhost/call/mcp/mcp` over
+`$HOSTSIDE_CAP_SOCK`, or at `$HOSTSIDE_CAP_URL/call/mcp/mcp` (or use
 `hostside-gateway-relay --port <port>` and
-`http://127.0.0.1:<port>/call/own.mcp/mcp`). The server must use HTTPS at a
+`http://127.0.0.1:<port>/call/mcp/mcp`). The server must use HTTPS at a
 public name unless the operator set `[own] allow_private`.

@@ -158,7 +158,7 @@ fn controlled(r: &Row) -> Value {
         "name": r.name,
         "client": r.client,
         "status": r.status,
-        "grants": r.grant_names(),
+        "grants": crate::api::granted_names(r, r.status == "running"),
         "persistent": r.persistent,
         "tainted": r.tainted,
         "revoked": r.revoked,
@@ -294,9 +294,11 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                           "persistent": row.persistent});
         app.notice(&row.client, body);
         app.after_stop(row).await;
+        // `own_revoked`: the client's names the stop took (a record's `own` is what is held
+        // after, proposal 0016 `R-104`, and after a revoke nothing is).
         let mut details = json!({"by": "control", "reason": "revoke_fallback"});
         if !prev_own.is_empty() {
-            details["own"] = json!(prev_own);
+            details["own_revoked"] = json!(prev_own);
         }
         app.audit(
             &row.client,
@@ -322,12 +324,14 @@ fn with_own_removed(mut answer: Value, removed: &[String]) -> Response {
     Json(deny_all_keys(answer)).into_response()
 }
 
-/// A revoke's audit of the grants: the stored grants before, `[]` after, `by: "control"`, and the
-/// names of the own capabilities removed with them (`own`, sorted) when there were any.
+/// A revoke's audit of the grants: what was granted before (the stored grants and the client's
+/// own capabilities, proposal 0016, `R-104`), `[]` after, `by: "control"`, and the names of the
+/// own capabilities taken with them (`own_revoked`, sorted) when there were any. It has no
+/// `own`: a grants row's `own` is the names held after the change, and after a revoke none is.
 fn revoked_grants(prev_grants: &[String], prev_own: &[String]) -> Value {
-    let mut d = json!({"from": prev_grants, "to": [], "by": "control"});
+    let mut d = json!({"from": crate::api::with_own(prev_grants, prev_own), "to": [], "by": "control"});
     if !prev_own.is_empty() {
-        d["own"] = json!(prev_own);
+        d["own_revoked"] = json!(prev_own);
     }
     d
 }

@@ -4,14 +4,16 @@
 //! of the menu or `(others)`, a closed outcome. Nothing a caller sent is a
 //! label, so a caller cannot grow the series. A trusted client's own
 //! capabilities (proposal 0013) are a client's own names, unbounded in number,
-//! so every one of them is one label, [`OWN_LABEL`].
+//! so every one of them is one label, [`OWN_LABEL`]: told by who supplied the
+//! capability, never by its name, which may be a menu's too (proposal 0016,
+//! `R-103`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// The capability label of every own capability (proposal 0013): a client's own
+/// The capability label of every capability a client supplied (proposal 0013): a client's own
 /// names are not the operator's words, so none of them is a label.
 pub const OWN_LABEL: &str = "own.*";
 
@@ -25,8 +27,9 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn count(&self, client: &str, capability: &str, outcome: &'static str) {
-        let capability = if capability.starts_with(crate::own::PREFIX) { OWN_LABEL } else { capability };
+    /// One call of `capability`, supplied by `supplier` (none for `(others)`).
+    pub fn count(&self, client: &str, capability: &str, supplier: Option<crate::own::Supplier>, outcome: &'static str) {
+        let capability = if supplier == Some(crate::own::Supplier::Client) { OWN_LABEL } else { capability };
         *self.requests.lock().unwrap().entry((client.to_string(), capability.to_string(), outcome)).or_default() += 1;
     }
 
@@ -79,14 +82,31 @@ fn esc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::own::Supplier;
+
+    /// A client's capability is one label whatever its name, a menu's name included; the menu's
+    /// of that name keeps its own (proposal 0016, `R-103`).
+    #[test]
+    fn a_clients_capability_is_one_label_by_its_supplier_not_its_name() {
+        let m = Metrics::default();
+        m.count("agent-a", "git.fetch", Some(Supplier::Client), "granted");
+        m.count("agent-a", "tracker.read", Some(Supplier::Client), "granted");
+        m.count("agent-a", "git.fetch", Some(Supplier::Host), "granted");
+        m.count("agent-a", "own.notes", Some(Supplier::Host), "granted");
+        let text = m.render(0, 0, (0, 0), 0);
+        assert!(text.contains(&format!("hostside_gateway_requests_total{{client=\"agent-a\",capability=\"{OWN_LABEL}\",outcome=\"granted\"}} 2")), "{text}");
+        assert!(text.contains("hostside_gateway_requests_total{client=\"agent-a\",capability=\"git.fetch\",outcome=\"granted\"} 1"), "{text}");
+        assert!(text.contains("hostside_gateway_requests_total{client=\"agent-a\",capability=\"own.notes\",outcome=\"granted\"} 1"), "{text}");
+        assert!(!text.contains("tracker.read"), "{text}");
+    }
 
     #[test]
     fn renders_counts_and_sums_refusals_by_word() {
         let m = Metrics::default();
-        m.count("agent-a", "a.read", "granted");
-        m.count("agent-a", "a.read", "granted");
-        m.count("agent-a", "a.read", "quota");
-        m.count("agent-a", "(others)", "quota");
+        m.count("agent-a", "a.read", Some(Supplier::Host), "granted");
+        m.count("agent-a", "a.read", Some(Supplier::Host), "granted");
+        m.count("agent-a", "a.read", Some(Supplier::Host), "quota");
+        m.count("agent-a", "(others)", None, "quota");
         let text = m.render(2, 1, (3, 0), 4);
         assert!(text.contains("hostside_gateway_requests_total{client=\"agent-a\",capability=\"a.read\",outcome=\"granted\"} 2"));
         assert!(text.contains("hostside_gateway_refusals_total{client=\"agent-a\",word=\"quota\"} 2"));
@@ -116,7 +136,7 @@ mod twin_tests {
     #[test]
     fn every_family_is_also_there_under_the_old_name() {
         let m = super::Metrics::default();
-        m.count("a", "c", "granted");
+        m.count("a", "c", Some(crate::own::Supplier::Host), "granted");
         let t = m.render(1, 2, (3, 4), 5);
         for (new, old) in [
             ("# TYPE hostside_gateway_requests_total counter", "# TYPE sb_cap_requests_total counter"),

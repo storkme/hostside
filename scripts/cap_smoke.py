@@ -3467,9 +3467,9 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit, gw_metrics=None
             check(
                 "the broker's audit keeps the session's counters, the new word among them: github.pr.comment refused six times for content and five for scope, the quiet one five times for content and once for scope, github.pr six times for content and twice for scope",
                 rb.returncode == 0
-                and caps.get("github.pr.comment") == {"granted": 2, "refused": {"content": 6, "scope": 5}}
-                and caps.get(QUIET) == {"granted": 1, "refused": {"content": 5, "scope": 1}}
-                and caps.get("github.pr") == {"granted": 2, "refused": {"content": 6, "scope": 2}}
+                and caps.get("github.pr.comment") == {"granted": 2, "refused": {"content": 6, "scope": 5}, "supplier": "host"}
+                and caps.get(QUIET) == {"granted": 1, "refused": {"content": 5, "scope": 1}, "supplier": "host"}
+                and caps.get("github.pr") == {"granted": 2, "refused": {"content": 6, "scope": 2}, "supplier": "host"}
                 and caps.get("github.pr.close", {}).get("refused") == {"content": 2, "scope": 5}
                 and caps.get("github.pr.read", {}).get("refused") == {"scope": 8},
                 f"rc={rb.returncode} caps={caps} err={rb.stderr[:200]!r}",
@@ -4267,7 +4267,7 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
                 rb.returncode == 0
                 and caps.get(MODEL, {}).get("granted") == 6
                 and caps.get(MODEL, {}).get("refused") == {"bad_request": 3, "scope": 3, "too_large": 1, "not_granted": 1}
-                and caps.get(COUNT) == {"granted": 3, "refused": {"rate_limit": 2}},
+                and caps.get(COUNT) == {"granted": 3, "refused": {"rate_limit": 2}, "supplier": "host"},
                 f"rc={rb.returncode} caps={caps} err={rb.stderr[:200]!r}",
             )
     finally:
@@ -5054,7 +5054,7 @@ while True:
     base = "http://127.0.0.1:%d" % server.server_port
     keys = ["own-proof-" + secrets.token_hex(32) for _ in range(3)]
     template = "/phase15/items/{id}"
-    def part(key, cap="own.echo"):
+    def part(key, cap="echo"):
         return {"upstreams": {"api": {"kind": "http", "base": base, "auth": {"kind": "bearer"}}},
                 "capabilities": {cap: {"kind": "http_route", "upstream": "api", "methods": ["GET", "POST"],
                                        "path_template": template, "ceiling": {"per_minute": 3}}},
@@ -5101,14 +5101,14 @@ while True:
         waited = 0
         first = None
         while True:
-            status, out, err, last = capcall(name, "own.echo", method)
+            status, out, err, last = capcall(name, "echo", method)
             if first is None:
                 first = (status, out, err, last)
             if '"error":"rate_limit"' not in out and '"error": "rate_limit"' not in out:
-                print(f"  Phase 15 own.echo retry wait: {waited}s", flush=True)
+                print(f"  Phase 15 echo retry wait: {waited}s", flush=True)
                 return status, out, err, last, waited, first
             if waited >= 75:
-                print("  Phase 15 own.echo retry wait: exceeded 75s", flush=True)
+                print("  Phase 15 echo retry wait: exceeded 75s", flush=True)
                 return status, out, err, last, waited, first
             time.sleep(5)
             waited += 5
@@ -5129,20 +5129,20 @@ while True:
     try:
         first_part = part(keys[0])
         first_part["upstreams"]["tool"] = {"kind": "unix", "socket": "notes.sock"}
-        first_part["capabilities"]["own.notes"] = {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/phase15"]}
-        first_part["capabilities"]["own.api"] = {"kind": "http_api", "upstream": "api", "methods": ["GET"], "allow_prefixes": ["/phase15/api"]}
+        first_part["capabilities"]["notes"] = {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/phase15"]}
+        first_part["capabilities"]["api"] = {"kind": "http_api", "upstream": "api", "methods": ["GET"], "allow_prefixes": ["/phase15/api"]}
         st, sb, name = create(sock, {"task": "own-proof", "vcpus": 1, "timeout_ms": 600000,
                                      "persistent": True, "own": first_part})
-        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["own.api", "own.echo", "own.notes"], f"HTTP {st}"):
+        if not check("15.1 create with own and no grants: 201 and own names", st == 201 and name and sb.get("own") == ["api", "echo", "notes"] and sb.get("grants") == ["api", "echo", "notes"], f"HTTP {st}"):
             return
-        st, out, err, last = capcall(name, "own.notes")
+        st, out, err, last = capcall(name, "notes")
         for _ in range(50):
             if socket_rows:
                 break
             time.sleep(0.1)
         data = socket_rows[-1][1].lower() if socket_rows else b""
         check("15 socket backend reaches the tool with sandbox identity", ok_command(st, last)
-              and "own tool!" in out and b"capability-name: own.notes" in data
+              and "own tool!" in out and b"capability-name: notes" in data
               and ("capability-sandbox: " + name).encode() in data
               and b"capability-client: ownclient" in data and b"capability-caller: vm" in data)
         # The replacement directory is owned by 930004; its tool runs as 930005.
@@ -5150,7 +5150,7 @@ while True:
         os.rename("/run/hostside-own/mismatch", "/run/hostside-own/ownclient")
         before = len(socket_rows)
         try:
-            st, out, err, last = capcall(name, "own.notes")
+            st, out, err, last = capcall(name, "notes")
             for _ in range(50):
                 if len(socket_rows) > before:
                     break
@@ -5160,7 +5160,7 @@ while True:
                   and "upstream" in out and len(socket_rows) == before + 1
                   and socket_rows[-1][1] == b"" and "own socket peer uid mismatch" in log
                   and "directory_uid=930004" in log and "peer_uid=930005" in log
-                  and "own.notes" in log and name in log)
+                  and "capability=notes" in log and name in log)
         finally:
             os.rename("/run/hostside-own/ownclient", "/run/hostside-own/mismatch")
             os.rename("/run/hostside-own/good", "/run/hostside-own/ownclient")
@@ -5170,7 +5170,7 @@ while True:
         os.symlink("/run/hostside-own/outside/link-target.sock", socket_path)
         before = len(socket_rows)
         try:
-            st, out, err, last = capcall(name, "own.notes")
+            st, out, err, last = capcall(name, "notes")
             time.sleep(0.5)
             check("15 socket symlink is refused before any bytes", ok_command(st, last)
                   and "upstream" in out and len(socket_rows) == before)
@@ -5182,25 +5182,25 @@ while True:
             page = json.loads(out)
         except ValueError:
             page = {}
-        held = page.get("capabilities", {}).get("own.echo", {})
-        check("15.2 /_grants shows methods, template and limit without base or key",
-              ok_command(st, last) and set(held.get("methods", [])) == {"GET", "POST"} and held.get("path") == template
+        held = page.get("capabilities", {}).get("echo", {})
+        check("15.2 /_grants shows methods, template and limit without base or key, supplied by the client",
+              ok_command(st, last) and held.get("supplier") == "client" and set(held.get("methods", [])) == {"GET", "POST"} and held.get("path") == template
               and held.get("limits", {}).get("per_minute") == 3 and base.removeprefix("http://") not in out and keys[0] not in out)
-        api = page.get("capabilities", {}).get("own.api", {})
+        api = page.get("capabilities", {}).get("api", {})
         check("15.2 /_grants shows the API prefixes without base or key",
               api.get("kind") == "http_api" and api.get("paths") == ["/phase15/api"]
               and base.removeprefix("http://") not in out and keys[0] not in out)
         before_api = len(requests)
-        st, out, err, last = guest(name, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.api/phase15/api/item')
+        st, out, err, last = guest(name, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/api/phase15/api/item')
         check("15.2 API call reaches the upstream with the first key", ok_command(st, last)
               and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None
               and len(requests) == before_api + 1 and requests[-1][:2] == ("GET", "/phase15/api/item")
               and recorder_key(requests[-1]) == "Bearer " + keys[0])
         before_api = len(requests)
-        st, out, err, last = guest(name, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.api/phase15/outside')
+        st, out, err, last = guest(name, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/api/phase15/outside')
         check("15.2 API rejects a path outside the prefix", ok_command(st, last)
               and re.search(r"(?i)capability-refusal:\s*scope", out) is not None and len(requests) == before_api)
-        st, out, err, last = capcall(name, "own.echo")
+        st, out, err, last = capcall(name, "echo")
         check("15.2 first call reaches the upstream with the first bearer key and rendered path; answer contains no key",
               ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]) and "own recorder" in out and keys[0] not in out)
 
@@ -5208,7 +5208,7 @@ while True:
         # fresh window. The command line still contains only halves of each needle.
         time.sleep(61)
         burst = ('for i in 1 2 3 4; do curl -sS -i -w \'\\nSTATUS %{http_code}\\n\' '
-                 '--unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.echo/phase15/items/hello; done')
+                 '--unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/echo/phase15/items/hello; done')
         burst_requests = len(requests)
         st, out, err, last = guest(name, burst)
         burst_finished = time.monotonic()
@@ -5219,7 +5219,7 @@ while True:
         elapsed = time.monotonic() - burst_finished
         st3, out, err, last, waited, first = call_until_success(name, keys[0])
         first_status, first_out, _, first_last = first
-        check("15.3 fresh session keeps the minute window across stop and resume, then eventually uses own.echo",
+        check("15.3 fresh session keeps the minute window across stop and resume, then eventually uses echo",
               st == 200 and st2 == 200 and elapsed < 45 and ok_command(first_status, first_last)
               and re.search(r"HTTP/\d(?:\.\d)? 429(?:\s|$)", first_out) is not None
               and "rate_limit" in first_out and ok_command(st3, last)
@@ -5227,23 +5227,23 @@ while True:
               f"stop={st} resume={st2} elapsed_since_burst={elapsed:.1f}s first_status={first_status} first_exit={first_last.get('exit_code') if isinstance(first_last, dict) else None} waited={waited}s")
 
         # Each sandbox has a separate own set, even for one client and one upstream name.
-        st, sb2, other = create(sock, {"task": "own-proof-other", "vcpus": 1, "timeout_ms": 600000, "own": part(keys[2], "own.other")})
-        if check("15.4 second sandbox has own.other", st == 201 and other and sb2.get("own") == ["own.other"], f"HTTP {st}"):
-            st, out, err, last = capcall(other, "own.notes")
+        st, sb2, other = create(sock, {"task": "own-proof-other", "vcpus": 1, "timeout_ms": 600000, "own": part(keys[2], "other")})
+        if check("15.4 second sandbox has other", st == 201 and other and sb2.get("own") == ["other"], f"HTTP {st}"):
+            st, out, err, last = capcall(other, "notes")
             check("15 socket backend is private to its sandbox", ok_command(st, last) and "not_granted" in out)
-            st, out, err, last = capcall(other, "own.echo")
-            check("15.4 second sandbox cannot call own.echo", ok_command(st, last) and "not_granted" in out)
-            st, out, err, last = capcall(other, "own.other", "POST")
-            check("15.4 own.other reaches the upstream with the third key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[2], "POST") and keys[2] not in out)
-            st, out, err, last = capcall(name, "own.other")
-            check("15.4 first sandbox cannot call own.other", ok_command(st, last) and "not_granted" in out)
+            st, out, err, last = capcall(other, "echo")
+            check("15.4 second sandbox cannot call echo", ok_command(st, last) and "not_granted" in out)
+            st, out, err, last = capcall(other, "other", "POST")
+            check("15.4 other reaches the upstream with the third key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[2], "POST") and keys[2] not in out)
+            st, out, err, last = capcall(name, "other")
+            check("15.4 first sandbox cannot call other", ok_command(st, last) and "not_granted" in out)
             st, out, err, last, waited, _ = call_until_success(name, keys[0])
             check("15.4 first sandbox still uses the first key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
-        st, out, err, last = capcall(name, "echo")
-        check("15.4 ungranted host capability is refused", ok_command(st, last) and "not_granted" in out)
+        st, out, err, last = capcall(name, "tool.none")
+        check("15.4 a name neither the part nor the grants have is refused", ok_command(st, last) and "not_granted" in out)
         st, ans = call(sock, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": []})
         st2, out, err, last, waited, _ = call_until_success(name, keys[0])
-        check("15.5 empty grants change leaves own.echo working", st == 200 and ok_command(st2, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
+        check("15.5 empty grants change leaves echo working", st == 200 and ok_command(st2, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[0]))
         st, ans = stop(name)
         check("15.6 stop first session", st == 200, f"HTTP {st}")
         st, ans = resume(name, {})
@@ -5255,7 +5255,7 @@ while True:
         st, ans = stop(name)
         check("15.6 stop session without own", st == 200, f"HTTP {st}")
         st, ans = resume(name, {"own": part(keys[1])})
-        check("15.6 resume with second key restores own.echo", st == 200 and isinstance(ans, dict) and ans.get("own") == ["own.echo"], f"HTTP {st}")
+        check("15.6 resume with second key restores echo", st == 200 and isinstance(ans, dict) and ans.get("own") == ["echo"], f"HTTP {st}")
         before_second = len(requests)
         st, out, err, last, waited, _ = call_until_success(name, keys[1])
         check("15.6 new session forwards the second key", ok_command(st, last) and re.search(r"HTTP/\d(?:\.\d)? 200(?:\s|$)", out) is not None and requests and saw(requests[-1], keys[1]) and keys[1] not in out)
@@ -5297,11 +5297,11 @@ while True:
         st, ans, _ = create(plain_sock, {"vcpus": 1, "own": part(keys[0])})
         e = answer_error(ans)
         check("15.7 untrusted create refuses own with fixed sentence", st == 403 and e.get("code") == "broker_refused" and e.get("message") == "only a trusted client may send its own capabilities (own); a grant from the operator's menu would do")
-        daily = part(keys[0]); daily["capabilities"]["own.echo"]["ceiling"]["per_day"] = 1
+        daily = part(keys[0]); daily["capabilities"]["echo"]["ceiling"]["per_day"] = 1
         private = part(keys[0]); private["upstreams"]["api"]["allow_private"] = True
-        badname = part(keys[0], "echo")
+        badname = part(keys[0], "Echo")
         for label, body, where, word in [
-            ("per_day", {"own": daily}, "capability own.echo", "per_day"),
+            ("per_day", {"own": daily}, "capability echo", "per_day"),
             ("allow_private", {"own": private}, "upstream api", "not_allowed"),
         ]:
             st, ans, _ = create(sock, dict({"vcpus": 1}, **body))
@@ -5309,17 +5309,17 @@ while True:
             check("15.7 " + label + " is refused", st == 422 and e.get("code") == "broker_own_refused" and e.get("where") == where and e.get("word") == word, f"HTTP {st} code={e.get('code')} where={e.get('where')} word={e.get('word')}")
         st, ans, _ = create(sock, {"vcpus": 1, "own": badname})
         e = answer_error(ans)
-        check("15.7 name without own prefix is refused", st == 400 and e.get("code") == "broker_bad_request", f"HTTP {st} answer={ans}")
-        st, ans, _ = create(sock, {"vcpus": 1, "grants": ["own.echo"]})
-        check("15.7 own.echo cannot be named as a grant", st in (400, 403, 409) and answer_error(ans).get("code") in ("broker_bad_request", "broker_refused", "broker_grant_refused", "broker_widen"), f"HTTP {st} code={answer_error(ans).get('code')}")
+        check("15.7 a name outside the grant rule is refused", st == 400 and e.get("code") == "broker_bad_request", f"HTTP {st} answer={ans}")
+        st, ans, _ = create(sock, {"vcpus": 1, "grants": ["echo"]})
+        check("15.7 echo with no own part naming it is an unknown grant (0016: a name, not a prefix, says nothing)", st == 403 and answer_error(ans).get("code") == "broker_widen", f"HTTP {st} code={answer_error(ans).get('code')}")
         check("15.7 refused creates leave no sandbox", before_own is not None and before_plain is not None and before_own == listing(sock) and before_plain == listing(plain_sock))
 
         st, ans = call(control_sock, "POST", f"/control/v1/sandboxes/{name}/revoke")
         check("15.8 operator revoke succeeds", st == 200, f"HTTP {st}")
         st, out, err, last = guest(name, 'if [ -S "${HOSTSIDE_CAP_SOCK:-/nonexistent}" ]; then '
                                    'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" '
-                                   'http://localhost/call/own.echo/phase15/items/hello; else echo NO_SOCKET; fi')
-        check("15.8 own.echo is refused or its socket is gone immediately after revoke",
+                                   'http://localhost/call/echo/phase15/items/hello; else echo NO_SOCKET; fi')
+        check("15.8 echo is refused or its socket is gone immediately after revoke",
               ok_command(st, last) and ("not_granted" in out or "NO_SOCKET" in out))
         st, ans = object_at(name)
         check("15.8 revoked object has no own", st == 200 and isinstance(ans, dict) and "own" not in ans)
@@ -5338,18 +5338,18 @@ while True:
         for _ in range(50):
             audit = subprocess.run([gateway_audit, "--sandbox", name, "--limit", "1000"], capture_output=True, text=True, timeout=30)
             rows = [line.split("\t") for line in audit.stdout.splitlines()]
-            if any(len(r) >= 9 and r[5] == "own.echo" and "/phase15/items/hello" in r[6] for r in rows) or audit.returncode:
+            if any(len(r) >= 9 and r[5] == "echo" and r[-1] == "client" and "/phase15/items/hello" in r[6] for r in rows) or audit.returncode:
                 break
             time.sleep(0.1)
         other_audit = subprocess.run([gateway_audit, "--sandbox", other or "missing", "--limit", "1000"], capture_output=True, text=True, timeout=30)
         other_rows = [line.split("\t") for line in other_audit.stdout.splitlines()]
-        echo_rows = [r for r in rows if len(r) >= 9 and r[5] == "own.echo"]
-        other_cap_rows = [r for r in other_rows if len(r) >= 9 and r[5] == "own.other"]
+        echo_rows = [r for r in rows if len(r) >= 9 and r[5] == "echo" and r[-1] == "client"]
+        other_cap_rows = [r for r in other_rows if len(r) >= 9 and r[5] == "other" and r[-1] == "client"]
         check("15.9 gateway audit names both capabilities and their request target without any key",
               audit.returncode == 0 and other_audit.returncode == 0 and bool(echo_rows) and bool(other_cap_rows)
               and all(r[6].partition(" ")[2] == "/phase15/items/hello" for r in echo_rows + other_cap_rows if r[7] == "granted") and any(r[7] == "granted" for r in echo_rows) and any(r[7] == "granted" for r in other_cap_rows)
               and all(k not in audit.stdout + audit.stderr + other_audit.stdout + other_audit.stderr for k in keys),
-              f"own.echo rows={len(echo_rows)} own.other rows={len(other_cap_rows)} rc={audit.returncode}/{other_audit.returncode} first_rows={rows[:2]} other_first_rows={other_rows[:2]}")
+              f"echo rows={len(echo_rows)} other rows={len(other_cap_rows)} rc={audit.returncode}/{other_audit.returncode} first_rows={rows[:2]} other_first_rows={other_rows[:2]}")
         host_search = phase15_search(sock, name, other, keys, base, template, broker_state, runner_state, gateway_state, logs, check, remember)
         # Search the complete host state while both phase sandboxes still exist.
         host_search("before delete")
@@ -5405,8 +5405,8 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
         "upstreams": {"gh": {"kind": "github_app", "app_id": 5252,
                               "installations": {ORG: 7}, "api_base": mock.url, "git_base": mock.url}},
         "capabilities": {
-            "own.repo.fetch": {"kind": "git_fetch", "upstream": "gh", "repos": [f"{ORG}/{REPO}"], "permissions": {"contents": "read"}},
-            "own.repo.push": {"kind": "git_push", "upstream": "gh", "repos": [f"{ORG}/{REPO}"], "permissions": {"contents": "write"}, "branch_prefix": "bot/own-proof/"},
+            "repo.fetch": {"kind": "git_fetch", "upstream": "gh", "repos": [f"{ORG}/{REPO}"], "permissions": {"contents": "read"}},
+            "repo.push": {"kind": "git_push", "upstream": "gh", "repos": [f"{ORG}/{REPO}"], "permissions": {"contents": "write"}, "branch_prefix": "bot/own-proof/"},
         },
         "keys": {"gh": pem},
     }
@@ -5428,9 +5428,9 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
         return status == 200 and isinstance(last, dict) and last.get("exit_code") == 0
     try:
         st, answer, name = create({"task": "own-git-proof", "vcpus": 1, "timeout_ms": 900000, "own": part})
-        if not check("15b own App sandbox created", st == 201 and answer.get("own") == ["own.repo.fetch", "own.repo.push"]):
+        if not check("15b own App sandbox created", st == 201 and answer.get("own") == ["repo.fetch", "repo.push"]):
             return
-        st, answer2, other = create({"task": "own-git-other", "vcpus": 1, "timeout_ms": 900000, "own": {"upstreams": {"other": {"kind": "http", "base": mock.url}}, "capabilities": {"own.other": {"kind": "http_route", "upstream": "other", "methods": ["GET"], "path_template": "/other"}}, "keys": {}}})
+        st, answer2, other = create({"task": "own-git-other", "vcpus": 1, "timeout_ms": 900000, "own": {"upstreams": {"other": {"kind": "http", "base": mock.url}}, "capabilities": {"other": {"kind": "http_route", "upstream": "other", "methods": ["GET"], "path_template": "/other"}}, "keys": {}}})
         if not check("15b second sandbox created", st == 201 and bool(other)):
             return
         st, out, err, last = g(name, 'curl -sS --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/_grants')
@@ -5439,10 +5439,10 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
         except ValueError:
             grants = {}
         check("15b grants show both kinds and no App identity or key", ok(st, last)
-              and grants.get("own.repo.fetch", {}).get("kind") == "git_fetch"
-              and grants.get("own.repo.push", {}).get("kind") == "git_push"
+              and grants.get("repo.fetch", {}).get("kind") == "git_fetch"
+              and grants.get("repo.push", {}).get("kind") == "git_push"
               and '5252' not in out and 'installations' not in out and all(line not in out for line in body_lines))
-        url = f"cap::own.repo/{ORG}/{REPO}"
+        url = f"cap::repo/{ORG}/{REPO}"
         st, out, err, last = g(name, GUEST_GIT + f"git clone -q {url} own-git && cd own-git && git rev-parse HEAD")
         check("15b clone through own fetch", ok(st, last) and re.fullmatch(r"[0-9a-f]{40}", out) is not None)
         st, out, err, last = g(name, GUEST_GIT + 'cd own-git && git config user.name Proof && git config user.email proof@example.org && '
@@ -5457,9 +5457,9 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
         check("15b outside push is refused by gateway before receive-pack", ok(st, last)
               and fields(out).get("push_rc") not in (None, "0") and REFUSED + "scope" in err and "HTTP 403 scope" in err
               and len(receive_posts()) == before and not mock.ref(REPO, "refs/heads/outside-own-proof"))
-        st, out, err, last = g(other, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.repo.fetch/test-org/test-repo/info/refs?service=git-upload-pack')
+        st, out, err, last = g(other, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/repo.fetch/test-org/test-repo/info/refs?service=git-upload-pack')
         check("15b other sandbox cannot call own fetch", ok(st, last) and "not_granted" in out)
-        st, out, err, last = g(other, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/own.repo.push/test-org/test-repo/info/refs?service=git-receive-pack')
+        st, out, err, last = g(other, 'curl -sS -i --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/repo.push/test-org/test-repo/info/refs?service=git-receive-pack')
         check("15b other sandbox cannot call own push", ok(st, last) and "not_granted" in out)
         mints = mock.requests(kind="mint")
         check("15b token requests use own issuer and verify own signature", bool(mints)
@@ -5472,8 +5472,8 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
             caps = os.path.join(tmp, "capabilities.toml")
             text = (f'[upstreams.gh]\nkind="github_app"\napp_id=5252\ninstallations={{"{ORG}"=7}}\n'
                     f'api_base="{mock.url}"\ngit_base="{mock.url}"\nprivate_key={{file="{key_path}"}}\n'
-                    f'[capabilities."own.repo.fetch"]\nkind="git_fetch"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="read"}}\n'
-                    f'[capabilities."own.repo.push"]\nkind="git_push"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="write"}}\nbranch_prefix="bot/own-proof/"\n')
+                    f'[capabilities."repo.fetch"]\nkind="git_fetch"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="read"}}\n'
+                    f'[capabilities."repo.push"]\nkind="git_push"\nupstream="gh"\nrepos=["{ORG}/{REPO}"]\npermissions={{contents="write"}}\nbranch_prefix="bot/own-proof/"\n')
             with open(caps, "w", encoding="utf-8") as f:
                 f.write(text)
             digest = "sha256:" + hashlib.sha256(text.encode()).hexdigest()
@@ -5486,7 +5486,7 @@ def smoke_own_git_phase15b(sock, mock, key_path, hostside_bin, broker_state, run
             if cli_name:
                 names.append(cli_name)
             check("15b hostside new sends the App file and lists both own names", proc.returncode == 0
-                  and cli_box.get("own") == ["own.repo.fetch", "own.repo.push"] and bool(cli_name), f"exit={proc.returncode}")
+                  and cli_box.get("own") == ["repo.fetch", "repo.push"] and bool(cli_name), f"exit={proc.returncode}")
         extra = [("pem1", body_lines[0]), ("pem2", body_lines[1]), ("pem3", body_lines[2]), ("token", tokens[0]["token"])]
         dummy = ["unused-search-" + secrets.token_hex(32) for _ in range(3)]
         search = phase15_search(sock, name, other, dummy, "http://unused-search-" + secrets.token_hex(16),

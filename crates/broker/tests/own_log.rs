@@ -66,7 +66,7 @@ fn nothing_in_files_nor_rows(h: &H, needles: &[String]) {
 fn own() -> Value {
     json!({
         "upstreams": {"search": {"kind": "http", "base": format!("https://{HOST}/v1"), "auth": {"kind": "bearer"}}},
-        "capabilities": {"own.search": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH}},
+        "capabilities": {"search.items": {"kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": PATH}},
         "keys": {"search": key()},
     })
 }
@@ -195,7 +195,7 @@ async fn the_part_reaches_the_runner_on_every_attempt_and_is_in_no_log_no_file_a
     for n in secrets() {
         assert!(!holds(&log, &n), "the log holds {n:?}");
     }
-    assert!(!text.contains("own.search"), "a capability's name is the audit row's alone:\n{text}");
+    assert!(!text.contains("search.items"), "a capability's name is the audit row's alone:\n{text}");
 
     // Every file under the broker's directory.
     let mut files = Vec::new();
@@ -204,7 +204,7 @@ async fn the_part_reaches_the_runner_on_every_attempt_and_is_in_no_log_no_file_a
     assert!(names.contains(&"broker.db".to_string()) && names.contains(&"config.toml".to_string()), "{names:?}");
     // The database's files were read as they are (a row may sit in the WAL before a checkpoint).
     let db_files: Vec<u8> = files.iter().filter(|(p, _)| p.file_name().unwrap().to_string_lossy().starts_with("broker.db")).flat_map(|(_, b)| b.iter().copied()).collect();
-    assert!(holds(&db_files, first.as_str()) && holds(&db_files, "own.search"), "the database's rows, with the names, were read");
+    assert!(holds(&db_files, first.as_str()) && holds(&db_files, "search.items"), "the database's rows, with the names, were read");
     for (path, bytes) in &files {
         for n in secrets() {
             assert!(!holds(bytes, &n), "{} holds {n:?}", path.display());
@@ -225,7 +225,7 @@ async fn the_part_reaches_the_runner_on_every_attempt_and_is_in_no_log_no_file_a
     drop(st);
     let named = |kind: &str| rows.iter().filter(|(k, d)| k == kind && d.get("own").is_some()).count();
     assert_eq!((named("create"), named("resume")), (4, 1), "the four creates with the part and the one resume: {rows:?}");
-    assert!(rows.iter().all(|(_, d)| d.get("own").map(|o| o == &json!(["own.search"])).unwrap_or(true)), "{rows:?}");
+    assert!(rows.iter().all(|(_, d)| d.get("own").map(|o| o == &json!(["search.items"])).unwrap_or(true)), "{rows:?}");
     for (kind, d) in &rows {
         for n in secrets() {
             assert!(!d.to_string().contains(&n), "a {kind} row holds {n:?}");
@@ -314,7 +314,7 @@ fn nothing_of_the_renewal(h: &H, logs: &Logs, name: &str, needles: &[String]) {
         }
     }
     let own_col: Option<String> = h.db().query_row("SELECT own FROM sandboxes WHERE name = ?1", [name], |r| r.get(0)).unwrap();
-    assert_eq!(own_col.as_deref(), Some("[\"own.search\"]"), "the row keeps the capability names alone");
+    assert_eq!(own_col.as_deref(), Some("[\"search.items\"]"), "the row keeps the capability names alone");
 }
 
 fn text_of(r: &Resp) -> String {

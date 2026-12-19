@@ -208,6 +208,9 @@ impl Held {
 pub struct Counts {
     pub granted: u64,
     pub refused: BTreeMap<&'static str, u64>,
+    /// Who supplied the capability counted (proposal 0016, `R-104`); none for [`OTHERS`]. In one
+    /// slot a name is one capability, so a name's counts are of one supplier.
+    pub supplier: Option<own::Supplier>,
 }
 
 struct Record {
@@ -276,13 +279,9 @@ pub struct SlotTable {
 /// The menu as the table needs it: a name's ceiling, to judge a grant.
 pub type Menu = BTreeMap<String, Capability>;
 
-/// A grant's name is looked up in the menu alone, and a name under the own
-/// prefix (`H-58`) in nothing: the menu refuses it, and a slot's own
-/// capabilities come by the `own` field of `set`, not by a grant.
+/// A grant's name is looked up in the menu alone: a slot's own capabilities
+/// come by the `own` field of `set`, not by a grant, whatever their names.
 fn judge(menu: &Menu, name: &str, raw: &Value, trusted: bool) -> Result<Grant, GrantError> {
-    if name.starts_with(crate::own::PREFIX) {
-        return Err(GrantError::UnknownCapability);
-    }
     menu.get(name).ok_or(GrantError::UnknownCapability)?.judge_for(raw, trusted)
 }
 
@@ -388,6 +387,21 @@ impl SlotTable {
                 Err(e) => return Err(e.to_string()),
             },
         };
+        // In one slot a name is one capability (proposal 0016, `R-88`): a name its own part has,
+        // as the `set` leaves it, is the client's, and no grant of the menu's may carry it beside.
+        {
+            let kept_own = inner.slots.get(&raw.slot).filter(|b| b.uid == raw.uid && *b.principal == raw.principal).and_then(|b| b.own.as_ref());
+            let own_after: Option<&OwnSet> = match &part {
+                Some(None) => None,
+                Some(Some(built)) => Some(&built.set),
+                None => kept_own.map(|k| &*k.set),
+            };
+            if let Some(set) = own_after {
+                if let Some((name, _, _)) = judged.iter().find(|(name, _, _)| set.lookup(name).is_some()) {
+                    return Err(format!("grant {name}: {}", GrantError::BadGrant));
+                }
+            }
+        }
         let before = inner.slots.remove(&raw.slot);
         if let Some(b) = &before {
             inner.by_uid.remove(&b.uid);
@@ -511,16 +525,40 @@ impl SlotTable {
     }
 
     /// Counts one call's outcome for the session it was made in: `None` is
-    /// granted, `Some(word)` a refusal. `key` is a menu name or [`OTHERS`].
+    /// granted, `Some(word)` a refusal. `key` is a capability's name, with who
+    /// supplied it, or [`OTHERS`] with no supplier.
     /// A call that outlived its session counts nowhere.
-    pub fn count(&self, uid: u32, principal: &Principal, key: &str, refused: Option<&'static str>) {
+    pub fn count(&self, uid: u32, principal: &Principal, key: &str, supplier: Option<own::Supplier>, refused: Option<&'static str>) {
         let mut inner = self.inner.lock().unwrap();
         let Some(slot) = inner.by_uid.get(&uid).copied() else { return };
         let Some(rec) = inner.slots.get_mut(&slot) else { return };
         if *rec.principal != *principal {
             return;
         }
+        // A name is of one supplier in a slot at a time: the client's where the slot's own part
+        // has it, else the host's (proposal 0016, `R-88`). In one session that is fixed by the
+        // part its start sent, so only a `set` that replaces the part in the same session (which
+        // the runner never sends) can change it. A call made under the supplier the name had
+        // before ends after the change counts nowhere, as a call that outlived its session does:
+        // its count must not land on the other supplier's capability of that name.
+        if let Some(supplier) = supplier {
+            let now = if rec.own.as_ref().is_some_and(|k| k.set.lookup(key).is_some()) { own::Supplier::Client } else { own::Supplier::Host };
+            if supplier != now {
+                return;
+            }
+        }
         let c = rec.counters.entry(key.to_string()).or_default();
+        // The first count under the name's new supplier: what the other supplier's capability
+        // of that name counted is another capability's, so it is dropped (its numbers logged),
+        // and no record gives one supplier's calls to the other.
+        if supplier.is_some() && c.supplier.is_some() && c.supplier != supplier {
+            // The name is not logged: a client's capability names are in no log line.
+            tracing::warn!(slot, granted = c.granted, refused = c.refused.values().sum::<u64>(), "a capability's supplier changed in one session: its counts start afresh");
+            *c = Counts::default();
+        }
+        if supplier.is_some() {
+            c.supplier = supplier;
+        }
         match refused {
             None => c.granted += 1,
             Some(word) => *c.refused.entry(word).or_default() += 1,
@@ -562,7 +600,11 @@ fn end_all_but(old: &BTreeMap<String, Arc<Held>>, new: &BTreeMap<String, Arc<Hel
 fn counters_json(counters: &BTreeMap<String, Counts>) -> Value {
     let mut out = serde_json::Map::new();
     for (name, c) in counters {
-        out.insert(name.clone(), json!({ "granted": c.granted, "refused": c.refused }));
+        let mut entry = json!({ "granted": c.granted, "refused": c.refused });
+        if let Some(supplier) = c.supplier {
+            entry["supplier"] = json!(supplier.word());
+        }
+        out.insert(name.clone(), entry);
     }
     Value::Object(out)
 }
@@ -787,13 +829,13 @@ mod tests {
         t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         let p1 = raw(slot(0, 920000, "s-1", json!({}))).principal;
-        t.count(920000, &p1, "a.read", None);
+        t.count(920000, &p1, "a.read", Some(own::Supplier::Host), None);
         let old = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();
         // The runner never does this without a clear between; if it did, the
         // old session's calls end and its counts are not the new one's.
         t.set(1, raw(slot(0, 920000, "s-2", json!({"a.read": {}}))), &m).unwrap();
         assert!(*old.borrow());
-        t.count(920000, &p1, "a.read", None); // a late call of the old session: counted nowhere
+        t.count(920000, &p1, "a.read", Some(own::Supplier::Host), None); // a late call of the old session: counted nowhere
         assert_eq!(t.clear(1, 0).unwrap(), json!({}));
     }
 
@@ -803,14 +845,14 @@ mod tests {
         t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         let p = raw(slot(0, 920000, "s-1", json!({}))).principal;
-        t.count(920000, &p, "a.read", None);
-        t.count(920000, &p, "a.read", None);
-        t.count(920000, &p, "a.read", Some("rate_limit"));
-        t.count(920000, &p, OTHERS, Some("not_granted"));
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), None);
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), None);
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), Some("rate_limit"));
+        t.count(920000, &p, OTHERS, None, Some("not_granted"));
         // A grant change keeps the session's counts.
         t.set(1, raw(slot(0, 920000, "s-1", json!({}))), &m).unwrap();
-        t.count(920000, &p, "a.read", Some("not_granted"));
-        let so_far = json!({"a.read": {"granted": 2, "refused": {"rate_limit": 1, "not_granted": 1}}, "(others)": {"granted": 0, "refused": {"not_granted": 1}}});
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), Some("not_granted"));
+        let so_far = json!({"a.read": {"granted": 2, "refused": {"rate_limit": 1, "not_granted": 1}, "supplier": "host"}, "(others)": {"granted": 0, "refused": {"not_granted": 1}}});
         assert_eq!(t.counts(1, 0).unwrap(), so_far, "the counts so far, the slot left held");
         assert_eq!(t.counts(1, 0).unwrap(), so_far);
         assert_eq!(t.counts(2, 0).unwrap_err(), "stale connection");
@@ -818,9 +860,45 @@ mod tests {
         assert!(!matches!(t.lookup(920000, "a.read"), Lookup::Nobody), "the slot still held");
         assert_eq!(
             t.clear(1, 0).unwrap(),
-            json!({"a.read": {"granted": 2, "refused": {"rate_limit": 1, "not_granted": 1}}, "(others)": {"granted": 0, "refused": {"not_granted": 1}}})
+            json!({"a.read": {"granted": 2, "refused": {"rate_limit": 1, "not_granted": 1}, "supplier": "host"}, "(others)": {"granted": 0, "refused": {"not_granted": 1}}})
         );
         assert_eq!(t.clear(1, 0).unwrap(), json!({}), "a second clear is empty, not an error");
+    }
+
+    /// A name's counts are of one supplier: the one the slot's part gives it now (`R-88`). A
+    /// call made under the supplier the name had before a `set` replaced the part, ending after
+    /// it, counts nowhere, so it neither lands on the other supplier's count nor resets it; the
+    /// first count under the new supplier starts afresh, and the record never gives the client's
+    /// calls to the host or the reverse.
+    #[test]
+    fn a_name_that_changes_supplier_starts_its_counts_afresh() {
+        let (t, m) = (own_table(), menu());
+        let mut named = part("k1");
+        let def = named["capabilities"]["own.search.query"].take();
+        named["capabilities"] = json!({ "a.read": def });
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        // The part has `a.read`: in this slot the name is the client's.
+        let mut with_part = own_slot(0, 920000, named);
+        with_part["grants"] = json!({});
+        t.set(1, raw(with_part.clone()), &m).unwrap();
+        let p = raw(with_part).principal;
+        t.count(920000, &p, "a.read", Some(own::Supplier::Client), None);
+        t.count(920000, &p, "a.read", Some(own::Supplier::Client), Some("rate_limit"));
+        let client = json!({"a.read": {"granted": 1, "refused": {"rate_limit": 1}, "supplier": "client"}});
+        assert_eq!(t.counts(1, 0).unwrap(), client);
+        // A count of the host's `a.read` while the name is the client's (no call makes one) counts nowhere.
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), Some("revoked"));
+        assert_eq!(t.counts(1, 0).unwrap(), client, "the client's counts stand, the host's is not added");
+        // The part goes, and the menu's `a.read` is granted. A call of the client's that ends late counts nowhere.
+        t.set(1, raw(own_slot(0, 920000, Value::Null)), &m).unwrap();
+        t.count(920000, &p, "a.read", Some(own::Supplier::Client), Some("revoked"));
+        assert_eq!(t.counts(1, 0).unwrap(), client, "a late call of the client's is not counted");
+        // The host's first call starts its counts afresh.
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), None);
+        assert_eq!(t.counts(1, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}, "supplier": "host"}}), "the host's alone");
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), Some("scope"));
+        t.count(920000, &p, "a.read", Some(own::Supplier::Client), None);
+        assert_eq!(t.clear(1, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {"scope": 1}, "supplier": "host"}}));
     }
 
     /// What a `sync` did in one line is the runner's `claim` and then a `set` a slot: the slot
@@ -834,7 +912,7 @@ mod tests {
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}}))), &m).unwrap();
         t.set(1, raw(slot(1, 920001, "s-2", json!({"a.read": {}}))), &m).unwrap();
         let p0 = raw(slot(0, 920000, "s-1", json!({}))).principal;
-        t.count(920000, &p0, "a.read", None);
+        t.count(920000, &p0, "a.read", Some(own::Supplier::Host), None);
         let kept = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();
         let dropped = granted(&t, 920001, "a.read").unwrap().cancel.subscribe();
 
@@ -851,7 +929,7 @@ mod tests {
         assert!(t.set(2, raw(slot(3, 920000, "s-4", json!({}))), &m).is_err(), "a second claim on slot 0's uid");
         assert_eq!(t.len(), 1);
         assert!(granted(&t, 920000, "a.read").is_some(), "and the others' refusals changed nothing");
-        assert_eq!(t.clear(2, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}}}), "and its counts came across");
+        assert_eq!(t.clear(2, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}, "supplier": "host"}}), "and its counts came across");
     }
 
     /// A claim keeps a named slot with the same `Held` records and its counters (a call in
@@ -867,8 +945,8 @@ mod tests {
             t.set(1, raw(slot(s, uid, "s-1", json!({"a.read": {}}))), &m).unwrap();
         }
         let p0 = raw(slot(0, 920000, "s-1", json!({}))).principal;
-        t.count(920000, &p0, "a.read", None);
-        t.count(920000, &p0, "a.read", Some("rate_limit"));
+        t.count(920000, &p0, "a.read", Some(own::Supplier::Host), None);
+        t.count(920000, &p0, "a.read", Some(own::Supplier::Host), Some("rate_limit"));
         let held: Vec<Arc<Held>> = (920000..920004).map(|uid| granted(&t, uid, "a.read").unwrap()).collect();
         let fires: Vec<_> = held.iter().map(|h| h.cancel.subscribe()).collect();
 
@@ -884,7 +962,7 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(
             t.counts(2, 0).unwrap(),
-            json!({"a.read": {"granted": 1, "refused": {"rate_limit": 1}}}),
+            json!({"a.read": {"granted": 1, "refused": {"rate_limit": 1}, "supplier": "host"}}),
             "the kept slot's counters came across"
         );
         assert_eq!(t.counts(1, 0).unwrap_err(), "stale connection", "and the old connection's words count no more");
@@ -1015,7 +1093,7 @@ mod tests {
         t.claim(1, ONE_RUNNER, &[]).unwrap();
         t.set(1, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {}}))), &m).unwrap();
         let p = raw(slot(0, 920000, "s-1", json!({}))).principal;
-        t.count(920000, &p, "a.read", None);
+        t.count(920000, &p, "a.read", Some(own::Supplier::Host), None);
         let read = granted(&t, 920000, "a.read").unwrap();
         let write = granted(&t, 920000, "a.write").unwrap();
         let (r, w) = (read.cancel.subscribe(), write.cancel.subscribe());
@@ -1026,7 +1104,7 @@ mod tests {
         assert!(Arc::ptr_eq(&read, &granted(&t, 920000, "a.read").unwrap()));
         assert!(Arc::ptr_eq(&write, &granted(&t, 920000, "a.write").unwrap()));
         assert!(!*r.borrow() && !*w.borrow());
-        assert_eq!(t.counts(2, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}}}), "the counters came across");
+        assert_eq!(t.counts(2, 0).unwrap(), json!({"a.read": {"granted": 1, "refused": {}, "supplier": "host"}}), "the counters came across");
 
         // One narrowed: its calls end, the other's go on, and the counts stay.
         t.set(2, raw(slot(0, 920000, "s-1", json!({"a.read": {}, "a.write": {"limits": {"per_day": 1}}}))), &m).unwrap();

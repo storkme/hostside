@@ -92,7 +92,7 @@ Every capability:
 
 | key | |
 |---|---|
-| name | `^[a-z0-9][a-z0-9._-]{0,63}$`: the broker's rule for a grant's name, which it must match. **Never beginning `own.`** (2026-12-18, **breaking**): that prefix is a trusted client's own capabilities', sent with its sandbox's registration and held there alone (*A trusted client's own capabilities*, below), so the load and `--check-config` refuse a menu entry under it: `capabilities."own.x": a name may not begin "own.": the prefix is a trusted client's own capabilities', sent with its sandbox's registration and held there alone`. Rename the entry; no grant may name it either way |
+| name | `^[a-z0-9][a-z0-9._-]{0,63}$`: the broker's rule for a grant's name, which it must match. Any name by the rule, `own.x` among them (proposal 0016, `R-102`): no prefix says whose a capability is. A trusted client's own capability may carry a menu entry's name; in its sandbox the name is then the client's (*A trusted client's own capabilities*, below) |
 | `kind` | `backend`, `http_route`, `http_api`, `git_fetch` or `git_push` |
 | `upstream` | one of `[upstreams.*]`, of a kind this capability's kind goes with |
 | `description` | optional, 512 bytes: one line for a caller that asks what it holds |
@@ -110,7 +110,7 @@ Every capability:
 
 A ceiling that leaves `per_minute` out, and is not one of those written whole as before, therefore has a minute's limit. `hostside-gateway --check-config` says it in one line per capability, after its rules hold and before the `ok:` line: `capabilities."<name>": ceiling in force: per_day = 50, per_minute = 5, concurrent = 2, body_max_bytes = 65536, response_max_bytes = 1048576, max_secs = 600; from the http_route default: per_day, per_minute, concurrent, body_max_bytes, response_max_bytes, max_secs` (a push's key is named `pack_max_bytes`; `none` when nothing took the default, and `per_minute = none` for a ceiling written whole as before 2026-12-06, without it).
 
-**Whose count each limit is.** `per_day` is one number for the client and the capability: every sandbox of the client spends it, so jobs run side by side use up one day together. `concurrent` and `per_minute` are counted for each sandbox by itself. The table under *Limits* below says where each is kept.
+**Whose count each limit is.** `per_day` is one number for the client and the capability: every sandbox of the client spends it, so jobs run side by side use up one day together. `concurrent` and `per_minute` are counted for each sandbox by itself, and for each capability: a client's capability and the menu's of the same name are two, with a window each, so one's calls never count against the other's when a name changes supplier at a resume (proposal 0016, `R-88`); each window is kept across a stop and a resume as any is. The table under *Limits* below says where each is kept.
 
 `kind = "backend"` (upstream: `unix`): a call to a tool on this host.
 
@@ -668,7 +668,7 @@ ceiling is its definition's own.
  "own":{
    "upstreams":{"search":{"kind":"http","base":"https://search.example.com/v1",
                           "auth":{"kind":"bearer"},"timeout_secs":30}},
-   "capabilities":{"own.search.query":{"kind":"http_route","upstream":"search","methods":["GET"],
+   "capabilities":{"search.query":{"kind":"http_route","upstream":"search","methods":["GET"],
                                         "path_template":"/items/{id}","allow_query_keys":["q"],
                                         "ceiling":{"per_minute":20,"concurrent":2}}},
    "keys":{"search":"<the client's key>"}}}
@@ -677,7 +677,7 @@ ceiling is its definition's own.
 | | |
 |---|---|
 | `upstreams` | At most 8 in all. An `http` upstream takes `kind`, `base`, optional `auth` (`bearer` or `header` with `header`), and optional `timeout_secs`. A `github_app` takes exactly `kind`, `app_id`, `installations`, and optionally `api_base`, `git_base`, `timeout_secs`: the menu's defaults and checks apply. Both bases follow the same address rule as an own HTTP `base`. No `private_key_file`, `allow_private`, `ca_file`, or other key is accepted. A `unix` upstream takes `kind`, `socket` (a name of 1–64 ASCII letters, digits, `.`, `_` or `-`, not beginning with `.`) and optional `timeout_secs`; it takes no key or auth. The operator's `[own] allow_private` alone can lift the address rule. |
-| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Names start `own.` and are never `own.` alone. Each upstream must be in the same part. `ceiling.per_day` is refused; other ceiling keys take the kind's defaults. GitHub route keys, including pull request keys, are refused on own routes. |
+| `capabilities` | At most 8. `http_route` and `http_api` use own `http` upstreams. `backend` uses an own `unix` upstream; `git_fetch` and `git_push` use own `github_app` upstreams, with the menu's keys and checks, including permissions, repositories, branch prefix and protected refs. Each name follows the menu's rule for a capability's name, with no prefix required (proposal 0016, `R-86`); it may be a menu capability's name (*One name, one capability*, below). Each upstream must be in the same part. `ceiling.per_day` is refused; other ceiling keys take the kind's defaults. GitHub route keys, including pull request keys, are refused on own routes. |
 | `keys` | For each authenticated HTTP upstream, a header value of 1 to 4096 bytes. For each GitHub App, required PEM text of 1 to 8192 bytes, an RSA private key in PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`) form. The gateway parses the same bytes as the menu's key loader; no host file is named or read. A key for an unknown upstream is `no_upstream`; a key for an HTTP upstream with no auth is `key`. |
 
 An own `git_fetch` takes `kind`, `description`, `upstream`, `permissions`,
@@ -723,7 +723,6 @@ never echoed as it came: where the name is off the rule, the literal
 | `too_many` | more than 8 upstreams, or more than 8 capabilities |
 | `bad_definition` | a name off the menu's rule (an upstream's `^[a-z0-9][a-z0-9_-]{0,63}$`, a capability's `^[a-z0-9][a-z0-9._-]{0,63}$`); a `base` that does not parse; an `auth` of another shape; a `timeout_secs` out of 1 to 300; and anything the menu's own check refuses, in its words: a key missing, `methods` empty or not one of the six, a `path_template` that does not parse, a `description` over 512 bytes or with a control character, a ceiling's key out of its range, an `allow_headers` entry that is not a lowercase header a caller may send on, an `allow_query_keys` entry off its form, body rules on a method that carries no body |
 | `kind` | an unsupported upstream or capability kind; an own HTTP route or API on a GitHub App; or an own Git capability on an HTTP upstream |
-| `prefix` | a capability's name that does not begin `own.`, or is `own.` alone |
 | `not_allowed` | a key a definition does not take, including `allow_private`, `ca_file`, `private_key_file`, and GitHub route keys on an own route; or the credential header in `allow_headers` |
 | `address` | a `base` that is not `https` and a name, while `[own] allow_private` is off |
 | `socket` | `[own] sockets` is unset; the client name is not a plain segment; its directory is absent, a symlink, not a directory, or owned by root or the gateway's user; or the socket root is no longer safe at a later `set` (a symlink, owned by neither root nor the gateway's user, or writable by group or others) |
@@ -733,7 +732,7 @@ never echoed as it came: where the name is off the rule, the literal
 | `key` | an HTTP key outside 1 to 4096 bytes or not a header value; an App key outside 1 to 8192 bytes or not a supported PEM key; or a key for an HTTP upstream without `auth` |
 | `no_upstream` | a key for an upstream the part does not name |
 
-Those fourteen are every word a refusal of a part ends with (`own::WORDS`;
+Those thirteen are every word a refusal of a part ends with (`own::WORDS`;
 a test holds the list to the gateway's). The gateway's log keeps the word
 alone, in the `set refused` line every refused `set` makes (*Logs*).
 
@@ -756,12 +755,21 @@ alone, in the `set refused` line every refused `set` makes (*Logs*).
 - **A new holder** (a principal with another client or session): dropped,
   with the old one's calls.
 
-**A call.** The prefix is looked at first. A name that begins `own.` is
-looked up in the caller's slot's own set alone, and nowhere else (`H-58`),
-whoever the caller is: a slot whose set does not hold it is `not_granted`,
-and a client on the host, which has no own set, is refused the same, grant
-or no grant. Such a name is never looked up in the menu, and no other name
-is ever looked up in an own set. Another sandbox, of the same client or of another, holding the same
+**One name, one capability** (proposal 0016, `R-88`). In one slot a name
+is one capability. Where the slot's own set has a name, that name in that
+slot is the client's: nothing the menu says of a capability of the same
+name (its definition, its grant, its scope, its ceilings, its daily count)
+attaches to it. So a `set` whose `grants` name a capability that its own
+part has (the part it sends, or, with no `own` key, the part the slot
+keeps) is refused whole, `grant <name>: bad_grant`, and changes nothing. The
+supplier, and never the name's spelling, says whose a capability is: `host`
+for the menu's, `client` for an own one.
+
+**A call.** The caller's slot's own set is looked at first. A name it has
+is the client's capability, looked up there alone (`H-58`) and never in the
+menu. Any other name is the menu's, looked up and judged as any call is: a
+name neither has is `not_granted`. A client on the host has no own set, so
+every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
 name with another key reaches its own upstream: **one sandbox's own
 capabilities cannot be called from another** (`H-59`), as its grants
 cannot. The call is made as the menu's capability of its kind: an
@@ -786,7 +794,8 @@ An own Git call uses the menu's smart HTTP exchange and push ref policy. Its tok
 
 **Counts.** `per_minute` and `concurrent` are kept as the menu's are: in
 memory, per sandbox and name (*Limits*); a slot's `clear` and `counts`
-answer an own name's counters under its name. **No unit
+answer an own name's counters under its name, with `"supplier": "client"`
+(a menu name's say `"host"`). **No unit
 of a day** (`NG-71`, `K-150`): `per_day` is refused in a definition, the
 defaults for the other five keys apply, and a call to an own name never
 reads or raises the daily store, so a name a client invents is no row
@@ -797,18 +806,23 @@ words (`K-151`): its `kind`, `description`, `call`, `methods`, `headers`,
 `query`, `scope` and `limits` with no `per_day`. An `http_route`
 shows `path` and the body rules it sets; an `http_api` shows `paths`; a git
 entry shows its remote, repository scope and push policy as a menu entry
-does. There is no `used_today`, since nothing is counted. The
+does. There is no `used_today`, since nothing is counted. Every entry has
+`supplier`: `client` for an own capability, `host` for the menu's. A menu
+grant the slot holds under a name its own set has is not listed: in that
+slot the name is the client's. The
 upstream's name, bases, App id, installation ids and key are in nothing a caller reads.
 
 **The audit and the metrics.** A call to an own name is a row as any
 call's: who, the capability's **name**, the method, the path under it, the
-outcome, the sizes (*Counters, the audit, metrics, logs*); the row says
-whose it is by the prefix alone, and no upstream's name, base or key is in
-any row. In the metrics every own name is **one label**,
+outcome, the sizes (*Counters, the audit, metrics, logs*); the row's
+`supplier` says whose it is (`client`), and no upstream's name, base or key
+is in any row. In the metrics every own capability is **one label**,
 `capability="own.*"`, in `hostside_gateway_requests_total` and
-`hostside_gateway_refusals_total`: a client's own names are not the
+`hostside_gateway_refusals_total`, chosen by its supplier and never by its
+name (`R-103`): a client's own names are not the
 operator's words, and unbounded in number, so none of them is a label a
-caller could grow the series by.
+caller could grow the series by. A menu capability named `own.x` is
+labelled `own.x`, as any menu name is.
 
 **The operator's setting `[own] allow_private`** (the owner's
 decision, 2026-12-18). Off, the default: every own upstream is `https`, to a name,
@@ -892,9 +906,9 @@ next is looked at:
    refused. Only the path is read of a request's target: a host named in
    it is ignored.
 4. **The menu, then the grant.** `/call/<capability>` or
-   `/call/<capability>/<rest>`. A name that begins `own.` is looked up in
-   the caller's slot's own set alone, and is never the menu's (*A trusted
-   client's own capabilities*).
+   `/call/<capability>/<rest>`. A name the caller's slot's own set has is
+   looked up there alone, and is never the menu's (*A trusted client's own
+   capabilities*, *One name, one capability*).
 5. **What this kind takes**: the method; the path (a `backend`'s
    prefixes, a route's template, a Git service's two paths); the query;
    and for the kinds whose scope the gateway enforces, the scope. Then the
@@ -961,7 +975,7 @@ own answer.
 
 | word | status | |
 |---|---|---|
-| `not_granted` | 403 | the capability is not on the menu, or the caller does not hold it; a name under `own.` that the caller's slot does not hold (never the menu's) |
+| `not_granted` | 403 | the capability is neither in the caller's slot's own set nor on the menu, or the caller does not hold the menu's |
 | `scope` | 403 | a path outside the capability's prefixes or its template; a repository or a placeholder's value outside the grant; an owner the gateway acts for no installation of; a push that names a ref it may not write; under the ownership rule, a pull request that is not one made from the grant's own branches (or a number that is not a number); under `github_pull_head_key`, a new pull request whose head is a branch outside them |
 | `content` | 422 | under the body rules: a body that is not one JSON object with each key once; a key the capability does not take; a value that is an array, an object or `null`; an `@` where `no_mentions` takes none; a value `body_values` does not list; a key `body_require` names that is not there; a head that is missing or is not a plain branch name. "Change what you sent", where `scope` says "this is not yours to touch" |
 | `bad_request` | 400, 404, 405, 408, 415 | a path not in the plain form; not `/call/…`; a method or a query the entry does not take; HTTP/1.0; a body that did not arrive; for Git, a path that is not a service's, a wrong `Content-Type`, a `Content-Encoding`, a `Git-Protocol`, or a push whose bytes are not a push this gateway reads |
@@ -1068,7 +1082,7 @@ broker's clients, and may share a name with one.
 `git_fetch` and `git_push` carry Git's smart HTTP (protocol v0) for one
 repository, and nothing else of the code host. In a guest, Git reaches
 them through its remote helper: `git clone cap::github/<owner>/<repo>`
-([engine.md](engine.md); `crates/agent/src/bin/git_remote_cap.rs`). For a pair named `own.<stem>.fetch` and `own.<stem>.push`, use `git clone cap::own.<stem>/<owner>/<repo>`. A fetch capability alone permits cloning; a push without the matching capability is `not_granted`. The helper never falls back between the menu and own names.
+([engine.md](engine.md); `crates/agent/src/bin/git_remote_cap.rs`). For a pair named `<stem>.fetch` and `<stem>.push`, whoever supplies them, use `git clone cap::<stem>/<owner>/<repo>` (proposal 0016, `R-89`): `<stem>` is any name by the capability rule whose `<stem>.push` is within 64 bytes (the `.fetch` name of a stem one byte longer than that allows is refused when a fetch needs it), other than `github`, whose form stays the pair `git.fetch` and `git.push`. `cap::own.<stem>/…` is no form of its own: it is the stem `own.<stem>`. A fetch capability alone permits cloning; a push without the matching capability is `not_granted`. The helper never falls back from one pair to another.
 
 **The creator's hint.** When the gateway refuses a call of `git.fetch` or
 `git.push` with `scope` or `not_granted` (403; not `revoked`, a rate limit, an
@@ -2096,7 +2110,13 @@ text says the call may still have happened upstream.
 ## Counters, the audit, metrics, logs
 
 **Counters.** A slot's `clear` answers `{"<capability>":{"granted":n,
-"refused":{"<word>":n}}}`, which the runner carries to the broker's
+"refused":{"<word>":n},"supplier":"host"}}}` (`supplier` is `host` or
+`client`, and `(others)` has none; a name's counts are of one supplier: a
+name's supplier is the one the slot's part gives it now; only a `set` that
+replaces the part in the same session could change it, and then the first
+count under the new supplier starts afresh, what the old one had is dropped
+(its numbers logged without the name), and a call made under the old one
+that ends after the change counts nowhere), which the runner carries to the broker's
 private audit as the session's `usage.caps`; `counts` answers the same
 while the slot is held, for the sandbox's own client (SPEC.md, *The network
 counts*; ADR-0010). The keys are **menu names, the slot's own
@@ -2107,7 +2127,7 @@ keys.
 
 **The audit** (`db_path`, table `cap_audit`): a row a call, kept
 `retention_days`. Who (`vm` or `host`, client, sandbox, session); the
-capability (a menu name, an own name with its prefix, or `(others)`); the method; the path under the
+capability (a menu name, an own name, or `(others)`) and its supplier (`host`, `client`, or none for `(others)` and a row kept before the column was; `hostside-gateway audit` prints it last, `-` for none); the method; the path under the
 capability (for Git, `owner/repo`), for a call that got as far as its
 grant, and nothing for one that did not; `granted` or `refused:<word>`; how a granted call's answer
 ended (`ok`, `revoked`, `timeout`, `too_large`, `error`); the status; the
@@ -2214,7 +2234,7 @@ and errors by closed word. No capability's name, no path, nothing a
 caller sent, and of an upstream that failed only why, in a closed word:
 not its name, its address or its answer (`G-9`). A refused `own` part
 makes the same `set refused` line as a refused grant, with its word alone
-(one of the fourteen, *A trusted client's own capabilities*): never a
+(one of the thirteen, *A trusted client's own capabilities*): never a
 base, a host, a header's name, a path or a key. A request made again
 for a token minted a moment ago is a line at `INFO`, told when the wait
 is over and the request goes out (a call that ended during its wait says
@@ -2332,8 +2352,11 @@ was is in the audit, by the time.
     it; sixty own calls leaving the day's store untouched, with
     `concurrency` and `rate_limit` a sandbox's own and a `clear` answering
     their counters; a header's name the client's own and its credential's
-    header refused among `allow_headers`; the menu refusing `own.` at the
-    load and at `--check-config`; the setting's warning once at the check
+    header refused among `allow_headers`; the menu taking a name `own.x` at
+    the load and at `--check-config` (proposal 0016); an own capability
+    named as a menu capability is the client's in its sandbox alone, a `set`
+    granting both refused `bad_grant`, its rows, counts and `_grants` entry
+    saying `client` and the menu's `host`; the setting's warning once at the check
     and once at the start.
   - The two rules against the same stand-in (`tests/pulls.rs`): each of
     the six routes reaching a pull request of its own, and refused

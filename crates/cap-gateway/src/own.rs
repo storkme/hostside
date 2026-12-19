@@ -12,8 +12,11 @@
 //! (`config::check_http_upstream`), a route's by the menu's own check
 //! (`config::check_capability`), so a definition is judged exactly as the menu
 //! is, and a rule added to the menu's cannot miss an own one.
-//! The menu refuses the prefix [`PREFIX`] (`H-58`), so a name of the menu is
-//! never taken for a client's own, or the other way round.
+//! An own capability's name is any name the menu's rule allows (proposal 0016,
+//! `R-86`), a menu capability's name included: in the sandbox whose part has
+//! it, that name is the client's capability, and nothing of the menu's of that
+//! name attaches to it (`R-88`). What tells the two apart is where a name was
+//! found, its [`Supplier`], never its spelling.
 //!
 //! **Nothing of a definition is said back** (`H-60`): a refusal is
 //! `own: <where>: <word>`, where the where is a name that passes the menu's
@@ -45,9 +48,24 @@ use crate::outbound::{Base, Own, Resolver, Target};
 use crate::scope;
 use crate::table::Held;
 
-/// The prefix of every own capability's name (`H-58`). The menu refuses it,
-/// at the load and at `--check-config`, so no name is both.
-pub const PREFIX: &str = "own.";
+/// Who supplied a capability a call or a count is of (proposal 0016, `R-87`): the host's menu,
+/// or the sandbox's client, in its slot's own part. Records say it; nothing decides it by a
+/// name's spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Supplier {
+    Host,
+    Client,
+}
+
+impl Supplier {
+    /// The word records carry: `host` or `client`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Supplier::Host => "host",
+            Supplier::Client => "client",
+        }
+    }
+}
 
 /// The most upstreams, and the most capabilities, one part may hold.
 pub const MOST: usize = 8;
@@ -58,7 +76,6 @@ pub const KEY_MAX: usize = 4096;
 pub const NOT_A_PART: &str = "not_a_part";
 pub const TOO_MANY: &str = "too_many";
 pub const KIND: &str = "kind";
-pub const PREFIX_WORD: &str = "prefix";
 pub const UPSTREAM: &str = "upstream";
 pub const NO_UPSTREAM: &str = "no_upstream";
 pub const NO_KEY: &str = "no_key";
@@ -74,7 +91,7 @@ pub const UNTRUSTED: &str = "untrusted";
 /// Every word a refusal of an own part ends with (docs/cap.md, *Own
 /// capabilities*). A closed list: the runner's log may carry the gateway's
 /// `error` whole, and a client reads it, so nothing a sender wrote is in it.
-pub const WORDS: [&str; 14] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, PER_DAY, PREFIX_WORD, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
+pub const WORDS: [&str; 13] = [ADDRESS, BAD_DEFINITION, KEY, KIND, NO_KEY, NO_UPSTREAM, NOT_A_PART, NOT_ALLOWED, PER_DAY, SOCKET, TOO_MANY, UNTRUSTED, UPSTREAM];
 
 /// The keys an own upstream's definition, its `auth`, an own capability's and
 /// its `ceiling` may hold. Other keys are [`NOT_ALLOWED`], including
@@ -594,7 +611,7 @@ fn plain_socket_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// One own capability: an HTTP route or API under the `own.` prefix, by the menu's
+/// One own capability, named by the menu's rule for a name (`R-86`), by the menu's
 /// own check against the part's upstreams; its grant is its ceiling's, with
 /// no scope, and no day. Its definition is kept behind [`OwnCapability`].
 fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstream>) -> Result<(OwnCapability, Arc<Held>), Refused> {
@@ -602,9 +619,6 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
     let no = |word: &str| Refused::of("capability", name, plain, word);
     if !plain {
         return Err(no(BAD_DEFINITION));
-    }
-    if !name.starts_with(PREFIX) || name.len() == PREFIX.len() {
-        return Err(no(PREFIX_WORD));
     }
     let Some(def) = def.as_object() else { return Err(no(NOT_A_PART)) };
     let keys: &[&str] = match def.get("kind").and_then(Value::as_str) {
@@ -704,7 +718,7 @@ mod tests {
     #[test]
     fn unix_and_backend_definitions_are_closed_and_use_menu_rules() {
         let part = json!({"upstreams":{"tool":{"kind":"unix","socket":"notes.sock"}},
-            "capabilities":{"own.notes":{"kind":"backend","upstream":"tool","methods":["GET"],"allow_prefixes":["/"]}}});
+            "capabilities":{"notes":{"kind":"backend","upstream":"tool","methods":["GET"],"allow_prefixes":["/"]}}});
         let setting = Setting::default();
         assert!(judge(&part, &setting).is_ok());
         for socket in ["", ".", "..", ".hidden", "a/b", "a\\b", "x y", &"a".repeat(65)] {
@@ -719,25 +733,25 @@ mod tests {
         assert_eq!(refused(&bad, &setting), "own: upstream tool: not_allowed");
         let mut bad = part.clone(); bad["keys"] = json!({"tool":"secret"});
         assert_eq!(refused(&bad, &setting), "own: key tool: key");
-        let mut bad = part.clone(); bad["capabilities"]["own.notes"]["ceiling"] = json!({"per_day":1});
-        assert_eq!(refused(&bad, &setting), "own: capability own.notes: per_day");
-        let mut bad = part.clone(); bad["capabilities"]["own.notes"]["allow_headers"] = json!([]);
-        assert_eq!(refused(&bad, &setting), "own: capability own.notes: not_allowed");
-        let mut bad = part.clone(); bad["capabilities"]["own.notes"]["methods"] = json!(["BOGUS"]);
-        assert_eq!(refused(&bad, &setting), "own: capability own.notes: bad_definition");
+        let mut bad = part.clone(); bad["capabilities"]["notes"]["ceiling"] = json!({"per_day":1});
+        assert_eq!(refused(&bad, &setting), "own: capability notes: per_day");
+        let mut bad = part.clone(); bad["capabilities"]["notes"]["allow_headers"] = json!([]);
+        assert_eq!(refused(&bad, &setting), "own: capability notes: not_allowed");
+        let mut bad = part.clone(); bad["capabilities"]["notes"]["methods"] = json!(["BOGUS"]);
+        assert_eq!(refused(&bad, &setting), "own: capability notes: bad_definition");
         for kind in ["http_api", "http_route", "git_fetch", "git_push"] {
             let mut bad = part.clone();
-            bad["capabilities"]["own.notes"] = match kind {
+            bad["capabilities"]["notes"] = match kind {
                 "http_api" => json!({"kind":kind,"upstream":"tool","methods":["GET"],"allow_prefixes":["/"]}),
                 "http_route" => json!({"kind":kind,"upstream":"tool","methods":["GET"],"path_template":"/"}),
                 "git_fetch" => json!({"kind":kind,"upstream":"tool","permissions":{"contents":"read"}}),
                 _ => json!({"kind":kind,"upstream":"tool","permissions":{"contents":"write"},"branch_prefix":"bot/"}),
             };
-            assert_eq!(refused(&bad, &setting), "own: capability own.notes: kind", "{kind}");
+            assert_eq!(refused(&bad, &setting), "own: capability notes: kind", "{kind}");
         }
         for upstream in [json!({"kind":"http","base":"https://x.example"}), json!({"kind":"github_app","app_id":1,"installations":{"example":1}})] {
             let mut bad = part.clone(); bad["upstreams"]["tool"] = upstream;
-            assert_eq!(refused(&bad, &setting), "own: capability own.notes: kind");
+            assert_eq!(refused(&bad, &setting), "own: capability notes: kind");
         }
     }
 
@@ -754,7 +768,7 @@ mod tests {
     fn search(base: &str) -> Value {
         json!({
             "upstreams": { "search": { "kind": "http", "base": base, "auth": { "kind": "bearer" } } },
-            "capabilities": { "own.search.query": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}" } },
+            "capabilities": { "search.query": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}" } },
             "keys": { "search": "a-key-of-the-clients-own-7f3e" },
         })
     }
@@ -770,8 +784,8 @@ mod tests {
     fn a_well_formed_part_is_judges_and_built() {
         let set = judge(&search("http://127.0.0.1:8080"), &private()).unwrap();
         assert_eq!(set.len(), 1);
-        assert_eq!(set.names().collect::<Vec<_>>(), ["own.search.query"]);
-        let (cap, held) = set.lookup("own.search.query").unwrap();
+        assert_eq!(set.names().collect::<Vec<_>>(), ["search.query"]);
+        let (cap, held) = set.lookup("search.query").unwrap();
         // The menu's type, by the deref at the point of use.
         let entry: &Capability = cap;
         assert!(matches!(entry, Capability::HttpRoute { .. }));
@@ -779,7 +793,7 @@ mod tests {
         assert_eq!(held.grant.limits.per_day, None);
         assert_eq!(held.grant.limits.per_minute, Some(5));
         assert!(held.grant.scope.as_object().is_some_and(|m| m.is_empty()));
-        assert!(set.lookup("search").is_none() && set.lookup("own.search").is_none());
+        assert!(set.lookup("search").is_none() && set.lookup("search.query.x").is_none());
         // The key is in the net, under its upstream, and nowhere in the set's own shapes.
         let up = set.net.http.get("search").unwrap();
         assert_eq!(up.credential().unwrap().value.to_str().unwrap(), "Bearer a-key-of-the-clients-own-7f3e");
@@ -794,8 +808,8 @@ mod tests {
     fn the_whole_set_is_closed_and_the_menu_refuses_its_own_names() {
         // A capability whose upstream is not the part's.
         let mut part = search("http://127.0.0.1:8080");
-        part["capabilities"]["own.search.query"]["upstream"] = json!("hub");
-        assert_eq!(refused(&part, &private()), "own: capability own.search.query: upstream");
+        part["capabilities"]["search.query"]["upstream"] = json!("hub");
+        assert_eq!(refused(&part, &private()), "own: capability search.query: upstream");
         // A key for an upstream the part does not name.
         let mut part = search("http://127.0.0.1:8080");
         part["keys"]["other"] = json!("x");
@@ -811,13 +825,11 @@ mod tests {
         // Without that key the part stands.
         part["keys"].as_object_mut().unwrap().remove("plain");
         assert!(judge(&part, &private()).is_ok());
-        // The menu refuses the prefix, at the check.
-        let problems = config::Config::parse(
+        // The menu may name a capability `own.…` (proposal 0016, `R-102`): it is a name like any other.
+        let loaded = config::Config::parse(
             "db_path = \"/tmp/x.db\"\n[listen]\nfront_sock = \"/tmp/f.sock\"\nregister_sock = \"/tmp/r.sock\"\n[capabilities.\"own.x\"]\nkind = \"http_route\"\nupstream = \"u\"\nmethods = [\"GET\"]\npath_template = \"/x\"\n[upstreams.u]\nkind = \"http\"\nbase = \"https://u.example\"\n",
-        )
-        .err()
-        .unwrap();
-        assert!(problems.iter().any(|p| p.starts_with("capabilities.\"own.x\": a name may not begin \"own.\"")), "{problems:?}");
+        );
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
     }
 
     #[test]
@@ -842,15 +854,16 @@ mod tests {
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "timeout_secs": 0 } }, "capabilities": {}, "keys": {} }), "upstream search", BAD_DEFINITION),
             (json!({ "upstreams": { "Search": { "kind": "http", "base": "https://x.example" } }, "capabilities": {}, "keys": {} }), "upstream (name)", BAD_DEFINITION),
             // Capabilities.
-            (json!({ "upstreams": {}, "capabilities": { "search": {} }, "keys": {} }), "capability search", PREFIX_WORD),
-            (json!({ "upstreams": {}, "capabilities": { "own.": {} }, "keys": {} }), "capability own.", PREFIX_WORD),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "backend" } }, "keys": {} }), "capability own.x", BAD_DEFINITION),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "permissions": {} } }, "keys": {} }), "capability own.x", NOT_ALLOWED),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "github_pull_head_key": "head" } }, "keys": {} }), "capability own.x", NOT_ALLOWED),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "ceiling": { "per_day": 5 } } }, "keys": {} }), "capability own.x", PER_DAY),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "ceiling": { "pack_max_bytes": 5 } } }, "keys": {} }), "capability own.x", NOT_ALLOWED),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "methods": ["FOO"] } }, "keys": {} }), "capability own.x", BAD_DEFINITION),
-            (json!({ "upstreams": {}, "capabilities": { "own.x": { "kind": "http_route", "methods": ["GET"], "path_template": "/x", "allow_headers": ["authorization"] } }, "keys": {} }), "capability own.x", BAD_DEFINITION),
+            // Any name by the menu's rule, with no prefix (proposal 0016, `R-86`): judged for what it holds.
+            (json!({ "upstreams": {}, "capabilities": { "search": {} }, "keys": {} }), "capability search", KIND),
+            (json!({ "upstreams": {}, "capabilities": { "own.": {} }, "keys": {} }), "capability own.", KIND),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "backend" } }, "keys": {} }), "capability x", BAD_DEFINITION),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "http_route", "permissions": {} } }, "keys": {} }), "capability x", NOT_ALLOWED),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "http_route", "github_pull_head_key": "head" } }, "keys": {} }), "capability x", NOT_ALLOWED),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "http_route", "ceiling": { "per_day": 5 } } }, "keys": {} }), "capability x", PER_DAY),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "http_route", "ceiling": { "pack_max_bytes": 5 } } }, "keys": {} }), "capability x", NOT_ALLOWED),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "http_route", "methods": ["FOO"] } }, "keys": {} }), "capability x", BAD_DEFINITION),
+            (json!({ "upstreams": {}, "capabilities": { "x": { "kind": "http_route", "methods": ["GET"], "path_template": "/x", "allow_headers": ["authorization"] } }, "keys": {} }), "capability x", BAD_DEFINITION),
             (json!({ "upstreams": {}, "capabilities": { "Own.x": { "kind": "http_route" } }, "keys": {} }), "capability (name)", BAD_DEFINITION),
             // Keys.
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "auth": { "kind": "bearer" } } }, "capabilities": {}, "keys": {} }), "upstream search", NO_KEY),
@@ -923,16 +936,16 @@ mod tests {
         let mut part = search(&format!("https://{host}:8443/prefix"));
         part["upstreams"]["search"]["auth"] = json!({ "kind": "header", "header": "x-internal-key" });
         part["keys"]["search"] = json!(key);
-        part["capabilities"]["own.search.query"]["path_template"] = json!("/private/{secret_path}");
+        part["capabilities"]["search.query"]["path_template"] = json!("/private/{secret_path}");
         // Refused: the header the key goes in is one a caller may send on.
-        part["capabilities"]["own.search.query"]["allow_headers"] = json!(["x-internal-key"]);
+        part["capabilities"]["search.query"]["allow_headers"] = json!(["x-internal-key"]);
         let e = refused(&part, &Setting::default());
-        assert_eq!(e, "own: capability own.search.query: not_allowed");
+        assert_eq!(e, "own: capability search.query: not_allowed");
         for s in [host, "8443", "prefix", "x-internal-key", key, "private", "secret_path"] {
             assert!(!e.contains(s), "the refusal says {s:?}: {e}");
         }
         // Judged: nothing of it in a Debug line.
-        part["capabilities"]["own.search.query"]["allow_headers"] = json!([]);
+        part["capabilities"]["search.query"]["allow_headers"] = json!([]);
         let set = judge(&part, &Setting::default()).unwrap();
         let kept = Kept::new(part.clone(), set);
         let debug = format!("{kept:?} {:?}", kept.set);
@@ -942,9 +955,9 @@ mod tests {
     #[test]
     fn api_definition_is_not_in_debug_output() {
         let (mut part, _) = recognisable();
-        part["capabilities"]["own.search.query"] = json!({"kind": "http_api", "upstream": "search", "description": SECRET_DESCR, "methods": ["GET"], "allow_prefixes": ["/private"], "allow_query_keys": ["q_secret"], "allow_headers": ["x-allow-me"]});
+        part["capabilities"]["search.query"] = json!({"kind": "http_api", "upstream": "search", "description": SECRET_DESCR, "methods": ["GET"], "allow_prefixes": ["/private"], "allow_query_keys": ["q_secret"], "allow_headers": ["x-allow-me"]});
         let set = judge(&part, &Setting::default()).unwrap();
-        let found = set.lookup("own.search.query").unwrap();
+        let found = set.lookup("search.query").unwrap();
         let all: Vec<_> = set.caps().collect();
         let kept = Kept::new(part, Arc::clone(&set));
         let debug = format!("{found:?} {found:#?} {:?} {:#?} {:?} {:#?} {set:?} {set:#?} {kept:?} {kept:#?} {:?} {:#?} {:?} {:#?} {all:?} {all:#?}", found.0, found.0, found.1, found.1, set.upstreams, set.upstreams, set.net, set.net);
@@ -959,7 +972,7 @@ mod tests {
     fn recognisable() -> (Value, Vec<String>) {
         let part = json!({
             "upstreams": { "search": { "kind": "http", "base": format!("https://{SECRET_HOST}:8443/base-prefix"), "auth": { "kind": "header", "header": SECRET_HEADER }, "timeout_secs": 17 } },
-            "capabilities": { "own.search.query": {
+            "capabilities": { "search.query": {
                 "kind": "http_route", "upstream": "search", "description": SECRET_DESCR, "methods": ["GET"], "path_template": "/private/{secret_path}",
                 "allow_headers": ["x-allow-me"], "allow_query_keys": ["q_secret"], "ceiling": { "per_minute": 3 },
             } },
@@ -984,7 +997,7 @@ mod tests {
         let clean = clean(&secrets);
         let set = judge(&part, &Setting::default()).unwrap();
         // (a) What `lookup` hands out: the definition behind its wrapper, and the grant.
-        let found = set.lookup("own.search.query").unwrap();
+        let found = set.lookup("search.query").unwrap();
         for text in [format!("{found:?}"), format!("{found:#?}"), format!("{:?}", found.0), format!("{:#?}", found.0), format!("{:?}", found.1), format!("{:#?}", found.1)] {
             clean("a Debug of what lookup returns", &text);
         }
@@ -1034,7 +1047,7 @@ mod tests {
         break_it("part: not a part", &|p| *p = json!("x"));
         break_it("part: too many", &|p| {
             for i in 0..MOST {
-                p["capabilities"][format!("own.c{i}")] = json!({ "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/x" });
+                p["capabilities"][format!("c{i}")] = json!({ "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/x" });
             }
         });
         break_it("upstream: kind", &|p| p["upstreams"]["search"]["kind"] = json!("unknown"));
@@ -1048,22 +1061,17 @@ mod tests {
         break_it("upstream: bad definition (the base)", &|p| p["upstreams"]["search"]["base"] = json!(format!("https://{SECRET_HOST}:8443/base?{SECRET_KEY}")));
         break_it("upstream: address", &|p| p["upstreams"]["search"]["base"] = json!(format!("http://{SECRET_HOST}:8443/base-prefix")));
         break_it("upstream: no key", &|p| p["keys"] = json!({}));
-        break_it("capability: upstream", &|p| p["capabilities"]["own.search.query"]["upstream"] = json!("nowhere"));
-        break_it("capability: kind", &|p| p["capabilities"]["own.search.query"] = json!({"kind":"backend", "upstream":"search", "methods":["GET"], "allow_prefixes":["/"]}));
-        break_it("capability: prefix", &|p| {
-            let caps = p["capabilities"].as_object_mut().unwrap();
-            let c = caps.remove("own.search.query").unwrap();
-            caps.insert("search.query".into(), c);
-        });
-        break_it("capability: per day", &|p| p["capabilities"]["own.search.query"]["ceiling"] = json!({ "per_day": 5 }));
-        break_it("capability: not allowed (permissions)", &|p| p["capabilities"]["own.search.query"]["permissions"] = json!({ "contents": "read" }));
+        break_it("capability: upstream", &|p| p["capabilities"]["search.query"]["upstream"] = json!("nowhere"));
+        break_it("capability: kind", &|p| p["capabilities"]["search.query"] = json!({"kind":"backend", "upstream":"search", "methods":["GET"], "allow_prefixes":["/"]}));
+        break_it("capability: per day", &|p| p["capabilities"]["search.query"]["ceiling"] = json!({ "per_day": 5 }));
+        break_it("capability: not allowed (permissions)", &|p| p["capabilities"]["search.query"]["permissions"] = json!({ "contents": "read" }));
         // The credential's header named in `allow_headers`: the menu's message quotes it too.
-        break_it("capability: not allowed (the credential's header in allow_headers)", &|p| p["capabilities"]["own.search.query"]["allow_headers"] = json!([SECRET_HEADER]));
-        break_it("capability: bad definition (a method)", &|p| p["capabilities"]["own.search.query"]["methods"] = json!(["FETCH"]));
-        break_it("capability: bad definition (a header)", &|p| p["capabilities"]["own.search.query"]["allow_headers"] = json!(["X-Allow-Me"]));
-        break_it("capability: bad definition (the template)", &|p| p["capabilities"]["own.search.query"]["path_template"] = json!(format!("/private/{{{SECRET_HOST}}}")));
-        break_it("capability: bad definition (a query key)", &|p| p["capabilities"]["own.search.query"]["allow_query_keys"] = json!([format!("q secret {SECRET_KEY}")]));
-        break_it("capability: bad definition (the description)", &|p| p["capabilities"]["own.search.query"]["description"] = json!(format!("{SECRET_DESCR}\u{7f}")));
+        break_it("capability: not allowed (the credential's header in allow_headers)", &|p| p["capabilities"]["search.query"]["allow_headers"] = json!([SECRET_HEADER]));
+        break_it("capability: bad definition (a method)", &|p| p["capabilities"]["search.query"]["methods"] = json!(["FETCH"]));
+        break_it("capability: bad definition (a header)", &|p| p["capabilities"]["search.query"]["allow_headers"] = json!(["X-Allow-Me"]));
+        break_it("capability: bad definition (the template)", &|p| p["capabilities"]["search.query"]["path_template"] = json!(format!("/private/{{{SECRET_HOST}}}")));
+        break_it("capability: bad definition (a query key)", &|p| p["capabilities"]["search.query"]["allow_query_keys"] = json!([format!("q secret {SECRET_KEY}")]));
+        break_it("capability: bad definition (the description)", &|p| p["capabilities"]["search.query"]["description"] = json!(format!("{SECRET_DESCR}\u{7f}")));
         break_it("key: no upstream", &|p| p["keys"]["elsewhere"] = json!(SECRET_KEY));
         break_it("key: bad definition (the name)", &|p| p["keys"][format!("{SECRET_HEADER}!")] = json!(SECRET_KEY));
         break_it("key: key (empty)", &|p| p["keys"]["search"] = json!(""));
@@ -1100,7 +1108,7 @@ mod tests {
         let menu: crate::table::Menu = BTreeMap::new();
         let (what, part) = broken.iter().find(|(what, _)| *what == "capability: not allowed (the credential's header in allow_headers)").unwrap();
         let e = t.set(1, slot(true, part.clone()), &menu).unwrap_err();
-        assert_eq!(e, "own: capability own.search.query: not_allowed");
+        assert_eq!(e, "own: capability search.query: not_allowed");
         clean(what, &e);
         let e = t.set(1, slot(false, good.clone()), &menu).unwrap_err();
         assert_eq!(e, "own: part: untrusted");
@@ -1111,7 +1119,7 @@ mod tests {
         let own = t.held_by(920003).unwrap().own;
         assert_eq!(format!("{own:?}"), "Some(OwnSet(..))");
         assert_eq!(format!("{own:#?}"), "Some(\n    OwnSet(..),\n)");
-        let found = own.as_deref().and_then(|s| s.lookup("own.search.query")).unwrap();
+        let found = own.as_deref().and_then(|s| s.lookup("search.query")).unwrap();
         clean("what the table's set hands out", &format!("{found:?} {found:#?}"));
     }
 
@@ -1137,13 +1145,13 @@ mod tests {
         part["upstreams"]["s"]["extra"] = json!(1);
         assert_eq!(refused(&part, &Setting::default()), "own: upstream s: not_allowed");
         // A capability with every key it may hold.
-        let part = json!({ "upstreams": { "s": { "kind": "http", "base": "https://x.example" } }, "capabilities": { "own.c": { "kind": "http_route", "upstream": "s", "description": "d", "methods": ["POST"], "path_template": "/x/{id}", "allow_headers": ["accept"], "allow_query_keys": ["q"], "ceiling": { "per_minute": 3, "concurrent": 1, "body_max_bytes": 10, "response_max_bytes": 10, "max_secs": 5 }, "body_keys": ["a"], "no_mentions": ["a"], "body_values": { "a": ["x"] }, "body_require": ["a"] } }, "keys": {} });
+        let part = json!({ "upstreams": { "s": { "kind": "http", "base": "https://x.example" } }, "capabilities": { "c": { "kind": "http_route", "upstream": "s", "description": "d", "methods": ["POST"], "path_template": "/x/{id}", "allow_headers": ["accept"], "allow_query_keys": ["q"], "ceiling": { "per_minute": 3, "concurrent": 1, "body_max_bytes": 10, "response_max_bytes": 10, "max_secs": 5 }, "body_keys": ["a"], "no_mentions": ["a"], "body_values": { "a": ["x"] }, "body_require": ["a"] } }, "keys": {} });
         assert!(judge(&part, &Setting::default()).is_ok());
         // Each key the menu's route takes and an own one does not.
         for k in ["github_owner_placeholder", "github_repo_placeholder", "permissions", "repos", "github_pull_head_prefix", "github_pull_placeholder", "github_pull_head_key"] {
             let mut part = part.clone();
-            part["capabilities"]["own.c"][k] = json!({});
-            assert_eq!(refused(&part, &Setting::default()), "own: capability own.c: not_allowed", "{k}");
+            part["capabilities"]["c"][k] = json!({});
+            assert_eq!(refused(&part, &Setting::default()), "own: capability c: not_allowed", "{k}");
         }
     }
 }

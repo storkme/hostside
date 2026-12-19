@@ -976,7 +976,6 @@ pub const OWN_WORDS: &[&str] = &[
     "not_a_part",
     "not_allowed",
     "per_day",
-    "prefix",
     "socket",
     "too_many",
     "untrusted",
@@ -1411,6 +1410,22 @@ async fn handle_counts(
 
 #[cfg(test)]
 mod tests {
+    /// Proposal 0016, `R-104`: a capability's supplier is passed on as the gateway says it, and
+    /// a count with none (`(others)`, or a gateway from before it was said) is sent without one.
+    #[test]
+    fn a_capability_s_supplier_is_passed_on_as_the_gateway_says_it() {
+        let caps = super::caps_of(&serde_json::json!({"caps": {
+            "git.fetch": {"granted": 1, "refused": {}, "supplier": "client"},
+            "(others)": {"granted": 0, "refused": {"not_granted": 2}},
+        }}));
+        assert_eq!(caps["git.fetch"].supplier.as_deref(), Some("client"));
+        assert_eq!(caps["(others)"].supplier, None);
+        assert_eq!(
+            serde_json::to_value(&caps).unwrap(),
+            serde_json::json!({"(others)": {"granted": 0, "refused": {"not_granted": 2}}, "git.fetch": {"granted": 1, "refused": {}, "supplier": "client"}})
+        );
+    }
+
     /// HS-159: the trust is passed on as the broker gave it, never sent as `false`, and absent reads `false`.
     #[test]
     fn a_principals_trust_is_sent_only_when_true_and_an_absent_key_is_untrusted() {

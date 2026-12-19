@@ -247,6 +247,11 @@ sandbox with hosts of its own (<code>--allow</code>) has them after its profiles
 there, each after a <code>+</code> (<code>github+api.example.com</code>,
 <code>deny-all+api.example.com</code>): a profile's name has no dot and a host name
 has one, so the two read apart. <code>show</code> also has an <code>allow</code> line with the hosts alone, joined by <code>, </code>.
+<code>show</code>'s <code>grants</code> line, and the one line <code>grants</code> and <code>resume</code> print, mark
+each granted name with who supplied it: <code>a.read (host)</code> for a grant of the
+host's menu, <code>notes (client)</code> for one of your own capabilities (the
+sandbox's <code>own</code>, which <code>show</code> lists on its <code>own</code> line too: SPEC.md, <em>A
+client's own capabilities</em>).
 <code>ls</code>'s <code>EXPIRES</code> is when the sandbox next goes away by itself: a running one
 stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
 <code>-</code> means it has no expiry; a kept disk with none can still be reclaimed
@@ -489,7 +494,9 @@ deleted (until its <code>logs_until</code>). A first line says which and what th
 counts cover: every count since the session started, across any profile
 changes (a name refused before a move to a profile that allows it keeps its
 refusals in the count, beside the grants since). Then the names
-as columns, then the capabilities if any were called; <code>--json</code> prints the
+as columns, then the capabilities if any were called, each with its
+<code>SUPPLIER</code> (<code>host</code>, the menu's; <code>client</code>, the sandbox's own; <code>-</code> for
+<code>(others)</code>) when the broker says it; <code>--json</code> prints the
 broker's <code>{"live", "names", "caps"}</code>. A sandbox past its time is
 <code>broker_not_found</code>; one whose end kept no counts (a guest the host lost, or
 counts the host lost: a runner's restart, a proxy or a gateway that never
@@ -504,8 +511,8 @@ NAME                GRANTED  REFUSED
 pastebin.com        0        not_allowed 3
 registry.npmjs.org  41       -
 
-CAPABILITY  GRANTED  REFUSED
-github.pr   2        too_large 1
+CAPABILITY  SUPPLIER  GRANTED  REFUSED
+github.pr   host      2        too_large 1
 </code></pre>
 <p><strong><code>notices [--box BOX] [--wait DURATION]</code></strong>, <strong><code>notices ack ID...</code></strong>: the notices the
 broker holds for your client (a sandbox stopped, a command done, a warning

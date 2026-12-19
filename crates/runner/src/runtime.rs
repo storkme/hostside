@@ -1762,15 +1762,15 @@ impl Runtime {
     }
 
     /// Updates capability grants live (`PUT /v1/vms/{id}/grants`), bumping generation on
-    /// `register.sock` and issuing `revoke` to `hostside-gateway-front` when any previously-present
-    /// grant was removed or its value changed (`F-22`). The sandbox's own capabilities
+    /// `register.sock`. The gateway ends the calls of a grant removed or changed and no other's
+    /// (proposal 0016 stage 4): the front is left alone, so a tunnel carrying another
+    /// capability's call goes on. The sandbox's own capabilities
     /// (proposal 0013) are not the call's: the line carries the part retained by the registry.
     /// `grants` are the menu's alone, and `own_grants` the names of the part granted (HS-206): a
     /// name in both is refused, and so is one when the slot holds no part. A revoke (`revoke:
     /// true`, with empty grants and `own_grants`) is: the registry drops the part and its names
     /// from its memory first, then sends `"own": null` and `"own_grants": []` with the grants,
-    /// and the front is revoked whatever the grants were. The front is revoked too when a name
-    /// leaves `own_grants`.
+    /// and the front is revoked: every tunnel ends, whatever it carried.
     pub async fn set_grants(&self, id: &str, grants: serde_json::Value, mut own_grants: Vec<String>, revoke: bool) -> Result<GuestView, ApiError> {
         own_grants.sort();
         own_grants.dedup();
@@ -1801,8 +1801,6 @@ impl Runtime {
             .slot
             .cap_uid
             .ok_or_else(|| ApiError::internal("cap_uid missing"))?;
-        let prev_grants = live.grants.lock().unwrap().clone();
-        let prev_own_grants = live.own_grants.lock().unwrap().clone();
         let generation = reg
             .set(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Change(own_grants.clone()) })
             .await
@@ -1812,7 +1810,7 @@ impl Runtime {
             })?;
         *live.grants.lock().unwrap() = grants.clone();
         *live.own_grants.lock().unwrap() = own_grants.clone();
-        if revoke || prev_own_grants.iter().any(|name| !own_grants.contains(name)) || grants_shrunk_or_changed(&prev_grants, &grants) {
+        if revoke {
             live.handle
                 .revoke_cap_front()
                 .await
@@ -2077,18 +2075,6 @@ fn state_word(s: State) -> &'static str {
         State::Stopping => "stopping",
         State::Stopped => "stopped",
     }
-}
-
-/// Returns `true` if switching from `prev` to `next` removed any previously-present
-/// capability or changed its JSON value (scope/limits). Pure no-ops or pure additions return `false`.
-pub fn grants_shrunk_or_changed(prev: &serde_json::Value, next: &serde_json::Value) -> bool {
-    let (Some(prev_map), Some(next_map)) = (prev.as_object(), next.as_object()) else {
-        return true;
-    };
-    prev_map.iter().any(|(k, prev_val)| match next_map.get(k) {
-        None => true,
-        Some(next_val) => next_val != prev_val,
-    })
 }
 
 /// The wall-clock reading of a monotonic deadline, for the record.

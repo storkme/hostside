@@ -495,7 +495,14 @@ slot's <code>clear</code> and its connection's end. A grant that comes through a
 names keeps its grants, its counters and its calls as they are, and the
 runner's unchanged <code>set</code> after the claim keeps them too. The slot's own
 capabilities are kept, replaced and ended by the same rule, by the
-<code>own</code> part of the <code>set</code> (<em>below</em>).</li>
+<code>own</code> part of the <code>set</code> (<em>below</em>). The gateway is the one that ends a
+call for a grants change: the runner does not reset the guest's front for
+one (proposal 0016 stage 4), so a call under another capability, on
+another tunnel or on the same one, goes on. The front is reset, every
+tunnel ending whatever it carried, for a revoke of the sandbox and at the
+session's end, and for nothing else. A grant's time limit (SPEC.md, <em>A
+grant with a time limit</em>) is the broker's alone: when it passes, the
+runner and the gateway see an ordinary grants change without that grant.</li>
 <li><strong>A new session is a new holder.</strong> A <code>set</code> whose principal differs from
 the slot's record starts its counters again, ends the old one's calls,
 and drops its own capabilities: they were that session's.</li>
@@ -1581,10 +1588,26 @@ KiB <code>too_large</code> 413, the answer read though the upload was refused at
 head; the per-minute ceiling <code>rate_limit</code> 429; a sandbox without the grant
 <code>not_granted</code> 403. A row in the gateway's audit for each, the metrics'
 counters, and the broker's session counters.</li>
-<li><strong>A revoke</strong> while a 60-second stream is in flight cuts it within a tenth
-of a second, the guest's <code>curl</code> ending with its error 18 after four
-events, the stand-in's side ended early too, and the next call
-<code>not_granted</code>.</li>
+<li><strong>One grant taken away</strong> (<code>PUT …/grants</code> without <code>echo</code>) while a call
+under <code>slow</code> streams: the stream goes on for 2.5 s after it, and <code>echo</code> is
+<code>not_granted</code> (the status and the refusal word) meanwhile (proposal 0016 stage 4: the front is not reset for a grants
+change).</li>
+<li><strong>A revoke</strong> while a stream is in flight cuts it: the guest's <code>curl</code> ends
+with an error within 3 s of the revoke (the proof's bound, its round trips
+through the guest included), and the next call is <code>not_granted</code>.</li>
+<li><strong>A grant with a time limit</strong> (Phase 17, proposal 0016 stage 4): <code>for_ms</code>
+and <code>until</code> refused five ways (beside a <code>grant_set</code>, a name
+the list does not have, 0, an <code>until</code> already passed, both on one name); <code>hostside grants BOX --add echo --for 4s</code> prints <code>(until HH:MM)</code> and the object shows <code>until</code>, about 4 s on, to
+the millisecond; that <code>until</code> sent back as read keeps the end exactly;
+<code>echo</code> is served, still served half way, then taken away by the broker
+within 3 s of the time (<code>slow</code> kept), refused <code>not_granted</code> in the guest,
+and the broker's <code>grants</code> row, written in that span, says <code>by: time_limit</code>, which <code>hostsided audit</code> prints as <code>(time limit)</code>. Then <code>slow</code>
+for 8 s with the broker stopped before the time and started after it (by
+the host's clock, which the broker's limits go by): the restarted broker's
+first answer already has it gone, and its row is older than that request.
+Last, on a sandbox of its own, <code>slow</code> given 3 s while a call under it
+streams: the call goes on past the change and ends when the time passes,
+and <code>echo</code> is served after.</li>
 <li><strong>The real CLI, optionally</strong> (<code>HOSTSIDE_CLAUDE_BIN=&lt;the CLI's file&gt; scripts/kvm_proof.sh</code>, Phase 7, 7 more checks; off by default, as it
 needs the operator's own copy of the CLI): Anthropic's CLI (Claude Code
 2.1.337, a 428 MB native executable) as the one file of a read-only

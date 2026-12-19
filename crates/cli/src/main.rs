@@ -857,6 +857,11 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         eprintln!("hostside: {line}");
         return Ok(2);
     }
+    // `--for` limits names: one with no `--add` or `--grant` to limit is a usage error too.
+    if for_without_name(&cmd) {
+        eprintln!("hostside: --for limits the names of --add or --grant, and this command has none");
+        return Ok(2);
+    }
     // The build looks for the socket itself, after its recipe is read (docs/cli.md, step 2).
     if let Cmd::EnvironmentBuild { name, dir, source, dry_run: true, .. } = &cmd {
         return Ok(dry_run(name, dir, source.as_deref(), g.json));
@@ -886,8 +891,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         }
         _ => {}
     }
-    if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, hold } = &cmd {
-        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, hold).await;
+    if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } = &cmd {
+        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, *for_ms, hold).await;
     }
     // The fetch and the push: their own exit statuses, with a signal's count.
     if let Cmd::GitFetch(f) = &cmd {
@@ -1003,12 +1008,18 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             Ok(0)
         }
-        Cmd::Grants { name, sel } => {
+        Cmd::Grants { name, sel, for_ms } => {
             let mut body = json!({});
             grants_into(&mut body, &sel);
+            // The list stated whole carries no limit of the sandbox's: only `--for` gives one.
+            let stated = match &sel {
+                GrantSel::Grants(g) => g.clone(),
+                _ => Vec::new(),
+            };
+            limit_grants(&mut body, &Value::Null, &stated, for_ms);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
-        Cmd::GrantsEdit { name, add, remove } => {
+        Cmd::GrantsEdit { name, add, remove, for_ms } => {
             // The sandbox's granted names, as it says them, with these added and taken out; the
             // broker judges each name as a grants change does (proposal 0016, `R-110`).
             // A name already as asked changes nothing and says so (the owner's word, 2026-12-18);
@@ -1017,6 +1028,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             let (v, got) = c.json(Method::GET, &sb(&name, ""), None).await?;
             let mut names = strings(v.get("grants"));
             let mut same = Vec::new();
+            // With `--for`, an added name already granted is written again with its new limit: a change.
             for n in &remove {
                 match names.iter().position(|g| g == n) {
                     Some(i) => {
@@ -1026,16 +1038,20 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
                 }
             }
             for n in &add {
-                if names.contains(n) {
-                    same.push(format!("{} is already granted", esc(n)));
-                } else {
+                if !names.contains(n) {
                     names.push(n.clone());
+                } else if for_ms.is_none() {
+                    same.push(format!("{} is already granted", esc(n)));
                 }
             }
             let changed = same.len() < add.len() + remove.len();
             if changed {
                 names.sort();
-                let (v, bytes) = c.json(Method::PUT, &sb(&name, "/grants"), Some(&json!({"grants": names}))).await?;
+                // The list is written whole: the kept names carry what is left of their limits, the
+                // added ones get `--for` (proposal 0016, `R-101`).
+                let mut body = json!({"grants": names});
+                limit_grants(&mut body, &v.get("until").cloned().unwrap_or(Value::Null), &add, for_ms);
+                let (v, bytes) = c.json(Method::PUT, &sb(&name, "/grants"), Some(&body)).await?;
                 if json_out {
                     raw(&bytes);
                 } else {
@@ -1101,14 +1117,26 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             Ok(0)
         }
-        Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => {
+        Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, for_ms, own } => {
             let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
-            if let Some(fields) = supply_resume(&c, &name, grants.as_ref(), &own).await? {
+            let (fields, read) = supply_resume(&c, &name, grants.as_ref(), &own).await?;
+            // `--grant-set` and `--no-grants` replace the stored names, and keep no limit: nothing
+            // is carried (a body that still writes `grants` out, for a `--hold`, included).
+            let until = match &grants {
+                Some(GrantSel::Set(_)) | Some(GrantSel::None) => Value::Null,
+                _ => read.get("until").cloned().unwrap_or(Value::Null),
+            };
+            if let Some(fields) = fields {
                 if let Some(o) = body.as_object_mut() {
                     o.remove("grant_set");
                     o.extend(fields);
                 }
             }
+            let stated = match &grants {
+                Some(GrantSel::Grants(g)) => g.clone(),
+                _ => Vec::new(),
+            };
+            limit_grants(&mut body, &until, &stated, for_ms);
             let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(&name, "/resume"), Some(&body))).await;
             let (v, bytes) = answer?;
             if json_out {
@@ -1266,6 +1294,50 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
 /// `new`: the create, and what is said of it. Returns the sandbox's name. With `name_on_stdout`
 /// (`new`) the name is printed on stdout; without it (`up`, which prints it last) one line on
 /// stderr says the sandbox was made, and the name is the caller's to print.
+/// `--for` with no name it limits: `grants` with neither `--add` nor `--grant`, `new`, `resume` and
+/// `up` with no `--grant` (proposal 0016, `R-101`).
+fn for_without_name(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Grants { sel, for_ms, .. } => for_ms.is_some() && !matches!(sel, GrantSel::Grants(_)),
+        Cmd::GrantsEdit { add, for_ms, .. } => for_ms.is_some() && add.is_empty(),
+        Cmd::New(n) => n.for_ms.is_some() && !matches!(n.grants, Some(GrantSel::Grants(_))),
+        Cmd::Resume { grants, for_ms, .. } => for_ms.is_some() && !matches!(grants, Some(GrantSel::Grants(_))),
+        Cmd::Up { grant, for_ms, .. } => for_ms.is_some() && grant.is_empty(),
+        _ => false,
+    }
+}
+
+/// The `grants` list of a request, with the limits it sends (proposal 0016, `R-101`). Only a request
+/// with a `grants` list has any: a name of `for_names` gets `--for` (`for_ms`), and each other name
+/// the object read (`until`) has a limit for is sent that `until` back exactly as read, so its end
+/// stays as the host has it (no clock here; one already passed is the host's to refuse). The
+/// broker replaces every limit a list writes out, so a limit left out here is gone.
+fn limit_grants(body: &mut Value, until: &Value, for_names: &[String], for_ms: Option<u64>) {
+    let Some(names) = body.get("grants").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()) else {
+        return;
+    };
+    let mut durations = Map::new();
+    let mut ends = Map::new();
+    for name in names {
+        match for_ms {
+            Some(ms) if for_names.contains(&name) => {
+                durations.insert(name, json!(ms));
+            }
+            _ => {
+                if let Some(t) = until.get(&name).filter(|t| t.is_string()) {
+                    ends.insert(name, t.clone());
+                }
+            }
+        }
+    }
+    if !durations.is_empty() {
+        body["for_ms"] = Value::Object(durations);
+    }
+    if !ends.is_empty() {
+        body["until"] = Value::Object(ends);
+    }
+}
+
 /// The first name a command line asks for two ways: `--add X --remove X` on `grants`, or
 /// `--hold X --grant X` on `up`, `new` and `resume` (proposal 0016, `R-107`).
 fn two_ways(cmd: &Cmd) -> Option<String> {
@@ -1507,9 +1579,11 @@ async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>) -> R
 /// `--no-grants` replace them. Approved as a list where a stored name comes from the caller's
 /// own file. `None` where nothing of the caller's is sent and no name added: the body is as it
 /// was. A running sandbox boots nothing and takes no own part.
-async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &args::OwnArgs) -> Result<Option<Map<String, Value>>, Error> {
+async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &args::OwnArgs) -> Result<(Option<Map<String, Value>>, Value), Error> {
     use supply::{Ask, Role, Supplier, Target};
     let (v, _) = c.json(Method::GET, &sb(name, ""), None).await?;
+    // The sandbox as it is, for the carrying of its limits (`limit_grants`).
+    let until = v.clone();
     if v.get("status").and_then(Value::as_str) == Some("running") {
         if !own.hold.is_empty() {
             return Err(Error::Usage(format!("--hold: {name} is running, and a resume of a running sandbox sends nothing of yours")));
@@ -1531,7 +1605,7 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
         if own.trust.is_some() {
             return Err(Error::Usage(supply::NOTHING_TO_TRUST.into()));
         }
-        return Ok(None);
+        return Ok((None, until));
     }
     let grant: Vec<String> = match sel {
         Some(GrantSel::Grants(g)) => g.clone(),
@@ -1574,7 +1648,7 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
             return Err(Error::Usage(supply::NOTHING_TO_TRUST.into()));
         }
         supply::menu_only(asks, &st).map_err(Error::other)?.approve(&heading, &[Target::Resume], None, &[]).map_err(supply::approval_error)?;
-        return Ok(None);
+        return Ok((None, until));
     }
     let mut plan = supply::lookup(asks, &st).map_err(Error::other)?;
     plan.whose = supply::Whose::Sandbox(name.to_string());
@@ -1588,14 +1662,14 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
     plan.approve(&heading, &[Target::Resume], own.trust.as_deref(), &[]).map_err(supply::approval_error)?;
     let part = plan.part(&[Target::Resume], own.allow_open_key_file).map_err(Error::other)?;
     if part.is_none() && grant.is_empty() {
-        return Ok(None);
+        return Ok((None, until));
     }
     let mut fields = Map::new();
     fields.insert("grants".into(), json!(plan.granted(&[Target::Resume])));
     if let Some(p) = part {
         fields.insert("own".into(), p);
     }
-    Ok(Some(fields))
+    Ok((Some(fields), until))
 }
 
 async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>) -> Result<String, Error> {
@@ -1632,6 +1706,12 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         o.remove("grant_set");
         o.extend(fields);
     }
+    // A create's names are its `--grant` names alone; none has a limit of the sandbox's to carry.
+    let stated = match &n.grants {
+        Some(GrantSel::Grants(g)) => g.clone(),
+        _ => Vec::new(),
+    };
+    limit_grants(&mut body, &Value::Null, &stated, n.for_ms);
     let answer = wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await;
     let (v, bytes) = match answer {
         Ok(answer) => answer,
@@ -1754,7 +1834,7 @@ fn not_sent_line(n: usize) -> String {
 /// `up`: from a git checkout, build its environment, make a sandbox from it and push the
 /// commit in. Each step is the command of that name, by the same code; see `--help`.
 #[allow(clippy::too_many_arguments)]
-async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, grant: &[String], hold: &[String]) -> Result<i32, Error> {
+async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, grant: &[String], for_ms: Option<u64>, hold: &[String]) -> Result<i32, Error> {
     use hostside_client::recipe;
     // 1. The checkout, and its recipe.
     let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
@@ -1822,6 +1902,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         no_keep,
         source: Some(Source::Environment(name.clone())),
         grants: (!grant.is_empty()).then(|| GrantSel::Grants(grant.to_vec())),
+        for_ms,
         // --trust is the build's list's: the hook judged it (it covered the sandbox's lists too),
         // also for a build skipped as unchanged; the create takes the environment's list as
         // approved.
@@ -2299,5 +2380,51 @@ mod tests {
         // Whatever it makes is a task the broker takes.
         let cut = task_of_branch(&format!("{}/x", "a".repeat(63))).unwrap();
         assert_eq!(cut, "a".repeat(63), "a hyphen the cut leaves at the end is dropped");
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// Proposal 0016, `R-101`: `--for` with no name it limits is a usage error; with one, none.
+    #[test]
+    fn for_needs_a_name_it_limits() {
+        let up = |grant: Vec<String>, for_ms| Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant, for_ms, hold: vec![] };
+        assert!(for_without_name(&up(vec![], Some(1))));
+        assert!(!for_without_name(&up(vec!["a".into()], Some(1))));
+        assert!(!for_without_name(&up(vec![], None)));
+        let grants = |sel, for_ms| Cmd::Grants { name: "b".into(), sel, for_ms };
+        assert!(for_without_name(&grants(GrantSel::None, Some(1))));
+        assert!(for_without_name(&grants(GrantSel::Set("s".into()), Some(1))));
+        assert!(!for_without_name(&grants(GrantSel::Grants(vec!["a".into()]), Some(1))));
+        let edit = |add: Vec<String>, for_ms| Cmd::GrantsEdit { name: "b".into(), add, remove: vec!["x".into()], for_ms };
+        assert!(for_without_name(&edit(vec![], Some(1))), "--remove alone has no name to limit");
+        assert!(!for_without_name(&edit(vec!["a".into()], Some(1))));
+        let new = |grants, for_ms| Cmd::New(New { grants, for_ms, ..New::default() });
+        assert!(for_without_name(&new(None, Some(1))));
+        assert!(!for_without_name(&new(Some(GrantSel::Grants(vec!["a".into()])), Some(1))));
+        let resume = |grants, for_ms| Cmd::Resume { name: "b".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants, for_ms, own: Default::default() };
+        assert!(for_without_name(&resume(None, Some(1))));
+        assert!(!for_without_name(&resume(Some(GrantSel::Grants(vec!["a".into()])), Some(1))));
+    }
+
+    /// Proposal 0016, `R-101`: a list written out gives its `--for` names the duration and sends
+    /// each other name's `until` back exactly as read; `--for` wins for a name it is given.
+    #[test]
+    fn a_list_sends_its_limits_and_carries_the_kept_ones() {
+        let mut body = json!({"grants": ["a.read", "b.write", "c.gone", "d.plain"]});
+        let until = json!({"a.read": "2100-01-01T00:00:00.000Z", "b.write": "2100-01-01T00:00:00.123Z", "c.gone": "2020-01-01T00:00:00.000Z"});
+        limit_grants(&mut body, &until, &["a.read".into()], Some(60_000));
+        assert_eq!(body["grants"], json!(["a.read", "b.write", "c.gone", "d.plain"]), "{body}");
+        assert_eq!(body["for_ms"], json!({"a.read": 60_000}), "{body}");
+        assert_eq!(body["until"], json!({"b.write": "2100-01-01T00:00:00.123Z", "c.gone": "2020-01-01T00:00:00.000Z"}), "{body}");
+        // Nothing to send: no list, nothing; a list with no limit to give writes neither key.
+        let mut none = json!({"disk_mb": 1});
+        limit_grants(&mut none, &until, &["a".into()], Some(1));
+        assert_eq!(none, json!({"disk_mb": 1}));
+        let mut plain = json!({"grants": ["a"]});
+        limit_grants(&mut plain, &Value::Null, &[], None);
+        assert_eq!(plain, json!({"grants": ["a"]}));
     }
 }

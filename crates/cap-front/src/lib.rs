@@ -1707,6 +1707,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Proposal 0016 stage 4, part A: the front knows no capability. Two calls in flight, one
+    /// under each of two capabilities, on two tunnels: a revoke (what the runner sends when one
+    /// grant is removed) ends both.
+    #[tokio::test]
+    async fn a_revoke_ends_the_calls_of_every_capability() {
+        let dir = temp_dir("revoke-two-caps");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+
+        let upstream_listener = UnixListener::bind(&front_sock).unwrap();
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let s2 = Arc::clone(&started);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream_listener.accept().await {
+                let s3 = Arc::clone(&s2);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    s3.add_permits(1);
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+        let mut a = UnixStream::connect(&guest_sock).await.unwrap();
+        let mut b = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut a, ty::TUNNEL_DATA, b"GET /call/dev.read/slow HTTP/1.1\r\nHost: cap\r\n\r\n").await;
+        write_frame(&mut b, ty::TUNNEL_DATA, b"GET /call/dev.write/slow HTTP/1.1\r\nHost: cap\r\n\r\n").await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), started.acquire_many(2)).await.expect("both calls reach the gateway");
+
+        front.revoke().await;
+        assert_eq!(read_frame(&mut a).await, Some((ty::TUNNEL_RST, vec![])), "dev.read's call");
+        assert_eq!(read_frame(&mut b).await, Some((ty::TUNNEL_RST, vec![])), "dev.write's call");
+
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn revoke_with_four_tunnels_completes_quickly() {
         let dir = temp_dir("revoke-four");

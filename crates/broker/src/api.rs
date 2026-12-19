@@ -515,6 +515,77 @@ fn shown_status(r: &Row, live: Option<&Live>) -> &'static str {
 
 /// The sandbox object every sandbox call returns. Nothing from the runner's
 /// or the agent's side (ids, frames, paths) is in it.
+// Validate against the list in this request, before any runner or database writes.
+fn grant_end_times(m: &Map<String, Value>, at: i64) -> Result<BTreeMap<String, i64>, BrokerError> {
+    if !m.contains_key("for_ms") && !m.contains_key("until") {
+        return Ok(BTreeMap::new());
+    }
+    let key = if m.contains_key("for_ms") { "for_ms" } else { "until" };
+    let grants = m.get("grants").and_then(Value::as_array).filter(|_| !m.contains_key("grant_set"))
+        .ok_or_else(|| BrokerError::bad(format!("{key} limits names of a grants list, and this request has none")))?;
+    let named = |key: &str, name: &str| -> Result<(), BrokerError> {
+        if grants.iter().any(|g| g.as_str() == Some(name)) { Ok(()) } else { Err(BrokerError::bad(format!("{key} names a capability that grants does not"))) }
+    };
+    let mut result = BTreeMap::new();
+    if let Some(value) = m.get("for_ms") {
+        let obj = value.as_object().ok_or_else(|| BrokerError::bad("for_ms must map each name to whole milliseconds above 0"))?;
+        for (name, value) in obj {
+            let ms = value.as_u64().filter(|n| *n > 0)
+                .ok_or_else(|| BrokerError::bad("for_ms must map each name to whole milliseconds above 0"))?;
+            named("for_ms", name)?;
+            if ms > rules::TIME_CEILING_MS {
+                return Err(rules::past_ceiling("for_ms", ms, rules::TIME_CEILING_MS));
+            }
+            result.insert(name.clone(), at + ms as i64);
+        }
+    }
+    if let Some(value) = m.get("until") {
+        const SHAPE: &str = "until must map each name to a time as the sandbox object shows it";
+        let obj = value.as_object().ok_or_else(|| BrokerError::bad(SHAPE))?;
+        for (name, value) in obj {
+            let end = value.as_str().and_then(until_ms).ok_or_else(|| BrokerError::bad(SHAPE))?;
+            named("until", name)?;
+            if result.contains_key(name) {
+                return Err(BrokerError::bad("for_ms and until both limit one name"));
+            }
+            if end <= at {
+                return Err(BrokerError::bad("until names a time already passed"));
+            }
+            if end - at > rules::TIME_CEILING_MS as i64 {
+                return Err(BrokerError::bad(format!("until is over {} ms from now, the most any host allows", rules::TIME_CEILING_MS)));
+            }
+            result.insert(name.clone(), end);
+        }
+    }
+    Ok(result)
+}
+
+/// A time as the sandbox object shows a grant's `until` (`rfc3339_ms`), to unix ms: UTC, the
+/// seconds whole or with up to three digits of fraction. Anything else is `None`.
+fn until_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b.last() != Some(&b'Z') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = s.get(r)?;
+        t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok()).flatten()
+    };
+    let (y, mo, d, h, mi, sec) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&mo) || d < 1 || d > month_days[(mo - 1) as usize] || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    let frac = &s[19..s.len() - 1];
+    let ms = match frac.len() {
+        0 => 0,
+        2..=4 if frac.starts_with('.') => num(20..s.len() - 1)? * 10_i64.pow(4 - frac.len() as u32),
+        _ => return None,
+    };
+    Some((crate::admin::days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec) * 1000 + ms)
+}
+
 fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     let ms = |t: i64| rfc3339(t.div_euclid(1000));
     let status = shown_status(r, live);
@@ -544,6 +615,11 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     let granted = r.grant_names();
     if show_grants || !granted.is_empty() {
         o["grants"] = json!(granted);
+    }
+    if let Ok(until) = r.grant_until() {
+        if !until.is_empty() {
+            o["until"] = json!(until.into_iter().map(|(name, end)| (name, crate::rfc3339_ms(end))).collect::<BTreeMap<_, _>>());
+        }
     }
     if r.held {
         o["held"] = json!(true);
@@ -936,6 +1012,104 @@ async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, ha
 /// (proposal 0013), taken out of its body by [`rules::take_own`] before the first attempt and
 /// held in memory alone: carried to the runner here, and written nowhere but the audit row's
 /// list of names (H-56).
+struct GrantChange {
+    next: Vec<String>,
+    own_granted: Vec<String>,
+    scopes: narrow::Scopes,
+    limits: sandbox_limits::Limits,
+    until: BTreeMap<String, i64>,
+    widened: bool,
+    timed_out: bool,
+}
+
+// Caller holds the row's turn. Expiry and PUT share the runner, fail-closed write and audit.
+async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Option<&mut Timings>) -> Result<(), BrokerError> {
+    let GrantChange { next, own_granted, scopes, limits, until, widened, timed_out } = change;
+    let client = app.cfg.clients.get(&row.client);
+    let cur = row.menu_grants();
+    let cur_scopes = row.grant_scopes()?;
+    let cur_limits = row.grant_limits()?;
+    let own = row.own_names();
+    let mut running = row.status == "running";
+    // A removed client has no policy from which to construct a safe runner update.
+    // Stop its running guest first; stopped rows need no policy to drop names.
+    if running && client.is_none() {
+        if !app.stop_row(row, crate::end::CUT_NETWORK).await {
+            error!(sandbox = %row.name, "expired grant could not be removed without client policy and guest could not be stopped");
+            return Err(BrokerError::internal());
+        }
+        app.notice(&row.client, json!({"type":"stopped", "reason":"sweep", "sandbox":row.name, "persistent":row.persistent}));
+        app.after_stop(row).await;
+        running = false;
+    }
+    if running && row.cap_enabled {
+        let a = client.ok_or_else(BrokerError::internal)?;
+        let runner_grants = runner_grants(a, &next, &scopes, &limits);
+        let call = app.runner_of(row)?.grants(row.vm_id.as_deref().unwrap_or(""), &runner_grants, &own_granted);
+        let res = match timings { Some(t) => t.timed("runner", call).await, None => call.await };
+        if let Err(e) = res {
+            if !timed_out && matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
+                return Err(app.runner_err(row, e, "a grants change"));
+            }
+            if !timed_out && matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
+                return Err(runner::map_grant_refused(e, &row.client, &row.name, &next, &row.runner.clone().unwrap_or_default(), "a grants change", "the gateway refused a grant of a grants change"));
+            }
+            warn!(sandbox = %row.name, "grants swap failed; stopping guest to fail closed");
+            if app.stop_row(row, crate::end::CUT_NETWORK).await {
+                let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
+                app.notice(&row.client, body);
+                app.after_stop(row).await;
+                running = false;
+            } else if timed_out {
+                error!(sandbox = %row.name, "expired grant could not be removed and guest could not be stopped");
+            }
+            if !timed_out || running {
+                return Err(app.runner_err(row, e, "a grants change"));
+            }
+        }
+    }
+    let to = with_own(&next, &own_granted);
+    let written = app.db().set_grants_scoped(row.id, &to, &scopes, &limits, &until);
+    if let Err(e) = written {
+        if running && row.cap_enabled && app.stop_row(row, crate::end::CUT_NETWORK).await {
+            let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
+            app.notice(&row.client, body);
+            app.after_stop(row).await;
+        }
+        return Err(e.into());
+    }
+    if !until.is_empty() { app.grant_due.notify_one(); }
+    if row.tainted && client.is_some_and(|a| !a.has_egress_grant(&cur) && a.has_egress_grant(&next)) {
+        app.tainted_open(&row.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), "added egress grant");
+    }
+    let mut details = json!({"from": row.grant_names(), "to": to});
+    if !own.is_empty() { details["own"] = json!(own); }
+    if scopes != cur_scopes { details["scopes"] = Value::Object(scopes); }
+    if limits != cur_limits { details["limits"] = Value::Object(limits); }
+    if timed_out { details["by"] = json!("time_limit"); }
+    else if !until.is_empty() { details["until"] = json!(until); }
+    if widened { details["widened"] = json!(true); }
+    app.audit(&row.client, Some(&row.name), kind::GRANTS, None, details);
+    Ok(())
+}
+
+// Caller owns the turn and has reread the row. This is also used before a resume.
+pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerError> {
+    let mut until = row.grant_until()?;
+    let at = now_ms();
+    let expired: Vec<String> = until.iter().filter(|(_, end)| **end <= at).map(|(name, _)| name.clone()).collect();
+    if expired.is_empty() { return Ok(false); }
+    until.retain(|name, _| !expired.contains(name));
+    let next: Vec<String> = row.menu_grants().into_iter().filter(|g| !expired.contains(g)).collect();
+    let own_granted: Vec<String> = row.own_granted().into_iter().filter(|g| !expired.contains(g)).collect();
+    let mut scopes = row.grant_scopes()?;
+    let mut limits = row.grant_limits()?;
+    scopes.retain(|name, _| next.contains(name));
+    limits.retain(|name, _| next.contains(name));
+    change_grants(app, row, GrantChange { next, own_granted, scopes, limits, until, widened: false, timed_out: true }, None).await?;
+    Ok(true)
+}
+
 async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, waiting: bool, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
     meta.sandbox = None;
     // `hostside_create_seconds`: from here to the guest running.
@@ -950,6 +1124,11 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let mut from_env: Option<(crate::db::Env, tokio::sync::OwnedRwLockReadGuard<()>)> = None;
     // Whether the create itself selects its grants, before an environment's defaults are merged.
     let grants_stated = m.contains_key("grants") || m.contains_key("grant_set");
+    if !m.get("grants").is_some_and(Value::is_array) || m.contains_key("grant_set") {
+        if let Some(key) = ["for_ms", "until"].into_iter().find(|k| m.contains_key(*k)) {
+            return Err(BrokerError::bad(format!("{key} limits names of a grants list, and this request has none")));
+        }
+    }
     if let Some(Value::Object(source)) = m.get("source") {
         if source.contains_key("environment") {
             let env_name = match source.get("environment").and_then(Value::as_str) {
@@ -990,6 +1169,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         }
     }
     let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m, &own_names)?;
+    let until = grant_end_times(&m, now_ms())?;
     // A trusted client with no `widen`: a change `tighten-only` would have refused.
     let mut widened = false;
     if let Some((env, _)) = &from_env {
@@ -1118,7 +1298,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             app.asks_connections(&ctx.client),
         )?;
         if !plan.scopes.is_empty() || !plan.limits.is_empty() {
-            db.set_grants_scoped(id, &plan.grants, &plan.scopes, &plan.limits)?;
+            db.set_grants_scoped(id, &plan.grants, &plan.scopes, &plan.limits, &BTreeMap::new())?;
         }
         // What the source was given travels in its workspace.
         if tainted {
@@ -1259,7 +1439,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         // The environment's lines for the names this sandbox has, granted or held (`R-108`).
         let has: Vec<&String> = plan.grants.iter().chain(&own_names).collect();
         db.set_describe(id, &env_describe.into_iter().filter(|(n, _)| has.contains(&n)).collect())?;
-        db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits)?;
+        db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits, &until)?;
         tx.commit()?;
         Ok(())
     })();
@@ -1273,6 +1453,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         abandon(app, &row, "the database did not take the running row").await;
         return Err(e.into());
     }
+    if !until.is_empty() { app.grant_due.notify_one(); }
     app.observe_create(&ctx.client, asked.elapsed().as_secs_f64());
     let row = app.row(id)?;
 
@@ -1418,6 +1599,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         if !plan.scopes.is_empty() {
             o.insert("scopes".into(), Value::Object(plan.scopes.clone()));
         }
+        if !until.is_empty() { o.insert("until".into(), json!(until)); }
         if !plan.limits.is_empty() {
             o.insert("limits".into(), Value::Object(plan.limits.clone()));
         }
@@ -1860,11 +2042,12 @@ async fn sandbox_op(
         "grants" => {
             let (m, n) = read_json(body, false).await?;
             meta.bytes_in = n;
-            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow" | "limits")) {
+            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until")) {
                 return Err(BrokerError::bad(
-                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\" and \"limits\"",
+                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\", \"limits\", \"for_ms\" and \"until\"",
                 ));
             }
+            grant_end_times(&m, now_ms())?;
             // In this sandbox a name its session's own part has is the client's capability
             // (proposal 0016, `R-88`): taken as the client's, never the menu's. Judged on the row
             // as it is now, and again once its turn is held, on the row as it then stands.
@@ -1875,6 +2058,8 @@ async fn sandbox_op(
             }
             let (_held, row) = locked(ctx, &row).await?;
             session(&row)?;
+            let at = now_ms();
+            let until = grant_end_times(&m, at)?;
             let own = row.own_names();
             let Some((req, req_set)) = rules::parse_grant_selection(a, &m, &own)? else {
                 return Err(BrokerError::bad(
@@ -1899,83 +2084,9 @@ async fn sandbox_op(
                     "capabilities are not enabled on this sandbox's running session",
                 ));
             }
-            if row.cap_enabled {
-                let res = meta
-                    .timings
-                    .timed(
-                        "runner",
-                        app.runner_of(&row)?.grants(
-                            row.vm_id.as_deref().unwrap_or(""),
-                            &runner_grants(a, &next, &scopes, &limits),
-                            &req_own,
-                        ),
-                    )
-                    .await;
-                if let Err(e) = res {
-                    if matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
-                        return Err(app.runner_err(&row, e, "a grants change"));
-                    }
-                    // The gateway refused a grant of this change: it judged all before it
-                    // changed any, so nothing was applied. The guest keeps its grants and the
-                    // row is not written.
-                    if matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
-                        return Err(runner::map_grant_refused(
-                            e,
-                            &ctx.client,
-                            &row.name,
-                            &next,
-                            &row.runner.clone().unwrap_or_default(),
-                            "a grants change",
-                            "the gateway refused a grant of a grants change",
-                        ));
-                    }
-                    // F-5(c): The runner may have applied `set` on the capability service
-                    // before failing (e.g. `revoke_cap_front` timeout). Fail closed by
-                    // stopping the guest so an unrecorded grant can never stay live. A refusal
-                    // of a client's name too (HS-206): the change names only those the row says
-                    // the session's part has, so one refused says the row and the session
-                    // disagree, and the guest is not left running on either.
-                    warn!(sandbox = %row.name, "grants swap failed; stopping guest to fail closed");
-                    if app.stop_row(&row, crate::end::CUT_NETWORK).await {
-                        let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
-                                          "persistent": row.persistent});
-                        app.notice(&row.client, body);
-                        app.after_stop(&row).await;
-                    }
-                    return Err(app.runner_err(&row, e, "a grants change"));
-                }
-            }
-            let to = with_own(&next, &req_own);
-            // One statement: the grants, their scopes and their limits together. One the database
-            // did not take leaves a guest running on grants its row does not say: it is stopped.
-            let written = app.db().set_grants_scoped(row.id, &to, &scopes, &limits);
-            if let Err(e) = written {
-                if row.cap_enabled && app.stop_row(&row, crate::end::CUT_NETWORK).await {
-                    let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
-                    app.notice(&row.client, body);
-                    app.after_stop(&row).await;
-                }
-                return Err(e.into());
-            }
-            if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
-                app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), "added egress grant");
-            }
-            let mut details = json!({"from": row.grant_names(), "to": to});
-            // The names the session holds from its client at this change (proposal 0016,
-            // `R-104`): a name's supplier follows from whether `own` has it.
-            if !own.is_empty() {
-                details["own"] = json!(own);
-            }
-            if scopes != cur_scopes {
-                details["scopes"] = Value::Object(scopes.clone());
-            }
-            if limits != cur_limits {
-                details["limits"] = Value::Object(limits.clone());
-            }
-            if widened {
-                details["widened"] = json!(true);
-            }
-            audit(ctx, meta, kind::GRANTS, None, details);
+            let change = GrantChange { next, own_granted: req_own, scopes, limits, until, widened, timed_out: false };
+            change_grants(app, &row, change, Some(&mut meta.timings)).await?;
+            meta.audited = true;
             reply(app, row.id).await
         }
         "files_put" => {
@@ -3130,7 +3241,7 @@ async fn resume_wait(
 /// the call carried, for a resume that boots: taken out of its body before the first attempt
 /// and held in memory alone (H-56).
 #[allow(clippy::too_many_arguments)]
-async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Value>, arrival: u64, waiting: bool, grew_disk: &mut Option<i64>, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
+async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String, Value>, arrival: u64, waiting: bool, grew_disk: &mut Option<i64>, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
     let app = &ctx.app;
     if row.held {
         return Err(BrokerError::held());
@@ -3151,9 +3262,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     let runner = app.runner_of(&row)?;
     let a = app.client(&row.client);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
-    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits")) {
+    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until")) {
         return Err(BrokerError::bad(
-            "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, or limits",
+            "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, limits, for_ms, or until",
         ));
     }
     // The client's own capabilities (proposal 0013) go to a resume that boots, never to one of a
@@ -3186,6 +3297,19 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
             format!("{}: a session's length is given when a resume boots it, so a timeout_ms goes with a resume of a stopped sandbox", row.name),
         ));
     }
+    let requested_until = grant_end_times(&m, now_ms())?;
+    // A boot, and a running resume which keeps the stored list, must not carry an
+    // already expired grant into the resumed session. The caller owns the turn.
+    if (row.status != "running" || (!m.contains_key("grants") && !m.contains_key("grant_set")))
+        && expire_grants(app, &row).await?
+    {
+        let was_running = row.status == "running";
+        row = app.row(row.id)?;
+        if was_running && row.status != "running" {
+            return Err(BrokerError::not_running(&row));
+        }
+    }
+    let until = if m.contains_key("grants") || m.contains_key("grant_set") { requested_until.clone() } else { row.grant_until()? };
     // Both names of the size: one field, so one of them.
     let disk = rules::either(&m, "disk_mb", "disk_mib")?;
     // The stored grants of the host's menu: what a resume's own are judged against.
@@ -3445,6 +3569,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         (false, true) => (Some(row.net_since.unwrap_or(t)), row.net_warned),
         (false, false) => (Some(t), 0),
     };
+    let mut until = until;
+    let written_names = with_own(&active_grants, &own_active);
+    until.retain(|name, _| written_names.contains(name));
     let row_write: rusqlite::Result<()> = (|| {
         let mut db = app.db();
         let tx = db.conn.unchecked_transaction()?;
@@ -3454,7 +3581,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
              timeout_ms = COALESCE(?12, timeout_ms) WHERE id = ?9",
             params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked, new_timeout.map(|t| t as i64)],
         )?;
-        db.set_grants_scoped(row.id, &with_own(&active_grants, &own_active), &scopes, &limits)?;
+        db.set_grants_scoped(row.id, &with_own(&active_grants, &own_active), &scopes, &limits, &until)?;
         // A resume that booted keeps the own capability names it gave the session, or none when it
         // gave none: the part replaces the stored names whole (proposal 0016, `R-111`); a resume
         // of a running sandbox booted nothing, and the session's names stand as they are.
@@ -3480,6 +3607,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         }
         return Err(e.into());
     }
+    if !until.is_empty() { app.grant_due.notify_one(); }
     meta.admit(app, 2);
     if let Some(slot) = slot.as_mut() {
         slot.4 = true;
@@ -3515,6 +3643,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
     if !held.is_empty() {
         details["own"] = json!(held);
     }
+    if !requested_until.is_empty() { details["until"] = json!(requested_until); }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await
 }
@@ -4669,8 +4798,24 @@ fn waiting_calls(app: &App, client: &str) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pct, shown_status, take_text, Live};
+    use super::{pct, shown_status, take_text, until_ms, Live};
     use crate::db::Row;
+
+    /// Proposal 0016, `R-92`: an `until` in a request is the object's form, and only real times.
+    #[test]
+    fn until_ms_takes_the_objects_form_and_real_dates_only() {
+        for t in [0_i64, 1_830_297_599_999, 1_835_481_599_000, 4_102_444_800_123] {
+            assert_eq!(until_ms(&crate::rfc3339_ms(t)), Some(t), "{}", crate::rfc3339_ms(t));
+        }
+        assert_eq!(until_ms("2028-02-29T23:59:59Z"), Some(1_835_481_599_000));
+        assert_eq!(until_ms("2028-02-29T23:59:59.5Z"), Some(1_835_481_599_500));
+        assert_eq!(until_ms("2028-02-29T23:59:59.05Z"), Some(1_835_481_599_050));
+        for bad in ["2027-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2027-04-31T00:00:00Z", "2027-00-10T00:00:00Z", "2027-01-00T00:00:00Z",
+            "2027-01-01T24:00:00Z", "2027-01-01T00:00:60Z", "2027-01-01T00:00:00.Z", "2027-01-01T00:00:00.1234Z", "2027-01-01T00:00:00",
+            "2027-01-01T00:00:00+00:00", "2027-01-01 00:00:00Z", "+027-01-01T00:00:00Z", "2027-01-01T00:00:00.-1Z"] {
+            assert_eq!(until_ms(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn percent_decoding() {
@@ -4718,6 +4863,7 @@ mod tests {
             logs_until: None,
             grant_scopes: None,
             grant_limits: None,
+            grant_until: None,
             protected: false,
             environment: None,
             environment_build: None,

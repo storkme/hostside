@@ -169,6 +169,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "environment_build", "INTEGER"),
     ("sandboxes", "audit_asked", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "grant_limits", "TEXT"),
+    ("sandboxes", "grant_until", "TEXT"),
     // A sandbox's own host names (HS-157): a JSON array, NULL for none.
     ("sandboxes", "names", "TEXT"),
     // An environment's kept names: its build sandbox's last, judged at the PUT (HS-157).
@@ -260,6 +261,7 @@ pub struct Row {
     /// The `per_minute` and `concurrent` this sandbox's own request gave its grants (JSON object,
     /// capability to `{per_minute?, concurrent?}`); a grant not in it has the client's (HS-159).
     pub grant_limits: Option<String>,
+    pub grant_until: Option<String>,
     /// The names of the client's own capabilities the running session has (proposal 0013, stage 2):
     /// a JSON array of strings, sorted; NULL when it has none or has been revoked
     /// ([`Row::own_names`]). The names remain after a session stops. The names alone: no definition and no key is kept anywhere
@@ -304,6 +306,16 @@ impl Row {
                     "broker_internal",
                     "the stored limits of this sandbox's grants are unreadable; see the broker's log",
                 )
+            }),
+        }
+    }
+
+    pub fn grant_until(&self) -> Result<std::collections::BTreeMap<String, i64>, crate::error::BrokerError> {
+        match self.grant_until.as_deref() {
+            None => Ok(Default::default()),
+            Some(g) => serde_json::from_str(g).map_err(|_| {
+                tracing::error!(sandbox = %self.name, "the stored grant end times are unreadable");
+                crate::error::BrokerError::internal()
             }),
         }
     }
@@ -361,7 +373,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own, describe";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -404,6 +416,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         environment: r.get(36)?,
         environment_build: r.get(37)?,
         grant_limits: r.get(38)?,
+        grant_until: r.get(43)?,
         allow: r.get(39)?,
         audit_asked: r.get(40)?,
         own: r.get(41)?,
@@ -852,13 +865,15 @@ impl Db {
         grants: &[String],
         scopes: &crate::narrow::Scopes,
         limits: &crate::sandbox_limits::Limits,
+        until: &std::collections::BTreeMap<String, i64>,
     ) -> rusqlite::Result<()> {
         let json = serde_json::to_string(grants).unwrap_or_else(|_| "[]".into());
         let scopes = (!scopes.is_empty()).then(|| serde_json::Value::Object(scopes.clone()).to_string());
         let limits = (!limits.is_empty()).then(|| serde_json::Value::Object(limits.clone()).to_string());
+        let until = (!until.is_empty()).then(|| serde_json::to_string(until).unwrap());
         self.conn.execute(
-            "UPDATE sandboxes SET grants = ?1, grant_scopes = ?2, grant_limits = ?3 WHERE id = ?4",
-            params![json, scopes, limits, id],
+            "UPDATE sandboxes SET grants = ?1, grant_scopes = ?2, grant_limits = ?3, grant_until = ?4 WHERE id = ?5",
+            params![json, scopes, limits, until, id],
         )?;
         Ok(())
     }

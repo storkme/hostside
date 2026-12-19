@@ -672,6 +672,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
             let mut got: u64 = 0;
             loop {
                 let frame = tokio::select! {
+                    biased;
                     _ = cancelled(&mut cancel) => return no(backend::REVOKED),
                     f = tokio::time::timeout_at(deadline, incoming.frame()) => f,
                 };
@@ -878,6 +879,7 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         let reason = Arc::clone(&reason);
         WatchDog(tokio::spawn(async move {
             let why = tokio::select! {
+                biased;
                 _ = cancelled(&mut cancel) => "revoked",
                 _ = tokio::time::sleep_until(deadline) => "timeout",
             };

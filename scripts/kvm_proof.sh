@@ -1686,7 +1686,7 @@ EOF
         cat /tmp/runner.log 2>/dev/null || true
         echo "=== BROKER LOG ==="
         cat /tmp/broker.log 2>/dev/null || true
-        for p in "$BROKER_PID" "$RUNNER_PID" "$(cat /tmp/hostside-gateway.pid 2>/dev/null)" "$TOOL_PID" "$MOCK_PID" "$OWN_MOCK_PID" "$MODEL_PID" "$MCP_PID"; do
+        for p in "$BROKER_PID" "$(cat /tmp/broker.pid 2>/dev/null)" "$RUNNER_PID" "$(cat /tmp/hostside-gateway.pid 2>/dev/null)" "$TOOL_PID" "$MOCK_PID" "$OWN_MOCK_PID" "$MODEL_PID" "$MCP_PID"; do
             [ -n "$p" ] && kill "$p" 2>/dev/null || true
         done
         wait 2>/dev/null || true
@@ -1873,6 +1873,39 @@ PYOWN
 
     RUST_LOG=info /opt/hostside/hostsided --config /etc/hostside/config.toml > /tmp/broker.log 2>&1 &
     BROKER_PID=$!
+    echo "$BROKER_PID" > /tmp/broker.pid
+    # Phase 17 (proposal 0016 stage 4): `stop` ends the broker, `start` starts another on the same
+    # database and waits until its client socket takes a connection, sending no request, so the
+    # proof's own first request is the first the new broker serves; to prove a time limit that
+    # passes while no broker runs is applied before that.
+    cat > /tmp/broker-restart.sh <<'SHEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+stop)
+    old=$(cat /tmp/broker.pid)
+    kill "$old" 2>/dev/null || true
+    # Gone, or a zombie: the first broker is the proof shell's child, reaped only when it waits.
+    while kill -0 "$old" 2>/dev/null && [ "$(sed 's/.*) //' "/proc/$old/stat" 2>/dev/null | cut -d' ' -f1)" != Z ]; do sleep 0.05; done
+    ;;
+start)
+    RUST_LOG=info /opt/hostside/hostsided --config /etc/hostside/config.toml >> /tmp/broker.log 2>&1 &
+    echo $! > /tmp/broker.pid
+    for _ in $(seq 1 300); do
+        if python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' /run/hostside/captest/api.sock 2>/dev/null; then
+            exit 0
+        fi
+        sleep 0.1
+    done
+    exit 1
+    ;;
+*)
+    echo "usage: $0 stop|start" >&2
+    exit 2
+    ;;
+esac
+SHEOF
+    chmod 0755 /tmp/broker-restart.sh
     wait_ready hostsided "$BROKER_PID" 50 \
         /run/hostside/nocap/api.sock \
         /run/hostside/captest/api.sock \
@@ -1919,6 +1952,7 @@ PYOWN
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \
         --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
+        --broker-restart /tmp/broker-restart.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \
         --own-mock-url "http://127.0.0.1:$OWN_MOCK_PORT" \
         --own-app-key /tmp/own-app.pem \
@@ -1936,6 +1970,8 @@ PYOWN
         --broker-audit /tmp/broker-audit.sh \
         --broker-log /tmp/broker.log \
         --runner-log /tmp/runner.log
+    # Phase 17 restarted the broker: the one running now is the restart's.
+    BROKER_PID=$(cat /tmp/broker.pid)
 
     # The runner's own copy of the image: phase 9 of the smoke replaces it and puts it back, and the files-unchanged check below only
     # hashes the read-only host file. Before the live check boots from it, it must be the file the log printed.

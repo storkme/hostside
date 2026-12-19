@@ -710,6 +710,60 @@ async fn a_revoke_ends_a_call_in_flight() {
     assert_eq!(rig.get("/call/tool.echo/echo").await.refusal(), (403, "not_granted"));
 }
 
+/// Proposal 0016 stage 4, part A: the gateway is what ends calls when grants change. Two calls
+/// stream, one under each of two capabilities; removing one grant, or changing its limits, ends
+/// that capability's call and the other streams on. (The runner no longer resets the guest's
+/// front for such a change, so this is the whole of what ends.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_to_one_grant_ends_its_call_and_the_other_streams_on() {
+    let rig = Rig::new().await;
+    async fn streaming(rig: &Rig, cap: &str) -> UnixStream {
+        let mut s = UnixStream::connect(rig.front()).await.unwrap();
+        s.write_all(&request("GET", &format!("/call/{cap}/slow"), &[], b"")).await.unwrap();
+        let mut raw = vec![0u8; 4096];
+        let mut got = 0;
+        while !String::from_utf8_lossy(&raw[..got]).contains("ttttt") {
+            got += s.read(&mut raw[got..]).await.unwrap();
+        }
+        s
+    }
+    /// The call goes on: more of its answer arrives, and the connection stays open, for 600 ms.
+    async fn goes_on(s: &mut UnixStream, what: &str) {
+        let until = Instant::now() + Duration::from_millis(600);
+        let mut more = 0usize;
+        let mut buf = [0u8; 1024];
+        while Instant::now() < until {
+            match tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => panic!("{what}: its call ended"),
+                Ok(Ok(n)) => more += n,
+                Err(_) => {}
+            }
+        }
+        assert!(more > 0, "{what}: nothing more arrived");
+    }
+    async fn ended(s: &mut UnixStream, what: &str) {
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut rest)).await.unwrap_or_else(|_| panic!("{what}: its call went on"));
+    }
+
+    // Removed.
+    rig.grant(json!({"tool.slow": {}, "tool.whole": {}})).await.unwrap();
+    let mut slow = streaming(&rig, "tool.slow").await;
+    let mut whole = streaming(&rig, "tool.whole").await;
+    rig.grant(json!({"tool.slow": {}})).await.unwrap();
+    ended(&mut whole, "tool.whole, removed").await;
+    goes_on(&mut slow, "tool.slow, kept").await;
+    assert_eq!(rig.get("/call/tool.whole/slow").await.refusal(), (403, "not_granted"));
+
+    // Changed: its limits, as a broker's `limits` sends them.
+    rig.grant(json!({"tool.slow": {}, "tool.whole": {}})).await.unwrap();
+    let mut whole = streaming(&rig, "tool.whole").await;
+    rig.grant(json!({"tool.slow": {}, "tool.whole": {"limits": {"per_minute": 10}}})).await.unwrap();
+    ended(&mut whole, "tool.whole, changed").await;
+    goes_on(&mut slow, "tool.slow, unchanged").await;
+    drop(slow);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_runners_end_is_the_end_of_its_slots() {
     let mut rig = Rig::new().await;

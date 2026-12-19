@@ -2,7 +2,7 @@
 //! KiB/MiB/GiB, durations as 4m30s, times as how long ago or how soon.
 
 use crate::api::fields;
-use crate::units::{fmt_bytes, fmt_ms, fmt_rel, now_ms, when, MIB};
+use crate::units::{fmt_bytes, fmt_ms, fmt_rel, now_ms, parse_time_ms, when, MIB};
 use serde_json::Value;
 
 /// Rows as aligned columns, two spaces apart; the last column is not padded.
@@ -146,15 +146,58 @@ fn mib(n: Option<u64>) -> Option<String> {
 }
 
 /// A sandbox's granted names, each with who supplied it (proposal 0016, `R-87`): `client` when
-/// its `own` has the name, else `host`.
+/// its `own` has the name, else `host`; a name with a time limit (`until`, proposal 0016, `R-101`)
+/// is followed by ` (until HH:MM)` in the machine's local time.
 fn granted(b: &Value) -> Option<String> {
+    granted_with(b, &local_offset_s)
+}
+
+/// [`granted`], with the zone's offset from UTC (in seconds) at a time (seconds since the epoch)
+/// given by `offset_at`.
+fn granted_with(b: &Value, offset_at: &dyn Fn(i64) -> Option<i64>) -> Option<String> {
     let a = b.get("grants")?.as_array()?;
     if a.is_empty() {
         return Some("(none)".into());
     }
     let own: Vec<&str> = b.get("own").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    let each = |n: &str| format!("{n} ({})", if own.contains(&n) { "client" } else { "host" });
+    let until = b.get("until").and_then(Value::as_object);
+    let each = |n: &str| {
+        let who = format!("{n} ({})", if own.contains(&n) { "client" } else { "host" });
+        match until.and_then(|u| u.get(n)).and_then(Value::as_str).and_then(parse_time_ms) {
+            Some(ms) => format!("{who} (until {})", clock(ms / 1000, offset_at)),
+            None => who,
+        }
+    };
     Some(hostside_client::display::escape_display(&a.iter().filter_map(Value::as_str).map(each).collect::<Vec<_>>().join(", ")))
+}
+
+/// `HH:MM` of a time (seconds since the epoch) in the zone whose offset is `offset_at`; UTC, marked
+/// so, where the machine's zone cannot be read.
+fn clock(secs: i64, offset_at: &dyn Fn(i64) -> Option<i64>) -> String {
+    let (off, tag) = match offset_at(secs) {
+        Some(off) => (off, ""),
+        None => (0, " UTC"),
+    };
+    let day = (secs + off).rem_euclid(86_400);
+    format!("{:02}:{:02}{tag}", day / 3600, day % 3600 / 60)
+}
+
+/// The machine's zone offset from UTC at a time, from the system's `date` (which reads the zone
+/// the machine is set to: `-r` for BSD, `-d @` for GNU). `None` where neither answers.
+fn local_offset_s(secs: i64) -> Option<i64> {
+    let date = |args: &[String]| {
+        let out = std::process::Command::new("date").args(args).stderr(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
+    };
+    let z = date(&["-r".into(), secs.to_string(), "+%z".into()]).or_else(|| date(&["-d".into(), format!("@{secs}"), "+%z".into()]))?;
+    let z = z.trim();
+    let sign = match z.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let (h, m): (i64, i64) = (z.get(1..3)?.parse().ok()?, z.get(3..5)?.parse().ok()?);
+    Some(sign * (h * 3600 + m * 60))
 }
 
 fn names(v: Option<&Value>) -> Option<String> {
@@ -775,6 +818,22 @@ mod tests {
              github.com          1        -        -\n\
              registry.npmjs.org  4        -        tls_name 2\n"
         );
+    }
+
+    /// Proposal 0016, `R-101`: a granted name with a time limit says when it ends, in the zone the
+    /// machine is set to (the offset is given here, so the test is the same in any zone).
+    #[test]
+    fn a_timed_name_says_when_it_ends_in_local_time() {
+        let b = json!({"name": "b", "status": "running", "grants": ["tracker.read", "tracker.write"], "own": ["tracker.write"],
+                       "until": {"tracker.write": "2026-12-19T13:07:00Z"}});
+        assert_eq!(granted_with(&b, &|_| Some(3600)).unwrap(), "tracker.read (host), tracker.write (client) (until 14:07)");
+        assert_eq!(granted_with(&b, &|_| Some(0)).unwrap(), "tracker.read (host), tracker.write (client) (until 13:07)");
+        assert_eq!(granted_with(&b, &|_| Some(-5 * 3600 - 30 * 60)).unwrap(), "tracker.read (host), tracker.write (client) (until 07:37)");
+        // Where the zone cannot be read, the time is UTC and says so.
+        assert!(granted_with(&b, &|_| None).unwrap().ends_with("tracker.write (client) (until 13:07 UTC)"));
+        // A name with no limit gets no suffix, and no `until` at all means the line is as it was.
+        let plain = json!({"name": "b", "grants": ["tracker.read"], "own": []});
+        assert_eq!(granted_with(&plain, &|_| Some(3600)).unwrap(), "tracker.read (host)");
     }
 
     /// Proposal 0016, `R-87`: each granted name says its supplier, in `show` and in a change's

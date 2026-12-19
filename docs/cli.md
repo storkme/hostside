@@ -184,7 +184,7 @@ A start asks for names: an environment's or a recipe's (`grants`, needed; `wants
 
 How the lists meet: a start from an environment with a list, or one that sends something of yours, writes `grants` out: the needed names, the wanted names someone supplies (a wanted name nobody supplies is left out, with the line `nobody supplies it: starting without`), `--grant`'s, and `--grant-set`'s names (the host's alone). Your client's default grant set is not added. A needed name nobody supplies is refused by name. `--hold NAME` for a name the environment grants or wants, or with `--grant NAME`, is a usage error (exit 2): one or the other; so is `--no-grants` where the environment has needed names (with it, the wanted names are left out), and `--trust` where nothing is asked. `--hold NAME` for a name your file does not define, `--grant NAME` that neither has, and a name that two flags would take from two suppliers are refused. A start that names none of this (no list, no flag of these) sends its body as before.
 
-`resume` of a stopped sandbox reads its stored names, each with the supplier it had: a name that was yours is looked up in your file alone and sent again, a name that was the host's stays the host's. If your file no longer has a granted one, the resume is refused by name; a held one is dropped with a line. `--grant` and `--hold` add to them; `--grant-set` and `--no-grants` replace them. A resume of a running sandbox boots nothing and sends nothing of yours: `--hold` there is a usage error, and so is `--grant NAME` for a name your file defines and the sandbox does not hold. `hostside grants BOX --add NAME --remove NAME` grants or takes away names one by one (repeat either; a name the sandbox holds from you or a grant configured for your client), and reads no file; a name already as asked (adding one granted already, removing one not granted) changes nothing and is said in one line on stderr, `X is already granted` or `X is not granted`, exit 0: the other names are changed (with nothing to change, the sandbox is read and not changed, and `--json` prints that read's answer). `--add X --remove X` on one line, and `--hold X --grant X` on `new` or `resume`, are usage errors (exit 2) naming X. `show` prints an `own` line with the names the sandbox holds from your client, running or stopped, and a `describe` it was started with is in its JSON.
+`resume` of a stopped sandbox reads its stored names, each with the supplier it had: a name that was yours is looked up in your file alone and sent again, a name that was the host's stays the host's. If your file no longer has a granted one, the resume is refused by name; a held one is dropped with a line. `--grant` and `--hold` add to them; `--grant-set` and `--no-grants` replace them. A resume of a running sandbox boots nothing and sends nothing of yours: `--hold` there is a usage error, and so is `--grant NAME` for a name your file defines and the sandbox does not hold. `hostside grants BOX --add NAME --remove NAME` grants or takes away names one by one (repeat either; a name the sandbox holds from you or a grant configured for your client), and reads no file; a call in flight under a name taken away ends, and calls under the names that stay go on; `--for DURATION` (`30s`, `5m`, `2h`) with `--add` grants the added names for that long, and then the host takes them away by itself (a name of yours goes back to held), as `--for` with `--grant` does on `grants`, `up`, `new` and `resume`; `--for` in a command with no `--add` or `--grant` name is a usage error (exit 2). The list `--add` and `--remove` write out, and a resume's, keep the limits the sandbox has on the names they keep: each is sent back as the `until` the sandbox showed, unchanged, so it ends when it would have (one that passes while the command is on its way makes the host refuse the change, and nothing changes: run it again); `grants BOX --grant NAME` states the list whole, and its names have no limit but the one its `--for` gives; `--grant-set` and `--no-grants` on a resume replace the names and carry no limit. `--add`, `--remove` and a resume read the sandbox, then write: a change another command makes in between is written over; `--add X` for a name already granted changes nothing of it unless `--for` gives it a new limit; a name already as asked (adding one granted already, removing one not granted) changes nothing and is said in one line on stderr, `X is already granted` or `X is not granted`, exit 0: the other names are changed (with nothing to change, the sandbox is read and not changed, and `--json` prints that read's answer). `--add X --remove X` on one line, and `--hold X --grant X` on `new` or `resume`, are usage errors (exit 2) naming X. `show` prints an `own` line with the names the sandbox holds from your client, running or stopped, and a `describe` it was started with is in its JSON.
 
 `hostside renew BOX [--allow-open-key-file]` needs no file: it reads the names the running sandbox holds from you, looks them up in your file (a name the file no longer has is refused before any key source runs), runs their key sources again, and sends them with the definitions as your file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, the sandbox keeps its keys, and the refusal names what changed and says the way on is `hostside stop BOX`, then `hostside resume BOX`. Success prints `BOX keys renewed: UPSTREAMS` with names sorted; `--json` prints nothing for the empty 204 response. A sandbox that holds nothing of yours is refused, and so is a renewal from a client the host does not let send capabilities of its own, before your file is read. A refused renewal leaves the old keys in place. Nothing is asked. There is no automatic refresh.
 
@@ -290,7 +290,8 @@ kept: `"persistent": false`, over an environment's default that keeps; not
 with `--keep`), `--vcpus N`, `--mem
 SIZE`, `--disk SIZE`, `--timeout DURATION` (the session's), `--wait DURATION`
 (wait for room), `--grant NAME`
-(repeated) or `--grant-set NAME` or `--no-grants`, `--env NAME=VALUE`
+(repeated) or `--grant-set NAME` or `--no-grants`, `--for DURATION` (each
+`--grant` name for that long; a usage error without one), `--env NAME=VALUE`
 (repeated), `--git URL [--rev REV] [--depth N]` (a public clone into
 `/work/sandbox`), `--from BOX` (a copy of a stopped kept sandbox),
 `--environment NAME` (a copy of one of your environments, with its defaults;
@@ -368,7 +369,7 @@ default's network (its profiles and its hosts go together).
 `--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
 
-**`up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep] [--grant NAME]... [--hold NAME]... [--trust DIGEST] [--allow-open-key-file]`**: from a git checkout, a workspace
+**`up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep] [--grant NAME]... [--for DURATION] [--hold NAME]... [--trust DIGEST] [--allow-open-key-file]`**: from a git checkout, a workspace
 with the checkout's commit in it, in one command. Run it inside a checkout
 whose top holds `.hostside/env/recipe.toml` ([recipes.md](recipes.md)). In
 order, each step the command of that name, by the same code:
@@ -680,7 +681,8 @@ them (at least one `PROFILE` or one `--allow`; `--allow` alone is `deny-all`
 and those hosts). A change states the sandbox's whole network: `profile` without
 `--allow` leaves it no hosts of its own, so `hostside profile BOX
 deny-all` closes everything; the capability grants (`--grant NAME`, repeated, or
-`--grant-set NAME`, or `--no-grants`), and the session's expiry (by
+`--grant-set NAME`, or `--no-grants`; `--for DURATION` with `--grant` gives
+those names a time limit), and the session's expiry (by
 `DURATION`, or with none given by your client's extend cap as `hostside
 status` shows it; clamped to the extend cap and to what is left of the
 session's lifetime). A trusted client with no extend cap of its own gives a
@@ -688,7 +690,9 @@ session's lifetime). A trusted client with no extend cap of its own gives a
 one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
 (`sw-dev-1 running, profile deps-rust+github, expires in …`): its name,
 status, profile (several joined by `+`, then its own hosts, each after
-a `+`), grants and expiry. When a `profile` change without `--allow` took
+a `+`), grants (a name with a time limit followed by `(until HH:MM)`, your
+local time: `sw-dev-12 running, grants tracker.read (host), tracker.write (host)
+(until 14:07)`) and expiry. When a `profile` change without `--allow` took
 away hosts the sandbox had, a second line on stderr says so:
 `hostside: sw-dev-1 no longer has hosts of its own (api.example.com); give
 --allow to keep them`. `resume`,
@@ -713,7 +717,8 @@ how long the new session runs, as for `new`, and the sandbox keeps it for
 its later resumes; `--wait
 DURATION` waits for running or capacity room with the same syntax and
 two-second stderr line as `new --wait`; the grant
-options select among those it had), and delete it with its workspace. A
+options select among those it had, and `--for DURATION` limits the `--grant`
+names as for `new`), and delete it with its workspace. A
 successful `rm` says `deleted sw-dev-1` on stderr (nothing with `--json`).
 
 ```sh

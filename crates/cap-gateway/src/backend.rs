@@ -251,6 +251,7 @@ pub fn tool_headers(caller: &HeaderMap, stamps: &[(&'static str, String)]) -> Re
 /// Connects to a tool's socket.
 pub async fn connect_unix(socket: &Path, cancel: &mut watch::Receiver<bool>) -> Result<BoxIo, Refusal> {
     tokio::select! {
+        biased;
         _ = cancelled(cancel) => Err(REVOKED),
         r = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket)) => match r {
             Ok(Ok(s)) => Ok(Box::new(s)),
@@ -275,6 +276,7 @@ pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capab
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Socket { return Err(unavailable()); }
     let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", socket_fd.as_raw_fd()));
     let stream = tokio::select! {
+        biased;
         _ = cancelled(cancel) => return Err(REVOKED),
         r = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)) => match r {
             Ok(Ok(stream)) => stream,
@@ -301,6 +303,7 @@ fn same_uid(directory_uid: u32, peer_uid: u32) -> bool {
 /// head. One connection carries one exchange.
 pub async fn exchange(io: BoxIo, head_timeout: Duration, call: Outgoing, cancel: &mut watch::Receiver<bool>) -> Result<Forwarded, Refusal> {
     let (mut sender, conn) = tokio::select! {
+        biased;
         _ = cancelled(cancel) => return Err(REVOKED),
         r = tokio::time::timeout(CONNECT_TIMEOUT, hyper::client::conn::http1::handshake(TokioIo::new(io))) => match r {
             Ok(Ok(pair)) => pair,
@@ -328,6 +331,7 @@ pub async fn exchange(io: BoxIo, head_timeout: Duration, call: Outgoing, cancel:
     *out.headers_mut() = headers;
 
     let response = tokio::select! {
+        biased;
         _ = cancelled(cancel) => return Err(REVOKED),
         r = tokio::time::timeout(head_timeout, sender.send_request(out)) => match r {
             Err(_) => return Err(UPSTREAM_TIMEOUT),

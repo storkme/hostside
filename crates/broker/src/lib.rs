@@ -16,6 +16,7 @@ pub mod audit;
 pub mod config;
 pub mod control;
 mod db;
+mod grant_time;
 pub mod error;
 pub mod narrow;
 pub mod sandbox_limits;
@@ -115,6 +116,7 @@ pub struct App {
     /// Woken when a command's row leaves `running` (`end_command`, a stop): its watcher looks
     /// again and goes.
     cmd_ended: Notify,
+    grant_due: Notify,
     /// The commands whose end is being asked for after a SIGKILL (`kill_sent`), by sandbox
     /// and id: one asking each.
     ends_due: Mutex<HashSet<(i64, String)>>,
@@ -2209,6 +2211,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         uploads: Default::default(),
         watchers: Default::default(),
         cmd_ended: Notify::new(),
+        grant_due: Notify::new(),
         ends_due: Mutex::new(HashSet::new()),
         long,
         stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
@@ -2269,6 +2272,10 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             warn!(held, "sandboxes are held by an operator's stop, but config has no [control]: nothing can release them, so their clients can neither resume nor delete them and the sweep keeps them");
         }
     }
+
+    let mut grant_timer = grant_time::Timer::default();
+    let grant_wait = grant_timer.pass(&app).await;
+    tokio::spawn(grant_timer.run(app.clone(), grant_wait));
 
     for (name, a) in &app.cfg.clients {
         let ctx = api::Ctx {

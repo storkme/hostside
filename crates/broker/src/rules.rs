@@ -248,6 +248,8 @@ const CREATE_FIELDS: &[&str] = &[
     "source",
     "grants",
     "grant_set",
+    "for_ms",
+    "until",
     "narrow",
     "limits",
     "wait_ms",

@@ -2098,7 +2098,8 @@ async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
         assert_eq!(s.slots[&1]["principal"]["sandbox"], "sw-agent-b-1");
     }
 
-    // PUT /v1/vms/{id}/grants bumps generation and calls revoke_cap_front().
+    // PUT /v1/vms/{id}/grants bumps generation; a removal leaves the front alone (the gateway
+    // ends the removed grant's calls, proposal 0016 stage 4).
     let (status, _, body) = http(
         &sock,
         "PUT",
@@ -2107,7 +2108,7 @@ async fn cap_lifecycle_grants_swap_restart_claim_eof_and_usage_caps() {
         &[],
     );
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
     assert_eq!(st.lock().unwrap().slots[&1]["generation"], 2);
     assert_eq!(st.lock().unwrap().slots[&1]["grants"], serde_json::json!({}));
 
@@ -2575,15 +2576,26 @@ async fn principal_validation_and_set_grants_revoke_semantics_and_f18() {
     assert_eq!(status, 200);
     assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
 
-    // F-22: changing an existing grant's value DOES revoke cap_front.
+    // Proposal 0016 stage 4: changing an existing grant's value does NOT revoke cap_front: the
+    // gateway ends that grant's calls, and a tunnel carrying another capability's call goes on.
     let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"own_grants":[],"grants":{"git.push":{"scope":"b"},"web.fetch":{}}}"#), &[]);
     assert_eq!(status, 200);
-    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
 
-    // F-22: removing a previously-present grant DOES revoke cap_front.
+    // Nor does removing one grant while another stays (it did before stage 4: finding 17).
     let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"own_grants":[],"grants":{"git.push":{"scope":"b"}}}"#), &[]);
     assert_eq!(status, 200);
-    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
+
+    // Nor removing the last: the gateway ends its calls; nothing else is in the front to end.
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"own_grants":[],"grants":{}}"#), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
+
+    // A revoke of the sandbox does: every tunnel ends, whatever it carried.
+    let (status, _, _) = http(&sock, "PUT", "/v1/vms/v-g/grants", Some(r#"{"own_grants":[],"grants":{},"revoke":true}"#), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 1);
 
     server.abort();
     let _ = stop.send(true);
@@ -4426,7 +4438,7 @@ async fn an_own_part_is_carried_to_the_registration_unread_and_written_nowhere()
     assert_eq!(format!("{holder:?}"), "OwnPart(..)");
 
     // 5. Three grants changes: each sends the part, the generation moves,
-    //    and the front is revoked when a grant shrinks or changes, as before.
+    //    and the front is left alone (proposal 0016 stage 4: the gateway ends what changed).
     for (i, grants) in [r#"{"git.push":{"scope":{"repo":"a/b"}}}"#, r#"{"git.push":{}}"#, r#"{"web.fetch":{}}"#].iter().enumerate() {
         let (status, _, body) = http(&sock, "PUT", "/v1/vms/v-own/grants", Some(&format!(r#"{{"own_grants":[],"grants":{grants}}}"#)), &[]);
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -4436,7 +4448,7 @@ async fn an_own_part_is_carried_to_the_registration_unread_and_written_nowhere()
         assert_eq!(s.slots[&0]["grants"], serde_json::from_str::<serde_json::Value>(grants).unwrap());
         assert_eq!(s.slots[&0].get("own"), Some(&part));
     }
-    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 3);
+    assert_eq!(fake.state.cap_revokes.load(Ordering::SeqCst), 0);
     assert_no_trace(&everything_under(dir.path()), "k1", "the state directory");
 
     // 6. The gateway restarts: the reconnect claims and sets each slot again, v-own's with the same

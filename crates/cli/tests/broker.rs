@@ -2502,3 +2502,341 @@ fn json_name(o: &Out) -> String {
 fn json_of(o: &Out) -> Value {
     serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"))
 }
+
+// --- Proposal 0016, stage 4 (`R-101`): `--for` and the limits a grants list carries. A scripted
+// broker answers each request and keeps its method, path and body, since the limits are the
+// broker's to write (the answers here are the object as the broker will show it, with `until`).
+
+type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
+
+/// A socket that answers `answer(method, path)` (a status and a JSON body) and keeps each request.
+fn scripted(
+    dir: &Path,
+    answer: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
+) -> (PathBuf, Sent) {
+    use std::os::unix::net::UnixListener;
+    let sock = dir.join("scripted.sock");
+    let listener = UnixListener::bind(&sock).expect("bind the scripted broker");
+    let sent: Sent = Default::default();
+    let kept = sent.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut all = Vec::new();
+            let head = loop {
+                let mut b = [0u8; 4096];
+                let n = stream.read(&mut b).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                all.extend_from_slice(&b[..n]);
+                if let Some(i) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i + 4);
+                }
+            };
+            let Some(head) = head else { continue };
+            let text = String::from_utf8_lossy(&all[..head]).to_string();
+            let len: usize = text
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .and_then(|v| v.parse().ok())
+                })
+                .unwrap_or(0);
+            while all.len() < head + len {
+                let mut b = [0u8; 4096];
+                let n = stream.read(&mut b).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&b[..n]);
+            }
+            let line = text.lines().next().unwrap_or("").to_string();
+            let mut words = line.split(' ');
+            let (method, path) = (
+                words.next().unwrap_or("").to_string(),
+                words.next().unwrap_or("").to_string(),
+            );
+            let body = serde_json::from_slice(&all[head..(head + len).min(all.len())])
+                .unwrap_or(Value::Null);
+            let (status, reply) = answer(&method, &path);
+            kept.lock().unwrap().push((method, path, body));
+            let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    (sock, sent)
+}
+
+/// An RFC 3339 UTC time (whole seconds) of `secs` since the epoch.
+fn rfc3339_at(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The sent request to `path` with `method`, as its body (there must be one).
+fn sent_to(sent: &Sent, method: &str, path: &str) -> Vec<Value> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == method && p == path)
+        .map(|(_, _, b)| b.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grants_for_limits_the_added_names_and_is_refused_without_one() {
+    let dir = std::env::temp_dir().join(format!("hostside-for-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let object =
+        r#"{"name":"box","status":"running","grants":["git.fetch","tracker.read"],"own":[]}"#;
+    let (sock, sent) = scripted(&dir, move |method, _| match method {
+        "GET" => (200, object.into()),
+        _ => (
+            200,
+            r#"{"name":"box","status":"running","grants":["x"]}"#.into(),
+        ),
+    });
+    // `--add` names get the limit, and the list is written whole.
+    let o = hs(
+        &sock,
+        &["grants", "box", "--add", "tracker.write", "--for", "5m"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(
+        sent_to(&sent, "PUT", "/v1/sandboxes/box/grants"),
+        vec![
+            json!({"grants": ["git.fetch", "tracker.read", "tracker.write"], "for_ms": {"tracker.write": 300_000}})
+        ]
+    );
+    // `--grant` states the list, and `--for` limits each of its names.
+    let o = hs(
+        &sock,
+        &[
+            "grants", "box", "--grant", "x", "--grant", "y", "--for", "2h",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(
+        sent_to(&sent, "PUT", "/v1/sandboxes/box/grants")[1],
+        json!({"grants": ["x", "y"], "for_ms": {"x": 7_200_000, "y": 7_200_000}})
+    );
+    // Where there is no name to limit: a usage error, nothing asked of the broker.
+    let before = sent.lock().unwrap().len();
+    for args in [
+        vec!["grants", "box", "--remove", "tracker.read", "--for", "5m"],
+        vec!["grants", "box", "--grant-set", "work", "--for", "5m"],
+        vec!["grants", "box", "--no-grants", "--for", "5m"],
+    ] {
+        let o = hs(&sock, &args).await;
+        assert_eq!(o.code, 2, "{args:?}: {o:?}");
+        assert_eq!(
+            o.stderr,
+            "hostside: --for limits the names of --add or --grant, and this command has none\n",
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        before,
+        "a usage error asks the broker nothing"
+    );
+    // A duration the parser refuses is a usage error, and so is 0.
+    let o = hs(&sock, &["grants", "box", "--add", "x", "--for", "0s"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("more than zero"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_carries_the_limits_its_sandbox_has() {
+    let dir = std::env::temp_dir().join(format!("hostside-carry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = now_secs();
+    let object = json!({
+        "name": "box", "status": "running", "grants": ["old.x", "tracker.read", "tracker.write"], "own": [],
+        "until": {"tracker.write": "2100-01-01T00:00:00.123Z", "old.x": rfc3339_at(now - 60)}
+    });
+    let object = object.to_string();
+    let (sock, sent) = scripted(&dir, move |method, _| match method {
+        "GET" => (200, object.clone()),
+        _ => (
+            200,
+            r#"{"name":"box","status":"running","grants":[]}"#.into(),
+        ),
+    });
+    // A name already granted, with a limit, and no `--for`: nothing changes, and nothing is sent.
+    let o = hs(&sock, &["grants", "box", "--add", "tracker.write"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(
+        o.stderr.contains("tracker.write is already granted"),
+        "{o:?}"
+    );
+    assert!(
+        sent_to(&sent, "PUT", "/v1/sandboxes/box/grants").is_empty(),
+        "{o:?}"
+    );
+    // Another name added: each kept limit is sent back as its `until`, exactly as read (one already
+    // passed too: the host judges it, the client keeps no clock).
+    let o = hs(&sock, &["grants", "box", "--add", "new.one"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let put = sent_to(&sent, "PUT", "/v1/sandboxes/box/grants");
+    assert_eq!(put.len(), 1, "{o:?}");
+    assert_eq!(
+        put[0]["grants"],
+        json!(["new.one", "old.x", "tracker.read", "tracker.write"]),
+        "{put:?}"
+    );
+    assert_eq!(
+        put[0]["until"],
+        json!({"tracker.write": "2100-01-01T00:00:00.123Z", "old.x": rfc3339_at(now - 60)}),
+        "{put:?}"
+    );
+    assert!(put[0].get("for_ms").is_none(), "{put:?}");
+    // The same name with `--for`: written again with the new limit, and no line says it is granted.
+    let o = hs(
+        &sock,
+        &["grants", "box", "--add", "tracker.write", "--for", "5m"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!o.stderr.contains("already granted"), "{o:?}");
+    let put = sent_to(&sent, "PUT", "/v1/sandboxes/box/grants");
+    assert_eq!(
+        put[1]["for_ms"],
+        json!({"tracker.write": 300_000}),
+        "{put:?}"
+    );
+    assert_eq!(put[1]["until"], json!({"old.x": rfc3339_at(now - 60)}), "{put:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_and_up_send_the_limit_of_their_grants() {
+    let dir = std::env::temp_dir().join(format!("hostside-for-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sock, sent) = scripted(&dir, |method, path| {
+        match (method, path) {
+        ("GET", "/v1/status") => (200, r#"{"trusted":true,"grants":["tracker.read","tracker.write"],"grant_sets":{},"caps":{"persistent_allowed":false}}"#.into()),
+        ("POST", "/v1/sandboxes") => (200, r#"{"name":"sw-a-1","status":"running","persistent":false,"grants":["tracker.read"]}"#.into()),
+        _ => (404, r#"{"error":{"code":"not_found","message":"no"}}"#.into()),
+    }
+    });
+    let o = hs(&sock, &["new", "--grant", "tracker.read", "--for", "1h"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let body = &sent_to(&sent, "POST", "/v1/sandboxes")[0];
+    assert_eq!(body["grants"], json!(["tracker.read"]), "{body}");
+    assert_eq!(body["for_ms"], json!({"tracker.read": 3_600_000}), "{body}");
+    // A new sandbox with no `--grant` to limit: refused before the broker is asked.
+    let o = hs(&sock, &["new", "--for", "1h"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert_eq!(
+        sent_to(&sent, "POST", "/v1/sandboxes").len(),
+        1,
+        "a refused create asks nothing"
+    );
+    let o = hs(&sock, &["up", "--for", "1h"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(
+        o.stderr
+            .contains("--for limits the names of --add or --grant, and this command has none"),
+        "{o:?}"
+    );
+}
+
+#[test]
+fn a_change_line_shows_the_limit_end_as_a_clock_time() {
+    // The zone itself is unit-tested with fixed offsets (show.rs); here only that the line a change
+    // prints carries the clock time of the limit's end.
+    let dir = std::env::temp_dir().join(format!("hostside-until-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let object = json!({"name": "box", "status": "running", "grants": ["tracker.read", "tracker.write"], "own": [], "until": {"tracker.write": "2026-12-19T13:07:00Z"}}).to_string();
+    let (sock, _sent) = scripted(&dir, move |method, _| match method {
+        "PUT" => (200, object.clone()),
+        _ => (200, object.clone()),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let o = rt.block_on(hs(
+        &sock,
+        &[
+            "grants",
+            "box",
+            "--grant",
+            "tracker.read",
+            "--grant",
+            "tracker.write",
+            "--for",
+            "1h",
+        ],
+    ));
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(
+        o.stdout
+            .contains("grants tracker.read (host), tracker.write (host) (until "),
+        "{o:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_that_writes_grants_out_carries_the_kept_limits() {
+    let dir = std::env::temp_dir().join(format!("hostside-for-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let object = json!({
+        "name": "box", "status": "stopped", "grants": ["tracker.write"], "own": [],
+        "until": {"tracker.write": "2100-01-01T00:00:00.123Z"}
+    })
+    .to_string();
+    let (sock, sent) = scripted(&dir, move |method, path| {
+        match (method, path) {
+        ("GET", "/v1/sandboxes/box") => (200, object.clone()),
+        ("GET", "/v1/status") => (200, r#"{"trusted":true,"grants":["tracker.read","tracker.write"],"grant_sets":{},"caps":{}}"#.into()),
+        ("POST", "/v1/sandboxes/box/resume") => (200, r#"{"name":"box","status":"running","grants":["tracker.write","tracker.read"]}"#.into()),
+        _ => (404, r#"{"error":{"code":"not_found","message":"no"}}"#.into()),
+    }
+    });
+    let o = hs(
+        &sock,
+        &["resume", "box", "--grant", "tracker.read", "--for", "10m"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let body = sent_to(&sent, "POST", "/v1/sandboxes/box/resume");
+    assert_eq!(body.len(), 1, "{o:?}");
+    assert_eq!(
+        body[0]["grants"],
+        json!(["tracker.read", "tracker.write"]),
+        "{body:?}"
+    );
+    assert_eq!(
+        body[0]["for_ms"]["tracker.read"],
+        json!(600_000),
+        "{body:?}"
+    );
+    assert_eq!(body[0]["until"], json!({"tracker.write": "2100-01-01T00:00:00.123Z"}), "{body:?}");
+}

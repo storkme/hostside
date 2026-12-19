@@ -623,7 +623,7 @@ fn set_revoked(app: &App, row: &Row, own_too: bool) -> Result<(), BrokerError> {
     let db = app.db();
     let own = if own_too { ", own = NULL" } else { "" };
     db.conn.execute(
-        &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL{own} WHERE id = ?1"),
+        &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL{own} WHERE id = ?1"),
         params![row.id],
     )?;
     Ok(())

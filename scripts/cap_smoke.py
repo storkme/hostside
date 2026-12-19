@@ -170,6 +170,9 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           an edit to allow builds again; the recipe from a client without the key refused before a guest, naming the hosts;
           `environment save --allow` by hand from it refused. Phase 10's checks take hostside's recipe_hosts key in.
   Phase 15 (--own-client-sock): own-capability sessions, refusals, revoke and H-56 searches.
+  Phase 2 also takes one grant away while another's call streams (proposal 0016 stage 4).
+  Phase 17 (--cap-client-sock; --broker-restart for its second half): a grant with a time limit
+    ends by itself, and one that passes while no broker runs is applied at its start (0016 stage 4).
   Phase 16 (--hostside-bin; HS-169): four shapes for people who script the CLI, on a real guest: `timed_out` false on an ended
           command's stream, logs, object and list; `logs --no-follow` of a command still running (what the agent had at the
           attach, exit 0, `{"running": true}` with --json, --tail, the command still running after it) and of one that has ended
@@ -188,6 +191,7 @@ Run via `scripts/kvm_proof.sh` locally, or directly against a live broker:
 
 import argparse
 import base64
+import calendar
 import collections
 import errno
 import gzip
@@ -1684,6 +1688,7 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
                 timeout_ms=45000,
             )
             slow_result["elapsed"] = time.monotonic() - t0
+            slow_result["ended"] = time.monotonic()
             slow_result["st"] = st_s
             slow_result["out"] = out_s
             slow_result["err"] = err_s
@@ -1693,6 +1698,21 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
         t.start()
         time.sleep(1.5)
 
+        # Proposal 0016 stage 4, part A: removing one grant ends that capability's calls and no
+        # other's. `slow` streams (a line every 0.5 s); `echo` is taken away under it.
+        st, after = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["slow"]})
+        check("PUT /grants takes echo away while slow streams", st == 200 and isinstance(after, dict) and after.get("grants") == ["slow"], f"HTTP {st} {after}")
+        time.sleep(2.5)
+        check("removing echo leaves slow's call streaming: the guest's capability front is not reset", t.is_alive(), "the slow call ended with the change")
+        st, out, _, _ = run_cmd(
+            cap_sock_path,
+            name,
+            'curl -sS -o /dev/null -D - --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/echo/hello',
+        )
+        head = out.lower()
+        check("echo, taken away, is refused not_granted while slow streams on", st == 200 and " 403" in head.split("\n")[0] and "capability-refusal: not_granted" in head, f"head={head!r}")
+
+        check("slow still streams just before the revoke", t.is_alive(), "the slow call ended before the revoke")
         t_rev = time.monotonic()
         st, rev = call(control_sock_path, "POST", f"/control/v1/sandboxes/{name}/revoke")
         rev_ms = int((time.monotonic() - t_rev) * 1000)
@@ -1705,9 +1725,10 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
             not t.is_alive()
             and slow_result.get("st") == 200
             and slow_exit not in (None, 0)
-            and slow_result.get("elapsed", 99) < 8.0
-            and "tick-0" in slow_result.get("out", ""),
-            f"alive={t.is_alive()} exit={slow_exit} elapsed={slow_result.get('elapsed', -1):.2f}s out_prefix={slow_result.get('out', '')[:40]!r}",
+            and 0.0 <= slow_result.get("ended", 1e18) - t_rev < 3.0
+            and "tick-0" in slow_result.get("out", "")
+            and "tick-6" in slow_result.get("out", ""),
+            f"alive={t.is_alive()} exit={slow_exit} after_revoke={slow_result.get('ended', 1e18) - t_rev:.2f}s out_prefix={slow_result.get('out', '')[:40]!r}",
         )
 
         st, out, _, _ = run_cmd(
@@ -1724,6 +1745,164 @@ def smoke_caps_and_revoke(cap_sock_path, control_sock_path, restart_cmd=None):
         st, _ = call(cap_sock_path, "POST", f"/v1/sandboxes/{name}/stop")
         check("clean stop of capability sandbox", st == 200, f"HTTP {st}")
         name = None
+    finally:
+        if name:
+            safe_delete(cap_sock_path, name)
+
+
+def smoke_time_limit(cap_sock_path, broker_audit, broker_restart=None, hostside_bin=None):
+    """Phase 17 (proposal 0016 stage 4, `R-92`): a grant with a time limit ends by itself, and a
+    limit that passes while no broker runs is applied at the broker's start, before it serves."""
+    print(f"\n=== Phase 17: a grant with a time limit ({cap_sock_path}) ===", flush=True)
+    name = None
+
+    def echo_code(label):
+        st, out, _, _ = run_cmd(
+            cap_sock_path,
+            name,
+            'curl -sS -o /dev/null -D - --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/echo/hello',
+        )
+        head = out.lower()
+        first = head.split("\n")[0] if head else ""
+        return st, first, head
+
+    def time_limit_rows(cap):
+        """The broker's own rows that took `cap` away: (details, at_ms) each."""
+        rows, rc, err = audit_rows(broker_audit, name, "grants")
+        found = [(r.get("details"), r.get("at_ms")) for r in rows if isinstance(r.get("details"), dict) and r["details"].get("by") == "time_limit" and cap in (r["details"].get("from") or []) and cap not in (r["details"].get("to") or [])]
+        return found, rc, err
+
+    def until_s(obj, cap):
+        """When `cap` ends by the object's `until` (UTC, to the millisecond), in seconds, or None."""
+        try:
+            text = str(((obj or {}).get("until") or {}).get(cap, ""))
+            whole, _, frac = text.rstrip("Z").partition(".")
+            return calendar.timegm(time.strptime(whole, "%Y-%m-%dT%H:%M:%S")) + (int(frac) / 10 ** len(frac) if frac else 0.0)
+        except (ValueError, AttributeError):
+            return None
+
+    try:
+        st, sb = call(cap_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-time-limit", "vcpus": 1, "timeout_ms": 180000, "grants": ["echo", "slow"]})
+        if not check("create a sandbox granted echo and slow", st == 201 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+
+        # Refused, each with its own sentence, and nothing changed.
+        for label, body, sentence in [
+            ("for_ms beside a grant_set is refused", {"grant_set": "nothing", "for_ms": {"echo": 4000}}, "for_ms limits names of a grants list, and this request has none"),
+            ("for_ms naming a capability grants does not is refused", {"grants": ["echo", "slow"], "for_ms": {"daycount": 4000}}, "for_ms names a capability that grants does not"),
+            ("for_ms of 0 is refused", {"grants": ["echo", "slow"], "for_ms": {"echo": 0}}, "for_ms must map each name to whole milliseconds above 0"),
+            ("until already passed is refused", {"grants": ["echo", "slow"], "until": {"echo": "2020-01-01T00:00:00.000Z"}}, "until names a time already passed"),
+            ("for_ms and until on one name are refused", {"grants": ["echo", "slow"], "for_ms": {"echo": 4000}, "until": {"echo": "2100-01-01T00:00:00.000Z"}}, "for_ms and until both limit one name"),
+        ]:
+            st, err = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", body)
+            e = err.get("error", {}) if isinstance(err, dict) else {}
+            check(label, st == 400 and e.get("message") == sentence, f"HTTP {st} {err}")
+
+        # Granted for 4 s: the object says until when (about 4 s from now), the call is served.
+        asked = time.time()
+        asked_m = time.monotonic()
+        if hostside_bin:
+            p = subprocess.run([hostside_bin, "--sock", cap_sock_path, "grants", name, "--add", "echo", "--for", "4s"], capture_output=True, text=True, timeout=60)
+            check("hostside grants BOX --add echo --for 4s gives echo a limit and says (until HH:MM)", p.returncode == 0 and "(until " in p.stdout and "echo (host) (until" in p.stdout, f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}")
+            st, after = call(cap_sock_path, "GET", f"/v1/sandboxes/{name}")
+        else:
+            st, after = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["echo", "slow"], "for_ms": {"echo": 4000}})
+        until = after.get("until") if isinstance(after, dict) else None
+        echo_end = until_s(after, "echo")
+        check("the sandbox object shows until for echo alone, to the millisecond, about 4 s on", st == 200 and isinstance(until, dict) and list(until) == ["echo"] and len(str(until.get("echo", ""))) == 24 and echo_end is not None and asked + 2.0 <= echo_end <= asked + 6.0, f"HTTP {st} asked={asked:.1f} {after}")
+        # The list written out again with echo's until as read: the end is kept to the millisecond.
+        shown = until.get("echo") if isinstance(until, dict) else None
+        st, again = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["echo", "slow"], "until": {"echo": shown}})
+        check("echo's until sent back as read keeps its end exactly", st == 200 and isinstance(again, dict) and (again.get("until") or {}).get("echo") == shown, f"HTTP {st} shown={shown!r} {again}")
+        st, first, head = echo_code("before")
+        check("echo is served while its time lasts", st == 200 and " 200" in first, f"first={first!r}")
+        # Half way through its 4 s, it is still served: not taken away early.
+        time.sleep(max(0.0, asked_m + 2.0 - time.monotonic()))
+        st, first, head = echo_code("half way")
+        check("echo is still served half way through its time", st == 200 and " 200" in first, f"first={first!r}")
+        rows, _, _ = audit_rows(broker_audit, name, "grants") if broker_audit else ([], 0, "")
+        if broker_audit:
+            check("the grants row of the change carries until for echo", any(isinstance(r.get("details"), dict) and isinstance(r["details"].get("until"), dict) and "echo" in r["details"]["until"] for r in rows), f"rows={rows[-2:]}")
+
+        gone = None
+        for _ in range(150):
+            st, now = call(cap_sock_path, "GET", f"/v1/sandboxes/{name}")
+            if st == 200 and isinstance(now, dict) and "echo" not in (now.get("grants") or []):
+                gone = time.time()
+                break
+            time.sleep(0.1)
+        # Taken away at its time: no earlier (the half-way call and the row's time) and no later than
+        # 3 s after `until` (the margin is the polling and the guest's round trips). The client's
+        # reading of "gone" may be half a second early by a step of the wall clock; the row's own
+        # time, the broker's, is held to the end exactly.
+        check("when its time passes the broker takes echo away, not before it and within 3 s of it; slow stays, with no until", gone is not None and echo_end is not None and echo_end - 0.5 <= gone <= echo_end + 3.0 and now.get("grants") == ["slow"] and "until" not in now, f"gone={gone} end={echo_end} {now}")
+        st, first, head = echo_code("after")
+        check("echo is then refused not_granted", st == 200 and " 403" in first and "capability-refusal: not_granted" in head, f"head={head!r}")
+        if broker_audit:
+            found, rc, err = time_limit_rows("echo")
+            check("the broker wrote the grants row itself, at echo's time: by time_limit, echo taken, slow kept", rc == 0 and len(found) == 1 and found[0][0].get("to") == ["slow"] and echo_end is not None and echo_end * 1000 <= (found[0][1] or 0) <= (echo_end + 3) * 1000, f"rc={rc} found={found} end={echo_end} err={err!r}")
+            pr = subprocess.run([broker_audit, "--sandbox", name, "--kind", "grants"], capture_output=True, text=True, timeout=30)
+            check("hostsided audit prints the row with (time limit)", pr.returncode == 0 and "(time limit)" in pr.stdout, f"out={pr.stdout[-400:]!r}")
+
+        if broker_restart:
+            # Across a restart: slow for 8 s, the broker stopped well before the time (checked) and
+            # started after it. The time is the broker's wall clock, which this host's can step back
+            # (by seconds, seen on WSL): the stop is judged and the wait made by the same clock,
+            # against the `until` the broker gave.
+            st, after = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["slow"], "for_ms": {"slow": 8000}})
+            slow_end = until_s(after, "slow") if st == 200 and isinstance(after, dict) else None
+            check("slow granted for 8 s, its until about 8 s on", slow_end is not None and list(after.get("until") or {}) == ["slow"] and abs(slow_end - (time.time() + 8.0)) <= 2.0, f"HTTP {st} {after}")
+            ends = slow_end if slow_end is not None else time.time() + 8
+            rc = subprocess.run([broker_restart, "stop"], timeout=30).returncode
+            left = ends - time.time()
+            check("the broker is stopped before slow's time passes", rc == 0 and left > 2.0, f"rc={rc} stopped {left:.2f}s before slow's end, by the host's clock")
+            while time.time() < ends + 2.0:
+                time.sleep(0.2)
+            # `start` returns once the socket takes a connection, having sent no request: this GET is
+            # the first request the new broker serves, and the removal's row must be older than it.
+            rc = subprocess.run([broker_restart, "start"], timeout=60).returncode
+            first_request_ms = time.time() * 1000
+            st, now = call(cap_sock_path, "GET", f"/v1/sandboxes/{name}")
+            check("the restarted broker's first answer already has slow gone (applied at its start, before it served)", rc == 0 and st == 200 and isinstance(now, dict) and (now.get("grants") or []) == [] and "until" not in now and now.get("status") == "running", f"rc={rc} HTTP {st} {now}")
+            if broker_audit:
+                found, rc, err = time_limit_rows("slow")
+                check("the restarted broker wrote slow's time_limit row before its first request came", rc == 0 and len(found) == 1 and (found[0][1] or 1e18) <= first_request_ms, f"rc={rc} found={found} first_request_ms={first_request_ms:.0f} err={err!r}")
+            st, out, _, _ = run_cmd(cap_sock_path, name, 'curl -sS -o /dev/null -w "%{http_code}" --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/slow/live')
+            check("slow is refused in the guest after the restart", st == 200 and out == "403", f"code={out!r}")
+
+        st, _ = call(cap_sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        check("clean stop of the time-limit sandbox", st == 200, f"HTTP {st}")
+        safe_delete(cap_sock_path, name)
+        name = None
+
+        # A call in flight under a grant whose time passes ends then (and setting the limit did not
+        # end it); the other grant is served after. A sandbox of its own: this client cannot grant
+        # a name again once it is gone.
+        st, sb = call(cap_sock_path, "POST", "/v1/sandboxes", {"task": "kvm-time-limit-stream", "vcpus": 1, "timeout_ms": 180000, "grants": ["echo", "slow"]})
+        if not check("create a second sandbox granted echo and slow", st == 201 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        stream = {}
+
+        def run_stream():
+            st_s, out_s, _, last_s = run_cmd(cap_sock_path, name, 'curl -sS --no-buffer --unix-socket "$HOSTSIDE_CAP_SOCK" http://localhost/call/slow/live', timeout_ms=45000)
+            stream.update(ended=time.monotonic(), st=st_s, out=out_s, last=last_s)
+
+        th = threading.Thread(target=run_stream, daemon=True)
+        th.start()
+        time.sleep(1.5)
+        st, after = call(cap_sock_path, "PUT", f"/v1/sandboxes/{name}/grants", {"grants": ["echo", "slow"], "for_ms": {"slow": 3000}})
+        set_m = time.monotonic()
+        check("slow given 3 s while a call under it streams", st == 200 and isinstance(after, dict) and list(after.get("until") or {}) == ["slow"], f"HTTP {st} {after}")
+        th.join(timeout=12.0)
+        exit_code = stream.get("last", {}).get("exit_code") if isinstance(stream.get("last"), dict) else None
+        ran = stream.get("ended", 1e18) - set_m
+        check("the call under slow streams on after its limit is set and ends when the time passes (non-zero curl exit, 2 to 8 s after: the broker goes by the wall clock, which this host can step back)", not th.is_alive() and stream.get("st") == 200 and exit_code not in (None, 0) and 2.0 <= ran <= 8.0 and "tick-6" in stream.get("out", ""), f"alive={th.is_alive()} exit={exit_code} ended {ran:.2f}s after out_prefix={stream.get('out', '')[:40]!r}")
+        st, first, head = echo_code("after slow's time")
+        check("echo, with no limit, is still served after slow's time passed", st == 200 and " 200" in first, f"first={first!r}")
+        st, _ = call(cap_sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        check("clean stop of the second time-limit sandbox", st == 200, f"HTTP {st}")
     finally:
         if name:
             safe_delete(cap_sock_path, name)
@@ -7190,6 +7369,7 @@ def main():
     ap.add_argument("--control-sock", help="Broker control.sock path (required with --cap-client-sock)")
     ap.add_argument("--bundle-client-sock", help="Client broker Unix socket with bundle + daemon_entrypoint")
     ap.add_argument("--hostside-gateway-restart", help="A command that restarts the capability gateway, to prove a restart under a running guest")
+    ap.add_argument("--broker-restart", help="Phase 17: a command taking `stop` or `start` that stops or starts the broker, to prove a time limit that passes while no broker runs")
     ap.add_argument("--daemon-client-sock", help="Client broker Unix socket whose daemon prints and ends with status 3 (Phase 3b, HS-58)")
     ap.add_argument("--mock-url", help="scripts/mock_github.py's address: runs Phases 4 and 5 (with --cap-client-sock, whose client holds git.fetch, git.push, github.pr and proposal 0006's six capabilities)")
     ap.add_argument("--mock-root", help="The mock's bare repositories (<root>/<owner>/<repo>.git)")
@@ -7250,6 +7430,7 @@ def main():
             print("ERROR: --control-sock is required when --cap-client-sock is set", file=sys.stderr)
             sys.exit(2)
         smoke_caps_and_revoke(args.cap_client_sock, args.control_sock, args.hostside_gateway_restart)
+        smoke_time_limit(args.cap_client_sock, args.broker_audit, args.broker_restart, args.hostside_bin)
     if args.bundle_client_sock:
         smoke_bundle_and_boot_daemon(args.bundle_client_sock)
     if args.daemon_client_sock:

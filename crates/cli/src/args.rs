@@ -163,6 +163,18 @@ pub struct GrantArgs {
                      choice with --grant and --grant-set."
     )]
     no_grants: bool,
+
+    #[arg(
+        long = "for",
+        value_name = "DURATION",
+        value_parser = duration_ms,
+        help = "a time limit for the names of --add or --grant",
+        long_help = "The grant's limit: each name of --add or --grant given it is granted for this \
+                     long from now, and then the broker takes it away itself. A duration as for \
+                     --timeout (30s, 5m, 2h), above 0. Not with --grant-set or --no-grants, nor \
+                     with a command that has no --add or --grant (it is a usage error)."
+    )]
+    for_ms: Option<u64>,
 }
 
 impl GrantArgs {
@@ -632,6 +644,14 @@ pub enum Commands {
         allow_open_key_file: bool,
         #[arg(long, value_name = "NAME", help = "grant the sandbox this capability too; repeat for more")]
         grant: Vec<String>,
+        #[arg(
+            long = "for",
+            value_name = "DURATION",
+            value_parser = duration_ms,
+            help = "a time limit for the names of --grant",
+            long_help = "The limit of each --grant name: granted for this long from now, then taken away by the broker. A duration as for --timeout, above 0. Needs a --grant."
+        )]
+        for_ms: Option<u64>,
         #[arg(long, value_name = "NAME", help = "send this capability of yours without granting it; repeat for more")]
         hold: Vec<String>,
     },
@@ -1854,6 +1874,8 @@ pub struct New {
     pub timeout_ms: Option<u64>,
     pub wait_ms: Option<u64>,
     pub grants: Option<GrantSel>,
+    /// `--for`: the limit of each `--grant` name.
+    pub for_ms: Option<u64>,
     pub env: Vec<(String, String)>,
     pub source: Option<Source>,
 }
@@ -1927,17 +1949,18 @@ pub enum Cmd {
     NoticesAck { ids: Vec<u64> },
     Cp { from: Loc, to: Loc },
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
-    Grants { name: String, sel: GrantSel },
+    /// `for_ms` is `--for`: the limit of each name of `sel` (`grants BOX --grant NAME`) alone.
+    Grants { name: String, sel: GrantSel, for_ms: Option<u64> },
     /// `grants BOX --add NAME --remove NAME`: the sandbox's granted names with these added and
-    /// taken out (proposal 0016, `R-110`).
-    GrantsEdit { name: String, add: Vec<String>, remove: Vec<String> },
+    /// taken out (proposal 0016, `R-110`). `for_ms` is `--for`: the limit of each `add` name.
+    GrantsEdit { name: String, add: Vec<String>, remove: Vec<String>, for_ms: Option<u64> },
     Renew { name: String, allow_open_key_file: bool },
     /// `capabilities`: the caller's own file's table.
     Capabilities,
     CapabilitiesImport { file: std::path::PathBuf, trust: Option<String> },
     CapabilitiesReview { file: std::path::PathBuf },
     Extend { name: String, ms: Option<u64> },
-    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, own: OwnArgs },
+    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, for_ms: Option<u64>, own: OwnArgs },
     Protect { name: String },
     Unprotect { name: String },
     Stop { name: String },
@@ -1947,7 +1970,7 @@ pub enum Cmd {
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
     EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool, trust: Option<String>, allow_open_key_file: bool },
-    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, grant: Vec<String>, hold: Vec<String> },
+    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, grant: Vec<String>, for_ms: Option<u64>, hold: Vec<String> },
     GitPush(GitPush),
     GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
@@ -2317,7 +2340,7 @@ impl Commands {
             Commands::Show { name } => Cmd::Show { name },
             Commands::Status => Cmd::Status,
             Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
-            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, hold } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, grant, hold },
+            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, grant, for_ms, hold },
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
@@ -2343,17 +2366,22 @@ impl Commands {
                 Cmd::Cp { from, to }
             }
             Commands::Profile { name, profiles, allow } => Cmd::Profile { name, profiles, allow },
-            Commands::Grants { name, add, remove, .. } if !add.is_empty() || !remove.is_empty() => Cmd::GrantsEdit { name, add, remove },
-            Commands::Grants { name, grants, .. } => Cmd::Grants {
-                name,
-                sel: grants.select().expect("clap required one of the five"),
-            },
+            Commands::Grants { name, add, remove, grants, .. } if !add.is_empty() || !remove.is_empty() => {
+                Cmd::GrantsEdit { name, add, remove, for_ms: grants.for_ms }
+            }
+            Commands::Grants { name, grants, .. } => {
+                let for_ms = grants.for_ms;
+                Cmd::Grants { name, sel: grants.select().expect("clap required one of the five"), for_ms }
+            }
             Commands::Renew { name, allow_open_key_file } => Cmd::Renew { name, allow_open_key_file },
             Commands::Capabilities { cmd: None } => Cmd::Capabilities,
             Commands::Capabilities { cmd: Some(CapabilitiesCommands::Import { file, trust }) } => Cmd::CapabilitiesImport { file, trust },
             Commands::Capabilities { cmd: Some(CapabilitiesCommands::Review { file }) } => Cmd::CapabilitiesReview { file },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
-            Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select(), own },
+            Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => {
+                let for_ms = grants.for_ms;
+                Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select(), for_ms, own }
+            }
             Commands::Protect { name } => Cmd::Protect { name },
             Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
@@ -2411,6 +2439,7 @@ impl NewOpts {
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
         let NewOpts { own, task, profiles, allow, keep, no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
             self;
+        let for_ms = grants.for_ms;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
         let mut given: Vec<(usize, &str)> = ["git", "from", "environment"].into_iter().filter_map(|id| last(id).map(|i| (i, id))).collect();
@@ -2425,7 +2454,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), env, source })
+        Ok(New { own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), for_ms, env, source })
     }
 }
 
@@ -2963,6 +2992,7 @@ mod tests {
                 timeout_ms: Some(1_800_000),
                 wait_ms: None,
                 grants: Some(GrantSel::Set("work".into())),
+                for_ms: None,
                 env: vec![("CI".into(), "1".into())],
                 source: Some(Source::Git { url: "https://example.com/r".into(), revision: Some("main".into()), depth: Some(1) }),
             })
@@ -3084,13 +3114,13 @@ mod tests {
 
     #[test]
     fn up_parses_and_refuses_json() {
-        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
-        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
-        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
-        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
-        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
+        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
         assert!(err("up --keep --no-keep").contains("cannot be used with"), "{}", err("up --keep --no-keep"));
-        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], hold: vec![] });
+        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
         // The task's rule is `new`'s, and so is the wait's.
         assert!(err("up --task Review").contains("a label is 1 to 64 of a-z, 0-9 and -"), "{}", err("up --task Review"));
         assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));
@@ -3111,7 +3141,7 @@ mod tests {
         // A start takes --grant and --hold, and no file (proposal 0016, `R-95`, `R-101`).
         assert_eq!(
             cmd("up --grant a.read --grant b.write --hold c --trust sha256:d --allow-open-key-file"),
-            Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: Some("sha256:d".into()), allow_open_key_file: true, grant: vec!["a.read".into(), "b.write".into()], hold: vec!["c".into()] }
+            Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: Some("sha256:d".into()), allow_open_key_file: true, grant: vec!["a.read".into(), "b.write".into()], for_ms: None, hold: vec!["c".into()] }
         );
         for line in ["new --own caps.toml", "resume sw-a-1 --own caps.toml", "renew sw-a-1 --own caps.toml", "up --own caps.toml"] {
             assert!(err(line).contains("unexpected argument '--own'"), "{line}: {}", err(line));
@@ -3338,12 +3368,37 @@ mod tests {
         assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
         assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
         assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));
-        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), timeout_ms: None, wait_ms: None, grants: None, own: OwnArgs::default() });
-        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])), own: OwnArgs::default() });
-        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: Some(90_000), grants: None, own: OwnArgs::default() });
-        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(7_200_000), wait_ms: None, grants: None, own: OwnArgs::default() });
-        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(1_800_000), wait_ms: None, grants: None, own: OwnArgs::default() });
-        assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None });
+        assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), timeout_ms: None, wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])), for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: Some(90_000), grants: None, for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(7_200_000), wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(1_800_000), wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None, for_ms: None });
+        // `--for` (proposal 0016, `R-101`): taken beside a name on `grants`, `up`, `new` and `resume`;
+        // whether a command has a name to limit is checked by the client's run, not here.
+        assert_eq!(
+            cmd("grants sw-a-1 --add a.read --for 5m"),
+            Cmd::GrantsEdit { name: "sw-a-1".into(), add: vec!["a.read".into()], remove: vec![], for_ms: Some(300_000) }
+        );
+        assert_eq!(
+            cmd("grants sw-a-1 --grant a.read --for 30s"),
+            Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::Grants(vec!["a.read".into()]), for_ms: Some(30_000) }
+        );
+        match cmd("up --grant a.read --for 2h") {
+            Cmd::Up { grant, for_ms, .. } => assert_eq!((grant, for_ms), (vec!["a.read".into()], Some(7_200_000))),
+            c => panic!("{c:?}"),
+        }
+        match cmd("new --grant a --for 1h") {
+            Cmd::New(n) => assert_eq!((n.grants, n.for_ms), (Some(GrantSel::Grants(vec!["a".into()])), Some(3_600_000))),
+            c => panic!("{c:?}"),
+        }
+        match cmd("resume sw-a-1 --grant a --for 1m") {
+            Cmd::Resume { grants, for_ms, .. } => assert_eq!((grants, for_ms), (Some(GrantSel::Grants(vec!["a".into()])), Some(60_000))),
+            c => panic!("{c:?}"),
+        }
+        // A limit is a duration: 0 and a word are the parser's usage errors.
+        assert!(err("grants sw-a-1 --add a.read --for 0s").contains("more than zero"), "{}", err("grants sw-a-1 --add a.read --for 0s"));
+        assert!(err("up --grant a --for soon").contains("--for"), "{}", err("up --grant a --for soon"));
         assert!(err("grants sw-a-1").contains("--grant"), "{}", err("grants sw-a-1"));
         assert!(err("grants sw-a-1").contains("Usage: hostside grants"), "{}", err("grants sw-a-1"));
         assert_eq!(cmd("protect sw-a-1"), Cmd::Protect { name: "sw-a-1".into() });

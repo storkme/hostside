@@ -415,6 +415,7 @@ fn unreachable_upstream(e: ConnectError) -> Refusal {
 
 async fn connect(target: &outbound::Target, net: &Net, cancel: &mut watch::Receiver<bool>) -> Result<outbound::BoxIo, Refusal> {
     tokio::select! {
+        biased;
         _ = cancelled(cancel) => Err(backend::REVOKED),
         r = outbound::connect(target, &net.own) => r.map_err(|e| {
             // The word alone: which upstream, which name and which address are not for a log.
@@ -434,6 +435,7 @@ async fn connect(target: &outbound::Target, net: &Net, cancel: &mut watch::Recei
 /// the ask reaches the caller).
 async fn app_token(net: &Net, up: &AppUp, installation: u64, repo: &str, permissions: &BTreeMap<String, String>, cancel: &mut watch::Receiver<bool>) -> Result<(Token, Born), Refusal> {
     tokio::select! {
+        biased;
         _ = cancelled(cancel) => Err(backend::REVOKED),
         t = net.minter.token_born(&up.app, &net.own, installation, repo, permissions) => t.map_err(|e| {
             tracing::warn!(reason = e.word(), "a token could not be minted");
@@ -493,6 +495,7 @@ fn made_again(net: &Net, what: &'static str, status: StatusCode, repeats: &mut u
 /// The wait before a call is made again. It ends with the grant.
 async fn pause(wait: Duration, cancel: &mut watch::Receiver<bool>) -> Result<(), Refusal> {
     tokio::select! {
+        biased;
         _ = cancelled(cancel) => Err(backend::REVOKED),
         _ = tokio::time::sleep(wait) => Ok(()),
     }
@@ -512,6 +515,7 @@ async fn whole_answer(fwd: Forwarded, max: usize, within: Duration, cancel: &mut
     let mut got = bytes::BytesMut::new();
     loop {
         let frame = tokio::select! {
+            biased;
             _ = cancelled(cancel) => return Err(backend::REVOKED),
             f = tokio::time::timeout_at(end, body.frame()) => f.map_err(|_| backend::UPSTREAM_TIMEOUT)?,
         };

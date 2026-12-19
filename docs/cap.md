@@ -521,7 +521,14 @@ runner's client is [runner.md](runner.md), *The capability front*.
   names keeps its grants, its counters and its calls as they are, and the
   runner's unchanged `set` after the claim keeps them too. The slot's own
   capabilities are kept, replaced and ended by the same rule, by the
-  `own` part of the `set` (*below*).
+  `own` part of the `set` (*below*). The gateway is the one that ends a
+  call for a grants change: the runner does not reset the guest's front for
+  one (proposal 0016 stage 4), so a call under another capability, on
+  another tunnel or on the same one, goes on. The front is reset, every
+  tunnel ending whatever it carried, for a revoke of the sandbox and at the
+  session's end, and for nothing else. A grant's time limit (SPEC.md, *A
+  grant with a time limit*) is the broker's alone: when it passes, the
+  runner and the gateway see an ordinary grants change without that grant.
 - **A new session is a new holder.** A `set` whose principal differs from
   the slot's record starts its counters again, ends the old one's calls,
   and drops its own capabilities: they were that session's.
@@ -1810,10 +1817,28 @@ through the real front and gateway:
   head; the per-minute ceiling `rate_limit` 429; a sandbox without the grant
   `not_granted` 403. A row in the gateway's audit for each, the metrics'
   counters, and the broker's session counters.
-- **A revoke** while a 60-second stream is in flight cuts it within a tenth
-  of a second, the guest's `curl` ending with its error 18 after four
-  events, the stand-in's side ended early too, and the next call
-  `not_granted`.
+- **One grant taken away** (`PUT …/grants` without `echo`) while a call
+  under `slow` streams: the stream goes on for 2.5 s after it, and `echo` is
+  `not_granted` (the status and the refusal word) meanwhile (proposal 0016 stage 4: the front is not reset for a grants
+  change).
+- **A revoke** while a stream is in flight cuts it: the guest's `curl` ends
+  with an error within 3 s of the revoke (the proof's bound, its round trips
+  through the guest included), and the next call is `not_granted`.
+- **A grant with a time limit** (Phase 17, proposal 0016 stage 4): `for_ms`
+  and `until` refused five ways (beside a `grant_set`, a name
+  the list does not have, 0, an `until` already passed, both on one name); `hostside grants BOX --add echo --for
+  4s` prints `(until HH:MM)` and the object shows `until`, about 4 s on, to
+  the millisecond; that `until` sent back as read keeps the end exactly;
+  `echo` is served, still served half way, then taken away by the broker
+  within 3 s of the time (`slow` kept), refused `not_granted` in the guest,
+  and the broker's `grants` row, written in that span, says `by:
+  time_limit`, which `hostsided audit` prints as `(time limit)`. Then `slow`
+  for 8 s with the broker stopped before the time and started after it (by
+  the host's clock, which the broker's limits go by): the restarted broker's
+  first answer already has it gone, and its row is older than that request.
+  Last, on a sandbox of its own, `slow` given 3 s while a call under it
+  streams: the call goes on past the change and ends when the time passes,
+  and `echo` is served after.
 - **The real CLI, optionally** (`HOSTSIDE_CLAUDE_BIN=<the CLI's file>
   scripts/kvm_proof.sh`, Phase 7, 7 more checks; off by default, as it
   needs the operator's own copy of the CLI): Anthropic's CLI (Claude Code

@@ -172,9 +172,9 @@ async fn a_grants_change_keeps_adds_replaces_and_removes_a_limit_by_null() {
     let r = put(&h, "foreman", &n, json!({"grants": ["git.push"], "limits": {"git.push": {"per_minute": 11}}})).await;
     assert_eq!((r.status, r.code().as_str()), (409, "broker_grant_refused"), "{}", say(&r));
     assert_eq!(lim(&h, &n, "git.push"), json!({"per_minute": 10, "concurrent": 3}), "nothing changed");
-    // The refusal's own text for an unknown body key lists limits.
+    // The refusal's own text for an unknown body key lists limits (and for_ms, proposal 0016 stage 4).
     let r = put(&h, "foreman", &n, json!({"grants": ["git.push"], "nope": 1})).await;
-    assert!(msg(&r).contains("\"narrow\" and \"limits\""), "{}", msg(&r));
+    assert!(msg(&r).contains("\"narrow\", \"limits\", \"for_ms\" and \"until\""), "{}", msg(&r));
 }
 
 #[tokio::test]

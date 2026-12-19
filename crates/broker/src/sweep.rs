@@ -383,15 +383,9 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             }
             // A running session lost so ended without counts: an earlier session's are not
             // kept for it (SPEC.md, *The network counts*); a stopped one's last are its own.
-            let held = app.db().env_held(row.id);
-            exec(
-                app,
-                "UPDATE sandboxes SET status = 'gone', env = NULL, network = CASE status WHEN 'running' THEN NULL ELSE network END WHERE id = ?1",
-                params![row.id],
-            );
-            // A revoked sandbox keeps nothing of its client's once its guest is gone (`R-111`).
-            let _ = app.db().forget_own_if_revoked(row.id);
-            let _ = app.db().wipe_wal_if(held);
+            if app.db().mark_gone(row.id).is_err() {
+                continue;
+            }
             if now.status == "running" {
                 app.count_end(end::GONE, None, Some(&now.name), None);
             }

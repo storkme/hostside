@@ -303,7 +303,7 @@ impl Runner {
     }
 
     /// A `set` for `slot` under `uid`: `sandbox`'s session, the grants, and the own part
-    /// (`None` absent, `Some(json!(null))` to remove, `Some(part)` to set). Every capability of
+    /// (`None` or `Some(json!(null))` for no part, `Some(part)` to set). Every capability of
     /// a part it sends is granted too (`{}`, proposal 0016, `R-90`), beside `grants`; a test of
     /// a capability held and not granted uses [`Runner::set_exact`].
     async fn set(&mut self, slot: u16, uid: u32, sandbox: &str, trusted: bool, grants: Value, own: Option<Value>) -> Value {
@@ -318,19 +318,31 @@ impl Runner {
 
     /// A `set` with exactly the grants given.
     async fn set_exact(&mut self, slot: u16, uid: u32, sandbox: &str, trusted: bool, grants: Value, own: Option<Value>) -> Value {
-        let mut msg = json!({
+        let mut grants = grants;
+        let names: Vec<String> = own.as_ref().and_then(|o| o.get("capabilities")).and_then(Value::as_object)
+            .map(|caps| caps.keys().filter(|name| grants.get(*name).is_some_and(|v| v == &json!({}))).cloned().collect()).unwrap_or_default();
+        for name in &names { grants.as_object_mut().unwrap().remove(name); }
+        let msg = json!({
             "op": "set", "slot": slot, "uid": uid, "generation": GENERATION,
             "principal": {"client": "agent-a", "sandbox": sandbox, "session": "s-1", "trusted": trusted},
-            "grants": grants,
+            "grants": grants, "own_grants": names, "own": own.unwrap_or(Value::Null),
         });
-        if let Some(own) = own {
-            msg["own"] = own;
-        }
         self.say(msg).await
     }
 
     async fn clear(&mut self, slot: u16) -> Value {
         self.say(json!({"op": "clear", "slot": slot})).await
+    }
+
+    /// A `set` of slot A with exactly the three fields given, and nothing worked out from them:
+    /// `grants` (the menu's), `own_grants` (the part's names granted) and `own`.
+    async fn set_fields(&mut self, grants: Value, own_grants: Value, own: Value) -> Value {
+        self.say(json!({
+            "op": "set", "slot": SLOT_A, "uid": UID_A, "generation": GENERATION,
+            "principal": {"client": "agent-a", "sandbox": "sw-a-1", "session": "s-1", "trusted": true},
+            "grants": grants, "own_grants": own_grants, "own": own,
+        }))
+        .await
     }
 }
 
@@ -555,11 +567,11 @@ async fn a_clients_capability_named_as_the_menus_is_the_clients_in_its_sandbox_a
 
     // In one slot a name is one capability: where the part has it, a grant of that name is the
     // client's and takes the value `{}` alone (`R-90`); a menu grant's value for it is refused
-    // whole, with the part or without it, and the slot keeps what it held.
+    // whole, and the slot keeps what it held.
     let menu_value = json!({"search.query": {"scope": {}}});
     let both = runner.set(SLOT_A, UID_A, "sw-a-1", true, menu_value.clone(), Some(part(&base, "/static/a", KEY_A))).await;
     assert_eq!(both["error"], "grant search.query: bad_grant", "{both}");
-    let kept = runner.set(SLOT_A, UID_A, "sw-a-1", true, menu_value.clone(), None).await;
+    let kept = runner.set(SLOT_A, UID_A, "sw-a-1", true, menu_value.clone(), Some(part(&base, "/static/a", KEY_A))).await;
     assert_eq!(kept["error"], "grant search.query: bad_grant", "{kept}");
     assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.status, 200, "A still holds its own");
     // A part given to B beside its grant of that name: the same.
@@ -576,6 +588,77 @@ async fn a_clients_capability_named_as_the_menus_is_the_clients_in_its_sandbox_a
     assert!(metrics.contains("capability=\"search.query\",outcome=\"granted\"} 1"), "B's alone: {metrics}");
     assert_eq!(runner.clear(SLOT_A).await["caps"]["search.query"]["supplier"], "client");
     assert_eq!(runner.clear(SLOT_B).await["caps"]["search.query"]["supplier"], "host");
+}
+
+/// HS-206, the invariant at the gateway: a slot's call to a name is served from its own part if
+/// and only if its `set` named it in `own_grants` and the part on that line has it, and from the
+/// menu if and only if the name is a key of its `grants`; never both, and never by inference
+/// from whether a part is held. The menu and the part both have `search.query` here, the case
+/// in which a wrong guess would put the client's name on the host's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_served_by_the_supplier_its_field_names_and_never_by_inference() {
+    let rig = Rig::with_menu(true, None, &["search.query"]).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let held = part(&base, "/static/a", KEY_A);
+    let host_route = "/call/search.query/static/host/1";
+    let last_key = |rig: &Rig| rig.hub.calls().last().and_then(|c| c.header("authorization").map(str::to_string));
+    let supplier = |page: Value| page["capabilities"]["search.query"]["supplier"].clone();
+
+    // In `own_grants`, and the part has it: the part's, with the part's key, listed as the client's.
+    assert_eq!(runner.set_fields(json!({}), json!(["search.query"]), held.clone()).await, json!({"ok": true}));
+    let r = rig.get(&rig.front_a, &own_call("/static/a", 1)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(last_key(&rig), Some(format!("Bearer {KEY_A}")));
+    assert_eq!(supplier(rig.get(&rig.front_a, "/_grants").await.json()), json!("client"));
+    let sent = rig.hub.calls().len();
+    assert_ne!(rig.get(&rig.front_a, host_route).await.status, 200, "the menu's route is not the part's");
+    assert_eq!(rig.hub.calls().len(), sent, "nothing went out on the host's key");
+
+    // Each of these is refused whole, and the slot keeps the part's grant as it was.
+    for (grants, own_grants, own, error) in [
+        // In `own_grants`, and the line holds no part: refused, whatever the menu has.
+        (json!({}), json!(["search.query"]), Value::Null, "own: capability search.query: not_allowed"),
+        // In `own_grants`, and the part on the line has no capability of that name.
+        (json!({}), json!(["search.query"]), json!({"upstreams": held["upstreams"], "keys": held["keys"]}), "own: capability search.query: not_allowed"),
+        // A key of `grants` the part on the line also has: never the client's by that road.
+        (json!({"search.query": {}}), json!([]), held.clone(), "grant search.query: bad_grant"),
+        // In both fields.
+        (json!({"search.query": {}}), json!(["search.query"]), held.clone(), "grant search.query: bad_grant"),
+    ] {
+        let answer = runner.set_fields(grants.clone(), own_grants.clone(), own).await;
+        assert_eq!(answer["error"], error, "{grants} {own_grants}: {answer}");
+        let r = rig.get(&rig.front_a, &own_call("/static/a", 2)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(last_key(&rig), Some(format!("Bearer {KEY_A}")), "still the part's");
+    }
+    // A line without `own_grants` is refused, and changes nothing either.
+    let missing = json!({"op": "set", "slot": SLOT_A, "uid": UID_A, "generation": GENERATION,
+        "principal": {"client": "agent-a", "sandbox": "sw-a-1", "session": "s-1", "trusted": true},
+        "grants": {"search.query": {}}, "own": null});
+    assert_eq!(runner.say(missing).await["error"], hostside_gateway::table::OWN_GRANTS_MISSING, "a line without the field is not taken");
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 3)).await.status, 200);
+
+    // Held and not granted: not served by the part, and not by the menu in its place.
+    assert_eq!(runner.set_fields(json!({}), json!([]), held.clone()).await, json!({"ok": true}));
+    let sent = rig.hub.calls().len();
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 4)).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.get(&rig.front_a, host_route).await.refusal(), (403, "not_granted"));
+    assert_eq!(rig.hub.calls().len(), sent, "nothing was sent");
+
+    // No part, and a key of `grants`: the menu's, on the host's key, listed as the host's.
+    assert_eq!(runner.set_fields(json!({"search.query": {}}), json!([]), Value::Null).await, json!({"ok": true}));
+    let r = rig.get(&rig.front_a, host_route).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(last_key(&rig), Some(format!("Bearer {HOST_KEY}")));
+    assert_eq!(supplier(rig.get(&rig.front_a, "/_grants").await.json()), json!("host"));
+
+    // Every served call's row carries the supplier its grant named.
+    // Seven served (six of the part's, then the menu's) and three refused.
+    let rows = rig.audit(10).await;
+    let served: Vec<_> = rows.iter().filter(|r| r.capability == "search.query" && r.outcome == "granted").map(|r| r.supplier).collect();
+    let (client, host) = (served.iter().filter(|s| **s == Some(own::Supplier::Client)).count(), served.iter().filter(|s| **s == Some(own::Supplier::Host)).count());
+    assert_eq!((client, host, served.len()), (6, 1, 7), "{rows:?}");
 }
 
 /// A name that changes supplier in one sandbox (the menu's, then the client's) is another
@@ -611,7 +694,7 @@ async fn a_held_capability_is_called_and_listed_only_once_granted() {
     let base = format!("http://{}", rig.hub.authority());
     let mut two = part(&base, "/static/a", KEY_A);
     two["capabilities"]["search.items"] = json!({ "kind": "http_route", "upstream": "engine", "methods": ["GET"], "path_template": "/static/held/{id}" });
-    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), Some(two)).await, json!({"ok": true}));
+    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), Some(two.clone())).await, json!({"ok": true}));
     assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 1)).await.status, 200);
     let sent = rig.hub.calls().len();
     assert_eq!(rig.get(&rig.front_a, "/call/search.items/static/held/1").await.refusal(), (403, "not_granted"));
@@ -621,7 +704,7 @@ async fn a_held_capability_is_called_and_listed_only_once_granted() {
     assert_eq!(caps.keys().collect::<Vec<_>>(), vec!["search.query"], "{page}");
     assert!(!page.to_string().contains("/static/held"), "nothing of the held one's definition: {page}");
     // Granted by a change of grants alone, the part kept: callable and listed.
-    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.items": {}}), None).await, json!({"ok": true}));
+    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.items": {}}), Some(two)).await, json!({"ok": true}));
     assert_eq!(rig.get(&rig.front_a, "/call/search.items/static/held/2").await.status, 200);
     assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 2)).await.refusal(), (403, "not_granted"), "ungranted");
     let page = rig.get(&rig.front_a, "/_grants").await.json();
@@ -1068,7 +1151,27 @@ async fn a_call_still_running_under_an_old_set_after_a_swap_is_ended_by_a_change
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them() {
+async fn missing_part_is_refused_and_a_cleared_slot_uses_the_part_sent() {
+    let rig = Rig::with_menu(true, None, &["search.query"]).await;
+    let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
+    let base = format!("http://{}", rig.hub.authority());
+    let held = part(&base, "/static/a", KEY_A);
+    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), Some(held.clone())).await, json!({"ok": true}));
+    let missing = json!({"op":"set", "slot":SLOT_A, "uid":UID_A, "generation":GENERATION, "principal":{"client":"agent-a", "sandbox":"sw-a-1", "session":"s-1", "trusted":true}, "grants":{"search.query":{}}, "own_grants":[]});
+    assert_eq!(runner.say(missing).await["error"], "a set names the slot's own part, or null");
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 7)).await.status, 200);
+    assert_eq!(rig.get(&rig.front_a, "/_grants").await.json()["capabilities"]["search.query"]["supplier"], "client");
+    runner.clear(SLOT_A).await;
+    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), Some(held)).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, "/_grants").await.json()["capabilities"]["search.query"]["supplier"], "client");
+    assert_eq!(rig.get(&rig.front_a, &own_call("/static/a", 8)).await.status, 200);
+    assert_eq!(runner.set_exact(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), None).await, json!({"ok": true}));
+    assert_eq!(rig.get(&rig.front_a, "/_grants").await.json()["capabilities"]["search.query"]["supplier"], "host");
+    assert_eq!(rig.get(&rig.front_a, "/call/search.query/static/host/9").await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_with_the_same_part_keeps_the_set_and_its_calls_and_null_ends_them() {
     let rig = Rig::new(true, None).await;
     let mut runner = Runner::claim(&rig, INSTANCE, json!([])).await;
     let base = format!("http://{}", rig.hub.authority());
@@ -1076,18 +1179,19 @@ async fn a_set_without_the_part_keeps_the_set_and_its_calls_and_null_ends_them()
     assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"hub.search": {}}), Some(held.clone())).await, json!({"ok": true}));
     let set = rig.own_of(UID_A).unwrap();
 
-    // A call waiting on the API, and a `set` that changes the grants and says nothing of the part: the
+    // A call waiting on the API, and a `set` that changes the grants and sends the same part: the
     // same set is kept, and the call goes on.
     rig.hub.knob(|k| k.stall = Some(Duration::from_secs(3)));
     let mut waiting = UnixStream::connect(&rig.front_a).await.unwrap();
     waiting.write_all(&request("GET", &own_call("/static/a", 0), &[], b"")).await.unwrap();
     until("the call is with the API", || rig.hub.calls().len() == 1).await;
     // (The own capability stays granted, `{}`: proposal 0016, `R-90`.)
-    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), None).await, json!({"ok": true}));
+    assert_eq!(runner.set(SLOT_A, UID_A, "sw-a-1", true, json!({"search.query": {}}), Some(held.clone())).await, json!({"ok": true}));
     let mut raw = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), waiting.read_to_end(&mut raw)).await.expect("the kept call did not end");
     assert_eq!(parse(&raw).status, 200);
     assert!(Arc::ptr_eq(&set, &rig.own_of(UID_A).unwrap()));
+    assert_eq!(runner.say(json!({"op":"counts", "slot":SLOT_A})).await["caps"]["search.query"]["granted"], 1);
     assert!(rig.get(&rig.front_a, "/_grants").await.json()["capabilities"].get("hub.search").is_none(), "the grants changed");
 
     // The same part sent again: kept as it is, and a call in flight under it goes on.

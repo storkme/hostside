@@ -124,7 +124,7 @@ impl Refused {
     /// A definition's, naming it where its name passes the menu's rule, and
     /// naming nothing where it does not: a sender's string is never echoed
     /// as it came, and the literal `(name)` stands in its place.
-    fn of(kind: &str, name: &str, plain: bool, word: &str) -> Refused {
+    pub(crate) fn of(kind: &str, name: &str, plain: bool, word: &str) -> Refused {
         debug_assert!(WORDS.contains(&word));
         if plain {
             Refused(format!("own: {kind} {name}: {word}"))
@@ -350,7 +350,9 @@ impl OwnSet {
         self.caps.keys().map(String::as_str)
     }
 
-    /// Each capability with its definition and its grant: what `GET /_grants` shows of it.
+    /// Each capability with its definition and its grant (the tests' view of a set: `GET
+    /// /_grants` shows a capability by its grant, `serve.rs`).
+    #[cfg(test)]
     pub(crate) fn caps(&self) -> impl Iterator<Item = (&str, &(OwnCapability, Arc<Held>))> {
         self.caps.iter().map(|(n, c)| (n.as_str(), c))
     }
@@ -372,6 +374,14 @@ pub struct Kept {
 
 impl Kept {
     pub fn new(raw: Value, set: Arc<OwnSet>) -> Kept {
+        let mut raw = raw;
+        if let Some(obj) = raw.as_object_mut() {
+            for key in ["upstreams", "capabilities", "keys"] {
+                if obj.get(key).is_some_and(|value| value.is_null() || value.as_object().is_some_and(|map| map.is_empty())) {
+                    obj.remove(key);
+                }
+            }
+        }
         Kept { raw, set }
     }
 
@@ -670,7 +680,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
     }
     if matches!(cap, Capability::Backend { .. }) {
         let grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
-        return Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))));
+        return Ok((OwnCapability::new(cap), Held::own(grant)));
     }
     if let Capability::GitFetch { upstream, repos, .. } | Capability::GitPush { upstream, repos, .. } = &cap {
         let Some(app) = ups.get(upstream).and_then(|up| up.app.as_ref()) else { return Err(no(KIND)) };
@@ -683,7 +693,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
         let mut grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
         grant.scope = serde_json::json!({"repos": patterns});
         grant.rules = scope::Rules::Git { repos, push: cap.push_policy() };
-        return Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))));
+        return Ok((OwnCapability::new(cap), Held::own(grant)));
     }
     let (allow_headers, upstream, names) = match &cap {
         Capability::HttpRoute { allow_headers, path_template, upstream, .. } => (allow_headers, upstream, crate::route::Template::parse(path_template).map(|t| t.placeholders()).unwrap_or_default()),
@@ -700,7 +710,7 @@ fn judge_capability(name: &str, def: &Value, ups: &BTreeMap<String, JudgedUpstre
     // Its grant: the ceiling's, with no scope to hold and no unit of a day.
     let mut grant = cap.ceiling_own().judge_day(&Value::Object(Default::default()), None).map_err(|_| no(BAD_DEFINITION))?;
     grant.rules = scope::route_rules(&grant.scope, &names, false, None, None).map_err(|_| no(BAD_DEFINITION))?;
-    Ok((OwnCapability::new(cap), Held::new(grant, Value::Object(Default::default()))))
+    Ok((OwnCapability::new(cap), Held::own(grant)))
 }
 
 #[cfg(test)]
@@ -1106,7 +1116,7 @@ mod tests {
             serde_json::from_value::<crate::table::RawSlot>(json!({
                 "slot": 3, "uid": 920003, "generation": 7,
                 "principal": { "client": "agent-a", "sandbox": "sw-agent-a-3", "session": "s-1", "trusted": trusted },
-                "grants": {}, "own": own,
+                "grants": {}, "own_grants": [], "own": own,
             }))
             .unwrap()
         };

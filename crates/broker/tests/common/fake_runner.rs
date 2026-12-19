@@ -340,7 +340,9 @@ pub enum Own {
     /// definitions: the gateway's place is not its.
     Take,
     /// As a runner from before the field: a call that carries it is refused `bad_request` in
-    /// serde's words, before anything else of the body is read.
+    /// serde's words, before anything else of the body is read. Such a runner is from before
+    /// `own_grants` too (HS-206): a create, a start or a grants change that carries that field is
+    /// refused the same way.
     Older,
     /// The gateway refused the part at the registration: `own_refused` (400) with this `where`
     /// and `word`, as the runner passes them on (crates/runner/src/error.rs).
@@ -921,12 +923,25 @@ struct BootOpts {
     own: Option<Value>,
 }
 
+/// A body carrying `own_grants` (HS-206) under `Own::Older`: refused as a runner from before the
+/// field refuses it, in serde's words.
+fn older_own_grants(f: &FakeRef, jb: &Value) -> Result<(), Response> {
+    if jb.get("own_grants").is_some() && f.lock().unwrap().own == Own::Older {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "the body: Failed to deserialize the JSON body into the target type: unknown field `own_grants`, expected one of `grants`, `revoke`",
+        ));
+    }
+    Ok(())
+}
+
 /// A create's or a start's `own` under the knob `Fake::own` (proposal 0013), before anything
 /// else of the body is read: a runner from before the field refuses the call at its shape.
 /// `Take` leaves the field to `want_boot_opts`, judged as the runner judges it.
 fn own_part(f: &FakeRef, jb: &Value) -> Result<(), Response> {
     if jb.get("own").is_none() {
-        return Ok(());
+        return older_own_grants(f, jb);
     }
     match f.lock().unwrap().own.clone() {
         Own::Take => Ok(()),
@@ -1443,6 +1458,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             ok(vm.obj(id))
         }
         ("PUT", ["v1", "vms", id, "grants"]) => {
+            older_own_grants(f, &jb)?;
             let mut g = f.lock().unwrap();
             if g.fail_grants {
                 g.fail_grants = false;

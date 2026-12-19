@@ -10,6 +10,7 @@
 
 mod common;
 use common::*;
+use common::fake_runner::Own;
 use serde_json::{json, Value};
 
 const ME: &str = "chatbot-a";
@@ -117,7 +118,7 @@ fn push_grant() -> Value {
 // ------------------------------------------------------------------ R-90: held, and granted where named
 
 /// A capability sent is held; `grants` grants it. The runner is sent every held one in the part,
-/// and the granted ones in `grants` with the value `{}`, beside the menu's with theirs.
+/// and the granted ones in `own_grants` (HS-206), beside the menu's in `grants` with theirs.
 #[tokio::test]
 async fn a_capability_sent_is_granted_only_where_grants_names_it() {
     let h = start_ctl_with(may).await;
@@ -125,7 +126,7 @@ async fn a_capability_sent_is_granted_only_where_grants_names_it() {
 
     let name = h.create(ME, json!({"own": two(), "grants": ["search.items"]})).await;
     let sent = booted_with(&h);
-    assert_eq!(sent["grants"], json!({"search.items": {}}), "the granted one alone, as the client's: {sent}");
+    assert_eq!((sent["grants"].clone(), sent["own_grants"].clone()), (json!({}), json!(["search.items"])), "the granted one alone, as the client's: {sent}");
     assert_eq!(sent["own"]["capabilities"].as_object().unwrap().len(), 2, "both held: {sent}");
     assert_eq!(stored(&h, &name), (json!(["search.items"]), json!(["search.items", "weather.now"])));
     let o = get(&h, &name).await;
@@ -141,7 +142,7 @@ async fn a_capability_sent_is_granted_only_where_grants_names_it() {
 
     // The menu's and the client's in one list, each sent as its supplier's.
     let name = h.create(ME, json!({"own": two(), "grants": ["git.push", "weather.now"]})).await;
-    assert_eq!(booted_with(&h)["grants"], json!({"git.push": push_grant(), "weather.now": {}}));
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({"git.push": push_grant()}), json!(["weather.now"])));
     assert_eq!(stored(&h, &name).0, json!(["git.push", "weather.now"]));
     assert_eq!(controlled(&h, &name).await["grants"], json!(["git.push", "weather.now"]));
 }
@@ -184,7 +185,7 @@ async fn a_grants_change_switches_the_client_s_capabilities() {
 
     let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": ["weather.now", "git.push"]}))).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant(), "weather.now": {}}}), "no part: the gateway keeps it");
+    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant()}, "own_grants": ["weather.now"]}), "no part: the gateway keeps it");
     assert_eq!(stored(&h, &name), (json!(["git.push", "weather.now"]), held.clone()));
     assert_eq!(r.json()["grants"], json!(["git.push", "weather.now"]));
     let row = last_audit(&h, "grants", &name);
@@ -192,7 +193,7 @@ async fn a_grants_change_switches_the_client_s_capabilities() {
 
     let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": []}))).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(last_grants_call(&h), json!({"grants": {}}));
+    assert_eq!(last_grants_call(&h), json!({"grants": {}, "own_grants": []}));
     assert_eq!(stored(&h, &name), (json!([]), held.clone()), "ungranted, still held");
     assert_eq!(get(&h, &name).await["own"], held);
 }
@@ -261,7 +262,7 @@ async fn a_resume_with_no_grants_reads_the_stored_names_by_supplier() {
     // The part has the granted one and not the held one: the held one is dropped.
     let r = resume(&h, &name, json!({"own": part(&["search.items"])})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(booted_with(&h)["grants"], json!({"git.push": push_grant(), "search.items": {}}));
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({"git.push": push_grant()}), json!(["search.items"])));
     assert_eq!(stored(&h, &name), (json!(["git.push", "search.items"]), json!(["search.items"])));
     let row = last_audit(&h, "resume", &name);
     assert_eq!((row["grants"].clone(), row["own"].clone()), (json!(["git.push", "search.items"]), json!(["search.items"])), "{row}");
@@ -271,7 +272,7 @@ async fn a_resume_with_no_grants_reads_the_stored_names_by_supplier() {
     let r = resume(&h, &name, json!({"own": part(&["search.items", "tracker.write"])})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
     assert_eq!(stored(&h, &name), (json!(["git.push", "search.items"]), json!(["search.items", "tracker.write"])));
-    assert_eq!(booted_with(&h)["grants"], json!({"git.push": push_grant(), "search.items": {}}));
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({"git.push": push_grant()}), json!(["search.items"])));
 }
 
 /// A resume that writes `grants` out says everything: each name is the client's where the part has
@@ -284,7 +285,7 @@ async fn a_resume_that_writes_grants_out_reads_each_name_against_its_part() {
 
     let r = resume(&h, &name, json!({"own": part(&["search.items"]), "grants": ["search.items"]})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(booted_with(&h)["grants"], json!({"search.items": {}}), "git.push not named, not granted");
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({}), json!(["search.items"])), "git.push not named, not granted");
     assert_eq!(stored(&h, &name), (json!(["search.items"]), json!(["search.items"])));
     h.stop(ME, &name).await;
 
@@ -327,7 +328,7 @@ async fn a_resume_of_a_running_sandbox_reads_grants_against_its_part() {
 
     let r = resume(&h, &name, json!({"grants": ["weather.now", "git.push"]})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant(), "weather.now": {}}}));
+    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant()}, "own_grants": ["weather.now"]}));
     assert_eq!(stored(&h, &name), (json!(["git.push", "weather.now"]), held.clone()));
     let row = last_audit(&h, "resume", &name);
     assert_eq!((row["grants"].clone(), row["own"].clone()), (json!(["git.push", "weather.now"]), held), "{row}");
@@ -383,7 +384,7 @@ async fn an_environment_keeps_the_menu_s_grants_alone() {
 async fn a_resume_that_writes_grants_out_switches_a_name_s_supplier_both_ways() {
     let h = start_ctl_with(may).await;
     let name = h.create(ME, json!({"own": part(&["git.push"]), "grants": ["git.push"], "persistent": true})).await;
-    assert_eq!(booted_with(&h)["grants"], json!({"git.push": {}}));
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({}), json!(["git.push"])));
     h.stop(ME, &name).await;
     let r = resume(&h, &name, json!({"grants": ["git.push"]})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
@@ -392,7 +393,7 @@ async fn a_resume_that_writes_grants_out_switches_a_name_s_supplier_both_ways() 
     h.stop(ME, &name).await;
     let r = resume(&h, &name, json!({"own": part(&["git.push"]), "grants": ["git.push"]})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(booted_with(&h)["grants"], json!({"git.push": {}}), "the host's to the client's");
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({}), json!(["git.push"])), "the host's to the client's");
     assert_eq!(stored(&h, &name), (json!(["git.push"]), json!(["git.push"])));
     assert_eq!(get(&h, &name).await["own"], json!(["git.push"]));
 }
@@ -419,7 +420,7 @@ async fn a_grant_set_resume_leaves_the_client_s_names_held() {
     assert_eq!(r.status, 200, "{}", text(&r));
     let r = resume(&h, &name, json!({"grant_set": "push"})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant()}}));
+    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant()}, "own_grants": []}));
     assert_eq!(stored(&h, &name), (json!(["git.push"]), held.clone()));
     let row = last_audit(&h, "resume", &name);
     assert_eq!((row["grants"].clone(), row["own"].clone()), (json!(["git.push"]), held), "{row}");
@@ -441,7 +442,7 @@ async fn an_expired_and_a_failed_row_keep_their_client_s_names() {
     assert_eq!((h.status_of(&name), stored(&h, &name)), ("stopped".to_string(), (json!(["search.items"]), json!(["search.items"]))));
     let r = resume(&h, &name, json!({"own": part(&["search.items"])})).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(booted_with(&h)["grants"], json!({"search.items": {}}));
+    assert_eq!((booted_with(&h)["grants"].clone(), booted_with(&h)["own_grants"].clone()), (json!({}), json!(["search.items"])));
 
     let failed = stopped_with_both(&h).await;
     h.sql_exec("UPDATE sandboxes SET status = 'failed' WHERE name = ?1", rusqlite::params![&failed]);
@@ -471,5 +472,114 @@ async fn rows_from_before_the_stage_read_as_held_and_can_be_granted_again() {
     assert_eq!((o["grants"].clone(), o["own"].clone()), (json!(["git.push"]), json!(["search.items"])), "held, not granted: {o}");
     let r = h.call(ME, "PUT", &sb(&running, "/grants"), Some(json!({"grants": ["git.push", "search.items"]}))).await;
     assert_eq!(r.status, 200, "{}", text(&r));
-    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant(), "search.items": {}}}));
+    assert_eq!(last_grants_call(&h), json!({"grants": {"git.push": push_grant()}, "own_grants": ["search.items"]}));
+}
+
+/// HS-206, the two divergence sequences of the review (a revoke or a resume whose row writes did
+/// not all land, leaving the row naming a client's capability the running session's part does not
+/// have), simulated by writing the row's `own` by hand: a grants change naming it sends it in
+/// `own_grants`, never as a key of `grants`; the gateway refuses it (the stand-in refuses as the
+/// gateway would), and the broker fails closed: the guest is stopped, as for any change the
+/// runner did not take, and the row's grants are not written.
+#[tokio::test]
+async fn stale_supplier_is_sent_as_own_and_a_gateway_refusal_fails_closed() {
+    let h = start_ctl_with(may).await;
+    for resume_first in [false, true] {
+        let name = h.create(ME, json!({"persistent": true, "grants": ["git.push"]})).await;
+        if resume_first {
+            h.stop(ME, &name).await;
+            let r = resume(&h, &name, json!({"grants": ["git.push"]})).await;
+            assert_eq!(r.status, 200, "{}", text(&r));
+        }
+        // The row a half-written revoke or resume would have left: it names `git.push` the
+        // client's, and the session's part (none here) does not have it.
+        h.sql_exec("UPDATE sandboxes SET own = '[\"git.push\"]' WHERE name = ?1", rusqlite::params![&name]);
+        h.fake.lock().unwrap().fail_on = Some(("\"own_grants\":[\"git.push\"]".into(), 500, json!({"error": {
+            "code": "internal", "message": "capability registration failed"
+        }})));
+        let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": ["git.push"]}))).await;
+        assert_ne!(r.status, 200, "{}", text(&r));
+        assert_eq!(last_grants_call(&h), json!({"grants": {}, "own_grants": ["git.push"]}), "the client's, in its own field");
+        assert_eq!((h.status_of(&name), h.on_runner(&name).0), ("stopped".to_string(), "stopped".to_string()), "failed closed");
+        assert_eq!(stored(&h, &name).0, json!(["git.push"]), "the row's grants are as they were");
+        h.fake.lock().unwrap().fail_on = None;
+    }
+}
+
+/// HS-206, the review's scratch test of the broker's half, kept: after a revoke the runner took,
+/// the row is put back as a revoke whose writes all failed after the runner's answer would have
+/// left it (the order is the other way round now: the row is written first). A grants change
+/// naming the client's name sends it in `own_grants`, never `{}` in `grants`, so the gateway,
+/// whose slot holds no part, refuses it instead of granting the menu's capability of that name.
+#[tokio::test]
+async fn after_a_revoke_s_lost_writes_a_grants_change_sends_the_client_s_name_as_the_client_s() {
+    let h = start_ctl_with(may).await;
+    let name = h.create(ME, json!({"own": part(&["search.items", "weather.now"]), "grants": ["search.items", "weather.now"], "persistent": true})).await;
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/revoke"), None).await;
+    assert_eq!(r.status, 200, "{}", text(&r));
+    h.sql_exec(
+        "UPDATE sandboxes SET grants = '[\"search.items\"]', own = '[\"search.items\",\"weather.now\"]', revoked = 0 WHERE name = ?1",
+        rusqlite::params![&name],
+    );
+    let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": ["search.items"]}))).await;
+    assert_eq!(r.status, 200, "the stand-in runner holds no gateway: {}", text(&r));
+    assert_eq!(last_grants_call(&h), json!({"grants": {}, "own_grants": ["search.items"]}), "never a key of grants");
+}
+
+/// HS-206, `B`: a create whose running row the database does not take (status, session, the
+/// client's names and the grants are one transaction) leaves no running row and no guest.
+#[tokio::test]
+async fn a_create_whose_running_row_is_not_written_leaves_no_guest_running() {
+    let h = start_ctl_with(may).await;
+    h.sql_exec("CREATE TRIGGER fail_own BEFORE UPDATE OF own ON sandboxes WHEN NEW.own IS NOT NULL BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"own": part(&["search.items"]), "grants": ["search.items"]}))).await;
+    assert!(r.status >= 500, "{}", text(&r));
+    h.sql_exec("DROP TRIGGER fail_own", []);
+    let statuses: Vec<String> = {
+        let db = h.db();
+        let mut q = db.prepare("SELECT status FROM sandboxes").unwrap();
+        q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert!(!statuses.is_empty() && statuses.iter().all(|s| s != "running"), "{statuses:?}");
+    assert!(h.fake.lock().unwrap().vms.values().all(|vm| vm.state != "running"), "no guest left running");
+}
+
+#[tokio::test]
+async fn revoke_and_resume_row_writes_roll_back_on_database_failure() {
+    let h = start_ctl_with(may).await;
+    let name = h.create(ME, json!({"persistent": true, "own": part(&["search.items"]), "grants": ["search.items"]})).await;
+    h.sql_exec("CREATE TRIGGER fail_revoke BEFORE UPDATE OF revoked ON sandboxes BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+    let before = h.reqs().len();
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/revoke"), None).await;
+    assert!(r.status >= 400);
+    assert_eq!(h.reqs().len(), before, "revoke intent failed before calling the runner");
+    assert_eq!(stored(&h, &name), (json!(["search.items"]), json!(["search.items"])));
+    h.sql_exec("DROP TRIGGER fail_revoke", []);
+    h.stop(ME, &name).await;
+    h.sql_exec("CREATE TRIGGER fail_own BEFORE UPDATE OF own ON sandboxes BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+    let stop_count = h.reqs_to("POST", "/stop").len();
+    let r = resume(&h, &name, json!({"own": part(&["search.items"]), "grants": ["search.items"]})).await;
+    assert!(r.status >= 400);
+    assert_eq!(h.status_of(&name), "stopped");
+    assert_eq!(stored(&h, &name), (json!(["search.items"]), json!(["search.items"])));
+    assert_eq!(h.reqs_to("POST", "/stop").len(), stop_count + 1, "the booted guest was stopped");
+    h.sql_exec("DROP TRIGGER fail_own", []);
+}
+
+/// HS-206: a runner from before `own_grants` refuses every capability call the broker makes now,
+/// a client's that sends no `own` included: a create is answered as an older runner's refusal of
+/// `own` is (502 `broker_upstream`, the runner's version), and a grants change on a running
+/// sandbox fails closed, its guest stopped, with the same answer.
+#[tokio::test]
+async fn a_runner_from_before_own_grants_fails_closed_with_the_older_runner_answer() {
+    let h = start_ctl_with(may).await;
+    let name = h.create(ME, json!({"grants": ["git.push"], "persistent": true})).await;
+    h.fake.lock().unwrap().own = Own::Older;
+    let r = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": []}))).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("An operator's fix: the runner's version"), "{}", text(&r));
+    assert_eq!((h.status_of(&name), h.on_runner(&name).0), ("stopped".to_string(), "stopped".to_string()), "failed closed");
+    let r = h.call(ME, "POST", "/v1/sandboxes", Some(json!({"grants": ["git.push"]}))).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("An operator's fix: the runner's version"), "{}", text(&r));
 }

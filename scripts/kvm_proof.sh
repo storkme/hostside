@@ -1843,7 +1843,7 @@ try:
             {"op": "claim", "instance": 1, "slots": []},
             {"op": "set", "slot": 1, "uid": 123456, "generation": 1,
              "principal": {"client": "dev" if held else "rootcheck", "sandbox": "socket-check", "session": "socket-check", "trusted": True},
-             "grants": {}, "own": {"upstreams": {"tool": {"kind": "unix", "socket": "notes.sock"}},
+             "grants": {}, "own_grants": [], "own": {"upstreams": {"tool": {"kind": "unix", "socket": "notes.sock"}},
                                       "capabilities": {"notes": {"kind": "backend", "upstream": "tool", "methods": ["GET"], "allow_prefixes": ["/"]}}}},
         ]
         answers = []

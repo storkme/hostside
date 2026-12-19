@@ -55,6 +55,11 @@ pub struct CreateBody {
     pub principal: Option<Principal>,
     #[serde(default)]
     pub grants: serde_json::Value,
+    /// HS-206: the names of the own part granted, `[]` when none. Required with `cap_enabled`
+    /// (an older broker's body, which sends a client's names as keys of `grants`, is refused,
+    /// never read as the menu's), refused without it.
+    #[serde(default)]
+    pub own_grants: Option<Vec<String>>,
     /// HS-111: the session's connection attempts are kept by its proxy, for the broker's
     /// `GET /v1/vms/{id}/connections` once it has ended. Off unless asked.
     #[serde(default)]
@@ -98,6 +103,11 @@ pub struct StartBody {
     pub principal: Option<Principal>,
     #[serde(default)]
     pub grants: serde_json::Value,
+    /// HS-206: the names of the own part granted, `[]` when none. Required with `cap_enabled`
+    /// (an older broker's body, which sends a client's names as keys of `grants`, is refused,
+    /// never read as the menu's), refused without it.
+    #[serde(default)]
+    pub own_grants: Option<Vec<String>>,
     /// As `CreateBody::audit_connections`.
     #[serde(default)]
     pub audit_connections: bool,
@@ -131,6 +141,11 @@ pub struct NamesBody {
 #[serde(deny_unknown_fields)]
 pub struct GrantsBody {
     pub grants: serde_json::Value,
+    /// HS-206: required: the names of the own part granted, `[]` when none (an older broker's
+    /// body, which sends a client's names as keys of `grants`, is refused, never read as the
+    /// menu's).
+    #[serde(default)]
+    pub own_grants: Option<Vec<String>>,
     /// A change of grants: `{"grants":{…}}`. A revoke (proposal 0013, `H-63`) is
     /// `"revoke": true` beside empty grants: the grants go empty, and the sandbox's own
     /// capabilities go with them. Only `true` is taken. Absent is no revoke; `false`, `null`
@@ -316,6 +331,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         cap_enabled: b.cap_enabled,
         principal: b.principal,
         grants: b.grants,
+        own_grants: own_grants_of(b.cap_enabled, b.own_grants)?,
         audit_connections: b.audit_connections,
         own: own_part(b.own)?,
     };
@@ -334,6 +350,7 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         cap_enabled: b.cap_enabled,
         principal: b.principal,
         grants: b.grants,
+        own_grants: own_grants_of(b.cap_enabled, b.own_grants)?,
         audit_connections: b.audit_connections,
         own: own_part(b.own)?,
     };
@@ -374,7 +391,22 @@ async fn names(State(rt): State<Shared>, Path(id): Path<String>, body: JR<NamesB
 async fn grants(State(rt): State<Shared>, Path(id): Path<String>, body: JR<GrantsBody>) -> R {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("the body: {e}")))?;
     let revoke = revoke(b.revoke)?;
-    to_its_end(async move { ok(rt.set_grants(&id, b.grants, revoke).await?) }).await
+    let own_grants = b.own_grants.ok_or_else(|| ApiError::bad_request(OWN_GRANTS_REQUIRED))?;
+    to_its_end(async move { ok(rt.set_grants(&id, b.grants, own_grants, revoke).await?) }).await
+}
+
+/// HS-206: the refusal of a body that should state the names of the own part granted and does
+/// not: a create or a start with `cap_enabled`, every change of grants.
+pub const OWN_GRANTS_REQUIRED: &str = "own_grants is required: the names of the own part granted, [] when none";
+
+/// A create's or a start's `own_grants`: required with `cap_enabled`, refused without it.
+fn own_grants_of(cap_enabled: bool, own_grants: Option<Vec<String>>) -> Result<Vec<String>, ApiError> {
+    match (cap_enabled, own_grants) {
+        (true, Some(names)) => Ok(names),
+        (true, None) => Err(ApiError::bad_request(OWN_GRANTS_REQUIRED)),
+        (false, None) => Ok(Vec::new()),
+        (false, Some(_)) => Err(ApiError::bad_request("own_grants requires cap_enabled")),
+    }
 }
 
 async fn own_keys(State(rt): State<Shared>, Path(id): Path<String>, body: JR<OwnKeysBody>) -> R {

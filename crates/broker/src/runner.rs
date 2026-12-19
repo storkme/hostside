@@ -258,6 +258,7 @@ pub struct GuestOpts<'a> {
     pub cap_enabled: bool,
     pub principal: Option<Value>,
     pub grants: Option<Value>,
+    pub own_grants: Vec<String>,
     /// The session keeps its connection records (HS-111): sent only when the client's setting
     /// says so and the runner's health said it keeps them (never to one from before, which
     /// would refuse the field).
@@ -303,6 +304,12 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
     }
     if opts.cap_enabled {
         obj.insert("cap_enabled".into(), json!(true));
+        // The client's names granted, in their own field beside the menu's `grants` (HS-206):
+        // sorted, once each, `[]` when none.
+        let mut own_grants = opts.own_grants;
+        own_grants.sort();
+        own_grants.dedup();
+        obj.insert("own_grants".into(), json!(own_grants));
         if let Some(principal) = opts.principal {
             obj.insert("principal".into(), principal);
         }
@@ -317,6 +324,9 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
         obj.insert("own".into(), own.0);
     }
 }
+
+/// The words of serde's refusal of the `own_grants` field by a runner from before it (HS-206).
+const UNKNOWN_OWN_GRANTS: &str = "unknown field `own_grants`";
 
 /// What a runner call came to.
 #[derive(Debug)]
@@ -394,10 +404,21 @@ impl RunnerError {
     /// and stay. The runner's `bad_request` in serde's words for the `own` field itself, read
     /// once here, is [`BeforeOwn`]: a runner from before the field, said without its words. The
     /// calls that carried no part are never given this: their error is as it always was.
+    /// A capability call that carried no part, refused by a runner from before `own_grants`
+    /// (HS-206) at that field, in serde's words: [`BeforeOwn`], so the caller says what the host
+    /// lacks (its runner's version) as it does for `own`, and not that the broker erred. Every
+    /// other error is as it was.
+    pub fn before_own_grants(self) -> Self {
+        match self {
+            RunnerError::Refused { ref code, ref message, .. } if code == "bad_request" && message.contains(UNKNOWN_OWN_GRANTS) => RunnerError::BeforeOwn,
+            e => e,
+        }
+    }
+
     pub fn closed_for_own(self, grants: &[String]) -> Self {
         match self {
             RunnerError::Refused { status, code, message, grant, own } => {
-                if code == "bad_request" && message.contains("unknown field `own`") {
+                if code == "bad_request" && (message.contains("unknown field `own`") || message.contains(UNKNOWN_OWN_GRANTS)) {
                     return RunnerError::BeforeOwn;
                 }
                 RunnerError::Refused {
@@ -589,7 +610,7 @@ impl Runner {
             return Err(RunnerError::TooBig(bytes.len()));
         }
         let (status, _, answer) = self.call_bytes(method, path, Some(bytes)).await?;
-        Self::parse(status, &answer).map_err(|e| if carried_own { e.closed_for_own(&grants) } else { e })
+        Self::parse(status, &answer).map_err(|e| if carried_own { e.closed_for_own(&grants) } else { e.before_own_grants() })
     }
 
     /// `POST /v1/vms/{id}/stop`: the guest with `last_end`.
@@ -610,9 +631,13 @@ impl Runner {
     }
 
     /// `PUT /v1/vms/{id}/grants`.
-    pub async fn grants(&self, id: &str, grants: &Value) -> Result<Guest, RunnerError> {
-        self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": grants})))
+    pub async fn grants(&self, id: &str, grants: &Value, own_grants: &[String]) -> Result<Guest, RunnerError> {
+        let mut own_grants = own_grants.to_vec();
+        own_grants.sort();
+        own_grants.dedup();
+        self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": grants, "own_grants": own_grants})))
             .await
+            .map_err(RunnerError::before_own_grants)
     }
 
     /// `PUT /v1/vms/{id}/own/keys`: a renewal of a running guest's own keys. Two 404s are told
@@ -645,8 +670,9 @@ impl Runner {
     /// the field takes it; one from before refuses the call `bad_request`, and the caller fails
     /// closed as it does for any refusal of a revoke's swap (`control::revoke_running`).
     pub async fn revoke_grants(&self, id: &str) -> Result<Guest, RunnerError> {
-        self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": {}, "revoke": true})))
+        self.json(Method::PUT, &format!("/v1/vms/{id}/grants"), Some(&json!({"grants": {}, "own_grants": [], "revoke": true})))
             .await
+            .map_err(RunnerError::before_own_grants)
     }
 
     /// `POST /v1/vms/{id}/disk`: grow a stopped guest's workspace.

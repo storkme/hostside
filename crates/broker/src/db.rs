@@ -257,8 +257,8 @@ pub struct Row {
     /// capability to `{per_minute?, concurrent?}`); a grant not in it has the client's (HS-159).
     pub grant_limits: Option<String>,
     /// The names of the client's own capabilities the running session has (proposal 0013, stage 2):
-    /// a JSON array of strings, sorted; NULL when it has none, and for every row that is not
-    /// running ([`Row::own_names`]). The names alone: no definition and no key is kept anywhere
+    /// a JSON array of strings, sorted; NULL when it has none or has been revoked
+    /// ([`Row::own_names`]). The names remain after a session stops. The names alone: no definition and no key is kept anywhere
     /// (H-56).
     pub own: Option<String>,
 }
@@ -824,11 +824,6 @@ impl Db {
         Ok((id, name))
     }
 
-    /// Sets the grants and drops every narrowed scope: a revoke's.
-    pub fn set_grants(&self, id: i64, grants: &[String]) -> rusqlite::Result<()> {
-        self.set_grants_scoped(id, grants, &crate::narrow::Scopes::new(), &crate::sandbox_limits::Limits::new())
-    }
-
     /// Sets the grants, the effective scopes of those narrowed and the limits the sandbox
     /// itself holds for them (HS-159).
     pub fn set_grants_scoped(
@@ -1026,6 +1021,7 @@ impl Db {
 
     pub fn set_status(&self, id: i64, status: &str) -> rusqlite::Result<()> {
         let held = self.env_held(id);
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "UPDATE sandboxes SET status = ?1, env = CASE WHEN ?1 IN ('deleted', 'gone', 'failed') THEN NULL ELSE env END WHERE id = ?2",
             params![status, id],
@@ -1033,6 +1029,7 @@ impl Db {
         if matches!(status, "stopped" | "deleted" | "gone" | "failed") {
             self.forget_own_if_revoked(id)?;
         }
+        tx.commit()?;
         self.wipe_wal_if(held && matches!(status, "deleted" | "gone" | "failed"))
     }
 
@@ -1094,6 +1091,20 @@ impl Db {
             self.forget_own_if_revoked(id)?;
         }
         Ok(n == 1)
+    }
+
+    /// Mark a missing guest gone and clear revoked supplier names atomically.
+    pub fn mark_gone(&self, id: i64) -> rusqlite::Result<(usize, usize)> {
+        let held = self.env_held(id);
+        let tx = self.conn.unchecked_transaction()?;
+        let ran = self.conn.execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL WHERE id = ?1 AND status = 'running'", params![id])?;
+        let marked = if ran == 1 { 0 } else {
+            self.conn.execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL WHERE id = ?1 AND {LIVE}"), params![id])?
+        };
+        if ran + marked > 0 { self.forget_own_if_revoked(id)?; }
+        tx.commit()?;
+        self.wipe_wal_if(held && ran + marked > 0)?;
+        Ok((ran, marked))
     }
 
     /// A revoked sandbox keeps nothing of its client's once it stops, whatever stopped it (a

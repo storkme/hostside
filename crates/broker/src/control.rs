@@ -221,6 +221,13 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     // The names of the client's own capabilities the session has (proposal 0013): the runner takes
     // them back with the grants, and the answer and the audit row name them when there were any.
     let prev_own = row.own_names();
+    // The revoked state first, in one statement (HS-206): the mark, deny-all and empty grants,
+    // before the runner is asked, so no end of this call, a crash between any two steps included,
+    // leaves a running, unrevoked row naming a part the runner has dropped. The row's own names
+    // stay until the runner confirms (or the guest stops), so a retry still names what it
+    // removes; meanwhile they grant nothing: the grants are empty, and a revoked sandbox is
+    // granted none of its client's it was not granted already (`own_regrant_after_revoke`).
+    set_revoked(app, row, false)?;
     let vm_id = row.vm_id.as_deref().unwrap_or("");
     let runner = row.runner.as_deref().and_then(|r| app.runners_map().get(r));
     // The proxy's list is the policy: swapped to deny-all, no readback — as
@@ -245,7 +252,6 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         "grants": [], "changed": false, "stopped": false,
     });
     if cut_net && cut_caps {
-        set_revoked(app, row)?;
         app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
         let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
         if changed {
@@ -278,11 +284,9 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         answer["changed"] = json!(changed);
         Ok(with_own_removed(answer, &prev_own))
     } else {
-        // Fail closed, as the sweep's cut is: no swap, no network/caps — persist the
-        // revoked state unconditionally (F-12) and bring the guest down, its own capabilities
-        // with it.
+        // Fail closed, as the sweep's cut is: no swap, no network/caps. The revoked state is
+        // already written (F-12); bring the guest down, its own capabilities with it.
         warn!(sandbox = %row.name, "could not cut network/grants on revoke; stopping the guest instead");
-        set_revoked(app, row)?;
         if !app.stop_row(row, end::CUT_NETWORK).await {
             return Err(BrokerError::upstream(format!(
                 "the runner would not take the swap, and {} could not be stopped",
@@ -350,8 +354,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     let prev_own = row.own_names();
     let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
     if changed {
-        set_revoked(app, row)?;
-        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
+        set_revoked(app, row, true)?;
         if prev != "deny-all" || prev_allow.is_some() {
             app.audit(
                 &row.client,
@@ -613,14 +616,16 @@ fn is_deleted(row: &Row) -> BrokerError {
 }
 
 /// The stored profile to deny-all, open-network bookkeeping cleared, stored grants cleared to `[]`,
-/// and the sticky `revoked` mark set (`F-7`). Own names remain until removal is confirmed.
-fn set_revoked(app: &App, row: &Row) -> Result<(), BrokerError> {
+/// and the sticky `revoked` mark set (`F-7`), in one statement (HS-206). Own names go in the
+/// same statement with `own_too` (a stopped sandbox: nothing to confirm), and otherwise remain
+/// until the runner confirms the removal or the guest stops.
+fn set_revoked(app: &App, row: &Row, own_too: bool) -> Result<(), BrokerError> {
     let db = app.db();
+    let own = if own_too { ", own = NULL" } else { "" };
     db.conn.execute(
-        "UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1 WHERE id = ?1",
+        &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL{own} WHERE id = ?1"),
         params![row.id],
     )?;
-    db.set_grants(row.id, &[])?;
     Ok(())
 }
 

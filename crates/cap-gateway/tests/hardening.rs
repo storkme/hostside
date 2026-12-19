@@ -117,7 +117,7 @@ grants = {{ "t.c" = {{}} }}
         spawn_tool(&dir.path().join("tool.sock"));
         let running = start(&cfg).await.unwrap();
         let reg = CapRegistry::new(dir.path().join("register.sock"), Some(uid()));
-        reg.set(3, uid(), principal(), json!({"t.c": {}})).await.unwrap();
+        reg.set_menu(3, uid(), principal(), json!({"t.c": {}})).await.unwrap();
         Rig { dir, cfg, running, reg }
     }
 
@@ -179,7 +179,7 @@ async fn a_caller_that_stops_reading_is_cut_by_its_revoke() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.running.gateway.quotas.inflight(), 1);
 
-    rig.reg.set(3, uid(), principal(), json!({})).await.unwrap();
+    rig.reg.set_menu(3, uid(), principal(), json!({})).await.unwrap();
     until("the revoked call ends without its caller reading", || rig.running.gateway.quotas.inflight() == 0).await;
     until("the tool's answer is dropped", || FLOOD_OPEN.load(std::sync::atomic::Ordering::SeqCst) == 0).await;
     let rows = rig.rows().await;
@@ -224,7 +224,7 @@ fn a_dot_dot_semicolon_segment_is_not_plain() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_caller_cannot_hold_all_the_room_for_request_bodies() {
     let rig = Rig::new().await;
-    rig.reg.set(3, uid(), principal(), json!({"t.c": {}, "t.big": {}})).await.unwrap();
+    rig.reg.set_menu(3, uid(), principal(), json!({"t.c": {}, "t.big": {}})).await.unwrap();
     let mut stalled = Vec::new();
     for _ in 0..4 {
         let mut s = UnixStream::connect(rig.front()).await.unwrap();

@@ -10,13 +10,15 @@
 //!    is refused, not ignored: a guest's front strips them, so one that
 //!    arrives means something upstream of here is not what it should be.
 //! 3. **The path**, in the one plain form (`crate::path`).
-//! 4. **The sandbox's own set**, then **the menu** and **the grant**. A
-//!    name the caller's slot's own set has (proposal 0013, `crate::own`) is
-//!    the client's capability in that sandbox, whatever its spelling, and
-//!    nothing of the menu's of that name is looked at (proposal 0016,
-//!    `R-88`); any other name is looked up in the menu alone. Found in an
-//!    own set, a capability goes by that set's upstreams and keys. A host
-//!    caller has no own set.
+//! 4. **The grant**, then **what its supplier defines**. Every grant says
+//!    who supplied its capability, as the `set` that made it said (HS-206):
+//!    a name of the slot's `own_grants` is the client's capability in that
+//!    sandbox, looked up in the slot's own set alone (proposal 0013,
+//!    `crate::own`), and nothing of the menu's of that name is looked at
+//!    (proposal 0016, `R-88`); a key of its `grants` is looked up in the menu
+//!    alone. Neither is worked out from the name. A client's capability goes
+//!    by its own set's upstreams and keys. A host caller's grants are the
+//!    menu's.
 //! 5. **What this kind of capability takes**: method, path, query, and for
 //!    the kinds whose scope the gateway enforces, the scope (`crate::plan`).
 //!    Then the size.
@@ -362,26 +364,23 @@ impl Gateway {
             Who::Vm { own, .. } => own.as_deref(),
             Who::Host(_) => None,
         };
-        // The sandbox's own capabilities (proposal 0013) show as a menu's do, by the same
-        // words, with who supplied each (proposal 0016, `R-87`); a call of their own takes no
-        // unit of a day, so there is no count to show.
-        // Only what is granted: a capability held and not granted is not shown, by name or by
-        // anything of its definition (`R-87`, `R-90`).
-        if let Some(own) = own {
-            for (name, (entry, _)) in own.caps() {
-                if let Some((_, held)) = holds.iter().find(|(n, _)| n == name) {
-                    caps.insert(name.to_string(), capability_json(entry, name, held, Supplier::Client, None));
+        // Each grant as its supplier defines it, by the supplier its grant was made with
+        // (HS-206). The sandbox's own capabilities (proposal 0013) show as a menu's do, by the
+        // same words, with who supplied each (proposal 0016, `R-87`); a call of their own takes
+        // no unit of a day, so there is no count to show. Only what is granted: a capability
+        // held and not granted is not shown, by name or by anything of its definition (`R-87`,
+        // `R-90`).
+        for (name, held) in holds {
+            match held.supplier {
+                Supplier::Client => {
+                    let Some((entry, _)) = own.and_then(|o| o.lookup(name)) else { continue };
+                    caps.insert(name.clone(), capability_json(entry, name, held, Supplier::Client, None));
+                }
+                Supplier::Host => {
+                    let Some(entry) = self.menu.get(name) else { continue };
+                    caps.insert(name.clone(), capability_json(entry, name, held, Supplier::Host, Some(used.get(name).copied().unwrap_or(0))));
                 }
             }
-        }
-        for (name, held) in holds {
-            // A name the own set has is the client's in this sandbox (`R-88`): nothing of the
-            // menu's of that name is shown.
-            if own.is_some_and(|o| o.lookup(name).is_some()) {
-                continue;
-            }
-            let Some(entry) = self.menu.get(name) else { continue };
-            caps.insert(name.clone(), capability_json(entry, name, held, Supplier::Host, Some(used.get(name).copied().unwrap_or(0))));
         }
         let mut page = json!({ "caller": who.kind(), "client": who.client(), "capabilities": caps });
         if let Who::Vm { principal, .. } = &who {
@@ -527,12 +526,13 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Err(PathError::NotACall) => return early(refusal("bad_request", StatusCode::NOT_FOUND, "calls are /call/<capability>/…; GET /_grants lists what you hold")),
     };
 
-    // 4. The sandbox's own set, then the menu and the grant. A name the caller's
-    // slot's own set has is the client's capability in that sandbox, whatever its
-    // spelling, and is looked up there alone (proposal 0016, `R-88`): nothing of
-    // the menu's of that name attaches to it. Any other name is looked up in the
-    // menu. A host caller has no own set. Where it was found is its supplier,
-    // which every count and row of the call carries (`R-103`, `R-104`).
+    // 4. The grant, then what its supplier defines. The caller's grant of the name says who
+    // supplied the capability (HS-206): the slot's own part for a name its `set` sent in
+    // `own_grants`, the menu for a key of its `grants`; a host caller's grants are the menu's.
+    // The capability is looked up with that supplier alone, never by its name in the other
+    // (proposal 0016, `R-88`), and that supplier is the one every count and row of the call
+    // carries (`R-103`, `R-104`). A name not granted is refused, counted against the part's
+    // capability where the part has the name (held and not granted, `R-90`), else the menu's.
     // What the set holds is behind wrappers that print nothing of it (a client's
     // definition, `H-60`): the menu's types are taken here, by the deref, at the
     // point of use, and are stored and formatted nowhere.
@@ -542,26 +542,32 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
         Who::Vm { own, .. } => own.as_deref(),
         Who::Host(_) => None,
     };
-    let found_own = own_set.and_then(|set| set.lookup(cap).map(|(entry, _)| (entry, set)));
-    let supplier = if found_own.is_some() { Supplier::Client } else { Supplier::Host };
-    let is_own = supplier == Supplier::Client;
-    let (entry, held, net, upstreams): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>) = match found_own {
-        // Held, and called only where granted (`R-90`): one the slot holds and has not been
-        // granted is answered as any name not granted is.
-        Some((entry, set)) => {
-            let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
-                return gw.refused(&who, cap, Some(supplier), &method, "", not_granted(cap, host_caller), started, 0, false);
+    let granted = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h));
+    let (entry, held, net, upstreams, supplier): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>, Supplier) = match granted {
+        Some(held) if held.supplier == Supplier::Client => {
+            // The `set` that made the grant found the name in this part; a part without it
+            // grants nothing of the menu's in its place.
+            let Some((entry, set)) = own_set.and_then(|set| set.lookup(cap).map(|(entry, _)| (entry, set))) else {
+                return gw.refused(&who, cap, Some(Supplier::Client), &method, "", not_granted(cap, host_caller), started, 0, false);
             };
-            (entry, held, &set.net, &set.upstreams)
+            (entry, held, &set.net, &set.upstreams, Supplier::Client)
+        }
+        Some(held) => {
+            let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
+            (entry, held, &gw.net, &gw.upstreams, Supplier::Host)
         }
         None => {
-            let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
-            let Some(held) = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h)) else {
-                return gw.refused(&who, cap, Some(supplier), &method, "", not_granted(cap, host_caller), started, 0, false);
+            let supplier = if own_set.is_some_and(|set| set.lookup(cap).is_some()) {
+                Supplier::Client
+            } else if gw.menu.contains_key(cap) {
+                Supplier::Host
+            } else {
+                return early(not_granted(cap, host_caller));
             };
-            (entry, held, &gw.net, &gw.upstreams)
+            return gw.refused(&who, cap, Some(supplier), &method, "", not_granted(cap, host_caller), started, 0, false);
         }
     };
+    let is_own = supplier == Supplier::Client;
 
     // 5. What this kind of capability takes, then the size.
     let mut stamps: Vec<(&'static str, String)> = vec![

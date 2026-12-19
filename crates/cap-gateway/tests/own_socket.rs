@@ -107,7 +107,7 @@ impl Rig {
             value.get("capabilities").and_then(Value::as_object).map(|c| c.keys().map(|k| (k.clone(), json!({}))).collect()).unwrap_or_default();
         let slot: RawSlot = serde_json::from_value(json!({"slot":idx + 1,"uid":UIDS[idx],"generation":1,
             "principal":{"client":client,"sandbox":format!("sandbox-{}-{idx}", self.marker),"session":"session-1","trusted":true},
-            "grants":grants,"own":value})).unwrap();
+            "grants":{},"own_grants":grants.keys().collect::<Vec<_>>(),"own":value})).unwrap();
         self.gw.table.set(1, slot, &BTreeMap::new())
     }
 

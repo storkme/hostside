@@ -502,7 +502,7 @@ runner's client is [runner.md](runner.md), *The capability front*.
 | line | answer | |
 |---|---|---|
 | `{"op":"claim","instance":n,"slots":[[slot,generation],…]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | what the runner holds, each slot with the generation it last set it with, and which runner process it is: `instance` is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's `instance`, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number **and** generation **and** `instance`, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not `[slot, generation]` pairs, names a slot twice, or comes without `instance` or with one that is not an unsigned integer, is refused whole (`claim: slots: not [slot, generation] pairs`, `claim: a slot twice`, `claim: instance: not an unsigned integer`) and changes nothing. So is a claim under an `instance` other than the one the connection holding the registration claimed with, while that connection has not ended (`claim: another runner holds the registration`: *One runner at a time*, below). The runner's `set` for each claimed slot follows (*A reconnect*, below) |
-| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}}[,"own":{…}\|null]}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands both to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
+| `{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"<capability>":{…}},"own_grants":[…],"own":{…}\|null}` | `{"ok":true}` or `{"ok":false,"error":"…"}` | one slot registered or changed. Refused **whole** if any part does not pass, and then nothing changes. A refused grant's `error` is `grant <name>: <word>`: the name as the runner sent it, and why in one closed word (`unknown_capability`, not on the menu; `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`: *Grants* above). A refused `own` part's is `own: <where>: <word>`, from a closed list that quotes nothing of the part (*A trusted client's own capabilities*, below). `grants` is the menu's alone; `own_grants` (required, `[]` when none) names the part's capabilities the slot is granted, each of them in that line's part (HS-206; *One name, one capability*, below). A line without `own_grants`, or without `own`, is refused. The runner answers a create with the two ([runner.md](runner.md), *A client's own capabilities*); the broker hands both to the client (SPEC.md, *Capabilities*); the gateway's own log keeps the word alone |
 | `{"op":"clear","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's end; `caps` is its counters (*Counters*) |
 | `{"op":"counts","slot":n}` | `{"ok":true,"caps":{…}}` | the slot's counters so far, the same shape as `clear`'s; `{}` for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md *The network counts*). A connection that is not the latest is refused, as for `clear`. Not logged |
 
@@ -612,42 +612,23 @@ whole table in one `sync` line, unbounded: with a slot near 48 KiB (a
 feature coming) six running sandboxes were enough for the gateway to close
 the connection on every attempt, and nothing on the host was registered.
 
-**The version mismatch.** The binaries are deployed together, and `sync`
-is gone: there is no pair in which an old runner's line is understood. An
-old runner meeting this gateway sends
-`sync` and is answered `unknown op`, so it registers nothing; this runner
-meeting an old gateway sends `claim`, is answered `unknown op`, logs it and
-retries. Both fail closed, and both are visible in the runner's log.
+**The version mismatch.** The broker, the runner and the gateway are one
+release and are installed together; a mixed install is not supported. What
+one does is refuse to register capabilities rather than serve them (it fails
+closed). The pairs a test pins: this gateway answers a runner's `sync`
+`unknown op` (`crates/cap-gateway/src/register.rs`) and refuses a `set`
+without `own_grants` (`crates/cap-gateway/tests/own.rs`); a runner refuses a broker's create,
+start or change of grants that names no `own_grants`
+(`crates/runner/tests/api.rs`); the broker answers a runner that refuses
+`own_grants` `broker_upstream` (502), and on a change of grants stops its
+guest (`crates/broker/tests/own_held.rs`).
 - **`trusted`** (HS-159). The principal may carry `"trusted": true`, which
   the broker sets for a client with `trusted = true` in its config and the
   runner passes on as it passes on the client's name. It is sent only when
   true; `false` and absent are the same, not trusted. It changes one thing:
   the slot's grants are judged with no kind's default `per_day` (*Grants*,
   *A trusted client's day*). It is part of the principal, so a change of it
-  is a new holder as above. The binaries are deployed together; a mixed
-  pair never gives a trusted client more than before:
-  - **an older runner, this gateway**: the runner sends no `trusted`, so
-    every slot is judged as before, the kind's default `per_day` included.
-  - **this runner, an older gateway**: an older gateway refuses a principal
-    with a key it does not know. A trusted client's `set` is refused whole
-    (`set: not a slot`), so its create or resume from stopped with
-    capabilities fails as a runner failure (`boot_failed`, the broker's
-    `broker_upstream` 502), and its `set` after a reconnect is refused as
-    well (the runner logs the word and clears the slot), so a running
-    sandbox of it loses its grants at the runner's next reconnection. A
-    grants change of such a running sandbox, or a resume of
-    it while it runs that changes its grants, scopes or limits, is the
-    runner's `internal`: the broker stops the guest (fail closed, as for any
-    failed change of grants) and answers `broker_upstream` 502,
-    `upstream_code: "internal"`. A client without the key is not touched:
-    nothing new is sent for it.
-  - **this broker, an older runner**: an older runner refuses a body whose
-    principal has a key it does not know (`bad_request`), so a trusted
-    client's create or resume from stopped with capabilities fails
-    `broker_internal` (500), the broker's log saying it made a call the
-    runner refused; a client without the key is not touched.
-  - **an older broker, this runner and gateway**: no principal says
-    `trusted`, so everything is as before.
+  is a new holder as above.
 - **`generation` is the runner's own count**, kept and not judged. What
   orders two writers is the registration connection (above), not a number
   either could send.
@@ -665,13 +646,12 @@ judges none, and each is held for one sandbox's session alone. An
 own capability is not one of the menu's grants (`NG-70`): no scope narrows
 one, and the operator's ceilings are not applied to one; its ceiling is its
 definition's own. A slot **holds** every capability of its part, and is
-**granted** one only where the `set`'s `grants` names it, with the value
-`{}` (proposal 0016, `R-90`).
+**granted** one only where the `set`'s `own_grants` array names it. The `grants` map contains menu grants alone.
 
 **The part.** A `set` carries it as `own`, beside `grants`:
 
 ```json
-{"op":"set","slot":n,"uid":n,"generation":n,"principal":{…,"trusted":true},"grants":{…},
+{"op":"set","slot":n,"uid":n,"generation":n,"principal":{…,"trusted":true},"grants":{…},"own_grants":["search.query"],
  "own":{
    "upstreams":{"search":{"kind":"http","base":"https://search.example.com/v1",
                           "auth":{"kind":"bearer"},"timeout_secs":30}},
@@ -730,7 +710,7 @@ never echoed as it came: where the name is off the rule, the literal
 | `too_many` | more than 8 upstreams, or more than 8 capabilities |
 | `bad_definition` | a name off the menu's rule (an upstream's `^[a-z0-9][a-z0-9_-]{0,63}$`, a capability's `^[a-z0-9][a-z0-9._-]{0,63}$`); a `base` that does not parse; an `auth` of another shape; a `timeout_secs` out of 1 to 300; and anything the menu's own check refuses, in its words: a key missing, `methods` empty or not one of the six, a `path_template` that does not parse, a `description` over 512 bytes or with a control character, a ceiling's key out of its range, an `allow_headers` entry that is not a lowercase header a caller may send on, an `allow_query_keys` entry off its form, body rules on a method that carries no body |
 | `kind` | an unsupported upstream or capability kind; an own HTTP route or API on a GitHub App; or an own Git capability on an HTTP upstream |
-| `not_allowed` | a key a definition does not take, including `allow_private`, `ca_file`, `private_key_file`, and GitHub route keys on an own route; or the credential header in `allow_headers` |
+| `not_allowed` | a key a definition does not take, including `allow_private`, `ca_file`, `private_key_file`, and GitHub route keys on an own route; or the credential header in `allow_headers`; or an `own_grants` name absent from the part |
 | `address` | a `base` that is not `https` and a name, while `[own] allow_private` is off |
 | `socket` | `[own] sockets` is unset; the client name is not a plain segment; its directory is absent, a symlink, not a directory, or owned by root or the gateway's user; or the socket root is no longer safe at a later `set` (a symlink, owned by neither root nor the gateway's user, or writable by group or others) |
 | `per_day` | `ceiling.per_day`, written |
@@ -745,9 +725,10 @@ alone, in the `set refused` line every refused `set` makes (*Logs*).
 
 **What a `set` does to the part.** Judged before anything is touched:
 
-- **No `own` key**: the slot keeps its own set, as a `claim` keeps it.
-- **`own` the same JSON as what the slot holds**: the same set, kept;
-  calls under it go on.
+- **No `own_grants` key**: refused with `a set names the slot's own grants, or []`; the slot is unchanged.
+- **No `own` key**: refused with `a set names the slot's own part, or null`; the slot is unchanged.
+- **`own` the same as what the slot holds (absent and null upstreams or capabilities compare alike)**: the same set, kept;
+  calls under it go on, and its counters and windows are kept.
 - **Only `keys` differ**, with identical `upstreams` and `capabilities`:
   a new set is built with the new keys and a fresh token cache. Calls already
   in flight finish with their old set; new calls use the new keys. The
@@ -766,24 +747,31 @@ alone, in the `set refused` line every refused `set` makes (*Logs*).
 is one capability. Where the slot's own set has a name, that name in that
 slot is the client's: nothing the menu says of a capability of the same
 name (its definition, its grant, its scope, its ceilings, its daily count)
-attaches to it. So in a `set` whose own part has a name (the part it
-sends, or, with no `own` key, the part the slot keeps), that name in
-`grants` grants the client's capability, and its value must be `{}`: any
-other value is refused whole, `grant <name>: bad_grant`, and changes nothing
-(`R-90`). A name of `grants` the part does not have is the menu's, judged
-as any grant. A capability of the part that `grants` does not name is held
-and not granted: a call to it is `not_granted`, as for any name not granted,
+attaches to it. **A granted name carries its supplier** (HS-206): a `set`
+names the client's capabilities it grants in `own_grants`, an array required
+on every line (`[]` when none), and the menu's in `grants`. Every name of
+`own_grants` must be in the part the same line sends, or the whole set is
+refused as `own: capability <name>: not_allowed` (a slot with `own: null`
+can be granted none). Every key of `grants` is the menu's capability; a key
+the part also has is refused whole as `grant <name>: bad_grant`. Neither
+field is read as the other supplier's, and a name in neither is granted by
+neither. Each grant the table holds records its supplier, and every reader
+of a slot (a call, `GET /_grants`, the counters, the audit) takes it from
+there, never from where else the name appears. A capability of the part that `own_grants` does not name is held and not granted: a call to it is `not_granted`, as for any name not granted,
 and `GET /_grants` does not list it. A `set` that leaves one ungranted ends
 its calls in flight; one that keeps it granted, with the same part or new
 keys for the same definitions, keeps them. The supplier, and never the
 name's spelling, says whose a capability is: `host` for the menu's,
 `client` for an own one.
 
-**A call.** The caller's slot's own set is looked at first. A name it has
-is the client's capability, looked up there alone (`H-58`) and never in the
-menu, and called only where it is granted. Any other name is the menu's, looked up and judged as any call is: a
-name neither has is `not_granted`. A client on the host has no own set, so
-every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
+**A call.** The caller's grant of the name says whose capability it is.
+A grant from `own_grants` is the client's: the capability is looked up in
+the slot's own set alone (`H-58`) and never in the menu. A grant from
+`grants` is the menu's, looked up and judged as any call is, and never in
+the part. A name the slot is not granted is `not_granted`, counted against
+the part's capability where the part has the name (held and not granted)
+and the menu's otherwise; a name neither has is `not_granted` too. A client
+on the host has no own set, so every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
 name with another key reaches its own upstream: **one sandbox's own
 capabilities cannot be called from another** (`H-59`), as its grants
 cannot. The call is made as the menu's capability of its kind: an
@@ -2367,7 +2355,7 @@ was is in the audit, by the time.
     the slot table's own `Debug` printing nothing; the address rule for an
     own upstream by a resolver the test supplies, `502 upstream_error`
     with the reason in the log alone, and `[own] allow_private` reaching
-    loopback; a `set` without the part keeping the set and its calls, a
+    loopback; a `set` without the part refused with the set and calls unchanged, a
     byte-equal part the same set, a replaced one and `null` ending its
     calls (`revoked`); a claim keeping it and the runner's end clearing
     it; sixty own calls leaving the day's store untouched, with

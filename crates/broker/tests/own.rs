@@ -502,6 +502,7 @@ async fn a_body_over_the_runner_s_limit_is_refused_by_the_broker_and_never_sent(
         cap_enabled: true,
         principal: Some(json!({"client": ME})),
         grants: Some(json!({"git.push": {"scope": {"pad": "a".repeat(pad)}, "limits": {}}})),
+        own_grants: vec![],
         audit_connections: false,
         own: None,
     };
@@ -808,9 +809,18 @@ async fn a_runner_from_before_the_field_fails_the_call_closed() {
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
     assert_eq!(r.json()["error"]["message"], OLD_RUNNER.replace("{what}", "a resume"));
     assert_eq!(h.status_of(&name), "stopped");
-    // A call without the field is served as ever.
+    // A call without the field is refused the same way since HS-206 when it has capabilities
+    // on (its body carries `own_grants`, which such a runner does not know either), and served
+    // as ever when it has none.
     let r = resume(&h, ME, &name, json!({})).await;
-    assert_eq!(r.status, 200, "{}", text(&r));
+    let caps = h.sql::<i64>(&format!("SELECT cap_enabled FROM sandboxes WHERE name = '{name}'")) == 1;
+    if caps {
+        assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
+        assert_eq!(r.json()["error"]["message"], OLD_RUNNER.replace("{what}", "a resume"));
+        assert_eq!(h.status_of(&name), "stopped");
+    } else {
+        assert_eq!(r.status, 200, "{}", text(&r));
+    }
 }
 
 // ------------------------------------------------------------------ metrics

@@ -228,7 +228,7 @@ permissions = {{ contents = "read" }}
         let uid = [UID_A, UID_B][slot];
         let raw: RawSlot = serde_json::from_value(json!({"slot":slot+1,"uid":uid,"generation":1,
             "principal":{"client":"agent-a","sandbox":format!("sw-a-{}", slot+1),"session":"s-1","trusted":true},
-            "grants":{"host.fetch":{"scope":{"repos":["example-org/one"]}},"repo.fetch":{},"repo.push":{}},"own":part})).unwrap();
+            "grants":{"host.fetch":{"scope":{"repos":["example-org/one"]}}},"own_grants":["repo.fetch","repo.push"],"own":part})).unwrap();
         self.gw.table.set(1, raw, &self.gw.menu).unwrap();
     }
     async fn send(&self, slot: usize, method: &str, path: &str, body: &[u8]) -> common::Reply {
@@ -422,7 +422,7 @@ async fn grants_debug_logs_and_clear_keep_app_secrets_private() {
     let (read, mut write) = stream.into_split();
     let mut read = tokio::io::BufReader::new(read);
     for message in [json!({"op":"claim", "instance":1, "slots":[{"slot":1,"generation":1}]}),
-        json!({"op":"set", "slot":1,"uid":UID_A,"generation":1,"principal":{"client":"agent-a","sandbox":"sw-a-1","session":"s-1","trusted":true},"grants":{},"own":bad})] {
+        json!({"op":"set", "slot":1,"uid":UID_A,"generation":1,"principal":{"client":"agent-a","sandbox":"sw-a-1","session":"s-1","trusted":true},"grants":{},"own_grants":[],"own":bad})] {
         let mut line = serde_json::to_vec(&message).unwrap(); line.push(b'\n');
         write.write_all(&line).await.unwrap();
         let mut answer = String::new(); read.read_line(&mut answer).await.unwrap();

@@ -381,7 +381,7 @@ impl Rig {
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
     async fn grant(&self, grants: Value) -> Result<u64, SetError> {
         let principal = Principal { client: "agent-a".into(), sandbox: "sw-agent-a-7".into(), session: "s-41".into(), trusted: false };
-        self.reg.set(3, uid(), principal, grants).await
+        self.reg.set_menu(3, uid(), principal, grants).await
     }
 
     async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {

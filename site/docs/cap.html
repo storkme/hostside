@@ -479,7 +479,7 @@ config is.</li>
 <p>Mode <code>0600</code>, and the peer's uid must be <code>runner_uid</code>: any other peer is
 closed unread. JSON lines, 256 KiB at most each, one answer a line. The
 runner's client is <a href="runner.html">runner.md</a>, <em>The capability front</em>.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"claim","instance":n,"slots":[[slot,generation],…]}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>what the runner holds, each slot with the generation it last set it with, and which runner process it is: <code>instance</code> is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's <code>instance</code>, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number <strong>and</strong> generation <strong>and</strong> <code>instance</code>, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not <code>[slot, generation]</code> pairs, names a slot twice, or comes without <code>instance</code> or with one that is not an unsigned integer, is refused whole (<code>claim: slots: not [slot, generation] pairs</code>, <code>claim: a slot twice</code>, <code>claim: instance: not an unsigned integer</code>) and changes nothing. So is a claim under an <code>instance</code> other than the one the connection holding the registration claimed with, while that connection has not ended (<code>claim: another runner holds the registration</code>: <em>One runner at a time</em>, below). The runner's <code>set</code> for each claimed slot follows (<em>A reconnect</em>, below)</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"&lt;capability&gt;":{…}}[,"own":{…}\|null]}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes. A refused grant's <code>error</code> is <code>grant &lt;name&gt;: &lt;word&gt;</code>: the name as the runner sent it, and why in one closed word (<code>unknown_capability</code>, not on the menu; <code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>, <code>over_ceiling</code>: <em>Grants</em> above). A refused <code>own</code> part's is <code>own: &lt;where&gt;: &lt;word&gt;</code>, from a closed list that quotes nothing of the part (<em>A trusted client's own capabilities</em>, below). The runner answers a create with the two (<a href="runner.html">runner.md</a>, <em>A client's own capabilities</em>); the broker hands both to the client (SPEC.md, <em>Capabilities</em>); the gateway's own log keeps the word alone</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr><tr><td><code>{"op":"counts","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's counters so far, the same shape as <code>clear</code>'s; <code>{}</code> for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md <em>The network counts</em>). A connection that is not the latest is refused, as for <code>clear</code>. Not logged</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>line</th><th>answer</th><th></th></tr></thead><tbody><tr><td><code>{"op":"claim","instance":n,"slots":[[slot,generation],…]}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>what the runner holds, each slot with the generation it last set it with, and which runner process it is: <code>instance</code> is a random number the runner process picks once when its registry starts and sends in every claim, because a generation is one process's own count from zero (two runner processes on one host, a fault already, can each have slot 0 at generation 1), and the gateway keeps a claimed slot only when the record was set under the claiming process's <code>instance</code>, never another's. In one step: the connection becomes the one whose words count; every slot in the table that the list names, by number <strong>and</strong> generation <strong>and</strong> <code>instance</code>, is kept exactly as it is (its grants, so a call in flight under them goes on, and its counters) and becomes this connection's; every other slot, unlisted, listed with another generation or set by another runner process, is removed and every call under it ends. An empty list is valid and clears the table. A list that is not <code>[slot, generation]</code> pairs, names a slot twice, or comes without <code>instance</code> or with one that is not an unsigned integer, is refused whole (<code>claim: slots: not [slot, generation] pairs</code>, <code>claim: a slot twice</code>, <code>claim: instance: not an unsigned integer</code>) and changes nothing. So is a claim under an <code>instance</code> other than the one the connection holding the registration claimed with, while that connection has not ended (<code>claim: another runner holds the registration</code>: <em>One runner at a time</em>, below). The runner's <code>set</code> for each claimed slot follows (<em>A reconnect</em>, below)</td></tr><tr><td><code>{"op":"set","slot":n,"uid":n,"generation":n,"principal":{"client","sandbox","session"[,"trusted":true]},"grants":{"&lt;capability&gt;":{…}},"own_grants":[…],"own":{…}\|null}</code></td><td><code>{"ok":true}</code> or <code>{"ok":false,"error":"…"}</code></td><td>one slot registered or changed. Refused <strong>whole</strong> if any part does not pass, and then nothing changes. A refused grant's <code>error</code> is <code>grant &lt;name&gt;: &lt;word&gt;</code>: the name as the runner sent it, and why in one closed word (<code>unknown_capability</code>, not on the menu; <code>bad_grant</code>, <code>bad_scope</code>, <code>scope_too_large</code>, <code>bad_limits</code>, <code>over_ceiling</code>: <em>Grants</em> above). A refused <code>own</code> part's is <code>own: &lt;where&gt;: &lt;word&gt;</code>, from a closed list that quotes nothing of the part (<em>A trusted client's own capabilities</em>, below). <code>grants</code> is the menu's alone; <code>own_grants</code> (required, <code>[]</code> when none) names the part's capabilities the slot is granted, each of them in that line's part (HS-206; <em>One name, one capability</em>, below). A line without <code>own_grants</code>, or without <code>own</code>, is refused. The runner answers a create with the two (<a href="runner.html">runner.md</a>, <em>A client's own capabilities</em>); the broker hands both to the client (SPEC.md, <em>Capabilities</em>); the gateway's own log keeps the word alone</td></tr><tr><td><code>{"op":"clear","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's end; <code>caps</code> is its counters (<em>Counters</em>)</td></tr><tr><td><code>{"op":"counts","slot":n}</code></td><td><code>{"ok":true,"caps":{…}}</code></td><td>the slot's counters so far, the same shape as <code>clear</code>'s; <code>{}</code> for a slot not held. It reads and changes nothing (HS-59: a running session's counts for its own client, SPEC.md <em>The network counts</em>). A connection that is not the latest is refused, as for <code>clear</code>. Not logged</td></tr></tbody></table></div>
 <ul>
 <li><strong>A connection owns what it wrote.</strong> Its end removes the slots it wrote,
 and those a <code>claim</code> handed to it, and ends their calls: a runner that
@@ -585,12 +585,16 @@ sequence would fail with a clear error. Before this, the runner sent the
 whole table in one <code>sync</code> line, unbounded: with a slot near 48 KiB (a
 feature coming) six running sandboxes were enough for the gateway to close
 the connection on every attempt, and nothing on the host was registered.</p>
-<p><strong>The version mismatch.</strong> The binaries are deployed together, and <code>sync</code>
-is gone: there is no pair in which an old runner's line is understood. An
-old runner meeting this gateway sends
-<code>sync</code> and is answered <code>unknown op</code>, so it registers nothing; this runner
-meeting an old gateway sends <code>claim</code>, is answered <code>unknown op</code>, logs it and
-retries. Both fail closed, and both are visible in the runner's log.</p>
+<p><strong>The version mismatch.</strong> The broker, the runner and the gateway are one
+release and are installed together; a mixed install is not supported. What
+one does is refuse to register capabilities rather than serve them (it fails
+closed). The pairs a test pins: this gateway answers a runner's <code>sync</code>
+<code>unknown op</code> (<code>crates/cap-gateway/src/register.rs</code>) and refuses a <code>set</code>
+without <code>own_grants</code> (<code>crates/cap-gateway/tests/own.rs</code>); a runner refuses a broker's create,
+start or change of grants that names no <code>own_grants</code>
+(<code>crates/runner/tests/api.rs</code>); the broker answers a runner that refuses
+<code>own_grants</code> <code>broker_upstream</code> (502), and on a change of grants stops its
+guest (<code>crates/broker/tests/own_held.rs</code>).</p>
 <ul>
 <li><strong><code>trusted</code></strong> (HS-159). The principal may carry <code>"trusted": true</code>, which
 the broker sets for a client with <code>trusted = true</code> in its config and the
@@ -598,32 +602,7 @@ runner passes on as it passes on the client's name. It is sent only when
 true; <code>false</code> and absent are the same, not trusted. It changes one thing:
 the slot's grants are judged with no kind's default <code>per_day</code> (<em>Grants</em>,
 <em>A trusted client's day</em>). It is part of the principal, so a change of it
-is a new holder as above. The binaries are deployed together; a mixed
-pair never gives a trusted client more than before:
-<ul>
-<li><strong>an older runner, this gateway</strong>: the runner sends no <code>trusted</code>, so
-every slot is judged as before, the kind's default <code>per_day</code> included.</li>
-<li><strong>this runner, an older gateway</strong>: an older gateway refuses a principal
-with a key it does not know. A trusted client's <code>set</code> is refused whole
-(<code>set: not a slot</code>), so its create or resume from stopped with
-capabilities fails as a runner failure (<code>boot_failed</code>, the broker's
-<code>broker_upstream</code> 502), and its <code>set</code> after a reconnect is refused as
-well (the runner logs the word and clears the slot), so a running
-sandbox of it loses its grants at the runner's next reconnection. A
-grants change of such a running sandbox, or a resume of
-it while it runs that changes its grants, scopes or limits, is the
-runner's <code>internal</code>: the broker stops the guest (fail closed, as for any
-failed change of grants) and answers <code>broker_upstream</code> 502,
-<code>upstream_code: "internal"</code>. A client without the key is not touched:
-nothing new is sent for it.</li>
-<li><strong>this broker, an older runner</strong>: an older runner refuses a body whose
-principal has a key it does not know (<code>bad_request</code>), so a trusted
-client's create or resume from stopped with capabilities fails
-<code>broker_internal</code> (500), the broker's log saying it made a call the
-runner refused; a client without the key is not touched.</li>
-<li><strong>an older broker, this runner and gateway</strong>: no principal says
-<code>trusted</code>, so everything is as before.</li>
-</ul></li>
+is a new holder as above.</li>
 <li><strong><code>generation</code> is the runner's own count</strong>, kept and not judged. What
 orders two writers is the registration connection (above), not a number
 either could send.</li>
@@ -639,10 +618,9 @@ judges none, and each is held for one sandbox's session alone. An
 own capability is not one of the menu's grants (<code>NG-70</code>): no scope narrows
 one, and the operator's ceilings are not applied to one; its ceiling is its
 definition's own. A slot <strong>holds</strong> every capability of its part, and is
-<strong>granted</strong> one only where the <code>set</code>'s <code>grants</code> names it, with the value
-<code>{}</code> (proposal 0016, <code>R-90</code>).</p>
+<strong>granted</strong> one only where the <code>set</code>'s <code>own_grants</code> array names it. The <code>grants</code> map contains menu grants alone.</p>
 <p><strong>The part.</strong> A <code>set</code> carries it as <code>own</code>, beside <code>grants</code>:</p>
-<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"op"</span><span class="hl-punct">:</span><span class="hl-string">"set"</span><span class="hl-punct">,</span><span class="hl-key">"slot"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"uid"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"generation"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"principal"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>…<span class="hl-punct">,</span><span class="hl-key">"trusted"</span><span class="hl-punct">:</span><span class="hl-keyword">true</span><span class="hl-punct">}</span><span class="hl-punct">,</span><span class="hl-key">"grants"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>…<span class="hl-punct">}</span><span class="hl-punct">,</span>
+<pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"op"</span><span class="hl-punct">:</span><span class="hl-string">"set"</span><span class="hl-punct">,</span><span class="hl-key">"slot"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"uid"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"generation"</span><span class="hl-punct">:</span>n<span class="hl-punct">,</span><span class="hl-key">"principal"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>…<span class="hl-punct">,</span><span class="hl-key">"trusted"</span><span class="hl-punct">:</span><span class="hl-keyword">true</span><span class="hl-punct">}</span><span class="hl-punct">,</span><span class="hl-key">"grants"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>…<span class="hl-punct">}</span><span class="hl-punct">,</span><span class="hl-key">"own_grants"</span><span class="hl-punct">:</span><span class="hl-punct">[</span><span class="hl-string">"search.query"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
  <span class="hl-key">"own"</span><span class="hl-punct">:</span><span class="hl-punct">{</span>
    <span class="hl-key">"upstreams"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"search"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"kind"</span><span class="hl-punct">:</span><span class="hl-string">"http"</span><span class="hl-punct">,</span><span class="hl-key">"base"</span><span class="hl-punct">:</span><span class="hl-string">"https://search.example.com/v1"</span><span class="hl-punct">,</span>
                           <span class="hl-key">"auth"</span><span class="hl-punct">:</span><span class="hl-punct">{</span><span class="hl-key">"kind"</span><span class="hl-punct">:</span><span class="hl-string">"bearer"</span><span class="hl-punct">}</span><span class="hl-punct">,</span><span class="hl-key">"timeout_secs"</span><span class="hl-punct">:</span><span class="hl-number">30</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
@@ -683,15 +661,16 @@ never echoed as it came: where the name is off the rule, the literal
 <code>(name)</code> stands in its place, as <code>own: upstream (name): bad_definition</code>,
 <code>own: capability (name): …</code> and <code>own: key (name): …</code>).
 <code>&lt;word&gt;</code> is one of a closed list, and nothing of a definition is in it:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>word</th><th></th></tr></thead><tbody><tr><td><code>untrusted</code></td><td>the principal is not <code>trusted: true</code> (<code>NG-66</code>, <code>H-62</code>): the part is refused whole and read no further</td></tr><tr><td><code>not_a_part</code></td><td><code>own</code> is not an object; a key other than <code>upstreams</code>, <code>capabilities</code> and <code>keys</code>; one of the three that is not an object (<code>null</code> and absent are the same, none); a definition (an upstream's, an <code>auth</code>'s, a capability's, a <code>ceiling</code>'s) that is not an object</td></tr><tr><td><code>too_many</code></td><td>more than 8 upstreams, or more than 8 capabilities</td></tr><tr><td><code>bad_definition</code></td><td>a name off the menu's rule (an upstream's <code>^[a-z0-9][a-z0-9_-]{0,63}$</code>, a capability's <code>^[a-z0-9][a-z0-9._-]{0,63}$</code>); a <code>base</code> that does not parse; an <code>auth</code> of another shape; a <code>timeout_secs</code> out of 1 to 300; and anything the menu's own check refuses, in its words: a key missing, <code>methods</code> empty or not one of the six, a <code>path_template</code> that does not parse, a <code>description</code> over 512 bytes or with a control character, a ceiling's key out of its range, an <code>allow_headers</code> entry that is not a lowercase header a caller may send on, an <code>allow_query_keys</code> entry off its form, body rules on a method that carries no body</td></tr><tr><td><code>kind</code></td><td>an unsupported upstream or capability kind; an own HTTP route or API on a GitHub App; or an own Git capability on an HTTP upstream</td></tr><tr><td><code>not_allowed</code></td><td>a key a definition does not take, including <code>allow_private</code>, <code>ca_file</code>, <code>private_key_file</code>, and GitHub route keys on an own route; or the credential header in <code>allow_headers</code></td></tr><tr><td><code>address</code></td><td>a <code>base</code> that is not <code>https</code> and a name, while <code>[own] allow_private</code> is off</td></tr><tr><td><code>socket</code></td><td><code>[own] sockets</code> is unset; the client name is not a plain segment; its directory is absent, a symlink, not a directory, or owned by root or the gateway's user; or the socket root is no longer safe at a later <code>set</code> (a symlink, owned by neither root nor the gateway's user, or writable by group or others)</td></tr><tr><td><code>per_day</code></td><td><code>ceiling.per_day</code>, written</td></tr><tr><td><code>upstream</code></td><td>a capability whose <code>upstream</code> the part does not hold</td></tr><tr><td><code>no_key</code></td><td>an authenticated HTTP upstream or GitHub App without a key in <code>keys</code></td></tr><tr><td><code>key</code></td><td>an HTTP key outside 1 to 4096 bytes or not a header value; an App key outside 1 to 8192 bytes or not a supported PEM key; or a key for an HTTP upstream without <code>auth</code></td></tr><tr><td><code>no_upstream</code></td><td>a key for an upstream the part does not name</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>word</th><th></th></tr></thead><tbody><tr><td><code>untrusted</code></td><td>the principal is not <code>trusted: true</code> (<code>NG-66</code>, <code>H-62</code>): the part is refused whole and read no further</td></tr><tr><td><code>not_a_part</code></td><td><code>own</code> is not an object; a key other than <code>upstreams</code>, <code>capabilities</code> and <code>keys</code>; one of the three that is not an object (<code>null</code> and absent are the same, none); a definition (an upstream's, an <code>auth</code>'s, a capability's, a <code>ceiling</code>'s) that is not an object</td></tr><tr><td><code>too_many</code></td><td>more than 8 upstreams, or more than 8 capabilities</td></tr><tr><td><code>bad_definition</code></td><td>a name off the menu's rule (an upstream's <code>^[a-z0-9][a-z0-9_-]{0,63}$</code>, a capability's <code>^[a-z0-9][a-z0-9._-]{0,63}$</code>); a <code>base</code> that does not parse; an <code>auth</code> of another shape; a <code>timeout_secs</code> out of 1 to 300; and anything the menu's own check refuses, in its words: a key missing, <code>methods</code> empty or not one of the six, a <code>path_template</code> that does not parse, a <code>description</code> over 512 bytes or with a control character, a ceiling's key out of its range, an <code>allow_headers</code> entry that is not a lowercase header a caller may send on, an <code>allow_query_keys</code> entry off its form, body rules on a method that carries no body</td></tr><tr><td><code>kind</code></td><td>an unsupported upstream or capability kind; an own HTTP route or API on a GitHub App; or an own Git capability on an HTTP upstream</td></tr><tr><td><code>not_allowed</code></td><td>a key a definition does not take, including <code>allow_private</code>, <code>ca_file</code>, <code>private_key_file</code>, and GitHub route keys on an own route; or the credential header in <code>allow_headers</code>; or an <code>own_grants</code> name absent from the part</td></tr><tr><td><code>address</code></td><td>a <code>base</code> that is not <code>https</code> and a name, while <code>[own] allow_private</code> is off</td></tr><tr><td><code>socket</code></td><td><code>[own] sockets</code> is unset; the client name is not a plain segment; its directory is absent, a symlink, not a directory, or owned by root or the gateway's user; or the socket root is no longer safe at a later <code>set</code> (a symlink, owned by neither root nor the gateway's user, or writable by group or others)</td></tr><tr><td><code>per_day</code></td><td><code>ceiling.per_day</code>, written</td></tr><tr><td><code>upstream</code></td><td>a capability whose <code>upstream</code> the part does not hold</td></tr><tr><td><code>no_key</code></td><td>an authenticated HTTP upstream or GitHub App without a key in <code>keys</code></td></tr><tr><td><code>key</code></td><td>an HTTP key outside 1 to 4096 bytes or not a header value; an App key outside 1 to 8192 bytes or not a supported PEM key; or a key for an HTTP upstream without <code>auth</code></td></tr><tr><td><code>no_upstream</code></td><td>a key for an upstream the part does not name</td></tr></tbody></table></div>
 <p>Those thirteen are every word a refusal of a part ends with (<code>own::WORDS</code>;
 a test holds the list to the gateway's). The gateway's log keeps the word
 alone, in the <code>set refused</code> line every refused <code>set</code> makes (<em>Logs</em>).</p>
 <p><strong>What a <code>set</code> does to the part.</strong> Judged before anything is touched:</p>
 <ul>
-<li><strong>No <code>own</code> key</strong>: the slot keeps its own set, as a <code>claim</code> keeps it.</li>
-<li><strong><code>own</code> the same JSON as what the slot holds</strong>: the same set, kept;
-calls under it go on.</li>
+<li><strong>No <code>own_grants</code> key</strong>: refused with <code>a set names the slot's own grants, or []</code>; the slot is unchanged.</li>
+<li><strong>No <code>own</code> key</strong>: refused with <code>a set names the slot's own part, or null</code>; the slot is unchanged.</li>
+<li><strong><code>own</code> the same as what the slot holds (absent and null upstreams or capabilities compare alike)</strong>: the same set, kept;
+calls under it go on, and its counters and windows are kept.</li>
 <li><strong>Only <code>keys</code> differ</strong>, with identical <code>upstreams</code> and <code>capabilities</code>:
 a new set is built with the new keys and a fresh token cache. Calls already
 in flight finish with their old set; new calls use the new keys. The
@@ -710,23 +689,30 @@ with the old one's calls.</li>
 is one capability. Where the slot's own set has a name, that name in that
 slot is the client's: nothing the menu says of a capability of the same
 name (its definition, its grant, its scope, its ceilings, its daily count)
-attaches to it. So in a <code>set</code> whose own part has a name (the part it
-sends, or, with no <code>own</code> key, the part the slot keeps), that name in
-<code>grants</code> grants the client's capability, and its value must be <code>{}</code>: any
-other value is refused whole, <code>grant &lt;name&gt;: bad_grant</code>, and changes nothing
-(<code>R-90</code>). A name of <code>grants</code> the part does not have is the menu's, judged
-as any grant. A capability of the part that <code>grants</code> does not name is held
-and not granted: a call to it is <code>not_granted</code>, as for any name not granted,
+attaches to it. <strong>A granted name carries its supplier</strong> (HS-206): a <code>set</code>
+names the client's capabilities it grants in <code>own_grants</code>, an array required
+on every line (<code>[]</code> when none), and the menu's in <code>grants</code>. Every name of
+<code>own_grants</code> must be in the part the same line sends, or the whole set is
+refused as <code>own: capability &lt;name&gt;: not_allowed</code> (a slot with <code>own: null</code>
+can be granted none). Every key of <code>grants</code> is the menu's capability; a key
+the part also has is refused whole as <code>grant &lt;name&gt;: bad_grant</code>. Neither
+field is read as the other supplier's, and a name in neither is granted by
+neither. Each grant the table holds records its supplier, and every reader
+of a slot (a call, <code>GET /_grants</code>, the counters, the audit) takes it from
+there, never from where else the name appears. A capability of the part that <code>own_grants</code> does not name is held and not granted: a call to it is <code>not_granted</code>, as for any name not granted,
 and <code>GET /_grants</code> does not list it. A <code>set</code> that leaves one ungranted ends
 its calls in flight; one that keeps it granted, with the same part or new
 keys for the same definitions, keeps them. The supplier, and never the
 name's spelling, says whose a capability is: <code>host</code> for the menu's,
 <code>client</code> for an own one.</p>
-<p><strong>A call.</strong> The caller's slot's own set is looked at first. A name it has
-is the client's capability, looked up there alone (<code>H-58</code>) and never in the
-menu, and called only where it is granted. Any other name is the menu's, looked up and judged as any call is: a
-name neither has is <code>not_granted</code>. A client on the host has no own set, so
-every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
+<p><strong>A call.</strong> The caller's grant of the name says whose capability it is.
+A grant from <code>own_grants</code> is the client's: the capability is looked up in
+the slot's own set alone (<code>H-58</code>) and never in the menu. A grant from
+<code>grants</code> is the menu's, looked up and judged as any call is, and never in
+the part. A name the slot is not granted is <code>not_granted</code>, counted against
+the part's capability where the part has the name (held and not granted)
+and the menu's otherwise; a name neither has is <code>not_granted</code> too. A client
+on the host has no own set, so every name it calls is the menu's. Another sandbox, of the same client or of another, holding the same
 name with another key reaches its own upstream: <strong>one sandbox's own
 capabilities cannot be called from another</strong> (<code>H-59</code>), as its grants
 cannot. The call is made as the menu's capability of its kind: an
@@ -2092,7 +2078,7 @@ answer, audit row, metric, log line or byte of the database</strong>, and
 the slot table's own <code>Debug</code> printing nothing; the address rule for an
 own upstream by a resolver the test supplies, <code>502 upstream_error</code>
 with the reason in the log alone, and <code>[own] allow_private</code> reaching
-loopback; a <code>set</code> without the part keeping the set and its calls, a
+loopback; a <code>set</code> without the part refused with the set and calls unchanged, a
 byte-equal part the same set, a replaced one and <code>null</code> ending its
 calls (<code>revoked</code>); a claim keeping it and the runner's end clearing
 it; sixty own calls leaving the day's store untouched, with

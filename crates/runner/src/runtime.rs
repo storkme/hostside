@@ -74,6 +74,7 @@ pub struct CreateReq {
     pub cap_enabled: bool,
     pub principal: Option<Principal>,
     pub grants: serde_json::Value,
+    pub own_grants: Vec<String>,
     /// The session's setting (HS-111): the proxy's recording of connection attempts is
     /// turned on when its `ready` says it keeps records.
     pub audit_connections: bool,
@@ -93,6 +94,7 @@ pub struct StartReq {
     pub cap_enabled: bool,
     pub principal: Option<Principal>,
     pub grants: serde_json::Value,
+    pub own_grants: Vec<String>,
     /// As `CreateReq::audit_connections`.
     pub audit_connections: bool,
     /// As `CreateReq::own`: what the start sends is what the session holds (nothing is
@@ -209,6 +211,7 @@ pub struct Live {
     pub cap_enabled: bool,
     pub principal: Option<Principal>,
     pub grants: Mutex<serde_json::Value>,
+    pub own_grants: Mutex<Vec<String>>,
     /// The session's number (`Meta::session`), which its end's record carries.
     pub session: u64,
     /// The setting the session runs with (HS-111), as the boot came out: the proxy keeps
@@ -727,6 +730,7 @@ impl Runtime {
         cap_enabled: bool,
         principal: Option<Principal>,
         grants: serde_json::Value,
+        own_grants: Vec<String>,
         fresh_console: bool,
         audit_connections: bool,
         new_workspace: bool,
@@ -764,6 +768,7 @@ impl Runtime {
             cap_enabled,
             principal,
             grants: Mutex::new(grants),
+            own_grants: Mutex::new(own_grants),
             session,
             audit_connections: booted.audit_connections,
         });
@@ -839,13 +844,35 @@ impl Runtime {
         }
     }
 
-    pub async fn create(self: &Arc<Self>, req: CreateReq) -> Result<GuestView, ApiError> {
+    /// The names of the client's part a create or a start grants (HS-206), sorted, without
+    /// duplicates: never a key of `grants` too (those are the menu's), and none without the part
+    /// they name or without capabilities.
+    fn check_own_grants(own_grants: &mut Vec<String>, grants: &serde_json::Value, cap_enabled: bool, sends_part: bool) -> Result<(), ApiError> {
+        own_grants.sort();
+        own_grants.dedup();
+        if own_grants.is_empty() {
+            return Ok(());
+        }
+        if !cap_enabled {
+            return Err(ApiError::bad_request("own_grants needs cap_enabled"));
+        }
+        if !sends_part {
+            return Err(ApiError::bad_request("own_grants name capabilities of the own part, and the body has none"));
+        }
+        if own_grants.iter().any(|n| grants.get(n).is_some()) {
+            return Err(ApiError::bad_request("a name cannot be in both grants and own_grants"));
+        }
+        Ok(())
+    }
+
+    pub async fn create(self: &Arc<Self>, mut req: CreateReq) -> Result<GuestView, ApiError> {
         if !valid_id(&req.id) {
             return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
         }
         Self::check_names(&req.policy)?;
         self.check_sizes(req.vcpus, req.mem_mib)?;
         let bundle_path = self.resolve_boot_opts(req.daemon_entrypoint.as_deref(), req.bundle.as_deref())?;
+        Self::check_own_grants(&mut req.own_grants, &req.grants, req.cap_enabled, req.own.is_some())?;
         let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
         // The deadline is taken now, on the monotonic clock, before anything is made.
         let deadline = Self::deadline_at(req.deadline_ms)?;
@@ -1005,7 +1032,7 @@ impl Runtime {
             let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
             let cap_uid = slot.cap_uid.expect("checked in Config::check");
             if let Err(e) = reg
-                .set_with_own(slot.n, cap_uid, principal.clone().unwrap(), grants.clone(), OwnArg::Replace(req.own))
+                .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone(), OwnArg::Replace(req.own, req.own_grants.clone()))
                 .await
             {
                 // The cause stays in the log. The client's answer is the same,
@@ -1030,6 +1057,7 @@ impl Runtime {
                 req.cap_enabled,
                 principal,
                 grants,
+                req.own_grants,
                 true, // a create's boot: the console starts empty
                 req.audit_connections,
                 matches!(req.disk, DiskSpec::New(_)),
@@ -1062,11 +1090,12 @@ impl Runtime {
         }
     }
 
-    pub async fn start(self: &Arc<Self>, id: &str, req: StartReq) -> Result<GuestView, ApiError> {
+    pub async fn start(self: &Arc<Self>, id: &str, mut req: StartReq) -> Result<GuestView, ApiError> {
         let guest = self.get(id)?;
         Self::check_names(&req.policy)?;
         self.check_sizes(req.vcpus, req.mem_mib)?;
         let bundle_path = self.resolve_boot_opts(req.daemon_entrypoint.as_deref(), req.bundle.as_deref())?;
+        Self::check_own_grants(&mut req.own_grants, &req.grants, req.cap_enabled, req.own.is_some())?;
         let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
         let deadline = Self::deadline_at(req.deadline_ms)?;
         let _turn = self.turn_of(&guest).await?;
@@ -1105,7 +1134,7 @@ impl Runtime {
             let cap_uid = slot.cap_uid.expect("checked in Config::check");
             let sent_own = req.own.is_some();
             if let Err(e) = reg
-                .set_with_own(slot.n, cap_uid, principal.clone().unwrap(), grants.clone(), OwnArg::Replace(req.own))
+                .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone(), OwnArg::Replace(req.own, req.own_grants.clone()))
                 .await
             {
                 // The cause stays in the log. The client's answer is the same,
@@ -1135,6 +1164,7 @@ impl Runtime {
                 req.cap_enabled,
                 principal,
                 grants,
+                req.own_grants,
                 false, // a start's: the console goes on after the earlier boots'
                 req.audit_connections,
                 false,
@@ -1705,15 +1735,23 @@ impl Runtime {
     /// Updates capability grants live (`PUT /v1/vms/{id}/grants`), bumping generation on
     /// `register.sock` and issuing `revoke` to `hostside-gateway-front` when any previously-present
     /// grant was removed or its value changed (`F-22`). The sandbox's own capabilities
-    /// (proposal 0013) are not the call's: the line carries no `own` key and the gateway keeps
-    /// them. A revoke (`revoke: true`, with empty grants) is: the registry drops the part from
-    /// its memory first, then sends `"own": null` with the grants, and the front is revoked
-    /// whatever the grants were.
-    pub async fn set_grants(&self, id: &str, grants: serde_json::Value, revoke: bool) -> Result<GuestView, ApiError> {
+    /// (proposal 0013) are not the call's: the line carries the part retained by the registry.
+    /// `grants` are the menu's alone, and `own_grants` the names of the part granted (HS-206): a
+    /// name in both is refused, and so is one when the slot holds no part. A revoke (`revoke:
+    /// true`, with empty grants and `own_grants`) is: the registry drops the part and its names
+    /// from its memory first, then sends `"own": null` and `"own_grants": []` with the grants,
+    /// and the front is revoked whatever the grants were. The front is revoked too when a name
+    /// leaves `own_grants`.
+    pub async fn set_grants(&self, id: &str, grants: serde_json::Value, mut own_grants: Vec<String>, revoke: bool) -> Result<GuestView, ApiError> {
+        own_grants.sort();
+        own_grants.dedup();
         if !grants.is_object() {
             return Err(ApiError::bad_request("grants must be a JSON object"));
         }
-        if revoke && !grants.as_object().is_some_and(|o| o.is_empty()) {
+        if own_grants.iter().any(|name| grants.get(name).is_some()) {
+            return Err(ApiError::bad_request("a name cannot be in both grants and own_grants"));
+        }
+        if revoke && (!own_grants.is_empty() || !grants.as_object().is_some_and(|o| o.is_empty())) {
             return Err(ApiError::bad_request("a revoke takes empty grants"));
         }
         let guest = self.get(id)?;
@@ -1735,15 +1773,17 @@ impl Runtime {
             .cap_uid
             .ok_or_else(|| ApiError::internal("cap_uid missing"))?;
         let prev_grants = live.grants.lock().unwrap().clone();
+        let prev_own_grants = live.own_grants.lock().unwrap().clone();
         let generation = reg
-            .set_with_own(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Change })
+            .set(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Change(own_grants.clone()) })
             .await
             .map_err(|e| {
                 tracing::error!(id, slot = live.slot.n, error = %e, "capability registration failed");
                 Self::grant_change_failed(e, &grants)
             })?;
         *live.grants.lock().unwrap() = grants.clone();
-        if revoke || grants_shrunk_or_changed(&prev_grants, &grants) {
+        *live.own_grants.lock().unwrap() = own_grants.clone();
+        if revoke || prev_own_grants.iter().any(|name| !own_grants.contains(name)) || grants_shrunk_or_changed(&prev_grants, &grants) {
             live.handle
                 .revoke_cap_front()
                 .await
@@ -1770,7 +1810,7 @@ impl Runtime {
         let uid = live.slot.cap_uid.ok_or_else(|| ApiError::internal("cap_uid missing"))?;
         let grants = live.grants.lock().unwrap().clone();
         let keys = OwnPart::of_body(Some(keys)).expect("keys are an object").expect("keys are present");
-        reg.set_with_own(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(keys)).await.map_err(|e| {
+        reg.set(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(keys)).await.map_err(|e| {
             if matches!(&e, SetError::Other(s) if s == "the guest has no own capabilities") {
                 ApiError::no_own()
             } else {
@@ -2126,7 +2166,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         fake.set(|b| b.no_counters = true); // the proxy is gone by the time the end is taken up
         // Which session the record's end is (this one's, the one before, one from a record that
@@ -2204,7 +2244,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         rt.create(req).await.unwrap();
         rt.stop("g").await.unwrap();
@@ -2267,7 +2307,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2314,7 +2354,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2343,14 +2383,14 @@ mod tests {
         let rt = Runtime::new(cfg, launcher.clone(), None);
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
-        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, audit_connections: false, own: None };
+        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
         rt.create(create("copy", DiskSpec::CopyOf("src".into()))).await.unwrap();
         rt.stop("copy").await.unwrap();
         rt.create(create("grown", DiskSpec::GrownCopyOf("src".into(), 128))).await.unwrap();
         rt.stop("grown").await.unwrap();
-        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, audit_connections: false, own: None }).await.unwrap();
+        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None }).await.unwrap();
         let boots = launcher.state.boots.lock().unwrap();
         assert_eq!(boots.iter().map(|b| b.new_workspace).collect::<Vec<_>>(), [true, false, false, false]);
     }
@@ -2378,7 +2418,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         rt.create(create("g", DiskSpec::New(64))).await.unwrap();
         rt.stop("g").await.unwrap();
@@ -2395,7 +2435,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         type Call = tokio::task::JoinHandle<Result<(), ApiError>>;
         let spawn = |f: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send>>| -> Call { tokio::spawn(f) };
@@ -2469,7 +2509,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         let made = rt.image.made();
         assert_eq!(rt.create(req("a")).await.unwrap().meta.image, Some(hex(b"image A")));
@@ -2514,7 +2554,7 @@ mod tests {
             audit_connections: false,
             own: None,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
         };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
@@ -2662,9 +2702,9 @@ mod tests {
     }
 
     /// A grants change the gateway refused for a grant the call sent is `grant_refused`; any
-    /// other failure stays `internal`, which the broker answers by failing closed (a revoke's
-    /// too: its line carries no part to refuse, and a part refused by any road is not a
-    /// change's clean refusal).
+    /// other failure stays `internal`, which the broker answers by failing closed (a refusal of
+    /// the part or of a name of it too: the broker sends a change only names the session's part
+    /// has, so such a refusal says the two disagree, and is not a change's clean refusal).
     #[test]
     fn a_refused_grants_change_is_grant_refused_only_for_a_grant_the_call_sent() {
         let sent = serde_json::json!({"git.push": {}});
@@ -2676,6 +2716,7 @@ mod tests {
             SetError::Other("register.sock connect /run/x: no such file".into()),
             SetError::Other("the gateway refused the registration: stale connection".into()),
             SetError::Own { place: "part".into(), word: "untrusted" },
+            SetError::Own { place: "capability git.push".into(), word: "not_allowed" },
         ] {
             let e = Runtime::grant_change_failed(other.clone(), &sent);
             assert_eq!((e.status, e.code, e.refused.is_none()), (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal", true), "{other:?}");
@@ -2715,7 +2756,7 @@ mod tests {
         let text = format!("{req:?}");
         assert!(text.contains("OwnPart(..)"), "it says a part is there, and no more: {text}");
         assert!(!text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example") && !text.contains("search"), "{text}");
-        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, audit_connections: false, own: part });
+        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part });
         assert!(text.contains("OwnPart(..)") && !text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example"), "{text}");
         assert_eq!(format!("{:?}", OwnPart::of_body(Some(serde_json::json!({"keys": {"k": "OWN-DEBUG-KEY-7b1e"}}))).unwrap()), "Some(OwnPart(..))");
     }
@@ -2732,7 +2773,7 @@ mod tests {
             bundle: None,
             cap_enabled: true,
             principal: None,
-            grants: serde_json::Value::Null,
+            grants: serde_json::Value::Null, own_grants: vec![],
             audit_connections: false,
             own,
         }

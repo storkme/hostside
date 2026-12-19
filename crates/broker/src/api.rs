@@ -583,17 +583,11 @@ pub(crate) fn with_own(menu: &[String], own_granted: &[String]) -> Vec<String> {
     menu.iter().chain(own_granted).cloned().collect::<std::collections::BTreeSet<String>>().into_iter().collect()
 }
 
-/// The `grants` a runner is sent: each of the menu's with its scope and limits, and each of the
-/// client's granted with the value `{}`, which the gateway takes for a capability of the slot's
-/// own part and judges against nothing of the menu (proposal 0016, `R-90`).
-pub(crate) fn runner_grants(a: &crate::config::ClientCfg, menu: &[String], own_granted: &[String], scopes: &narrow::Scopes, limits: &sandbox_limits::Limits) -> Value {
-    let mut v = a.resolve_grants_json_with(menu, scopes, limits);
-    if let Some(o) = v.as_object_mut() {
-        for name in own_granted {
-            o.insert(name.clone(), json!({}));
-        }
-    }
-    v
+/// The `grants` a runner is sent: the menu's alone, each with its scope and limits. The client's
+/// names granted go beside them in `own_grants`, never as keys of this map (HS-206): the gateway
+/// takes every key of it for the menu's capability.
+pub(crate) fn runner_grants(a: &crate::config::ClientCfg, menu: &[String], scopes: &narrow::Scopes, limits: &sandbox_limits::Limits) -> Value {
+    a.resolve_grants_json_with(menu, scopes, limits)
 }
 
 /// A running guest's `pong`, in 2 s or not at all.
@@ -1157,7 +1151,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             }
             p
         }),
-        grants: cap_enabled.then(|| runner_grants(a, &plan.grants, &plan.own_granted, &plan.scopes, &plan.limits)),
+        grants: cap_enabled.then(|| runner_grants(a, &plan.grants, &plan.scopes, &plan.limits)),
+        own_grants: plan.own_granted.clone(),
         // HS-111: the client's setting, to a runner whose health said it keeps records.
         audit_connections: app.audits_connections(&ctx.client, &runner.name),
         own: own_part.cloned(),
@@ -1222,8 +1217,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         }
     };
     let t = now();
-    {
+    let row_write: rusqlite::Result<()> = (|| {
         let db = app.db();
+        let tx = db.conn.unchecked_transaction()?;
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = ?1, last_used = ?2, net_since = ?3, reminded = ?2,
              started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7 WHERE id = ?8",
@@ -1235,9 +1231,19 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         // the row's grants then too (proposal 0016, `R-111`), so a row the runner refused stores
         // the menu's alone, and a stored granted name is the client's exactly when `own` has it.
         db.set_own(id, &own_names)?;
-        if !plan.own_granted.is_empty() {
-            db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits)?;
-        }
+        db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    // The session's row in one transaction (HS-206): running, its session, its client's names and
+    // its grants together, so no request reads a running row whose `own` or grants are not this
+    // session's. One the database did not take is undone as any create that failed after the
+    // guest was made: the guest stopped and the row deleted, failed if that cannot be written.
+    if let Err(e) = row_write {
+        let _ = app.db().set_status(id, "failed");
+        app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
+        abandon(app, &row, "the database did not take the running row").await;
+        return Err(e.into());
     }
     app.observe_create(&ctx.client, asked.elapsed().as_secs_f64());
     let row = app.row(id)?;
@@ -1859,7 +1865,8 @@ async fn sandbox_op(
                         "runner",
                         app.runner_of(&row)?.grants(
                             row.vm_id.as_deref().unwrap_or(""),
-                            &runner_grants(a, &next, &req_own, &scopes, &limits),
+                            &runner_grants(a, &next, &scopes, &limits),
+                            &req_own,
                         ),
                     )
                     .await;
@@ -1883,7 +1890,10 @@ async fn sandbox_op(
                     }
                     // F-5(c): The runner may have applied `set` on the capability service
                     // before failing (e.g. `revoke_cap_front` timeout). Fail closed by
-                    // stopping the guest so an unrecorded grant can never stay live.
+                    // stopping the guest so an unrecorded grant can never stay live. A refusal
+                    // of a client's name too (HS-206): the change names only those the row says
+                    // the session's part has, so one refused says the row and the session
+                    // disagree, and the guest is not left running on either.
                     warn!(sandbox = %row.name, "grants swap failed; stopping guest to fail closed");
                     if app.stop_row(&row, crate::end::CUT_NETWORK).await {
                         let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
@@ -1895,7 +1905,17 @@ async fn sandbox_op(
                 }
             }
             let to = with_own(&next, &req_own);
-            app.db().set_grants_scoped(row.id, &to, &scopes, &limits)?;
+            // One statement: the grants, their scopes and their limits together. One the database
+            // did not take leaves a guest running on grants its row does not say: it is stopped.
+            let written = app.db().set_grants_scoped(row.id, &to, &scopes, &limits);
+            if let Err(e) = written {
+                if row.cap_enabled && app.stop_row(&row, crate::end::CUT_NETWORK).await {
+                    let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
+                    app.notice(&row.client, body);
+                    app.after_stop(&row).await;
+                }
+                return Err(e.into());
+            }
             if row.tainted && !a.has_egress_grant(&cur) && a.has_egress_grant(&next) {
                 app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), "added egress grant");
             }
@@ -3276,7 +3296,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         if row.cap_enabled && (with_own(&active_grants, &own_active) != row.grant_names() || scopes != cur_scopes || limits != cur_limits) {
             let res = meta
                 .timings
-                .timed("runner", runner.grants(&vm_id, &runner_grants(a, &active_grants, &own_active, &scopes, &limits)))
+                .timed("runner", runner.grants(&vm_id, &runner_grants(a, &active_grants, &scopes, &limits), &own_active))
                 .await;
             match res {
                 Ok(g) => g,
@@ -3333,7 +3353,8 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
                 }
                 p
             }),
-            grants: cap_enabled.then(|| runner_grants(a, &active_grants, &own_active, &scopes, &limits)),
+            grants: cap_enabled.then(|| runner_grants(a, &active_grants, &scopes, &limits)),
+            own_grants: own_active.clone(),
             // The field goes only to a runner whose health said it keeps records.
             audit_connections: audit_asked && app.runner_audit(&runner.name),
             // A resume that boots takes the client's own; the runner client writes the body
@@ -3373,8 +3394,9 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         (false, true) => (Some(row.net_since.unwrap_or(t)), row.net_warned),
         (false, false) => (Some(t), 0),
     };
-    {
+    let row_write: rusqlite::Result<()> = (|| {
         let mut db = app.db();
+        let tx = db.conn.unchecked_transaction()?;
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
@@ -3388,9 +3410,24 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, row: Row, m: Map<String, Val
         if !already_running {
             db.set_own(row.id, &own_caps)?;
         }
-        // The claim ends in the same guard that makes the row `running`: the cap never counts
-        // this sandbox twice, so no waiter judges a place taken that is only being handed over.
+        tx.commit()?;
         db.resuming.remove(&row.id);
+        Ok(())
+    })();
+    // The row in one transaction (HS-206): running, the session, the grants and the client's
+    // names together, so no request reads a running row whose `own` or grants are another
+    // session's. One the database did not take leaves the row as it was, and the guest is
+    // stopped (fail closed): a booted session never runs on a row that does not say it.
+    if let Err(e) = row_write {
+        let stopped = if already_running {
+            app.stop_row(&row, crate::end::CUT_NETWORK).await
+        } else {
+            runner.stop(&vm_id).await.is_ok()
+        };
+        if !stopped {
+            error!(sandbox = %row.name, "the resume's row was not written and its guest could not be stopped: stop or revoke it by hand");
+        }
+        return Err(e.into());
     }
     meta.admit(app, 2);
     if let Some(slot) = slot.as_mut() {

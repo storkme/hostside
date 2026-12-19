@@ -136,7 +136,7 @@ async fn the_runner_logs_nothing_of_a_client_s_own_capabilities() {
     // A part with a key and an upstream host of its own, as a client sends one.
     let part = serde_json::json!({
         "upstreams": {
-            "search": { "kind": "http", "base": "https://log.ownpart.test/v1", "auth": { "kind": "bearer", "token": "OWNPART-TOKEN-log" } }
+            "search": { "kind": "http", "base": "https://log.ownpart.example.com/v1", "auth": { "kind": "bearer", "token": "OWNPART-TOKEN-log" } }
         },
         "capabilities": {
             "own.search.query": { "kind": "http_route", "upstream": "search", "methods": ["GET"], "path_template": "/items/{id}" }
@@ -144,14 +144,14 @@ async fn the_runner_logs_nothing_of_a_client_s_own_capabilities() {
         "keys": { "search": "OWNPART-KEY-log" }
     });
     let own = format!(r#","own":{part}"#);
-    let create = format!(r#"{{"id":"v-1","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}}{own}}}"#);
-    let start = format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,{principal},"grants":{{"git.push":{{}}}}{own}}}"#);
+    let create = format!(r#"{{"id":"v-1","vcpus":1,"mem_mib":256,"disk":{{"new_mib":32}},"deadline_ms":{dl},"cap_enabled":true,"own_grants":[],{principal},"grants":{{"git.push":{{}}}}{own}}}"#);
+    let start = format!(r#"{{"vcpus":1,"mem_mib":256,"deadline_ms":{dl},"cap_enabled":true,"own_grants":[],{principal},"grants":{{"git.push":{{}}}}{own}}}"#);
 
     // Create with the part, change the grants, stop, start with the part again, stop: all succeed.
     let sock2 = sock.clone();
     let answers = tokio::task::spawn_blocking(move || {
         let created = call(&sock2, "POST", "/v1/vms", &create);
-        let changed = call(&sock2, "PUT", "/v1/vms/v-1/grants", r#"{"grants":{"git.push":{"scope":{"repo":"a/b"}}}}"#);
+        let changed = call(&sock2, "PUT", "/v1/vms/v-1/grants", r#"{"own_grants":[],"grants":{"git.push":{"scope":{"repo":"a/b"}}}}"#);
         let renewed = call(&sock2, "PUT", "/v1/vms/v-1/own/keys", r#"{"keys":{"search":"OWN-RENEW-KEY-a1"}}"#);
         let stopped = call(&sock2, "POST", "/v1/vms/v-1/stop", "{}");
         let started = call(&sock2, "POST", "/v1/vms/v-1/start", &start);
@@ -169,16 +169,16 @@ async fn the_runner_logs_nothing_of_a_client_s_own_capabilities() {
     assert!(fake.state.boots.lock().unwrap().iter().all(|b| b.cap_enabled));
 
     // The part did go where it is meant to: on the registration line of the create and of the
-    // start, as it came; on no line of the grants change (the gateway keeps it).
+    // start and the grants change, as it came; the renewal sends the merged keys.
     let mut renewed = part.clone();
     renewed["keys"]["search"] = serde_json::json!("OWN-RENEW-KEY-a1");
-    assert_eq!(st.lock().unwrap().owns, vec![part.clone(), serde_json::Value::Null, renewed, part]);
+    assert_eq!(st.lock().unwrap().owns, vec![part.clone(), part.clone(), renewed, part]);
 
     server.abort();
     standin.abort();
     let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(text.contains("v-1") && text.contains("ended"), "the guest's lines were captured: {text}");
-    for mark in ["OWNPART-KEY-log", "OWN-RENEW-KEY-a1", "OWNPART-TOKEN-log", "ownpart.test", "log.ownpart", "\"keys\"", "\"upstreams\"", "own.search.query"] {
+    for mark in ["OWNPART-KEY-log", "OWN-RENEW-KEY-a1", "OWNPART-TOKEN-log", "ownpart.example.com", "log.ownpart", "\"keys\"", "\"upstreams\"", "own.search.query"] {
         assert!(!text.contains(mark), "the log holds {mark:?} (H-56):\n{text}");
     }
 }

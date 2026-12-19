@@ -37,11 +37,11 @@
 //! A slot may also hold a trusted client's **own capabilities** (proposal
 //! 0013, `crate::own`): the `own` part of its `set`, judged whole before
 //! anything is touched, as its grants are, and kept as the grants are: a `set`
-//! without the part keeps what the slot held, an equal part keeps it as it is
+//! without the part is refused, an equal part keeps it as it is
 //! (its calls go on), `null` removes it and ends its calls, and so does the
 //! slot's end.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -119,21 +119,24 @@ pub struct RawSlot {
     pub principal: Principal,
     #[serde(default)]
     pub grants: BTreeMap<String, Value>,
+    /// The names of the slot's own part that are granted (HS-206): absent, the slot is refused
+    /// ([`OWN_GRANTS_MISSING`]); `[]` when none. `grants` is the menu's alone; a name here is a
+    /// capability of the part on the same line, or the set is refused.
+    #[serde(default)]
+    pub own_grants: Option<Vec<String>>,
     /// The trusted client's own capabilities (proposal 0013): absent, the slot
-    /// keeps what it holds; `null`, they are removed; an object, it replaces
-    /// them. Judged by [`SlotTable::set`] before anything is touched.
+    /// is refused; `null` removes them; an object replaces them. Judged by [`SlotTable::set`] before anything is touched.
     #[serde(default)]
     pub own: OwnField,
 }
 
-/// The `own` part of a `set` as it stands (proposal 0013): absent keeps what
-/// the slot holds, `null` removes it, and anything else is a part, judged
+/// The `own` part of a `set`: absent is refused, `null` removes it, and anything else is a part, judged
 /// whole ([`own::judge`]) or refused whole. A part holds keys, so it prints
 /// nothing of itself.
 #[derive(Clone, Default)]
 pub enum OwnField {
     #[default]
-    Keep,
+    Missing,
     Remove,
     Part(Value),
 }
@@ -153,7 +156,7 @@ impl<'de> Deserialize<'de> for OwnField {
 impl fmt::Debug for OwnField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            OwnField::Keep => "Keep",
+            OwnField::Missing => "Missing",
             OwnField::Remove => "Remove",
             OwnField::Part(_) => "Part(..)",
         })
@@ -189,18 +192,30 @@ pub async fn cancelled(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|gone| *gone).await;
 }
 
-/// One grant in force: what the menu judged, and the signal that ends it.
+/// One grant in force: what was judged, who supplied the capability it grants, and the signal
+/// that ends it.
 #[derive(Debug)]
 pub struct Held {
     pub grant: Grant,
     pub cancel: Cancel,
+    /// Who supplied the capability this grants (HS-206): the host's menu for a key of a `set`'s
+    /// `grants`, the slot's own part for a name of its `own_grants`. Fixed when the grant is
+    /// made, and what the call path, `GET /_grants`, the counters and the audit row read: no
+    /// reader works the supplier out from the name.
+    pub supplier: own::Supplier,
     /// As the runner sent it, to tell a grant that changed from one that did not.
     raw: Value,
 }
 
 impl Held {
+    /// A grant of the host's menu (a slot's `grants`, or a host caller's).
     pub fn new(grant: Grant, raw: Value) -> Arc<Held> {
-        Arc::new(Held { grant, cancel: Cancel::new(), raw })
+        Arc::new(Held { grant, cancel: Cancel::new(), supplier: own::Supplier::Host, raw })
+    }
+
+    /// A grant of a capability of a slot's own part (a name of its `own_grants`).
+    pub fn own(grant: Grant) -> Arc<Held> {
+        Arc::new(Held { grant, cancel: Cancel::new(), supplier: own::Supplier::Client, raw: Value::Object(Default::default()) })
     }
 }
 
@@ -246,6 +261,10 @@ struct Inner {
 /// registration ([`SlotTable::claim`]): what `register.rs` answers after
 /// `claim: `. Closed, and all a log line or an answer carries of it.
 pub const ANOTHER_RUNNER: &str = "another runner holds the registration";
+
+/// The refusal of a `set` without `own_grants` (HS-206): every line says which of the slot's
+/// granted names are its own part's, `[]` when none, as it says the part or `null`.
+pub const OWN_GRANTS_MISSING: &str = "a set names the slot's own grants, or []";
 
 /// A caller's grants by name, as one request sees them.
 pub type Holds = Vec<(String, Arc<Held>)>;
@@ -355,6 +374,12 @@ impl SlotTable {
         if conn != inner.active_conn {
             return Err("stale connection".into());
         }
+        if matches!(raw.own, OwnField::Missing) {
+            return Err("a set names the slot's own part, or null".into());
+        }
+        let Some(own_grants) = &raw.own_grants else {
+            return Err(OWN_GRANTS_MISSING.into());
+        };
         if !raw.principal.is_valid() {
             return Err("principal".into());
         }
@@ -367,44 +392,43 @@ impl SlotTable {
         // The own part (proposal 0013), judged whole before anything is touched, as the
         // grants are: one that does not pass refuses the set whole, grants included, and
         // nothing of it is kept.
-        let part: Option<Option<Kept>> = match &raw.own {
-            OwnField::Keep => None,
-            OwnField::Remove => Some(None),
+        let part: Option<Kept> = match &raw.own {
+            OwnField::Missing => unreachable!("missing own is refused"),
+            OwnField::Remove => None,
             // Only a trusted client's (`NG-66`, `H-62`): from any other sender the field is refused,
             // as a part that does not pass, and the set with it.
             OwnField::Part(v) if !raw.principal.trusted => return Err(own::Refused::part(own::UNTRUSTED).to_string()),
             OwnField::Part(v) => match own::judge_for_client(v, &self.own, &raw.principal.client) {
-                Ok(set) => Some(Some(Kept::new(v.clone(), set))),
+                Ok(set) => Some(Kept::new(v.clone(), set)),
                 Err(e) => return Err(e.to_string()),
             },
         };
-        // In one slot a name is one capability (proposal 0016, `R-88`): a name its own part has,
-        // as the `set` leaves it, is the client's. Its capabilities are held; the grants map names
-        // those granted, each with the value `{}` and no other (`R-90`): nothing of the menu's is
-        // judged for it. Every other name is the menu's.
+        // Each granted name comes with its supplier, by the field it is in (HS-206), and is judged
+        // by that supplier alone, the whole set before anything is touched: a name of
+        // `own_grants` is a capability of the part on this line, or the set is refused; a key of
+        // `grants` is the menu's, and never one the part on this line has. Neither field is ever
+        // read as the other: nothing here works a supplier out from a name.
+        let own_after = part.as_ref().map(|p| &p.set);
+        let own_granted: BTreeSet<String> = own_grants.iter().cloned().collect();
+        for name in &own_granted {
+            if !own_after.is_some_and(|set| set.lookup(name).is_some()) {
+                // A name the runner sent is echoed only where it passes the menu's rule.
+                let plain = crate::config::valid_cap_name(name);
+                return Err(own::Refused::of("capability", name, plain, own::NOT_ALLOWED).to_string());
+            }
+        }
         let mut judged = Vec::with_capacity(raw.grants.len());
-        let mut own_granted: Vec<String> = Vec::new();
-        {
-            let kept_own = inner.slots.get(&raw.slot).filter(|b| b.uid == raw.uid && *b.principal == raw.principal).and_then(|b| b.own.as_ref());
-            let own_after: Option<&OwnSet> = match &part {
-                Some(None) => None,
-                Some(Some(built)) => Some(&built.set),
-                None => kept_own.map(|k| &*k.set),
-            };
-            for (name, value) in &raw.grants {
-                if own_after.is_some_and(|set| set.lookup(name).is_some()) {
-                    if !value.as_object().is_some_and(|o| o.is_empty()) {
-                        return Err(format!("grant {name}: {}", GrantError::BadGrant));
-                    }
-                    own_granted.push(name.clone());
-                    continue;
-                }
-                match judge(menu, name, value, raw.principal.trusted) {
-                    Ok(grant) => judged.push((name.clone(), grant, value.clone())),
-                    // The name is the operator's own config (the broker's grant
-                    // table), never a guest's string.
-                    Err(e) => return Err(format!("grant {name}: {e}")),
-                }
+        for (name, value) in &raw.grants {
+            // In one slot a name is one capability (proposal 0016, `R-88`): the menu's of a name
+            // the part has is not granted beside it, and the client's is granted by `own_grants`.
+            if own_after.is_some_and(|set| set.lookup(name).is_some()) {
+                return Err(format!("grant {name}: {}", GrantError::BadGrant));
+            }
+            match judge(menu, name, value, raw.principal.trusted) {
+                Ok(grant) => judged.push((name.clone(), grant, value.clone())),
+                // The name is the operator's own config (the broker's grant
+                // table), never a guest's string.
+                Err(e) => return Err(format!("grant {name}: {e}")),
             }
         }
         let before = inner.slots.remove(&raw.slot);
@@ -414,12 +438,11 @@ impl SlotTable {
         let same = before.as_ref().is_some_and(|b| b.uid == raw.uid && *b.principal == raw.principal);
         let kept = before.as_ref().filter(|_| same);
         // What the slot holds of its own: the part it sent, as built, unless it is the same
-        // part the slot held (then that one is kept, and its calls go on); a `set` without
-        // the part keeps what the slot held; `null`, or a new holder, holds none.
+        // part the slot held (then that one is kept, and its calls go on); `null` holds none.
         let mut keys_only = false;
         let own = match part {
-            Some(None) => None,
-            Some(Some(mut built)) => {
+            None => None,
+            Some(mut built) => {
                 if let Some(old) = kept.and_then(|b| b.own.as_ref()) {
                     if old.same_part(&built) {
                         built = old.clone();
@@ -430,11 +453,12 @@ impl SlotTable {
                 }
                 Some(built)
             },
-            None => kept.and_then(|b| b.own.clone()),
         };
         let mut grants = BTreeMap::new();
         for (name, grant, value) in judged {
-            let kept = kept.and_then(|b| b.grants.get(&name)).filter(|h| h.raw == value && h.grant == grant);
+            // Only the menu's grant of that name, unchanged, is kept: one the part supplied before
+            // is another capability, and its calls end.
+            let kept = kept.and_then(|b| b.grants.get(&name)).filter(|h| h.supplier == own::Supplier::Host && h.raw == value && h.grant == grant);
             let held = kept.cloned().unwrap_or_else(|| Held::new(grant, value));
             grants.insert(name, held);
         }
@@ -447,12 +471,14 @@ impl SlotTable {
         };
         if let Some(new) = &own {
             for name in own_granted {
+                // Every name was found in this part above, or the set was refused.
                 let Some((_, of_set)) = new.set.lookup(&name) else { continue };
                 let held = kept
                     .filter(|_| set_goes_on)
                     .and_then(|b| b.grants.get(&name))
+                    .filter(|h| h.supplier == own::Supplier::Client)
                     .cloned()
-                    .unwrap_or_else(|| Held::new(of_set.grant.clone(), json!({})));
+                    .unwrap_or_else(|| Held::own(of_set.grant.clone()));
                 grants.insert(name, held);
             }
         }
@@ -558,14 +584,17 @@ impl SlotTable {
         if *rec.principal != *principal {
             return;
         }
-        // A name is of one supplier in a slot at a time: the client's where the slot's own part
-        // has it, else the host's (proposal 0016, `R-88`). In one session that is fixed by the
-        // part its start sent, so only a `set` that replaces the part in the same session (which
-        // the runner never sends) can change it. A call made under the supplier the name had
-        // before ends after the change counts nowhere, as a call that outlived its session does:
-        // its count must not land on the other supplier's capability of that name.
+        // A name is of one supplier in a slot at a time (proposal 0016, `R-88`): its grant's, as
+        // the `set` that made it said (HS-206); for a name not granted, the part's where the part
+        // has it (a call refused `not_granted`), else the host's. A call made under the supplier
+        // the name had before ends after the change counts nowhere, as a call that outlived its
+        // session does: its count must not land on the other supplier's capability of that name.
         if let Some(supplier) = supplier {
-            let now = if rec.own.as_ref().is_some_and(|k| k.set.lookup(key).is_some()) { own::Supplier::Client } else { own::Supplier::Host };
+            let now = match rec.grants.get(key) {
+                Some(held) => held.supplier,
+                None if rec.own.as_ref().is_some_and(|k| k.set.lookup(key).is_some()) => own::Supplier::Client,
+                None => own::Supplier::Host,
+            };
             if supplier != now {
                 return;
             }
@@ -651,10 +680,12 @@ mod tests {
     }
 
     fn slot(slot: u16, uid: u32, session: &str, grants: Value) -> Value {
-        json!({"slot": slot, "uid": uid, "generation": 1, "principal": {"client": "agent-a", "sandbox": format!("sw-agent-a-{slot}"), "session": session}, "grants": grants})
+        json!({"slot": slot, "uid": uid, "generation": 1, "principal": {"client": "agent-a", "sandbox": format!("sw-agent-a-{slot}"), "session": session}, "grants": grants, "own_grants": []})
     }
 
-    fn raw(v: Value) -> RawSlot {
+    fn raw(mut v: Value) -> RawSlot {
+        if v.get("own").is_none() { v["own"] = Value::Null; }
+        if v.get("own_grants").is_none() { v["own_grants"] = json!([]); }
         serde_json::from_value(v).unwrap()
     }
 
@@ -1186,9 +1217,129 @@ mod tests {
         v
     }
 
-    /// Proposal 0016, `R-90`: a capability of the part is held; the grants map grants it by its
-    /// name with the value `{}`, and no other. Its calls go on while it stays granted and its
-    /// part goes on, and end when it is ungranted or the part goes.
+    /// HS-206, `C`: a part that leaves `upstreams` or `capabilities` out and one that writes
+    /// them `null` or `{}` are judged the same, so they are the same part: the set and its calls go on.
+    #[test]
+    fn equivalent_empty_part_fields_keep_the_same_set() {
+        let (t, m) = (own_table(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        t.set(1, raw(own_slot(0, 920000, json!({"keys": {}}))), &m).unwrap();
+        let before = own_of(&t, 920000).unwrap();
+        t.set(1, raw(own_slot(0, 920000, json!({"upstreams": null, "capabilities": null, "keys": {}}))), &m).unwrap();
+        assert!(Arc::ptr_eq(&before, &own_of(&t, 920000).unwrap()));
+    }
+
+    /// HS-206: each granted name's supplier is the field it came in, and a set that does not
+    /// hold to that is refused whole, the slot and its calls as they were.
+    #[test]
+    fn supplier_is_explicit_and_refusal_preserves_the_slot() {
+        let (t, m) = (own_table(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        let mut v = own_slot(0, 920000, part("OWN-KEY-a1"));
+        v["grants"] = json!({"a.read": {}});
+        v["own_grants"] = json!(["own.search.query"]);
+        t.set(1, raw(v.clone()), &m).unwrap();
+        let held = granted(&t, 920000, "own.search.query").unwrap();
+        let cancel = held.cancel.subscribe();
+        let mut absent = v.clone();
+        absent["own_grants"] = json!(["missing"]);
+        assert_eq!(t.set(1, raw(absent), &m).unwrap_err(), "own: capability missing: not_allowed");
+        assert!(Arc::ptr_eq(&held, &granted(&t, 920000, "own.search.query").unwrap()));
+        assert!(!*cancel.borrow());
+        let mut collision = v.clone();
+        collision["grants"]["own.search.query"] = json!({});
+        assert_eq!(t.set(1, raw(collision), &m).unwrap_err(), "grant own.search.query: bad_grant");
+        let mut missing_part = v.clone();
+        missing_part["own"] = Value::Null;
+        missing_part["own_grants"] = json!(["a.read"]);
+        assert_eq!(t.set(1, raw(missing_part), &m).unwrap_err(), "own: capability a.read: not_allowed");
+        assert!(!*cancel.borrow());
+        let mut no_field = v.clone();
+        no_field.as_object_mut().unwrap().remove("own_grants");
+        assert_eq!(t.set(1, serde_json::from_value::<RawSlot>(no_field).unwrap(), &m).unwrap_err(), OWN_GRANTS_MISSING);
+        assert!(!*cancel.borrow(), "a line without the field changed nothing");
+        let mut menu_only = v;
+        menu_only["own"] = Value::Null;
+        menu_only["own_grants"] = json!([]);
+        t.set(1, raw(menu_only), &m).unwrap();
+        assert!(*cancel.borrow());
+        assert!(granted(&t, 920000, "a.read").is_some());
+    }
+
+    /// HS-206, the invariant, by every combination: for a name the menu has and one it does not,
+    /// with a part on the line that has it or no part, sent in `own_grants`, in `grants`, in both
+    /// or in neither. A set is taken exactly where each name is in the field of its supplier; a
+    /// name taken is granted with that supplier, the part's if and only if it came in
+    /// `own_grants`, and never with both.
+    #[test]
+    fn a_granted_name_has_the_supplier_of_its_field_in_every_combination() {
+        let m = menu();
+        for name in ["a.read", "own.search.query", "b.none"] {
+            for part_has in [false, true] {
+                for (in_own, in_menu) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let t = own_table();
+                    t.claim(1, ONE_RUNNER, &[]).unwrap();
+                    let mut p = part("OWN-KEY-a1");
+                    if part_has {
+                        let cap = p["capabilities"]["own.search.query"].clone();
+                        p["capabilities"] = json!({ name: cap });
+                    } else {
+                        p["capabilities"] = json!({ "own.other": p["capabilities"]["own.search.query"].clone() });
+                    }
+                    let mut v = own_slot(0, 920000, if part_has || name == "b.none" { p } else { Value::Null });
+                    v["grants"] = if in_menu { json!({ name: {} }) } else { json!({}) };
+                    v["own_grants"] = if in_own { json!([name]) } else { json!([]) };
+                    let what = format!("{name}: part has it {part_has}, own_grants {in_own}, grants {in_menu}");
+                    let r = t.set(1, raw(v), &m);
+                    let menu_has = m.contains_key(name);
+                    let taken = match (in_own, in_menu) {
+                        (false, false) => true,
+                        (true, false) => part_has,
+                        (false, true) => !part_has && menu_has,
+                        (true, true) => false,
+                    };
+                    assert_eq!(r.is_ok(), taken, "{what}: {r:?}");
+                    let held = t.held_by(920000).and_then(|h| h.grants.into_iter().find(|(n, _)| n == name).map(|(_, h)| h.supplier));
+                    let want = match (taken, in_own, in_menu) {
+                        (true, true, false) => Some(own::Supplier::Client),
+                        (true, false, true) => Some(own::Supplier::Host),
+                        _ => None,
+                    };
+                    assert_eq!(held, want, "{what}");
+                }
+            }
+        }
+    }
+
+    /// HS-206: a change of `own_grants` that keeps a name granted keeps its calls, and one that
+    /// moves it out ends them; a name moved from `own_grants` to `grants` (with the part gone)
+    /// is another capability, whose grant is new, and the old one's calls end.
+    #[test]
+    fn a_change_of_own_grants_keeps_the_calls_of_what_stays_and_ends_the_rest() {
+        let (t, m) = (own_table(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        let mut p = part("OWN-KEY-a1");
+        p["capabilities"]["own.other"] = p["capabilities"]["own.search.query"].clone();
+        let mut v = own_slot(0, 920000, p.clone());
+        v["own_grants"] = json!(["own.other", "own.search.query"]);
+        t.set(1, raw(v.clone()), &m).unwrap();
+        let (stays, goes) = (granted(&t, 920000, "own.search.query").unwrap(), granted(&t, 920000, "own.other").unwrap());
+        let (stays_rx, goes_rx) = (stays.cancel.subscribe(), goes.cancel.subscribe());
+        v["own_grants"] = json!(["own.search.query"]);
+        t.set(1, raw(v), &m).unwrap();
+        assert!(Arc::ptr_eq(&stays, &granted(&t, 920000, "own.search.query").unwrap()) && !*stays_rx.borrow(), "the one kept goes on");
+        assert!(*goes_rx.borrow() && granted(&t, 920000, "own.other").is_none(), "the one moved out ends");
+        // The same name, the menu's now: the part is gone, and the client's grant ends with it.
+        let mut menu_now = own_slot(0, 920000, Value::Null);
+        menu_now["grants"] = json!({"a.read": {}});
+        t.set(1, raw(menu_now), &m).unwrap();
+        assert!(*stays_rx.borrow());
+        assert_eq!(granted(&t, 920000, "a.read").unwrap().supplier, own::Supplier::Host);
+    }
+
+    /// Proposal 0016, `R-90`: a capability of the part is held; `own_grants` grants it by its
+    /// name (HS-206). Its calls go on while it stays granted and its part goes on, and end when
+    /// it is ungranted or the part goes.
     #[test]
     fn an_own_capability_is_held_and_granted_only_where_the_grants_name_it() {
         let (t, m) = (own_table(), menu());
@@ -1196,26 +1347,31 @@ mod tests {
         let name = "own.search.query";
         let with = |part: Value, grants: Value| {
             let mut s = own_slot(0, 920000, part);
+            let mut grants = grants;
+            if grants.get(name).is_some_and(|v| v == &json!({})) {
+                grants.as_object_mut().unwrap().remove(name);
+                s["own_grants"] = json!([name]);
+            }
             s["grants"] = grants;
             raw(s)
         };
         t.set(1, with(part("k1"), json!({})), &m).unwrap();
         assert!(own_of(&t, 920000).is_some() && granted(&t, 920000, name).is_none(), "held, not granted");
-        t.set(1, raw(trusted_slot(true, json!({name: {}}))), &m).unwrap();
+        t.set(1, with(part("k1"), json!({name: {}})), &m).unwrap();
         let held = granted(&t, 920000, name).unwrap();
         let cancel = held.cancel.subscribe();
         // A change that keeps it, and new keys for the same definitions, keep its calls.
-        t.set(1, raw(trusted_slot(true, json!({name: {}, "a.read": {}}))), &m).unwrap();
+        t.set(1, with(part("k1"), json!({name: {}, "a.read": {}})), &m).unwrap();
         t.set(1, with(part("k2"), json!({name: {}})), &m).unwrap();
         assert!(Arc::ptr_eq(&held, &granted(&t, 920000, name).unwrap()) && !*cancel.borrow());
         // Any other value for it is refused, the set whole: nothing changes.
-        assert_eq!(t.set(1, raw(trusted_slot(true, json!({name: {"scope": {}}}))), &m).unwrap_err(), format!("grant {name}: bad_grant"));
+        assert_eq!(t.set(1, with(part("k2"), json!({name: {"scope": {}}})), &m).unwrap_err(), format!("grant {name}: bad_grant"));
         assert!(Arc::ptr_eq(&held, &granted(&t, 920000, name).unwrap()) && !*cancel.borrow());
         // Ungranted: its calls end, and the part stays.
-        t.set(1, raw(trusted_slot(true, json!({}))), &m).unwrap();
+        t.set(1, with(part("k2"), json!({})), &m).unwrap();
         assert!(*cancel.borrow() && granted(&t, 920000, name).is_none() && own_of(&t, 920000).is_some());
         // Granted again: a grant of its own, not the one that ended.
-        t.set(1, raw(trusted_slot(true, json!({name: {}}))), &m).unwrap();
+        t.set(1, with(part("k2"), json!({name: {}})), &m).unwrap();
         let again = granted(&t, 920000, name).unwrap();
         let cancel = again.cancel.subscribe();
         assert!(!Arc::ptr_eq(&held, &again) && !*cancel.borrow());
@@ -1243,8 +1399,9 @@ mod tests {
         assert_eq!(format!("{first:?} {first:#?}"), "OwnSet(..) OwnSet(..)");
         let (cap, _) = first.lookup("own.search.query").unwrap();
         assert_eq!(format!("{cap:?} {cap:#?}"), "OwnCapability(..) OwnCapability(..)");
-        // A set without the part keeps it, as it is: the same set, its calls go on.
-        t.set(1, raw(trusted_slot(true, json!({"a.read": {}}))), &m).unwrap();
+        // An omitted part is refused without changing the held slot.
+        let missing = serde_json::from_value(trusted_slot(true, json!({"a.read": {}}))).unwrap();
+        assert_eq!(t.set(1, missing, &m).unwrap_err(), "a set names the slot's own part, or null");
         assert!(Arc::ptr_eq(&first, &own_of(&t, 920000).unwrap()));
         assert!(!*cancel.borrow());
         // An equal part keeps it too; changing keys preserves calls.

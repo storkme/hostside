@@ -16,12 +16,15 @@
 //!   `instance` while a connection that has claimed and not ended stands:
 //!   one runner process holds the registration at a time (`table.rs`), and
 //!   that connection's end lets the next one's claim in
-//! - `{"op":"set","slot":…,"uid":…,"generation":…,"principal":{…},"grants":{…}[,"own":{…}|null]}`
+//! - `{"op":"set","slot":…,"uid":…,"generation":…,"principal":{…},"grants":{…},"own_grants":[…],"own":{…}|null}`
 //!   → `{"ok":true}` or `{"ok":false,"error":"…"}`. The `own` part is a trusted
 //!   client's own capabilities (proposal 0013, `crate::own`): judged whole
 //!   before anything is touched, refused whole in closed words
-//!   (`own: <where>: <word>`), absent keeps what the slot held and `null`
-//!   removes it
+//!   (`own: <where>: <word>`), absent is refused and `null`
+//!   removes it. A granted name says its supplier by its field (HS-206):
+//!   `grants` is the menu's alone, and `own_grants` (required, `[]` when
+//!   none) names the part's capabilities granted, each one the part on the
+//!   same line has, or the set is refused whole
 //! - `{"op":"clear","slot":…}` → `{"ok":true,"caps":{…}}`
 //! - `{"op":"counts","slot":…}` → `{"ok":true,"caps":{…}}`: the counters so far, as `clear`
 //!   would answer them, the slot left held (HS-59: a running session's, for its own client)
@@ -267,7 +270,7 @@ mod tests {
     #[test]
     fn a_malformed_claim_is_refused_and_changes_nothing_and_sync_is_unknown() {
         let (_dir, gw) = gateway();
-        let set = json!({"op":"set","slot":7,"uid":920007,"generation":1,"principal":{"client":"a","sandbox":"s","session":"1"},"grants":{}});
+        let set = json!({"op":"set","slot":7,"uid":920007,"generation":1,"principal":{"client":"a","sandbox":"s","session":"1"},"grants":{},"own_grants":[],"own":null});
         // As the runner does: a claim, then its sets.
         assert_eq!(answer(&gw, 1, &line(json!({"op":"claim","instance":RUNNER,"slots":[]}))), json!({ "ok": true }));
         assert_eq!(answer(&gw, 1, &line(set.clone())), json!({ "ok": true }));
@@ -319,7 +322,7 @@ mod tests {
     #[test]
     fn a_claim_under_another_instance_is_refused_until_the_holder_connection_has_ended() {
         let (_dir, gw) = gateway();
-        let set = json!({"op":"set","slot":7,"uid":920007,"generation":1,"principal":{"client":"a","sandbox":"s","session":"1"},"grants":{}});
+        let set = json!({"op":"set","slot":7,"uid":920007,"generation":1,"principal":{"client":"a","sandbox":"s","session":"1"},"grants":{},"own_grants":[],"own":null});
         let held = || matches!(gw.table.lookup(920007, "a.read"), Lookup::NotGranted(_)) && gw.table.generation(7) == Some(1);
         let stale = json!({ "ok": false, "error": "stale connection" });
         let other = |slots: Value| json!({"op":"claim","instance":RUNNER + 1,"slots":slots});
@@ -336,7 +339,7 @@ mod tests {
         assert!(held() && gw.table.len() == 1, "nothing changed");
         // A still has the say, and B none: B's set and clear are a stale connection's.
         assert_eq!(answer(&gw, 1, &line(set.clone())), json!({ "ok": true }));
-        assert_eq!(answer(&gw, 2, &line(json!({"op":"set","slot":8,"uid":920008,"generation":1,"principal":{"client":"b","sandbox":"t","session":"2"},"grants":{}}))), stale);
+        assert_eq!(answer(&gw, 2, &line(json!({"op":"set","slot":8,"uid":920008,"generation":1,"principal":{"client":"b","sandbox":"t","session":"2"},"grants":{},"own_grants":[],"own":null}))), stale);
         assert_eq!(answer(&gw, 2, &line(json!({"op":"clear","slot":7}))), stale);
         assert!(held() && gw.table.len() == 1, "and B's words registered nothing");
 

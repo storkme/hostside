@@ -524,7 +524,7 @@ underscores as hyphens, plus hop-by-hop headers. It refuses HTTP/1.0 and
 close-delimited upstream responses. Writes and guest close linger are timed
 at 30 s. `revoke` resets active tunnels and cancels upstream requests.
 
-The runner's persistent registration client uses `register.sock`. It checks
+The runner's persistent registration client uses `register.sock`. The runner, gateway and broker are one release, installed together (docs/cap.md, *The version mismatch*). It checks
 the peer uid, and on connect and on reconnect claims its active slots and
 sets each again ([cap.md](cap.md), *`register.sock`*: a `claim` naming the
 runner process by its `instance` and each slot by its generation, which
@@ -541,7 +541,7 @@ more for each set the gateway refuses). It sends
 `own_refused`, with the place and the word, when the call sent a part and the
 answer is the gateway's refusal of it in one of its closed forms,
 `own: <where>: <word>`, `boot_failed` otherwise; a
-change of grants is `internal` as before). An answer that speaks of a part
+change of grants is `internal` as before, an own refusal included). An answer that speaks of a part
 (`own: …`) and is not one of those forms is one fixed refusal, `the gateway
 refused the registration: refused`: nothing of it goes on, not its place,
 not a last word that is merely plain (which went on as the word until
@@ -556,9 +556,9 @@ known (the gateway may have taken it before its answer was lost), so the
 runner drops the slot from what it holds before it reconnects, and the
 claim that follows clears it at the gateway; the line that went again then
 decides: taken, the slot is registered; refused, nothing of it is (the
-gateway judges a line whole). A keys-only renewal instead keeps the old part on any error, restores it on reconnect, and retries the new keys once after a dropped connection. A
-part's own refusal in its closed form is `own_refused` still, where and
-word; a grant's refusal after a drop is the fail-closed `boot_failed` (the
+gateway judges a line whole). A keys-only renewal instead keeps its slot, and retries the new keys once after a dropped connection. Which part the slot holds after a failed renewal depends on what is known (HS-206): one the gateway refused, or one never sent (no connection could be made), keeps the old keys; one whose answer was lost (no answer in time, or the connection dropped after the line went and the reconnect failed) holds the new keys, so every later line, a reconnect's and a change's, sends the keys the client sent last and a rotation is never undone. The call fails either way. A
+part's own refusal in its closed form is `own_refused` for a create, start or keys renewal, where and
+word; a retried change of grants fails closed; a grant's refusal after a drop is the fail-closed `boot_failed` (the
 word in the log alone), and so is any refusal of a line that sent no part
 (`internal` for a change of grants). A `set` of a
 reconnect's sequence the gateway refuses (or that is over the limit) is
@@ -1370,16 +1370,16 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | call | body | does | answers |
 |---|---|---|---|
 | `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image","connection_audit"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it); `connection_audit` is `true` (HS-111: this runner takes `audit_connections` and answers `GET /v1/vms/{id}/connections`; whether a boot's proxy keeps records is its guest object's alone; a runner from before has no such field) |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"cap_enabled":false`, `"own":{…}` (a trusted client's own capabilities, with `cap_enabled`; *A client's own capabilities*, below), `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>", `"audit_connections":false` (HS-111)` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`, the part beside them when there is one) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; a part it refuses in one of its closed forms is `own_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"own_grants":[…]`, `"cap_enabled":false`, `"own":{…}` (a trusted client's own capabilities, with `cap_enabled`; *A client's own capabilities*, below), `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>", `"audit_connections":false` (HS-111)` | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`, the part beside them when there is one) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; a part it refuses in one of its closed forms is `own_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `conflict` until a restart finds the process gone |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
-| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","cap_enabled","own","daemon_entrypoint","bundle","audit_connections"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`; a part, `own_refused`; what a start sends for `own` is what this session holds, nothing is restored from the session before) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
+| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","own_grants","cap_enabled","own","daemon_entrypoint","bundle","audit_connections"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`; a part, `own_refused`; what a start sends for `own` is what this session holds, nothing is restored from the session before) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change; a requested disk over `disk_mib_max` or a resulting disk over `disks_max_bytes` is `too_big`; aggregate disk bytes over `disks_max_bytes` is `limit` |
 | `POST /v1/vms/{id}/seal` | empty, or `{}` (any field is `bad_request`) | HS-88: under the guest's turn, marks a stopped guest whose process is gone `sealed` in its record, for good (*Sealed guests*) | the guest, with `"sealed": true` and its `disk_size_bytes`, `disk_used_bytes` and `image`, once the record with the mark is written; a record that cannot be written is `internal`, with nothing marked; sealing a sealed guest is the same answer and writes nothing; a guest running, `starting` or `stopping`, or one whose slot is kept for a survivor of SIGKILL, is `conflict`; `not_found` for an id with no guest (a runner from before HS-88 answers `not_found` for the path, whatever guest it holds) |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms), decided under the guest's turn, which every end holds; a deadline that came while this held the turn is looked at again once the task has the turn, so the answer holds; a guest that is not running (`starting`, `stopping` or `stopped`) is `conflict` and nothing is kept, since a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict`; a swap the proxy does not confirm (no `ok` in its turn: 5 s from the later of its asking and the proxy's last answer, 30 s from its asking at most; another answer; the proxy gone) is `internal`, and the proxy is killed and the guest with it, normally an end as `crash` (*The proxy's process*) | the guest |
-| `PUT /v1/vms/{id}/grants` | `{"grants":{…}}`, or `{"grants":{},"revoke":true}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed; `revoke` takes the sandbox's own capabilities back with them (*A client's own capabilities*, below) | the guest; a stopped or capability-disabled guest is `conflict`; a `revoke` with grants is `bad_request` (`a revoke takes empty grants`); a refused grant is `grant_refused`, any other failed registration `internal` (the broker fails closed) |
+| `PUT /v1/vms/{id}/grants` | `{"grants":{…},"own_grants":[…]}`, or `{"grants":{},"own_grants":[],"revoke":true}` | replaces live capability grants, bumps the registration generation, and revokes the front when a grant is removed or changed; `revoke` takes the sandbox's own capabilities back with them (*A client's own capabilities*, below) | the guest; a stopped or capability-disabled guest is `conflict`; a `revoke` with grants or `own_grants` is `bad_request` (`a revoke takes empty grants`), and so is a name in both fields; a refused grant is `grant_refused`, any other failed registration `internal`, an own refusal included (the broker fails closed) |
 | `PUT /v1/vms/{id}/own/keys` | `{"keys":{"<upstream>":"<key>"}}` | replaces keys in the retained own part and sends the merged part in the existing registration line; the retained part changes only when accepted | the guest; a stopped guest is `conflict`, a guest without an own part `no_own`, and a gateway refusal `own_refused` |
 | `GET /v1/vms/{id}/console` | `?tail_bytes=N` | the guest's console: a running or stopped guest's, else a deleted guest's that the pool still keeps; its most recent `console_keep_bytes` at most, and at most the last N | 200, the bytes as they are (`application/octet-stream`), and the header `console-cut: true` or `false`: whether its start is left out (the file was cut to its tail, or N left it out). A guest with no console yet is 200 and empty; `not_found` for an id with neither a guest nor a kept console |
 | `GET /v1/vms/{id}/network` | | the guest's session's counts: a running guest's now (the proxy's `names`; the gateway's `counts` of its slot when it has capabilities), one whose end is under way once the end is done, else its `last_end.usage`'s (*The proxy's process*, *A guest's network counts*) | `{"live", "names", "caps"}`, and `"counts_lost": true` when the last session's were lost (a restart, a proxy that never gave its counters, an end taken up after the first had taken them, a `clear` never acknowledged); `internal` when a running guest's capability counts could not be read, or its end outlasted the wait; `not_found` for an id with no guest |
@@ -1489,20 +1489,30 @@ capabilities to the gateway and reads nowhere else. The gateway judges them
 part is to take them in, keep them in memory alone, send them where the
 session's registration goes, and answer their refusal without quoting them.*
 
-**Two fields.** `POST /v1/vms` and `POST /v1/vms/{id}/start` take
+**Three fields.** `POST /v1/vms` and `POST /v1/vms/{id}/start` take
 `"own": {…}`, an object, beside `grants`, with `"cap_enabled": true` (and
 so with `principal`; `own` without `cap_enabled` is `bad_request`, `own
 requires cap_enabled`). `PUT /v1/vms/{id}/grants` takes
 `"revoke": true`, with empty grants: the sandbox's own capabilities go with
-its grants. `grants`, on all three, may name a capability of the part with
-the value `{}`: that grants it (proposal 0016, `R-90`; one not named is held
-and not granted), and the gateway judges the value, as it judges every
-grant. The runner does not read the part: it carries the same JSON
+its grants. All three take `own_grants` (HS-206), an array of names: the
+capabilities of the part a call grants (proposal 0016, `R-90`; one not
+named is held and not granted). `grants` is the menu's alone: every key
+of it is the host's capability, whatever the part has. A name is the
+client's only by being in `own_grants`, and the menu's only by being a key
+of `grants`; neither is inferred from the other, or from the part. The
+runner sorts the names and keeps each once, and refuses, `bad_request`,
+before anything is made or sent: a create or a start with `cap_enabled`
+and no `own_grants`, and a change of grants without it (`own_grants is
+required: …`); a create or a start with
+`own_grants` and without `cap_enabled`, `[]` included; a name in both
+fields; a name in `own_grants` on a create or a start that sends no part.
+(A change of grants on a guest without capabilities is `conflict`, as
+before.) The runner holds the names
+beside the part, and every line it sends for the slot carries both. The
+gateway judges them (docs/cap.md, *`register.sock`*). The runner does not read the part: it carries the same JSON
 value on the line (read and written again, so spacing and the order of
 keys may differ from the request's bytes; nothing in it is interpreted),
-and the gateway's rules are the only judge of its content. The broker's pass-through of a client's part, and its checks,
-are the proposal's later stages: until they are built, no caller of the
-runner's API sends `own`, and nothing changes for a client.
+and the gateway's rules are the only judge of its content. The broker checks and passes the client's part to the runner.
 
 **Absent and `null` are apart.** Each field is absent or given: `own` is an
 object or absent, `revoke` is `true` or absent. A JSON `null` given for
@@ -1515,17 +1525,17 @@ The same for a `start`: `"own": null` is `bad_request`, the guest stays
 stopped.
 
 **What each kind of `set` carries.** The registration line of a create or
-a start is the call's: `"own"` as the call gave it, or no key when it gave
+a start is the call's: `"own"` as the call gave it, or `null` when it gave
 none. A start sends what this session holds; nothing is restored from the
 session before (a part was that session's, as its grants were). A change of
-grants (`PUT …/grants` without `revoke`) sends no `own` key: the gateway
-keeps what the slot holds, as it keeps the counters. Where the runner
+grants (`PUT …/grants` without `revoke`) sends the part the runner holds, or `null` when it holds none. The gateway judges that part again and keeps calls, counters and windows when it is unchanged. Where the runner
 holds no registration for the slot (an earlier change dropped it half-way,
 and the guest was not stopped), the change is refused, `internal`, and
 nothing is sent: the gateway may hold no part for the slot, and a client's
-name granted `{}` must never reach a slot without its part (proposal 0016,
-`R-88`). A change retried after a dropped connection goes with the slot's
-part. A revoke (`revoke:
+name must never reach a slot without its part (proposal 0016,
+`R-88`). So is a change whose `own_grants` names anything while the runner
+holds no part for the slot (a revoke took it, or the session had none):
+refused, `internal`, nothing sent, the slot as it was. A change retried after a dropped connection also goes with the slot's part and its names. A re-registration refused at reconnect leaves the part in the runner; a later change sends it again and a refusal is `SetError::Own` inside the runner; the grants API answers it as a failed change (`internal`). A revoke (`revoke:
 true`) sends `"own": null` beside the empty grants, after the runner has
 dropped the part, and the grants with it, from its own memory first:
 whatever then happens to the line, the runner never sends that part again,

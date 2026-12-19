@@ -298,12 +298,12 @@ impl Rig {
 
     /// Registers this process's uid as slot 3 for a sandbox of a TRUSTED client.
     async fn grant_trusted(&self, grants: Value) -> Result<u64, SetError> {
-        self.reg.as_ref().unwrap().set(3, uid(), Principal { trusted: true, ..Rig::principal() }, grants).await
+        self.reg.as_ref().unwrap().set_menu(3, uid(), Principal { trusted: true, ..Rig::principal() }, grants).await
     }
 
     /// Registers this process's uid as slot 3, as the runner would a guest's front.
     async fn grant(&self, grants: Value) -> Result<u64, SetError> {
-        self.reg.as_ref().unwrap().set(3, uid(), Rig::principal(), grants).await
+        self.reg.as_ref().unwrap().set_menu(3, uid(), Rig::principal(), grants).await
     }
 
     async fn get(&self, path: &str) -> Reply {
@@ -744,7 +744,7 @@ async fn a_second_runner_process_is_refused_until_the_firsts_connection_has_ende
 
     // Runner B: another registry, which is another process as far as the gateway can tell.
     let b = CapRegistry::new(rig.dir.path().join("register.sock"), Some(uid()));
-    let e = b.set(3, uid(), Rig::principal(), json!({"tool.small": {}})).await.unwrap_err();
+    let e = b.set_menu(3, uid(), Rig::principal(), json!({"tool.small": {}})).await.unwrap_err();
     assert_eq!(e.to_string(), "the gateway refused the claim: claim: another runner holds the registration");
     assert_eq!(rig.gateway().table.len(), 1, "nothing of B's is registered");
     assert_eq!(rig.get("/call/tool.small/x").await.refusal(), (403, "not_granted"), "A holds tool.echo alone");
@@ -757,7 +757,7 @@ async fn a_second_runner_process_is_refused_until_the_firsts_connection_has_ende
     // claim, and B's next claim is taken: its set under the uid A had registered stands.
     drop(rig.reg.take());
     until("A's slot went with its connection", || rig.gateway().table.is_empty()).await;
-    b.set(3, uid(), Rig::principal(), json!({"tool.small": {}})).await.unwrap();
+    b.set_menu(3, uid(), Rig::principal(), json!({"tool.small": {}})).await.unwrap();
     assert_eq!(rig.gateway().table.len(), 1);
     assert_eq!(rig.get("/call/tool.small/y").await.status, 200, "B's grant is served under the uid A had registered");
     assert_eq!(rig.get("/call/tool.echo/echo/c").await.refusal(), (403, "not_granted"), "and A's grant is gone");

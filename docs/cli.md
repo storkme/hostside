@@ -552,7 +552,9 @@ broker's `{"live", "names", "caps"}`. A sandbox past its time is
 counts the host lost: a runner's restart, a proxy or a gateway that never
 gave them, an end taken up after the first had taken them) is
 `broker_logs_gone`. Exit 0, or 1 for a refusal (SPEC.md, *The network
-counts*).
+counts*). A session with nothing counted prints one line saying so (`the
+running session: no names asked for, no capabilities called`), without the
+line about what the counts cover.
 
 ```
 $ hostside network sw-dev-1

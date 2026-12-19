@@ -34,7 +34,18 @@ pub fn table(rows: &[Vec<String>]) -> String {
 /// capabilities, each with its grants and its refusals by word (`not_allowed 3, port 1`). The
 /// names are the guest's choosing and the broker keeps them name-shaped: printed as they came.
 pub fn network(v: &Value) -> String {
-    let mut out = String::from(if v.get("live").and_then(Value::as_bool) == Some(true) {
+    let live = v.get("live").and_then(Value::as_bool) == Some(true);
+    // Nothing counted: one line that says so. The line about what the counts cover reads as
+    // noise above an empty answer (the owner's note of 2026-12-19).
+    let nothing = |key: &str| v.get(key).and_then(Value::as_object).is_none_or(|m| m.is_empty());
+    if nothing("names") && nothing("caps") {
+        return String::from(if live {
+            "the running session: no names asked for, no capabilities called\n"
+        } else {
+            "the last session: no names asked for, no capabilities called\n"
+        });
+    }
+    let mut out = String::from(if live {
         "the running session, counted now: every count since it started, across any profile changes\n"
     } else {
         "the last session: every count since it started, across any profile changes\n"
@@ -742,7 +753,17 @@ mod tests {
              CAPABILITY  GRANTED  REFUSED\n\
              github.pr   2        too_large 1\n"
         );
-        assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session: every count since it started, across any profile changes\n\nno names asked for\n");
+        // Nothing counted: one line, and no line about what the counts cover.
+        assert_eq!(network(&serde_json::json!({"live": false, "names": {}, "caps": {}})), "the last session: no names asked for, no capabilities called\n");
+        assert_eq!(network(&serde_json::json!({"live": true, "names": {}})), "the running session: no names asked for, no capabilities called\n");
+        // Capabilities called and no name asked for: the counts' line stays, for the table under it.
+        assert_eq!(
+            network(&serde_json::json!({"live": true, "names": {}, "caps": {"github.pr": {"granted": 2, "refused": {}}}})),
+            "the running session, counted now: every count since it started, across any profile changes\n\n\
+             no names asked for\n\n\
+             CAPABILITY  GRANTED  REFUSED\n\
+             github.pr   2        -\n"
+        );
         // A name with warnings (the name check under `log`) adds a column.
         let v = serde_json::json!({"live": false, "names": {
             "registry.npmjs.org": {"granted": 4, "refused": {}, "warned": {"tls_name": 2}},

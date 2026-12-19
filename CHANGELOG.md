@@ -25,6 +25,7 @@ No release has been tagged yet. The first will be 0.2.0.
 
 | date | change |
 |---|---|
+| 2026-12-19 | `hostside network` prints one line for a session with nothing counted (`the running session: no names asked for, no capabilities called`), not the line about what the counts cover above an empty answer. ([docs/cli.md](docs/cli.md), *network*) |
 | 2026-12-19 | Uploads to `/work/.sb` or its descendants are refused as `broker_bad_request` (`not_under_work` from the agent); that directory is reserved for the agent's staging and workspace overlay. ([docs/engine.md](docs/engine.md), *files_put*) |
 | 2026-12-19 | Audit create and command rows shorten long `env_names` lists to leave room for their other details, including a trusted client's secret shape; `env_names_truncated` and `env_names_count` mark omitted names. ([SPEC.md](SPEC.md), *The audit*) |
 | 2026-12-19 | The runner records a workspace disk's actual length at session end and start, and refuses to start one over `disk_mib_max`. The VMM's file size limit is its admitted disk size. ([docs/runner.md](docs/runner.md), *The disks and the state filesystem*) |

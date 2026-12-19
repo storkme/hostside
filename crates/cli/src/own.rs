@@ -587,6 +587,9 @@ fn trust_file(path: &Path) -> Result<File, String> {
     check_file(&file, path, 0o022, false)?;
     Ok(file)
 }
+/// What a start asks before it sends a client's own capabilities: where they go, then the question.
+const APPROVAL_PROMPT: &str = "They go to the host. Keys stay on the host and are never put in a sandbox.\nSend them? Only \"yes\" approves this list as it is now: ";
+
 fn ask(prompt: &str, terminal: bool, reader: &mut impl std::io::BufRead) -> bool {
     if !terminal {
         return false;
@@ -671,7 +674,9 @@ impl Approval<'_> {
             if !terminal {
                 return Err(format!("nothing was sent; approve this list with --trust {digest}"));
             }
-            if !ask("Send them? Only \"yes\" approves this list as it is now: ", true, reader) {
+            // The question says where "send" sends: a reader of the list alone took it for "into the
+            // sandbox".
+            if !ask(APPROVAL_PROMPT, true, reader) {
                 return Err("nothing was sent".into());
             }
         }
@@ -2181,6 +2186,14 @@ allow_prefixes = ["/x\ny"]
             ("FETCH_KEYS", serde_json::json!({"upstreams": {"gh": app}, "capabilities": {"repo.fetch": {"kind": "git_fetch", "description": "fetches", "upstream": "gh", "permissions": {"contents": "read"}, "repos": ["example/repo"], "ceiling": ceiling}}})),
             ("PUSH_KEYS", serde_json::json!({"upstreams": {"gh": app}, "capabilities": {"repo.push": {"kind": "git_push", "description": "pushes", "upstream": "gh", "permissions": {"contents": "write", "pull_requests": "write"}, "repos": ["example/repo"], "branch_prefix": "bot/", "allow_tags": true, "tag_prefix": "v", "allow_delete": false, "allow_update_existing": true, "protected_refs": ["refs/heads/main"], "ceiling": push_ceiling}}})),
         ]
+    }
+
+    /// The approval says where "send" sends before it asks, and the question stays the last line.
+    #[test]
+    fn the_approval_says_where_the_capabilities_go_before_it_asks() {
+        let (said, question) = APPROVAL_PROMPT.split_once('\n').unwrap();
+        assert_eq!(said, "They go to the host. Keys stay on the host and are never put in a sandbox.");
+        assert_eq!(question, "Send them? Only \"yes\" approves this list as it is now: ");
     }
 
     /// A GitHub App upstream has two bases. A route's path belongs to the API's: the start's row

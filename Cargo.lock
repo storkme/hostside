@@ -483,6 +483,7 @@ dependencies = [
  "flate2",
  "hostside-proto",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tar",

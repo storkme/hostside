@@ -1958,7 +1958,7 @@ fn check_permissions(bad: &mut Vec<Fault>, at: &str, permissions: &BTreeMap<Stri
     }
     match contents {
         Some("write") if permissions.get("contents").map(String::as_str) != Some("write") => bad.push(Fault::menu(format!("{at}.permissions: a push needs contents = \"write\""))),
-        Some("read") if !permissions.contains_key("contents") => bad.push(Fault::menu(format!("{at}.permissions: a fetch needs contents = \"read\""))),
+        Some("read") if permissions.get("contents").map(String::as_str) != Some("read") => bad.push(Fault::menu(format!("{at}.permissions: a fetch needs contents = \"read\""))),
         _ => {}
     }
 }
@@ -2508,6 +2508,9 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
         }
         assert!(app_problems("permissions = { contents = \"write\" }", "permissions = { contents = \"read\" }").contains("a push needs contents"));
         assert!(app_problems("permissions = { contents = \"read\" }", "permissions = { metadata = \"read\" }").contains("a fetch needs contents"));
+        assert_eq!(app_problems("permissions = { contents = \"read\" }", "permissions = { contents = \"read\" }"), "");
+        assert_eq!(app_problems("permissions = { contents = \"read\" }", "permissions = { contents = \"read\", metadata = \"read\" }"), "");
+        assert!(app_problems("permissions = { contents = \"read\" }", "permissions = { contents = \"write\" }").contains("a fetch needs contents = \"read\""));
     }
 
     #[test]

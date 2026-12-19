@@ -10,8 +10,9 @@ use http_body_util::BodyExt;
 use hyper::Method;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most this client builds in memory for one upload; the broker's own
 /// cap (`hostside status`, "upload at most") is smaller and is the one that counts.
@@ -196,6 +197,43 @@ pub fn local_target(local: &str, remote: &str) -> Result<PathBuf, String> {
     Ok(Path::new(local).join(name))
 }
 
+static TEMP_N: AtomicU64 = AtomicU64::new(0);
+const TEMP_TRIES: usize = 8;
+
+/// A random suffix for a temporary copy-out file.
+fn temp_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{nanos:x}-{:x}", TEMP_N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A new temporary file in `dir` for a copy out of `fname`: created
+/// exclusively, never through a link, under a random name.
+fn create_temp(dir: &Path, fname: &str) -> Result<(PathBuf, fs::File), String> {
+    let mut last = None;
+    for _ in 0..TEMP_TRIES {
+        let tmp = dir.join(format!(".{fname}.hostside-{}", temp_suffix()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some((tmp, e)),
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    }
+    let (tmp, e) = last.expect("TEMP_TRIES is at least one");
+    Err(format!("{}: {e}", tmp.display()))
+}
+
 pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Result<Option<String>, Error> {
     if remote.is_empty() || remote.ends_with('/') {
         return Err(Error::other("a copy out is of one file: name it (BOX:PATH, not a directory)"));
@@ -220,9 +258,8 @@ pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Resu
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let fname = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Written aside and renamed at the end: a transfer that breaks leaves no short file that looks whole.
-    let tmp = dir.join(format!(".{fname}.hostside-{}", std::process::id()));
+    let (tmp, mut f) = create_temp(dir, &fname).map_err(Error::other)?;
     let result = async {
-        let mut f = fs::File::create(&tmp).map_err(|e| Error::other(format!("{}: {e}", tmp.display())))?;
         let mut bytes = 0u64;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| Error::other(format!("the file's transfer broke off (nothing was written): {e}")))?;
@@ -273,6 +310,36 @@ mod tests {
         assert_eq!(local_target("out.txt", "/work/a.txt"), Ok(PathBuf::from("out.txt")));
         assert_eq!(local_target(tmp.to_str().unwrap(), "/work/a.txt"), Ok(tmp.join("a.txt")));
         assert_eq!(local_target("newdir/", "a.txt"), Ok(PathBuf::from("newdir/a.txt")));
+    }
+
+    #[tokio::test]
+    async fn a_copy_out_does_not_follow_a_link_at_the_old_temp_name() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("hostside-cp-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let target = root.join("out.txt");
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let old_tmp = root.join(format!(".out.txt.hostside-{}", std::process::id()));
+        symlink(&victim, &old_tmp).unwrap();
+
+        let api = root.join("api.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&api).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").unwrap();
+        });
+
+        let c = Client::new(&api);
+        download(&c, "box", "/work/out.txt", target.to_str().unwrap()).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched", "the planted link's target was written through");
+        assert_eq!(fs::read(&target).unwrap(), b"hello", "the copy did not land at the target");
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_file(), "the target is not a regular file");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

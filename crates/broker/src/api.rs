@@ -1974,6 +1974,14 @@ async fn sandbox_op(
                 ));
             }
             let cwd = q.text("cwd")?.map(String::from);
+            let dest = rules::resolve_path(cwd.as_deref().or(row.cwd.as_deref()), "");
+            let mut components = std::path::Path::new(&dest).components();
+            if components.next() == Some(std::path::Component::RootDir)
+                && components.next() == Some(std::path::Component::Normal(std::ffi::OsStr::new("work")))
+                && components.next() == Some(std::path::Component::Normal(std::ffi::OsStr::new(".sb")))
+            {
+                return Err(BrokerError::bad("the agent refused the request (not_under_work)"));
+            }
             let max = app.cfg.limits.upload_max_bytes;
             // Uploads to one sandbox take turns among themselves (`upload_turn`), and a body
             // is read only by the one whose turn it is: a body is kept in memory until the
@@ -2038,7 +2046,6 @@ async fn sandbox_op(
             };
             // In use while the client has it, as a file read is: the sandbox is not idle.
             let _in_use = InUse::begin(app, row.id);
-            let dest = rules::resolve_path(cwd.as_deref().or(row.cwd.as_deref()), "");
             let put = proto::FilesPut {
                 path: dest.trim_end_matches('/').to_string(),
                 format: proto::Format::TarGz,

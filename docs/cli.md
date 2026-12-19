@@ -611,8 +611,10 @@ hostside notices ack 412 413
   *State*).
 - Out: one regular file (the API reads files, not directories, and never
   follows a symlink). `LOCAL` may be a directory to copy into. The file is
-  written aside and renamed at the end, so a transfer that breaks leaves no
-  short file behind.
+  written aside under a fresh temporary name, created exclusively and without
+  following a link already at that name, with the mode a new file has under the
+  umask, and renamed at the end, so a transfer that breaks leaves no short file
+  behind.
 - `-` is stdin (read whole) or stdout.
 
 A copy that succeeds says one line on stderr, in one form: `copied 14 files

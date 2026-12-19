@@ -200,11 +200,13 @@ import re
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.parse
 
 results = []
@@ -684,6 +686,99 @@ def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, 
 
 
 BOOT_LINE = re.compile(r"^hostside-runner: boot at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", re.M)
+
+
+def smoke_disk_limits(sock_path, broker_state, runner_config, runner_sock):
+    """Phase 1h: the jailer's file limit and a stopped disk grown outside the runner (HS-210)."""
+    print(f"\n=== Phase 1h: disk limits (HS-210) ({sock_path}) ===", flush=True)
+    name = None
+    vm_id = None
+    disk = None
+    first_ok = False
+    first_detail = "sandbox was not created"
+    second_ok = False
+    second_detail = "sandbox was not created"
+    delete_status = None
+    try:
+        with open(runner_config, "rb") as f:
+            cfg = tomllib.load(f)
+        state = cfg["state_dir"]
+        ceiling = cfg["limits"]["disk_mib_max"]
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-disk-limits", "vcpus": 1, "disk_mib": 256, "timeout_ms": 300000, "persistent": True})
+        name = sb.get("name") if isinstance(sb, dict) else None
+        if st != 201 or not name or sb.get("status") != "running":
+            raise RuntimeError(f"create HTTP {st} {sb}")
+        with sqlite3.connect(f"file:{broker_state}/broker.db?mode=ro", uri=True) as db:
+            row = db.execute("SELECT vm_id FROM sandboxes WHERE name = ?", (name,)).fetchone()
+        if not row or not row[0] or not re.fullmatch(r"[A-Za-z0-9_-]+", row[0]):
+            raise RuntimeError(f"no runner id for {name}: {row}")
+        vm_id = row[0]
+        disk = os.path.join(state, "vms", vm_id, "work.ext4")
+        admitted = os.stat(disk).st_size
+        jail_root = os.path.join(state, "jail", "firecracker", vm_id, "root")
+        matches = []
+        candidates = []
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            proc = f"/proc/{pid}"
+            try:
+                with open(proc + "/cmdline", "rb") as f:
+                    argv = f.read().split(b"\0")
+                if not argv or os.path.basename(argv[0]) != b"firecracker":
+                    continue
+                try:
+                    root = os.readlink(proc + "/root")
+                except PermissionError:
+                    # The proof has no SYS_PTRACE. Read the link as the VMM's uid, which owns it.
+                    owner = os.stat(proc)
+                    def drop_to_owner():
+                        os.setgroups([])
+                        os.setgid(owner.st_gid)
+                        os.setuid(owner.st_uid)
+                    r = subprocess.run([sys.executable, "-c", "import os,sys; print(os.readlink(sys.argv[1]))", proc + "/root"],
+                                       capture_output=True, text=True, timeout=10, preexec_fn=drop_to_owner)
+                    root = r.stdout.strip() if r.returncode == 0 else f"unreadable: {r.stderr.strip()}"
+                candidates.append((pid, root))
+                if root == jail_root or vm_id.encode() in argv:
+                    matches.append(pid)
+            except (OSError, subprocess.SubprocessError):
+                continue
+        line = "not found"
+        if len(matches) == 1:
+            with open(f"/proc/{matches[0]}/limits") as f:
+                line = next((s.strip() for s in f if s.startswith("Max file size")), "not found")
+        fields = line.split()
+        first_ok = len(matches) == 1 and len(fields) >= 5 and fields[:3] == ["Max", "file", "size"] and fields[3:5] == [str(admitted), str(admitted)]
+        first_detail = f"vm={vm_id} pids={matches} candidates={candidates} jail={jail_root} admitted={admitted} limits={line}"
+    except Exception as e:
+        first_detail = f"{type(e).__name__}: {e}"
+    check("a. the jailer's VMM soft and hard file size limits equal the admitted disk bytes", first_ok, first_detail)
+
+    try:
+        if not name or not vm_id or not disk:
+            raise RuntimeError("sandbox or runner disk unavailable")
+        stop, answer = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        if stop != 200:
+            raise RuntimeError(f"stop HTTP {stop} {answer}")
+        grown = (ceiling + 1) * 1024 * 1024
+        subprocess.run(["truncate", "-s", str(grown), disk], check=True, timeout=30)
+        resume, answer = call(sock_path, "POST", f"/v1/sandboxes/{name}/resume", {})
+        record_status, record = call(runner_sock, "GET", f"/v1/vms/{vm_id}")
+        recorded = record.get("disk_size_bytes") if isinstance(record, dict) else None
+        second_ok = not 200 <= resume < 300 and record_status == 200 and recorded == grown
+        second_detail = f"stop HTTP {stop}, resume HTTP {resume} {answer}, runner HTTP {record_status} recorded={recorded} grown={grown} ceiling={ceiling} MiB"
+    except Exception as e:
+        second_detail = f"{type(e).__name__}: {e}"
+    finally:
+        if name:
+            try:
+                delete_status, _ = call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+            except Exception as e:
+                second_detail += f", delete {type(e).__name__}: {e}"
+        second_ok = second_ok and delete_status == 204
+        second_detail += f", delete HTTP {delete_status}"
+    check("b. a stopped disk grown past disk_mib_max is recorded, its resume refused, and it is deleted", second_ok, second_detail)
 
 
 def smoke_console_across_resume(sock_path):
@@ -4467,8 +4562,8 @@ def sandbox_in(sock_path, name):
     return (one if st == 200 else None), pick(listed, "sandboxes"), pick(status, "sandboxes")
 
 
-# The runner's limits as this proof's runner.toml leaves them (it states only mem_budget_mib): the defaults
-# in crates/runner/src/config.rs:22-31. A trusted client with no limit written is held to these, by the runner.
+# The runner's limits as this proof's runner.toml leaves them: the defaults in
+# crates/runner/src/config.rs:22-31. A trusted client with no limit written is held to these, by the runner.
 RUNNER_VCPUS_MAX = 2
 RUNNER_MEM_MIB_MAX = 2048
 RUNNER_LIFETIME_SECS = 86400
@@ -7113,6 +7208,8 @@ def main():
     ap.add_argument("--own-broker-state", help="Phase 15 broker state directory")
     ap.add_argument("--own-runner-state", help="Phase 15 runner state directory")
     ap.add_argument("--own-gateway-state", help="Phase 15 gateway state directory")
+    ap.add_argument("--disk-proof-runner-config", help="Phase 1h runner TOML; needs --disk-proof-runner-sock and --own-broker-state")
+    ap.add_argument("--disk-proof-runner-sock", help="Phase 1h runner Unix socket")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
     ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
     ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
@@ -7130,10 +7227,15 @@ def main():
     if args.env_client_sock and not (args.image_sha256 and args.runner_image):
         print("ERROR: --env-client-sock also needs --image-sha256 and --runner-image", file=sys.stderr)
         sys.exit(2)
+    if (args.disk_proof_runner_config or args.disk_proof_runner_sock) and not (args.disk_proof_runner_config and args.disk_proof_runner_sock and args.own_broker_state):
+        print("ERROR: Phase 1h needs --disk-proof-runner-config, --disk-proof-runner-sock and --own-broker-state", file=sys.stderr)
+        sys.exit(2)
 
     smoke_no_caps_and_stream(args.sock)
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
+    if args.disk_proof_runner_config:
+        smoke_disk_limits(args.sock, args.own_broker_state, args.disk_proof_runner_config, args.disk_proof_runner_sock)
     smoke_network_counts(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_profiles_compose(args.sock, args.broker_audit)
     if args.audit_client_sock:

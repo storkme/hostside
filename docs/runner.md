@@ -95,8 +95,9 @@ impl Proxy {
     /// Serves a listener made by someone else (the runner, which hands it over as fd 3).
     pub fn from_listener(listener: std::os::unix::net::UnixListener, policy: Policy, rules: Rules) -> io::Result<Proxy>;
     /// Swaps the policy. Every open tunnel whose name or port no longer passes is
-    /// closed (an `rst` to the guest, the outside dropped), and every connection
-    /// still in its handshake is judged again before its reply (a generation count).
+    /// closed (an `rst` to the guest, the outside dropped). A restricted policy
+    /// also closes tunnels granted under `any_name`. Every connection still in
+    /// its handshake is judged again before its reply (a generation count).
     pub fn set_policy(&self, policy: Policy);
     pub fn counters(&self) -> Counters;
     /// Stops listening, closes every tunnel; removes the socket file if `bind` made it.
@@ -361,10 +362,13 @@ connection is closed before its greeting is read (`cap`).
 
 **`set_policy`** swaps the policy under one lock and bumps its generation.
 Every live tunnel whose name or port no longer passes is closed: an `rst` to
-the guest, the outside dropped (counted `policy_changed`). A tunnel that
-still passes is left alone. Every connection in its handshake carries the
+the guest, the outside dropped (counted `policy_changed`). When the new policy
+does not have `any_name`, it also closes tunnels granted under `any_name`, even
+if their name and port still pass: their first bytes may have gone unchecked.
+Other tunnels that still pass are left alone. Every connection in its handshake carries the
 generation it passed and is judged again before anything is connected to it
-and before its grant (step 6). A connection the guest closes before its
+and before its grant (step 6); its TLS check uses the policy at registration.
+A connection the guest closes before its
 reply is counted nowhere but `tunnels_open`. **`shutdown`** stops the
 accept loop, ends every handshake (nothing is sent), closes every tunnel
 (no `rst`: the guest is being ended), waits for every task, and removes a
@@ -772,7 +776,14 @@ validates, prints what it found, and starts nothing.
 **The disks and the state filesystem.** Disks are sparse and admitted by
 their sizes: `disks_max_bytes` bounds the sum of the sizes, and
 `state_reserve_bytes` is asked of the filesystem's free space at a create and
-at a growth alone. A new blank disk's first format leaves the journal blocks
+at a growth alone. At a session's end, under the guest's turn at a start, and
+when an unfinished start is cleared, the runner records the disk file's actual
+length, warning if it grew; a start
+refuses a disk over `disk_mib_max` with `conflict`. If the end cannot read the
+length it logs an error and keeps the recorded size; a start that cannot read
+it fails with `internal`. The jailer sets the VMM's file size limit to the
+admitted disk size. This limit applies to every file the VMM writes, not only
+the workspace disk. A new blank disk's first format leaves the journal blocks
 unallocated until written, so its `disk_used_bytes` and the filesystem space
 used can initially be lower; environments copied from it can reflect that too.
 The free-space check sees the actual filesystem free space. Nothing stops a guest from filling the disk it was
@@ -986,7 +997,8 @@ anything judged against the guest: at `disk`, a slot kept for a survivor
 change) and the room for the growth (`too_big` if the resulting disk exceeds
 `disks_max_bytes`, else `limit`); at `start`, a deadline that
 passed while the call waited for the turn (`bad_request`), the lifetime
-(`too_long`), a slot kept for a survivor (`conflict`), and a free slot and
+(`too_long`), a slot kept for a survivor (`conflict`), the disk's actual
+length (`conflict` over `disk_mib_max`), and a free slot and
 memory budget (`too_big` if the guest's own cost exceeds `mem_budget_mib`,
 else `limit`). So a sealed guest
 asked to shrink, or to keep its size, is `conflict`, and so is a sealed
@@ -1108,6 +1120,7 @@ does not outlive its proxy**: a proxy that ends while its
           --chroot-base-dir <state_dir>/jail --cgroup-version 2
           --parent-cgroup <own cgroup, relative>/guests
           --cgroup memory.max=<mem_mib + vmm_overhead_mib> --cgroup pids.max=64
+          --resource-limit fsize=<admitted disk size in bytes>
           -- --config-file /vm.json --no-api
    ```
 

@@ -186,6 +186,8 @@ pub const ARGV_MAX: usize = 4096;
 pub const STRING_MAX: usize = 1024;
 /// The most env names a row keeps.
 pub const ENV_NAMES_MAX: usize = 64;
+/// The JSON byte budget for the env name list, including its brackets.
+pub const ENV_NAMES_BYTES_MAX: usize = 8 * 1024;
 /// A row's details, whatever was put in them, are at most this long as JSON:
 /// the last bound, over the ones above.
 pub const DETAILS_MAX: usize = 32 * 1024;
@@ -456,14 +458,42 @@ pub fn secret_found(m: &mut Map<String, Value>, f: &crate::rules::SecretFound) {
 }
 
 /// Env names as a row keeps them: at most [`ENV_NAMES_MAX`], each cut to
-/// [`STRING_MAX`]; `env_names_truncated: true` if any were left out.
+/// [`STRING_MAX`] and the list bounded by [`ENV_NAMES_BYTES_MAX`] JSON bytes;
+/// `env_names_truncated: true` and `env_names_count` if any were left out.
 pub fn env_names<'a>(names: impl Iterator<Item = &'a String>, m: &mut Map<String, Value>) {
     let all: Vec<&String> = names.collect();
-    let kept: Vec<&str> = all.iter().take(ENV_NAMES_MAX).map(|n| cut_str(n, STRING_MAX)).collect();
+    let mut kept = Vec::new();
+    let mut bytes = 2; // JSON array brackets
+    for name in all.iter().take(ENV_NAMES_MAX) {
+        let name = cut_str(name, STRING_MAX);
+        let size = serde_json::to_string(name).expect("a string serializes").len() + usize::from(!kept.is_empty());
+        if bytes + size > ENV_NAMES_BYTES_MAX {
+            break;
+        }
+        bytes += size;
+        kept.push(name);
+    }
+    let cut = kept.len() < all.len();
     m.insert("env_names".into(), json!(kept));
-    if all.len() > ENV_NAMES_MAX {
+    if cut {
         m.insert("env_names_truncated".into(), json!(true));
         m.insert("env_names_count".into(), json!(all.len()));
+    }
+}
+
+/// Leave room for the rest of a row, including a command's later end fields.
+/// Only the optional env name entries are removed; the original count survives.
+pub fn fit_env_names(details: &mut Value, max: usize) {
+    let Some(m) = details.as_object_mut() else { return };
+    let Some(names) = m.get("env_names").and_then(Value::as_array) else { return };
+    let count = m.get("env_names_count").and_then(Value::as_u64).unwrap_or(names.len() as u64);
+    while Value::Object(m.clone()).to_string().len() > max {
+        let Some(names) = m.get_mut("env_names").and_then(Value::as_array_mut) else { break };
+        if names.pop().is_none() {
+            break;
+        }
+        m.insert("env_names_truncated".into(), json!(true));
+        m.insert("env_names_count".into(), json!(count));
     }
 }
 

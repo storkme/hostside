@@ -12,8 +12,8 @@
 //!
 //! The policy is swapped by generation: a connection remembers the
 //! generation it passed, and is judged again under a newer one before its
-//! reply; a tunnel is registered under the generation it passed, so a swap
-//! finds every tunnel the new policy refuses and closes it. Both happen
+//! reply; a tunnel is registered under the current generation, so a swap
+//! finds every tunnel it must close. Both happen
 //! under one lock, so no tunnel slips between the two.
 //!
 //! What is logged: words and counts (`Refusal`, `tunnel::End`), never a
@@ -284,6 +284,8 @@ pub(crate) struct Live {
     /// The name it was granted for; never logged.
     name: String,
     port: u16,
+    /// Whether the policy at registration allowed any name.
+    any_name: bool,
     /// Its bytes so far, each way, for its connection record (HS-111) while it runs: `None`
     /// while the recording is off (no tally is made, no byte counted into any).
     pub(crate) tally: Option<Arc<Tally>>,
@@ -472,7 +474,7 @@ impl Shared {
             return Err(NotGranted::PolicyChanged);
         }
         state.next_id += 1;
-        let live = Arc::new(Live { id: state.next_id, name, port, tally, stop: Notify::new() });
+        let live = Arc::new(Live { id: state.next_id, name, port, any_name: state.current.policy.any_name, tally, stop: Notify::new() });
         state.tunnels.insert(live.id, Arc::clone(&live));
         Ok(live)
     }
@@ -519,15 +521,15 @@ impl Proxy {
         Ok(Proxy { shared, accept: Some(accept), path })
     }
 
-    /// Swaps the policy; closes every open tunnel that no longer passes, and
-    /// judges again every connection still in its handshake.
+    /// Swaps the policy; closes tunnels that no longer pass and tunnels granted
+    /// under any_name when the new policy is restricted. Judges handshakes again.
     pub fn set_policy(&self, policy: Policy) {
         let policy = policy.normalised();
         let mut state = self.shared.lock();
         state.current = Arc::new(Current { generation: state.current.generation + 1, policy: policy.clone() });
         let mut closed = 0u64;
         for live in state.tunnels.values() {
-            if policy.passes(&live.name, live.port).is_err() {
+            if (!policy.any_name && live.any_name) || policy.passes(&live.name, live.port).is_err() {
                 live.stop.notify_one();
                 closed += 1;
             }
@@ -679,7 +681,7 @@ async fn serve(mut guest: UnixStream, shared: Arc<Shared>, _permit: OwnedSemapho
             // The name check, unless any name passes anyway.
             let first = match shared.rules.tls_name_check {
                 TlsNameCheck::Off => None,
-                _ if granted.any_name => None,
+                _ if granted.live.any_name => None,
                 mode => Some(tunnel::First {
                     enforce: mode == TlsNameCheck::Enforce,
                     name: granted.live.name.clone(),
@@ -744,8 +746,6 @@ const REPLY_01: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
 struct Granted {
     outside: TcpStream,
     live: Arc<Live>,
-    /// Whether the policy it passed lets any name through.
-    any_name: bool,
 }
 
 fn step(step: Step) -> Hs {
@@ -791,7 +791,7 @@ async fn handshake(guest: &mut UnixStream, shared: &Shared, deadline: Instant, a
         NotGranted::PolicyChanged => Hs::Refused(Refusal::PolicyChanged),
         NotGranted::Stopped => Hs::Stopped,
     })?;
-    Ok(Granted { outside, live, any_name: passed.policy.any_name })
+    Ok(Granted { outside, live })
 }
 
 /// Step 5: the judged addresses in order, each within `connect` and within

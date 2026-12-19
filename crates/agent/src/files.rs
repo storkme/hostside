@@ -12,8 +12,8 @@
 //! nothing of a file is logged.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
@@ -63,9 +63,22 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
     if let Err(e) = std::fs::create_dir_all(stage) {
         return conn.refuse(code::IO_ERROR, format!("staging directory: {e}"));
     }
+    let sb = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open("/work/.sb") {
+        Ok(dir) => dir,
+        Err(e) => return conn.refuse(code::IO_ERROR, format!("staging directory: {}", e.kind())),
+    };
+    let stage_fd = match open_beneath(sb.as_raw_fd(), c"stage", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
+        Ok(dir) => dir,
+        Err(e) => return conn.refuse(code::IO_ERROR, format!("staging directory: {}", e.kind())),
+    };
     let n = state.next_stage();
     let tar_path = stage.join(format!("{n}.tar"));
     let tree_path = stage.join(format!("{n}"));
+    let tar_name = std::ffi::CString::new(format!("{n}.tar")).expect("a numeric staging name");
+    let mut tar_file = match create_staging_tar(&stage_fd, &tar_name) {
+        Ok(file) => file,
+        Err(e) => return conn.refuse(code::IO_ERROR, format!("a write to the workspace: {e}")),
+    };
     let cleanup = |conn: &Arc<Conn>, c: &str, m: String| {
         let _ = std::fs::remove_file(&tar_path);
         let _ = std::fs::remove_dir_all(&tree_path);
@@ -73,7 +86,7 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
     };
 
     // The tar, as it comes, onto the workspace.
-    let total = match receive_tar(reader, &tar_path) {
+    let total = match receive_tar(reader, &mut tar_file) {
         Ok(Some(total)) => total,
         Ok(None) => {
             let _ = std::fs::remove_file(&tar_path);
@@ -97,7 +110,7 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
 
     // Pass 1: the whole archive, judged. A gzip stream is capped as it is
     // expanded, by the same PUT_MAX, so a bomb is refused, not expanded.
-    let (mut archive, hit) = match open_archive(&tar_path, &req.format) {
+    let (mut archive, hit) = match open_archive(&mut tar_file, &req.format) {
         Ok(a) => a,
         Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
     };
@@ -117,7 +130,7 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
     if let Err(e) = std::fs::create_dir(&tree_path) {
         return cleanup(conn, code::IO_ERROR, format!("staging directory: {}", e.kind()));
     }
-    let (mut archive, hit) = match open_archive(&tar_path, &req.format) {
+    let (mut archive, hit) = match open_archive(&mut tar_file, &req.format) {
         Ok(a) => a,
         Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
     };
@@ -162,13 +175,19 @@ enum Refused {
     Write(io::Error),
 }
 
-/// Writes data frames to `path` until the `end` frame. `Ok(None)` is over
+fn create_staging_tar(dir: impl AsFd, name: &std::ffi::CStr) -> io::Result<File> {
+    // A previous boot may have left this name behind. Unlink the entry itself,
+    // including a symlink, without following it; other failures are not ignored.
+    match rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    open_beneath(dir.as_fd().as_raw_fd(), name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).map(File::from)
+}
+
+/// Writes data frames to the staging file until the `end` frame. `Ok(None)` is over
 /// the cap.
-fn receive_tar(reader: &mut Stream, path: &Path) -> Result<Option<u64>, Refused> {
-    let mut file = File::create(path).map_err(|e| {
-        crate::log!("files_put: staging file: {}", e.kind());
-        Refused::Write(e)
-    })?;
+fn receive_tar(reader: &mut Stream, file: &mut File) -> Result<Option<u64>, Refused> {
     let mut total = 0u64;
     loop {
         let (t, payload) = match read_frame(reader) {
@@ -204,8 +223,9 @@ type Hit = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// The staged tar as an archive; for `tar.gz`, the stream is expanded under
 /// a cap of [`PUT_MAX`] bytes, and `hit` is set if the cap is met.
-fn open_archive(path: &Path, format: &Format) -> io::Result<(Archive, Hit)> {
-    let file = File::open(path)?;
+fn open_archive(file: &mut File, format: &Format) -> io::Result<(Archive, Hit)> {
+    file.seek(SeekFrom::Start(0))?;
+    let file = file.try_clone()?;
     let hit = Hit::default();
     let read: Box<dyn Read + Send> = match format {
         Format::Tar => Box::new(file),
@@ -303,6 +323,9 @@ fn dest_parts(path: &str) -> Result<Vec<std::ffi::OsString>, (&'static str, Stri
     let mut parts = Vec::new();
     for c in Path::new(std::ffi::OsStr::from_bytes(rest.as_bytes())).components() {
         match c {
+            Component::Normal(name) if parts.is_empty() && name == ".sb" => {
+                return bad(code::NOT_UNDER_WORK, "the path is not under /work")
+            }
             Component::Normal(name) if name.len() > 255 => {
                 return bad(code::BAD_REQUEST, "a component of the path is too long for the filesystem")
             }
@@ -453,6 +476,57 @@ pub fn get(conn: &Arc<Conn>, _reader: &mut Stream, req: FilesGet, state: &Arc<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_refuses_agent_directory() {
+        for path in ["/work/.sb/stage", "/work/.sb", "/work/./.sb/stage", "/work//.sb/stage"] {
+            assert_eq!(dest_parts(path).err().map(|e| e.0), Some(code::NOT_UNDER_WORK), "{path}");
+        }
+        assert!(dest_parts("/work/.sb-other").is_ok());
+        assert!(dest_parts("/work/project/.sb").is_ok());
+    }
+
+    #[test]
+    fn staging_tar_replaces_a_stale_file_after_restart() {
+        let dir = std::env::temp_dir().join(format!("hostside-stage-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.tar"), b"stale upload").unwrap();
+        let stage = File::open(&dir).unwrap();
+        let mut file = create_staging_tar(&stage, c"1.tar").unwrap();
+        file.write_all(b"new upload").unwrap();
+        assert_eq!(std::fs::read(dir.join("1.tar")).unwrap(), b"new upload");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staging_tar_does_not_follow_a_planted_link() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("hostside-stage-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"untouched").unwrap();
+        let path = dir.join("1.tar");
+        symlink(&target, &path).unwrap();
+        let stage = File::open(&dir).unwrap();
+        let mut replaced = create_staging_tar(&stage, c"1.tar").unwrap();
+        replaced.write_all(b"new tar").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new tar");
+        let mut file = create_staging_tar(&stage, c"2.tar").unwrap();
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(open_beneath(stage.as_raw_fd(), c"2.tar", libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).is_err());
+        std::fs::create_dir(dir.join("3.tar")).unwrap();
+        assert!(create_staging_tar(&stage, c"3.tar").is_err());
+        {
+            let mut builder = tar::Builder::new(&mut file);
+            builder.finish().unwrap();
+        }
+        for _ in 0..2 {
+            let (mut archive, _) = open_archive(&mut file, &Format::Tar).unwrap();
+            assert_eq!(archive.entries().unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn judged(path: &str) -> Result<Vec<String>, &'static str> {
         // dest_for's judgement of the path alone, with no workspace.

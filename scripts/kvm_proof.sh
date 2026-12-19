@@ -11,7 +11,7 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (Phase 15 checks own capabilities and searches for their secrets; the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; the last four include
+# scripts/cap_smoke.py across its phases (Phase 15 checks own capabilities and searches for their secrets; the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; Phase 1h checks the jailer's file-size limit and a grown stopped disk (HS-210); the last four include
 # environments (HS-90), the command-line client's build and waiting for room (HS-129): the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`
@@ -729,6 +729,9 @@ mem_budget_mib = 3072
 state_reserve_bytes = 536870912
 EOF
 
+    # The ordinary proof reads this ceiling for its disk growth check; preserve the runner's default.
+    [ -n "${HOSTSIDE_HOLD:-}" ] || sed -i '/^mem_budget_mib = /a disk_mib_max = 16384' /etc/hostside/runner.toml
+
     # HOSTSIDE_HOLD only: the runner's max_lifetime_secs is a backstop on one session, from its start (a create's or a
     # resume's), so it must be at least the longest session the knob allows (HOSTSIDE_HOLD_SESSION_MAX_SECS, 86400 s at
     # most), which the default (86400) is exactly. It is pinned to 691200 s (8 days) here, well over it, as it was
@@ -972,8 +975,8 @@ EOF
         cat >> /etc/hostside/config.toml <<'EOF'
 
 # HS-153 (cap_smoke.py's Phase 12): a trusted client, written as an operator would: the key and a socket, no limit, no
-# budget, no `widen`. Its limits are the runner's, and this proof's runner.toml states only mem_budget_mib (3072), so
-# the rest are the runner's defaults (crates/runner/src/config.rs:22-31): vcpus_max 2, mem_mib_max 2048, disk_mib_max
+# budget, no `widen`. Its limits are the runner's, and this proof's runner.toml states mem_budget_mib (3072) and the
+# default disk_mib_max; the rest are the runner's defaults (crates/runner/src/config.rs:22-31): vcpus_max 2, mem_mib_max 2048, disk_mib_max
 # 16384, max_lifetime_secs 86400 (the plain proof; a held stack pins 691200). Phase 12 asks for those numbers.
 # Its listen.path is left out on purpose (proposal 0014, R-70): the broker derives /run/hostside/trustbot/api.sock, the
 # path the mkdir above, the wait and --trusted-client-sock below all use, so the proof shows a derived path bound.
@@ -1909,6 +1912,8 @@ PYOWN
         --own-client-sock /run/hostside/ownclient/api.sock \
         --own-broker-state /var/lib/hostside \
         --own-runner-state /var/lib/hostside-runner \
+        --disk-proof-runner-config /etc/hostside/runner.toml \
+        --disk-proof-runner-sock /run/hostside-runner/api.sock \
         --own-gateway-state /var/lib/hostside-gateway \
         --hostside-bin /opt/hostside/hostside \
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \

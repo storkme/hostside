@@ -174,8 +174,9 @@ a guest that floods its proxy ends only its own proxy.</p>
     <span class="hl-comment">/// Serves a listener made by someone else (the runner, which hands it over as fd 3).</span>
     <span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> from_listener<span class="hl-punct">(</span>listener<span class="hl-punct">:</span> std<span class="hl-punct">::</span>os<span class="hl-punct">::</span>unix<span class="hl-punct">::</span>net<span class="hl-punct">::</span><span class="hl-key">UnixListener</span><span class="hl-punct">,</span> policy<span class="hl-punct">:</span> <span class="hl-key">Policy</span><span class="hl-punct">,</span> rules<span class="hl-punct">:</span> <span class="hl-key">Rules</span><span class="hl-punct">)</span> <span class="hl-punct">-&gt;</span> io<span class="hl-punct">::</span><span class="hl-key">Result</span><span class="hl-punct">&lt;</span><span class="hl-key">Proxy</span><span class="hl-punct">&gt;</span><span class="hl-punct">;</span>
     <span class="hl-comment">/// Swaps the policy. Every open tunnel whose name or port no longer passes is</span>
-    <span class="hl-comment">/// closed (an `rst` to the guest, the outside dropped), and every connection</span>
-    <span class="hl-comment">/// still in its handshake is judged again before its reply (a generation count).</span>
+    <span class="hl-comment">/// closed (an `rst` to the guest, the outside dropped). A restricted policy</span>
+    <span class="hl-comment">/// also closes tunnels granted under `any_name`. Every connection still in</span>
+    <span class="hl-comment">/// its handshake is judged again before its reply (a generation count).</span>
     <span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> set_policy<span class="hl-punct">(</span><span class="hl-punct">&amp;</span><span class="hl-keyword">self</span><span class="hl-punct">,</span> policy<span class="hl-punct">:</span> <span class="hl-key">Policy</span><span class="hl-punct">)</span><span class="hl-punct">;</span>
     <span class="hl-keyword">pub</span> <span class="hl-keyword">fn</span> counters<span class="hl-punct">(</span><span class="hl-punct">&amp;</span><span class="hl-keyword">self</span><span class="hl-punct">)</span> <span class="hl-punct">-&gt;</span> <span class="hl-key">Counters</span><span class="hl-punct">;</span>
     <span class="hl-comment">/// Stops listening, closes every tunnel; removes the socket file if `bind` made it.</span>
@@ -424,10 +425,13 @@ word, and the counts are the control channel's alone.</p></li>
 connection is closed before its greeting is read (<code>cap</code>).</p>
 <p><strong><code>set_policy</code></strong> swaps the policy under one lock and bumps its generation.
 Every live tunnel whose name or port no longer passes is closed: an <code>rst</code> to
-the guest, the outside dropped (counted <code>policy_changed</code>). A tunnel that
-still passes is left alone. Every connection in its handshake carries the
+the guest, the outside dropped (counted <code>policy_changed</code>). When the new policy
+does not have <code>any_name</code>, it also closes tunnels granted under <code>any_name</code>, even
+if their name and port still pass: their first bytes may have gone unchecked.
+Other tunnels that still pass are left alone. Every connection in its handshake carries the
 generation it passed and is judged again before anything is connected to it
-and before its grant (step 6). A connection the guest closes before its
+and before its grant (step 6); its TLS check uses the policy at registration.
+A connection the guest closes before its
 reply is counted nowhere but <code>tunnels_open</code>. <strong><code>shutdown</code></strong> stops the
 accept loop, ends every handshake (nothing is sent), closes every tunnel
 (no <code>rst</code>: the guest is being ended), waits for every task, and removes a
@@ -765,7 +769,14 @@ validates, prints what it found, and starts nothing.</p>
 <p><strong>The disks and the state filesystem.</strong> Disks are sparse and admitted by
 their sizes: <code>disks_max_bytes</code> bounds the sum of the sizes, and
 <code>state_reserve_bytes</code> is asked of the filesystem's free space at a create and
-at a growth alone. A new blank disk's first format leaves the journal blocks
+at a growth alone. At a session's end, under the guest's turn at a start, and
+when an unfinished start is cleared, the runner records the disk file's actual
+length, warning if it grew; a start
+refuses a disk over <code>disk_mib_max</code> with <code>conflict</code>. If the end cannot read the
+length it logs an error and keeps the recorded size; a start that cannot read
+it fails with <code>internal</code>. The jailer sets the VMM's file size limit to the
+admitted disk size. This limit applies to every file the VMM writes, not only
+the workspace disk. A new blank disk's first format leaves the journal blocks
 unallocated until written, so its <code>disk_used_bytes</code> and the filesystem space
 used can initially be lower; environments copied from it can reflect that too.
 The free-space check sees the actual filesystem free space. Nothing stops a guest from filling the disk it was
@@ -968,7 +979,8 @@ anything judged against the guest: at <code>disk</code>, a slot kept for a survi
 change) and the room for the growth (<code>too_big</code> if the resulting disk exceeds
 <code>disks_max_bytes</code>, else <code>limit</code>); at <code>start</code>, a deadline that
 passed while the call waited for the turn (<code>bad_request</code>), the lifetime
-(<code>too_long</code>), a slot kept for a survivor (<code>conflict</code>), and a free slot and
+(<code>too_long</code>), a slot kept for a survivor (<code>conflict</code>), the disk's actual
+length (<code>conflict</code> over <code>disk_mib_max</code>), and a free slot and
 memory budget (<code>too_big</code> if the guest's own cost exceeds <code>mem_budget_mib</code>,
 else <code>limit</code>). So a sealed guest
 asked to shrink, or to keep its size, is <code>conflict</code>, and so is a sealed
@@ -1086,6 +1098,7 @@ guest's turn first records its own reason: <code>halt</code>, <code>deadline</co
        --chroot-base-dir &lt;state_dir&gt;/jail --cgroup-version 2
        --parent-cgroup &lt;own cgroup, relative&gt;/guests
        --cgroup memory.max=&lt;mem_mib + vmm_overhead_mib&gt; --cgroup pids.max=64
+       --resource-limit fsize=&lt;admitted disk size in bytes&gt;
        -- --config-file /vm.json --no-api
 </code></pre>
 <p>Not <code>--daemonize</code> (it would send the console to <code>/dev/null</code>). Stdin is a

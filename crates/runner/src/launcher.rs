@@ -50,6 +50,8 @@ pub struct BootRequest<'a> {
     pub ready_timeout: Duration,
     /// `vms/<id>/work.ext4`.
     pub disk: &'a Path,
+    /// The admitted length, also the VMM's maximum file size.
+    pub disk_size_bytes: u64,
     pub daemon_entrypoint: Option<String>,
     pub bundle: Option<&'a Path>,
     pub cap_enabled: bool,
@@ -64,6 +66,23 @@ pub struct BootRequest<'a> {
     /// A create's boot: the console starts empty. A start's goes on after the last boot's.
     pub fresh_console: bool,
     pub new_workspace: bool,
+}
+
+fn jailer_command(cfg: &Config, req: &BootRequest<'_>, parent_cgroup: &str) -> Command {
+    let mem_max = (u64::from(req.mem_mib) + u64::from(cfg.limits.vmm_overhead_mib)) * 1024 * 1024;
+    let mut cmd = Command::new(&cfg.jailer);
+    cmd.arg("--id").arg(req.id)
+        .arg("--exec-file").arg(&cfg.firecracker)
+        .arg("--uid").arg(req.slot.vm_uid.to_string())
+        .arg("--gid").arg(req.slot.vm_uid.to_string())
+        .arg("--chroot-base-dir").arg(cfg.state_dir.join("jail"))
+        .arg("--cgroup-version").arg("2")
+        .arg("--parent-cgroup").arg(parent_cgroup)
+        .arg("--cgroup").arg(format!("memory.max={mem_max}"))
+        .arg("--cgroup").arg("pids.max=64")
+        .arg("--resource-limit").arg(format!("fsize={}", req.disk_size_bytes))
+        .arg("--").arg("--config-file").arg("/vm.json").arg("--no-api");
+    cmd
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,30 +472,7 @@ impl RealLauncher {
                 return Err(if ended { made(BootKind::Io, e) } else { BootError::after_abort(BootKind::Io, e.to_string(), false) });
             }
         };
-        let mem_max = (req.mem_mib as u64 + cfg.limits.vmm_overhead_mib as u64) * 1024 * 1024;
-        let mut cmd = Command::new(&cfg.jailer);
-        cmd.arg("--id")
-            .arg(req.id)
-            .arg("--exec-file")
-            .arg(&cfg.firecracker)
-            .arg("--uid")
-            .arg(req.slot.vm_uid.to_string())
-            .arg("--gid")
-            .arg(req.slot.vm_uid.to_string())
-            .arg("--chroot-base-dir")
-            .arg(cfg.state_dir.join("jail"))
-            .arg("--cgroup-version")
-            .arg("2")
-            .arg("--parent-cgroup")
-            .arg(self.cg.parent_cgroup())
-            .arg("--cgroup")
-            .arg(format!("memory.max={mem_max}"))
-            .arg("--cgroup")
-            .arg("pids.max=64")
-            .arg("--")
-            .arg("--config-file")
-            .arg("/vm.json")
-            .arg("--no-api");
+        let cmd = jailer_command(cfg, &req, &self.cg.parent_cgroup());
         let mut child = match proxy::spawn_jailer(&self.spawner, cmd, stdin_r, con_w, con_w2).await {
             Ok(c) => c,
             Err(e) => {
@@ -1184,6 +1180,26 @@ pub fn fake_agent_socket(l: &FakeLauncher, id: &str, dir: &Path, on_stream: impl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jailer_limits_files_to_the_admitted_disk_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default());
+        let policy = Policy::default();
+        let req = BootRequest {
+            id: "guest", slot: cfg.slot(0), vcpus: 1, mem_mib: 512, policy: &policy,
+            ready_timeout: Duration::from_secs(1), disk: Path::new("work.ext4"),
+            disk_size_bytes: 67_108_864, daemon_entrypoint: None, bundle: None,
+            cap_enabled: false, audit_connections: false, console_lock: console::new_lock(),
+            image: &cfg.image, fresh_console: true, new_workspace: true,
+        };
+        let cmd = jailer_command(&cfg, &req, "hostside/guests");
+        let args: Vec<_> = cmd.get_args().collect();
+        let limit = args.iter().position(|a| *a == "--resource-limit").unwrap();
+        let separator = args.iter().position(|a| *a == "--").unwrap();
+        assert_eq!(args[limit + 1], "fsize=67108864");
+        assert!(limit + 1 < separator, "the limit belongs to the jailer");
+    }
 
     #[test]
     fn a_boot_that_goes_without_an_answer_kills_what_it_spawned() {

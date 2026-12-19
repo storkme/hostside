@@ -345,12 +345,15 @@ as its `base`, from the runner's answer to its seal (SPEC.md,
 
 ### files_put
 
-`path` is `/work` or under it, `format` is `tar` (default) or `tar.gz`,
+`path` is `/work` or under it, except `/work/.sb` and its descendants
+(`not_under_work`); `format` is `tar` (default) or `tar.gz`,
 `size` (optional) is the tar's size and is judged before a byte is read.
 The whole tar is at most **1 GiB** (`PUT_MAX`), compressed and expanded
 alike (a gzip stream is capped as it expands: a bomb is `too_large`, not
 spent); over it is `too_large` and nothing is kept. The tar is staged on
-the workspace (`/work/.sb/stage/`, root's alone), never in memory, and
+the workspace (`/work/.sb/stage/`, root's alone), created exclusively through
+the opened staging directory without following links and read through its open
+file descriptor, never in memory, and
 **judged whole before a byte is written**:
 
 | an entry | taken when |
@@ -424,7 +427,7 @@ may say the cause, never content. The log on the console says the code.
 | `bad_frame` | a frame of a length the protocol does not have, or one cut in two |
 | `unknown_frame` | a type the agent does not know (its number is in the message), or a frame where another was looked for |
 | `bad_request` | a body that does not read; `argv` empty or with a NUL; a cwd that is not absolute; an env key that is empty or holds `=`; not a tar (or not a gzip stream); a detached exec without an id or with one not `^[a-z0-9][a-z0-9-]{0,63}$`, or with an id a command has already; an `attach` with `offset` and `tail` together, or a negative one; a `cmd_forget` of a running command |
-| `not_under_work` | a path not under `/work`, or that does not stay under it; a component that is not a directory |
+| `not_under_work` | a path not under `/work`, that does not stay under it, or an upload destination under `/work/.sb`; a component that is not a directory |
 | `escape` | an entry or a symlink target that would leave the destination |
 | `unsupported_entry` | an entry of a kind not taken |
 | `too_large` | a tar over 1 GiB (by `size` or as read); a file over 64 MiB |

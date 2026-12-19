@@ -63,6 +63,94 @@ fn metric(m: &str, line: &str) -> Option<i64> {
     m.lines().find_map(|l| l.strip_prefix(line).and_then(|rest| rest.trim().parse().ok()))
 }
 
+fn long_env_names() -> Value {
+    Value::Object((0..40).map(|i| (format!("ENV_{i:02}_{}", "X".repeat(1000)), json!("value"))).collect())
+}
+
+fn assert_cut_env(details: &Value) {
+    assert!(details.get("details_truncated").is_none(), "the whole row was replaced: {details}");
+    assert!(details.to_string().len() <= hostsided::audit::DETAILS_MAX);
+    let names = details["env_names"].as_array().unwrap();
+    assert!(!names.is_empty() && names.len() < 40);
+    assert_eq!(details["env_names_truncated"], true);
+    assert_eq!(details["env_names_count"], 40);
+}
+
+#[tokio::test]
+async fn long_env_names_leave_command_details() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({
+        "command": "echo", "args": ["hello"], "cwd": "/work/sandbox", "env": long_env_names()
+    }))).await;
+    assert_eq!(r.status, 200);
+    let details = &of_kind(&h, "command")[0].details;
+    assert_cut_env(details);
+    assert_eq!(details["argv"], json!(["echo", "hello"]));
+    assert_eq!(details["cwd"], "/work/sandbox");
+    assert_eq!(details["root"], false);
+    assert_eq!(details["detach"], false);
+}
+
+#[tokio::test]
+async fn long_env_names_make_room_for_json_escaped_command_details() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let arg = "\u{1}".repeat(4092);
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({
+        "command": "echo", "args": [arg], "env": long_env_names()
+    }))).await;
+    assert_eq!(r.status, 200);
+    let details = &of_kind(&h, "command")[0].details;
+    assert_cut_env(details);
+    assert_eq!(details["argv"], json!(["echo", arg]));
+    assert_eq!(details["cwd"], "/work/sandbox");
+    assert!(details.get("outcome").is_some());
+}
+
+#[tokio::test]
+async fn long_env_names_leave_trusted_command_secret_shape() {
+    let h = start_with(|c| c.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1)).await;
+    let name = h.create("assistant", json!({})).await;
+    let secret = a_secret();
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({
+        "command": "echo", "args": [secret], "env": long_env_names()
+    }))).await;
+    assert_eq!(r.status, 200);
+    let details = &of_kind(&h, "command")[0].details;
+    assert_cut_env(details);
+    assert_eq!(details["secret_shape"], "a GitHub token");
+    assert_eq!(details["secret_shape_in"], "args");
+    assert_eq!(details["argv"], json!(["echo", "[secret]"]));
+    assert!(!details.to_string().contains(&secret));
+}
+
+#[tokio::test]
+async fn long_env_names_leave_create_source_and_profile() {
+    let h = start().await;
+    h.create("assistant", json!({"profile": "open", "env": long_env_names(),
+        "source": {"git": {"url": "https://example.com/o/r", "revision": "main"}}})).await;
+    let details = &of_kind(&h, "create")[0].details;
+    assert_cut_env(details);
+    assert_eq!(details["profile"], "open");
+    assert_eq!(details["profiles"], json!(["open"]));
+    assert_eq!(details["git"], json!({"url": "https://example.com/o/r", "revision": "main", "depth": 1}));
+    assert!(details["from"].is_null());
+}
+
+#[tokio::test]
+async fn long_env_names_leave_trusted_create_widening() {
+    let h = start_with(|c| c.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1)).await;
+    let source = h.create("assistant", json!({"profile": "docs", "persistent": true})).await;
+    h.stop("assistant", &source).await;
+    h.create("assistant", json!({"profile": "open", "source": {"from": source}, "env": long_env_names()})).await;
+    let details = &of_kind(&h, "create")[1].details;
+    assert_cut_env(details);
+    assert_eq!(details["from"], source);
+    assert_eq!(details["profile"], "open");
+    assert_eq!(details["widened"], true);
+}
+
 #[tokio::test]
 async fn every_kind_has_its_row_and_none_holds_output_contents_or_env_values() {
     let h = start().await;

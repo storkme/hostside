@@ -267,6 +267,18 @@ impl Guest {
         crate::linux::stat(&self.disk).map(|s| s.blocks * 512).unwrap_or(0)
     }
 
+    /// Refresh the accounting while the guest's turn is held.
+    fn refresh_disk_size(&self) -> std::io::Result<u64> {
+        let size = std::fs::metadata(&self.disk)?.len();
+        self.update(|m| {
+            if size > m.disk_size_bytes {
+                tracing::warn!(id = %self.id, recorded = m.disk_size_bytes, file = size, "the disk is longer than its record says: the record takes the file's length");
+            }
+            m.disk_size_bytes = size;
+        });
+        Ok(size)
+    }
+
     pub fn view(&self) -> GuestView {
         let mut meta = self.meta();
         // The record's, not the API's.
@@ -743,6 +755,7 @@ impl Runtime {
             policy,
             ready_timeout: self.cfg.limits.ready_timeout(),
             disk: &guest.disk,
+            disk_size_bytes: guest.meta().disk_size_bytes,
             daemon_entrypoint,
             bundle,
             cap_enabled,
@@ -1121,6 +1134,11 @@ impl Runtime {
         if self.slot_kept_by(id) {
             return Err(ApiError::conflict("a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"));
         }
+        let disk_size = guest.refresh_disk_size().map_err(|e| ApiError::internal(format!("the disk: {e}")))?;
+        guest.persist();
+        if disk_size > u64::from(self.cfg.limits.disk_mib_max) * 1024 * 1024 {
+            return Err(ApiError::conflict(format!("the disk is over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+        }
         let slot = self.take_slot(id, req.mem_mib, req.cap_enabled)?;
         // The record says `starting` and which slot before the first wait: a start that ends
         // half-way leaves a slot that its record accounts for (`clear_unfinished_start`).
@@ -1311,6 +1329,9 @@ impl Runtime {
             None => self.last_end_of(&live, guest, fin, reason, caps, clear_acked),
         };
         let (usage, cpu_usec) = (&last_end.usage, last_end.usage.cpu_usec);
+        if let Err(e) = guest.refresh_disk_size() {
+            tracing::error!(id = %id, error = %e, "the disk's length could not be read at the end");
+        }
         guest.update(|m| {
             m.state = State::Stopped;
             m.last_end = Some(last_end.clone());
@@ -1479,6 +1500,9 @@ impl Runtime {
                 let _ = reg.clear(n).await;
             }
             self.free_slot(n, id);
+        }
+        if let Err(e) = guest.refresh_disk_size() {
+            tracing::error!(id, error = %e, "the disk's length could not be read after an unfinished start");
         }
         guest.update(|m| {
             m.state = State::Stopped;
@@ -2124,6 +2148,111 @@ async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut de
 mod tests {
     use super::*;
     use crate::error::{Refused, RefusedGrant, RefusedOwn};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unfinished_start_records_the_disks_actual_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let fake = Arc::new(crate::launcher::FakeLauncher::new());
+        let rt = Runtime::new(cfg, fake.clone(), None);
+        rt.reconcile();
+        let deadline_ms = now_ms() + 600_000;
+        rt.create(CreateReq {
+            id: "src".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64),
+            policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
+            cap_enabled: false, principal: None, grants: serde_json::Value::Null,
+            own_grants: vec![], audit_connections: false, own: None,
+        }).await.unwrap();
+        rt.stop("src").await.unwrap();
+        let guest = rt.get("src").unwrap();
+        fake.set(|b| b.boot_delay = Duration::from_secs(30));
+        let call = tokio::spawn({
+            let rt = rt.clone();
+            async move {
+                rt.start("src", StartReq {
+                    vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
+                    daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
+                    grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
+                }).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fake.state.boots.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the start reached the launcher");
+        assert_eq!(guest.state(), State::Starting);
+        std::fs::OpenOptions::new().write(true).open(&guest.disk).unwrap().set_len(160 << 20).unwrap();
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        let _turn = guest.turn.lock().await;
+        rt.clear_unfinished_start(&guest).await.unwrap();
+        assert_eq!(guest.state(), State::Stopped);
+        assert_eq!(guest.meta().disk_size_bytes, 160 << 20, "cleanup records the real length");
+        let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(saved.disk_size_bytes, 160 << 20);
+        assert_eq!(rt.disks_bytes(), 160 << 20);
+        assert_eq!(rt.slots_free(), 2);
+
+        // An unreadable disk does not stop cleanup or discard the last known size.
+        std::fs::remove_file(&guest.disk).unwrap();
+        guest.update(|m| m.state = State::Starting);
+        rt.clear_unfinished_start(&guest).await.unwrap();
+        assert_eq!(guest.state(), State::Stopped);
+        assert_eq!(guest.meta().disk_size_bytes, 160 << 20);
+        let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(saved.disk_size_bytes, 160 << 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disk_growth_is_accounted_at_end_and_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = crate::config::Limits { disk_mib_max: 128, disks_max_bytes: 192 << 20, ..Default::default() };
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), limits));
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        rt.reconcile();
+        let deadline_ms = now_ms() + 600_000;
+        let create = |id: &str| CreateReq {
+            id: id.into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64),
+            policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
+            cap_enabled: false, principal: None, grants: serde_json::Value::Null,
+            own_grants: vec![], audit_connections: false, own: None,
+        };
+        let start = || StartReq {
+            vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
+            daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
+            grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
+        };
+        rt.create(create("src")).await.unwrap();
+        let guest = rt.get("src").unwrap();
+        let grow = |mib: u64| std::fs::OpenOptions::new().write(true).open(&guest.disk).unwrap().set_len(mib << 20).unwrap();
+        grow(160);
+        rt.stop("src").await.unwrap();
+        assert_eq!(guest.meta().disk_size_bytes, 160 << 20, "end records the real length");
+        let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(saved.disk_size_bytes, 160 << 20);
+        assert_eq!(rt.disks_bytes(), 160 << 20);
+        assert_eq!(rt.create(create("other")).await.err().map(|e| e.code), Some("limit"));
+        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("conflict"));
+
+        // A stopped file may also have changed since the end; start must refresh it even
+        // when it refuses the boot, so subsequent admission sees the new length.
+        grow(180);
+        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("conflict"));
+        assert_eq!(guest.meta().disk_size_bytes, 180 << 20);
+        let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(saved.disk_size_bytes, 180 << 20);
+        assert_eq!(rt.disks_bytes(), 180 << 20);
+
+        // A later start also records a smaller real file and can boot it again.
+        grow(64);
+        rt.start("src", start()).await.unwrap();
+        assert_eq!(guest.meta().disk_size_bytes, 64 << 20);
+        rt.stop("src").await.unwrap();
+        std::fs::remove_file(&guest.disk).unwrap();
+        assert_eq!(rt.start("src", start()).await.err().map(|e| e.code), Some("internal"));
+        assert_eq!(guest.state(), State::Stopped);
+    }
 
     #[test]
     fn a_session_frees_its_own_slot_alone() {

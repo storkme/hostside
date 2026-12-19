@@ -1379,7 +1379,10 @@ exempt*), and a client's uploads are refused only when that is switched on
   tar as bytes: each file's contents and the names in the tar's headers. It
   does not open a file that is itself compressed or encoded (a zip, a
   `tar.gz` inside the upload, base64 text), so a shape inside one is not
-  seen.
+  seen. It reads the unpacked bytes a window at a time, each overlapping the
+  last by 4096 bytes, so a shape longer than that which crosses a window's
+  end may be missed (a variable's value and a command's arguments are
+  checked whole).
 - **What a refusal says:** the kind of secret by a plain name ("a GitHub
   token", "a private key", "credentials in a URL", an operator's own pattern
   as "a pattern from secret_patterns_extra"), and for an upload the path of
@@ -2031,7 +2034,9 @@ they are (`*.suffix` entries included) and judges every address a name
 resolves to (global unicast alone; never the host's own networks).
 `allow-all` is the proxy's `any_name`; the address rule still holds. A
 profile change is `PUT /v1/vms/{id}/names`, and the proxy closes every open
-tunnel the new list no longer allows. A change the runner fails (its own
+tunnel the new list no longer allows, and, at a change from `allow-all` to a
+list, every tunnel opened under `allow-all` (HS-211: such a tunnel was never
+held to its name). A change the runner fails (its own
 error, or no whole answer; not its refusal of a change it will not make) may
 have reached the proxy all the same, so it **fails closed, as a grants change
 does**: the guest is stopped (a `stopped` notice, reason `sweep`), the call
@@ -4297,9 +4302,12 @@ logs, a console, network counts), kills and notices are not kept:
   has `outcome: "unknown"`.
 - **Bounded.** What a client supplies is cut when kept: a command's argv at
   4096 bytes in all, any other string (`cwd`, a path, a git URL, `task`, an
-  env name) at 1024 bytes, at most 64 env names, each with `<key>_bytes` and
-  `<key>_truncated: true` beside it when cut; and no row's details exceed 32
-  KiB. The 1 MiB body of a request is no longer the size of a row.
+  env name) at 1024 bytes, with `<key>_bytes` and `<key>_truncated: true`
+  beside a cut string. The `env_names` list keeps at most 64 names and 8 KiB
+  of JSON, and may keep fewer to leave room for the row's other fields and a
+  command's end; when names are omitted, `env_names_truncated: true` and
+  `env_names_count` give the original count. No row's details exceed 32 KiB.
+  The 1 MiB body of a request is no longer the size of a row.
 - **A trusted client's secret shapes and widenings** (*Trusted clients*).
   A command or create that held a secret shape, taken because its client is
   trusted, has `secret_shape` (the kind, by the plain name a refusal would

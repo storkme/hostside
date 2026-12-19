@@ -1305,6 +1305,18 @@ async fn files_round_trip_and_rules() {
 }
 
 #[tokio::test]
+async fn upload_refuses_agent_directory() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    for cwd in ["%2Fwork%2F.sb%2Fstage", "%2Fwork%2F.sb", "%2Fwork%2F.%2F.sb%2Fstage", "%2Fvercel%2F.sb%2Fstage"] {
+        let url = sb(&name, &format!("/files?cwd={cwd}"));
+        let r = h.send("assistant", &Req::new("PUT", &url).gzip(targz(&[("x", &b"x"[..])]))).await;
+        assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"), "{cwd}");
+    }
+    assert!(h.frames_to("files_put").is_empty());
+}
+
+#[tokio::test]
 async fn the_clients_refusals_of_files() {
     let h = start().await;
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;

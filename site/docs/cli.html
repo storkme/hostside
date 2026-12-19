@@ -584,8 +584,10 @@ marks the sandbox tainted where the client's <code>uploads_taint</code> is on (S
 <em>State</em>).</li>
 <li>Out: one regular file (the API reads files, not directories, and never
 follows a symlink). <code>LOCAL</code> may be a directory to copy into. The file is
-written aside and renamed at the end, so a transfer that breaks leaves no
-short file behind.</li>
+written aside under a fresh temporary name, created exclusively and without
+following a link already at that name, with the mode a new file has under the
+umask, and renamed at the end, so a transfer that breaks leaves no short file
+behind.</li>
 <li><code>-</code> is stdin (read whole) or stdout.</li>
 </ul>
 <p>A copy that succeeds says one line on stderr, in one form: <code>copied 14 files (2.3 MiB) to sw-dev-1:/work/sandbox/src</code> for a directory in (the files counted

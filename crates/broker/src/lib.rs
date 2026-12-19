@@ -719,7 +719,12 @@ impl App {
     /// `audit_in_at` with its failure given back, for the rows a session's end writes with
     /// its transition (HS-111): one transaction, so a row not stored leaves the end to retry.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn audit_row(db: &Db, at_ms: i64, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, details: Value) -> rusqlite::Result<()> {
+    pub(crate) fn audit_row(db: &Db, at_ms: i64, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, mut details: Value) -> rusqlite::Result<()> {
+        // A command's end is added later; reserve space for it as well as the
+        // other fields already in the row before keeping optional env names.
+        if matches!(kind, audit::kind::COMMAND | audit::kind::CREATE) {
+            audit::fit_env_names(&mut details, audit::DETAILS_MAX - 1024);
+        }
         // The last bound: whatever a handler put in, a row is not larger
         // than `audit::DETAILS_MAX` (its strings are cut one by one first).
         let details = match details.to_string().len() {

@@ -1394,6 +1394,102 @@ async fn enforce_leaves_an_any_name_policy_unchecked() {
     h.shutdown().await;
 }
 
+async fn any_name_swap_closes_old_tunnel(mode: TlsNameCheck) {
+    let policy = Policy { names: vec![], ports: vec![], any_name: true };
+    let h = checked(mode, policy).await;
+    let mut old = granted(&h, "allowed.example.com").await;
+    h.proxy.set_policy(Policy { names: vec!["allowed.example.com".into()], ports: vec![h.server.port], any_name: false });
+
+    let hello = hello::for_host("other.example.com");
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&(hello.len() as u32 + 1).to_be_bytes());
+    frame.push(0x00);
+    frame.extend_from_slice(&hello);
+    // The policy close may already have reached the socket.
+    let _ = old.write_all(&frame).await;
+    let response = tokio::time::timeout(Duration::from_secs(5), recv_frame(&mut old)).await.expect("old tunnel responds");
+    assert_eq!(response, Some((0x02, vec![])), "old tunnel is reset after the policy swap");
+    assert!(closed(&mut old).await);
+    until(|| refused(&h.proxy.counters(), "policy_changed") == 1).await;
+    assert_eq!(h.server.received.load(Ordering::SeqCst), 0);
+
+    let mut new = granted(&h, "allowed.example.com").await;
+    send_frame(&mut new, 0x00, &hello).await;
+    match mode {
+        TlsNameCheck::Enforce => {
+            assert_eq!(recv_frame(&mut new).await, Some((0x02, vec![])));
+            assert!(closed(&mut new).await);
+            until(|| refused(&h.proxy.counters(), "tls_name") == 1).await;
+            assert_eq!(h.server.received.load(Ordering::SeqCst), 0);
+        }
+        TlsNameCheck::Log => {
+            assert_eq!(read_back(&mut new, hello.len()).await, hello);
+            until(|| h.proxy.counters().warned.get("tls_name") == Some(&1)).await;
+        }
+        TlsNameCheck::Off => unreachable!(),
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn any_name_swap_closes_old_tunnel_enforce() {
+    any_name_swap_closes_old_tunnel(TlsNameCheck::Enforce).await;
+}
+
+#[tokio::test]
+async fn any_name_swap_closes_old_tunnel_log() {
+    any_name_swap_closes_old_tunnel(TlsNameCheck::Log).await;
+}
+
+#[tokio::test]
+async fn handshake_uses_the_policy_at_registration_for_tls() {
+    for mode in [TlsNameCheck::Enforce, TlsNameCheck::Log] {
+        for initially_any in [true, false] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let (entered_in, gate_in) = (entered.clone(), gate.clone());
+            let resolve: Resolve = Arc::new(move |_| {
+                entered_in.notify_one();
+                let (lock, ready) = &*gate_in;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = ready.wait(open).unwrap();
+                }
+                Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            });
+            let policy = Policy { names: vec!["allowed.example.com".into()], ports: vec![], any_name: initially_any };
+            let h = Harness::start_with(Behaviour::Echo, policy, resolve, &[], Rules { tls_name_check: mode, ..Rules::default() }).await;
+            let path = h.path.clone();
+            let port = h.server.port;
+            let asking = tokio::spawn(async move {
+                let mut s = connect(&path).await;
+                assert_eq!(ask(&mut s, "allowed.example.com", port).await, 0);
+                s
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+            h.proxy.set_policy(Policy { names: vec!["allowed.example.com".into()], ports: vec![port], any_name: !initially_any });
+            let (lock, ready) = &*gate;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+            let mut s = tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap();
+            let hello = hello::for_host("other.example.com");
+            send_frame(&mut s, 0x00, &hello).await;
+            if initially_any && mode == TlsNameCheck::Enforce {
+                assert_eq!(recv_frame(&mut s).await, Some((0x02, vec![])));
+                until(|| refused(&h.proxy.counters(), "tls_name") == 1).await;
+            } else {
+                assert_eq!(read_back(&mut s, hello.len()).await, hello);
+                if initially_any {
+                    until(|| h.proxy.counters().warned.get("tls_name") == Some(&1)).await;
+                } else {
+                    assert!(h.proxy.counters().warned.is_empty());
+                }
+            }
+            h.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn log_passes_every_byte_at_once_and_counts_what_enforce_would_refuse() {
     let h = checked(TlsNameCheck::Log, names_policy()).await;

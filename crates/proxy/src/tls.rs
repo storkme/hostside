@@ -31,7 +31,7 @@ const NAME_TYPE_HOST: u8 = 0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TlsNameCheck {
     /// No check, no count. The library's zero: the runner always names its
-    /// mode, and the binary's absent argument is `log`.
+    /// mode, and the binary's absent argument is `enforce`.
     #[default]
     Off,
     /// The guest's bytes pass unchanged and undelayed; a record that would
@@ -188,6 +188,11 @@ fn parse(payload: &[u8]) -> Option<(bool, Option<&[u8]>)> {
     let hello_len = record.u24()?;
     // The hello must fit in this record: a fragmented one is not judged.
     let mut hello = Reader(record.take(hello_len)?);
+    // And nothing else in it: one record holding one whole ClientHello and no more, so no byte
+    // goes outside that was not judged (HS-226 review).
+    if !record.is_empty() {
+        return None;
+    }
     hello.take(2 + 32)?; // legacy_version, random
     hello.vec8()?; // legacy_session_id
     hello.vec16()?; // cipher_suites
@@ -358,6 +363,11 @@ mod tests {
         trailing[4] += 1; // the record's length
         trailing[8] += 1; // the handshake's
         assert_eq!(verdict(&trailing, name), not_tls);
+        // A byte after the whole hello, inside the record: the record holds more than the hello.
+        let mut after = for_host(name);
+        after.push(0);
+        after[4] += 1; // the record's length only
+        assert_eq!(verdict(&after, name), not_tls);
         let mut overrun = record(&[extension(0x000a, &[0, 2, 0, 29])]);
         let at = overrun.len() - 5; // the extension's own length
         overrun[at] = 9;

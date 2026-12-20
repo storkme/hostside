@@ -151,7 +151,7 @@ retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111
 </code></pre>
 <p><strong>Check it:</strong> the broker's and the runner's checks.</p>
 <h2 id="2-dependency-installs">2. Dependency installs</h2>
-<p>A sandbox may open the network to a registry's hosts for a while, then goes back to <code>deny-all</code>; sized for a real Rust build.</p>
+<p>A sandbox may open the network to a registry's hosts for a while, then goes back to <code>deny-all</code>; sized for a real Rust build. The proxy reads each connection's first TLS record and holds its server name to the name asked for (the runner's <code>tls_name_check</code>, <code>enforce</code> by default), so for a registry behind an edge shared with other sites the list is that registry's name, not the whole edge.</p>
 <p><code>config.toml</code>, with profiles defined at the top and named by the client:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[profiles.deps-npm]</span>
 <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span>

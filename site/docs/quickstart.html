@@ -235,7 +235,7 @@ closes it again.</p>
 <span class="hl-key">profiles</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"deps-npm"</span><span class="hl-punct">]</span>
 </code></pre>
 <ul>
-<li><code>[profiles.&lt;name&gt;]</code>: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other.</li>
+<li><code>[profiles.&lt;name&gt;]</code>: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other. It also reads each connection's first TLS record and holds its server name to the name asked for (the runner's <code>tls_name_check</code>, <code>enforce</code> by default), so for a name served from an edge shared with other sites the list is that name and not the whole edge.</li>
 <li><code>profiles = ["&lt;name&gt;", ...]</code>: the names this client may use. An unknown or duplicate name, or <code>deny-all</code> in the list, is a load error. No key or an empty list means <code>deny-all</code> alone. The former per-client table and map forms are refused with <code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name).</li>
 <li><code>widen = "own-profiles"</code>: a running sandbox may move between <code>deny-all</code> and the client's own profiles. The default, <code>tighten-only</code>, lets it only narrow.</li>
 </ul>

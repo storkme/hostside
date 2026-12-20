@@ -25,7 +25,7 @@
 //! to run as uid 0 (exit 1). The address rule's `own` is its own business:
 //! `--own <prefix>` arguments (the runner's config) and
 //! `interface_prefixes()`, read as it starts. `--tls-name-check
-//! <off|log|enforce>` (the runner's config; absent is `log`) is what is done
+//! <off|log|enforce>` (the runner's config; absent is `enforce`) is what is done
 //! with each tunnel's first TLS record.
 //!
 //! Stderr is words and counts, one line an event (the library's `tracing`
@@ -303,7 +303,7 @@ impl Lines {
 }
 
 /// `--own <prefix>`, as many as given, and `--tls-name-check <off|log|
-/// enforce>`, once (absent: `log`); anything else on the command line is
+/// enforce>`, once (absent: `enforce`); anything else on the command line is
 /// refused. The interfaces' own prefixes are added to the `own` ones.
 fn arguments() -> Result<(Vec<Prefix>, TlsNameCheck), &'static str> {
     let mut own = Vec::new();
@@ -328,7 +328,7 @@ fn arguments() -> Result<(Vec<Prefix>, TlsNameCheck), &'static str> {
         }
     }
     let interfaces = interface_prefixes().map_err(|_| "interfaces")?;
-    let tls_name_check = tls_name_check.unwrap_or(TlsNameCheck::Log);
+    let tls_name_check = tls_name_check.unwrap_or(TlsNameCheck::Enforce);
     tracing::info!(config = own.len(), interfaces = interfaces.len(), tls_name_check = tls_name_check.word(), "own");
     own.extend(interfaces);
     Ok((own, tls_name_check))

@@ -341,7 +341,7 @@ socket. Per connection, in order:
      unless nothing at all came first, which is a close and no refusal.
      The check holds at most the record's own 5 + 2^14 bytes: what follows
      it in the frame that completes it waits unwritten and goes after it.
-   - **`log`** (the default for now): the guest's bytes go to the outside
+   - **`log`**: the guest's bytes go to the outside
      as they come, unchanged and without delay, never held. The check reads
      a copy of the first record as it passes. A failure is counted in
      `warned` (above), in the totals and under the name, never refused,
@@ -352,10 +352,12 @@ socket. Per connection, in order:
 
    No mode is applied under a policy with `any_name` set: any name passes
    there, so the server name is not the guest's to be held to. `enforce`
-   becomes the default once the traffic of real agent tools has been seen
-   under `log`. Only the first record is read: what follows it is
-   not looked at. What the guest sent is never logged (G-9): the log has a
-   word, and the counts are the control channel's alone.
+   is the shipped default (the owner's decision of 2026-12-20); `log` is
+   the operator's opt-out, to see what would be refused before enforcing:
+   what it would refuse is the `warned` above. Only the first record is
+   read: what follows it is not looked at. What the guest sent is never
+   logged (G-9): the log has a word, and the counts are the control
+   channel's alone.
 
 At most **64 tunnels** per proxy at once (and handshakes count); past that a
 connection is closed before its greeting is read (`cap`).
@@ -432,8 +434,8 @@ are in the `counters` answer on stdout, the runner's alone.
 - arguments: `--own <prefix>`, as many as the runner's config has; the
   interfaces' own prefixes (`interface_prefixes()`) are added by the binary;
   and `--tls-name-check <off|log|enforce>` once (the runner always passes
-  the config's `tls_name_check`; the binary takes `log` when it is absent,
-  and refuses another value or a second one, `bad_tls_name_check`).
+  the config's `tls_name_check`; the binary takes `enforce` when it is
+  absent, and refuses another value or a second one, `bad_tls_name_check`).
 
 | runner → proxy (stdin) | proxy → runner (stdout) |
 |---|---|
@@ -685,7 +687,7 @@ vm_uid_base = 900000          # slot n's guest runs as uid and gid vm_uid_base +
 proxy_uid_base = 910000       # slot n's proxy runs as uid and gid proxy_uid_base + n
 slots = 12                    # the pool of uids and CIDs, one per running guest: rarely what binds (*Admission*, below)
 own_addresses = []            # beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`; a block like 10.0.0.0/8 or a bare address, never with host bits
-tls_name_check = "log"        # `off`, `log` or `enforce`: what the proxy does with a tunnel's first TLS record, whose server name must be the granted name (*One connection*, step 8). `log` (the default) lets every byte through and counts a record `enforce` would refuse as `warned`; passed to the proxy as `--tls-name-check`
+tls_name_check = "enforce"    # `off`, `log` or `enforce`: what the proxy does with a tunnel's first TLS record, whose server name must be the granted name (*One connection*, step 8). `enforce` (the default) refuses a record that is not a hello naming the granted name; `log` lets every byte through and counts such a record as `warned`, to see what would be refused before enforcing; passed to the proxy as `--tls-name-check`
 bundles = { agent = "/var/lib/hostside-runner/images/agent.ext4" } # named read-only images, mounted at /opt/bundle
 cap_service_uid = "hostside-gateway"    # the gateway's user (or its uid as a number): register.sock's expected peer uid. Alone, it turns capabilities on
 cap_uid_base = 920000         # the default: where every example puts the fronts, past the guests' and the proxies' ranges

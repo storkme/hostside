@@ -170,7 +170,7 @@ widen = "own-profiles"
 profiles = ["deps-npm"]
 ```
 
-- `[profiles.<name>]`: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other.
+- `[profiles.<name>]`: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other. It also reads each connection's first TLS record and holds its server name to the name asked for (the runner's `tls_name_check`, `enforce` by default), so for a name served from an edge shared with other sites the list is that name and not the whole edge.
 - `profiles = ["<name>", ...]`: the names this client may use. An unknown or duplicate name, or `deny-all` in the list, is a load error. No key or an empty list means `deny-all` alone. The former per-client table and map forms are refused with `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name).
 - `widen = "own-profiles"`: a running sandbox may move between `deny-all` and the client's own profiles. The default, `tighten-only`, lets it only narrow.
 

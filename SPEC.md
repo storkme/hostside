@@ -2154,10 +2154,9 @@ So the proxy now also reads the first record of each tunnel and holds
 the guest's TLS server name to the name the connection was granted for,
 exactly (the runner's `tls_name_check`, docs/runner.md, *One connection*,
 step 8): it must be one ClientHello with that `server_name`, with no
-`encrypted_client_hello`. Under `enforce` a tunnel that fails is refused
-before a byte reaches the outside; under `log`, which is the default for
-now, it is let through and counted as `warned`; under `off` it is not
-looked at. That closes a shared edge that, like that one, refuses a
+`encrypted_client_hello`. Under `enforce`, the shipped default, a tunnel
+that fails is refused before a byte reaches the outside; under `log` it is
+let through and counted as `warned`; under `off` it is not looked at. That closes a shared edge that, like that one, refuses a
 request whose `Host` is another site's when the server name is the allowed
 one (tested: the allowed server name with another site's `Host` is a
 403). It does not close what the check cannot see: the first record is

@@ -106,6 +106,7 @@ These are the places where the walls are not. The complete lists are in [docs/ca
 
 - **Everything in a sandbox can spend its grants.** The gateway tells sandboxes apart, not processes. Separate trust means separate sandboxes.
 - **An allowed hostname, and any capability that carries free text, is a way out for data.** A list and a limit bound it and record it. They do not close it.
+- **A profile allows names, and where the name sits on a shared edge, the name check is what keeps the list to that name.** A profile allows host names. For a name served from an edge it shares with other sites (a CDN), the proxy checks the server name in the TLS hello — `tls_name_check = "enforce"`, the shipped default — so the allow list is that name and not the whole edge. The proxy does not intercept TLS, so it never sees the HTTP `Host` header inside: for that it relies on the edge refusing a request whose `Host` is another site's, which the tested edge did (docs/runner.md, *One connection*, step 8). An operator who sets `log` or `off` gives up the check.
 - **The gateway is one place for every upstream credential.** That is the price of no credential being anywhere else.
 
 ### Capabilities

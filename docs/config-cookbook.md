@@ -80,7 +80,7 @@ d /run/hostside/assistant  2750 hostside assistant-watch -
 
 ## 2. Dependency installs
 
-A sandbox may open the network to a registry's hosts for a while, then goes back to `deny-all`; sized for a real Rust build.
+A sandbox may open the network to a registry's hosts for a while, then goes back to `deny-all`; sized for a real Rust build. The proxy reads each connection's first TLS record and holds its server name to the name asked for (the runner's `tls_name_check`, `enforce` by default), so for a registry behind an edge shared with other sites the list is that registry's name, not the whole edge.
 
 `config.toml`, with profiles defined at the top and named by the client:
 ```toml

@@ -182,9 +182,10 @@ pub struct Config {
     /// Beyond the interfaces' own prefixes, which are always refused: passed to the proxy as `--own`.
     #[serde(default)]
     pub own_addresses: Vec<String>,
-    /// What each guest's proxy does with the first TLS record of a tunnel (HS-71): `off`, `log`
-    /// (the default: the bytes pass and a record `enforce` would refuse is counted as a
-    /// warning) or `enforce` (the tunnel is refused). Passed to the proxy as `--tls-name-check`.
+    /// What each guest's proxy does with the first TLS record of a tunnel (HS-71): `enforce`
+    /// (the default: the tunnel is refused unless the record is a TLS hello naming the granted
+    /// name), `log` (the operator's opt-out: the bytes pass and such a record is counted as a
+    /// warning) or `off` (no check). Passed to the proxy as `--tls-name-check`.
     #[serde(default)]
     pub tls_name_check: TlsNameCheck,
     /// Named read-only bundle images (`name = "/path/to/bundle.ext4"`), mounted at `/opt/bundle`.
@@ -860,8 +861,8 @@ fn link_probe_name() -> String {
 #[serde(rename_all = "lowercase")]
 pub enum TlsNameCheck {
     Off,
-    #[default]
     Log,
+    #[default]
     Enforce,
 }
 
@@ -951,7 +952,14 @@ slots = 8
         assert_eq!(cfg.slot(3).proxy_uid, 910003);
         assert_eq!(cfg.slot(3).cid, 6);
         assert!(cfg.own_addresses.is_empty());
-        assert_eq!(cfg.tls_name_check, TlsNameCheck::Log, "log until the default is made enforce");
+        assert_eq!(cfg.tls_name_check, TlsNameCheck::Enforce, "the shipped default (HS-226)");
+    }
+
+    #[test]
+    fn a_config_without_the_key_gives_enforce() {
+        let cfg: Config = toml::from_str(&text()).unwrap();
+        assert_eq!(cfg.tls_name_check, TlsNameCheck::Enforce, "enforce is the default (HS-226)");
+        assert_eq!(cfg.tls_name_check.word(), "enforce");
     }
 
     #[test]

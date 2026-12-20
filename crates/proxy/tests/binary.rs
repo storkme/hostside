@@ -225,6 +225,8 @@ fn the_control_channel_and_the_refusals() {
     assert!(!stderr.contains("example") && !stderr.contains("other.com"), "never a name on stderr (G-9): {stderr}");
     assert!(stderr.contains("ready\n") && stderr.contains("refused word=\"not_allowed\"\n") && stderr.ends_with("shutdown\n"), "{stderr}");
     assert!(stderr.contains("own config=1 interfaces="), "{stderr}");
+    // Started with no `--tls-name-check`: the mode it took is the shipped default (HS-226).
+    assert!(stderr.contains("tls_name_check=\"enforce\""), "absent is enforce: {stderr}");
     assert!(stderr.contains("policy generation=1 names=1 any_name=false closed=0\n"), "{stderr}");
     assert!(path.exists(), "fd 3 was the runner's: the binary removed nothing");
     assert!(UnixStream::connect(&path).is_err(), "and nothing listens on it any more");

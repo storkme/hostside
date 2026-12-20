@@ -1363,7 +1363,7 @@ async fn help_schema_completions_and_quiet_ls() {
     assert_eq!(o.code, 0, "{o:?}");
     assert!(o.stdout.starts_with("Run a command in the sandbox"), "{}", o.stdout);
     let o = hs(&sock, &["--version"]).await;
-    assert_eq!((o.code, o.stdout.as_str()), (0, "hostside 0.1.0\n"), "{o:?}");
+    assert_eq!((o.code, o.stdout.as_str()), (0, concat!("hostside ", env!("CARGO_PKG_VERSION"), "\n")), "{o:?}");
     // The help of new says what a task is, and logs' says how it ends, in both forms.
     let o = hs(&sock, &["new", "--help"]).await;
     assert!(o.stdout.lines().any(|l| l.starts_with("      --task <TEXT>") && l.contains("1 to 64 of a-z, 0-9 and -")), "{o:?}");

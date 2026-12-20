@@ -65,7 +65,7 @@ cargo build --release --locked   # the whole workspace, never with -p
 ```
 
 A build with `HOSTSIDE_BUILD_COMMIT` set in its environment carries that commit: each
-program's `--version` and `hostside status` then say it (`hostside 0.1.0 (7d36640)`).
+program's `--version` and `hostside status` then say it (`hostside 0.2.0 (7d36640)`).
 In a git checkout, `HOSTSIDE_BUILD_COMMIT=$(git rev-parse HEAD | cut -c1-7) cargo build --release --locked`
 sets it (the `cut` gives exactly seven characters on every clone, where `--short=7` lengthens the
 abbreviation in a clone with an ambiguous prefix, so two clones could stamp different values); a build without it has no commit to show and works the same. The value is 7 to 40

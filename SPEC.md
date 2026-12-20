@@ -833,7 +833,7 @@ the key has neither key and every key below, as before.
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "commit": "7d36640",
   "client": "assistant",
   "cap_group": "assistant",

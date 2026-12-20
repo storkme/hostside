@@ -191,9 +191,9 @@ for, and its exit codes. It works alone (<code>hostside --eli5</code>, <code>hos
 (<code>hostside help run --eli5</code>). Of <code>-h</code>, <code>--help</code> and <code>--eli5</code>, the first on the
 line is the one that prints. <code>hostside help COMMAND</code> is <code>hostside COMMAND --help</code>. A <code>--eli5</code> that is an option's value (<code>--task --eli5</code>) or a word of
 run's or shell's command is not the flag.</p>
-<p><code>hostside --version</code> (or <code>-V</code>) prints <code>hostside 0.1.0</code>, with the commit the
+<p><code>hostside --version</code> (or <code>-V</code>) prints <code>hostside 0.2.0</code>, with the commit the
 program was built from after the version when the build has one:
-<code>hostside 0.1.0 (7d36640)</code>. Every program of hostside says the same of itself
+<code>hostside 0.2.0 (7d36640)</code>. Every program of hostside says the same of itself
 with <code>--version</code>: <code>hostsided</code>, <code>hostside-runner</code>, <code>hostside-gateway</code>,
 <code>hostside-check</code>, <code>hostside-proxy</code> and <code>hostside-gateway-front</code>. It reads no
 config and needs no root. <code>hostside status</code> says the same of the host's
@@ -243,7 +243,7 @@ the line on stderr shows what was given, its first 40 characters, and says
 <code>hostside ls</code> lists the names. The BOX of <code>cp</code> (<code>BOX:PATH</code>) and of
 <code>new --from</code> are judged the same way.</p>
 <p><strong><code>status</code></strong>: first a <code>host</code> line, the version and commit of the broker you
-are talking to (<code>host  hostside 0.1.0 (7d36640)</code>; the commit is left out when
+are talking to (<code>host  hostside 0.2.0 (7d36640)</code>; the commit is left out when
 that broker's build has none, and a broker from before the line sends neither
 and prints no <code>host</code> line). Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The

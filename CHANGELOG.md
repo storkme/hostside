@@ -18,8 +18,10 @@ are added.
 
 | version | date | commit |
 |---|---|---|
+| 0.2.0 | 2026-12-20 | 3077093 |
 
-No release has been tagged yet. The first will be 0.2.0.
+A release's commit is the one its tag names in the public repository,
+[storkme/hostside](https://github.com/storkme/hostside).
 
 ## HTTP API
 

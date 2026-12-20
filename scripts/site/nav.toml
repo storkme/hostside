@@ -79,6 +79,11 @@ title = "Security"
   title = "Security model"
   source = "site/docs/src/security.md"
 
+  [[sections.pages]]
+  slug = "status"
+  title = "What is proven"
+  source = "docs/status.md"
+
 [[sections]]
 title = "Reference"
 

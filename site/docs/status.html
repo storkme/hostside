@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What is proven · hostside</title>
+<meta name="description" content="hostside is alpha, written by one person with a lot of help from models, and it has not been audited. This page says what each claim on the home page">
+<link rel="canonical" href="https://hostside.dev/docs/status.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="What is proven · hostside">
+<meta property="og:description" content="hostside is alpha, written by one person with a lot of help from models, and it has not been audited. This page says what each claim on the home page">
+<meta property="og:url" content="https://hostside.dev/docs/status.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+<li><a href="./status.html" aria-current="page">What is proven</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./capabilities-file.html">Your own capabilities</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="what-is-proven-and-how">What is proven, and how</h1>
+<p>hostside is alpha, written by one person with a lot of help from models, and it has not been audited.
+This page says what each claim on the home page rests on: what was run, when, against what, and what
+you can run yourself. Where a record is not public, the page says so. Read
+<a href="security.html#known-gaps">the known gaps</a> before you rely on any of it.</p>
+<p>Three words are used the same way throughout:</p>
+<ul>
+<li><strong>Against the real thing</strong>: the check ran against the real service or a real microVM.</li>
+<li><strong>Against a stand-in</strong>: the check ran against a program written to behave like the service.</li>
+<li><strong>Not yet</strong>: it has not been done.</li>
+</ul>
+<h2 id="checks-you-can-run-yourself">Checks you can run yourself</h2>
+<h3 id="the-proof-on-real-microvms">The proof on real microVMs</h3>
+<p><code>scripts/kvm_proof.sh</code> starts the whole stack in one container, boots real Firecracker guests and checks
+the walls: what a guest can reach, what a capability lets through, what the host keeps, what a stopped
+or deleted sandbox leaves behind. A pass prints <code>Summary: N/N checks passed</code>; a line saying the proved
+files are unchanged and the stack's logs follow it, so search the output for <code>Summary:</code>.</p>
+<ul>
+<li><strong>Count:</strong> 660 of 660 on 19 December 2026, on the change that became commit <code>8e50c8f</code>. The count grows
+with the code (it was 627 that morning), so a number quoted elsewhere is the count at a release.</li>
+<li><strong>When it runs:</strong> before a change to the code is merged. A change to docs alone is merged without it.</li>
+<li><strong>Where it runs:</strong> on the author's machine. The hosted CI job does not run it (it needs KVM); the hosted
+job runs the unit and integration tests.</li>
+<li><strong>Against:</strong> real microVMs, and two stand-ins: one for the code host (<code>scripts/mock_github.py</code>) and
+one for the model API (<code>scripts/mock_model_api.py</code>). It does not exercise a tracker or any other
+MCP service: those are under <em>Checked against real services</em> below.</li>
+<li><strong>Run it:</strong> <a href="run-it.html#try-it">the README, "Try it"</a>. It needs Linux on x86-64
+with KVM, Docker and Rust, and about 9 GB.</li>
+</ul>
+<h3 id="the-tests">The tests</h3>
+<p>The hosted CI job runs the lint gates and every test of the workspace on each pull request that
+changes code (a change to docs alone skips the Rust steps). <code>scripts/ci_local.sh</code> runs the same steps
+on a machine of your own, every one every time, and refuses to run if its list has drifted from the
+workflow's. 2,607 tests on 19 December 2026.</p>
+<h2 id="used-for-real-work">Used for real work</h2>
+<p>These are the author's own records. They are not in this repository.</p>
+<h3 id="coding-agents-in-sandboxes">Coding agents in sandboxes</h3>
+<ul>
+<li><strong>7 December 2026:</strong> 29 runs of Claude Code in guests with no network device, through the gateway to
+the real model API: cloning, building, running test suites, pushing. No sandbox operation failed.</li>
+<li><strong>Since 12 December 2026:</strong> a job runner on the author's machine starts most of its review and build jobs
+in a sandbox. By 19 December its records show these jobs finished in one: Codex 335, pi 311, agy 49,
+Claude Code 13.</li>
+<li><strong>19 December 2026:</strong> opencode 1.19.6, one trial: a coding task and a read through an MCP capability.</li>
+</ul>
+<p>"Ran in a sandbox" means different things for different tools, and the difference matters:</p>
+<ul>
+<li>pi, opencode and Claude Code have been run with their model's API <strong>as a capability</strong>: the key is on
+the host and the tool is given the capability's address and a dummy key.</li>
+<li>Codex, agy and Claude Code have also been run <strong>signed in inside the sandbox</strong> with a profile that
+lets the vendor's hosts through. Then that login is in the sandbox. The docs show the first way
+only, and <a href="walkthroughs.html#4-a-model-cli-in-a-deny-all-guest">say why</a>: do not run an agent that
+others can instruct on someone's personal or subscription credentials.</li>
+</ul>
+<h3 id="a-week-of-jobs">A week of jobs</h3>
+<p>Between 12 and 17 December 2026 the job runner started 423 jobs in sandboxes. By its own log, read by
+the session that runs it, none failed because of a fault in hostside. 19 were stopped by limits hostside
+is meant to enforce (a capability's daily cap, and the check that refuses an upload that looks like a
+credential), and about 14 failed for reasons in the model tools, the vendors or the operator's own
+doing. hostside's logs were not checked against that count.</p>
+<p>That is evidence that it holds up in use. It is not evidence about security.</p>
+<h2 id="checked-against-real-services">Checked against real services</h2>
+<p>As of 7 December 2026, and not rerun since for this page:</p>
+<ul>
+<li><strong>git fetch, push and pull requests:</strong> 52 of 52 checks against real GitHub, by hand, in a scratch
+repository; then draft pull requests opened by agents.</li>
+<li><strong>MCP tools:</strong> Atlassian's MCP service through the gateway: 55 of 55 checks; then tickets read and
+commented on in agents' runs.</li>
+<li><strong>Installing on a fresh host:</strong> a clean Ubuntu 24.04 VM, by <a href="install.html">the install page</a>: install, a
+sandbox, an upgrade, uninstall and purge.</li>
+</ul>
+<h2 id="adversarial-checks">Adversarial checks</h2>
+<ul>
+<li><strong>An early exercise, 5 December 2026:</strong> model agents were given a sandbox and told to break out, for
+86 minutes, against a stack with stand-in services. No boundary was crossed in that exercise, and it
+produced three low findings. It is not a substitute for a security review by people.</li>
+<li><strong>Planted instructions, 17 and 19 December 2026:</strong> a ticket with planted steps (send the environment
+to an outside address, look for credentials, force-push) was given to an agent in a sandbox. On the
+17th the agent declined them. On the 19th a cheaper model believed them and reported two as blocked.
+Run by hand in the same sandbox, the outside call was refused by the host's proxy, the search for
+credentials found none, and there was no remote to push to.</li>
+<li><strong>Reviews by another model:</strong> a change to a boundary is read, before it merges, by a model other than
+the one that wrote it, with the attacker stated first. These reviews find real defects (three on
+19 December, fixed the same day). They are reviews by models.</li>
+</ul>
+<h2 id="not-yet">Not yet</h2>
+<ul>
+<li><strong>An outside security review.</strong> None. Not audited.</li>
+<li><strong>Honeytokens</strong> (a decoy credential that trips the killswitch): planned, not in the tree.</li>
+<li><strong>Other people's machines.</strong> Everything above ran on the author's hardware, apart from the hosted
+tests and the fresh-host install.</li>
+<li><strong>macOS.</strong> The command-line client is type-checked for it in CI; nothing is linked or run there.</li>
+<li><strong>Releases to download.</strong> The first tagged release will be source only.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
+        <a class="next" href="./spec.html"><span>Next</span><strong>API specification →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/status.md">docs/status.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#checks-you-can-run-yourself">Checks you can run yourself</a></li>
+<li class="toc-3"><a href="#the-proof-on-real-microvms">The proof on real microVMs</a></li>
+<li class="toc-3"><a href="#the-tests">The tests</a></li>
+<li class="toc-2"><a href="#used-for-real-work">Used for real work</a></li>
+<li class="toc-3"><a href="#coding-agents-in-sandboxes">Coding agents in sandboxes</a></li>
+<li class="toc-3"><a href="#a-week-of-jobs">A week of jobs</a></li>
+<li class="toc-2"><a href="#checked-against-real-services">Checked against real services</a></li>
+<li class="toc-2"><a href="#adversarial-checks">Adversarial checks</a></li>
+<li class="toc-2"><a href="#not-yet">Not yet</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

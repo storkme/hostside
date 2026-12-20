@@ -12,7 +12,10 @@ it can be safe, and the order to take it. It is the reference behind
 day the agent's socket setup moved to `std` (14 sites gone, 9 of them outside
 tests), so the tree held **432** and that was the budget that day. The budget
 is whatever `scripts/unsafe-budget` holds, which is lowered as work lands: it was
-375 on 2026-12-17.*
+375 on 2026-12-17, and raised to 378 on 2026-12-20 for one test helper: three
+tests of the build's status (HS-221) need a real pseudo-terminal for stderr, and
+`crates/cli/tests/build.rs`'s `pty()` opens one (`openpty`, then each descriptor
+wrapped once).*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

@@ -6,6 +6,7 @@
 mod args;
 mod forward;
 mod own;
+mod progress;
 mod schema;
 mod shell;
 mod show;
@@ -683,16 +684,117 @@ async fn console_out(resp: hyper::Response<hyper::body::Incoming>, json_out: boo
     }
 }
 
-/// One command, done. Its exit status.
-/// stderr as `environment build` writes it: hostside's lines, and the script's output between.
-struct Say;
+/// stderr as `environment build` writes it: hostside's lines, and the script's output between
+/// them. On a pipe, both as they come, as they always were. On a terminal (progress.rs,
+/// `wanted`), the script's output is not passed through: the status is drawn in place, and its
+/// most recent line under it, and a failure says the last 20 lines of what it printed.
+struct Say {
+    /// The environment's name, the status's first words.
+    name: String,
+    /// `--json`: no in-place status (progress.rs, `wanted`).
+    json: bool,
+    /// When the build began: the status's elapsed time, and the end's `built in`, are from it
+    /// (tokio's monotonic clock; this machine's wall clock steps back).
+    start: tokio::time::Instant,
+    /// The status's drawing, once the script runs.
+    live: Option<progress::Live>,
+    /// The recipe's `timeout`, the build's limit, when the recipe gives one.
+    limit_ms: Option<u64>,
+    /// Whether the environment existed before this build; a first build says so before the
+    /// status starts.
+    existed: Option<bool>,
+    /// The script's output, for the status's line and a failure's tail.
+    tails: progress::Tails,
+}
+
+impl Say {
+    fn new(name: &str, json: bool) -> Say {
+        Say {
+            name: name.to_string(),
+            json,
+            start: tokio::time::Instant::now(),
+            live: None,
+            limit_ms: None,
+            existed: None,
+            tails: progress::Tails::default(),
+        }
+    }
+
+    /// The status comes down, whatever the build's end was: the drawing stops, and the next
+    /// line goes where the two were. Whether it was up.
+    fn end(&mut self) -> bool {
+        let was = self.live.is_some();
+        if let Some(l) = self.live.take() {
+            l.clear();
+        }
+        was
+    }
+}
 
 impl hostside_client::build::Progress for Say {
     fn line(&mut self, s: &str) {
-        let _ = writeln!(std::io::stderr(), "hostside: {s}");
+        match &self.live {
+            // Around the drawing: the two lines come down, the line is printed, drawn again.
+            Some(l) => l.around(&format!("hostside: {s}\n")),
+            None => {
+                let _ = writeln!(std::io::stderr(), "hostside: {s}");
+            }
+        }
     }
     fn output(&mut self, _stream: &str, data: &str) {
-        let _ = std::io::stderr().write_all(data.as_bytes());
+        self.tails.feed(data);
+        match &self.live {
+            // The line under the status is replaced as new lines come; nothing else is printed.
+            Some(l) => {
+                let last = self.tails.last().to_string();
+                l.output(&last);
+            }
+            // On a pipe it passes through as it comes, as it always has.
+            None => {
+                let _ = std::io::stderr().write_all(data.as_bytes());
+            }
+        }
+    }
+    fn time_limit(&mut self, ms: Option<u64>) {
+        self.limit_ms = ms;
+    }
+    fn env_existed(&mut self, existed: bool) {
+        self.existed = Some(existed);
+    }
+    fn script_started(&mut self, label: &str) {
+        // A first build says so, once, before the status starts: on a terminal and on a pipe.
+        if self.existed == Some(false) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "hostside: first build of this environment; later starts reuse it until the recipe changes"
+            );
+        }
+        if progress::wanted(self.json) {
+            self.live = Some(progress::Live::start(&self.name, self.start, self.limit_ms, label));
+        }
+    }
+    fn step_changed(&mut self, step: &str) {
+        if let Some(l) = &self.live {
+            l.step(step);
+        }
+    }
+    fn failed(&mut self) {
+        // A failure on a terminal: the status comes down, and what the script printed is said
+        // (escaped, in full), before the failure's own lines. On a pipe the output went through
+        // as it came, and is said once already; there is nothing to bring down.
+        let Some(l) = self.live.take() else { return };
+        l.clear();
+        for line in self.tails.tail() {
+            let _ = writeln!(std::io::stderr(), "{}", hostside_client::display::escape_display(&line));
+        }
+    }
+    fn interrupted(&mut self) {
+        // An end by a signal: the status comes down before the end's first line, and what the
+        // script printed is not said again (on a pipe it went through as it came; on a
+        // terminal the tail is a failure's, and an interrupt is no failure).
+        if let Some(l) = self.live.take() {
+            l.clear();
+        }
     }
 }
 
@@ -746,7 +848,7 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
     };
     let hook = |r: &hostside_client::recipe::Recipe, st: &Value, unchanged: bool| supply_build(r, st, supply, unchanged);
     let req = build::Request { name, dir, if_changed, wait_ms, source, supply: Some(&hook) };
-    let mut say = Say;
+    let mut say = Say::new(name, json_out);
     let stop = async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
     };
@@ -755,6 +857,14 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
     };
     let result = build::build(|| socket(g).map(Client::new), &req, &mut say, stop, again).await;
     listener.abort();
+    // The status comes down, whatever the end was; the end's own lines go where it was (HS-221).
+    let status_was_up = say.end();
+    if status_was_up {
+        if let Ok(done) = &result {
+            let ms = say.start.elapsed().as_millis() as u64;
+            eprintln!("hostside: environment {}  built in {}", done.line(), progress::elapsed_text(ms));
+        }
+    }
     match result {
         Ok(done) => Ok(done),
         Err(f) => {

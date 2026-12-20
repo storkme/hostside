@@ -415,7 +415,9 @@ checkout's top directory, when that is an environment's name (1 to 40 of
 <li><code>hostside environment build NAME &lt;top&gt;/.hostside/env --if-changed</code>, with the
 top of the checkout as the recipe's source (<code>--source</code>, <em>environment
 build</em>), so an environment that is current is not built again. Its
-progress is on stderr as for that command, and the line <code>hostside: environment hs-up-demo  build 43  made</code> (<code>replaced</code> or <code>unchanged</code>)
+progress is on stderr as for that command (on a terminal, the status line
+and the <code>built in</code> line of <em>environment build</em>, <em>What a terminal shows</em>),
+and the line <code>hostside: environment hs-up-demo  build 43  made</code> (<code>replaced</code> or <code>unchanged</code>)
 follows it. <code>--wait</code> is its <code>--wait</code>. Before the build's create, the
 recipe's names, the build's (<code>grants</code> at its top level) and the
 sandbox's (<code>[sandbox]</code>'s <code>grants</code> and <code>wants</code>), are looked up and printed,
@@ -949,7 +951,9 @@ file under <code>.recipe/</code>, which is the recipe directory (<code>hostside:
 <li><code>setup</code> (<code>setup</code>): the command <code>/work/.recipe/&lt;setup&gt;</code>, with no
 arguments (<code>hostside: running setup.sh as root in /work (c-2)</code>). hostside
 follows its log from the first byte, <code>GET …/commands/ID/logs</code>: the
-script's stdout and stderr both go to hostside's stderr, as they come.
+script's stdout and stderr both go to hostside's stderr, as they come
+(on a terminal, under the status line of <em>What a terminal shows</em>, below,
+and nowhere else).
 The read may end at the log's exit line, or early: a refusal of it
 (<code>broker_not_running</code> once the session has ended), an <code>{"error"}</code> line,
 your client's <code>stream_byte_cap</code>, or a break. An early end is said
@@ -1027,6 +1031,33 @@ a build by hand, resume the sandbox, do what the script did not, remove
 recipe digest, so <code>--if-changed</code> builds it again. Its expiry deletes a
 kept sandbox you leave.</p></li>
 </ol>
+<p><strong>What a terminal shows.</strong> While the build's script runs, on a terminal
+(stderr is one, <code>TERM</code> is not <code>dumb</code>, not with <code>--json</code>; <code>NO_COLOR</code> still
+takes the colours off, but the in-place lines need none), nothing of the
+script's output is printed as it comes. Instead one status line is drawn in
+place, updated about once a second, and the script's most recent output line
+stands under it, dimmed and cut to the terminal's width (the terminal's own,
+else <code>COLUMNS</code>, else 80), replaced as new lines come:</p>
+<pre tabindex="0"><code>building rust-web · 3m12s of 30m · setup.sh
+arm-linux-gnueabi-gcc -O2 -c …
+</code></pre>
+<p><code>30m</code> is the recipe's <code>timeout</code> (docs/recipes.md), the build's limit, and is
+left out when the recipe gives none; <code>setup.sh</code> is the recipe's <code>setup</code>, and
+while the script is not the step the status names the step's own word
+(<code>remove</code>, <code>stop</code>, <code>put</code>) instead. Everything of the script's in that line is
+escaped (a carriage return, an escape sequence or a very long line in its
+output cannot break the status or move the cursor). A first build — step 2
+found no environment of the name — says so once, on a terminal and on a pipe,
+in the line before the status starts: <code>hostside: first build of this environment; later starts reuse it until the recipe changes</code>. When the build
+ends well, the two lines are replaced by one, and stdout's line is as it
+always was: <code>hostside: environment rust-web  build 8  replaced  built in 14m02s</code>, the time the build took. When it fails, the status comes down, the
+script's last 20 lines are printed in full (escaped, not dimmed), then the
+failure's lines as step 7 prints them; the rest of the script's output is on
+the kept sandbox's log, and the <code>its log</code> line names how to read it
+(<code>hostside logs sw-dev-14 c-2</code>). On a signal the status only comes down, and
+the interrupt's lines follow as <em>Ctrl-C</em> says. On a pipe (a CI, a test),
+none of this: every line as it comes, as it always was, and the first-build
+line with it.</p>
 <p><strong>A refused <code>PUT</code>.</strong> The broker judges the defaults again, so the <code>PUT</code> can
 still be refused after a script that succeeded; this is where
 <code>sandbox.profile</code> or <code>sandbox.profiles</code> is judged under your <code>widen</code> rule

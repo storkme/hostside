@@ -45,6 +45,34 @@ pub trait Progress {
     fn line(&mut self, s: &str);
     /// The script's output as it comes: `stream` is `stdout` or `stderr`.
     fn output(&mut self, stream: &str, data: &str);
+
+    /// HS-221: for a front that draws the build's status while the script runs (docs/cli.md,
+    /// *environment build*, *What a terminal shows*). Each is said once, at the fact, with a
+    /// body that does nothing, so a front that says the lines alone need none of them.
+    /// The recipe's `timeout`, the build's limit (`of 30m`), when the recipe gives one.
+    fn time_limit(&mut self, ms: Option<u64>) {
+        let _ = ms;
+    }
+    /// Whether the environment existed before this build (a first build says so).
+    fn env_existed(&mut self, existed: bool) {
+        let _ = existed;
+    }
+    /// The setup script runs from here: a front's status may start (the recipe's `setup` names
+    /// it, and the front's first-build line, if any, goes before it).
+    fn script_started(&mut self, label: &str) {
+        let _ = label;
+    }
+    /// The build's step changed (`at`): a front's status names it while the script is not the
+    /// step.
+    fn step_changed(&mut self, step: &str) {
+        let _ = step;
+    }
+    /// The build failed, and not by a signal: the status comes down, and what the script
+    /// printed is said before the failure's lines. Said before the first of them.
+    fn failed(&mut self) {}
+    /// The build ended by a signal: the status comes down, and what the script printed is not
+    /// said again (on a pipe it went through as it came). Said before the end's first line.
+    fn interrupted(&mut self) {}
 }
 
 /// An environment as the broker sent it: its JSON, and the bytes as they came.
@@ -359,6 +387,8 @@ pub async fn build(
             f.outcome = Outcome::Interrupted;
             f.expires_at = None;
             f.stderr = vec![];
+            // HS-221: an end by a signal brings a front's status down before the line.
+            ctx.p.interrupted();
             ctx.p.line("interrupted again; left as it is");
             Err(f)
         }
@@ -388,6 +418,7 @@ impl<'a> Ctx<'a> {
     fn at(&mut self, step: Step) {
         self.st.step = step;
         self.sync();
+        self.p.step_changed(step.word());
     }
 
     /// `f`, unless a signal comes first (once: later calls are cleanup and run to their end).
@@ -447,6 +478,8 @@ impl<'a> Ctx<'a> {
 
     /// A signal where nothing needs undoing, or where it cannot be undone.
     fn interrupted_alone(&mut self, line: &str) -> Failed {
+        // HS-221: the end is decided here; the status comes down before the end's first line.
+        self.p.interrupted();
         self.say(line);
         self.st.kept = None;
         self.st.expires_at = None;
@@ -523,6 +556,8 @@ impl<'a> Ctx<'a> {
         self.recipe = Some(r.clone());
         self.st.recipe_hosts = Some(recipe::hosts(&r));
         self.sync();
+        // The recipe's `timeout` is the build's limit (docs/recipes.md): a front's status shows it.
+        self.p.time_limit(r.timeout.as_ref().map(|(_, ms)| *ms));
         // 2. The socket is looked for here, after the recipe.
         match find() {
             Ok(c) => self.c = c,
@@ -561,6 +596,8 @@ impl<'a> Ctx<'a> {
             }
         }
         let existing = existing.map(|(v, _)| v);
+        // A first build says so (HS-221), once the build goes past this read.
+        self.p.env_existed(existing.is_some());
 
         // 3. Before a guest boots.
         let status = match self.g(c.json(Method::GET, "/v1/status", None)).await {
@@ -781,6 +818,8 @@ impl<'a> Ctx<'a> {
         };
         let id = started.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         self.say(&format!("running {label} as root in /work ({id})"));
+        // The script runs from here: a front's status may start (HS-221).
+        self.p.script_started(label);
         // The log, from the first byte; its end decides nothing.
         let mut tail = String::new();
         let mut complete = false;
@@ -857,12 +896,20 @@ impl<'a> Ctx<'a> {
         };
         match state {
             BoxState::Stopped(expires) => {
+                // HS-221: a signal that came while the stop was in flight ends the build as an
+                // interrupt; the status comes down before this, its first line.
+                if self.signalled_now().await {
+                    self.p.interrupted();
+                }
                 self.say(&format!("stopped {b}"));
                 self.st.expires_at = expires.clone();
                 self.after_stop = Some(BoxState::Stopped(expires));
                 self.sync();
             }
             BoxState::Gone if !self.stopped => {
+                // HS-221: the end is decided here; the status comes down, and the script's
+                // tail is said, before this end's first line.
+                self.p.failed();
                 self.say(&format!("{b} is gone; nothing is kept"));
                 self.st.kept = None;
                 self.st.error = error;
@@ -916,18 +963,24 @@ impl<'a> Ctx<'a> {
                         return Ok(if existed { Done::Replaced(e) } else { Done::Made(e) });
                     }
                     Ok(Ok(_)) => {
+                        // HS-221: the end is decided here; see the stop's `Gone` above.
+                        self.p.failed();
                         self.say(&format!("the save may have landed, and the environment changed since: hostside environment show {name}"));
                         self.st.kept = None;
                         self.st.error = bad.inner();
                         return Err(self.done(Outcome::Unknown, Step::Put));
                     }
                     Ok(Err(e)) if e.code() == Some("broker_not_found") => {
+                        // HS-221: the end is decided here; see the stop's `Gone` above.
+                        self.p.failed();
                         self.say(&format!("the save may have landed, and the environment changed since: hostside environment show {name}"));
                         self.st.kept = None;
                         self.st.error = bad.inner();
                         return Err(self.done(Outcome::Unknown, Step::Put));
                     }
                     Ok(Err(_)) => {
+                        // HS-221: the end is decided here; see the stop's `Gone` above.
+                        self.p.failed();
                         self.say(&format!("the save may have landed (could not confirm it: hostside environment show {name})"));
                         self.st.kept = None;
                         self.st.error = bad.inner();
@@ -935,6 +988,8 @@ impl<'a> Ctx<'a> {
                     }
                 },
                 Next::NotYours => {
+                    // HS-221: the end is decided here; see the stop's `Gone` above.
+                    self.p.failed();
                     self.say(&format!("the environment was not saved, and {b} is no longer yours to keep (hostside ls)"));
                     self.st.kept = None;
                     self.st.error = bad.inner();
@@ -954,6 +1009,8 @@ impl<'a> Ctx<'a> {
                     return Err(self.finish(why, false).await);
                 }
                 Next::GaveUp => {
+                    // HS-221: the end is decided here; see the stop's `Gone` above.
+                    self.p.failed();
                     self.say(&format!(
                         "the broker did not answer the save twice; it may have landed: hostside environment show {name} names {b} on its made from line if it did"
                     ));
@@ -975,6 +1032,16 @@ impl<'a> Ctx<'a> {
     async fn finish(&mut self, why: Why, stop: bool) -> Failed {
         let b = self.boxn.clone().unwrap_or_default();
         let r = self.recipe.clone().expect("a recipe before a sandbox");
+        if why.header == Header::Interrupted {
+            // HS-221: an end by a signal brings a front's status down before the end's first
+            // line, and says no tail of the script (on a pipe it went through as it came).
+            self.p.interrupted();
+        } else {
+            // HS-221: any other end that is not a success is a failure — the script's verdict,
+            // a refusal of the upload, a save that did not land: a front's status comes down,
+            // and what the script printed is said, before the failure's own lines.
+            self.p.failed();
+        }
         for l in &why.say {
             self.say(l);
         }

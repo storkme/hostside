@@ -3260,3 +3260,247 @@ async fn a_hostile_stored_description_is_escaped_in_up_s_list() {
     assert!(third.stderr.contains("safe \\u{202e}txt \\u{9b}31m \\x1B[2J"), "{third:?}");
     assert_eq!(third.code, 1, "not approved on this host: {third:?}");
 }
+
+// ------------------------------------------------------------------ HS-221: what a build shows while it runs
+
+/// HS-221: on a pipe, a build prints today's lines, one by one, and a first build says so once,
+/// the line before the status would start. A second build of the same name does not say it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_on_a_pipe_prints_todays_lines() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![b"warn\n".to_vec()], stdout: vec![b"installing\n".to_vec()], exit: 0 });
+
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    assert!(lines[0].starts_with("hostside: recipe ") && lines[0].ends_with(" packed"), "{o:?}");
+    let boxn = lines[1].strip_prefix("hostside: building rust-web in ").unwrap().to_string();
+    assert!(lines[2].starts_with("hostside: running setup.sh as root in /work (c-") && lines[2].ends_with(")"), "{o:?}");
+    assert_eq!(lines[3], "hostside: first build of this environment; later starts reuse it until the recipe changes", "{o:?}");
+    assert_eq!(lines[4], "warn");
+    assert_eq!(lines[5], "installing");
+    assert_eq!(lines[6], "hostside: setup.sh exited 0");
+    assert_eq!(lines[7], format!("hostside: stopped {boxn}"));
+    assert_eq!(lines.len(), 8, "{o:?}");
+
+    // It existed now: replaced, and no first-build line again.
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!o.stderr.contains("first build of this environment"), "{o:?}");
+    // A build skipped as unchanged says nothing either.
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d), "--if-changed"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(!o.stderr.contains("first build of this environment"), "{o:?}");
+}
+
+/// HS-221: a pipe's failure is today's: the script's output passed through once, in order, and
+/// the tail of it is not said again before the failure's lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_on_a_pipe_says_the_output_once() {
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    program(&h, "/work/.recipe/setup.sh", Program::Slow { every_ms: 5, lines: 25, exit: 3 });
+    let o = hs(&sock, &["environment", "build", "rust-web", path(&d)]).await;
+    assert_eq!(o.code, 3, "{o:?}");
+    let nums: Vec<&str> = o.stderr.lines().filter(|l| l.parse::<u32>().is_ok()).collect();
+    let want: Vec<String> = (0..25).map(|i| i.to_string()).collect();
+    assert_eq!(nums, want, "each line of the script's output once, in order: {o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh exited 3\n"), "{o:?}");
+    assert!(o.stderr.contains("hostside: its log:        hostside resume "), "{o:?}");
+}
+
+#[cfg(target_os = "linux")]
+/// A new pseudo-terminal for the build's stderr (HS-221): the master, read for what was drawn,
+/// and the slave, given to the child. The three tests that draw on a terminal share it, so the
+/// tree holds these three `unsafe` sites once.
+fn pty() -> (std::fs::File, std::fs::File) {
+    use std::os::unix::io::FromRawFd;
+    let (mut master, mut slave): (i32, i32) = (0, 0);
+    // SAFETY: openpty writes one descriptor into each of the two i32s it is given, and is given
+    // null for the name buffer, the termios and the window size, which it then does not read.
+    let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert_eq!(opened, 0, "a pty");
+    // SAFETY: openpty answered 0, so `master` is an open descriptor that nothing else in this
+    // process owns, and it is wrapped here once.
+    let master = unsafe { std::fs::File::from_raw_fd(master) };
+    // SAFETY: as for `master`: open, owned by nothing else, wrapped once.
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    (master, slave)
+}
+
+/// HS-221: on a terminal, the script's output does not pass through: the status is drawn in
+/// place, erased and redrawn, and a failure brings it down and says the last 20 lines of what
+/// the script printed, escaped, then the failure's lines. Run with stderr on a pty.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_on_a_terminal_draws_the_status_and_says_the_tail() {
+    use std::io::Read as _;
+
+    let h = with_environments(1).await;
+    let sock = h.sock("assistant");
+    let d = recipe(SIMPLE, &[]);
+    // 30 lines, a hundredth of a second apart, then exit 3: the status is drawn while it runs,
+    // and the failure's tail is its last 20 lines (10 to 29).
+    program(&h, "/work/.recipe/setup.sh", Program::Slow { every_ms: 10, lines: 30, exit: 3 });
+
+    let (master, slave) = pty();
+    // The command (and with it the parent's own copy of the slave) is dropped once spawned, so
+    // that the master's read ends when the build does.
+    let mut child = {
+        let mut cmd = hostside_cmd();
+        cmd.arg("--sock").arg(&sock).args(["environment", "build", "rust-web", path(&d)])
+            .env_remove("HOSTSIDE_SOCK").env_remove("NO_COLOR").env("TERM", "xterm");
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped())
+            .stderr(Stdio::from(slave));
+        cmd.spawn().unwrap()
+    };
+    // The master is read beside the child: a full pty's buffer would stop the build's drawing.
+    let drawn = tokio::task::spawn_blocking(move || {
+        let mut f = master;
+        let mut all = Vec::new();
+        let mut b = [0u8; 4096];
+        loop {
+            match f.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => all.extend_from_slice(&b[..n]),
+            }
+        }
+        all
+    });
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await.unwrap().unwrap();
+    let drawn = tokio::time::timeout(Duration::from_secs(30), drawn).await.unwrap().unwrap();
+    assert_eq!(status.code(), Some(3));
+    // The pty makes a written \n a \r\n; the drawing's own \r (never before a \n) stays.
+    let text = String::from_utf8_lossy(&drawn).replace("\r\n", "\n");
+    // The status was drawn in place, and erased and redrawn.
+    assert!(text.contains("building rust-web"), "{text:?}");
+    assert!(text.contains("· setup.sh"), "{text:?}");
+    assert!(text.contains("\x1b[2K") && text.contains("\x1b[1A"), "{text:?}");
+    // The failure's tail, after the last erase: the script's last 20 lines, in order, and
+    // nothing of the first 10 anywhere as a line of its own.
+    let after = &text[text.rfind("\x1b[2K").map(|i| i + "\x1b[2K".len()).unwrap_or(0)..];
+    let lines: Vec<&str> = after.lines().collect();
+    assert!(lines.len() >= 20, "{text:?}");
+    for (i, l) in lines.iter().take(20).enumerate() {
+        assert_eq!(l.parse::<u32>().ok(), Some(10 + i as u32), "tail line {i}: {text:?}");
+    }
+    assert!(!text.lines().any(|l| l == "9"), "no line before the tail: {text:?}");
+    // Then the failure's lines, as on a pipe.
+    assert!(after.contains("hostside: setup.sh exited 3\n"), "{text:?}");
+    assert!(after.contains("hostside: the build failed; "), "{text:?}");
+    assert!(after.contains("hostside: its log:        hostside resume "), "{text:?}");
+}
+
+/// HS-221: a failure after the script ended well — the save refused — brings the status down
+/// too: the script's output is said (the tail), then the refusal's lines, and no status is
+/// drawn after them. Run with stderr on a pty.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_save_on_a_terminal_says_the_tail_then_the_refusal_and_no_status_after() {
+    use std::io::Read as _;
+
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    // The script runs, prints two lines, and ends well; the save's `PUT` is refused, and never
+    // reaches the broker, so it cannot have landed.
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stderr: vec![b"compiling\n".to_vec()], stdout: vec![b"linking\n".to_vec()], exit: 0 });
+    let (s, _seen) = relay_rec(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::Canned(403, r#"{"error":{"code":"broker_no_room","message":"no room"}}"#))]);
+
+    let (master, slave) = pty();
+    // The command (and with it the parent's own copy of the slave) is dropped once spawned, so
+    // that the master's read ends when the build does.
+    let mut child = {
+        let mut cmd = hostside_cmd();
+        cmd.arg("--sock").arg(&s).args(["environment", "build", "rust-web", path(&d)])
+            .env_remove("HOSTSIDE_SOCK").env_remove("NO_COLOR").env("TERM", "xterm");
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped())
+            .stderr(Stdio::from(slave));
+        cmd.spawn().unwrap()
+    };
+    let drawn = tokio::task::spawn_blocking(move || {
+        let mut f = master;
+        let mut all = Vec::new();
+        let mut b = [0u8; 4096];
+        loop {
+            match f.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => all.extend_from_slice(&b[..n]),
+            }
+        }
+        all
+    });
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await.unwrap().unwrap();
+    let drawn = tokio::time::timeout(Duration::from_secs(30), drawn).await.unwrap().unwrap();
+    assert_eq!(status.code(), Some(1), "a refusal of the save");
+    let text = String::from_utf8_lossy(&drawn).replace("\r\n", "\n");
+    // The status was up while the script ran, and came down for the refusal.
+    assert!(text.contains("building rust-web"), "{text:?}");
+    assert!(text.contains("hostside: setup.sh exited 0\n"), "{text:?}");
+    // After the last erase: the script's output as the tail, then the refusal's lines, and no
+    // status drawn again.
+    let after = &text[text.rfind("\x1b[2K").map(|i| i + "\x1b[2K".len()).unwrap_or(0)..];
+    assert!(after.contains("compiling\n") && after.contains("linking\n"), "the script's output as the tail: {text:?}");
+    assert!(after.contains("hostside: broker_no_room: no room"), "{text:?}");
+    assert!(after.contains("hostside: the environment was not saved; "), "{text:?}");
+    assert!(!after.contains("building rust-web"), "no status after it came down: {text:?}");
+    // The save never landed: no environment.
+    assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n");
+}
+
+/// HS-221: an interrupt on a terminal: the status comes down before the interrupt's first
+/// line, and is not drawn again, and the script's output is not said. Run with stderr on a
+/// pty.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_on_a_terminal_leaves_no_status_after_its_first_line() {
+    use std::io::Read as _;
+    use std::sync::atomic::Ordering as At;
+
+    let h = with_environments(1).await;
+    let d = recipe(SIMPLE, &[]);
+    // The script runs for a while; the signal lands while the build waits for it.
+    program(&h, "/work/.recipe/setup.sh", Program::Slow { every_ms: 50, lines: 100, exit: 0 });
+    // The wait on the script is held once it is in flight: the status is up, the script runs.
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (s, seen) = relay_rec(&h, vec![rule("GET", "/commands/c-1?wait=", 0, 1, Do::HoldUntil(&HELD))]);
+
+    let (master, slave) = pty();
+    let mut child = {
+        let mut cmd = hostside_cmd();
+        cmd.arg("--sock").arg(&s).args(["environment", "build", "rust-web", path(&d)])
+            .env_remove("HOSTSIDE_SOCK").env_remove("NO_COLOR").env("TERM", "xterm");
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped())
+            .stderr(Stdio::from(slave));
+        cmd.spawn().unwrap()
+    };
+    let drawn = tokio::task::spawn_blocking(move || {
+        let mut f = master;
+        let mut all = Vec::new();
+        let mut b = [0u8; 4096];
+        loop {
+            match f.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => all.extend_from_slice(&b[..n]),
+            }
+        }
+        all
+    });
+    // In the script's wait: the status has been drawn (it starts when the script does).
+    wait_seen(&seen, "GET", "/commands/c-1?wait=", 1).await;
+    sig(&child);
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait()).await.unwrap().unwrap();
+    let drawn = tokio::time::timeout(Duration::from_secs(30), drawn).await.unwrap().unwrap();
+    HELD.store(true, At::SeqCst);
+    assert_eq!(status.code(), Some(130));
+    let text = String::from_utf8_lossy(&drawn).replace("\r\n", "\n");
+    // The status was drawn, and came down before the interrupt's first line.
+    assert!(text.contains("building rust-web"), "{text:?}");
+    let after = &text[text.rfind("\x1b[2K").map(|i| i + "\x1b[2K".len()).unwrap_or(0)..];
+    assert!(after.contains("hostside: interrupted; "), "{text:?}");
+    assert!(!after.contains("building rust-web"), "no status after the interrupt's first line: {text:?}");
+    // No line of the script's output passed through as a line of its own (the status had it).
+    assert!(!text.lines().any(|l| l.parse::<u32>().is_ok()), "a script line on the terminal: {text:?}");
+}

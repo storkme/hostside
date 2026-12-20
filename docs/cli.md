@@ -412,7 +412,9 @@ order, each step the command of that name, by the same code:
 3. `hostside environment build NAME <top>/.hostside/env --if-changed`, with the
    top of the checkout as the recipe's source (`--source`, *environment
    build*), so an environment that is current is not built again. Its
-   progress is on stderr as for that command, and the line `hostside:
+   progress is on stderr as for that command (on a terminal, the status line
+   and the `built in` line of *environment build*, *What a terminal shows*),
+   and the line `hostside:
    environment hs-up-demo  build 43  made` (`replaced` or `unchanged`)
    follows it. `--wait` is its `--wait`. Before the build's create, the
    recipe's names, the build's (`grants` at its top level) and the
@@ -1050,7 +1052,9 @@ create's answer ends `create`, and `upload` begins with it. In order:
    - `setup` (`setup`): the command `/work/.recipe/<setup>`, with no
      arguments (`hostside: running setup.sh as root in /work (c-2)`). hostside
      follows its log from the first byte, `GET …/commands/ID/logs`: the
-     script's stdout and stderr both go to hostside's stderr, as they come.
+     script's stdout and stderr both go to hostside's stderr, as they come
+     (on a terminal, under the status line of *What a terminal shows*, below,
+     and nowhere else).
      The read may end at the log's exit line, or early: a refusal of it
      (`broker_not_running` once the session has ended), an `{"error"}` line,
      your client's `stream_byte_cap`, or a break. An early end is said
@@ -1141,6 +1145,39 @@ create's answer ends `create`, and `upload` begins with it. In order:
    `/work/.recipe`, stop it, and run that line; the environment then has no
    recipe digest, so `--if-changed` builds it again. Its expiry deletes a
    kept sandbox you leave.
+
+**What a terminal shows.** While the build's script runs, on a terminal
+(stderr is one, `TERM` is not `dumb`, not with `--json`; `NO_COLOR` still
+takes the colours off, but the in-place lines need none), nothing of the
+script's output is printed as it comes. Instead one status line is drawn in
+place, updated about once a second, and the script's most recent output line
+stands under it, dimmed and cut to the terminal's width (the terminal's own,
+else `COLUMNS`, else 80), replaced as new lines come:
+
+```
+building rust-web · 3m12s of 30m · setup.sh
+arm-linux-gnueabi-gcc -O2 -c …
+```
+
+`30m` is the recipe's `timeout` (docs/recipes.md), the build's limit, and is
+left out when the recipe gives none; `setup.sh` is the recipe's `setup`, and
+while the script is not the step the status names the step's own word
+(`remove`, `stop`, `put`) instead. Everything of the script's in that line is
+escaped (a carriage return, an escape sequence or a very long line in its
+output cannot break the status or move the cursor). A first build — step 2
+found no environment of the name — says so once, on a terminal and on a pipe,
+in the line before the status starts: `hostside: first build of this
+environment; later starts reuse it until the recipe changes`. When the build
+ends well, the two lines are replaced by one, and stdout's line is as it
+always was: `hostside: environment rust-web  build 8  replaced  built in
+14m02s`, the time the build took. When it fails, the status comes down, the
+script's last 20 lines are printed in full (escaped, not dimmed), then the
+failure's lines as step 7 prints them; the rest of the script's output is on
+the kept sandbox's log, and the `its log` line names how to read it
+(`hostside logs sw-dev-14 c-2`). On a signal the status only comes down, and
+the interrupt's lines follow as *Ctrl-C* says. On a pipe (a CI, a test),
+none of this: every line as it comes, as it always was, and the first-build
+line with it.
 
 **A refused `PUT`.** The broker judges the defaults again, so the `PUT` can
 still be refused after a script that succeeded; this is where

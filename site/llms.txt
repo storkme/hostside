@@ -1,0 +1,49 @@
+# hostside
+
+> Let an agent run code without handing it your keys.
+
+The source is at https://github.com/storkme/hostside. Each page below is on hostside.dev as HTML, with a link to its Markdown source after it.
+
+- [Home page](https://hostside.dev/)
+
+## Start
+
+- [Overview](https://hostside.dev/docs/index.html): Let an agent run code without handing it your keys. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/README.md))
+- [Install](https://hostside.dev/docs/install.html): scripts/install.sh replaces the hand steps for installing the broker from a checkout. Each of its summaries names only what the run found, kept or made. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/install.md))
+- [Quickstart](https://hostside.dev/docs/quickstart.html): Four setups, each one idea more than the one before. The files are in examples/, complete: every key they leave out has a default. A test loads each of them through the program that reads it, and holds this page to the files. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/quickstart.md))
+- [Run it](https://hostside.dev/docs/run-it.html): What each activity needs: Run the tests as an unprivileged user: the gateway, the proxy and the capability front each refuse to run as root. The broker binary is dynamic glibc: target/release/hostsided. On a machine shared with other work, taskset -c 0-3 and -j 4 keep cargo to four cores (optional). ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/README.md))
+
+## Concepts
+
+- [Ways out](https://hostside.dev/docs/channels.html): A sandbox is a virtual machine with a disk and no network device. It has exactly three links to the world, and each is a process on the host that you configure. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/site/docs/src/channels.md))
+- [Capabilities](https://hostside.dev/docs/capabilities.html): A capability is one named thing the host will do for a sandbox: fetch this repository, open a pull request, search my notes. The sandbox asks; a process on the host called the gateway decides, and does it with a credential the sandbox never holds. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/site/docs/src/capabilities.md))
+
+## Guides
+
+- [Walkthroughs](https://hostside.dev/docs/walkthroughs.html): Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key, no network. Each one shows one feature and what is refused, and by whom. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/walkthroughs.md))
+- [Config cookbook](https://hostside.dev/docs/config-cookbook.html): Eight common setups: setups 1 to 7 are the lines an operator adds to the files in deploy/, and setup 8 stands alone as a shorter config than deploy/'s client. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/config-cookbook.md))
+- [From another machine](https://hostside.dev/docs/remote.html): The broker listens on Unix sockets and nowhere else, and a client's socket is its identity (README.md, Identity is the listener). To use a host from another machine, forward the client's socket over SSH. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/remote.md))
+
+## Operate
+
+- [Config map](https://hostside.dev/docs/config-map.html): What must agree across the example files in deploy/, and what happens when it does not. Each row was checked against the config structs, the validators and the code that uses the value, not against the other docs. Where the code does not show the symptom, the row says "not established". ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/config-map.md))
+- [The runner](https://hostside.dev/docs/runner.html): This page is the design spec of the host half of a sandbox: the service that starts and ends Firecracker guests on the broker's host (the runner, crates/runner), and the checking proxy that is a guest's only way out (crates/proxy). ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/runner.md))
+
+## Security
+
+- [Security model](https://hostside.dev/docs/security.html): The design assumes that the code in a sandbox is hostile. Not buggy: steered by someone else. This page says what stands between that code and everything else, who trusts whom, how it was tested, and what is known not to hold. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/site/docs/src/security.md))
+- [What is proven](https://hostside.dev/docs/status.html): hostside is alpha, written by one person with a lot of help from models, and it has not been audited. This page says what each claim on the home page rests on: what was run, when, against what, and what you can run yourself. Where a record is not public, the page says so. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/status.md))
+
+## Reference
+
+- [API specification](https://hostside.dev/docs/spec.html): This is the broker's design specification: what /v1 offers a client, and what the broker does about the runner, the sweep, the audit and the metrics, kept as written. It is for engineers writing a client against the API or working on the broker. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/SPEC.md))
+- [Command-line client](https://hostside.dev/docs/cli.html): hostside is a client for the broker's /v1 API (SPEC.md) on your client's own Unix socket: sandboxes, commands in them, files in and out, a forward to a service inside one, and an interactive shell. It uses the API as it is, so it can do nothing a client of the socket could not do with curl. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/cli.md))
+- [Recipes](https://hostside.dev/docs/recipes.html): Since HS-89 (proposal 0011, R-52 and R-53). A recipe is a directory that says how to build an environment: a file recipe.toml, a setup script, and whatever else the script needs. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/recipes.md))
+- [Your own capabilities](https://hostside.dev/docs/capabilities-file.html): You can give a sandbox narrow routes to your own services without putting keys in the sandbox. Define them in your own capabilities file: $XDG_CONFIG_HOME/hostside/capabilities.toml, or ~/.config/hostside/capabilities.toml when XDG_CONFIG_HOME is unset. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/capabilities-file.md))
+- [The capability gateway](https://hostside.dev/docs/cap.html): This is the design spec of what is built: the capability gateway, hostside-gateway (crates/cap-gateway), the one process every guest's capability front connects to. It is for engineers who configure the gateway's menu or work on it. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/cap.md))
+- [Changes](https://hostside.dev/docs/changes.html): Changes to what people build on hostside: the HTTP API, the config files, the CLI and tools, what code in a sandbox sees, and the metrics. Newest first. Internal changes, fixes that change no interface, and docs are not listed: the commit history has those. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/CHANGELOG.md))
+
+## Internals
+
+- [Engine](https://hostside.dev/docs/engine.html): This page is the design spec of what a guest is: the sandbox image, the agent that is PID 1 of every guest, and the protocol and the bridge it serves. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/engine.md))
+- [Layout](https://hostside.dev/docs/layout.html): Which file does what. README.md says what the project is and how to build and try it; this is the map a reader needs once they open the source. Paths are from the repository root. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/layout.md))

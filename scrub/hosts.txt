@@ -37,3 +37,5 @@ www.w3.org             # site/favicon.svg: the SVG namespace, a name and never f
 openfontlicense.org    # site/fonts/OFL.txt: the font licence names its own home
 api.openai.com        # docs/cap.md: the chat example's upstream (a public provider)
 profile.dev            # .hostside/env/setup.sh: the `[profile.dev]` table of the Cargo config it writes (a key path, not a host)
+raw.githubusercontent.com # site/llms.txt and its generator and tests: each docs page's Markdown source in this repository
+llmstxt.org            # scripts/site/build.py: the llms.txt convention the site's index follows

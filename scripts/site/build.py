@@ -20,6 +20,9 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST = Path(__file__).resolve().parent / "nav.toml"
 OUT_DIR = ROOT / "site" / "docs"
+# The index of the site for language models (llmstxt.org), written beside the
+# home page so that it is served at https://hostside.dev/llms.txt.
+LLMS_TXT = "llms.txt"
 
 INLINE_HTML_TAGS = frozenset({
     "a", "abbr", "b", "br", "cite", "code", "del", "dfn", "em", "i",
@@ -2291,7 +2294,10 @@ def render_page_html(
 def build_all(
     root: Path = ROOT,
     manifest_path: Path = DEFAULT_MANIFEST,
+    descriptions: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    """Render every page. When `descriptions` is given, it is filled with each
+    page's meta description, by slug, for llms.txt."""
     manifest = load_manifest(manifest_path)
 
     sliced_md: dict[str, str] = {}
@@ -2321,8 +2327,64 @@ def build_all(
             body_html += merges_placeholder_html(repo_home)
             headings = list(headings) + [(2, MERGES_ID, "Every merge")]
         outputs[f"{page.slug}.html"] = render_page_html(manifest, page, body_html, headings)
+        if descriptions is not None:
+            descriptions[page.slug] = llms_description(page, body_html)
 
     return outputs
+
+
+LLMS_DESCRIPTION_MAX_CHARS = 300
+
+
+def llms_description(page: PageSpec, body_html: str) -> str:
+    """The page's opening, from its first paragraphs, cut at the last whole sentence
+    within LLMS_DESCRIPTION_MAX_CHARS; the meta description where no sentence ends there."""
+    text = ""
+    for match in re.finditer(r"<p>(.*?)</p>", body_html, re.DOTALL):
+        para = re.sub(r"<[^>]+>", "", match.group(1))
+        para = re.sub(r"\s+", " ", html.unescape(para)).strip()
+        text = f"{text} {para}".strip()
+        window = text[: LLMS_DESCRIPTION_MAX_CHARS + 1]
+        ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)", window)]
+        if ends:
+            return window[: ends[-1]]
+        if len(text) > LLMS_DESCRIPTION_MAX_CHARS:
+            break
+    return meta_description(page, body_html)
+
+
+def render_llms_txt(root: Path, manifest: Manifest, descriptions: dict[str, str]) -> str:
+    """The site's llms.txt: README's first line as its summary, then every page of
+    the manifest by section, with its description and a link to its Markdown source."""
+    readme = (root / "README.md").read_text(encoding="utf-8").splitlines()
+    summary = next(
+        (line.strip() for line in readme if line.strip() and not line.startswith("#")),
+        "",
+    )
+    repo_home = manifest.github_base.split("/blob/", 1)[0]
+    raw_base = manifest.github_base.replace(
+        "https://github.com/", "https://raw.githubusercontent.com/", 1
+    ).replace("/blob/", "/", 1)
+    lines = [
+        "# hostside",
+        "",
+        f"> {summary}",
+        "",
+        f"The source is at {repo_home}. Each page below is on hostside.dev as HTML,"
+        " with a link to its Markdown source after it.",
+        "",
+        "- [Home page](https://hostside.dev/)",
+        "",
+    ]
+    for sec_title, sec_pages in manifest.sections:
+        lines += [f"## {sec_title}", ""]
+        for page in sec_pages:
+            lines.append(
+                f"- [{page.title}](https://hostside.dev/docs/{page.slug}.html):"
+                f" {descriptions[page.slug]} ([Markdown]({raw_base}{page.source}))"
+            )
+        lines.append("")
+    return "\n".join(lines)
 
 
 MERGES_ID = "every-merge"
@@ -2522,7 +2584,10 @@ def write_or_check(
     root: Path = ROOT,
     manifest_path: Path = DEFAULT_MANIFEST,
 ) -> list[str]:
-    outputs = build_all(root=root, manifest_path=manifest_path)
+    descriptions: dict[str, str] = {}
+    outputs = build_all(root=root, manifest_path=manifest_path, descriptions=descriptions)
+    llms_text = render_llms_txt(root, load_manifest(manifest_path), descriptions)
+    llms_target = out_dir.parent / LLMS_TXT
     diffs: list[str] = []
 
     def _label(target: Path) -> str:
@@ -2544,6 +2609,10 @@ def write_or_check(
             for existing in sorted(out_dir.glob("*.html")):
                 if existing.name not in outputs:
                     diffs.append(f"unexpected: {_label(existing)}")
+        if not llms_target.is_file():
+            diffs.append(f"missing: {_label(llms_target)}")
+        elif llms_target.read_text(encoding="utf-8") != llms_text:
+            diffs.append(f"out of date: {_label(llms_target)}")
         return diffs
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2552,6 +2621,7 @@ def write_or_check(
     for existing in sorted(out_dir.glob("*.html")):
         if existing.name not in outputs:
             existing.unlink()
+    llms_target.write_text(llms_text, encoding="utf-8")
     return []
 
 

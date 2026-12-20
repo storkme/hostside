@@ -521,6 +521,26 @@ class SiteIntegrityTest(unittest.TestCase):
             self.assertTrue(diffs[0].startswith("out of date:"))
             self.assertTrue(diffs[0].endswith("quickstart.html"))
 
+    def test_llms_txt_lists_every_page_and_is_checked(self) -> None:
+        manifest = build.load_manifest()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "docs"
+            build.write_or_check(out_dir=out_dir, check=False)
+            llms = Path(tmp) / build.LLMS_TXT
+            text = llms.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("# hostside\n\n> "), text[:80])
+            raw_base = "https://raw.githubusercontent.com/storkme/hostside/main/"
+            for sec_title, pages in manifest.sections:
+                self.assertIn(f"\n## {sec_title}\n", text)
+                for page in pages:
+                    self.assertIn(f"- [{page.title}](https://hostside.dev/docs/{page.slug}.html): ", text)
+                    self.assertIn(f"([Markdown]({raw_base}{page.source}))", text)
+            llms.write_text(text + "stale\n", encoding="utf-8")
+            diffs = build.write_or_check(out_dir=out_dir, check=True)
+            self.assertEqual(diffs, [f"out of date: {llms}"])
+            llms.unlink()
+            self.assertEqual(build.write_or_check(out_dir=out_dir, check=True), [f"missing: {llms}"])
+
     def test_all_internal_links_and_fragments_resolve(self) -> None:
         html_files = sorted(SITE_DIR.rglob("*.html"))
         self.assertGreater(len(html_files), 0)

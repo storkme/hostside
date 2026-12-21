@@ -409,6 +409,18 @@ impl BrokerError {
         e.upstream = Some((Some(400), Some("bad_request".into())));
         e
     }
+    /// This host's runner answered a key renewal with its router's 404 (`not_found`, "no such
+    /// call"): it is from before key renewals and has no such call (HS-200). The runner's 404
+    /// and `not_found` travel, as `broker_upstream`'s do; the sentence is the broker's own.
+    pub fn runner_old_renewal() -> Self {
+        let mut e = Self::new(
+            StatusCode::BAD_GATEWAY,
+            "broker_upstream",
+            "this host's runner is from before key renewals and has no such call. An operator's fix: the runner's version",
+        );
+        e.upstream = Some((Some(404), Some("not_found".into())));
+        e
+    }
     pub fn disk_full(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INSUFFICIENT_STORAGE, "broker_disk_full", msg)
     }

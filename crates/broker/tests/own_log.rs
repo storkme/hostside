@@ -301,7 +301,25 @@ async fn a_refused_renewal_leaves_its_keys_in_no_log_no_file_and_no_row() {
     let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": five02})))).await;
     assert_eq!((r.status, r.code()), (502, "broker_upstream".into()));
     assert_eq!(h.status_of(&name), "running");
-    nothing_of_the_renewal(&h, &logs, &name, &[unknown, window(&bad_key), window(&oversize), five02]);
+    nothing_of_the_renewal(&h, &logs, &name, &[unknown.clone(), window(&bad_key), window(&oversize), five02.clone()]);
+
+    // An old runner (router 404 "no such call") and a missing guest (404 with the key in the
+    // runner's message): neither leaks the key or the runner's words into logs, files or rows.
+    let old_key = "OWN-RENEW-KEY-e5".to_string();
+    h.fake.lock().unwrap().fail_next = Some((404, json!({"error": {"code": "not_found", "message": "no such call"}})));
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": old_key})))).await;
+    assert_eq!((r.status, r.code()), (502, "broker_upstream".into()));
+    assert!(!text_of(&r).contains(&old_key));
+    assert_eq!(h.status_of(&name), "running");
+    nothing_of_the_renewal(&h, &logs, &name, &[unknown.clone(), window(&bad_key), window(&oversize), five02.clone(), old_key.clone()]);
+
+    let gone_key = "OWN-RENEW-KEY-f6".to_string();
+    h.fake.lock().unwrap().fail_next = Some((404, json!({"error": {"code": "not_found", "message": format!("no such guest {gone_key}")}})));
+    let r = h.call(ME, "PUT", &path, Some(renewal(json!({"search": gone_key})))).await;
+    assert_eq!((r.status, r.code()), (404, "broker_not_found".into()));
+    assert!(!text_of(&r).contains(&gone_key));
+    assert_eq!(h.status_of(&name), "gone");
+    nothing_of_the_renewal(&h, &logs, &name, &[unknown, window(&bad_key), window(&oversize), five02, old_key, gone_key]);
 }
 
 /// After a refused renewal: the database's files, the sandbox row, every audit row, and every

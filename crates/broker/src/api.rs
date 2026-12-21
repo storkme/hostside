@@ -1824,8 +1824,17 @@ async fn sandbox_op(
             if matches!(&e, RunnerError::Refused { code, .. } if code == "no_own") {
                 return Err(BrokerError::refused("this sandbox has no own capabilities to renew"));
             }
-            if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict" || code == "not_found") {
+            if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
                 return Err(not_running());
+            }
+            if matches!(&e, RunnerError::Refused { code, .. } if code == "not_found") {
+                return Err(app.runner_err(&row, e, "a key renewal"));
+            }
+            if matches!(e, RunnerError::BeforeOwn) {
+                // The runner's words are not logged here: a runner from before key renewals
+                // answered with its router's 404, and a taken one could say anything.
+                error!(client = %ctx.client, sandbox = %row.name, runner = %runner.name, "this host's runner is from before key renewals and has no such call");
+                return Err(BrokerError::runner_old_renewal());
             }
             if let Some(refused) = runner::own_refusal(&e, &ctx.client, &row.name, &runner.name, "a key renewal") {
                 return Err(refused);

@@ -695,10 +695,11 @@ impl Runner {
     /// `PUT /v1/vms/{id}/own/keys`: a renewal of a running guest's own keys. Two 404s are told
     /// apart by their fixed message before the runner's words are closed: the router's fallback
     /// (`not_found`, "no such call") is a runner from before the route, answered as
-    /// [`RunnerError::BeforeOwn`], so the caller says what the host lacks, as a create's and a
-    /// resume's `own` is, and not that the sandbox stopped; a missing guest's
-    /// `not_found` keeps its code, and the caller answers it `broker_not_running`, as every
-    /// other `not_found` of a renewal is mapped.
+    /// [`RunnerError::BeforeOwn`], so the caller says the host's runner is from before key
+    /// renewals and has no such call (502 `broker_upstream`, with 404 and `not_found`) without
+    /// marking the sandbox gone; a missing guest's `not_found` keeps its code, and the caller
+    /// maps it through `App::runner_err` to mark the row `gone` (with the sweep's notice) and
+    /// answer `broker_not_found`.
     pub async fn own_keys(&self, id: &str, part: &OwnBody) -> Result<Guest, RunnerError> {
         let bytes = Bytes::from(json!({"own": part.0}).to_string());
         if bytes.len() > BODY_MAX {

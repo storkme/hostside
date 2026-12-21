@@ -44,6 +44,8 @@ const REVOKED_COPY: &str =
     "source.from is a sandbox an operator revoked: a copy of it may not carry the client's own capabilities";
 const OLD_RUNNER: &str =
     "this host's runner is from before a client's own capabilities: it refused {what} at the body's own field. An operator's fix: the runner's version";
+const OLD_RUNNER_RENEWAL: &str =
+    "this host's runner is from before key renewals and has no such call. An operator's fix: the runner's version";
 
 // ------------------------------------------------------------------ the config
 
@@ -268,31 +270,92 @@ async fn renew_sends_the_part_and_audits_names_and_refusals_leave_the_guest_runn
 }
 
 #[tokio::test]
-async fn renew_a_session_with_no_guest_says_a_resume_carries_own() {
+async fn renew_a_session_with_no_runner_says_a_resume_carries_own() {
     let h = start_with(may).await;
     let missing_runner = h.create(ME, json!({"own": own(None)})).await;
-    let missing_guest = h.create(ME, json!({"own": own(None)})).await;
     h.db().execute("UPDATE sandboxes SET runner = NULL WHERE name = ?1", [&missing_runner]).unwrap();
-    h.fake.lock().unwrap().vms.clear();
-    for name in [&missing_runner, &missing_guest] {
-        let r = h.call(ME, "PUT", &sb(name, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
-        assert_eq!((r.status, r.code()), (409, "broker_not_running".into()));
-        assert!(text(&r).contains("resume") && text(&r).contains("own"));
-    }
+    let r = h.call(ME, "PUT", &sb(&missing_runner, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
+    assert_eq!((r.status, r.code()), (409, "broker_not_running".into()));
+    assert!(text(&r).contains("resume") && text(&r).contains("own"));
 }
 
 #[tokio::test]
-async fn renew_on_an_old_runner_reports_the_missing_route() {
+async fn renew_on_an_old_runner_says_no_such_call() {
     let h = start_with(may).await;
     let name = h.create(ME, json!({"own": own(None)})).await;
     h.fake.lock().unwrap().fail_next = Some((404, json!({"error": {"code": "not_found", "message": "no such call"}})));
     let r = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
-    // The old-runner path's answer, as a create's and a resume's own is: 502 `broker_upstream`
-    // with the sentence that says what the host lacks (there is no `broker_runner_old` code).
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
-    assert_eq!(r.json()["error"]["message"], OLD_RUNNER.replace("{what}", "a key renewal"));
-    assert_eq!((r.json()["error"]["upstream_status"].as_u64(), r.json()["error"]["upstream_code"].as_str()), (Some(400), Some("bad_request")));
+    assert_eq!(r.json()["error"]["message"], OLD_RUNNER_RENEWAL);
+    assert!(!text(&r).contains("own field") && !text(&r).contains("OWN-RENEW-KEY-a1"), "{}", text(&r));
+    assert_eq!(h.status_of(&name), "running", "the guest is not stopped or marked gone for an old runner");
+    assert!(h.notices(ME).await.is_empty(), "no sweep notice for an old runner");
+    // A create's old-runner answer is unchanged.
+    h.fake.lock().unwrap().own = Own::Older;
+    let c = create(&h, ME, json!({"own": own(None)})).await;
+    assert_eq!((c.status, c.code().as_str()), (502, "broker_upstream"), "{}", text(&c));
+    assert_eq!(c.json()["error"]["message"], OLD_RUNNER.replace("{what}", "a create"));
+    assert_eq!((c.json()["error"]["upstream_status"].as_u64(), c.json()["error"]["upstream_code"].as_str()), (Some(400), Some("bad_request")));
+}
+
+#[tokio::test]
+async fn renew_on_an_old_runner_reports_404_not_found() {
+    let h = start_with(may).await;
+    let name = h.create(ME, json!({"own": own(None)})).await;
+    h.fake.lock().unwrap().fail_next = Some((404, json!({"error": {"code": "not_found", "message": "no such call"}})));
+    let r = h.call(ME, "PUT", &sb(&name, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
+    assert_eq!((r.json()["error"]["upstream_status"].as_u64(), r.json()["error"]["upstream_code"].as_str()), (Some(404), Some("not_found")));
     assert_eq!(h.status_of(&name), "running", "the guest is not stopped for it");
+    // A create's, resume's and grants call's old-runner answers stay 400 `bad_request`.
+    h.fake.lock().unwrap().own = Own::Older;
+    let c = create(&h, ME, json!({"own": own(None)})).await;
+    assert_eq!((c.status, c.code().as_str()), (502, "broker_upstream"), "{}", text(&c));
+    assert_eq!(c.json()["error"]["message"], OLD_RUNNER.replace("{what}", "a create"));
+    assert_eq!((c.json()["error"]["upstream_status"].as_u64(), c.json()["error"]["upstream_code"].as_str()), (Some(400), Some("bad_request")));
+    let g = h.call(ME, "PUT", &sb(&name, "/grants"), Some(json!({"grants": ["search.items"]}))).await;
+    assert_eq!((g.status, g.code().as_str()), (502, "broker_upstream"), "{}", text(&g));
+    assert_eq!(g.json()["error"]["message"], OLD_RUNNER.replace("{what}", "a grants change"));
+    assert_eq!((g.json()["error"]["upstream_status"].as_u64(), g.json()["error"]["upstream_code"].as_str()), (Some(400), Some("bad_request")));
+}
+
+#[tokio::test]
+async fn renew_on_a_missing_guest_marks_gone_and_notifies_while_conflict_leaves_row() {
+    let h = start_with(may).await;
+    let missing = h.create(ME, json!({"own": own(None), "persistent": true})).await;
+    let ended = h.create(ME, json!({"own": own(None), "persistent": true})).await;
+    let missing_vm = h.vm_id(&missing);
+    let ended_vm = h.vm_id(&ended);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.remove(&missing_vm);
+        f.vms.get_mut(&ended_vm).unwrap().state = "stopped".into();
+    }
+    // Missing guest (`not_found` other than the router's): marks the row `gone` with the
+    // sweep's notice and answers 404 `broker_not_found`, as other calls on a missing guest do.
+    let r = h.call(ME, "PUT", &sb(&missing, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
+    assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"), "{}", text(&r));
+    assert!(!text(&r).contains("OWN-RENEW-KEY-a1"), "{}", text(&r));
+    assert_eq!(h.status_of(&missing), "gone");
+    let ns = h.notices(ME).await;
+    assert_eq!(ns.len(), 1, "{ns:?}");
+    assert_eq!(
+        (ns[0]["type"].as_str(), ns[0]["reason"].as_str(), ns[0]["sandbox"].as_str(), ns[0]["persistent"].as_bool()),
+        (Some("stopped"), Some("sweep"), Some(missing.as_str()), Some(true))
+    );
+    let m = h.metrics().await;
+    assert!(m.contains("hostside_guest_ends_total{reason=\"gone\"} 1"), "{m}");
+    // A second renewal on the now-`gone` row does not ask the runner and answers `broker_not_running`.
+    let reqs_before = h.reqs_to("PUT", "/own/keys").len();
+    let again = h.call(ME, "PUT", &sb(&missing, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
+    assert_eq!((again.status, again.code().as_str()), (409, "broker_not_running"), "{}", text(&again));
+    assert_eq!(h.reqs_to("PUT", "/own/keys").len(), reqs_before);
+    // `conflict` (guest stopped or ending): stays 409 `broker_not_running` and leaves the row as it is.
+    let r = h.call(ME, "PUT", &sb(&ended, "/own/keys"), Some(renewal(json!({"search": "OWN-RENEW-KEY-a1"})))).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", text(&r));
+    assert!(text(&r).contains("resume") && text(&r).contains("own"), "{}", text(&r));
+    assert_eq!(h.status_of(&ended), "running", "conflict leaves the row as it is");
+    assert_eq!(h.notices(ME).await.len(), 1, "conflict emits no sweep notice");
 }
 
 fn holds(hay: &[u8], needle: &str) -> bool {

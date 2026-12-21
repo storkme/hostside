@@ -38,4 +38,7 @@ openfontlicense.org    # site/fonts/OFL.txt: the font licence names its own home
 api.openai.com        # docs/cap.md: the chat example's upstream (a public provider)
 profile.dev            # .hostside/env/setup.sh: the `[profile.dev]` table of the Cargo config it writes (a key path, not a host)
 raw.githubusercontent.com # site/llms.txt and its generator and tests: each docs page's Markdown source in this repository
+openrouter.ai          # site/index.html: the recorded session's model capability, its public API (the demo's approval table)
+mcp.atlassian.com      # site/index.html: the recorded session's tracker capability, Atlassian's public MCP service (the demo's approval table)
+platform.claude.com    # site/index.html: the comparison section cites Claude Managed Agents' public docs (managed-agents/overview)
 llmstxt.org            # scripts/site/build.py: the llms.txt convention the site's index follows

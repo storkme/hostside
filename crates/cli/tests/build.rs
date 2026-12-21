@@ -1800,7 +1800,7 @@ async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     };
-    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None, supply: None };
+    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None, supply: None, on_created: None };
     let mut p = Lines(vec![]);
     let t0 = std::time::Instant::now();
     let r = build::build(|| Ok(hostside_client::api::Client::new("/nonexistent/api.sock")), &req, &mut p, std::future::pending(), past(8)).await;
@@ -1918,7 +1918,7 @@ async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
     }
     let (relay_sock, seen) = relay_rec(&h, vec![]);
     let top = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
-    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None, supply: None };
+    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None, supply: None, on_created: None };
     let mut p = Lines(vec![]);
     let stop = std::future::poll_fn(|_| if NOTE.load(Ordering::SeqCst) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending });
     let r = build::build(|| Ok(hostside_client::api::Client::new(&relay_sock)), &req, &mut p, stop, std::future::pending::<()>()).await;
@@ -3503,4 +3503,231 @@ async fn an_interrupt_on_a_terminal_leaves_no_status_after_its_first_line() {
     assert!(!after.contains("building rust-web"), "no status after the interrupt's first line: {text:?}");
     // No line of the script's output passed through as a line of its own (the status had it).
     assert!(!text.lines().any(|l| l.parse::<u32>().is_ok()), "a script line on the terminal: {text:?}");
+}
+
+// ------------------------------------------------------------------ HS-199: deferred approval, status line, disallowed clients
+
+/// HS-199: a build whose create is refused remembers nothing and asks again; a build whose create
+/// is accepted remembers it even when `setup.sh` then fails; in `up`, when only the sandbox uses
+/// own capabilities, remembering waits for the sandbox create (not the build create, and also when
+/// the environment is already built); a symlink trust file still refuses before any POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_and_up_remember_approval_only_once_accepted_by_host() {
+    use common::fake_runner::Own;
+    let h = with_environments_and(3, |c| {
+        trusted(c)
+            .replacen("max_persistent = 2\n", "max_persistent = 6\n", 1)
+            .replace("[budgets.assistant]\nmax_running = 3", "[budgets.assistant]\nmax_running = 6")
+    })
+    .await;
+    // 1. `environment build`: refused create leaves file without digest and asks again;
+    //    accepted create followed by failed setup keeps it; symlink refuses before any POST.
+    let toml_build = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n";
+    let Some(top) = checkout("hs199-build", Some(toml_build)) else { return };
+    let env_dir = top.join(".hostside/env");
+    let xdg = own_xdg(&h, "hs199-build", OWN_KEYED);
+    let trust_path = xdg.join("state/hostside/trusted-capabilities");
+
+    // Host refuses the own part on any create carrying `own`.
+    let (sock, seen) = relay_rec(&h, vec![]);
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability fetch.a".into(), word: "address".into() };
+    let d = digest_of(&hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir)], Some(&xdg)).await);
+    let refused = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--trust", &d], Some(&xdg)).await;
+    assert_eq!(refused.code, 1, "{refused:?}");
+    assert!(refused.stderr.contains("broker_own_refused"), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&trust_path).unwrap_or_default(), "", "refused build create must not remember");
+    let before = create_bodies(&seen).len();
+    let asks = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir)], Some(&xdg)).await;
+    assert_eq!(asks.code, 1, "{asks:?}");
+    assert!(asks.stderr.contains(&format!("approve this list with --trust {d}")), "{asks:?}");
+    assert_eq!(create_bodies(&seen).len(), before, "re-prompt sent no POST");
+
+    // Host accepts the build's create, then setup.sh fails: approval IS remembered.
+    h.fake.lock().unwrap().own = Own::Take;
+    program(&h, "/work/.recipe/setup.sh", Program::Instant { stdout: vec![], stderr: vec![b"setup failed\n".to_vec()], exit: 1 });
+    let failed_setup = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--trust", &d], Some(&xdg)).await;
+    assert_eq!(failed_setup.code, 3, "{failed_setup:?}");
+    let remembered = std::fs::read_to_string(&trust_path).unwrap_or_default();
+    assert_eq!(remembered.lines().filter(|l| l.starts_with(&d)).count(), 1, "failed setup after accepted create must keep approval: {remembered}");
+
+    // Fix setup.sh: next build does NOT ask again, and does not write a duplicate line.
+    program(&h, "/work/.recipe/setup.sh", Program::detached());
+    let ok = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir)], Some(&xdg)).await;
+    assert_eq!(ok.code, 0, "{ok:?}");
+    assert!(!ok.stderr.contains("digest:"), "{ok:?}");
+    assert_eq!(std::fs::read_to_string(&trust_path).unwrap().lines().count(), 1);
+
+    // Symlink trust file with --trust still refuses before any POST.
+    let target = xdg.join("link-target");
+    std::fs::write(&target, "").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&trust_path).unwrap();
+    std::os::unix::fs::symlink(&target, &trust_path).unwrap();
+    let before = create_bodies(&seen).len();
+    let linked = hs_in_with(&sock, &top, &["environment", "build", "dev", path(&env_dir), "--trust", &d], Some(&xdg)).await;
+    assert_eq!(linked.code, 1, "{linked:?}");
+    assert!(linked.stderr.contains("cannot open"), "{linked:?}");
+    assert_eq!(create_bodies(&seen).len(), before, "symlink trust file must refuse before POST");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+
+    // 2. `up` where only `[sandbox]` uses own capabilities (build carries none):
+    //    build create succeeds, sandbox create is refused -> nothing remembered;
+    //    next `up` (env is now unchanged!) asks again; when accepted, writes once.
+    let toml_up = "name = \"dev-up\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n";
+    let Some(top_up) = checkout("hs199-up", Some(toml_up)) else { return };
+    let xdg_up = own_xdg(&h, "hs199-up", OWN_KEYED);
+    let trust_up = xdg_up.join("state/hostside/trusted-capabilities");
+    let (sock_up, seen_up) = relay_rec(&h, vec![]);
+    // Refuse creates carrying `own`: build create carries none (succeeds), sandbox create carries `own` (refused).
+    h.fake.lock().unwrap().own = Own::Refused { r#where: "capability push.a".into(), word: "address".into() };
+    let d_up = digest_of(&hs_in_with(&sock_up, &top_up, &["up"], Some(&xdg_up)).await);
+    let refused_up = hs_in_with(&sock_up, &top_up, &["up", "--trust", &d_up], Some(&xdg_up)).await;
+    assert_eq!(refused_up.code, 1, "{refused_up:?}");
+    assert!(refused_up.stderr.contains("broker_own_refused"), "{refused_up:?}");
+    assert_eq!(create_bodies(&seen_up).len(), 2, "build create + refused sandbox create");
+    assert!(create_bodies(&seen_up)[0].get("own").is_none(), "build create carried no own");
+    assert!(create_bodies(&seen_up)[1].get("own").is_some(), "sandbox create carried own");
+    assert_eq!(std::fs::read_to_string(&trust_up).unwrap_or_default(), "", "sandbox create was refused: nothing remembered");
+
+    // Environment is already built now (unchanged): next `up` without --trust still asks!
+    let asks_up = hs_in_with(&sock_up, &top_up, &["up"], Some(&xdg_up)).await;
+    assert_eq!(asks_up.code, 1, "{asks_up:?}");
+    assert!(asks_up.stderr.contains(&format!("approve this list with --trust {d_up}")), "{asks_up:?}");
+    assert_eq!(create_bodies(&seen_up).len(), 2, "nothing posted while unapproved");
+
+    // Accepted sandbox create (build skipped as unchanged) remembers it once.
+    h.fake.lock().unwrap().own = Own::Take;
+    let accepted_up = hs_in_with(&sock_up, &top_up, &["up", "--trust", &d_up], Some(&xdg_up)).await;
+    // (Fake guest has no git: push fails exit 3 after sandbox is made.)
+    assert_eq!(accepted_up.code, 3, "{accepted_up:?}");
+    assert!(accepted_up.stderr.contains("hostside: environment dev-up  build ") && accepted_up.stderr.contains("  unchanged\n"), "{accepted_up:?}");
+    assert_eq!(create_bodies(&seen_up).len(), 3);
+    assert_eq!(std::fs::read_to_string(&trust_up).unwrap().lines().filter(|l| l.starts_with(&d_up)).count(), 1);
+    // Next `up` without --trust does not ask again.
+    let plain_up = hs_in_with(&sock_up, &top_up, &["up"], Some(&xdg_up)).await;
+    assert_eq!(plain_up.code, 3, "{plain_up:?}");
+    assert!(!plain_up.stderr.contains("digest:"), "{plain_up:?}");
+    assert_eq!(std::fs::read_to_string(&trust_up).unwrap().lines().count(), 1);
+}
+
+/// HS-199: `up` on an environment that is already built, whose build's list alone draws on the
+/// caller's file, sends nothing of the caller's: it does not ask, as the answer could never be
+/// remembered (no call carries the list) and every start would ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_does_not_ask_about_a_builds_list_it_does_not_send() {
+    let h = with_environments_and(3, trusted).await;
+    let toml = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n";
+    let Some(top) = checkout("hs199-unsent", Some(toml)) else { return };
+    let xdg = own_xdg(&h, "hs199-unsent", OWN_KEYED);
+    let trust = xdg.join("state/hostside/trusted-capabilities");
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let d = digest_of(&hs_in_with(&sock, &top, &["up"], Some(&xdg)).await);
+    // (Fake guest has no git: push fails exit 3 after the sandbox is made.)
+    let built = hs_in_with(&sock, &top, &["up", "--trust", &d], Some(&xdg)).await;
+    assert_eq!(built.code, 3, "{built:?}");
+    assert_eq!(create_bodies(&seen).len(), 2, "the build's create and the sandbox's");
+    assert!(std::fs::read_to_string(&trust).unwrap().starts_with(&d), "the build's create carried the list");
+    // The approval unknown again (another state directory, an edited capability).
+    std::fs::write(&trust, "").unwrap();
+    let again = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    assert_eq!(again.code, 3, "{again:?}");
+    assert!(again.stderr.contains("  unchanged\n") && again.stderr.contains("fetch.a") && !again.stderr.contains("digest:"), "listed, not asked: {again:?}");
+    let bodies = create_bodies(&seen);
+    assert_eq!(bodies.len(), 3, "the sandbox's create alone");
+    assert!(bodies[2].get("own").is_none(), "nothing of the caller's was sent");
+    assert_eq!(std::fs::read_to_string(&trust).unwrap(), "", "nothing sent, nothing remembered");
+}
+
+/// HS-199: `up` and `environment build` by a client that may not send its own capabilities are
+/// refused before any build or create (no POST reaches the host), `hostside status` says so from
+/// the same rule, and nothing on stderr claims capabilities are being sent on a run that sends
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_and_build_by_disallowed_client_refuse_before_any_post_and_never_claim_sending() {
+    let add_menu_grant = |c: String| {
+        format!("{c}\n[clients.assistant.grants.\"menu.cap\"]\n")
+    };
+    // Both a name only in the caller's file and one that shadows a menu grant (so preflight lets
+    // it through and `supply::lookup` refuses it before any POST).
+    let mine = format!(
+        "{OWN_KEYED}[capabilities.'menu.cap']\nupstream='a'\nmethods=['GET']\npath_template='/'\n"
+    );
+    type Cfg = fn(String) -> String;
+    let cases: [(&str, Cfg, &str); 3] = [
+        ("untrusted", |c| c, "own capabilities  no (not trusted)"),
+        ("profiles", trusted_written, "own capabilities  no (profiles written)"),
+        (
+            "widen",
+            |c| trusted(c).replacen("trusted = true\n", "trusted = true\nwiden = \"tighten-only\"\n", 1),
+            "own capabilities  no (widen written)",
+        ),
+    ];
+
+    for (tag, cfg, expected_status_line) in cases {
+        let h = with_environments_and(2, move |c| cfg(add_menu_grant(c))).await;
+        let (sock, seen) = relay_rec(&h, vec![]);
+        let xdg = own_xdg(&h, &format!("disallowed-{tag}"), &mine);
+
+        // `hostside status` reports that this client may not send own capabilities.
+        let st = hs(&sock, &["status"]).await;
+        assert_eq!(st.code, 0, "{tag}: {st:?}");
+        assert!(
+            st.stdout.lines().any(|l| l == expected_status_line),
+            "{tag}: expected {expected_status_line:?} in:\n{}",
+            st.stdout
+        );
+
+        let recipes = [
+            ("build-only-own", "name = \"d1\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"fetch.a\"]\n"),
+            ("build-shadows-menu", "name = \"d2\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\ngrants = [\"menu.cap\"]\n"),
+            ("sandbox-wants-own", "name = \"d3\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nprofile = \"deps-npm\"\nwants = [\"push.a\"]\n"),
+            ("sandbox-shadows-menu", "name = \"d4\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n[sandbox]\nprofile = \"deps-npm\"\ngrants = [\"menu.cap\"]\n"),
+        ];
+        for (rtag, toml) in recipes {
+            let Some(top) = checkout(&format!("hs199-{tag}-{rtag}"), Some(toml)) else { return };
+            let env_dir = top.join(".hostside/env");
+            let n0 = seen.lock().unwrap().len();
+            let up = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+            assert_eq!(up.code, 1, "{tag}/{rtag} up: {up:?}");
+            assert!(!up.stderr.to_ascii_lowercase().contains("sending"), "{tag}/{rtag} up claimed sending: {up:?}");
+            assert!(!up.stderr.contains("FROM YOUR FILE"), "{tag}/{rtag} up printed FROM YOUR FILE: {up:?}");
+            assert!(
+                seen.lock().unwrap()[n0..].iter().all(|(m, _, _)| m != "POST"),
+                "{tag}/{rtag} up sent a POST: {:?}",
+                &seen.lock().unwrap()[n0..]
+            );
+            assert!(!helper_ran(&xdg), "{tag}/{rtag} up ran helper");
+
+            if rtag.starts_with("build-") {
+                let n0 = seen.lock().unwrap().len();
+                let b = hs_in_with(&sock, &top, &["environment", "build", rtag, path(&env_dir)], Some(&xdg)).await;
+                assert_eq!(b.code, 1, "{tag}/{rtag} build: {b:?}");
+                assert!(!b.stderr.to_ascii_lowercase().contains("sending"), "{tag}/{rtag} build claimed sending: {b:?}");
+                assert!(!b.stderr.contains("FROM YOUR FILE"), "{tag}/{rtag} build printed FROM YOUR FILE: {b:?}");
+                assert!(
+                    seen.lock().unwrap()[n0..].iter().all(|(m, _, _)| m != "POST"),
+                    "{tag}/{rtag} build sent a POST: {:?}",
+                    &seen.lock().unwrap()[n0..]
+                );
+                assert!(!helper_ran(&xdg), "{tag}/{rtag} build ran helper");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(xdg.join("state/hostside/trusted-capabilities")).unwrap_or_default(), "");
+
+        // A run that sends no own capabilities succeeds and never claims capabilities are being sent.
+        let Some(plain_top) = checkout(&format!("hs199-{tag}-plain"), Some("name = \"plain\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n")) else { return };
+        let plain_dir = plain_top.join(".hostside/env");
+        let built = hs_in_with(&sock, &plain_top, &["environment", "build", "plain", path(&plain_dir)], Some(&xdg)).await;
+        assert_eq!(built.code, 0, "{tag} plain build: {built:?}");
+        assert!(!built.stderr.to_ascii_lowercase().contains("sending") && !built.stderr.contains("FROM YOUR FILE"), "{tag} plain build: {built:?}");
+        let unchanged = hs_in_with(&sock, &plain_top, &["environment", "build", "plain", path(&plain_dir), "--if-changed"], Some(&xdg)).await;
+        assert_eq!(unchanged.code, 0, "{tag} unchanged: {unchanged:?}");
+        assert!(!unchanged.stderr.to_ascii_lowercase().contains("sending") && !unchanged.stderr.contains("FROM YOUR FILE"), "{tag} unchanged: {unchanged:?}");
+    }
+
+    // A trusted client with neither `profiles` nor `widen` MAY send own capabilities: no line in `status`.
+    let h = with_environments_and(2, trusted).await;
+    let st = hs(&h.sock("assistant"), &["status"]).await;
+    assert_eq!(st.code, 0, "{st:?}");
+    assert!(!st.stdout.contains("own capabilities"), "client that may own should have no own capabilities line:\n{}", st.stdout);
 }

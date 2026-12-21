@@ -702,6 +702,22 @@ pub fn status(v: &Value) -> String {
         Some(false) => add("own hosts", "no (profiles written)".into()),
         None => {}
     }
+    // Whether the client may send capabilities of its own (HS-199), from the same condition
+    // `supply.rs` uses so the two cannot disagree: one short line when it may not, none when it
+    // may.
+    if !hostside_client::preflight::may_own(v) {
+        let why = if !trusted {
+            "no (not trusted)"
+        } else {
+            match (v.get("own_hosts").and_then(Value::as_bool) == Some(false), v.get("profile_rule").is_some()) {
+                (true, true) => "no (profiles and widen written)",
+                (true, false) => "no (profiles written)",
+                (false, true) => "no (widen written)",
+                (false, false) => "no",
+            }
+        };
+        add("own capabilities", why.into());
+    }
     add("grants", dash(names(v.get("grants"))));
     if let Some(sets) = v.get("grant_sets").and_then(Value::as_object) {
         for (name, g) in sets {
@@ -1316,5 +1332,28 @@ mod tests {
         assert!(t.lines().any(|l| l.starts_with("default allow") && l.ends_with("  a.example.com")) && !t.contains("default profile"), "{t}");
         let e = json!({"name": "e", "build": 1, "sandbox": {"allow": [], "grants": []}});
         assert!(!environment(&e).contains("default allow"));
+    }
+
+    /// HS-199: `hostside status` says when the client may not send capabilities of its own, from
+    /// the same shared condition `supply.rs` uses (`preflight::may_own`), and prints no line when
+    /// it may.
+    #[test]
+    fn status_own_capabilities_line_matches_may_own() {
+        let own_line = |v: &Value| -> Option<String> {
+            status(v).lines().find(|l| l.starts_with("own capabilities")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        for (v, expected) in [
+            (json!({"client": "c", "trusted": true, "own_hosts": true, "usage": {}, "caps": {}}), None),
+            (json!({"client": "c", "usage": {}, "caps": {}}), Some("own capabilities no (not trusted)")),
+            (json!({"client": "c", "trusted": false, "usage": {}, "caps": {}}), Some("own capabilities no (not trusted)")),
+            (json!({"client": "c", "trusted": true, "own_hosts": false, "usage": {}, "caps": {}}), Some("own capabilities no (profiles written)")),
+            (json!({"client": "c", "trusted": true, "own_hosts": true, "profile_rule": "tighten-only", "usage": {}, "caps": {}}), Some("own capabilities no (widen written)")),
+            (json!({"client": "c", "trusted": true, "own_hosts": false, "profile_rule": "own-profiles", "usage": {}, "caps": {}}), Some("own capabilities no (profiles and widen written)")),
+            (json!({"client": "c", "trusted": true, "usage": {}, "caps": {}}), Some("own capabilities no")),
+        ] {
+            let got = own_line(&v);
+            assert_eq!(got.as_deref(), expected, "{v}");
+            assert_eq!(got.is_none(), hostside_client::preflight::may_own(&v), "{v}");
+        }
     }
 }

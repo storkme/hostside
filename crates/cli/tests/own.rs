@@ -1279,3 +1279,170 @@ fn broker_error_message_and_where_are_safe_on_stderr() {
     assert!(!text.contains("\nafter"), "{text:?}");
     assert!(text.contains("\\x1B") && text.contains("\\x9B") && text.contains("\\u{202e}") && text.contains("\\x0A"), "{text:?}");
 }
+
+/// HS-199: an approval is remembered only once the host accepts the call carrying it (not when
+/// refused or unanswered), writes once on acceptance, warns without failing if remembering fails
+/// afterward, and a symlink trust file still refuses before any call (even with `--trust`).
+#[test]
+fn approval_is_remembered_only_after_host_accepts_create_or_resume() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // 0: 422 refusal, 1: drop (no answer), 2+: 200 accepted.
+    let create_step = Arc::new(AtomicUsize::new(0));
+    let resume_step = Arc::new(AtomicUsize::new(0));
+    let cs = Arc::clone(&create_step);
+    let rs = Arc::clone(&resume_step);
+    let rig = Rig::with_broker("hs199-defer", move |method, path| match (method, path) {
+        ("GET", "/v1/status") => Some((200, STATUS.into())),
+        ("GET", "/v1/environments/e") => Some((
+            200,
+            r#"{"name":"e","sandbox":{"grants":["repo.push","gh.read"],"wants":["tracker.write"]}}"#.into(),
+        )),
+        ("GET", "/v1/sandboxes/box") => Some((
+            200,
+            r#"{"name":"box","status":"stopped","persistent":true,"grants":["git.fetch","repo.push"],"own":["repo.push","tracker.write"]}"#.into(),
+        )),
+        ("POST", "/v1/sandboxes") => match cs.fetch_add(1, Ordering::SeqCst) {
+            0 => Some((422, r#"{"error":{"code":"broker_own_refused","message":"refused","where":"capability repo.push","word":"address"}}"#.into())),
+            1 => None,
+            _ => Some((200, r#"{"name":"sw-a-1","status":"running","persistent":false,"grants":["gh.read","repo.push","tracker.write"]}"#.into())),
+        },
+        ("POST", "/v1/sandboxes/box/resume") => match rs.fetch_add(1, Ordering::SeqCst) {
+            0 => Some((422, r#"{"error":{"code":"broker_own_refused","message":"refused","where":"capability repo.push","word":"address"}}"#.into())),
+            1 => None,
+            _ => Some((200, r#"{"name":"box","status":"running","grants":["git.fetch","repo.push"]}"#.into())),
+        },
+        _ => Some((200, "{}".into())),
+    });
+    rig.write_mine(MINE);
+
+    // 1. Create: refused -> not remembered -> next run asks again.
+    let d_create = digest_in(&rig.run(&["new", "--environment", "e"]));
+    let refused = rig.run(&["new", "--environment", "e", "--trust", &d_create]);
+    assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
+    assert!(err(&refused).contains("broker_own_refused"), "{}", err(&refused));
+    assert!(!rig.trusted().contains(&d_create), "refused create must not remember: {}", rig.trusted());
+    let n = rig.count();
+    let asks_again = rig.run(&["new", "--environment", "e"]);
+    assert_eq!(asks_again.status.code(), Some(1), "{}", err(&asks_again));
+    assert!(err(&asks_again).contains(&format!("approve this list with --trust {d_create}")), "{}", err(&asks_again));
+    assert!(posts(&rig, n).is_empty(), "re-prompt sent nothing");
+
+    // Create: no answer -> not remembered -> next run asks again.
+    let dropped = rig.run(&["new", "--environment", "e", "--trust", &d_create]);
+    assert_eq!(dropped.status.code(), Some(1), "{}", err(&dropped));
+    assert!(!rig.trusted().contains(&d_create), "unanswered create must not remember: {}", rig.trusted());
+    let asks_again = rig.run(&["new", "--environment", "e"]);
+    assert_eq!(asks_again.status.code(), Some(1), "{}", err(&asks_again));
+
+    // Create: accepted -> written once -> next run does not ask and does not duplicate.
+    let accepted = rig.run(&["new", "--environment", "e", "--trust", &d_create]);
+    assert!(accepted.status.success(), "{}", err(&accepted));
+    assert_eq!(rig.trusted().lines().filter(|l| l.starts_with(&d_create)).count(), 1, "{}", rig.trusted());
+    let again = rig.run(&["new", "--environment", "e"]);
+    assert!(again.status.success() && !err(&again).contains("digest:"), "{}", err(&again));
+    assert_eq!(rig.trusted().lines().filter(|l| l.starts_with(&d_create)).count(), 1, "{}", rig.trusted());
+
+    // 2. Resume: refused -> not remembered -> next run asks again.
+    let d_resume = digest_in(&rig.run(&["resume", "box"]));
+    let refused = rig.run(&["resume", "box", "--trust", &d_resume]);
+    assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
+    assert!(err(&refused).contains("broker_own_refused"), "{}", err(&refused));
+    assert!(!rig.trusted().contains(&d_resume), "refused resume must not remember: {}", rig.trusted());
+    let n = rig.count();
+    let asks_again = rig.run(&["resume", "box"]);
+    assert_eq!(asks_again.status.code(), Some(1), "{}", err(&asks_again));
+    assert!(err(&asks_again).contains(&format!("approve this list with --trust {d_resume}")), "{}", err(&asks_again));
+    assert!(posts(&rig, n).is_empty());
+
+    // Resume: no answer -> not remembered -> next run asks again.
+    let dropped = rig.run(&["resume", "box", "--trust", &d_resume]);
+    assert_eq!(dropped.status.code(), Some(1), "{}", err(&dropped));
+    assert!(!rig.trusted().contains(&d_resume), "unanswered resume must not remember: {}", rig.trusted());
+    assert_eq!(rig.run(&["resume", "box"]).status.code(), Some(1));
+
+    // Resume: accepted -> written once -> next run does not ask and does not duplicate.
+    let accepted = rig.run(&["resume", "box", "--trust", &d_resume]);
+    assert!(accepted.status.success(), "{}", err(&accepted));
+    assert_eq!(rig.trusted().lines().filter(|l| l.starts_with(&d_resume)).count(), 1, "{}", rig.trusted());
+    let again = rig.run(&["resume", "box"]);
+    assert!(again.status.success() && !err(&again).contains("digest:"), "{}", err(&again));
+    assert_eq!(rig.trusted().lines().filter(|l| l.starts_with(&d_resume)).count(), 1, "{}", rig.trusted());
+
+    // 3. Symlink trust file still refuses BEFORE any POST call, even when --trust matches.
+    let trust = rig.dir.join("state/hostside/trusted-capabilities");
+    let target = rig.dir.join("symlink-target");
+    fs::write(&target, "").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&trust).unwrap();
+    std::os::unix::fs::symlink(&target, &trust).unwrap();
+    let _ = fs::remove_file(rig.dir.join("helper-ran"));
+    let n = rig.count();
+    for args in [
+        &["new", "--environment", "e", "--trust", &d_create][..],
+        &["resume", "box", "--trust", &d_resume][..],
+    ] {
+        let out = rig.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
+        assert!(err(&out).contains(&format!("cannot open {}", trust.display())), "{args:?}: {}", err(&out));
+    }
+    assert!(posts(&rig, n).is_empty(), "symlink trust file must refuse before any POST");
+    assert!(!rig.helper_ran(), "symlink trust file must refuse before any helper");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "", "symlink target untouched");
+}
+
+/// HS-199: if remembering fails after the host has already accepted the create or resume, the
+/// sandbox exists: do not report the start as failed, and print one warning line to stderr.
+#[test]
+fn remember_failure_after_acceptance_warns_without_failing_the_start() {
+    let dir = std::env::temp_dir().join(format!("hostside-own-warn-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let trust = dir.join("state/hostside/trusted-capabilities");
+    let target = dir.join("target-after");
+    let trust_for_broker = trust.clone();
+    let target_for_broker = target.clone();
+    let rig = Rig::with_broker("warn", move |method, path| match (method, path) {
+        ("GET", "/v1/status") => Some((200, STATUS.into())),
+        ("GET", "/v1/environments/e") => Some((200, r#"{"name":"e","sandbox":{"grants":["repo.push"]}}"#.into())),
+        ("GET", "/v1/sandboxes/box") => Some((200, r#"{"name":"box","status":"stopped","persistent":true,"grants":["repo.push"],"own":["repo.push"]}"#.into())),
+        ("POST", "/v1/sandboxes") => {
+            // Sabotage the trust file after pre-send check, right before accepting.
+            let _ = fs::remove_file(&trust_for_broker);
+            let _ = std::os::unix::fs::symlink(&target_for_broker, &trust_for_broker);
+            Some((200, r#"{"name":"sw-a-1","status":"running","persistent":false,"grants":["repo.push"]}"#.into()))
+        }
+        ("POST", "/v1/sandboxes/box/resume") => {
+            let _ = fs::remove_file(&trust_for_broker);
+            let _ = std::os::unix::fs::symlink(&target_for_broker, &trust_for_broker);
+            Some((200, r#"{"name":"box","status":"running","grants":["repo.push"]}"#.into()))
+        }
+        _ => Some((200, "{}".into())),
+    });
+    assert_eq!(rig.dir, dir);
+    fs::write(&target, "").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    rig.write_mine(MINE);
+
+    let d_create = digest_in(&rig.run(&["new", "--environment", "e"]));
+    let made = rig.run(&["new", "--environment", "e", "--trust", &d_create]);
+    assert!(made.status.success(), "{}", err(&made));
+    assert_eq!(String::from_utf8_lossy(&made.stdout), "sw-a-1\n");
+    let made_err = err(&made);
+    let warnings: Vec<&str> = made_err.lines().filter(|l| l.starts_with("hostside: warning: approval was not remembered:")).collect();
+    assert_eq!(warnings.len(), 1, "{made_err}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "");
+
+    // Reset trust file to a regular file for the resume check.
+    fs::remove_file(&trust).unwrap();
+    let d_resume = digest_in(&rig.run(&["resume", "box"]));
+    let resumed = rig.run(&["resume", "box", "--trust", &d_resume]);
+    assert!(resumed.status.success(), "{}", err(&resumed));
+    assert!(String::from_utf8_lossy(&resumed.stdout).starts_with("box running"), "{}", String::from_utf8_lossy(&resumed.stdout));
+    let resumed_err = err(&resumed);
+    let warnings: Vec<&str> = resumed_err.lines().filter(|l| l.starts_with("hostside: warning: approval was not remembered:")).collect();
+    assert_eq!(warnings.len(), 1, "{resumed_err}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "");
+}

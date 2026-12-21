@@ -247,6 +247,15 @@ fn lookup_in(asks: Vec<Ask>, menu: &[String], mine: Option<(Own, PathBuf)>) -> R
     Ok(Plan { asks: out, mine, whose: Whose::Nobody, host: None })
 }
 
+/// What [`Plan::approve`] settled: the list's digest when a project's list drew on the caller's
+/// own file, and a pending write to the trusted-capabilities file when the approval was given
+/// now and has not yet been remembered.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Approved {
+    pub digest: Option<String>,
+    pub pending: Option<own::PendingApproval>,
+}
+
 impl Plan {
     pub fn file(&self) -> String {
         self.mine.as_ref().map(|(_, p)| escaped_path(p)).unwrap_or_else(|| own::caller_path().map(|p| escaped_path(&p)).unwrap_or_default())
@@ -255,6 +264,11 @@ impl Plan {
     /// Whether a project's list draws on the caller's own file: then it is approved (`R-100`).
     pub fn asks_approval(&self) -> bool {
         self.asks.iter().any(|(a, s)| a.role.project() && *s == Supplier::Mine)
+    }
+
+    /// [`Plan::asks_approval`], for the lists of one target alone.
+    pub fn asks_approval_for(&self, target: Target) -> bool {
+        self.asks.iter().any(|(a, s)| a.target == target && a.role.project() && *s == Supplier::Mine)
     }
 
     /// A name two asks would have from two suppliers: in one sandbox a name is one capability
@@ -394,10 +408,11 @@ impl Plan {
     /// Prints the list (`R-95`: it says who supplies each name) and asks for its approval where
     /// a project's list draws on the caller's own file (`R-100`): once, by its digest over
     /// `targets` as [`Plan::whose`]'s list on [`Plan::host`]. One yes approves one project (item
-    /// 11): only this digest is remembered. A digest in `approved` was printed (and approved,
+    /// 11): only this digest is remembered, and only once the host accepts a call carrying it
+    /// (HS-199), via [`Approved::pending`]. A digest in `approved` was printed (and approved,
     /// where one is asked) earlier in this command: it is neither printed nor asked again.
     /// `--trust` where nothing is asked is refused ([`NOTHING_TO_TRUST`]).
-    pub fn approve(&self, heading: &str, targets: &[Target], trust: Option<&str>, approved: &[String]) -> Result<Option<String>, String> {
+    pub fn approve(&self, heading: &str, targets: &[Target], trust: Option<&str>, approved: &[String]) -> Result<Approved, String> {
         let asks = self.asks_approval();
         if !asks && trust.is_some() {
             return Err(NOTHING_TO_TRUST.into());
@@ -413,13 +428,13 @@ impl Plan {
         }
         let digest = self.digest(targets)?;
         if approved.contains(&digest) {
-            return Ok(asks.then_some(digest));
+            return Ok(Approved { digest: asks.then_some(digest), pending: None });
         }
         if !asks {
             if !self.asks.is_empty() {
                 eprint!("{}", self.print(heading)?);
             }
-            return Ok(None);
+            return Ok(Approved { digest: None, pending: None });
         }
         eprint!("{}", self.print(heading)?);
         let label = self.whose.words();
@@ -427,11 +442,11 @@ impl Plan {
         // Remembered: asked no more, and its digest not printed again (a `--trust` must still
         // be this list's).
         if trust.is_none() && approval.remembered()? {
-            return Ok(Some(digest));
+            return Ok(Approved { digest: Some(digest), pending: None });
         }
         eprintln!("digest: {digest}  (every field: hostside capabilities)");
-        approval.ask(trust)?;
-        Ok(Some(digest))
+        let pending = approval.ask(trust)?;
+        Ok(Approved { digest: Some(digest), pending })
     }
 
     /// The names of `targets` the caller's own file supplies, sorted, once each.
@@ -663,11 +678,11 @@ mod tests {
         let p = lookup_in(vec![sandbox(Role::Needed, "gh.read")], &["gh.read".to_string()], mine(FILE)).unwrap();
         assert!(!p.asks_approval());
         assert_eq!(p.approve("h", &[Target::Sandbox], Some("sha256:x"), &[]).unwrap_err(), NOTHING_TO_TRUST);
-        assert_eq!(p.approve("h", &[Target::Sandbox], None, &[]).unwrap(), None);
+        assert_eq!(p.approve("h", &[Target::Sandbox], None, &[]).unwrap(), Approved { digest: None, pending: None });
         // An approved digest is not asked again.
         let p = plan(vec![sandbox(Role::Needed, "repo.push")], &[]).unwrap();
         let digest = p.digest(&[Target::Sandbox]).unwrap();
-        assert_eq!(p.approve("h", &[Target::Sandbox], None, std::slice::from_ref(&digest)).unwrap(), Some(digest));
+        assert_eq!(p.approve("h", &[Target::Sandbox], None, std::slice::from_ref(&digest)).unwrap(), Approved { digest: Some(digest), pending: None });
     }
 
     #[test]

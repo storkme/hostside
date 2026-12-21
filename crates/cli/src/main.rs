@@ -882,7 +882,15 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
         }
     };
     let hook = |r: &hostside_client::recipe::Recipe, st: &Value, unchanged: bool| supply_build(r, st, supply, unchanged);
-    let req = build::Request { name, dir, if_changed, wait_ms, source, supply: Some(&hook) };
+    let on_created = || -> Result<(), String> {
+        if supply.build_carries_own.get() {
+            if let Some(p) = supply.pending.borrow_mut().take() {
+                p.remember().map_err(|e| format!("approval was not remembered: {e}"))?;
+            }
+        }
+        Ok(())
+    };
+    let req = build::Request { name, dir, if_changed, wait_ms, source, supply: Some(&hook), on_created: Some(&on_created) };
     let mut say = Say::new(name, json_out);
     let stop = async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
@@ -1083,7 +1091,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
         Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
-            new_sandbox(&c, n, json_out, true, None).await?;
+            new_sandbox(&c, n, json_out, true, None, None).await?;
             Ok(0)
         }
         Cmd::Protect { name } => {
@@ -1268,7 +1276,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         }
         Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, for_ms, own } => {
             let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
-            let (fields, read) = supply_resume(&c, &name, grants.as_ref(), &own).await?;
+            let (fields, read, pending) = supply_resume(&c, &name, grants.as_ref(), &own).await?;
             // `--grant-set` and `--no-grants` replace the stored names, and keep no limit: nothing
             // is carried (a body that still writes `grants` out, for a `--hold`, included).
             let until = match &grants {
@@ -1288,6 +1296,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             limit_grants(&mut body, &until, &stated, for_ms);
             let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(&name, "/resume"), Some(&body))).await;
             let (v, bytes) = answer?;
+            remember_approval(pending);
             if json_out {
                 raw(&bytes);
             } else {
@@ -1518,6 +1527,16 @@ fn set_names(st: &Value, set: &str) -> Result<Vec<String>, Error> {
     }
 }
 
+/// Remembers a pending approval once the host has accepted a call carrying its list (HS-199).
+/// Failure does not fail the start (the sandbox exists): one warning line on stderr.
+fn remember_approval(pending: Option<own::PendingApproval>) {
+    if let Some(p) = pending {
+        if let Err(e) = p.remember() {
+            say(&format!("hostside: warning: approval was not remembered: {e}"));
+        }
+    }
+}
+
 /// The names a build's sandbox is made with (proposal 0016, `R-105`), and with `sandbox` (for
 /// `up`) the recipe's `[sandbox]` lists approved with them, once.
 struct BuildSupply<'a> {
@@ -1532,6 +1551,11 @@ struct BuildSupply<'a> {
     sandbox: Option<String>,
     /// The digests approved here, for the sandbox's create after the build.
     approved: std::cell::RefCell<Vec<String>>,
+    /// The checkout's approval, waiting for the first create that carries its list to succeed.
+    pending: std::cell::RefCell<Option<own::PendingApproval>>,
+    /// Whether the build's create carries the caller's own capabilities (so the build's create
+    /// succeeding accepts and remembers `pending`).
+    build_carries_own: std::cell::Cell<bool>,
     /// Whether the hook was called: a build skipped as unchanged makes no sandbox.
     called: std::cell::Cell<bool>,
     /// `up`'s `--grant` and `--hold`, for the sandbox: printed and judged with its lists,
@@ -1544,7 +1568,20 @@ struct BuildSupply<'a> {
 
 impl<'a> BuildSupply<'a> {
     fn new(whose: supply::Whose, host: Option<std::path::PathBuf>, trust: Option<&'a str>, allow_open: bool, sandbox: Option<String>) -> Self {
-        BuildSupply { whose, host, trust, allow_open, sandbox, approved: Default::default(), called: Default::default(), grant: &[], hold: &[], usage: Default::default() }
+        BuildSupply {
+            whose,
+            host,
+            trust,
+            allow_open,
+            sandbox,
+            approved: Default::default(),
+            pending: Default::default(),
+            build_carries_own: Default::default(),
+            called: Default::default(),
+            grant: &[],
+            hold: &[],
+            usage: Default::default(),
+        }
     }
 }
 
@@ -1593,10 +1630,21 @@ fn supply_build(r: &hostside_client::recipe::Recipe, st: &Value, s: &BuildSupply
     plan.host = s.host.clone();
     let env = s.sandbox.as_ref().map(|e| Whose::Environment(e.clone()));
     let targets = if env.is_some() { vec![Target::Build, Target::Sandbox] } else { vec![Target::Build] };
-    // One yes approves one project (item 11): the checkout's list alone is remembered.
-    let d = plan.approve("the recipe's names, and who supplies each:", &targets, s.trust, &[]).map_err(|l| if l == supply::NOTHING_TO_TRUST { usage(l) } else { l })?;
+    // One yes approves one project (item 11): the checkout's list alone is remembered, once the
+    // first create carrying it succeeds (HS-199).
+    s.build_carries_own.set(false);
+    let heading = "the recipe's names, and who supplies each:";
+    let res = if unchanged && s.trust.is_none() && plan.asks_approval() && !plan.asks_approval_for(Target::Sandbox) {
+        // Only the build's list draws on the caller's file, and an environment that is already
+        // built sends no build: no call would carry the list, so there is nothing to ask, and
+        // an answer could never be remembered (`up` would ask at every start).
+        eprint!("{}", plan.print(heading)?);
+        supply::Approved { digest: None, pending: None }
+    } else {
+        plan.approve(heading, &targets, s.trust, &[]).map_err(|l| if l == supply::NOTHING_TO_TRUST { usage(l) } else { l })?
+    };
     let mut approved = s.approved.borrow_mut();
-    approved.extend(d);
+    approved.extend(res.digest);
     // The sandbox's list was printed here (and approved, where it asks): this run's create, as
     // the environment's list, does neither again. Held in memory for this run only; a later
     // start from the environment asks for its own approval.
@@ -1604,6 +1652,7 @@ fn supply_build(r: &hostside_client::recipe::Recipe, st: &Value, s: &BuildSupply
         approved.push(plan.digest_for(&[Target::Sandbox], e)?);
     }
     drop(approved);
+    *s.pending.borrow_mut() = res.pending;
     if unchanged {
         return Ok(Map::new());
     }
@@ -1612,6 +1661,7 @@ fn supply_build(r: &hostside_client::recipe::Recipe, st: &Value, s: &BuildSupply
         fields.insert("grants".into(), json!(plan.granted(&[Target::Build])));
     }
     if let Some(part) = plan.part(&[Target::Build], s.allow_open)? {
+        s.build_carries_own.set(true);
         fields.insert("own".into(), part);
     }
     Ok(fields)
@@ -1627,7 +1677,7 @@ fn supply_build(r: &hostside_client::recipe::Recipe, st: &Value, s: &BuildSupply
 /// `up`'s create, when what it would send is not what its yes approved.
 const UP_LIST_CHANGED: &str = "the sandbox's list changed during the build (your capabilities file or the environment's stored list); nothing was sent; run hostside up again";
 
-async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>) -> Result<Option<Map<String, Value>>, Error> {
+async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<(Option<Map<String, Value>>, Option<own::PendingApproval>), Error> {
     use supply::{Ask, Role, Supplier, Target};
     let esc = hostside_client::display::escape_display;
     let hold = &n.own.hold;
@@ -1669,7 +1719,7 @@ async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>) -> R
         if n.own.trust.is_some() {
             return Err(Error::Usage(supply::NOTHING_TO_TRUST.into()));
         }
-        return Ok(None);
+        return Ok((None, None));
     }
     let whose = env.as_deref().map(|e| format!("the environment {}", esc(e))).unwrap_or_else(|| "this start".into());
     let listed: Vec<String> = needed.iter().chain(&wanted).cloned().collect();
@@ -1709,17 +1759,22 @@ async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>) -> R
         None => Vec::new(),
     };
     let trust = if up_approved.is_some() { None } else { n.own.trust.as_deref() };
-    plan.approve(&heading, &[Target::Sandbox], trust, &up_ok).map_err(supply::approval_error)?;
+    let res = plan.approve(&heading, &[Target::Sandbox], trust, &up_ok).map_err(supply::approval_error)?;
+    let pending = if up_approved.is_some() {
+        plan.asks_approval().then_some(up_pending).flatten()
+    } else {
+        res.pending
+    };
     let part = plan.part(&[Target::Sandbox], n.own.allow_open_key_file).map_err(Error::other)?;
     if !has_list && part.is_none() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut fields = Map::new();
     fields.insert("grants".into(), json!(plan.granted(&[Target::Sandbox])));
     if let Some(p) = part {
         fields.insert("own".into(), p);
     }
-    Ok(Some(fields))
+    Ok((Some(fields), pending))
 }
 
 /// A resume's names (proposal 0016, `R-108`): a stopped sandbox's stored names, each with the
@@ -1728,7 +1783,7 @@ async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>) -> R
 /// `--no-grants` replace them. Approved as a list where a stored name comes from the caller's
 /// own file. `None` where nothing of the caller's is sent and no name added: the body is as it
 /// was. A running sandbox boots nothing and takes no own part.
-async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &args::OwnArgs) -> Result<(Option<Map<String, Value>>, Value), Error> {
+async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &args::OwnArgs) -> Result<(Option<Map<String, Value>>, Value, Option<own::PendingApproval>), Error> {
     use supply::{Ask, Role, Supplier, Target};
     let (v, _) = c.json(Method::GET, &sb(name, ""), None).await?;
     // The sandbox as it is, for the carrying of its limits (`limit_grants`).
@@ -1754,7 +1809,7 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
         if own.trust.is_some() {
             return Err(Error::Usage(supply::NOTHING_TO_TRUST.into()));
         }
-        return Ok((None, until));
+        return Ok((None, until, None));
     }
     let grant: Vec<String> = match sel {
         Some(GrantSel::Grants(g)) => g.clone(),
@@ -1797,7 +1852,7 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
             return Err(Error::Usage(supply::NOTHING_TO_TRUST.into()));
         }
         supply::menu_only(asks, &st).map_err(Error::other)?.approve(&heading, &[Target::Resume], None, &[]).map_err(supply::approval_error)?;
-        return Ok((None, until));
+        return Ok((None, until, None));
     }
     let mut plan = supply::lookup(asks, &st).map_err(Error::other)?;
     plan.whose = supply::Whose::Sandbox(name.to_string());
@@ -1808,22 +1863,22 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
     for d in plan.dropped() {
         eprintln!("hostside: {name} held {} from your capabilities file, which no longer has it: it is not sent", hostside_client::display::escape_display(&d));
     }
-    plan.approve(&heading, &[Target::Resume], own.trust.as_deref(), &[]).map_err(supply::approval_error)?;
+    let res = plan.approve(&heading, &[Target::Resume], own.trust.as_deref(), &[]).map_err(supply::approval_error)?;
     let part = plan.part(&[Target::Resume], own.allow_open_key_file).map_err(Error::other)?;
     if part.is_none() && grant.is_empty() {
-        return Ok((None, until));
+        return Ok((None, until, None));
     }
     let mut fields = Map::new();
     fields.insert("grants".into(), json!(plan.granted(&[Target::Resume])));
     if let Some(p) = part {
         fields.insert("own".into(), p);
     }
-    Ok((Some(fields), until))
+    Ok((Some(fields), until, res.pending))
 }
 
-async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>) -> Result<String, Error> {
+async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<String, Error> {
     let mut n = n;
-    let supplied = supply_create(c, &n, up_approved).await?;
+    let (supplied, pending) = supply_create(c, &n, up_approved, up_pending).await?;
     let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
         if let Some(Source::Environment(name)) = &n.source {
             let (env, _) = c.json(Method::GET, &env_path(name), None).await?;
@@ -1866,6 +1921,7 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         Ok(answer) => answer,
         Err(e) => return Err(e),
     };
+    remember_approval(pending);
     if json_out {
         raw(&bytes);
     } else {
@@ -2056,10 +2112,11 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         ..New::default()
     };
     let approved = supply.approved.borrow().clone();
+    let pending = supply.pending.borrow_mut().take();
     // A signal during the create ends `up` with 130, and says the sandbox may have been made;
     // nothing is deleted. (The build's own listener is gone, so the signal is ours here.)
     let boxn = tokio::select! {
-        r = new_sandbox(&c, n, false, false, Some(&approved)) => r?,
+        r = new_sandbox(&c, n, false, false, Some(&approved), pending) => r?,
         _ = any_signal() => {
             eprintln!("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted");
             return Ok(EXIT_INTERRUPTED);

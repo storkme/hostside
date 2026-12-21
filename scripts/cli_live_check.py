@@ -41,15 +41,20 @@ def check(cond, what, detail=""):
 
 
 class HS:
-    def __init__(self, binary, sock):
+    def __init__(self, binary, sock, state_home, config_home):
         self.bin, self.sock = binary, sock
+        self.env = {**os.environ, "XDG_STATE_HOME": state_home, "XDG_CONFIG_HOME": config_home}
 
-    def __call__(self, *args, input=None, timeout=120):
+    def _env(self, env):
+        return self.env if env is None else {**self.env, **env}
+
+    def __call__(self, *args, input=None, timeout=120, env=None):
         """(exit status, stdout, stderr) of `hostside --sock SOCK ARGS...`."""
-        p = subprocess.run([self.bin, "--sock", self.sock, *args], input=input, capture_output=True, timeout=timeout)
+        p = subprocess.run([self.bin, "--sock", self.sock, *args], input=input, capture_output=True, timeout=timeout, env=self._env(env))
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
     def popen(self, *args, **kw):
+        kw = {**kw, "env": self._env(kw.get("env"))}
         return subprocess.Popen([self.bin, "--sock", self.sock, *args], **kw)
 
 
@@ -245,10 +250,17 @@ def main():
         sys.exit(f"{sock} is not there: is the stack up (HOSTSIDE_HOLD=1 HOSTSIDE_HOLD_DIR=... scripts/kvm_proof.sh)?")
     if not os.access(a.bin, os.X_OK):
         sys.exit(f"{a.bin}: build it first (cargo build --release --locked)")
-    hs = HS(os.path.abspath(a.bin), sock)
     work = tempfile.mkdtemp(prefix="hs-live-")
     box = None
+    hs = None
     try:
+        state_home = os.path.join(work, "state")
+        config_home = os.path.join(work, "config")
+        os.makedirs(state_home, mode=0o700)
+        os.makedirs(config_home, mode=0o700)
+        os.chmod(state_home, 0o700)
+        os.chmod(config_home, 0o700)
+        hs = HS(os.path.abspath(a.bin), sock, state_home, config_home)
         st, out, err = hs("--version")
         print(f"# {out.strip()} against {sock}", flush=True)
         st, out, err = hs("status")
@@ -369,7 +381,7 @@ def main():
         st, out, err = hs("run", box, "--", "cat", "/work/sandbox/tree/a.txt")
         check(out == "alpha\n", "resume: the kept workspace is there", repr(out))
     finally:
-        if box:
+        if box and hs:
             st, out, err = hs("rm", box)
             check(st == 0 and out == "", "rm: deleted, nothing printed", err)
             st, out, err = hs("show", box)

@@ -622,18 +622,56 @@ fn remembered(prior: &str, digest: &str) -> bool {
     })
 }
 
-/// One list's approval (proposal 0016, `R-100`), by its digest: remembered in the
-/// trusted-capabilities file under `label` once it is approved (by "yes", or by `--trust` with
-/// this digest), and asked again for any other digest. One approval is of one project (item
-/// 11): one line is written. The list itself is the caller's to print before this.
+/// One list's approval (proposal 0016, `R-100`), by its digest: asked (or matched against
+/// `--trust`) before anything is sent, and remembered in the trusted-capabilities file under
+/// `label` once the host accepts a call carrying it (HS-199), and asked again for any other
+/// digest. One approval is of one project (item 11): one line is written. The list itself is
+/// the caller's to print before this.
 pub struct Approval<'a> {
     pub label: &'a str,
     pub digest: &'a str,
 }
 
+/// An approval given by the caller (or `--trust`) that has not yet been written to the
+/// trusted-capabilities file: call [`PendingApproval::remember`] once the host accepts a call
+/// carrying this list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    label: String,
+    digest: String,
+    state: PathBuf,
+}
+
+impl PendingApproval {
+    /// Writes this approval as one whole line under the file's lock, unless it is already there.
+    pub fn remember(&self) -> Result<(), String> {
+        let mut file = trust_file(&self.state)?;
+        let date = today()?;
+        use std::io::{Seek, Write};
+        // One write of whole lines, under the file's lock, after a line feed where an earlier
+        // write left a part line: two runs remembering at once neither interleave nor glue a
+        // line onto another (which would forget both).
+        file.lock().map_err(|_| "cannot lock trusted capabilities file".to_string())?;
+        let mut prior = String::new();
+        file.seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| file.read_to_string(&mut prior))
+            .map_err(|_| "cannot read trusted capabilities file".to_string())?;
+        if remembered(&prior, &self.digest) {
+            return Ok(());
+        }
+        let mut lines = String::new();
+        if !prior.is_empty() && !prior.ends_with('\n') {
+            lines.push('\n');
+        }
+        lines.push_str(&format!("{} {} {date}\n", self.digest, escape_display(&self.label)));
+        file.write_all(lines.as_bytes()).map_err(|_| "cannot remember trusted capabilities".to_string())
+    }
+}
+
 impl Approval<'_> {
-    /// Asks (or takes `--trust`), and remembers.
-    pub fn ask(&self, trust: Option<&str>) -> Result<(), String> {
+    /// Checks the trust file and asks (or takes `--trust`), returning a pending approval to
+    /// remember once the host accepts the list, or `None` when it is already remembered.
+    pub fn ask(&self, trust: Option<&str>) -> Result<Option<PendingApproval>, String> {
         use std::io::IsTerminal;
         let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         self.ask_with(trust, terminal, &mut std::io::stdin().lock(), None)
@@ -655,7 +693,7 @@ impl Approval<'_> {
         Ok(remembered(&prior, self.digest))
     }
 
-    fn ask_with(&self, trust: Option<&str>, terminal: bool, reader: &mut impl std::io::BufRead, state: Option<&Path>) -> Result<(), String> {
+    fn ask_with(&self, trust: Option<&str>, terminal: bool, reader: &mut impl std::io::BufRead, state: Option<&Path>) -> Result<Option<PendingApproval>, String> {
         let digest = self.digest;
         if trust.is_some_and(|t| t != digest) {
             return Err(format!("nothing was sent; this list's digest is now {digest}, not the one --trust gives"));
@@ -668,7 +706,7 @@ impl Approval<'_> {
         let mut prior = String::new();
         file.read_to_string(&mut prior).map_err(|_| "cannot read trusted capabilities file".to_string())?;
         if remembered(&prior, digest) {
-            return Ok(());
+            return Ok(None);
         }
         if trust.is_none() {
             if !terminal {
@@ -680,23 +718,11 @@ impl Approval<'_> {
                 return Err("nothing was sent".into());
             }
         }
-        let date = today()?;
-        use std::io::{Seek, Write};
-        // One write of whole lines, under the file's lock, after a line feed where an earlier
-        // write left a part line: two runs remembering at once neither interleave nor glue a
-        // line onto another (which would forget both).
-        file.lock().map_err(|_| "cannot lock trusted capabilities file".to_string())?;
-        let mut prior = String::new();
-        file.seek(std::io::SeekFrom::Start(0)).and_then(|_| file.read_to_string(&mut prior)).map_err(|_| "cannot read trusted capabilities file".to_string())?;
-        if remembered(&prior, digest) {
-            return Ok(());
-        }
-        let mut lines = String::new();
-        if !prior.is_empty() && !prior.ends_with('\n') {
-            lines.push('\n');
-        }
-        lines.push_str(&format!("{digest} {} {date}\n", escape_display(self.label)));
-        file.write_all(lines.as_bytes()).map_err(|_| "cannot remember trusted capabilities".to_string())
+        Ok(Some(PendingApproval {
+            label: self.label.to_owned(),
+            digest: digest.to_owned(),
+            state,
+        }))
     }
 }
 
@@ -1531,17 +1557,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&trust).unwrap(), "");
         assert_eq!(approval.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap_err(), format!("nothing was sent; approve this list with --trust {d}"));
         assert_eq!(approval.ask_with(Some("sha256:other"), false, &mut &b""[..], Some(&trust)).unwrap_err(), format!("nothing was sent; this list's digest is now {d}, not the one --trust gives"));
-        approval.ask_with(None, true, &mut &b"yes\n"[..], Some(&trust)).unwrap();
+        let pending = approval.ask_with(None, true, &mut &b"yes\n"[..], Some(&trust)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&trust).unwrap(), "", "not written until remembered");
+        pending.remember().unwrap();
         let remembered = fs::read_to_string(&trust).unwrap();
         assert_eq!(remembered.lines().count(), 1, "one yes, one project's line: {remembered}");
         assert!(remembered.lines().next().unwrap().contains(" /work/a project "), "{remembered}");
         // Remembered: asked no more, with no terminal and no --trust; and nothing written again.
-        approval.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap();
-        approval.ask_with(Some(&d), false, &mut &b""[..], Some(&trust)).unwrap();
+        assert_eq!(approval.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap(), None);
+        assert_eq!(approval.ask_with(Some(&d), false, &mut &b""[..], Some(&trust)).unwrap(), None);
         assert_eq!(fs::read_to_string(&trust).unwrap(), remembered);
-        // --trust with this digest approves without asking, and is remembered.
+        // --trust with this digest approves without asking, and is remembered once remember() runs.
         let other = digest(b"another list");
-        Approval { label: "y", digest: &other }.ask_with(Some(&other), false, &mut &b""[..], Some(&trust)).unwrap();
+        let pending = Approval { label: "y", digest: &other }.ask_with(Some(&other), false, &mut &b""[..], Some(&trust)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&trust).unwrap(), remembered, "not written before remember()");
+        pending.remember().unwrap();
         assert!(fs::read_to_string(&trust).unwrap().contains(&format!("{other} y ")));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1552,12 +1582,12 @@ mod tests {
         let trust = dir.join("state/trusted-capabilities");
         let d = digest(b"list");
         let label = "path\nsha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x 2026-01-01";
-        Approval { label, digest: &d }.ask_with(None, true, &mut &b"yes\n"[..], Some(&trust)).unwrap();
+        Approval { label, digest: &d }.ask_with(None, true, &mut &b"yes\n"[..], Some(&trust)).unwrap().unwrap().remember().unwrap();
         let remembered = fs::read_to_string(&trust).unwrap();
         assert_eq!(remembered.lines().count(), 1);
         assert!(remembered.contains(r"\nsha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa x 2026-01-01"));
         fs::write(&trust, format!("not a trust line\n{d} 2026-01-01\n{d} label with spaces 2026-01-01\n")).unwrap();
-        Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap();
+        assert_eq!(Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap(), None);
         fs::write(&trust, format!("{d} 2026-01-01\n{d} label 2026-1-01\n")).unwrap();
         assert!(Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).is_err(), "no label, or a malformed date: not remembered");
         fs::remove_dir_all(dir).unwrap();
@@ -1574,12 +1604,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&trust, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        Approval { label: "second", digest: &b }.ask_with(Some(&b), false, &mut &b""[..], Some(&trust)).unwrap();
+        Approval { label: "second", digest: &b }.ask_with(Some(&b), false, &mut &b""[..], Some(&trust)).unwrap().unwrap().remember().unwrap();
         let text = fs::read_to_string(&trust).unwrap();
         assert!(text.ends_with('\n') && text.lines().any(|l| l.starts_with(&format!("{b} second "))), "{text}");
         // Both remembered, asked no more.
         for d in [&a, &b] {
-            Approval { label: "x", digest: d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap();
+            assert_eq!(Approval { label: "x", digest: d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap(), None);
         }
         fs::remove_dir_all(dir).unwrap();
     }

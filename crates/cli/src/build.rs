@@ -32,12 +32,19 @@ pub struct Request<'a> {
     /// the build. Asked just before the create, after every check: nothing of the caller's is
     /// sent before it answers. Without it the create names the recipe's `grants` as they are.
     pub supply: Option<&'a Supply<'a>>,
+    /// Called once the build's create (`POST /v1/sandboxes`) has succeeded with a sandbox name,
+    /// before the upload and setup script run (HS-199: remembering an approval once the host has
+    /// accepted it). An `Err` is printed as a warning without failing the build.
+    pub on_created: Option<&'a OnCreated<'a>>,
 }
 
 /// [`Request::supply`].
 /// Its third argument says the build was skipped as unchanged: nothing is built or sent, and
 /// the hook judges what it would ask (its fields are not used).
 pub type Supply<'a> = dyn Fn(&Recipe, &Value, bool) -> Result<serde_json::Map<String, Value>, String> + 'a;
+
+/// [`Request::on_created`].
+pub type OnCreated<'a> = dyn Fn() -> Result<(), String> + 'a;
 
 /// Where a person is told what happens. Lines are without any `hostside: ` prefix: the front
 /// that prints them adds its own (and does the same for [`Failed::stderr`]).
@@ -686,6 +693,11 @@ impl<'a> Ctx<'a> {
             self.p.line("the broker's answer to the create has no sandbox name");
             return Err(self.done(Outcome::Unknown, Step::Create));
         };
+        if let Some(on_created) = req.on_created {
+            if let Err(warning) = on_created() {
+                self.p.line(&format!("warning: {warning}"));
+            }
+        }
         self.boxn = Some(b.clone());
         self.st.kept = Some(b.clone());
         self.sync();

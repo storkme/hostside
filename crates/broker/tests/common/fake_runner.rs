@@ -703,6 +703,17 @@ impl Fake {
         }
     }
 
+    /// The guest's deadline ran out: stopped, its end a `deadline`, as `tick` ends a
+    /// guest the wall clock has past one. A test ends a guest this way to be sure of
+    /// the moment, on any machine: no deadline of its own to race.
+    pub fn deadline(&mut self, id: &str) {
+        self.tick();
+        if self.vms.get(id).is_some_and(|v| v.running()) {
+            let u = self.usage_values();
+            end_vm(self.vms.get_mut(id).unwrap(), "deadline", &u);
+        }
+    }
+
     /// The runner restarted: every guest that ran is stopped, `runner_restart`, its names and
     /// caps lost with the runner (`counts_lost`, HS-59), as the real one records them.
     pub fn restart(&mut self) {

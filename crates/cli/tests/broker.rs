@@ -2328,8 +2328,11 @@ async fn a_failed_run_says_how_many_connections_were_refused() {
 }
 
 /// A proxy to `upstream` that never answers a `GET` whose path ends in `suffix` once `skip` of
-/// them have been let through: a broker that stalls on one call.
-fn stall_proxy(dir: &Path, upstream: PathBuf, suffix: &'static str, skip: usize) -> PathBuf {
+/// them have been let through: a broker that stalls on one call. Each time a request is
+/// stalled, the `Notify` is told once, so a caller can wait for the stall to be on — sure
+/// that the request it was meant to catch is in flight, and will never be answered —
+/// instead of guessing at a sleep long enough.
+fn stall_proxy(dir: &Path, upstream: PathBuf, suffix: &'static str, skip: usize) -> (PathBuf, std::sync::Arc<tokio::sync::Notify>) {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2339,14 +2342,19 @@ fn stall_proxy(dir: &Path, upstream: PathBuf, suffix: &'static str, skip: usize)
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path).expect("bind stall proxy");
     let seen = Arc::new(AtomicUsize::new(0));
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let tell = stalled.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (upstream, seen) = (upstream.clone(), seen.clone());
+            let (upstream, seen, tell) = (upstream.clone(), seen.clone(), tell.clone());
             tokio::spawn(async move {
                 let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let (upstream, seen) = (upstream.clone(), seen.clone());
+                    let (upstream, seen, tell) = (upstream.clone(), seen.clone(), tell.clone());
                     async move {
                         if req.method() == hyper::Method::GET && req.uri().path().ends_with(suffix) && seen.fetch_add(1, Ordering::SeqCst) >= skip {
+                            // The request is in flight and its answer never comes: say so,
+                            // then hold it for as long as the connection stands.
+                            tell.notify_one();
                             std::future::pending::<()>().await;
                         }
                         let up = tokio::net::UnixStream::connect(&upstream).await?;
@@ -2361,7 +2369,7 @@ fn stall_proxy(dir: &Path, upstream: PathBuf, suffix: &'static str, skip: usize)
             });
         }
     });
-    path
+    (path, stalled)
 }
 
 /// SIGINT to a child, as Ctrl-C does, by the `kill` program.
@@ -2387,15 +2395,23 @@ async fn spawn_hs(sock: &Path, args: &[&str]) -> tokio::process::Child {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_during_the_hints_second_read_ends_it() {
     let h = start().await;
-    let proxy = stall_proxy(&h.dir, h.sock("assistant"), "/network", 1);
+    let (proxy, stalled) = stall_proxy(&h.dir, h.sock("assistant"), "/network", 1);
     let name = h.create("assistant", json!({})).await;
     program(&h, "fails", Program::Instant { stderr: vec![], stdout: vec![b"x\n".to_vec()], exit: 3 });
     let mut child = spawn_hs(&proxy, &["run", &name, "fails"]).await;
-    // The command is over at once; the second read of the counts then stalls (2 s at most).
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The command is over at once; the second read of the counts then stalls, and never
+    // answers. Wait for the proxy to say the stall is on, instead of sleeping and hoping:
+    // a sleep short of the machine's speed would land the Ctrl-C below in the run itself
+    // — before the signal handler is armed, where it kills the process outright — and the
+    // run would die by the signal, not end with the command's status. With the stall on,
+    // the run is over and the handler armed, so the signal can only ever land in the read.
+    tokio::time::timeout(Duration::from_secs(30), stalled.notified()).await.expect("the second read never stalled");
     let t = std::time::Instant::now();
     interrupt(&child).await;
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap();
+    // The read gives up by itself after 2 s; ending well inside that says the signal ended
+    // it, not the read's own timeout. (A bound this side of the 2 s is the proof; a slow
+    // machine only has to deliver one signal and tear one process down.)
     assert!(t.elapsed() < Duration::from_millis(1000), "{:?}", t.elapsed());
     let mut err = String::new();
     child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
@@ -2436,7 +2452,7 @@ async fn notices_box_wait_keeps_to_its_time() {
     let o = hs(&sock, &["notices", "--box", &name, "--wait", "100ms"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
     assert!(t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
-    let proxy = stall_proxy(&h.dir, sock.clone(), "/v1/notices", 0);
+    let (proxy, _) = stall_proxy(&h.dir, sock.clone(), "/v1/notices", 0);
     let t = std::time::Instant::now();
     let o = hs(&proxy, &["--json", "notices", "--box", &name, "--wait", "1s"]).await;
     assert_eq!((o.code, serde_json::from_str::<Value>(&o.stdout).unwrap()), (0, json!({"notices": []})), "{o:?}");

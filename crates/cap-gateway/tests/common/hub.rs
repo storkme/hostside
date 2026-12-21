@@ -121,6 +121,10 @@ pub struct Knobs {
     pub redirect: Option<(u16, String)>,
     /// Every request but a mint waits this long for its answer's head.
     pub stall: Option<Duration>,
+    /// Every request but a mint waits for this gate to be opened, and a test never
+    /// opens it while it is watching a call: a call that ends while the gate is shut
+    /// was ended by the gateway, and by nothing this hub said.
+    pub api_gate: Option<Arc<tokio::sync::Notify>>,
     /// A mint waits this long for its answer.
     pub stall_mint: Option<Duration>,
     /// Hold mint replies until a test releases one permit.
@@ -288,10 +292,13 @@ impl State {
             return Ok(self.mint(&seen, id));
         }
 
-        let (stall, redirect, gate) = {
+        let (stall, redirect, gate, api_gate) = {
             let knobs = self.knobs.lock().unwrap();
-            (knobs.stall, knobs.redirect.clone(), knobs.upload_gate.clone())
+            (knobs.stall, knobs.redirect.clone(), knobs.upload_gate.clone(), knobs.api_gate.clone())
         };
+        if let Some(gate) = api_gate {
+            gate.notified().await;
+        }
         if seen.method == "POST" && path.ends_with("/git-upload-pack") {
             if let Some(gate) = gate { gate.notified().await; }
         }

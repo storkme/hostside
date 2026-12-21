@@ -268,10 +268,14 @@ async fn the_rows_are_written_however_the_end_is_recorded() {
     assert_eq!(connections(&h).len(), 4, "the sweep's end writes them");
     assert_eq!(connections(&h)[2..].iter().map(|r| r.details["session"].clone()).collect::<Vec<_>>(), vec![json!(h.sid(&crashed)); 2]);
     assert_eq!(session_row(&h, &crashed).details["connections"], "on");
-    // The deadline: ended by the runner, found by the sweep.
-    let timed = h.create(me, json!({"timeout_ms": 40})).await;
+    // The deadline: ended by the runner, found by the sweep. The session's length is an
+    // ordinary one — a short one could run out inside the create itself, under load, before
+    // the test has set the records — and the moment of the end is the test's: the fake ends
+    // the guest as its deadline would (`deadline`, the same word and shape `tick` ends a
+    // past-deadline guest with), so what is left to the sweep is the deadline end itself.
+    let timed = h.create(me, json!({"timeout_ms": 60_000})).await;
     set_connections(&h, &timed, whole(1));
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    h.fake.lock().unwrap().deadline(&h.vm_id(&timed));
     h.sweep(0).await;
     assert!(matches!(h.status_of(&timed).as_str(), "stopped" | "deleted"), "ended by its deadline (not persistent: deleted at once)");
     assert_eq!(connections(&h).len(), 6, "the deadline's end writes them before the delete");

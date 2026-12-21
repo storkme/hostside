@@ -1,6 +1,7 @@
 //! Regression tests of the 12-20 security review's second round: the sweep and a create in
 //! flight (HS-224) and the sweep's re-reading of a guest before `gone`, `ended` or a stray's
-//! stop (SEC-STATE-01); a control stop of a guest that halted before the sweep (HS-97,
+//! stop (SEC-STATE-01); a command whose body arrives late under a stop or a resume (HS-241,
+//! SEC-STATE-01); a control stop of a guest that halted before the sweep (HS-97,
 //! SEC-STATE-03); the audit's last bound (HS-212, SEC-LOG-02); the capability gateway's port
 //! (H-13), the agent's own directory (SEC-BOUND-02), a secret in a git URL (HS-225) and a
 //! profile switch under an upload (SEC-NET-07); a file read that breaks (SEC-BOUND-03); the
@@ -96,6 +97,94 @@ async fn the_sweep_asks_the_runner_again_before_gone_or_ended() {
     // Ended by the sweep: its end ledgered once, then (not persistent) deleted.
     assert_eq!(h.status_of(&resumed_since), "deleted");
     assert_eq!(audit_of(&h, audit::kind::SESSION).len(), 1);
+}
+
+// -------------------------------------------------- HS-241 item 5, SEC-STATE-01
+
+/// The raw answer of a command whose head goes out now and whose body follows after `between`
+/// (the pattern of `extend_race.rs`'s `extend_with_body_after`). The change in `between` is
+/// made only once the broker has read the row for the dispatch: the handler touches the row
+/// (`last_used`) and then goes straight to reading the body, with no await between, so the
+/// touch in the table says the row and its session have been read.
+async fn command_with_body_after(h: &H, name: &str, between: impl std::future::Future<Output = ()>) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = json!({"command": "true"}).to_string();
+    let mut s = tokio::net::UnixStream::connect(h.sock("chatbot-a")).await.unwrap();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nhost: broker\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        sb(name, "/commands"),
+        body.len()
+    );
+    h.sql_exec(&format!("UPDATE sandboxes SET last_used = 0 WHERE name = '{name}'"), []);
+    s.write_all(head.as_bytes()).await.unwrap();
+    h.until("the dispatch to have read the row", |h| {
+        h.sql::<i64>(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'")) > 0
+    })
+    .await;
+    between.await;
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw))
+        .await
+        .expect("the command was not answered")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).expect("a status line");
+    (status, text)
+}
+
+/// A command whose body arrives after a stop: the row and its session are read again once the
+/// body is in (SEC-STATE-01), so the command is refused as not running and nothing is recorded
+/// under the session the stop ended.
+#[tokio::test]
+async fn a_command_whose_body_arrives_after_a_stop_is_refused_not_the_ended_sessions() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+    let old = h.sid(&name);
+    let opens = h.reqs_to("POST", "/open").len();
+    let (status, text) = command_with_body_after(&h, &name, async {
+        h.stop("chatbot-a", &name).await;
+    })
+    .await;
+    assert_eq!(status, 409, "{text}");
+    assert!(text.contains("broker_not_running"), "{text}");
+    // The session re-check after the body is what stops this: with it, the runner is never
+    // asked to open the guest the stop has just ended.
+    assert_eq!(h.reqs_to("POST", "/open").len(), opens, "the stopped guest was asked to open");
+    assert_eq!(
+        h.sql::<i64>(&format!("SELECT COUNT(*) FROM commands WHERE session = '{old}'")),
+        0,
+        "no command was recorded under the session the stop ended"
+    );
+    assert_eq!(h.status_of(&name), "stopped");
+}
+
+/// A command whose body arrives after the sandbox was stopped and resumed: it runs, under the
+/// resumed session — never under the earlier one the dispatch's first read had (SEC-STATE-01).
+#[tokio::test]
+async fn a_command_whose_body_arrives_after_a_resume_runs_under_the_new_session() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+    let old = h.sid(&name);
+    let (status, text) = command_with_body_after(&h, &name, async {
+        h.stop("chatbot-a", &name).await;
+        let r = h.call("chatbot-a", "POST", &sb(&name, "/resume"), None).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    })
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let new = h.sid(&name);
+    assert_ne!(new, old, "the resume gave the sandbox a new session");
+    assert_eq!(
+        h.sql::<i64>(&format!("SELECT COUNT(*) FROM commands WHERE session = '{old}'")),
+        0,
+        "the command is not the ended session's"
+    );
+    assert_eq!(
+        h.sql::<String>("SELECT session FROM commands"),
+        new,
+        "the command runs under the resumed session"
+    );
 }
 
 // ------------------------------------------------------------------ HS-97, SEC-STATE-03

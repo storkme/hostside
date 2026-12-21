@@ -1897,6 +1897,13 @@ async fn a_create_whose_client_hung_up_is_deleted() {
         "gone from the runner, its usage ledgered first"
     );
     assert_eq!(h.reqs_to("POST", "/stop").len(), 1);
+    // The audit row says the create was undone (SPEC: `undone` when its client hung up and the
+    // broker deleted it).
+    let d: Value = serde_json::from_str(
+        &h.sql::<String>("SELECT details FROM audit WHERE kind = 'create' AND sandbox = 'sw-chatbot-a-1'"),
+    )
+    .unwrap();
+    assert_eq!(d["undone"], json!(true), "{d}");
     let undone = "hostside_creates_undone_total{client=\"chatbot-a\"} 1";
     let m = h.metrics().await;
     assert!(m.contains(undone));
@@ -1915,6 +1922,57 @@ async fn a_create_whose_client_hung_up_is_deleted() {
         h.sql::<i64>("SELECT COUNT(*) FROM events WHERE op = 'create_undone'"),
         1
     );
+}
+
+/// A client that hangs up during the create's pong round-trip (HS-230): the flag is read again
+/// after the pong, so the sandbox is deleted as one hung up on earlier, not left running and
+/// budget-counted until the idle sweep. The agent holds the pong, and the client hangs up once
+/// the ping has reached it — after the broker's first read of the flag, so only the second read
+/// can see this hang-up.
+#[tokio::test]
+async fn a_create_whose_client_hangs_up_during_the_pong_is_deleted_too() {
+    let h = start().await;
+    h.fake.lock().unwrap().pong_ms = 1500;
+    h.hang_up(
+        "chatbot-a",
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"persistent": true})),
+        |h| !h.frames_to("ping").is_empty(),
+    )
+    .await;
+    let vm = format!("v-{}-1", h.tag());
+    assert!(
+        h.fake.lock().unwrap().vms.contains_key(&vm),
+        "the runner has already made it"
+    );
+    h.until("the create to be undone", |h| {
+        h.status_of("sw-chatbot-a-1") == "deleted"
+    })
+    .await;
+    assert!(
+        !h.fake.lock().unwrap().vms.contains_key(&vm),
+        "gone from the runner, its usage ledgered first"
+    );
+    assert_eq!(h.reqs_to("POST", "/stop").len(), 1);
+    // The audit row says the create was undone, though the hang-up landed after the row's
+    // details were built (SPEC: `undone` when its client hung up and the broker deleted it).
+    let d: Value = serde_json::from_str(
+        &h.sql::<String>("SELECT details FROM audit WHERE kind = 'create' AND sandbox = 'sw-chatbot-a-1'"),
+    )
+    .unwrap();
+    assert_eq!(d["undone"], json!(true), "{d}");
+    let m = h.metrics().await;
+    assert!(m.contains("hostside_creates_undone_total{client=\"chatbot-a\"} 1"), "{m}");
+    assert!(m.contains("hostside_guest_ends_total{reason=\"create_undone\"} 1"), "{m}");
+    assert_eq!(
+        h.sql::<i64>("SELECT COUNT(*) FROM events WHERE op = 'create_undone'"),
+        1
+    );
+    // A client that stays connected still gets its sandbox as before.
+    h.fake.lock().unwrap().pong_ms = 0;
+    let name = h.create("chatbot-a", json!({"persistent": true})).await;
+    assert_eq!(h.status_of(&name), "running");
 }
 
 #[tokio::test]

@@ -675,6 +675,20 @@ pub(crate) fn runner_grants(a: &crate::config::ClientCfg, menu: &[String], scope
     a.resolve_grants_json_with(menu, scopes, limits)
 }
 
+/// The delete of a create whose client hung up before the answer could say the name: counted,
+/// its event, the row deleted and its guest with it, under `end::CREATE_UNDONE`. Taken once,
+/// when either read of the flag saw the hang-up: the one before the pong and the one after it
+/// (HS-230) — the hang-up may land in either.
+async fn undo_create(app: &App, client: &str, name: &str, row: &Row) {
+    warn!(client = %client, sandbox = %name, "created, but the client had hung up before the answer; deleting it");
+    let l = [("client", client)];
+    app.metrics.inc("hostside_creates_undone_total", &l);
+    app.event(client, "create_undone", Some(name), 200, None, 0, 0);
+    if let Err(e) = app.delete_row(row, crate::end::CREATE_UNDONE).await {
+        warn!(sandbox = %name, code = e.code, "could not delete it; the sweep stops it once idle");
+    }
+}
+
 /// A running guest's `pong`, in 2 s or not at all.
 async fn pong(app: &App, r: &Row) -> Option<proto::Pong> {
     let id = r.vm_id.clone()?;
@@ -1588,8 +1602,24 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     }
     // The client hung up before it could hear the name, so its client can't
     // know this sandbox exists: deleted, rather than left to idle and (if
-    // persistent) be kept. The lock is still held.
-    let undone = meta.gone.load(Ordering::SeqCst);
+    // persistent) be kept. The lock is still held. A hang-up not seen yet is
+    // waited for through the pong's round-trip, and the flag is read again
+    // when it returns (HS-230); one seen already skips the pong.
+    let mut undone = meta.gone.load(Ordering::SeqCst);
+    let mut live = Live::of(&guest);
+    if !undone {
+        if let Some(p) = pong(app, &row).await {
+            live.work_free_bytes = p.work_free_bytes;
+            live.mem_available_bytes = p.mem_available_bytes;
+        }
+        // The pong's round-trip may be when the client hung up (HS-230): the flag is read once
+        // more, so a sandbox is never left running and budget-counted for a client that never
+        // heard its name, and its audit row carries `undone`. A client that stays connected is
+        // answered as before.
+        if meta.gone.load(Ordering::SeqCst) {
+            undone = true;
+        }
+    }
     // What a client supplies as a string is cut (`audit::put`): the row is bounded.
     let mut details = profiles::with_keys(
         json!({
@@ -1645,19 +1675,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     }
     audit(ctx, meta, kind::CREATE, None, details);
     if undone {
-        warn!(client = %ctx.client, sandbox = %name, "created, but the client had hung up before the answer; deleting it");
-        let l = [("client", &*ctx.client)];
-        app.metrics.inc("hostside_creates_undone_total", &l);
-        app.event(&ctx.client, "create_undone", Some(&name), 200, None, 0, 0);
-        if let Err(e) = app.delete_row(&row, crate::end::CREATE_UNDONE).await {
-            warn!(sandbox = %name, code = e.code, "could not delete it; the sweep stops it once idle");
-        }
-    }
-    let live = Live::of(&guest);
-    let mut live = live;
-    if let Some(p) = pong(app, &row).await {
-        live.work_free_bytes = p.work_free_bytes;
-        live.mem_available_bytes = p.mem_available_bytes;
+        undo_create(app, &ctx.client, &name, &row).await;
     }
     let show_grants = a.has_caps() || !row.grant_names().is_empty();
     Ok((StatusCode::CREATED, Json(object(&row, Some(&live), show_grants))).into_response())

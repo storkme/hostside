@@ -236,7 +236,7 @@ async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to
             let one = sb(name, &format!("/commands/{}", pct(id, false)));
             match tokio::time::timeout(bound, c.json(Method::GET, &one, None)).await {
                 Ok(Ok((v, _))) if v.get("status").and_then(Value::as_str).is_some_and(|s| s != "running") => {
-                    return format!("interrupted; {id} had already ended")
+                    return format!("interrupted; {} had already ended", hostside_frame::escape_terminal(id))
                 }
                 _ => id.to_string(),
             }
@@ -249,7 +249,7 @@ async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to
             };
             match own_command(&list, from_ms, to_ms) {
                 Own::Running(id) => id,
-                Own::Ended(id) => return format!("interrupted; {id} had already ended"),
+                Own::Ended(id) => return format!("interrupted; {} had already ended", hostside_frame::escape_terminal(&id)),
                 Own::NotFound => return format!("interrupted; this run's command was not found, so none was stopped: {hint}"),
                 Own::Many(n) => return format!("interrupted; {n} commands started at that moment, so none was stopped: {hint}"),
             }
@@ -257,6 +257,7 @@ async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to
     };
     let one = sb(name, &format!("/commands/{}", pct(&id, false)));
     let (kill, sig) = (format!("{one}/kill"), json!({"signal": 15}));
+    let id = hostside_frame::escape_terminal(&id);
     match tokio::time::timeout(bound, c.call(Method::POST, &kill, Some(&sig))).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return format!("interrupted; could not stop {id} ({e}): {hint}"),
@@ -358,6 +359,7 @@ fn newest_command(v: &Value) -> Option<String> {
 
 /// What `run --detach` says on stderr after the command's id.
 fn detached_hint(name: &str, id: &str) -> String {
+    let id = hostside_frame::escape_terminal(id);
     format!("hostside: {id} runs detached; follow it with: hostside logs {name} {id}")
 }
 
@@ -1128,7 +1130,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
                 out(&show::changed(&v));
             }
             if !had.is_empty() {
-                eprintln!("hostside: {name} no longer has hosts of its own ({}); give --allow to keep them", had.join(", "));
+                eprintln!("hostside: {name} no longer has hosts of its own ({}); give --allow to keep them", had.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
             }
             Ok(0)
         }
@@ -1310,7 +1312,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
                 None => {
                     let (v, _) = c.json(Method::GET, &sb(&name, "/commands"), None).await?;
                     let id = newest_command(&v).ok_or_else(|| Error::other(format!("{name} has run no command")))?;
-                    say(&format!("hostside: the newest command is {id}"));
+                    say(&format!("hostside: the newest command is {}", hostside_frame::escape_terminal(&id)));
                     id
                 }
             };
@@ -1856,7 +1858,7 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
             }
         } else { "not kept; deleted when it stops (an idle stop can come before the session ends)".into() };
         let end_line = v.get("expires_at").and_then(Value::as_str)
-            .map(|t| format!("session ends {}", units::when(t)))
+            .map(|t| format!("session ends {}", hostside_frame::escape_terminal(&units::when(t))))
             .unwrap_or_else(|| "session end is not in the broker's answer".into());
         let keep_line = if default_not_allowed {
             "this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)".to_string()
@@ -2051,6 +2053,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         }
     };
     if code != 0 {
+        let boxn = hostside_client::display::escape_display(&boxn);
         eprintln!("hostside: the push did not end well; {boxn} was made and is left as it is (hostside show {boxn}; hostside rm {boxn} deletes it)");
         return Ok(code);
     }
@@ -2062,6 +2065,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     let status = tokio::select! {
         r = status => r.ok().flatten(),
         _ = any_signal() => {
+            let boxn = hostside_client::display::escape_display(&boxn);
             eprintln!("hostside: interrupted; {boxn} was made and is left as it is (hostside show {boxn}); nothing was deleted");
             return Ok(EXIT_INTERRUPTED);
         }
@@ -2187,6 +2191,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detached_hint_escapes_broker_id() {
+        assert_eq!(detached_hint("box", "x\u{1b}\u{9b}\u{202e}\ny"), "hostside: x\\x1B\\x9B\\u{202e}\\x0Ay runs detached; follow it with: hostside logs box x\\x1B\\x9B\\u{202e}\\x0Ay");
+    }
+
     #[test]
     fn console_sanitizes_only_terminal_output() {
         let raw = "a\n\t\x1b]0;x\x07\u{9b}\u{202e}";

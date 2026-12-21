@@ -1234,7 +1234,7 @@ fn environment_show_prints_a_hostile_grant_name_escaped() {
 
 fn hostile_name_cases(tag: &str, cases: &[(&[&str], i32)]) {
     let ch = |c: u32| char::from_u32(c).unwrap();
-    let bad = format!("h{}x{}y{}[2J", ch(0x202e), ch(0x9b), ch(0x1b));
+    let bad = format!("h{}x{}y{}[2J\nz", ch(0x202e), ch(0x9b), ch(0x1b));
     let gone = format!("g{}x{}y{}[2J", ch(0x202e), ch(0x9b), ch(0x1b));
     let (b1, g1) = (bad.clone(), gone.clone());
     let rig = Rig::with_broker(tag, move |method, path| {
@@ -1245,8 +1245,8 @@ fn hostile_name_cases(tag: &str, cases: &[(&[&str], i32)]) {
             ("GET", "/v1/sandboxes/onmenu") => serde_json::json!({"name": "onmenu", "status": "stopped", "persistent": true, "grants": [b1], "describe": {b1.clone(): "a line"}}),
             ("GET", "/v1/sandboxes/nobody") => serde_json::json!({"name": "nobody", "status": "stopped", "persistent": true, "grants": [g1], "describe": {g1.clone(): "a line"}}),
             // `show` of a sandbox, and `environment show`'s other lines.
-            ("GET", "/v1/sandboxes/showme") => serde_json::json!({"name": "showme", "status": "stopped", "persistent": true, "grants": [b1], "own": [b1], "allow": [b1]}),
-            ("GET", "/v1/environments/showenv") => serde_json::json!({"name": "showenv", "sandbox": {"wants": [b1], "allow": [b1], "grant_set": b1}}),
+            ("GET", "/v1/sandboxes/showme") => serde_json::json!({"name": "showme", "status": "stopped", "persistent": true, "profile": b1, "profiles": [b1], "grants": [b1], "own": [b1], "allow": [b1]}),
+            ("GET", "/v1/environments/showenv") => serde_json::json!({"name": "showenv", "sandbox": {"profile": b1, "profiles": [b1], "wants": [b1], "allow": [b1], "grant_set": b1}}),
             _ => serde_json::json!({"name": "sw-a-1", "status": "running", "persistent": false, "grants": []}),
         };
         Some((200, body.to_string()))
@@ -1259,6 +1259,23 @@ fn hostile_name_cases(tag: &str, cases: &[(&[&str], i32)]) {
         for raw in [ch(0x202e), ch(0x9b), ch(0x1b)] {
             assert!(!text.contains(raw), "{args:?}: {raw:?} raw in {text:?}");
         }
+        assert!(!text.contains("\nz"), "{args:?}: raw newline in {text:?}");
         assert!(text.contains("u{202e}") && text.contains("u{9b}") && text.contains("x1B"), "{args:?}: the name is shown escaped: {text:?}");
     }
+}
+
+#[test]
+fn broker_error_message_and_where_are_safe_on_stderr() {
+    let bad = "before\u{1b}\u{9b}\u{202e}\nafter";
+    let rig = Rig::with_broker("hostile-error", move |_, _| {
+        Some((422, serde_json::json!({"error":{"code":"broker_own_refused","message":bad,"where":bad,"word":bad}}).to_string()))
+    });
+    let output = rig.run(&["status"]);
+    assert!(!output.status.success());
+    let text = err(&output);
+    for c in ['\u{1b}', '\u{9b}', '\u{202e}'] {
+        assert!(!text.contains(c), "{text:?}");
+    }
+    assert!(!text.contains("\nafter"), "{text:?}");
+    assert!(text.contains("\\x1B") && text.contains("\\x9B") && text.contains("\\u{202e}") && text.contains("\\x0A"), "{text:?}");
 }

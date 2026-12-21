@@ -5,9 +5,14 @@ use crate::api::fields;
 use crate::units::{fmt_bytes, fmt_ms, fmt_rel, now_ms, parse_time_ms, when, MIB};
 use serde_json::Value;
 
+/// Render a single untrusted answer value for a terminal.
+fn answer_text(value: &str) -> String {
+    hostside_frame::escape_terminal(value)
+}
+
 /// Rows as aligned columns, two spaces apart; the last column is not padded.
 pub fn table(rows: &[Vec<String>]) -> String {
-    let escaped: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| hostside_frame::escape_terminal(c)).collect()).collect();
+    let escaped: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| answer_text(c)).collect()).collect();
     table_with(&escaped, false)
 }
 
@@ -234,7 +239,7 @@ fn names(v: Option<&Value>) -> Option<String> {
 fn expiry(v: &Value) -> String {
     let t = v.get("expires_at").and_then(Value::as_str).or_else(|| v.get("snapshot")?.get("expires_at")?.as_str());
     match t {
-        Some(t) => hostside_frame::escape_terminal(&when(t)),
+        Some(t) => answer_text(&when(t)),
         None => "-".into(),
     }
 }
@@ -273,7 +278,7 @@ fn built(e: &Value) -> String {
 /// `PUT /v1/environments/NAME`'s answer as one line: `rust-base  build 7  made`, or
 /// `replaced` for the 200 (`made` is whether it was the 201).
 pub fn environment_saved(e: &Value, made: bool) -> String {
-    format!("{}  build {}  {}\n", hostside_frame::escape_terminal(s(e, "name")), u(e, "build").map(|b| b.to_string()).unwrap_or_else(|| "-".into()), if made { "made" } else { "replaced" })
+    format!("{}  build {}  {}\n", answer_text(s(e, "name")), u(e, "build").map(|b| b.to_string()).unwrap_or_else(|| "-".into()), if made { "made" } else { "replaced" })
 }
 
 /// `GET /v1/environments`.
@@ -410,7 +415,7 @@ pub fn sandbox_names(v: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(|b| b.get("name").and_then(Value::as_str))
-        .map(|n| format!("{}\n", hostside_frame::escape_terminal(n)))
+        .map(|n| format!("{}\n", answer_text(n)))
         .collect()
 }
 
@@ -499,13 +504,13 @@ pub fn usage(us: &Value) -> String {
 
 /// `POST …/stop`.
 pub fn stopped(b: &Value) -> String {
-    let mut out = format!("{} {}", hostside_frame::escape_terminal(s(b, "name")), hostside_frame::escape_terminal(s(b, "status")));
+    let mut out = format!("{} {}", answer_text(s(b, "name")), answer_text(s(b, "status")));
     if let Some(us) = b.get("usage").filter(|v| v.is_object()) {
         out.push_str(&format!(": {}", usage(us)));
     }
     if let Some(snap) = b.get("snapshot").filter(|v| v.is_object()) {
         match snap.get("expires_at").and_then(Value::as_str) {
-            Some(e) => out.push_str(&format!("; workspace kept until {} ({})", hostside_frame::escape_terminal(e), hostside_frame::escape_terminal(&when(e)))),
+            Some(e) => out.push_str(&format!("; workspace kept until {} ({})", answer_text(e), answer_text(&when(e)))),
             None => out.push_str("; workspace kept"),
         }
     } else if b.get("persistent").and_then(Value::as_bool) == Some(false) {
@@ -517,12 +522,12 @@ pub fn stopped(b: &Value) -> String {
 
 /// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
-    let mut parts = vec![format!("{} {}", hostside_frame::escape_terminal(s(b, "name")), hostside_frame::escape_terminal(s(b, "status"))), format!("profile {}", network_text(b))];
+    let mut parts = vec![format!("{} {}", answer_text(s(b, "name")), answer_text(s(b, "status"))), format!("profile {}", network_text(b))];
     if let Some(g) = granted(b) {
         parts.push(format!("grants {g}"));
     }
     if let Some(t) = b.get("expires_at").and_then(Value::as_str) {
-        parts.push(format!("expires {}", hostside_frame::escape_terminal(&when(t))));
+        parts.push(format!("expires {}", answer_text(&when(t))));
     }
     if b.get("protected").and_then(Value::as_bool) == Some(true) {
         parts.push("protected".into());
@@ -676,10 +681,10 @@ pub fn status(v: &Value) -> String {
         // the names are one line, as before.
         (Some(list), Some(nets)) if !list.is_empty() => {
             let list: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-            let width = list.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+            let width = list.iter().map(|n| answer_text(n).chars().count()).max().unwrap_or(0);
             for (i, name) in list.iter().enumerate() {
                 let what = nets.get(*name).map(profile_network).unwrap_or_default();
-                add(if i == 0 { "profiles" } else { "" }, format!("{name:<width$}  {what}"));
+                add(if i == 0 { "profiles" } else { "" }, format!("{name}{}  {what}", " ".repeat(width.saturating_sub(answer_text(name).chars().count()))));
             }
         }
         _ => add("profiles", dash(names(v.get("profiles")))),
@@ -787,6 +792,63 @@ pub fn status(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_string_leaves_of_answer_templates_are_escaped() {
+        fn fill(v: &mut Value) {
+            match v {
+                Value::String(s) => *s = "x\u{1b}\u{9b}\u{202e}\ny".into(),
+                Value::Array(a) => a.iter_mut().for_each(fill),
+                Value::Object(o) => o.values_mut().for_each(fill),
+                _ => {}
+            }
+        }
+        let mut sandbox = json!({"name":"a","status":"a","task":"a","profile":"a","profiles":["a"],"allow":["a"],"grants":["a"],"own":["a"],"cwd":"a","created_at":"a","last_used_at":"a","expires_at":"a","snapshot":{"expires_at":"a"},"environment":{"name":"a","build":1}});
+        let mut environment = json!({"name":"a","made_from":"a","base":"a","recipe":"a","from":{"name":"a","build":1},"sandbox":{"profile":"a","profiles":["a"],"allow":["a"],"grants":["a"],"wants":["a"],"grant_set":"a","describe":{"a":"a"}}});
+        let mut status_answer = json!({"client":"a","budget":"a","profile_rule":"a","profiles":["a"],"grants":["a"],"grant_sets":{"a":["a"]},"default_grant_set":"a","waiting":[{"kind":"a","sandbox":"a","waits_for":"a","arrived_at":"a","wait_until":"a"}]});
+        let mut cmd = json!({"id":"a","status":"a","signal":"a","started_at":"a","ended_at":"a"});
+        let mut notice = json!({"type":"a","sandbox":"a","action":"a","at":"a","detail":"a"});
+        for v in [&mut sandbox, &mut environment, &mut status_answer, &mut cmd, &mut notice] { fill(v); }
+        let outputs = [sandbox_names(&json!({"sandboxes":[sandbox.clone()]})), sandboxes_styled(&json!({"sandboxes":[sandbox.clone()]}), false), super::sandbox(&sandbox), changed(&sandbox), stopped(&sandbox), super::environment(&environment), environments_styled(&json!({"environments":[environment.clone()]}), false), environment_saved(&environment, true), status(&status_answer), command(&cmd), commands(&json!({"commands":[cmd]})), notices(&json!({"notices":[notice]}))];
+        for output in outputs {
+            for bad in ['\u{1b}', '\u{9b}', '\u{202e}'] { assert!(!output.contains(bad), "{output:?}"); }
+            assert!(!output.contains("\ny"), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn hostile_answer_fields_are_terminal_safe() {
+        let bad = "x\u{1b}\u{9b}\u{202e}\ny";
+        let assert_safe = |text: String| {
+            for c in ['\u{1b}', '\u{9b}', '\u{202e}'] {
+                assert!(!text.contains(c), "raw {c:?}: {text:?}");
+            }
+            assert!(!text.contains("\ny"), "raw newline: {text:?}");
+        };
+        let b = json!({"name":bad,"status":bad,"task":bad,"profile":bad,"profiles":[bad],
+            "allow":[bad],"grants":[bad],"own":[bad],"cwd":bad,"created_at":bad,
+            "last_used_at":bad,"expires_at":bad,"snapshot":{"expires_at":bad},
+            "environment":{"name":bad,"build":1}});
+        assert_safe(sandbox(&b));
+        assert_safe(sandboxes_styled(&json!({"sandboxes":[b.clone()]}), false));
+        assert_safe(sandbox_names(&json!({"sandboxes":[b.clone()]})));
+        assert_safe(changed(&b));
+        assert_safe(stopped(&b));
+        let e = json!({"name":bad,"made_from":bad,"base":bad,"recipe":bad,
+            "from":{"name":bad,"build":1},"sandbox":{"profile":bad,"profiles":[bad],
+            "allow":[bad],"grants":[bad],"wants":[bad],"grant_set":bad,"describe":{bad:bad}}});
+        assert_safe(environment(&e));
+        assert_safe(environments_styled(&json!({"environments":[e.clone()]}), false));
+        assert_safe(environment_saved(&e, true));
+        assert_safe(status(&json!({"client":bad,"budget":bad,"profile_rule":bad,"profiles":[bad],
+            "profile_networks":{bad:{"allow":[bad]}},"grant_sets":{bad:[bad]},
+            "default_grant_set":bad,"waiting":[{"kind":bad,"sandbox":bad,"waits_for":bad,"arrived_at":bad,"wait_until":bad}]})));
+        let c = json!({"id":bad,"status":bad,"signal":bad,"started_at":bad,"ended_at":bad});
+        assert_safe(command(&c));
+        assert_safe(commands(&json!({"commands":[c]})));
+        assert_safe(notices(&json!({"notices":[{"type":bad,"sandbox":bad,"action":bad,"at":bad,"detail":bad}]})));
+        assert_safe(network_styled(&json!({"names":{bad:{"supplier":bad,"refused":{bad:1},"warned":{bad:1}}}}), false));
+    }
+
     #[test]
     fn human_tables_escape_guest_cells() {
         let value = serde_json::json!({"name": "x\x1b]0;bad\u{9b}\u{202e}", "status": "ok"});
@@ -1140,6 +1202,15 @@ mod tests {
         let t = sandboxes(&json!({"sandboxes": [kept.clone()]}));
         let cell = t.lines().nth(1).unwrap();
         assert!(cell.contains(&when(soon)), "{t}");
+    }
+
+    #[test]
+    fn status_aligns_escaped_profile_names() {
+        let bad = "a\u{1b}\u{9b}\u{202e}\n";
+        let v = json!({"client":"c", "profiles":[bad,"long"], "profile_networks":{bad:{"mode":"deny-all"},"long":{"mode":"allow-all"}}, "usage":{},"caps":{}});
+        let t = status(&v);
+        let lines: Vec<_> = t.lines().filter(|l| l.contains("no network") || l.contains("every host")).collect();
+        assert_eq!(lines, ["profiles          a\\x1B\\x9B\\u{202e}\\x0A  no network", "                  long                   every host"]);
     }
 
     #[test]

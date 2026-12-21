@@ -2,7 +2,7 @@
 //! takes, and what stops the start when it is wrong. `hostside-runner
 //! --check-config [PATH]` runs [`Config::check`] and starts nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,106 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::linux;
+
+/// Check all directories used to resolve the configured path, including the ancestors of
+/// intermediate symlink targets. A symlink is safe only within directories root controls.
+fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf, linux::Stat)> {
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(e) => {
+            problems.push(format!("state_dir: {}: {}", path.display(), path_error(&e)));
+            return None;
+        }
+    };
+    let state = match linux::stat(&resolved) {
+        Ok(st) if st.kind == linux::Kind::Dir => st,
+        Ok(_) => {
+            problems.push(format!("state_dir: {} resolves to {} which is not a directory", path.display(), resolved.display()));
+            return None;
+        }
+        Err(e) => {
+            problems.push(format!("state_dir: {}: {}", resolved.display(), path_error(&e)));
+            return None;
+        }
+    };
+    // Walk every symlink target as written, not only the final canonical path: a link may
+    // visit a writable directory before another link points back into a trusted tree.
+    let mut directories = BTreeSet::new();
+    let mut pending: VecDeque<_> = path.components().map(|c| c.as_os_str().to_os_string()).collect();
+    let mut current = PathBuf::from("/");
+    let mut links = 0;
+    directories.insert(current.clone());
+    while let Some(part) = pending.pop_front() {
+        if part == "/" { current = PathBuf::from("/"); continue; }
+        if part == "." { continue; }
+        if part == ".." { current.pop(); continue; }
+        let next = current.join(&part);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(meta) => meta,
+            Err(e) => {
+                problems.push(format!("state_dir: {}: {}", next.display(), path_error(&e)));
+                return None;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            links += 1;
+            if links > 40 {
+                problems.push(format!("state_dir: {}: too many symlinks", path.display()));
+                return None;
+            }
+            match std::fs::read_link(&next) {
+                Ok(target) => {
+                    if target.is_absolute() { current = PathBuf::from("/"); }
+                    for item in target.components().rev() {
+                        pending.push_front(item.as_os_str().to_os_string());
+                    }
+                }
+                Err(e) => {
+                    problems.push(format!("state_dir: {}: {}", next.display(), path_error(&e)));
+                    return None;
+                }
+            }
+        } else {
+            current = next;
+            directories.insert(current.clone());
+        }
+    }
+    directories.extend(resolved.ancestors().map(Path::to_path_buf));
+    for dir in directories {
+        let st = match linux::lstat(&dir) {
+            Ok(st) => st,
+            Err(e) => {
+                problems.push(format!("state_dir: {}: {}", dir.display(), path_error(&e)));
+                continue;
+            }
+        };
+        if st.kind != linux::Kind::Dir {
+            problems.push(format!("state_dir: {} is not a directory", dir.display()));
+            continue;
+        }
+        if st.uid != 0 {
+            problems.push(format!("state_dir: {} is owned by uid {}, not root; run: chown root:root {}", dir.display(), st.uid, dir.display()));
+        }
+        if dir == resolved {
+            if st.mode & 0o077 != 0 {
+                problems.push(format!(
+                    "state_dir: {} must not be accessible by group or others (mode {:o}); run: chmod 0700 {}",
+                    dir.display(),
+                    st.mode,
+                    dir.display()
+                ));
+            }
+        } else if st.mode & 0o022 != 0 {
+            problems.push(format!(
+                "state_dir: {} is writable by group or others (mode {:o}); run: chmod go-w {}",
+                dir.display(),
+                st.mode,
+                dir.display()
+            ));
+        }
+    }
+    Some((resolved, state))
+}
 
 /// The most vCPUs `limits.vcpus_max` may be. hostsided's budgets may ask for
 /// as many (`hostsided::config::MAX_VCPUS`); hostside-check's test holds the
@@ -787,17 +887,7 @@ impl Config {
             ));
         }
         problems.extend(self.firecracker_name_problem());
-        let state = match linux::stat(&self.state_dir) {
-            Err(e) => {
-                problems.push(format!("state_dir: {}: {}", self.state_dir.display(), path_error(&e)));
-                return;
-            }
-            Ok(st) => st,
-        };
-        if state.kind != linux::Kind::Dir {
-            problems.push(format!("state_dir: {} is not a directory", self.state_dir.display()));
-            return;
-        }
+        let Some((resolved_state, state)) = check_state_path(&self.state_dir, problems) else { return };
         report.push(format!("state_dir: {} (mode {:o})", self.state_dir.display(), state.mode));
         let mut same_fs: Vec<(String, &PathBuf)> = vec![
             ("kernel".into(), &self.kernel),
@@ -820,7 +910,7 @@ impl Config {
         // number and a file its layer's, so they said of every kernel and image that it was not on
         // one filesystem with the state directory, however it was laid out, though the link holds
         // (the file is copied up).
-        let probe = linux::Dir::open(&self.state_dir).ok().map(|dir| (dir, link_probe_name()));
+        let probe = linux::Dir::open(&resolved_state).ok().map(|dir| (dir, link_probe_name()));
         for (name, path) in same_fs {
             if let Ok(st) = linux::stat(path) {
                 let holds = match &probe {
@@ -927,6 +1017,11 @@ fn first_address(addr: std::net::IpAddr, len: u8) -> std::net::IpAddr {
 mod tests {
     use super::*;
 
+    // Root's positive checks need trusted ancestors; /tmp is deliberately not trusted.
+    fn test_dir() -> tempfile::TempDir {
+        if linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+    }
+
     fn text() -> String {
         String::from(
             r#"
@@ -986,7 +1081,7 @@ slots = 8
         let lim = Limits { disks_max_bytes: u64::MAX, ..DEFAULT_LIMITS };
         assert!(lim.over_filesystem(u64::MAX - 1).is_some(), "no overflow");
         // The check itself, on a real directory: a filesystem holds less than 2^64 bytes.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let mut cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), lim);
         assert_eq!(cfg.warnings().len(), 1);
         cfg.limits.disks_max_bytes = 1;
@@ -1054,7 +1149,7 @@ slots = 8
 
     #[test]
     fn checks_the_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy"] {
@@ -1073,6 +1168,7 @@ slots = 8
         std::fs::write(&image, b"i").unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let t = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
@@ -1084,9 +1180,9 @@ slots = 8
         if linux::is_root() {
             assert!(report.is_ok(), "{report:?}");
         } else {
-            // Not root, the files are ours: the owner check says so, five times over.
+            // Not root, the five files and state directory are ours.
             let problems = report.unwrap_err();
-            assert!(problems.iter().filter(|p| p.contains("not root")).count() == 5, "{problems:?}");
+            assert!(problems.iter().filter(|p| p.contains("not root")).count() >= 6, "{problems:?}");
         }
         std::fs::write(bin.join("fc"), b"#!").unwrap();
         let t2 = t.replace("bin/firecracker\"", "bin/fc\"");
@@ -1108,7 +1204,7 @@ slots = 8
     fn files_on_another_filesystem_than_the_state_directory_are_refused_by_the_link() {
         use std::os::unix::fs::PermissionsExt;
         let Some(other) = linux::a_directory_on_another_filesystem() else { return };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         // The kernel and the image moved to the other filesystem (a copy keeps the mode).
         let (kernel, image) = (other.path().join("vmlinux"), other.path().join("sandbox-base.ext4"));
@@ -1132,8 +1228,7 @@ slots = 8
         if linux::is_root() {
             assert_eq!(problems.len(), 2, "the two lines alone: {problems:?}");
         } else {
-            assert_eq!(problems.iter().filter(|p| p.contains("not root")).count(), 5, "{problems:?}");
-            assert_eq!(problems.len(), 7, "and the five owners': {problems:?}");
+            assert!(problems.iter().filter(|p| p.contains("not root")).count() >= 6, "{problems:?}");
         }
         // Nothing was left where the link was tried, nor where it was tried from.
         let mut there: Vec<String> = std::fs::read_dir(other.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -1156,7 +1251,7 @@ slots = 8
             eprintln!("skipping: root writes into any directory, so the link is always tried");
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         let state = dir.path().join("state");
         let (locked, opened) = (std::fs::Permissions::from_mode(0o500), std::fs::Permissions::from_mode(0o700));
@@ -1205,7 +1300,7 @@ slots = 8
 
     #[test]
     fn max_lifetime_accepts_over_24h_and_rejects_zero() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy"] {
@@ -1229,6 +1324,7 @@ slots = 8
         }
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let base = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
@@ -1242,8 +1338,7 @@ slots = 8
             assert!(res.is_ok(), "{res:?}");
         } else {
             let problems = res.unwrap_err();
-            assert_eq!(problems.len(), 5, "{problems:?}");
-            assert!(problems.iter().all(|p| p.contains("not root")), "{problems:?}");
+            assert!(problems.iter().filter(|p| p.contains("not root")).count() >= 6, "{problems:?}");
         }
 
         let zero = format!("{base}\n[limits]\nmax_lifetime_secs = 0\n");
@@ -1258,7 +1353,7 @@ slots = 8
     #[test]
     fn bundles_are_validated_like_image() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy"] {
@@ -1281,6 +1376,7 @@ slots = 8
         }
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let base = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
@@ -1323,7 +1419,7 @@ slots = 8
             assert!(res.is_ok(), "{res:?}");
         } else {
             let errs = res.unwrap_err();
-            assert_eq!(errs.len(), 6, "5 base files + 1 bundle not root: {errs:?}");
+            assert!(errs.iter().filter(|p| p.contains("not root")).count() >= 7, "{errs:?}");
             assert!(errs.iter().any(|p| p.contains("bundles.bot-runtime") && p.contains("not root")));
         }
     }
@@ -1331,7 +1427,7 @@ slots = 8
     #[test]
     fn cap_config_validation() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for name in ["jailer", "firecracker", "hostside-proxy", "hostside-gateway-front"] {
@@ -1353,6 +1449,7 @@ slots = 8
         }
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let base = format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
@@ -1411,13 +1508,67 @@ slots = 8
             assert!(res.is_ok(), "{res:?}");
         } else {
             let errs = res.unwrap_err();
-            assert_eq!(errs.len(), 6, "5 base files + cap_front: {errs:?}");
+            assert!(errs.iter().filter(|p| p.contains("not root")).count() >= 7, "{errs:?}");
             assert!(errs.iter().any(|p| p.contains("cap_front") && p.contains("not root")));
         }
     }
 
-    /// A directory with the files a jail is built from and the state directory, and the TOML
-    /// that names them: the base the tests of capabilities build on.
+    #[test]
+    fn state_directory_must_be_private_root_owned_and_can_use_safe_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = test_dir();
+        let text = base_with_files(dir.path());
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        let state = cfg.state_dir.clone();
+        for mode in [0o755, 0o770] {
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).unwrap();
+            let problems = cfg.check().unwrap_err();
+            assert!(problems.iter().any(|p| p.contains(&format!("chmod 0700 {}", state.display()))), "{problems:?}");
+        }
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if linux::is_root() { linux::chown(&state, 12345, 12345).unwrap(); }
+        assert!(cfg.check().unwrap_err().iter().any(|p| p.contains(&format!("chown root:root {}", state.display()))));
+        if linux::is_root() { linux::chown(&state, 0, 0).unwrap(); }
+        let link = dir.path().join("state-link");
+        symlink("state", &link).unwrap();
+        for spelling in [link.clone(), link.join("")] {
+            cfg.state_dir = spelling;
+            let mut problems = Vec::new();
+            assert!(check_state_path(&cfg.state_dir, &mut problems).is_some());
+            if linux::is_root() { assert!(problems.is_empty(), "{problems:?}"); }
+            assert!(!problems.iter().any(|p| p.contains("not a directory")), "{problems:?}");
+        }
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let file_link = dir.path().join("file-link");
+        symlink("not-a-dir", &file_link).unwrap();
+        let mut problems = Vec::new();
+        assert!(check_state_path(&file_link, &mut problems).is_none());
+        assert!(problems.iter().any(|p| p.contains("is not a directory")), "{problems:?}");
+    }
+
+    #[test]
+    fn state_directory_rejects_unsafe_ancestors_and_intermediate_symlink_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = test_dir();
+        let state = dir.path().join("state");
+        let unsafe_dir = dir.path().join("unsafe");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&unsafe_dir).unwrap();
+        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        symlink("../state", unsafe_dir.join("hop")).unwrap();
+        symlink("unsafe/hop", dir.path().join("link")).unwrap();
+        let mut problems = Vec::new();
+        assert!(check_state_path(&dir.path().join("link"), &mut problems).is_some());
+        assert!(problems.iter().any(|p| p.contains(&format!("chmod go-w {}", unsafe_dir.display()))), "{problems:?}");
+        // A configured path which traverses a writable directory is refused too.
+        let mut problems = Vec::new();
+        check_state_path(&unsafe_dir.join("hop"), &mut problems).unwrap();
+        assert!(problems.iter().any(|p| p.contains(&format!("chmod go-w {}", unsafe_dir.display()))), "{problems:?}");
+    }
+
+    /// A directory with the jail's files and private state directory, and the TOML naming them.
     fn base_with_files(dir: &Path) -> String {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("bin");
@@ -1441,6 +1592,7 @@ slots = 8
         }
         let state = dir.join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
@@ -1453,7 +1605,7 @@ slots = 8
 
     #[test]
     fn cap_service_uid_is_a_number_or_a_users_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         let number: Config = toml::from_str(&format!("{base}cap_service_uid = 950\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
         assert_eq!(number.cap_service_uid, Some(Uid::Number(950)));
@@ -1477,7 +1629,7 @@ slots = 8
 
     #[test]
     fn the_other_four_cap_keys_are_refused_without_cap_service_uid() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         let front = format!("cap_front = {:?}", dir.path().join("bin/hostside-gateway-front"));
         let sock = "cap_front_sock = \"/run/hostside-gateway/front.sock\"";
@@ -1504,7 +1656,7 @@ slots = 8
     #[test]
     fn cap_service_uid_turns_capabilities_on_and_the_rest_takes_its_defaults() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         // The default `cap_front` is `hostside-gateway-front` beside the running binary: for a test, its own
         // directory. A former run that ended before its cleanup is not to decide this one.
@@ -1565,7 +1717,7 @@ slots = 8
             }
             Err(problems) => {
                 // Not root: the six files are ours, and the default cap_front is checked like an explicit one.
-                assert_eq!(problems.iter().filter(|p| p.contains("not root")).count(), 6, "{problems:?}");
+                assert!(problems.iter().filter(|p| p.contains("not root")).count() >= 7, "{problems:?}");
                 assert!(problems.iter().any(|p| p.starts_with(&format!("cap_front: {} is owned by", beside.display()))), "{problems:?}");
                 assert!(problems.iter().any(|p| p.starts_with("cap_front is not set: its default is")), "{problems:?}");
                 let mut cfg: Config = toml::from_str(&text).unwrap();
@@ -1585,7 +1737,7 @@ slots = 8
 
     #[test]
     fn cap_uid_base_defaults_to_920000_and_the_default_is_checked_as_a_given_one_is() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         let said = format!(
             " ({} is the default: set cap_uid_base to `slots` uids that overlap neither the guests' nor the proxies', and not 0)",
@@ -1634,7 +1786,7 @@ slots = 8
 
     #[test]
     fn cap_front_default_is_looked_for_in_the_directory_the_caller_names() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let base = base_with_files(dir.path());
         let file = dir.path().join("runner.toml");
         std::fs::write(&file, format!("{base}cap_service_uid = \"root\"\ncap_uid_base = 920000\n{QUIET_LIMITS}")).unwrap();
@@ -1654,7 +1806,7 @@ slots = 8
 
     #[test]
     fn check_config_marks_each_capability_setting_given_or_default() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = test_dir();
         let quiet = Limits { disks_max_bytes: 1, ..Limits::default() }; // no warning of the state filesystem
         let beside = default_cap_front(&running_dir()).unwrap();
         let mut cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);

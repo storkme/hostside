@@ -144,9 +144,9 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Error::Broker { status, code, message, extra, .. } => {
-                write!(f, "{code}: {message}")?;
+                write!(f, "{}: {}", hostside_frame::escape_terminal(code), hostside_frame::escape_terminal(message))?;
                 let inline: Vec<String> =
-                    extra.iter().filter(|(k, _)| k != "stderr_tail").map(|(k, v)| format!("{k}: {v}")).collect();
+                    extra.iter().filter(|(k, _)| k != "stderr_tail").map(|(k, v)| format!("{}: {}", hostside_frame::escape_terminal(k), hostside_frame::escape_terminal(v))).collect();
                 if !inline.is_empty() {
                     write!(f, " ({})", inline.join(", "))?;
                 }
@@ -171,12 +171,12 @@ impl fmt::Display for Error {
                         "upstream" => "the capability must name an upstream in this file",
                         _ => word,
                     };
-                    write!(f, "\n  {}: {} ({})", field("where"), word, rule)?;
+                    write!(f, "\n  {}: {} ({})", hostside_frame::escape_terminal(field("where")), hostside_frame::escape_terminal(word), hostside_frame::escape_terminal(rule))?;
                 }
 
                 if let Some((_, tail)) = extra.iter().find(|(k, _)| k == "stderr_tail") {
                     for l in tail.lines() {
-                        write!(f, "\n  {l}")?;
+                        write!(f, "\n  {}", hostside_frame::escape_terminal(l))?;
                     }
                 }
                 Ok(())

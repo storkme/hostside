@@ -152,11 +152,11 @@ pub async fn start(cfg: &Config) -> io::Result<Running> {
                     gw.metrics.unknown_callers.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                // The room (the gateway's and this uid's) is taken here, before the task is spawned: counted where it is checked.
                 let Some(room) = gw.front_room(cred.uid()) else { continue };
                 let gw = Arc::clone(&gw);
                 tokio::spawn(async move {
-                    serve::serve_conn(gw, stream, Caller::Front(cred.uid())).await;
-                    drop(room);
+                    serve::serve_room(gw, stream, Caller::Front(cred.uid()), Some(room)).await;
                 });
             }
         }));

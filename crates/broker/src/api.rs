@@ -54,6 +54,10 @@ pub(crate) const STREAM_LINGER_MS: u64 = 30_000;
 const BRIDGE_PORT: u16 = 1080;
 /// Guest agent vsock control port (`H-13`, `Q-4`).
 const AGENT_PORT: u16 = 2500;
+/// The capability gateway's port in the guest (`HOSTSIDE_CAP_URL`, the runner's `cap.sock`):
+/// the broker's own clients' calls go to it with their grants judged; a stream to it would be
+/// a way around the judgment (H-13, SEC-VM-07).
+const CAP_PORT: u16 = 18787;
 
 /// One per listener. The listener fixes the client (its socket and the peer's
 /// uid); nothing in a request can change it, and no header is read for it.
@@ -1213,7 +1217,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         None => None,
     };
 
-    let (id, name, vm_id, sid, copy_of, tainted, disk_mb) = {
+    let (id, name, vm_id, sid, copy_of, tainted, disk_mb, _creating) = {
         let mut db = app.db();
         // A copy's workspace is the source's size.
         let (copy_of, tainted, revoked, disk_mb) = match &plan.source_from {
@@ -1297,6 +1301,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             // options below say it.
             app.asks_connections(&ctx.client),
         )?;
+        // Register while the database lock still protects the newly inserted row from the sweep.
+        let creating = app.creating(id);
         if !plan.scopes.is_empty() || !plan.limits.is_empty() {
             db.set_grants_scoped(id, &plan.grants, &plan.scopes, &plan.limits, &BTreeMap::new())?;
         }
@@ -1308,7 +1314,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
             db.set_origin(id, &env.name, env.build)?;
             db.set_last_create(&ctx.client, &env.name, env.build, now_ms())?;
         }
-        (id, name, vm_id, sid, copy_of, tainted, disk_mb)
+        (id, name, vm_id, sid, copy_of, tainted, disk_mb, creating)
     };
     meta.sandbox = Some(name.clone());
     // The budget's running place is taken (a `starting` row counts): this call no longer waits for it.
@@ -1422,15 +1428,22 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         }
     };
     let t = now();
-    let row_write: rusqlite::Result<()> = (|| {
+    // The promotion finds the row `starting` or not at all (HS-224): a row failed meanwhile
+    // (a create given up on) is never made `running` again by this write.
+    let row_write: rusqlite::Result<bool> = (|| {
         let db = app.db();
         let tx = db.conn.unchecked_transaction()?;
-        db.conn.execute(
+        let promoted = db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = ?1, last_used = ?2, net_since = ?3, reminded = ?2,
-             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7 WHERE id = ?8",
+             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7 WHERE id = ?8 AND status = 'starting'",
             params![sid, t, (plan.profile != Profile::DenyAll).then_some(t), started_ms,
                     guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id],
-        )?;
+        )? == 1;
+        if !promoted {
+            // Rolled back with the transaction: nothing of this session is written to a row
+            // that is no longer the create's `starting` one.
+            return Ok(false);
+        }
         // The session's own capability names (proposal 0013, stage 2) are kept once the boot that
         // carried them succeeded, and never before: the names alone, sorted. The ones granted join
         // the row's grants then too (proposal 0016, `R-111`), so a row the runner refused stores
@@ -1441,17 +1454,37 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         db.set_describe(id, &env_describe.into_iter().filter(|(n, _)| has.contains(&n)).collect())?;
         db.set_grants_scoped(id, &with_own(&plan.grants, &plan.own_granted), &plan.scopes, &plan.limits, &until)?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     })();
     // The session's row in one transaction (HS-206): running, its session, its client's names and
     // its grants together, so no request reads a running row whose `own` or grants are not this
     // session's. One the database did not take is undone as any create that failed after the
     // guest was made: the guest stopped and the row deleted, failed if that cannot be written.
-    if let Err(e) = row_write {
-        let _ = app.db().set_status(id, "failed");
-        app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
-        abandon(app, &row, "the database did not take the running row").await;
-        return Err(e.into());
+    match row_write {
+        Ok(true) => {}
+        Ok(false) => {
+            // The row is no longer `starting` (HS-224): failed, or deleted, by another hand
+            // while the runner made the guest. The guest is let go and the row is left as it
+            // stands: a failed create is not resurrected, and a deleted one stays deleted.
+            drop(_creating);
+            if let Ok(now) = app.row(id) {
+                app.room_freed_by(&ctx.client, now.runner.as_deref(), Some(arrival));
+                abandon(app, &now, "the row left 'starting' while the runner made its guest").await;
+            } else {
+                app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
+                abandon(app, &row, "the row was deleted while the runner made its guest").await;
+            }
+            return Err(match app.row(id) {
+                Ok(_) => BrokerError::new(StatusCode::CONFLICT, "broker_conflict", "the sandbox's create did not complete; retry"),
+                Err(e) => e,
+            });
+        }
+        Err(e) => {
+            let _ = app.db().set_status(id, "failed");
+            app.room_freed_by(&ctx.client, row.runner.as_deref(), Some(arrival));
+            abandon(app, &row, "the database did not take the running row").await;
+            return Err(e.into());
+        }
     }
     if !until.is_empty() { app.grant_due.notify_one(); }
     app.observe_create(&ctx.client, asked.elapsed().as_secs_f64());
@@ -1975,6 +2008,16 @@ async fn sandbox_op(
             let (_held, row) = locked(ctx, &row).await?;
             session(&row)?;
             let (list, new) = profiles::judge(a, &named, &new_names)?;
+            // An upload under way on this sandbox (SEC-NET-07): the upload read the row's
+            // profile under this lock and is writing to the guest outside it, so the network
+            // cannot be made `allow-all` under it until that ends.
+            if new == Profile::AllowAll && app.upload_in_flight(row.id) {
+                return Err(BrokerError::new(
+                    StatusCode::CONFLICT,
+                    "broker_conflict",
+                    "files are being written to this sandbox; its network cannot be allow-all until that ends",
+                ));
+            }
             let cur = profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref());
             let widened = profiles::judge_switch(a, &cur, &list, &new_names, &new, row.revoked)?;
             let (names, any_name) = new.runner_names();
@@ -2006,7 +2049,7 @@ async fn sandbox_op(
                         // The runner ends a guest whose proxy did not confirm a swap itself (its
                         // proxy killed, the guest with it): the stop found it ended or ending,
                         // and its end comes to the row as any end of its own does.
-                        warn!(sandbox = %row.name, state = %state, "a profile change failed at the runner, which ended the guest itself");
+                        warn!(sandbox = %row.name, state = runner::closed_state(&state), "a profile change failed at the runner, which ended the guest itself");
                     } else {
                         // Neither the swap nor the stop is known to have been made: the guest
                         // may run on with the list that was asked for while its row names
@@ -2097,13 +2140,13 @@ async fn sandbox_op(
             }
             let cwd = q.text("cwd")?.map(String::from);
             let dest = rules::resolve_path(cwd.as_deref().or(row.cwd.as_deref()), "");
-            let mut components = std::path::Path::new(&dest).components();
-            if components.next() == Some(std::path::Component::RootDir)
-                && components.next() == Some(std::path::Component::Normal(std::ffi::OsStr::new("work")))
-                && components.next() == Some(std::path::Component::Normal(std::ffi::OsStr::new(".sb")))
-            {
+            if under_sb_dir(&dest) {
                 return Err(BrokerError::bad("the agent refused the request (not_under_work)"));
             }
+            // In flight from here (SEC-NET-07): while an upload is under way, `PUT /profile` on
+            // this sandbox refuses a switch to `allow-all` under the row's lock, and the row's
+            // profile is read under that lock below, before the guest is written to.
+            let _active = app.upload_active(row.id);
             let max = app.cfg.limits.upload_max_bytes;
             // Uploads to one sandbox take turns among themselves (`upload_turn`), and a body
             // is read only by the one whose turn it is: a body is kept in memory until the
@@ -2210,6 +2253,11 @@ async fn sandbox_op(
                 .text("path")?
                 .ok_or_else(|| BrokerError::bad("path is required"))?;
             let full = rules::resolve_path(q.text("cwd")?.or(row.cwd.as_deref()), path);
+            // The agent's own directory under `/work` (SEC-BOUND-02): never read through the
+            // broker, whatever `cwd` and `path` are written as.
+            if under_sb_dir(&full) {
+                return Err(BrokerError::bad("the agent refused the request (not_under_work)"));
+            }
             // Streamed for as long as the client reads: a long call. It only
             // reads, so a hang-up before the client answers drops it.
             let slot = app.long_call(&ctx.client)?;
@@ -2231,8 +2279,10 @@ async fn sandbox_op(
                 .timed("files", async { unless_gone(&meta.hangup, opened).await })
                 .await
                 .unwrap_or_else(|| Err(BrokerError::client_gone()))?;
-            audit(ctx, meta, kind::FILES_GET, None, { let mut d = serde_json::Map::new(); crate::audit::put(&mut d, "path", &path); d.insert("size".into(), json!(size)); Value::Object(d) });
-            Ok(raw_stream(ctx, &row, ag, slot))
+            // The body may end later or be dropped by its client. Its finish guard audits
+            // the bytes actually forwarded and whether the guest's END was complete.
+            meta.audited = true;
+            Ok(raw_stream(ctx, &row, ag, slot, size, path))
         }
         "cmd" => return command(ctx, meta, &row, &sid, body).await,
         "logs" => return logs(ctx, meta, &row, cmd.unwrap_or_default(), q).await,
@@ -2249,17 +2299,20 @@ async fn sandbox_op(
             let name = crate::signal_name(signal).map(str::to_string).unwrap_or_else(|| signal.to_string());
             let cid = cmd.unwrap_or_default();
             let r = meta.timings.timed("exec", async {
-                let mut ag = open_agent_raw(app, &row).await?;
-                let k = proto::CmdKill { id: cid.clone(), signal: name };
-                ag.send_json(ty::CMD_KILL, &k).await?;
-                // A SIGKILL that has gone to the agent is a command whose end is due, as at
-                // its timeout: an agent that says `ok` and never the end does not keep the
-                // row `running` and its watcher's place taken. Any other signal a command
-                // may honestly ignore.
+                let opened = crate::agent::within(crate::agent::ANSWER_TIMEOUT, "a kill", async {
+                    let mut ag = open_agent_raw(app, &row).await?;
+                    let k = proto::CmdKill { id: cid.clone(), signal: name };
+                    ag.send_json(ty::CMD_KILL, &k).await?;
+                    Ok::<_, AgentError>(ag)
+                }).await;
                 if signal == 9 {
+                    // A failed open or send still leaves the command's end due.
                     app.kill_sent(&row, &cid);
                 }
-                ag.expect_json_prompt::<proto::Ok>(ty::OK).await
+                match opened {
+                    Ok(mut ag) => ag.expect_json_prompt::<proto::Ok>(ty::OK).await,
+                    Err(e) => Err(e),
+                }
             }).await;
             match r {
                 // A command the agent no longer has is nothing left to kill.
@@ -2342,7 +2395,7 @@ fn parse_stream_target(q: &Query) -> Result<proto::Connect, BrokerError> {
             let port: u16 = p
                 .parse()
                 .map_err(|_| BrokerError::bad("port must be an integer 1..=65535"))?;
-            if matches!(port, 0 | BRIDGE_PORT | AGENT_PORT) {
+            if matches!(port, 0 | BRIDGE_PORT | AGENT_PORT | CAP_PORT) {
                 return Err(BrokerError::refused(format!("guest port {port} is refused")));
             }
             Ok(proto::Connect { unix: None, tcp_port: Some(port) })
@@ -2520,7 +2573,11 @@ async fn relay_stream(
     fin.upgraded = true;
     let linger = app.stream_linger();
     let (mut client_r, mut client_w) = tokio::io::split(TokioIo::new(upgraded));
-    let (mut agent_r, mut agent_w) = tokio::io::split(ag.into_io());
+    // The framed reader hands the connection over with what it had already read from it
+    // buffered (`into_io`): the down half reads its frames through those bytes first, or a
+    // frame would begin where another ended.
+    let (io, agent_handover) = ag.into_io();
+    let (mut agent_r, mut agent_w) = tokio::io::split(io);
     let last_touch = Arc::new(std::sync::Mutex::new(None));
     let kill_up = Arc::new(tokio::sync::Notify::new());
     let kill_down = Arc::new(tokio::sync::Notify::new());
@@ -2696,6 +2753,11 @@ async fn relay_stream(
         let last_touch = last_touch.clone();
         async move {
             let _down_done = SendTrueOnDrop(down_done_tx);
+            // What the framed reader had already read from the connection is read first, and
+            // what a read brings past the frame it completes stays for the next one (`recv_frame`
+            // is cancel-safe on this buffer: this select's losing arm drops it mid-frame when
+            // the relay is killed after `fin`, and the loop reads on after an `up_done`).
+            let mut agent_buf = agent_handover;
             enum Ev {
                 Frame(Result<Option<(u8, Vec<u8>)>, AgentError>),
                 UpDone,
@@ -2707,7 +2769,7 @@ async fn relay_stream(
                     return;
                 }
                 let ev = tokio::select! {
-                    f = agent::recv_frame(&mut agent_r) => Ev::Frame(f),
+                    f = agent::recv_frame(&mut agent_r, &mut agent_buf) => Ev::Frame(f),
                     res = up_done_rx.changed(), if fin_seen => {
                         match res {
                             Ok(()) => Ev::UpDone,
@@ -2781,13 +2843,18 @@ async fn command(
     ctx: &Ctx,
     meta: &mut Meta,
     row: &Row,
-    sid: &str,
+    _sid: &str,
     body: Body,
 ) -> Result<Response, BrokerError> {
     let app = &ctx.app;
     let a = app.client(&ctx.client);
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
+    // The body was read off the socket, which may have taken a while: the row and its session
+    // are read again before anything is written or the agent is opened (SEC-STATE-01), so a
+    // command is never attributed to a row's earlier session (a resume's, a delete's).
+    let row = &app.own(&ctx.client, &row.name)?;
+    let sid = session(row)?;
     let plan = rules::plan_command(a, &app.secrets, &m)?;
     app.check_cpu(&app.db(), &ctx.client)?;
     // As the exec below has it: a guest whose workspace is not known to be `rw` (none
@@ -2815,7 +2882,7 @@ async fn command(
         let cid = format!("c-{}", db.next_cmd_id()?);
         let started_ms = crate::now_ms();
         let timeout_at = plan.timeout_ms.map(|t| started_ms + t as i64);
-        db.insert_command(&cid, row.id, sid, now(), started_ms, timeout_at, if plan.detach { "detached" } else { "attached" })?;
+        db.insert_command(&cid, row.id, &sid, now(), started_ms, timeout_at, if plan.detach { "detached" } else { "attached" })?;
         cid
     };
     // Its audit row, written once the guest's agent is open and before the
@@ -2945,7 +3012,9 @@ async fn command(
                 AgentError::Refused { code, .. } => Some(crate::audit::refused(code)),
                 _ => None,
             };
-            let may_have_run = sent.load(Ordering::SeqCst);
+            // A frame the broker could not even build (the request's command does not fit in
+            // one frame) wrote no byte to the guest: nothing can have run.
+            let may_have_run = sent.load(Ordering::SeqCst) && !matches!(e, AgentError::OutgoingTooLarge);
             // The exec was sent and the agent never said `started`: the guest may have run it
             // (a slow start, or an agent that starts it and says nothing). A kept command
             // (the agent's own, with an id) is not forgotten: it is watched and its timeout
@@ -3100,7 +3169,9 @@ async fn command_get(
         }
         let mut ag = open_agent_raw(&app2, &row2).await?;
         ag.send_json(ty::WAIT, &proto::Wait { id: cid2.clone() }).await?;
-        let exit = ag.expect(ty::EXIT, |_, _| Ok(()));
+        // Only the command's `exit` ends the wait (SEC-BOUND-01): any other frame is a guest
+        // speaking out of turn, and the wait fails rather than reading on past its time.
+        let exit = ag.expect(ty::EXIT, |_, _| Err(AgentError::Bad("a frame on a wait that is not its exit")));
         match secs {
             None => exit.await.map(Some),
             Some(s) => match tokio::time::timeout(Duration::from_secs(s), exit).await {
@@ -3109,15 +3180,20 @@ async fn command_get(
             },
         }
     };
+    // For as long as the command's row says `running` (`while_running`, SEC-BOUND-01): its end
+    // written by another hand (the watcher's `lost` after a SIGKILL, a stop) ends the wait here
+    // and now, never `timeout_ms` and `KILL_END_WAIT` past it.
     let mut rx = meta.hangup.clone();
-    let r: Option<Result<Option<Vec<u8>>, AgentError>> = tokio::select! {
-        r = meta.timings.timed("exec", waited) => Some(r),
+    let r: Option<Option<Result<Option<Vec<u8>>, AgentError>>> = tokio::select! {
+        // `Some(None)`: the row's end was written by another hand meanwhile; the table answers.
+        r = app.while_running(&cid, row.id, meta.timings.timed("exec", waited)) => Some(r),
         _ = async { while rx.changed().await.is_ok() {} } => None,
     };
     app.end_use(row.id);
     let Some(r) = r else {
         return Err(BrokerError::client_gone());
     };
+    let r = r.unwrap_or(Ok(None));
     match r {
         Ok(Some(payload)) => {
             if let Some(e) = proto::parse::<proto::Exit>(&payload) {
@@ -3666,7 +3742,7 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
         // A disk grown past the host's limit outside the runner (or under a higher limit
         // before): the guest cannot boot here. The broker's own refusal, with the numbers.
         if code == "disk_too_big" {
-            warn!(runner_status = status, message = %message, what, "the runner refused a start whose disk is over the host's limit for a disk");
+            warn!(runner_status = status, code = "disk_too_big", what, "the runner refused a start whose disk is over the host's limit for a disk");
             return runner::disk_too_big_refusal(&row.name, message);
         }
         // A process of the last session survived SIGKILL and holds the slot: only the
@@ -3895,7 +3971,7 @@ async fn logs(
     // attach have come (`size` less where they start), with `{"running": true}`; one that has
     // ended is read as always, and ends with its exit line.
     let snapshot = (!follow && attached.running).then(|| attached.size.saturating_sub(attached.offset));
-    Ok(lines(ctx, row, &cid, ag, 0, slot, None, Kind::Logs, snapshot))
+    Ok(lines(ctx, row, &cid, ag, 0, slot, None, Kind::Logs { follow }, snapshot))
 }
 
 /// `GET …/console`, `?tail_bytes=N` (SPEC.md, *The console*): the sandbox's serial console
@@ -4092,14 +4168,8 @@ fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: tokio:
                 }
                 Some(Err(e)) => {
                     st.ended = true;
-                    let why = match e {
-                        crate::runner::RunnerError::Unreachable(why) => why,
-                        crate::runner::RunnerError::Refused { code, .. } => code,
-                        // A console's body is a stream: neither is made for it.
-                        crate::runner::RunnerError::TooBig(bytes) => format!("a body of {bytes} bytes over the runner's limit"),
-                        crate::runner::RunnerError::BeforeOwn => "a runner from before a client's own capabilities".into(),
-                    };
-                    warn!(sandbox = %st.fin.sandbox, error = %why, "a console read broke off: its stream ends without its last line");
+                    let (category, status) = e.shape();
+                    warn!(sandbox = %st.fin.sandbox, category, status = status.unwrap_or(0), "a console read broke off: its stream ends without its last line");
                     return Some((Err(std::io::Error::other("the runner's console broke off")), st));
                 }
             };
@@ -4111,11 +4181,12 @@ fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: tokio:
 }
 
 /// What a `Lines` stream is: an attached command's (`plain` on a guest whose
-/// workspace cannot keep a detached command's log), or a logs read.
+/// workspace cannot keep a detached command's log), or a logs read (`follow`,
+/// as the request asked it — the guest's `attached.running` is no proof of it).
 #[derive(Clone, Copy)]
 enum Kind {
     Cmd { plain: bool },
-    Logs,
+    Logs { follow: bool },
 }
 
 /// Written when a streamed response ends, however it ends: the event, the
@@ -4133,6 +4204,8 @@ struct Finish {
     /// connection is its life, so a stream that ends before its exit (the
     /// client hung up) leaves it ended, `lost`.
     plain_cmd: Option<String>,
+    /// File transfer audit is finalized on completion or client disconnect.
+    file_audit: Option<(String, bool)>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -4156,6 +4229,7 @@ impl Finish {
             sent: 0,
             exit: None,
             plain_cmd: None,
+            file_audit: None,
             _slot: slot,
         }
     }
@@ -4165,6 +4239,13 @@ impl Drop for Finish {
     fn drop(&mut self) {
         if let Some(c) = &self.plain_cmd {
             self.app.end_command(c, None, None, false, false, false, true);
+        }
+        if let Some((path, complete)) = &self.file_audit {
+            let mut details = serde_json::Map::new();
+            crate::audit::put(&mut details, "path", path);
+            details.insert("size".into(), json!(self.sent));
+            if !complete { details.insert("aborted".into(), json!(true)); }
+            self.app.audit(&self.client, Some(&self.sandbox), kind::FILES_GET, None, Value::Object(details));
         }
         self.app.end_use(self.row_id);
         let sb = Some(self.sandbox.as_str());
@@ -4188,47 +4269,103 @@ fn streamed(body: Body, ctype: &'static str) -> Response {
     r
 }
 
+/// Whether a guest path is the agent's own directory under `/work`: `/work/.sb` itself or
+/// anything beneath it (SEC-BOUND-02), as the agent's own `not_under_work` sees it: empty
+/// segments and `.` dropped and `..` resolved, so `/work/./.sb`, `/work//.sb/cmd` and
+/// `/work/x/../.sb` are refused as well as the plain form.
+fn under_sb_dir(path: &str) -> bool {
+    use std::path::Component;
+    let mut parts: Vec<&std::ffi::OsStr> = vec![];
+    for c in std::path::Path::new(path).components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(p) => parts.push(p),
+            Component::Prefix(_) => return true,
+        }
+    }
+    parts.len() >= 2 && parts[0] == "work" && parts[1] == ".sb"
+}
+
 /// A file's bytes from the agent's `data` frames, unbuffered. Past the byte
 /// cap the body is aborted, so a client sees a broken transfer rather than a
-/// short file that looks whole.
+/// short file that looks whole. The agent announced the file's `size`: a
+/// transfer that ends without its `end` frame, that sends more than `size`,
+/// that ends with less, or that stalls past the idle deadline is aborted the
+/// same way (SEC-BOUND-03), never closed as a clean 200 that a client would
+/// take for the whole file.
 fn raw_stream(
     ctx: &Ctx,
     row: &Row,
     ag: Agent,
     slot: tokio::sync::OwnedSemaphorePermit,
+    size: u64,
+    path: String,
 ) -> Response {
-    let fin = Arc::new(std::sync::Mutex::new(Finish::new(ctx, "files_get", row, 0, slot)));
+    let mut finish = Finish::new(ctx, "files_get", row, 0, slot);
+    finish.file_audit = Some((path, false));
+    let fin = Arc::new(std::sync::Mutex::new(finish));
     let cap = ctx.app.cfg.limits.stream_byte_cap;
     let app = ctx.app.clone();
     let client = ctx.client.clone();
     let sandbox = row.name.clone();
-    let s = futures_util::stream::unfold(ag, move |mut ag| {
+    let deadline = tokio::time::Instant::now() + crate::agent::waits(crate::KILL_END_WAIT);
+    let s = futures_util::stream::unfold((ag, 0u64, deadline), move |(mut ag, mut got, mut deadline)| {
         let (fin, app, client, sandbox) = (fin.clone(), app.clone(), client.clone(), sandbox.clone());
         async move {
-            let frame = ag.recv().await;
-            let next = ag;
+            let broken = |why: &'static str, next: (Agent, u64, tokio::time::Instant)| {
+                warn!(sandbox = %sandbox, why, "file read aborted; the body is broken off");
+                Some((Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why)), next))
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return broken("the guest stopped sending the file", (ag, got, deadline));
+            }
+            let frame = match tokio::time::timeout_at(deadline, ag.recv()).await {
+                Ok(frame) => frame,
+                Err(_) => return broken("the guest stopped sending the file", (ag, got, deadline)),
+            };
             match frame {
                 Ok(Some((ty::DATA, payload))) => {
+                    if got.saturating_add(payload.len() as u64) > size {
+                        return broken("more bytes than the file's announced size", (ag, got, deadline));
+                    }
                     let mut f = fin.lock().unwrap_or_else(|e| e.into_inner());
-                    if f.sent + payload.len() as u64 > cap {
+                    if f.sent.saturating_add(payload.len() as u64) > cap {
                         drop(f);
                         let l = [("client", client.as_ref()), ("op", "files_get")];
                         app.metrics.inc("hostside_stream_truncated_total", &l);
                         warn!(sandbox = %sandbox, cap, "file read aborted at the byte cap");
-                        return Some((Err(std::io::Error::other("byte cap reached")), next));
+                        return Some((Err(std::io::Error::other("byte cap reached")), (ag, got, deadline)));
                     }
                     f.sent += payload.len() as u64;
                     drop(f);
-                    Some((Ok(Bytes::from(payload)), next))
+                    got += payload.len() as u64;
+                    if !payload.is_empty() {
+                        deadline = tokio::time::Instant::now() + crate::agent::waits(crate::KILL_END_WAIT);
+                    }
+                    Some((Ok(Bytes::from(payload)), (ag, got, deadline)))
                 }
-                Ok(Some((ty::END, _))) | Ok(None) => None,
+                Ok(Some((ty::END, _))) => match got == size {
+                    true => {
+                        if let Some((_, complete)) = &mut fin.lock().unwrap_or_else(|e| e.into_inner()).file_audit {
+                            *complete = true;
+                        }
+                        None
+                    }
+                    false => broken("fewer bytes than the file's announced size", (ag, got, deadline)),
+                },
+                // The connection closed before the file's end: a guest that went, or one that
+                // would not finish. Never a clean end of a 200.
+                Ok(None) => broken("the connection closed before the file's end", (ag, got, deadline)),
                 Ok(Some((ty::ERROR, payload))) => {
                     let e = agent::error_of(&payload).map(|e| e.code).unwrap_or_default();
                     // The agent's word if it is shaped like one: never a guest's own text as a log field.
                     warn!(sandbox = %sandbox, code = agent::word(&e), "the agent refused mid-read; the body is aborted");
-                    Some((Err(std::io::Error::other("the agent refused")), next))
+                    Some((Err(std::io::Error::other("the agent refused")), (ag, got, deadline)))
                 }
-                Ok(Some(_)) | Err(_) => Some((Err(std::io::Error::other("a broken transfer")), next)),
+                Ok(Some(_)) | Err(_) => Some((Err(std::io::Error::other("a broken transfer")), (ag, got, deadline))),
             }
         }
     });
@@ -4296,6 +4433,8 @@ struct Lines {
     /// killed by the broker's own timer).
     deadline: Option<Instant>,
     kill_sent: bool,
+    /// Idle deadline for draining output after a command finishes or following the daemon log.
+    end_read_deadline: Option<tokio::time::Instant>,
     kind: Kind,
     /// A snapshot of a running command's log (`follow=false`): the output bytes still to come
     /// before the stream ends with `{"running": true}`. `None`: a follow.
@@ -4374,7 +4513,7 @@ impl Lines {
     fn capped(&mut self) {
         let l = [("client", &*self.client_name), ("op", self.fin.op)];
         self.app.metrics.inc("hostside_stream_truncated_total", &l);
-        if matches!(self.kind, Kind::Logs) {
+        if matches!(self.kind, Kind::Logs { .. }) {
             let who = if self.cid == proto::DAEMON_ID { "the daemon" } else { "the command" };
             warn!(sandbox = %self.sandbox, cap = self.cap, "a logs read was cut at the byte cap");
             let msg = format!("output cut at {} bytes; the read ended ({who} was not touched)", self.cap);
@@ -4387,6 +4526,94 @@ impl Lines {
 
     fn plain(&self) -> bool {
         matches!(self.kind, Kind::Cmd { plain: true })
+    }
+
+    /// The agent's next frame. A detached-backed command's is read for as long as its row says
+    /// `running` (`App::while_running`): `None` once it does not, its end written by another
+    /// hand (the watcher's `lost` after a SIGKILL, a stop), so a stream never hangs on a guest
+    /// that will not speak past its command's end (SEC-BOUND-01). A plain exec has no watcher:
+    /// its connection is its life.
+    async fn recv(&mut self) -> Option<Result<Option<(u8, Vec<u8>)>, AgentError>> {
+        let is_logs = matches!(self.kind, Kind::Logs { .. });
+        let follow = matches!(self.kind, Kind::Logs { follow: true });
+        // Only a follow of the daemon log is the client's own open-ended call on a service
+        // that may stay quiet for hours: no idle deadline, as before (the client ends it).
+        // A `follow=false` read of it is a snapshot like any other.
+        if self.plain() || (follow && self.cid == proto::DAEMON_ID) {
+            return Some(self.agent.recv().await);
+        }
+        if self.end_read_deadline.is_none() {
+            // Any non-follow logs read is its idle deadline's, not the row's `running` and
+            // not the guest's `attached.running` (root in the guest can say either): a
+            // snapshot of a command that runs, one the guest claims has ended, and a daemon
+            // log's snapshot are all bounded, and a read that keeps receiving non-empty
+            // frames resets the deadline as it drains (SEC-BOUND-01).
+            let snapshot = matches!(self.kind, Kind::Logs { follow: false });
+            if !snapshot {
+                if let Some(frame) = self.app.while_running(&self.cid, self.fin.row_id, self.agent.recv()).await {
+                    return Some(frame);
+                }
+                let row = self.app.db().command_on(&self.cid, self.fin.row_id).ok().flatten();
+                let finished = if is_logs {
+                    // Historical logs drain with an idle deadline, including untracked logs.
+                    row.as_ref().is_none_or(|c| c.status == "finished")
+                } else {
+                    row.is_some_and(|c| c.status == "finished")
+                };
+                if !finished {
+                    return None;
+                }
+            }
+            self.end_read_deadline = Some(tokio::time::Instant::now() + crate::agent::waits(crate::KILL_END_WAIT));
+        }
+        let deadline = self.end_read_deadline?;
+        let why = if is_logs { "logs output" } else { "command output after its end" };
+        if tokio::time::Instant::now() >= deadline {
+            return Some(Err(AgentError::TimedOut(why)));
+        }
+        match tokio::time::timeout_at(deadline, self.agent.recv()).await {
+            Ok(frame) => {
+                if !self.stream_capped
+                    && !self.pending_cap
+                    && matches!(&frame, Ok(Some((ty::STDOUT | ty::STDERR, payload))) if !payload.is_empty())
+                {
+                    self.end_read_deadline = Some(tokio::time::Instant::now() + crate::agent::waits(crate::KILL_END_WAIT));
+                }
+                Some(frame)
+            }
+            Err(_) => Some(Err(AgentError::TimedOut(why))),
+        }
+    }
+
+    /// A plain exec that did not say its `exit` within `KILL_END_WAIT` of its SIGKILL: the
+    /// command is lost, its row ended here, and the stream ends with that said.
+    async fn abort_lost(&mut self) {
+        warn!(sandbox = %self.sandbox, cmd = %self.cid, "a command did not end within KILL_END_WAIT of its SIGKILL; it is lost");
+        self.app.end_command(&self.cid, None, None, false, false, false, true);
+        self.fail(BrokerError::upstream("the command did not end after its SIGKILL; it is lost"));
+    }
+
+    /// A detached-backed command whose row ended while this stream read it: the table's exit
+    /// if there is one, else an error line. Nothing is read from the agent after it.
+    async fn ended_elsewhere(&mut self) {
+        self.flush_carry();
+        if self.pending_cap {
+            self.pending_cap = false;
+            self.capped();
+            if self.done { return; }
+        }
+        let c = self.app.db().command_on(&self.cid, self.fin.row_id).ok().flatten();
+        match c {
+            Some(c) if c.status == "finished" => {
+                let d = c.ended_ms.zip(c.started_ms).map(|(e, s)| e - s);
+                self.agent_capped(c.capped);
+                self.fin.exit = c.exit_code;
+                let mut line = exit_line(Some(&c), c.exit_code, d);
+                if self.stream_capped || c.capped { line["capped"] = json!(true); }
+                self.last(line);
+            }
+            _ => self.fail(BrokerError::upstream("the command ended before its end was read; it is lost")),
+        }
     }
 
     /// A plain exec is killed on its own connection (`kill`); a detached
@@ -4406,7 +4633,10 @@ impl Lines {
         }
         .await;
         if let Err(e) = r {
-            warn!(sandbox = %self.sandbox, cmd = %self.cid, error = ?e, "could not kill the command");
+            // The shape of the failure alone (SEC-LOG-01): never the guest's own words.
+            let (category, code, status) = e.shape();
+            warn!(sandbox = %self.sandbox, cmd = %self.cid, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
+                  "could not kill the command");
         }
     }
 
@@ -4442,7 +4672,7 @@ impl Lines {
         let c = self.app.db().command_on(&self.cid, self.fin.row_id).ok().flatten();
         let d = match self.kind {
             Kind::Cmd { .. } => Some(self.started.elapsed().as_millis() as i64),
-            Kind::Logs => c.as_ref().and_then(|c| Some(c.ended_ms? - c.started_ms?)),
+            Kind::Logs { .. } => c.as_ref().and_then(|c| Some(c.ended_ms? - c.started_ms?)),
         };
         self.fin.exit = code;
         let mut line = exit_line(c.as_ref(), code, d);
@@ -4496,7 +4726,7 @@ fn lines(
 ) -> Response {
     let op = match kind {
         Kind::Cmd { .. } => "cmd",
-        Kind::Logs => "logs",
+        Kind::Logs { .. } => "logs",
     };
     let mut fin = Finish::new(ctx, op, row, bytes_in, slot);
     if matches!(kind, Kind::Cmd { plain: true }) {
@@ -4518,6 +4748,7 @@ fn lines(
         fin,
         deadline,
         kill_sent: false,
+        end_read_deadline: None,
         kind,
         snapshot_left: snapshot,
     };
@@ -4536,38 +4767,53 @@ fn lines(
                 st.capped();
                 continue;
             }
+            let deadline = st.deadline;
             let sleep = async {
-                match st.deadline {
+                match deadline {
                     Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
-                _ = sleep, if st.deadline.is_some() && !st.kill_sent => {
+                _ = sleep, if st.deadline.is_some() => {
+                    if st.kill_sent {
+                        st.abort_lost().await;
+                        continue;
+                    }
                     st.kill_sent = true;
                     info!(sandbox = %st.sandbox, cmd = %st.cid, "a command reached its timeout_ms; killing it");
                     // Marked before the kill goes, as the broker's own timer does
                     // (`App::arm_timeout`).
                     st.app.mark_timed_out(&st.cid, st.fin.row_id);
                     st.kill_now("SIGKILL").await;
+                    // The kill went, so the end is due now: a second deadline of `KILL_END_WAIT`
+                    // (SEC-BOUND-01), past which a guest that has not said `exit` has the command lost.
+                    st.deadline = Some(Instant::now() + crate::agent::waits(crate::KILL_END_WAIT));
                 }
-                frame = st.agent.recv() => match frame {
-                    Ok(Some((ty::STDOUT, p))) => st.output("stdout", &p),
-                    Ok(Some((ty::STDERR, p))) => st.output("stderr", &p),
-                    Ok(Some((ty::EXIT, p))) => st.exited(&p).await,
-                    Ok(Some((ty::ERROR, p))) => {
+                frame = st.recv() => match frame {
+                    None => st.ended_elsewhere().await,
+                    Some(Ok(Some((ty::STDOUT, p)))) => st.output("stdout", &p),
+                    Some(Ok(Some((ty::STDERR, p)))) => st.output("stderr", &p),
+                    Some(Ok(Some((ty::EXIT, p)))) => st.exited(&p).await,
+                    Some(Ok(Some((ty::ERROR, p)))) => {
+                        // An `error` frame whose body does not read is a frame the protocol
+                        // does not have, the guest speaking it: the same answer a bad frame
+                        // the broker reads itself takes (`Agent::expect`'s), not the
+                        // broker's own fault.
                         let e = agent::error_of(&p)
                             .map(|e| agent::map_word(&e.code, e.message, "a command's stream"))
-                            .unwrap_or_else(BrokerError::internal);
+                            .unwrap_or_else(|| {
+                                agent::map_refusal(AgentError::Bad("an error that does not read"), "a command's stream")
+                            });
                         st.fail(e);
                     }
-                    Ok(Some(_)) => {}
+                    Some(Ok(Some(_))) => {}
                     // A frame cut in two is the guest going mid-write: the same end a clean
                     // close takes (the carry flushed, a plain command lost, a detached one's
                     // table the last word). A whole-but-wrong frame is the guest speaking:
                     // the arm below.
-                    Ok(None) | Err(AgentError::Gone) => st.gone().await,
-                    Err(e) => st.fail(agent::map_refusal(e, "a command's stream")),
+                    Some(Ok(None)) | Some(Err(AgentError::Gone)) => st.gone().await,
+                    Some(Err(e)) => st.fail(agent::map_refusal(e, "a command's stream")),
                 },
             }
         }

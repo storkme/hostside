@@ -624,7 +624,7 @@ pub fn plan_create(
         None => (None, None, None),
         Some(Value::Object(s)) if s.len() == 1 => match s.iter().next() {
             Some((k, Value::Object(g))) if k == "git" => {
-                (Some(git_source(g, &profiles, &names, &profile)?), None, None)
+                (Some(git_source(secrets, g, &profiles, &names, &profile)?), None, None)
             }
             Some((k, Value::String(n))) if k == "from" && valid_id(n) => (None, Some(n.clone()), None),
             Some((k, Value::String(n))) if k == "environment" && valid_env_name(n) => (None, None, Some(n.clone())),
@@ -1013,6 +1013,7 @@ fn opt_pos(m: &Map<String, Value>, old: &'static str, new: &'static str) -> Resu
 /// profile, which would refuse another host too; this check refuses it
 /// before a guest is booted, and says why.
 fn git_source(
+    secrets: &Secrets,
     g: &Map<String, Value>,
     profiles: &[String],
     names: &[String],
@@ -1039,6 +1040,7 @@ fn git_source(
              percent-encoding or trailing dot",
         )
     })?;
+    let decoded_suffix = decode_git_suffix(&rest[authority.len()..])?;
     if !host_allowed(profile, &host) && !names.is_empty() {
         // The network as the switch rule's message names it: profiles joined by `+`, then the names.
         return Err(BrokerError::refused(format!(
@@ -1053,6 +1055,16 @@ fn git_source(
             crate::profiles::joined(profiles)
         )));
     }
+    // The whole URL, path and query included (SEC-CRED-03, HS-225): a token in a query
+    // parameter or a path segment is a credential as much as one in the authority, and the
+    // clone would send it out of the guest to the host. Checked on both the raw and
+    // percent-decoded URL for every client: a git source is public by the rules above already.
+    secrets.check(url.as_bytes(), "source.git.url")?;
+    let mut decoded_url = Vec::with_capacity("https://".len() + authority.len() + decoded_suffix.len());
+    decoded_url.extend_from_slice(b"https://");
+    decoded_url.extend_from_slice(authority.as_bytes());
+    decoded_url.extend_from_slice(&decoded_suffix);
+    secrets.check(&decoded_url, "source.git.url")?;
     let depth = match g.get("depth") {
         None => 1,
         Some(d) => d
@@ -1071,22 +1083,63 @@ fn git_source(
                     "source.git.revision must match ^[A-Za-z0-9._/-]{1,200}$",
                 ));
             }
+            secrets.check(r.as_bytes(), "source.git.revision")?;
             Some(r.to_string())
         }
     };
     Ok(GitSource { url: url.to_string(), depth, revision })
 }
 
+/// Percent-decodes the path/query/fragment of a git URL: valid `%XX` escapes are
+/// decoded, while a malformed `%` or a decoded control or non-space whitespace character
+/// is refused (`%20` is allowed for paths such as Azure DevOps projects with spaces).
+fn decode_git_suffix(suffix: &str) -> Result<Vec<u8>, BrokerError> {
+    let b = suffix.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = suffix
+                .get(i + 1..i + 3)
+                .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or_else(|| BrokerError::refused("source.git.url contains a malformed percent-escape"))?;
+            let v = u8::from_str_radix(hex, 16)
+                .map_err(|_| BrokerError::refused("source.git.url contains a malformed percent-escape"))?;
+            if v.is_ascii_control() {
+                return Err(BrokerError::refused(
+                    "source.git.url contains a percent-encoded control character",
+                ));
+            }
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&out) {
+        if s.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' ')) {
+            return Err(BrokerError::refused(
+                "source.git.url contains a percent-encoded control or whitespace character",
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// The host of a git URL's authority, lowercased, if nothing about it is
-/// ambiguous: only DNS-name characters, non-empty labels, and no port, IPv6
-/// brackets, percent-encoding, backslash or trailing dot (which URL parsers,
-/// git and the guest's proxy might each read differently).
+/// ambiguous: a name the runner's policy would take (`names::name_fault`, the
+/// rule of crates/proxy/src/name.rs, the one the config's profiles and a
+/// client's own names are judged by), and nothing else. That rules out a
+/// port, IPv6 brackets, percent-encoding, a backslash and a trailing dot,
+/// and every IPv4 literal a resolver or git might read as one — not only a
+/// dotted quad (`192.0.2.4`) but a shorthand (`127.1`, `1.2.3`), octal
+/// (`0177.0.0.1`), hex (`0x7f.0.0.1`) or a bare integer (`0x7f000001`,
+/// `2130706433`), none of which has a dot or ends in a label that is not a
+/// digit — and a `*`, which only a policy entry's wildcard may carry.
 fn git_host(authority: &str) -> Option<String> {
     let host = authority.to_ascii_lowercase();
-    let ok = host
-        .split('.')
-        .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    ok.then_some(host)
+    (!host.contains('*') && hostside_frame::names::name_fault(&host).is_none()).then_some(host)
 }
 
 /// Does the profile let the VM reach `host` (lowercase)? `deny-all` allows no
@@ -2051,7 +2104,8 @@ mod tests {
             ("bot", "github", "https://GitHub.COM/o/r.git"),
             ("bot", "github", "https://github.com?x=1"),
             ("assistant", "open", "https://anything.example/o/r"),
-            ("assistant", "open", "https://192.0.2.7/o/r"),
+            ("assistant", "open", "https://dev.azure.com/o/r"),
+            ("assistant", "open", "https://my-git.example.com/o/r"),
             ("assistant", "wild", "https://git.example.org/o/r"),
             ("assistant", "wild", "https://a.b.example.org/o/r"),
             ("assistant", "wild", "https://docs.rs/o/r"),
@@ -2075,6 +2129,14 @@ mod tests {
             ("bot", "github", "https://github%2ecom/o/r"),
             ("bot", "github", "https://github.com\\.evil.example/o/r"),
             ("assistant", "open", "https://[::1]/o/r"),
+            ("assistant", "open", "https://192.0.2.4/o/r"),
+            ("assistant", "open", "https://192.0.2.7/o/r"),
+            ("assistant", "open", "https://127.1/o/r"),
+            ("assistant", "open", "https://1.2.3/o/r"),
+            ("assistant", "open", "https://0177.0.0.1/o/r"),
+            ("assistant", "open", "https://0x7f.0.0.1/o/r"),
+            ("assistant", "open", "https://0x7f000001/o/r"),
+            ("assistant", "open", "https://2130706433/o/r"),
             ("assistant", "open", "https://host:8080/o/r"),
             ("assistant", "open", "https://under_score.example/o/r"),
         ] {
@@ -2087,6 +2149,54 @@ mod tests {
             "a git source must come from a host the create profile allows; \
              profile github doesn't allow gitlab.com"
         );
+    }
+
+    #[test]
+    fn git_source_decodes_valid_percent_escapes_and_checks_secrets() {
+        let secret = join(&["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"]);
+        // Legitimate percent-encoded repository paths are accepted and kept verbatim.
+        for (client, profile, url) in [
+            ("bot", "github", "https://github.com/org/my%20repo"),
+            ("assistant", "open", "https://dev.azure.com/org/My%20Project/_git/repo"),
+            ("bot", "github", "https://github.com/org/c%2B%2B"),
+            ("bot", "github", "https://github.com/org/caf%C3%A9"),
+        ] {
+            let p = plan(client, json!({"profile": profile, "source": {"git": {"url": url}}}));
+            assert!(p.is_ok(), "{url}: {p:?}");
+            assert_eq!(p.unwrap().source_git.unwrap().url, url);
+        }
+        // Malformed percent-escapes and decoded control/non-space-whitespace chars are refused
+        // with a message naming the reason.
+        for (url, needle) in [
+            ("https://github.com/o/r%", "percent"),
+            ("https://github.com/o/r%2", "percent"),
+            ("https://github.com/o/r%ZZ", "percent"),
+            ("https://github.com/o/r%+1", "percent"),
+            ("https://github.com/o/r%00", "control"),
+            ("https://github.com/o/r%09", "control"),
+            ("https://github.com/o/r%0a", "control"),
+            ("https://github.com/o/r%0D", "control"),
+            ("https://github.com/o/r%7f", "control"),
+            ("https://github.com/o/r%C2%85", "control"),
+            ("https://github.com/o/r%C2%A0", "whitespace"),
+        ] {
+            let e = plan("bot", json!({"profile": "github", "source": {"git": {"url": url}}})).unwrap_err();
+            assert_eq!(e.code, "broker_refused", "{url}");
+            assert!(e.message.contains(needle), "{url}: {}", e.message);
+        }
+        // Raw unencoded spaces and percent-encoding in the authority stay refused.
+        for url in ["https://github.com/org/my repo", "https://github%2ecom/o/r"] {
+            assert_eq!(refused("bot", json!({"profile": "github", "source": {"git": {"url": url}}})), "broker_refused", "{url}");
+        }
+        // Percent-encoded secrets and raw secrets are refused as broker_secret (including for trusted clients).
+        for url in [
+            format!("https://github.com/o/{}", secret.replace('_', "%5F")),
+            format!("https://github.com/o/r?token%3D{}%20x", secret.replace('_', "%5F")),
+            format!("https://github.com/o/my%20repo?token={secret}"),
+        ] {
+            assert_eq!(refused("bot", json!({"profile": "github", "source": {"git": {"url": url}}})), "broker_secret", "{url}");
+        }
+        assert_eq!(refused("bot", json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": secret}}})), "broker_secret");
     }
 
     #[test]

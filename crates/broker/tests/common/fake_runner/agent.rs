@@ -331,6 +331,12 @@ fn exec(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Exec) {
         }
         return;
     }
+    {
+        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
+        if g.silent_ready_after_started {
+            g.silent_ready = true;
+        }
+    }
     if let At::Plain(h) = &at {
         // The host's way: a `kill`, or its going, ends a plain command.
         let (f3, vm3, at3) = (f.clone(), vm.to_string(), at.clone());
@@ -342,7 +348,9 @@ fn exec(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Exec) {
             match recv(&f3, &vm3, &mut reader) {
                 Some((ty::KILL, p)) => {
                     let s = proto::parse::<proto::Signal>(&p).map(|k| k.signal).unwrap_or_default();
-                    kill(&f3, &vm3, &at3, &signal_name(&s));
+                    if !f3.lock().unwrap_or_else(|e| e.into_inner()).kill_ignored {
+                        kill(&f3, &vm3, &at3, &signal_name(&s));
+                    }
                 }
                 Some(_) => {}
                 None => {
@@ -514,7 +522,7 @@ fn run_program(f: FakeRef, vm: String, at: At) {
 /// The records from `from` output bytes on, as the agent's follower sends
 /// them: a record that starts before `from` gives its rest, in its own
 /// stream, and records of one stream go together into a frame, up to 64 KiB.
-fn records_from(log: &[(u8, Vec<u8>)], from: u64) -> Vec<(u8, Vec<u8>)> {
+fn records_from(log: &[(u8, Vec<u8>)], from: u64, coalesce: bool) -> Vec<(u8, Vec<u8>)> {
     let mut pos = 0u64;
     let mut out: Vec<(u8, Vec<u8>)> = vec![];
     for (stream, bytes) in log {
@@ -523,7 +531,7 @@ fn records_from(log: &[(u8, Vec<u8>)], from: u64) -> Vec<(u8, Vec<u8>)> {
             let skip = from.saturating_sub(pos) as usize;
             let rest = &bytes[skip..];
             match out.last_mut() {
-                Some((s, b)) if s == stream && b.len() + rest.len() <= DATA_MAX => b.extend_from_slice(rest),
+                Some((s, b)) if coalesce && s == stream && b.len() + rest.len() <= DATA_MAX => b.extend_from_slice(rest),
                 _ => out.push((*stream, rest.to_vec())),
             }
         }
@@ -538,26 +546,32 @@ fn records_from(log: &[(u8, Vec<u8>)], from: u64) -> Vec<(u8, Vec<u8>)> {
 fn follow(f: &FakeRef, vm: &str, stream: &mut UnixStream, at: &At, from: u64, with_output: bool) {
     let mut sent = from;
     loop {
-        let (frames, exit, wake) = {
+        let (frames, exit, wake, delay_ms, stall) = {
             let g = f.lock().unwrap_or_else(|e| e.into_inner());
-            match at {
+            let coalesce = !with_output || g.follow_frame_delay_ms == 0;
+            let (frames, exit, wake) = match at {
                 At::Plain(h) => match g.plain.get(h) {
-                    Some(c) => (records_from(&c.log, sent), c.exit.clone(), Some(c.wake.clone())),
+                    Some(c) => (records_from(&c.log, sent, coalesce), c.exit.clone(), Some(c.wake.clone())),
                     None => return,
                 },
                 At::Detached(id) => match g.vms.get(vm).and_then(|v| v.ws.cmds.get(id)) {
-                    Some(c) => (records_from(&c.log, sent), c.exit.clone(), Some(c.wake.clone())),
+                    Some(c) => (records_from(&c.log, sent, coalesce), c.exit.clone(), Some(c.wake.clone())),
                     None => return,
                 },
                 At::Daemon => match g.vms.get(vm).and_then(|v| v.ws.daemon.as_ref()) {
-                    Some(c) => (records_from(&c.log, sent), c.exit.clone(), Some(c.wake.clone())),
+                    Some(c) => (records_from(&c.log, sent, coalesce), c.exit.clone(), Some(c.wake.clone())),
                     None => return,
                 },
-            }
+            };
+            (frames, exit, wake, g.follow_frame_delay_ms, g.stalled_follow_after_exit)
         };
+        let snapshot_stall = f.lock().unwrap_or_else(|e| e.into_inner()).stalled_snapshot;
         if with_output {
             let cut = f.lock().unwrap_or_else(|e| e.into_inner()).cut_frame.clone();
             for (stream_ty, bytes) in &frames {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
                 if cut.as_deref() == Some(ty::name(*stream_ty)) {
                     // A frame cut in two: the header promises a body the connection never
                     // carries, and the connection goes (the caller returns and drops it), as
@@ -578,7 +592,66 @@ fn follow(f: &FakeRef, vm: &str, stream: &mut UnixStream, at: &At, from: u64, wi
         } else {
             sent += frames.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
         }
+        if exit.is_none() && with_output {
+            // A running command whose guest announced bytes it will not send, then went quiet
+            // or dribbles empty frames: what a snapshot read of it waits on.
+            match snapshot_stall {
+                Some("silent") => {
+                    let mut b = [0u8; 64];
+                    while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+                    return;
+                }
+                Some("empty") => {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(80));
+                        if send(f, vm, stream, ty::STDOUT, b"").is_err() {
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(exit) = exit {
+            if with_output {
+                match stall {
+                    Some("silent") => {
+                        let mut b = [0u8; 64];
+                        while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+                        return;
+                    }
+                    Some("empty") => {
+                        let mut i = 0u32;
+                        loop {
+                            std::thread::sleep(Duration::from_millis(80));
+                            let r = if i.is_multiple_of(2) {
+                                send(f, vm, stream, ty::STDOUT, b"")
+                            } else {
+                                send(f, vm, stream, 0x7e, b"{}")
+                            };
+                            if r.is_err() {
+                                return;
+                            }
+                            i += 1;
+                        }
+                    }
+                    Some("flood") => {
+                        loop {
+                            std::thread::sleep(Duration::from_millis(40));
+                            if send(f, vm, stream, ty::STDOUT, b"0123456789abcdef0123456789abcdef\n").is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if f.lock().unwrap_or_else(|e| e.into_inner()).stream_bad_error {
+                    // A guest's `error` frame the broker cannot read: whole, of the right
+                    // type, but its payload is no `proto::Error` JSON.
+                    let _ = send(f, vm, stream, ty::ERROR, b"not json");
+                    return;
+                }
+            }
             let _ = send_json(f, vm, stream, ty::EXIT, &exit);
             return;
         }
@@ -604,12 +677,14 @@ fn attach(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: Attach) {
     let Some((bytes, running)) = with_cmd(f, vm, &at, |c| (c.bytes, c.running())) else {
         return refuse(f, vm, stream, code::NO_SUCH_COMMAND, "no command of this guest has that id");
     };
+    let pad = f.lock().unwrap_or_else(|e| e.into_inner()).attach_size_pad;
+    let running = running && !f.lock().unwrap_or_else(|e| e.into_inner()).attached_running_lie;
     let from = match (req.offset, req.tail) {
         (Some(o), None) => o.min(bytes),
         (None, Some(t)) => bytes.saturating_sub(t),
         _ => 0,
     };
-    if send_json(f, vm, stream, ty::ATTACHED, &Attached { offset: from, size: bytes, running }).is_err() {
+    if send_json(f, vm, stream, ty::ATTACHED, &Attached { offset: from, size: bytes + pad, running }).is_err() {
         return;
     }
     follow(f, vm, stream, &at, from, true);
@@ -683,6 +758,10 @@ fn cmd_kill(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::CmdKill)
         return;
     }
     let _ = send_json(f, vm, stream, ty::OK, &Ok { running: Some(running), ..Default::default() });
+    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
+    if g.silent_ready_after_kill {
+        g.silent_ready = true;
+    }
 }
 
 fn cmd_forget(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::CmdForget) {
@@ -947,13 +1026,56 @@ fn files_get(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: FilesGet) {
     if data.len() as u64 > GET_MAX {
         return refuse(f, vm, stream, code::TOO_LARGE, "the file is over the cap");
     }
-    if send_json(f, vm, stream, ty::FILE, &proto::File { size: data.len() as u64 }).is_err() {
+    let fault = f.lock().unwrap_or_else(|e| e.into_inner()).get_fault.take();
+    let mut size = data.len() as u64;
+    let mut data = data;
+    match fault {
+        Some("short") | Some("empty") => size += 1,
+        Some("long") => data.push(b'!'),
+        _ => {}
+    }
+    if send_json(f, vm, stream, ty::FILE, &proto::File { size }).is_err() {
+        return;
+    }
+    if fault == Some("stall") {
+        let mut b = [0u8; 64];
+        while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+        return;
+    }
+    if fault == Some("slow") {
+        for chunk in data.chunks(1) {
+            std::thread::sleep(Duration::from_millis(600));
+            if send(f, vm, stream, ty::DATA, chunk).is_err() {
+                return;
+            }
+        }
+        let _ = send(f, vm, stream, ty::END, b"{}");
         return;
     }
     for chunk in data.chunks(DATA_MAX) {
         if send(f, vm, stream, ty::DATA, chunk).is_err() {
             return;
         }
+    }
+    match fault {
+        Some("no_end") => {
+            // The connection goes without the `end` frame: a guest that died mid-transfer.
+            return;
+        }
+        Some("stall_mid") => {
+            let mut b = [0u8; 64];
+            while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
+            return;
+        }
+        Some("empty") => {
+            loop {
+                std::thread::sleep(Duration::from_millis(80));
+                if send(f, vm, stream, ty::DATA, b"").is_err() {
+                    return;
+                }
+            }
+        }
+        _ => {}
     }
     let _ = send(f, vm, stream, ty::END, b"{}");
 }

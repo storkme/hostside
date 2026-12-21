@@ -298,6 +298,16 @@ pub fn check(
     runner: Option<&RunnerConfig>,
     gateway: Option<&GatewayConfig>,
 ) -> Vec<Finding> {
+    check_with_user(broker, runner, gateway, &|name| hostside_runner::linux::resolve_uid(name).map_err(|e| e.to_string()))
+}
+
+/// Compare configurations using the supplied user lookup, including for off-host checks.
+pub fn check_with_user(
+    broker: &BrokerConfig,
+    runner: Option<&RunnerConfig>,
+    gateway: Option<&GatewayConfig>,
+    user: &dyn Fn(&str) -> Result<u32, String>,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (client, a) in &broker.clients {
         grants(a, client, gateway, &mut findings);
@@ -305,6 +315,7 @@ pub fn check(
     let Some(runner) = runner else {
         return findings;
     };
+    slot_uid_collisions(broker, runner, gateway, user, &mut findings);
     let Some(name) = matched_runner(broker, runner) else {
         findings.push(Finding::error(
             File::Broker,
@@ -334,6 +345,50 @@ pub fn check(
         }
     }
     findings
+}
+
+/// Compare every service identity, including clients assigned to other runners, to this runner's pools.
+fn slot_uid_collisions(
+    broker: &BrokerConfig,
+    runner: &RunnerConfig,
+    gateway: Option<&GatewayConfig>,
+    user: &dyn Fn(&str) -> Result<u32, String>,
+    findings: &mut Vec<Finding>,
+) {
+    let runner_name = matched_runner(broker, runner).map(str::to_owned)
+        .unwrap_or_else(|| runner.listen.path.display().to_string());
+    let mut identities: Vec<(File, String, Result<u32, String>)> = Vec::new();
+    for (name, client) in &broker.clients {
+        identities.push((File::Broker, format!("clients.{name}.listen.uid"), client.listen.uid.resolve_with(user)));
+    }
+    if let Some(control) = &broker.control {
+        identities.push((File::Broker, "control.listen.uid".into(), control.listen.uid.resolve_with(user)));
+    }
+    let resolve_string = |name: &str| name.parse::<u32>().map_err(|_| ()).or_else(|_| user(name).map_err(|_| ()));
+    identities.push((File::Runner, "listen.uid (broker runner-listen)".into(), resolve_string(&runner.listen.uid).map_err(|_| "unresolved".into())));
+    if let Some(uid) = &runner.cap_service_uid {
+        let resolved = match uid {
+            hostside_runner::config::Uid::Number(n) => Ok(*n),
+            hostside_runner::config::Uid::Name(name) => user(name),
+        };
+        identities.push((File::Runner, "cap_service_uid (gateway service)".into(), resolved));
+    }
+    if let Some(gateway) = gateway {
+        identities.push((File::Gateway, "listen.runner_uid".into(), gateway.listen.runner_uid.resolve_with(user)));
+        for (name, caller) in &gateway.host_callers {
+            identities.push((File::Gateway, format!("host_callers.{name}.listen.uid"), caller.listen.uid.resolve_with(user)));
+        }
+    }
+    for (file, role, uid) in identities {
+        let Ok(uid) = uid else { continue };
+        for (pool, base) in [("vm_uid_base", Some(runner.vm_uid_base)), ("proxy_uid_base", Some(runner.proxy_uid_base)), ("cap_uid_base", runner.cap_uid_base)] {
+            let Some(base) = base else { continue };
+            let end = u64::from(base) + u64::from(runner.slots);
+            if u64::from(uid) >= u64::from(base) && u64::from(uid) < end {
+                findings.push(Finding::error(file, &role, format!("uid {uid} collides with runner {runner_name:?} {pool} slot pool [{base}, {end}); assign a UID outside this range")));
+            }
+        }
+    }
 }
 
 /// The broker's runner whose `socket` is the runner file's `listen.path`.

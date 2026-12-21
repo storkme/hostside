@@ -273,7 +273,9 @@ its own.</p>
 <code>/etc/tmpfiles.d</code>, <code>/opt</code>, <code>/var/lib</code>, …) is 0755 root:root whatever the
 umask; then <code>systemctl daemon-reload</code>.</p>
 <p>It never touches: a config file, a key or a fragment (<code>--check</code> and the
-<code>hostside-check</code> at the end of an install only read them); an existing directory's owner or mode;
+<code>hostside-check</code> at the end of an install only read them); an existing directory's owner or mode,
+except <code>/var/lib/hostside-runner</code>, which the installer sets to root:root 0700 even when it
+already exists, to protect guest disks and satisfy the runner's state directory check;
 <code>/var/lib/hostside</code> and <code>/var/lib/hostside-gateway</code>, which the units'
 <code>StateDirectory=</code> makes, 0700, at the first start; everything in
 <code>/var/lib/hostside-runner</code> but the two files it replaces there,

@@ -475,12 +475,16 @@ run_inner() {
         printf '127.0.0.1 private.proof.example.com private.proof.example.com.\n' >> /etc/hosts
     fi
 
+    install -d -o 0 -g 0 -m 0700 /var/lib/hostside-runner
     mkdir -p /opt/hostside-runner /opt/hostside /etc/hostside \
              /var/lib/hostside-runner/images /var/lib/hostside \
              /run/hostside-runner /run/hostside-gateway /run/hostside-tool /opt/hostside-gateway /etc/hostside-gateway/keys /var/lib/hostside-gateway \
              /var/lib/mock-github/repos \
              /run/hostside/nocap /run/hostside/captest \
              /run/hostside/bundlebot /run/hostside/daemonbot /run/hostside/envbot /run/hostside/recipebot /run/hostside/waitbot /run/hostside/auditbot /run/hostside/trustbot /run/hostside/trustcap /run/hostside/ownclient /run/hostside/control
+    # Also fixes the root of a bind-mounted state directory, before --check-config.
+    chown root:root /var/lib/hostside-runner
+    chmod 0700 /var/lib/hostside-runner
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 

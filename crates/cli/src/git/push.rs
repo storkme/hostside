@@ -90,7 +90,7 @@ impl Done {
             Some(b) => format!("{box_name} has {b} checked out"),
             None => format!("HEAD is detached in {box_name}"),
         });
-        l
+        l.into_iter().map(|line| hostside_frame::escape_terminal(&line)).collect()
     }
 }
 
@@ -146,13 +146,13 @@ struct Printer {
 impl Printer {
     fn say(&mut self, s: &str) {
         if !self.json {
-            let _ = writeln!(std::io::stderr(), "hostside: {s}");
+            let _ = writeln!(std::io::stderr(), "hostside: {}", hostside_frame::escape_terminal(s));
         }
     }
 
     fn plain(&mut self, s: &str) {
         if !self.json {
-            let _ = writeln!(std::io::stderr(), "{s}");
+            let _ = writeln!(std::io::stderr(), "{}", hostside_frame::escape_terminal(s));
         }
     }
 }
@@ -200,7 +200,7 @@ impl<'a> St<'a> {
 
     fn note(&mut self, line: impl Into<String>) {
         let line = line.into();
-        self.p.say(&line);
+        self.p.say(&hostside_frame::escape_terminal(&line));
         self.f.lines.push(line);
     }
 
@@ -606,7 +606,7 @@ impl<'a> St<'a> {
             let word = if facts.dst.is_some() { format!("the update of {dst}") } else { format!("the making of {dst}") };
             let mut f = self.refuse(format!("the sandbox's git refused {word}:"));
             for l in &lines {
-                self.p.say(l);
+                self.p.say(&hostside_frame::escape_terminal(l));
                 f.lines.push(l.clone());
             }
             return Err(f);
@@ -624,7 +624,7 @@ impl<'a> St<'a> {
     }
 
     fn has_locally(&mut self, repo: &LocalRepo, sha: &str) -> Result<bool, Failed> {
-        match local::run(&repo.dir, ["cat-file", "-e", &format!("{sha}^{{commit}}")]) {
+        match local::run(&repo.dir, ["cat-file", "-e", "--", &format!("{sha}^{{commit}}")]) {
             Ok(_) => Ok(true),
             Err(local::GitError { code: Some(128), .. }) => Ok(false),
             Err(e) => Err(self.fail(e.to_string())),
@@ -632,7 +632,7 @@ impl<'a> St<'a> {
     }
 
     fn is_ancestor(&mut self, repo: &LocalRepo, a: &str, b: &str) -> Result<bool, Failed> {
-        match repo.run(["merge-base", "--is-ancestor", a, b]) {
+        match repo.run(["merge-base", "--is-ancestor", "--", a, b]) {
             Ok(_) => Ok(true),
             Err(local::GitError { code: Some(1), .. }) => Ok(false),
             Err(e) => Err(self.fail(e.to_string())),
@@ -784,6 +784,7 @@ fn parse_facts(out: &str, work: &Path) -> Result<Facts, String> {
         }
         if section == "refs" {
             if let Some((sha, name)) = line.split_once(' ') {
+                if !super::fetch::valid_oid(sha) { return Err("invalid object ID in sandbox refs".into()); }
                 f.tips.push((sha.to_string(), name.to_string()));
             }
             continue;
@@ -809,7 +810,10 @@ fn parse_facts(out: &str, work: &Path) -> Result<Facts, String> {
         match k {
             "invalid" => return Err(format!("{} is no repository: {}", work.join(".git").display(), v)),
             "bare" => f.bare = true,
-            "format" => f.format = v.to_string(),
+            "format" => {
+                if v != "sha1" { return Err(format!("the sandbox's repository uses {v}, not sha1: not supported yet")); }
+                f.format = v.to_string();
+            }
             "head" => {
                 if let Some(b) = v.strip_prefix("branch refs/heads/") {
                     f.head_branch = Some(b.to_string());
@@ -818,8 +822,14 @@ fn parse_facts(out: &str, work: &Path) -> Result<Facts, String> {
                 }
             }
             "progress" => f.progress.push(v.to_string()),
-            "shallow" => f.shallow.push(v.to_string()),
-            "dst" => f.dst = (v != "none").then(|| v.to_string()),
+            "shallow" => {
+                if !super::fetch::valid_oid(v) { return Err("invalid shallow object ID from sandbox".into()); }
+                f.shallow.push(v.to_string());
+            }
+            "dst" => {
+                if v != "none" && !super::fetch::valid_oid(v) { return Err("invalid destination object ID from sandbox".into()); }
+                f.dst = (v != "none").then(|| v.to_string());
+            }
             "dirty" => f.dirty = match v.split_once(' ') {
                 Some(("yes", n)) => n.parse().ok(),
                 _ => None,
@@ -842,9 +852,26 @@ pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new(what: &str) -> Result<TempDir, String> {
-        let p = std::env::temp_dir().join(format!("hostside-{what}-{}", sandbox::unique()));
-        std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        Ok(TempDir(p))
+        use std::io::Read;
+        let mut random = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+        Self::new_with(what, || {
+            let mut bytes = [0u8; 16];
+            random.read_exact(&mut bytes)?;
+            Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        })
+    }
+
+    fn new_with(what: &str, mut suffix: impl FnMut() -> std::io::Result<String>) -> Result<TempDir, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        for _ in 0..128 {
+            let p = std::env::temp_dir().join(format!("hostside-{what}-{}", suffix().map_err(|e| e.to_string())?));
+            match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+                Ok(()) => return Ok(TempDir(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            }
+        }
+        Err("cannot create a unique temporary directory".into())
     }
 
     pub fn path(&self) -> &Path {
@@ -896,13 +923,18 @@ fn make_bundle(repo_dir: &Path, commit: &str, bases: &[String], tmp: &Path) -> R
     let g = tmp.join("repo.git");
     run_git(tmp, &["init", "-q", "--bare", "--template=", &g.to_string_lossy()])?;
     std::fs::create_dir_all(g.join("objects/info")).map_err(|e| e.to_string())?;
-    std::fs::write(g.join("objects/info/alternates"), format!("{}\n", objects.trim())).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(g.join("objects/info/alternates")).and_then(|mut f| writeln!(f, "{}", objects.trim())).map_err(|e| e.to_string())?;
     run_git(&g, &["update-ref", "--no-deref", "HEAD", commit])?;
     let out = tmp.join("x.bundle");
-    let mut args: Vec<String> = vec!["bundle".into(), "create".into(), "-q".into(), out.to_string_lossy().into_owned(), "HEAD".into()];
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out).map_err(|e| e.to_string())?;
+    let mut args: Vec<String> = vec!["bundle".into(), "create".into(), "-q".into(), "-".into(), "HEAD".into()];
     args.extend(bases.iter().map(|b| format!("^{b}")));
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_git(&g, &args)?;
+    let result = local::git(&g).args(&args).stdout(std::process::Stdio::from(file)).stderr(std::process::Stdio::piped()).output().map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(format!("git bundle create failed: {}", String::from_utf8_lossy(&result.stderr)));
+    }
     std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
@@ -1001,6 +1033,49 @@ fn note_interrupt(f: &mut Failed, p: &mut Printer) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_guest_json_tail_and_format_refusal() {
+        let raw = "bad\x1b[31m\u{2066}";
+        let message = parse_facts(&format!("format {raw}\n"), Path::new("/w")).unwrap_err();
+        let failed = Failed { tail: Some(sandbox::tail(raw)), lines: vec![message], ..Failed::default() };
+        let json = failed.to_json();
+        assert_eq!(json["tail"], raw);
+        assert!(json["lines"][0].as_str().unwrap().contains(raw));
+        let encoded = json.to_string();
+        assert!(encoded.contains("\\u001b"), "{encoded}");
+        assert!(!encoded.contains("\\\\x1B"), "{encoded}");
+    }
+
+    #[test]
+    fn private_temp_directory_retries_collisions() {
+        use std::os::unix::fs::PermissionsExt;
+        let label = format!("collision-{}", sandbox::unique());
+        let existing = std::env::temp_dir().join(format!("hostside-{label}-first"));
+        std::fs::create_dir(&existing).unwrap();
+        let mut attempts = 0;
+        let dir = TempDir::new_with(&label, || { attempts += 1; Ok(if attempts == 1 { "first" } else { "second" }.into()) }).unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(existing.is_dir());
+        std::fs::remove_dir(existing).unwrap();
+    }
+
+    #[test]
+    fn facts_reject_invalid_object_ids() {
+        for bad in ["HEAD~1", "--option", "abcd", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+            assert!(parse_facts(&format!("format sha1\ndst {bad}\n"), Path::new("/w")).is_err());
+            assert!(parse_facts(&format!("format sha1\nshallow {bad}\n"), Path::new("/w")).is_err());
+            assert!(parse_facts(&format!("format sha1\nrefs-begin\n{bad} refs/heads/a\nrefs-end\n"), Path::new("/w")).is_err());
+        }
+    }
+
+    #[test]
+    fn push_branch_is_escaped_for_terminal() {
+        let d = Done { commit: "a".repeat(40), branch: "main".into(), old: None, new: "a".repeat(40), new_branch: true, up_to_date: false, checked_out: false, shallow_depth: None, head_branch: Some("x\x1b]0;bad\u{202e}".into()) };
+        let line = d.lines("box", "main", Path::new("/w")).pop().unwrap();
+        assert!(line.contains("\\x1B]0;bad\\u{202e}"));
+    }
+
     #[test]
     fn interrupt_line_is_in_json() {
         let mut f = Failed::default();
@@ -1997,14 +2072,14 @@ mod tests {
 
     #[test]
     fn facts_are_parsed() {
-        let out = "gitdir /work/sandbox/.git\nnotbare\nformat sha1\nhead branch refs/heads/main\nprogress MERGE_HEAD\nrefs-begin\n1111 refs/heads/main\n2222 refs/tags/v1\nrefs-end\nshallow 3333\ndst 1111\nworktrees-begin\nworktree /work/sandbox\nHEAD 1111\nbranch refs/heads/main\n\nworktree /work/wt\nHEAD 1111\ndetached\n\nworktrees-end\ndirty yes 2\nhas no\n";
+        let out = "gitdir /work/sandbox/.git\nnotbare\nformat sha1\nhead branch refs/heads/main\nprogress MERGE_HEAD\nrefs-begin\n1111111111111111111111111111111111111111 refs/heads/main\n2222222222222222222222222222222222222222 refs/tags/v1\nrefs-end\nshallow 3333333333333333333333333333333333333333\ndst 1111111111111111111111111111111111111111\nworktrees-begin\nworktree /work/sandbox\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktree /work/wt\nHEAD 1111111111111111111111111111111111111111\ndetached\n\nworktrees-end\ndirty yes 2\nhas no\n";
         let f = parse_facts(out, Path::new("/work/sandbox")).unwrap();
         assert!(!f.bare && f.format == "sha1");
         assert_eq!(f.head_branch.as_deref(), Some("main"));
         assert_eq!(f.progress, vec!["MERGE_HEAD"]);
         assert_eq!(f.tips.len(), 2);
-        assert_eq!(f.shallow, vec!["3333"]);
-        assert_eq!(f.dst.as_deref(), Some("1111"));
+        assert_eq!(f.shallow, vec!["3333333333333333333333333333333333333333"]);
+        assert_eq!(f.dst.as_deref(), Some("1111111111111111111111111111111111111111"));
         assert_eq!(f.worktrees.len(), 2);
         assert_eq!(f.worktrees[1].branch, None);
         assert_eq!(f.worktrees[1].path, PathBuf::from("/work/wt"));
@@ -2020,21 +2095,21 @@ mod tests {
     /// `-end` (or `refs-begin`) is a fact, and the linked worktree's branch stays readable.
     #[test]
     fn facts_whose_names_look_like_sentinels_are_read_whole() {
-        let out = "gitdir /w/.git\nnotbare\nformat sha1\nhead branch refs/heads/side\nrefs-begin\n1111 refs/heads/main\n2222 refs/heads/side-end\n3333 refs/heads/refs-begin\nrefs-end\ndst 1111\nworktrees-begin\nworktree /w\nHEAD 2222\nbranch refs/heads/side\n\nworktree /tmp/wt-end\nHEAD 1111\nbranch refs/heads/main\n\nworktree /tmp/refs-end\nHEAD 1111\nbranch refs/heads/main\n\nworktrees-end\ndirty no\nhas yes\n";
+        let out = "gitdir /w/.git\nnotbare\nformat sha1\nhead branch refs/heads/side\nrefs-begin\n1111111111111111111111111111111111111111 refs/heads/main\n2222222222222222222222222222222222222222 refs/heads/side-end\n3333333333333333333333333333333333333333 refs/heads/refs-begin\nrefs-end\ndst 1111111111111111111111111111111111111111\nworktrees-begin\nworktree /w\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/side\n\nworktree /tmp/wt-end\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktree /tmp/refs-end\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktrees-end\ndirty no\nhas yes\n";
         let f = parse_facts(out, Path::new("/w")).unwrap();
         assert_eq!(f.tips.len(), 3, "{:?}", f.tips);
-        assert_eq!(f.tips[2], ("3333".to_string(), "refs/heads/refs-begin".to_string()));
+        assert_eq!(f.tips[2], ("3333333333333333333333333333333333333333".to_string(), "refs/heads/refs-begin".to_string()));
         assert_eq!(f.worktrees.len(), 3, "{:?}", f.worktrees);
         assert_eq!((f.worktrees[1].path.as_path(), f.worktrees[1].branch.as_deref()), (Path::new("/tmp/wt-end"), Some("main")));
         assert_eq!(f.worktrees[2].branch.as_deref(), Some("main"));
         assert_eq!(f.dirty, None);
         // A section that never ends was cut: not facts.
         for (s, what) in [("refs", "refs"), ("worktrees", "worktrees")] {
-            let out = format!("gitdir /w\nnotbare\nformat sha1\n{s}-begin\nworktree /w\n1111 refs/heads/main\n");
+            let out = format!("gitdir /w\nnotbare\nformat sha1\n{s}-begin\n1111111111111111111111111111111111111111 refs/heads/main\n");
             assert!(parse_facts(&out, Path::new("/w")).unwrap_err().contains(&format!("{what} were not listed whole")), "{s}");
         }
         // The sentinels are only looked for outside a section: inside one, they are content.
-        let out = "gitdir /w\nnotbare\nformat sha1\nrefs-begin\n1111 refs/heads/main\nworktrees-begin\n2222 refs/heads/x\nrefs-end\nworktrees-begin\nworktree /w\n\nworktrees-end\ndirty no\nhas no\n";
+        let out = "gitdir /w\nnotbare\nformat sha1\nrefs-begin\n1111111111111111111111111111111111111111 refs/heads/main\nworktrees-begin\n2222222222222222222222222222222222222222 refs/heads/x\nrefs-end\nworktrees-begin\nworktree /w\n\nworktrees-end\ndirty no\nhas no\n";
         let f = parse_facts(out, Path::new("/w")).unwrap();
         assert_eq!(f.tips.len(), 2, "{:?}", f.tips);
         assert_eq!(f.worktrees.len(), 1);
@@ -2061,8 +2136,12 @@ mod tests {
         assert!(text.starts_with("# v2 git bundle") && text.contains(&format!("-{base} ")) && text.contains(&format!("{head} HEAD")), "{text}");
         let h = crate::git::bundle::bundle_header(&b[..]).unwrap();
         assert_eq!((h.prerequisites.len(), h.head.as_str()), (1, head.as_str()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(tmp.path().join("x.bundle")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(tmp.path().join("repo.git/objects/info/alternates")).unwrap().permissions().mode() & 0o777, 0o600);
         // No bases: the whole history.
-        let b = make_bundle(&repo.dir, &head, &[], tmp.path()).unwrap();
+        let tmp2 = TempDir::new("bundle").unwrap();
+        let b = make_bundle(&repo.dir, &head, &[], tmp2.path()).unwrap();
         let h = crate::git::bundle::bundle_header(&b[..]).unwrap();
         assert!(h.prerequisites.is_empty());
         let has = has_commits(&repo, &[head.clone(), "0".repeat(40)]).unwrap();

@@ -657,10 +657,10 @@ async fn serve(mut guest: UnixStream, shared: Arc<Shared>, _permit: OwnedSemapho
         let hs = tokio::time::timeout_at(deadline, handshake(&mut guest, &shared, deadline, &mut asked, &record.tally));
         tokio::pin!(hs);
         let mut stop = shared.stop_rx.clone();
-        let already = *stop.borrow();
         tokio::select! {
+            biased;
+            _ = stop.wait_for(|&s| s) => Err(Hs::Stopped),
             r = &mut hs => r.unwrap_or(Err(Hs::Timeout)),
-            _ = stop.changed(), if !already => Err(Hs::Stopped),
         }
     };
     record.asked(asked.name.clone(), asked.port);
@@ -880,6 +880,26 @@ fn bind_unix(path: &Path, owner: Option<(u32, u32)>) -> io::Result<StdUnixListen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn already_stopped_connection_never_starts_handshake() {
+        let mut shared = Shared::new(Policy { any_name: true, ports: vec![443], ..Policy::default() }, Rules::default(), Limits::default());
+        Arc::get_mut(&mut shared).unwrap().set_hooks(Hooks {
+            resolve: Arc::new(|_| panic!("shutdown must not resolve a name")),
+            judge: Arc::new(|_, _| panic!("shutdown must not judge an address")),
+            limits: Limits::default(),
+        });
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(&[5, 1, 0, 5, 1, 0, 3, 11, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm', 1, 187]).await.unwrap();
+        shared.stop_tx.send(true).unwrap();
+        let permit = shared.cap.clone().acquire_owned().await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), serve(server, shared.clone(), permit)).await.expect("stopped immediately");
+        let mut response = [0; 16];
+        let response = client.read(&mut response).await;
+        assert!(matches!(response, Ok(0)) || response.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset), "no handshake reply");
+        assert!(shared.counts.snapshot().refused.is_empty());
+    }
 
     /// With `NAMES_MAX` granted names counted there is no name to give way:
     /// a grant past them is `(others)`'s, and so is a refusal.

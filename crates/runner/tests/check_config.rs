@@ -7,6 +7,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+fn test_dir() -> tempfile::TempDir {
+    if hostside_runner::linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+}
+
 /// The files a jail is built from and the state directory under `dir`, and the TOML that names
 /// them. `[limits]` follows in the caller's text, as a table comes last.
 fn base_with_files(dir: &Path) -> String {
@@ -31,6 +35,7 @@ fn base_with_files(dir: &Path) -> String {
     }
     let state = dir.join("state");
     std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     format!(
         "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
         state,
@@ -56,7 +61,7 @@ fn check(dir: &Path, text: &str) -> (Option<i32>, String, String) {
 
 #[test]
 fn check_config_refuses_the_capability_keys_on_any_host() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let base = base_with_files(dir.path());
     let front = dir.path().join("bin/hostside-gateway-front");
 
@@ -114,7 +119,7 @@ fn check_config_prints_the_capability_settings_in_force_as_root() {
         eprintln!("skipping: the files a jail is built from are judged against root, and this test's are not");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let base = base_with_files(dir.path());
     let front = dir.path().join("bin/hostside-gateway-front");
     // The last `n` lines of the report, as `--check-config` printed them (two spaces in front).

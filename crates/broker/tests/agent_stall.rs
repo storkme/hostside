@@ -66,30 +66,55 @@ async fn a_kill_the_agent_never_answers_leaves_the_command_lost() {
 }
 
 #[tokio::test]
-async fn a_kill_that_could_not_reach_the_agent_leaves_the_row_running() {
+async fn a_timeout_with_no_ready_ends_the_command_and_frees_its_watcher() {
     hostsided::agent::shorten_waits_for_tests(1500);
     let h = start().await;
     let name = h.create("assistant", json!({})).await;
     let id = timed_out_command(&h, &name).await;
-    // The agent says nothing at its opening from here on: the kill is never sent.
     h.fake.lock().unwrap().silent_ready = true;
-    tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
-    assert!(h.frames_to("cmd_kill").is_empty(), "the kill was sent");
-    assert_eq!(h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")), "running");
-    // It reached its timeout all the same: the row is marked, and its end, whenever it comes
-    // and whatever writes it, says `timed_out`. Not before: the key is the end's.
+    h.until("the row is lost", |h| h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")) == "lost").await;
+    assert!(h.frames_to("cmd_kill").is_empty());
     assert_eq!(h.sql::<i64>(&format!("SELECT timed_out FROM commands WHERE id = '{id}'")), 1);
-    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
-    assert!(c["status"] == "running" && c.get("timed_out").is_none(), "{c}");
-    h.fake.lock().unwrap().silent_ready = false;
-    // Its owner's kill ends it. The end is the SIGKILL's, or `lost` if the agent did not say it
-    // within the (shortened) wait for an end after a kill: marked either way.
-    let _ = h.call("assistant", "POST", &sb(&name, &format!("/commands/{id}/kill")), Some(json!({"signal": 9}))).await;
-    h.until("the end", |h| h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")) != "running").await;
-    let c = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}")), None).await.json();
-    let end = (c["status"].as_str(), c["exit_code"].as_i64(), c["signal"].as_str());
-    assert!(end == (Some("finished"), Some(137), Some("SIGKILL")) || end == (Some("lost"), None, None), "{c}");
-    assert_eq!(c["timed_out"], true, "{c}");
+    h.until("the watcher goes", |h| h.app.watchers_alive() == 0).await;
+}
+
+#[tokio::test]
+async fn an_explicit_sigkill_with_no_ready_still_ends_the_command() {
+    hostsided::agent::shorten_waits_for_tests(1500);
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command":"sleep", "args":["infinity"], "detach":true}))).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    h.fake.lock().unwrap().silent_ready = true;
+    let r = h.call("assistant", "POST", &sb(&name, &format!("/commands/{id}/kill")), Some(json!({"signal":9}))).await;
+    assert_eq!(r.status, 502);
+    h.until("the row is lost", |h| h.sql::<String>(&format!("SELECT status FROM commands WHERE id = '{id}'")) == "lost").await;
+    h.until("the watcher goes", |h| h.app.watchers_alive() == 0).await;
+}
+
+/// A guest that stops sending `ready` right after `started` on an attached command: the timeout
+/// still starts the kill-end wait, so the command turns `lost`, the attached stream ends with an
+/// error, and the watcher slot is freed within bounded time.
+#[tokio::test]
+async fn an_attached_command_whose_guest_stops_sending_ready_after_started_is_lost() {
+    hostsided::agent::shorten_waits_for_tests(1500);
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().silent_ready_after_started = true;
+    let path = sb(&name, "/commands");
+    let stream = h.call(
+        "assistant",
+        "POST",
+        &path,
+        Some(json!({"command": "sleep", "args": ["infinity"], "timeout_ms": 300})),
+    );
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), stream)
+        .await
+        .expect("the attached stream did not end within bounded waits");
+    assert_eq!(r.status, 200);
+    assert!(r.lines().last().unwrap().get("error").is_some(), "{:?}", r.lines());
+    assert_eq!(h.sql::<i64>("SELECT count(*) FROM commands WHERE status = 'lost' AND timed_out = 1"), 1);
+    h.until("the watcher goes", |h| h.app.watchers_alive() == 0).await;
 }
 
 /// A frame cut in two while a command's stream reads it is the guest going mid-write: the end

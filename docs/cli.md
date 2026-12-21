@@ -59,6 +59,20 @@ usage error, *environment build*; `git push` and `git fetch` print one of
 their own on success too, and a broker's refusal is still the broker's own
 answer, *git push*).
 
+Text the guest or the broker supplies is escaped on its way to the terminal,
+by two escapings. A refusal's line, a single-line summary and a console's text
+on a terminal keep every printable character (Unicode included) as it is and
+escape only what could move the cursor or reorder the line it sits in: control
+characters (0x00–0x1f and 0x7f–0x9f) as `\xNN` and the invisible formatting
+ones (bidirectional marks and overrides, zero-width characters and the
+byte-order mark) as `\u{hex}` — a console read keeps newline and tab as the
+line and indent they are, and on a pipe prints its text as it came. Table
+cells and a build's status lines are escaped for display instead: backslash as
+`\\`, newline, carriage return and tab by name, other ASCII control characters
+as `\xNN`, and every non-ASCII character — printable Unicode included — as
+`\u{hex}`, so a cell stays one line of ASCII whatever came into it. `--json`
+prints the text as it came.
+
 A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:
 

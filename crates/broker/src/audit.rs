@@ -400,30 +400,44 @@ pub fn cut_str(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// A command's argv as the audit keeps it: whole while all its words are
-/// [`ARGV_MAX`] bytes or fewer together; otherwise the words cut there (the
-/// last one on a char boundary, the rest dropped), with `argv_bytes` (its
-/// whole size) and `argv_truncated: true` beside it.
+/// A command's argv, bounded by the serialized JSON array's size. The last word may be
+/// cut on a character boundary; omitted bytes are reported using the original raw byte count.
 pub fn argv(argv: &[String]) -> Map<String, Value> {
     let total: usize = argv.iter().map(String::len).sum();
-    let mut m = Map::new();
-    if total <= ARGV_MAX {
-        m.insert("argv".into(), json!(argv));
-        return m;
-    }
-    let mut left = ARGV_MAX;
     let mut kept = Vec::new();
-    for w in argv {
-        if left == 0 {
-            break;
+    let mut bytes = 2; // Array brackets.
+    let mut truncated = false;
+    for word in argv {
+        let comma = usize::from(!kept.is_empty());
+        let size = serde_json::to_string(word).expect("a string serializes").len();
+        if bytes + comma + size <= ARGV_MAX {
+            bytes += comma + size;
+            kept.push(word.as_str());
+            continue;
         }
-        let w = cut_str(w, left);
-        left -= w.len();
-        kept.push(w);
+        truncated = true;
+        // Include a prefix only if there is room for its quotes and the separator.
+        if bytes + comma + 2 <= ARGV_MAX {
+            let mut available = ARGV_MAX - bytes - comma - 2;
+            let mut end = 0;
+            for (i, ch) in word.char_indices() {
+                let escaped = serde_json::to_string(&ch.to_string()).expect("a character serializes").len() - 2;
+                if escaped > available { break; }
+                available -= escaped;
+                end = i + ch.len_utf8();
+            }
+            if end > 0 {
+                kept.push(&word[..end]);
+            }
+        }
+        break;
     }
+    let mut m = Map::new();
     m.insert("argv".into(), json!(kept));
-    m.insert("argv_bytes".into(), json!(total));
-    m.insert("argv_truncated".into(), json!(true));
+    if truncated {
+        m.insert("argv_bytes".into(), json!(total));
+        m.insert("argv_truncated".into(), json!(true));
+    }
     m
 }
 
@@ -495,6 +509,62 @@ pub fn fit_env_names(details: &mut Value, max: usize) {
         }
         m.insert("env_names_truncated".into(), json!(true));
         m.insert("env_names_count".into(), json!(count));
+    }
+}
+
+/// The fields of a row that may go whole when it is over [`DETAILS_MAX`] (SEC-LOG-02, HS-212): the bulky lists and maps a client fills, none of them a security
+/// decision's own record. Each leaves `<field>_truncated: true` and `<field>_bytes` (its whole
+/// size) behind. The core fields (`argv`, `root`, `secret_shape`, `widened`, `profiles`,
+/// `grants`, `by`, `held`, the command's end, ...) are each bounded on their own and are never
+/// touched: a request cannot make a row that wipes them.
+pub const TRIMMABLE: [&str; 16] = [
+    "scopes",
+    "limits",
+    "from_allow",
+    "to_allow",
+    "allow",
+    "own",
+    "own_granted",
+    "until",
+    "from",
+    "to",
+    "from_profiles",
+    "to_profiles",
+    "secret_env_allowed",
+    "names",
+    "caps",
+    "env_names",
+];
+
+/// A row over `max` bytes of JSON, brought under it without replacing it: the bulky fields of
+/// [`TRIMMABLE`] go one by one, each for its `*_truncated` marker and `*_bytes`, until it fits.
+/// Nothing else is touched, and a row that fits is left as it is.
+pub fn fit_details(details: &mut Value, max: usize) {
+    if details.to_string().len() <= max {
+        return;
+    }
+    let Some(m) = details.as_object_mut() else { return };
+    let size = |m: &Map<String, Value>| serde_json::to_string(m).map_or(0, |s| s.len());
+    while size(m) > max {
+        let before = size(m);
+        let mut largest: Option<(&str, usize, Map<String, Value>)> = None;
+        for field in TRIMMABLE {
+            let Some(value) = m.get(field) else { continue };
+            let value_size = value.to_string().len();
+            let mut candidate = m.clone();
+            candidate.remove(field);
+            if field != "env_names" || !candidate.contains_key("env_names_count") {
+                candidate.insert(format!("{field}_bytes"), json!(value_size));
+            }
+            candidate.insert(format!("{field}_truncated"), json!(true));
+            if size(&candidate) < before && largest.as_ref().is_none_or(|(_, n, _)| value_size > *n) {
+                largest = Some((field, value_size, candidate));
+            }
+        }
+        match largest {
+            Some((_, _, candidate)) => *m = candidate,
+            None => break,
+        }
     }
 }
 
@@ -866,5 +936,32 @@ mod tests {
         // A count of 0 is no omission.
         let a = crate::runner::Connections { total: Some(json!({"count": 0, "at_ms": 1, "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 0})), ..answer(vec![]) };
         assert!(!connections(&a, "s-1").capped);
+    }
+
+    #[test]
+    fn fit_details_trims_largest_first_and_skips_tiny_fields() {
+        // `scopes` is earlier in TRIMMABLE than `allow`, and larger than its markers,
+        // but `allow` is larger and trimming `allow` alone fits `max`, so `scopes` stays.
+        let mut d = json!({
+            "scopes": {"git": {"repos": ["org/".to_string() + &"a".repeat(120)]}},
+            "allow": ["b".repeat(500)],
+            "from": null,
+            "profiles": ["github"],
+        });
+        fit_details(&mut d, 400);
+        assert_eq!(d["allow_truncated"], true);
+        assert!(d.get("scopes").is_some() && d.get("scopes_truncated").is_none());
+        assert!(d.get("from").is_some() && d["from"].is_null());
+
+        // A tiny TRIMMABLE field whose serialized size is not larger than its replacement
+        // markers is never replaced, even when the row stays above `max`.
+        let mut tiny = json!({
+            "from": null,
+            "scopes": {"a": 1},
+            "profiles": ["github"],
+        });
+        let before = tiny.clone();
+        fit_details(&mut tiny, 10);
+        assert_eq!(tiny, before);
     }
 }

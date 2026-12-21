@@ -232,11 +232,494 @@ async fn an_attached_command_killed_at_its_timeout_that_never_ends_is_lost() {
     h.fake.lock().unwrap().kill_ignored = true;
     let path = sb(&name, "/commands");
     let stream = h.call("assistant", "POST", &path, Some(json!({"command": "sleep", "args": ["infinity"], "timeout_ms": 300})));
-    tokio::select! {
-        r = stream => panic!("the stream of a command that never ends ended: {}", r.status),
-        _ = in_time(&h, "the row to say lost", |h| h.sql::<i64>("SELECT count(*) FROM commands WHERE status = 'lost'") == 1) => {}
-    }
+    let r = tokio::time::timeout(Duration::from_secs(20), stream).await.expect("the stream must end after SIGKILL");
+    assert_eq!(r.status, 200);
+    assert!(r.lines().last().unwrap().get("error").is_some(), "the stream reports the lost command: {:?}", r.lines());
+    assert_eq!(h.sql::<i64>("SELECT count(*) FROM commands WHERE status = 'lost'"), 1);
     h.until("its watcher to go", |h| h.app.watchers_alive() == 0).await;
+}
+
+/// Both a waiting status read and a live log follow end when SIGKILL's wait expires.
+#[tokio::test]
+async fn a_wait_and_live_logs_end_when_sigkill_leaves_the_command_lost() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.kill_ignored = true;
+        f.silent_wait = true;
+    }
+    let r = detached(&h, &name, json!({"command":"sleep", "args":["infinity"], "detach":true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let wait_path = sb(&name, &format!("/commands/{id}?wait=true"));
+    let logs_path = sb(&name, &format!("/commands/{id}/logs?follow=true"));
+    let kill_path = sb(&name, &format!("/commands/{id}/kill"));
+    let waiter = h.call("assistant", "GET", &wait_path, None);
+    let logs = h.call("assistant", "GET", &logs_path, None);
+    let kill = async {
+        h.until("both readers have opened", |h| h.frames_to("wait").len() >= 2 && !h.frames_to("attach").is_empty()).await;
+        h.call("assistant", "POST", &kill_path, Some(json!({"signal":9}))).await
+    };
+    let (waited, logs, killed) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(waiter, logs, kill) }).await.expect("readers did not end");
+    assert_eq!(killed.status, 204);
+    assert_eq!(waited.json()["status"], "lost");
+    assert!(logs.lines().last().unwrap().get("error").is_some(), "{:?}", logs.lines());
+    h.until("the watcher goes", |h| h.app.watchers_alive() == 0).await;
+}
+
+#[tokio::test]
+async fn command_get_wait_rejects_a_non_exit_frame_promptly() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().chatty_wait = true;
+    let r = detached(&h, &name, json!({"command":"sleep", "args":["infinity"], "detach":true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let r = tokio::time::timeout(Duration::from_secs(5), h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}?wait=true")), None)).await.unwrap();
+    // The guest's bad frame is the guest's side, as its `io_error` and a mid-frame close are.
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(r.json()["error"]["message"], "the sandbox's guest sent a frame the protocol does not have (a wait)");
+}
+
+#[tokio::test]
+async fn plain_exec_ignoring_sigkill_becomes_lost() {
+    short();
+    let h = start().await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.work = "ro".into();
+        f.kill_ignored = true;
+    }
+    let name = h.create("assistant", json!({})).await;
+    let r = tokio::time::timeout(Duration::from_secs(8), h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command":"sleep", "args":["infinity"], "timeout_ms":300})))).await.expect("plain exec was not bounded");
+    assert!(r.lines().last().unwrap().get("error").is_some());
+    assert_eq!(h.sql::<i64>("SELECT count(*) FROM commands WHERE status = 'lost'"), 1);
+    assert!(!h.frames_to("kill").is_empty());
+}
+
+/// A guest that accepts `CMD_KILL` (`OK`) and then stalls the `WAIT` connection's `Agent::open`:
+/// `kill_sent`'s outer `KILL_END_WAIT` covers open+wait, so the command becomes `lost` and its
+/// watcher slot is freed within bounded time.
+#[tokio::test]
+async fn a_guest_accepting_sigkill_then_stalling_wait_open_becomes_lost() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.kill_ignored = true;
+        f.silent_wait = true;
+        f.silent_ready_after_kill = true;
+    }
+    let r = detached(&h, &name, json!({"command": "sleep", "args": ["infinity"], "detach": true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let killed = h.call("assistant", "POST", &sb(&name, &format!("/commands/{id}/kill")), Some(json!({"signal": 9}))).await;
+    assert_eq!(killed.status, 204);
+    assert!(h.fake.lock().unwrap().silent_ready, "cmd_kill flipped silent_ready before kill_sent's wait open");
+    in_time(&h, "lost after kill_sent open stall", |h| cmd_status(h, &id) == "lost").await;
+    in_time(&h, "watcher freed", |h| h.app.watchers_alive() == 0).await;
+}
+
+/// A finished command's historical log drains without a wall-clock cap even past `KILL_END_WAIT`.
+#[tokio::test]
+async fn historical_logs_of_a_finished_command_drain_past_kill_end_wait() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().programs.insert(
+        "four-lines".into(),
+        Program::Instant {
+            stderr: vec![],
+            stdout: vec![b"a\n".to_vec(), b"b\n".to_vec(), b"c\n".to_vec(), b"d\n".to_vec()],
+            exit: 0,
+        },
+    );
+    let r = detached(&h, &name, json!({"command": "four-lines", "detach": true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    in_time(&h, "command finished", |h| cmd_status(h, &id) == "finished").await;
+    // 4 frames * 600ms = 2.4s > 1.5s shortened KILL_END_WAIT.
+    h.fake.lock().unwrap().follow_frame_delay_ms = 600;
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs?follow=true")), None),
+    )
+    .await
+    .expect("historical log did not finish");
+    assert_eq!(r.status, 200);
+    let lines = r.lines();
+    assert_eq!(lines.last().unwrap()["exit_code"], 0, "{lines:?}");
+    let out: String = lines.iter().filter_map(|l| l["data"].as_str()).collect();
+    assert_eq!(out, "a\nb\nc\nd\n");
+}
+
+/// An attached command whose watcher already recorded `finished` keeps draining output as long as
+/// non-empty stdout/stderr frames arrive within the idle `end_read_deadline`.
+#[tokio::test]
+async fn attached_output_draining_after_finish_resets_idle_deadline_and_completes() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.programs.insert(
+            "slow-drain".into(),
+            Program::Instant {
+                stderr: vec![],
+                stdout: vec![b"1\n".to_vec(), b"2\n".to_vec(), b"3\n".to_vec(), b"4\n".to_vec()],
+                exit: 0,
+            },
+        );
+        // 4 frames * 600ms = 2.4s total (> 1.5s KILL_END_WAIT), each frame < 1.5s apart.
+        f.follow_frame_delay_ms = 600;
+    }
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "slow-drain"}))),
+    )
+    .await
+    .expect("attached drain did not complete");
+    assert_eq!(r.status, 200);
+    let lines = r.lines();
+    assert_eq!(lines.last().unwrap()["exit_code"], 0, "{lines:?}");
+    let out: String = lines.iter().filter_map(|l| l["data"].as_str()).collect();
+    assert_eq!(out, "1\n2\n3\n4\n");
+}
+
+/// Once the table says `finished`, an attached stream that stalls (or only sends empty/unknown
+/// frames, or floods past `stream_byte_cap`) without `EXIT` expires with an error line, never a
+/// clean exit line.
+#[tokio::test]
+async fn attached_output_stalling_after_finish_ends_with_error_not_clean_exit() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    for mode in ["silent", "empty", "flood"] {
+        {
+            let mut f = h.fake.lock().unwrap();
+            f.programs.insert(
+                "stall-after".into(),
+                Program::Instant { stderr: vec![], stdout: vec![b"hi\n".to_vec()], exit: 0 },
+            );
+            f.stalled_follow_after_exit = Some(mode);
+        }
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "stall-after"}))),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("mode {mode} hung past end_read_deadline"));
+        assert_eq!(r.status, 200, "{mode}");
+        let lines = r.lines();
+        let last = lines.last().unwrap();
+        assert!(last.get("error").is_some(), "mode {mode} must end with an error line, got {lines:?}");
+        assert!(last.get("exit_code").is_none(), "mode {mode} must never emit a clean exit line: {last}");
+    }
+}
+
+/// A log follow of an already-finished command that stalls or only sends empty/unknown frames
+/// expires at the idle deadline with a `broker_upstream` error line rather than hanging forever.
+#[tokio::test]
+async fn finished_command_log_follow_stalling_ends_with_error() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().programs.insert(
+        "quick".into(),
+        Program::Instant { stderr: vec![], stdout: vec![b"hi\n".to_vec()], exit: 0 },
+    );
+    let r = detached(&h, &name, json!({"command": "quick", "detach": true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    in_time(&h, "command finished", |h| cmd_status(h, &id) == "finished").await;
+    for mode in ["silent", "empty"] {
+        h.fake.lock().unwrap().stalled_follow_after_exit = Some(mode);
+        let r = tokio::time::timeout(
+            Duration::from_secs(6),
+            h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs?follow=true")), None),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("finished log follow mode {mode} hung past idle deadline"));
+        assert_eq!(r.status, 200, "{mode}");
+        let lines = r.lines();
+        let last = lines.last().unwrap();
+        assert_eq!(last["error"]["code"], "broker_upstream", "mode {mode}: {lines:?}");
+        assert!(last.get("exit_code").is_none(), "mode {mode}: {last}");
+    }
+    h.fake.lock().unwrap().stalled_follow_after_exit = None;
+    h.until("long call slot freed", |_| true).await;
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
+}
+
+/// A `follow=false` snapshot read of a command that still runs is the row's `running` no excuse
+/// to wait forever: a guest that announces bytes in `attached` it then never sends, or one that
+/// sends only empty frames, ends the read at the idle deadline with a `broker_upstream` error
+/// line — and the command itself is untouched.
+#[tokio::test]
+async fn a_snapshot_read_of_a_running_command_ends_when_the_guest_goes_quiet() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().programs.insert(
+        "held-out".into(),
+        Program::Held { stdout: b"hello\n".to_vec(), exit: 0 },
+    );
+    let r = detached(&h, &name, json!({"command": "held-out", "detach": true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    in_time(&h, "command running", |h| cmd_status(h, &id) == "running").await;
+    for mode in ["silent", "empty"] {
+        {
+            let mut f = h.fake.lock().unwrap();
+            // The guest announced 4096 more bytes than its log keeps, and then goes quiet (or
+            // dribbles empty frames): the snapshot read waits for bytes that never come.
+            f.attach_size_pad = 4096;
+            f.stalled_snapshot = Some(mode);
+        }
+        let r = tokio::time::timeout(
+            Duration::from_secs(6),
+            h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs?follow=false")), None),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("snapshot read mode {mode} hung past idle deadline"));
+        assert_eq!(r.status, 200, "{mode}");
+        let lines = r.lines();
+        let last = lines.last().unwrap();
+        assert_eq!(last["error"]["code"], "broker_upstream", "mode {mode}: {lines:?}");
+        assert!(last.get("exit_code").is_none(), "mode {mode}: {last}");
+        assert_eq!(cmd_status(&h, &id), "running", "mode {mode}: the read must not touch the command");
+    }
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.attach_size_pad = 0;
+        f.stalled_snapshot = None;
+    }
+    for _ in 0..50 {
+        if h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
+}
+
+/// A `follow=false` snapshot of the daemon's log is bounded like any other snapshot read: a
+/// daemon that announced bytes and then goes quiet ends the read with an error line — only a
+/// follow (`follow=true`) of the daemon log is the client's own open-ended call.
+#[tokio::test]
+async fn a_daemon_log_snapshot_ends_when_the_daemon_goes_quiet() {
+    use common::fake_runner::Cmd;
+    use hostside_proto::proto::ty::STDOUT;
+
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&vm).unwrap().ws.daemon = Some(Cmd::daemon_log(vec![(STDOUT, b"boot\n".to_vec())], None));
+        f.attach_size_pad = 4096;
+        f.stalled_snapshot = Some("silent");
+    }
+    let r = tokio::time::timeout(
+        Duration::from_secs(6),
+        h.call("assistant", "GET", &sb(&name, "/commands/daemon/logs?follow=false"), None),
+    )
+    .await
+    .expect("the daemon log snapshot hung past the idle deadline");
+    assert_eq!(r.status, 200);
+    let lines = r.lines();
+    assert_eq!(lines.last().unwrap()["error"]["code"], "broker_upstream", "{lines:?}");
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.attach_size_pad = 0;
+        f.stalled_snapshot = None;
+    }
+    // The slot is released as the stream is dropped, asynchronously to the answer: poll
+    // for it, as the snapshot test of a running command does.
+    for _ in 0..50 {
+        if h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
+}
+
+/// A `follow=false` read is its idle deadline's whatever the guest's `attached` said of
+/// `running`: a guest that lies `running: false` about a command that still runs, then goes
+/// quiet, ends the read with an error line instead of holding it for the command's lifetime.
+#[tokio::test]
+async fn a_logs_read_is_bounded_even_when_the_guest_spoofs_running_false() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().programs.insert(
+        "liar".into(),
+        Program::Held { stdout: b"hi\n".to_vec(), exit: 0 },
+    );
+    let r = detached(&h, &name, json!({"command": "liar", "detach": true})).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    in_time(&h, "command running", |h| cmd_status(h, &id) == "running").await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.attach_size_pad = 4096;
+        f.attached_running_lie = true;
+        f.stalled_snapshot = Some("silent");
+    }
+    let r = tokio::time::timeout(
+        Duration::from_secs(6),
+        h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}/logs?follow=false")), None),
+    )
+    .await
+    .expect("the spoofed snapshot hung past the idle deadline");
+    assert_eq!(r.status, 200);
+    let lines = r.lines();
+    let last = lines.last().unwrap();
+    assert_eq!(last["error"]["code"], "broker_upstream", "{lines:?}");
+    assert!(last.get("exit_code").is_none(), "{last}");
+    assert_eq!(cmd_status(&h, &id), "running", "the read must not touch the command");
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.attach_size_pad = 0;
+        f.attached_running_lie = false;
+        f.stalled_snapshot = None;
+    }
+}
+
+/// A real snapshot that drains slowly still completes: every non-empty frame resets the idle
+/// deadline, so a read whose frames come farther apart than `KILL_END_WAIT` altogether ends
+/// with its bytes and `{"running": true}`, never an error line.
+#[tokio::test]
+async fn a_slow_real_snapshot_drains_past_kill_end_wait() {
+    use common::fake_runner::Cmd;
+    use hostside_proto::proto::ty::STDOUT;
+
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    {
+        let mut f = h.fake.lock().unwrap();
+        // The daemon's log already holds its 4 frames when the read attaches (no size
+        // padding: the attach announces exactly the bytes the log keeps), and the fake
+        // sends one frame per 600ms: 2.4s altogether > 1.5s shortened KILL_END_WAIT, each
+        // frame < 1.5s after the one before it, so every frame resets the idle deadline.
+        f.follow_frame_delay_ms = 600;
+        f.vms.get_mut(&vm).unwrap().ws.daemon = Some(Cmd::daemon_log(
+            vec![
+                (STDOUT, b"0\n".to_vec()),
+                (STDOUT, b"1\n".to_vec()),
+                (STDOUT, b"2\n".to_vec()),
+                (STDOUT, b"3\n".to_vec()),
+            ],
+            None,
+        ));
+    }
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.call("assistant", "GET", &sb(&name, "/commands/daemon/logs?follow=false"), None),
+    )
+    .await
+    .expect("the slow snapshot did not finish");
+    assert_eq!(r.status, 200);
+    let lines = r.lines();
+    let out: String = lines.iter().filter_map(|l| l["data"].as_str()).collect();
+    assert_eq!(out, "0\n1\n2\n3\n", "{lines:?}");
+    assert_eq!(lines.last().unwrap()["running"], true, "{lines:?}");
+    assert!(lines.last().unwrap().get("error").is_none(), "{lines:?}");
+    h.fake.lock().unwrap().follow_frame_delay_ms = 0;
+}
+
+/// A daemon log follow that stalls or only sends empty/unknown frames expires at the idle
+/// deadline with an error line, while a daemon log that keeps sending real output drains past
+/// `KILL_END_WAIT` and finishes cleanly.
+#[tokio::test]
+async fn a_quiet_daemon_log_follow_stays_open_and_a_slow_one_drains() {
+    use common::fake_runner::Cmd;
+    use hostside_proto::proto::ty::STDOUT;
+
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let vm = h.vm_id(&name);
+    let path = sb(&name, "/commands/daemon/logs?follow=true");
+
+    // A running daemon that goes quiet is not cut off at the idle deadline (1.5 s here): a
+    // follow of the daemon log is open-ended, and only the client ends it.
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&vm).unwrap().ws.daemon = Some(Cmd::daemon_log(vec![(STDOUT, b"boot\n".to_vec())], None));
+    }
+    let quiet = tokio::time::timeout(Duration::from_secs(4), h.call("assistant", "GET", &path, None)).await;
+    assert!(quiet.is_err(), "a quiet running daemon's log follow ended by itself: {:?}", quiet.map(|r| r.lines()));
+
+    // A daemon log that keeps sending non-empty frames drains past KILL_END_WAIT (4 * 600ms > 1.5s).
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.follow_frame_delay_ms = 600;
+        f.vms.get_mut(&vm).unwrap().ws.daemon = Some(Cmd::daemon_log(
+            vec![(STDOUT, b"a\n".to_vec()), (STDOUT, b"b\n".to_vec()), (STDOUT, b"c\n".to_vec()), (STDOUT, b"d\n".to_vec())],
+            Some(json!({"exit_code": 0, "code": 0, "ended_ms": 5})),
+        ));
+    }
+    let r = tokio::time::timeout(Duration::from_secs(10), h.call("assistant", "GET", &path, None))
+        .await
+        .expect("slow daemon log did not finish");
+    assert_eq!(r.status, 200);
+    let lines = r.lines();
+    assert_eq!(lines.last().unwrap()["exit_code"], 0, "{lines:?}");
+    let out: String = lines.iter().filter_map(|l| l["data"].as_str()).collect();
+    assert_eq!(out, "a\nb\nc\nd\n");
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
+}
+
+/// `GET /files` bounds each recv with an idle deadline: a guest that stalls after `FILE`, stalls
+/// mid-body, or spams empty `DATA` frames has its response body aborted and audited as `aborted`
+/// with the bytes actually forwarded; a slow transfer that keeps sending data completes cleanly.
+#[tokio::test]
+async fn a_stalled_file_read_aborts_and_audits_forwarded_bytes() {
+    short();
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let files = sb(&name, "/files");
+    let up = Req::new("PUT", &files).gzip(targz(&[("f.txt", b"abcd")]));
+    assert_eq!(h.send("assistant", &up).await.status, 204);
+    let path = sb(&name, "/files?path=f.txt");
+
+    let file_audits = |h: &H| -> Vec<serde_json::Value> {
+        let db = h.db();
+        let mut st = db.prepare("SELECT details FROM audit WHERE kind = 'files_get' ORDER BY id").unwrap();
+        st.query_map([], |r| {
+            let d: String = r.get(0)?;
+            Ok(serde_json::from_str(&d).unwrap())
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+
+    for (i, (fault, expected_sent)) in [("stall", 0), ("stall_mid", 4), ("empty", 4)].into_iter().enumerate() {
+        h.fake.lock().unwrap().get_fault = Some(fault);
+        let r = tokio::time::timeout(Duration::from_secs(6), h.try_send("assistant", &Req::new("GET", &path)))
+            .await
+            .unwrap_or_else(|_| panic!("file read fault {fault} hung past idle deadline"));
+        assert!(r.is_err(), "{fault} must abort the HTTP body");
+        h.until("aborted files_get audit", |h| file_audits(h).len() == i + 1).await;
+        let rows = file_audits(&h);
+        assert_eq!(rows[i]["size"], expected_sent, "{fault}: {}", rows[i]);
+        assert_eq!(rows[i]["aborted"], true, "{fault}: {}", rows[i]);
+    }
+
+    // A slow file download sending 1 byte every 600ms (2.4s > 1.5s KILL_END_WAIT) still completes.
+    h.fake.lock().unwrap().get_fault = Some("slow");
+    let r = tokio::time::timeout(Duration::from_secs(10), h.call("assistant", "GET", &path, None))
+        .await
+        .expect("slow file read did not complete");
+    assert_eq!((r.status, &r.body[..]), (200, &b"abcd"[..]));
+    h.until("complete files_get audit", |h| file_audits(h).len() == 4).await;
+    let rows = file_audits(&h);
+    assert_eq!(rows[3]["size"], 4, "{}", rows[3]);
+    assert!(rows[3].get("aborted").is_none(), "{}", rows[3]);
+    assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"));
 }
 
 /// The sweep's delete of an orphan waits for the runner for a bounded time only: the pass's
@@ -351,4 +834,63 @@ async fn an_upload_the_guest_cannot_take_says_an_upload() {
     let body = String::from_utf8_lossy(&r.body).into_owned();
     assert!(body.contains("the sandbox's guest failed an upload (io_error: staging directory: PermissionDenied)"), "{body}");
     h.fake.lock().unwrap().put_io_error = false;
+}
+
+/// A request whose command would make a frame over the protocol's length: the JSON body is
+/// under the broker's 1 MiB, but the `exec` frame (the command's arguments and the fields the
+/// broker adds) does not fit in one frame. The broker built it, so the guest was sent nothing:
+/// the answer is the caller's too-large request (413 `broker_too_large`), never the guest's bad
+/// frame (502 `broker_upstream`, which a frame the broker READS from the guest answers).
+#[tokio::test]
+async fn a_command_whose_frame_would_be_over_the_protocols_limit_is_the_callers_too_large() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let execs = h.frames_to("exec").len(); // the create's own `mkdir`
+    // `"a".repeat(1_048_530)` plus the body's other fields is 1_048_574 bytes, just under the
+    // 1 MiB a JSON body may have; with `cwd`, `uid`, `id` and `env` added, the frame is over.
+    let big = "a".repeat(1_048_530);
+    let r = h
+        .call(
+            "assistant",
+            "POST",
+            &sb(&name, "/commands"),
+            Some(json!({"command": "echo", "args": [big], "detach": true})),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (413, "broker_too_large".into()), "{}", r.json());
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("would make a frame over the protocol's length limit"), "{}", r.json());
+    assert_eq!(h.frames_to("exec").len(), execs, "nothing went to the guest");
+}
+
+/// An `error` frame the guest speaks whole but whose payload is no `proto::Error` JSON: on a
+/// command's stream this is a frame the protocol does not have, the guest's speaking — the
+/// same `broker_upstream` a bad frame the broker reads itself takes, not `broker_internal`.
+#[tokio::test]
+async fn an_error_frame_that_does_not_read_is_the_guests_on_a_commands_stream() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let errors = h.frames_from("error").len(); // the create's own `mkdir` sent none
+    h.fake.lock().unwrap().stream_bad_error = true;
+    // `sleep 2` (200 ms here) still runs when the watcher's first `wait` lands, so the knob
+    // is seen on a command's stream and nowhere else: a `wait` connection carries no output,
+    // and a bad `error` said on one would be counted here too.
+    let r = h
+        .call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "sleep", "args": ["2"]})))
+        .await;
+    h.fake.lock().unwrap().stream_bad_error = false;
+    let lines = r.lines();
+    assert_eq!(lines.last().unwrap()["error"]["code"], "broker_upstream", "{lines:?}");
+    assert_eq!(
+        lines.last().unwrap()["error"]["message"],
+        "the sandbox's guest sent a frame the protocol does not have (a command's stream)",
+        "{lines:?}"
+    );
+    // The guest's bad `error` reached the broker exactly once, on the command's stream —
+    // the call above read it there (a wait connection carries no output, so the knob never
+    // fires on one): the end the guest said on that stream is an `error`, not an `exit`.
+    assert_eq!(
+        h.frames_from("error").len(),
+        errors + 1,
+        "the guest sent its one bad error on the command's stream"
+    );
 }

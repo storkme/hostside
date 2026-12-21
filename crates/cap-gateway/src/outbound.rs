@@ -539,7 +539,16 @@ impl Drop for AbortOnDrop {
 /// single coding `chunked`, in one header: `chunked, x`, `gzip, chunked`
 /// and a second header are not framed, with a `Content-Length` or without.
 /// With no `Transfer-Encoding`, a `Content-Length` frames it.
+///
+/// A `Transfer-Encoding` beside a `Content-Length` is never framed
+/// (`SEC-BOUND-03`), whatever either says and bodiless or not: two framings
+/// at once are what a smuggling proxy is shown. The client reads the chunks
+/// and ignores the length, and an answer passed on with that length and
+/// without the encoding would be cut to it, a short body that reads as whole.
 pub(crate) fn close_delimited(status: StatusCode, headers: &HeaderMap, is_head: bool) -> bool {
+    if headers.contains_key(TRANSFER_ENCODING) && headers.contains_key(CONTENT_LENGTH) {
+        return true;
+    }
     if is_head || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
         return false;
     }
@@ -1254,6 +1263,12 @@ mod tests {
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: identity\r\ncontent-length: 2\r\n\r\nok",
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            // `chunked` beside a `Content-Length` (`SEC-BOUND-03`), in either order: the client reads the
+            // chunks and ignores the length, so the length is not the body's, and an answer passed on
+            // with it alone would be cut to two bytes that read as a whole one.
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 2\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\ncontent-length: 10\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
             b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: x\r\n\r\n",
             b"not http at all\r\n\r\n",
             b"",
@@ -1302,6 +1317,40 @@ mod tests {
             assert_eq!(request(&local(port), &nothing_own(), get(uri), SECOND, 1024).await.err(), Some(HttpError::Protocol), "{uri}");
         }
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_transfer_encoding_beside_a_content_length_is_not_framed() {
+        let headers = |pairs: &[(&'static str, &'static str)]| pairs.iter().map(|(n, v)| (hyper::header::HeaderName::from_static(n), HeaderValue::from_static(v))).collect::<HeaderMap>();
+        let ok = StatusCode::OK;
+        // Two framings at once are none (`SEC-BOUND-03`): either order, whichever coding, whatever the length says.
+        for both in [
+            headers(&[("transfer-encoding", "chunked"), ("content-length", "2")]),
+            headers(&[("content-length", "2"), ("transfer-encoding", "chunked")]),
+            headers(&[("transfer-encoding", "Chunked"), ("content-length", "0")]),
+            headers(&[("transfer-encoding", "gzip, chunked"), ("content-length", "10")]),
+            headers(&[("transfer-encoding", "identity"), ("content-length", "2")]),
+            headers(&[("transfer-encoding", "chunked"), ("transfer-encoding", "chunked"), ("content-length", "10")]),
+        ] {
+            assert!(close_delimited(ok, &both, false), "{both:?}");
+        }
+        // What was framed stays framed, and what was not stays not.
+        assert!(!close_delimited(ok, &headers(&[("content-length", "2")]), false));
+        assert!(!close_delimited(ok, &headers(&[("transfer-encoding", "chunked")]), false));
+        assert!(!close_delimited(ok, &headers(&[("transfer-encoding", "Chunked ")]), false));
+        assert!(close_delimited(ok, &HeaderMap::new(), false));
+        assert!(close_delimited(ok, &headers(&[("transfer-encoding", "chunked, identity")]), false));
+        assert!(close_delimited(ok, &headers(&[("transfer-encoding", "chunked"), ("transfer-encoding", "chunked")]), false));
+        // Bodiless or not: a HEAD's, a 204's and a 304's two framings are two framings.
+        for (status, is_head) in [(ok, true), (StatusCode::NO_CONTENT, false), (StatusCode::NOT_MODIFIED, false)] {
+            assert!(close_delimited(status, &headers(&[("transfer-encoding", "chunked"), ("content-length", "2")]), is_head), "{status} head={is_head}");
+        }
+        // While a HEAD, a 204 and a 304 with one framing, or none, carry no body to be cut.
+        for (status, is_head) in [(ok, true), (StatusCode::NO_CONTENT, false), (StatusCode::NOT_MODIFIED, false)] {
+            for one in [HeaderMap::new(), headers(&[("transfer-encoding", "chunked")]), headers(&[("content-length", "2")])] {
+                assert!(!close_delimited(status, &one, is_head), "{status} head={is_head}: {one:?}");
+            }
+        }
     }
 
     #[test]

@@ -1403,6 +1403,40 @@ fn quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipe_display_escapes_terminal_sequences() {
+        // The walk reports what it cannot take with the path as it lies on disk, and a name
+        // holds what the maker of the directory put there: here a FIFO named with an ESC, a
+        // C1 control, and bidi and zero-width marks. Every line `read` returns is printed as
+        // it comes (the build's progress, its refusals), so it must be one physical line with
+        // nothing a terminal acts on: the escaping at `read_listing_from` turns the hostile
+        // bytes into their written forms. Without it, the raw bytes reach the line and this
+        // fails.
+        let dir = std::env::temp_dir().join(format!(
+            "sbx-recipe-esc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("recipe.toml"), RECIPE).unwrap();
+        std::fs::write(dir.join("setup.sh"), SETUP).unwrap();
+        let hostile = "pipe\x1b]0;p\u{9b}\u{202e}\u{200b}".to_string();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.join(&hostile),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+        let Err(lines) = read(&dir, "esc") else { panic!("a recipe with a FIFO in it is refused") };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lines.iter().any(|l| l.contains("\\x1B]0;p") && l.contains("\\u{9b}") && l.contains("\\u{202e}") && l.contains("\\u{200b}")), "the hostile name is reported, escaped: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\x1b') && !l.contains('\u{9b}') && !l.contains('\u{202e}') && !l.contains('\u{200b}')), "no raw control, C1 or bidi byte reaches a line: {lines:?}");
+    }
+
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn f(path: &str, mode: u16, content: &str) -> Entry {

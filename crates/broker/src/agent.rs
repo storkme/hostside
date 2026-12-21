@@ -11,7 +11,7 @@
 //! SPEC.md, *Refusals*).
 
 use axum::http::StatusCode;
-use hyper::upgrade::Upgraded;
+use bytes::BytesMut;
 use hyper_util::rt::TokioIo;
 use hostside_proto::frame;
 use hostside_proto::proto::{self, ty};
@@ -142,8 +142,10 @@ pub fn word(code: &str) -> &str {
     if ok { code } else { "other" }
 }
 
-/// What an operation on the agent came to.
-#[derive(Debug)]
+/// What an operation on the agent came to. Its [`Debug`] (HS-227, SEC-LOG-01) prints the
+/// broker's own category and the agent's `code` when it is shaped like one of the protocol's
+/// words ([`word`]), and never the agent's `message`: a guest's own text stays out of every
+/// log line and panic message.
 pub enum AgentError {
     /// An `error` frame: the agent's word and message (a cause, never content).
     Refused { code: String, message: String },
@@ -151,6 +153,10 @@ pub enum AgentError {
     Gone,
     /// A frame of a length the protocol does not have, or one where another was looked for.
     Bad(&'static str),
+    /// A frame the broker itself built is over the protocol's length (`frame::write` refused
+    /// it before a byte went to the guest): a request whose call does not fit in one frame.
+    /// The caller's, not the guest's — [`AgentError::Bad`] stays the guest's speaking alone.
+    OutgoingTooLarge,
     /// The agent's `ready` is of another protocol version than the broker's: the image
     /// and the broker are not of one build. Every operation on the guest would be
     /// refused the same way, so it is said once, here, with both versions.
@@ -161,9 +167,57 @@ pub enum AgentError {
     TimedOut(&'static str),
 }
 
+impl std::fmt::Debug for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Only categories and closed codes or statuses are printed.
+        match self {
+            AgentError::Refused { code, .. } => write!(f, "Refused {{ code: {:?} }}", word(code)),
+            AgentError::Gone => f.write_str("Gone"),
+            AgentError::Bad(_) => f.write_str("Bad"),
+            AgentError::OutgoingTooLarge => f.write_str("OutgoingTooLarge"),
+            AgentError::Protocol { .. } => f.write_str("Protocol"),
+            AgentError::Runner(e) => write!(f, "Runner({e:?})"),
+            AgentError::TimedOut(_) => f.write_str("TimedOut"),
+        }
+    }
+}
+
+impl AgentError {
+    /// What may be logged of a failed operation on the agent (SEC-LOG-01): a category that is
+    /// the broker's own word, the agent's `code` when it is shaped like one of the protocol's
+    /// ([`word`]) else `other` (`None` for the kinds that carry no code), and the HTTP status a
+    /// runner's refusal answered with. A guest's or a runner's `message` is never among them.
+    pub fn shape(&self) -> (&'static str, Option<&str>, Option<u16>) {
+        match self {
+            AgentError::Refused { code, .. } => ("refused", Some(word(code)), None),
+            AgentError::Gone => ("gone", None, None),
+            AgentError::Bad(_) => ("bad_frame", None, None),
+            AgentError::OutgoingTooLarge => ("outgoing_too_large", None, None),
+            AgentError::Protocol { .. } => ("protocol", None, None),
+            AgentError::Runner(e) => {
+                let (category, status) = e.shape();
+                (category, None, status)
+            }
+            AgentError::TimedOut(_) => ("timed_out", None, None),
+        }
+    }
+}
+
+/// The upgraded connection an [`Agent`] speaks frames over, as a trait: `recv` reads it
+/// framed (through [`Agent::buf`]), `into_io` hands it on raw (a tunnel's two halves), and
+/// the tests stand in for it ([`Dribble`], below).
+pub trait AgentIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> AgentIo for T {}
+
 /// A connection to a guest's agent, after `ready`.
 pub struct Agent {
-    io: TokioIo<Upgraded>,
+    io: Box<dyn AgentIo>,
+    /// Bytes read from the connection but not framed yet: `recv` fills it one cancel-safe
+    /// read at a time, so a recv dropped part-way (a `select!`'s arm, a timeout on it:
+    /// `App::while_running`, a stream's deadline) leaves what it read here, and the next recv
+    /// continues the frame where it stopped. `into_io` hands it to the next reader of the
+    /// connection with the stream, so nothing already read is lost.
+    buf: BytesMut,
     /// The workspace as the agent has it: `rw`, `ro` or `none`.
     pub work: String,
     pub boot_ms: u64,
@@ -173,7 +227,7 @@ impl Agent {
     /// `open` on the runner, then the agent's `ready`.
     pub async fn open(runner: &Runner, vm_id: &str) -> Result<Agent, AgentError> {
         let up = runner.open(vm_id).await.map_err(AgentError::Runner)?;
-        let mut a = Agent { io: TokioIo::new(up), work: String::new(), boot_ms: 0 };
+        let mut a = Agent { io: Box::new(TokioIo::new(up)), buf: BytesMut::new(), work: String::new(), boot_ms: 0 };
         let (t, payload) = tokio::time::timeout(waits(crate::runner::OPEN_TIMEOUT), a.recv())
             .await
             .map_err(|_| AgentError::TimedOut("no ready"))??
@@ -202,15 +256,22 @@ impl Agent {
         self.send(t, &proto::body(body)).await
     }
 
-    /// One frame; `Ok(None)` is a connection gone at a frame boundary.
+    /// One frame; `Ok(None)` is a connection gone at a frame boundary. Cancel-safe: a recv
+    /// dropped part-way (in a `select!`, under a timeout — `App::while_running`, a file
+    /// stream's deadline) leaves what it had read in `buf`, and the next recv continues the
+    /// frame where it stopped. Nothing already read is lost, and half of one frame is never
+    /// read as the start of another.
     pub async fn recv(&mut self) -> Result<Option<(u8, Vec<u8>)>, AgentError> {
-        recv_frame(&mut self.io).await
+        recv_frame(&mut self.io, &mut self.buf).await
     }
 
     /// Unwraps the underlying upgraded I/O stream for one-way transitions such as
-    /// `connect` tunnels.
-    pub fn into_io(self) -> TokioIo<Upgraded> {
-        self.io
+    /// `connect` tunnels, with what `recv` had already read from the connection buffered: the
+    /// next reader of the stream reads the handover first ([`recv_frame`] takes a buffer for
+    /// exactly this), or bytes already read would be lost and a frame would begin where
+    /// another ended.
+    pub fn into_io(self) -> (Box<dyn AgentIo>, BytesMut) {
+        (self.io, self.buf)
     }
 
     /// Reads until a frame of type `want` (the frames before it are handed
@@ -276,31 +337,65 @@ pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     payload: &[u8],
 ) -> Result<(), AgentError> {
     let mut buf = Vec::with_capacity(payload.len() + 5);
-    frame::write(&mut buf, t, payload)
-        .map_err(|_| AgentError::Bad("a frame over the protocol's length"))?;
+    // A frame the broker builds that is over the protocol's length is refused before a byte
+    // goes to the guest, and it is the caller's doing (a request that does not fit in one
+    // frame), never the guest's: its own kind, not `Bad`.
+    frame::write(&mut buf, t, payload).map_err(|_| AgentError::OutgoingTooLarge)?;
     w.write_all(&buf).await.map_err(|_| AgentError::Gone)
 }
 
-/// Reads one length-prefixed frame from `r`; `Ok(None)` means the connection ended. A clean
-/// end at a frame boundary and one that cuts a frame in two are the same thing from here: the
-/// guest went, mid-write or between frames, and both are [`AgentError::Gone`]. A frame that is
-/// whole but of a length the protocol does not have is [`AgentError::Bad`]: the guest spoke.
+/// Reads one length-prefixed frame from `r`, taking it from `buf` first: `buf` holds what
+/// earlier calls read from `r` and did not frame yet, so a call dropped part-way (a
+/// `select!`'s arm or a timeout on it) loses nothing and the next call continues the frame
+/// where it stopped — the read is cancel-safe, which [`Agent::recv`], a stream's
+/// `timeout_at(.., ag.recv())` and the tunnel's down half all live on. What one read brings
+/// past the frame it completes stays in `buf` for the next call. `Ok(None)` means the
+/// connection ended cleanly at a frame boundary (nothing half-read); an end that cuts a frame
+/// in two is [`AgentError::Gone`] — the guest went, mid-write. A frame whose header is of a
+/// length the protocol does not have is [`AgentError::Bad`], judged as [`frame::length`] does
+/// and refused before any of its body is waited for: the guest spoke.
 pub async fn recv_frame<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
+    buf: &mut BytesMut,
 ) -> Result<Option<(u8, Vec<u8>)>, AgentError> {
+    loop {
+        if let Some(f) = take_frame(buf)? {
+            return Ok(Some(f));
+        }
+        // No whole frame buffered: one cancel-safe read, then judge again. A recv dropped
+        // here leaves what it read in `buf`, where the next one finds it.
+        buf.reserve(64);
+        match r.read_buf(buf).await {
+            Ok(0) => {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(AgentError::Gone)
+                };
+            }
+            Ok(_) => {}
+            Err(_) => return Err(AgentError::Gone),
+        }
+    }
+}
+
+/// One whole frame from the front of `buf`, if there is one: the header judged exactly as
+/// [`frame::length`] does, refused before any of its body is waited for. What is taken leaves
+/// `buf`.
+fn take_frame(buf: &mut BytesMut) -> Result<Option<(u8, Vec<u8>)>, AgentError> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
     let mut head = [0u8; 4];
-    match r.read_exact(&mut head).await {
-        Ok(_) => {}
-        Err(_) => return Ok(None),
-    }
+    head.copy_from_slice(&buf[..4]);
     let len = frame::length(head).map_err(|b| AgentError::Bad(b.0))?;
-    let mut ty_buf = [0u8; 1];
-    r.read_exact(&mut ty_buf).await.map_err(|_| AgentError::Gone)?;
-    let mut body = vec![0u8; len - 1];
-    if !body.is_empty() {
-        r.read_exact(&mut body).await.map_err(|_| AgentError::Gone)?;
+    if buf.len() < 4 + len {
+        return Ok(None);
     }
-    Ok(Some((ty_buf[0], body)))
+    let mut whole = buf.split_to(4 + len).freeze();
+    let t = whole[4];
+    let payload = whole.split_off(5).to_vec();
+    Ok(Some((t, payload)))
 }
 
 /// The broker's refusal for the agent's (the table in
@@ -325,7 +420,21 @@ pub fn map_refusal(e: AgentError, what: &str) -> BrokerError {
         }
         AgentError::Bad(why) => {
             warn!(why, what, "a frame the protocol does not have");
-            BrokerError::internal()
+            // The guest spoke, and spoke a frame the protocol does not have (a length the
+            // protocol does not have, a frame where another was looked for): the guest
+            // misbehaving, not a broker bug — what any failure of the guest's side is,
+            // as `io_error` and a mid-frame close are.
+            BrokerError::upstream(format!(
+                "the sandbox's guest sent a frame the protocol does not have ({what})"
+            ))
+        }
+        AgentError::OutgoingTooLarge => {
+            warn!(what, "a frame the broker built was over the protocol's length");
+            // The guest was sent nothing: the frame the broker would send (a command's
+            // arguments and environment, say) does not fit in one frame, which is the
+            // request's size, the caller's to cut — a too-large request, not the guest's
+            // speaking and not a broker bug.
+            BrokerError::too_large(format!("{what} would make a frame over the protocol's length limit"))
         }
         AgentError::Runner(r) => crate::runner::map_err(r, what),
     }
@@ -414,9 +523,113 @@ pub fn map_word(code: &str, message: String, what: &str) -> BrokerError {
     }
 }
 
+/// The guest's side, for the tests of the reads (the buffered `recv`, the tunnel's handover,
+/// `App::while_running`'s drop): its bytes arrive one piece at a `poll_read`, and from
+/// `stop_at` pieces on nothing more comes until `resume` — a recv held mid-frame, where a
+/// dropped one leaves it. `served` counts the pieces handed out, so a test can hold its recv
+/// until it sees a piece read. Read-only: the tests send nothing through it. The state is
+/// shared (`Clone`), so a test holds a handle while the [`Agent`] has the stream itself.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Dribble {
+    inner: std::sync::Arc<DribbleState>,
+}
+
+#[cfg(test)]
+struct DribbleState {
+    pieces: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+    served: std::sync::atomic::AtomicUsize,
+    stop_at: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl Dribble {
+    pub(crate) fn new(pieces: Vec<Vec<u8>>, stop_at: usize) -> Dribble {
+        Dribble {
+            inner: std::sync::Arc::new(DribbleState {
+                pieces: std::sync::Mutex::new(pieces.into()),
+                served: std::sync::atomic::AtomicUsize::new(0),
+                stop_at: std::sync::atomic::AtomicUsize::new(stop_at),
+            }),
+        }
+    }
+
+    /// Lets the pieces come again, as a guest's bytes do once they arrive.
+    pub(crate) fn resume(&self) {
+        self.inner.stop_at.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many pieces have been read off so far.
+    pub(crate) fn served(&self) -> usize {
+        self.inner.served.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl tokio::io::AsyncRead for Dribble {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::sync::atomic::Ordering;
+        let this: &DribbleState = &self.get_mut().inner;
+        if this.served.load(Ordering::SeqCst) >= this.stop_at.load(Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        let mut pieces = this.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        match pieces.pop_front() {
+            // Everything said is read: the connection's end.
+            None => std::task::Poll::Ready(Ok(())),
+            Some(piece) => {
+                this.served.fetch_add(1, Ordering::SeqCst);
+                let n = piece.len().min(buf.remaining());
+                buf.put_slice(&piece[..n]);
+                if n < piece.len() {
+                    pieces.push_front(piece[n..].to_vec());
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl tokio::io::AsyncWrite for Dribble {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        // The tests' guest takes nothing: a write would hang, as one on a
+        // stopped reader does.
+        std::task::Poll::Pending
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// An [`Agent`] over a test's guest, nothing spoken yet.
+#[cfg(test)]
+pub(crate) fn agent_over(guest: Dribble) -> Agent {
+    Agent { io: Box::new(guest), buf: BytesMut::new(), work: String::new(), boot_ms: 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll};
 
     #[test]
     fn an_agents_text_is_cut_and_its_unseen_characters_blanked() {
@@ -466,30 +679,35 @@ mod tests {
         let mut over = (frame::FRAME_MAX as u32 + 1).to_be_bytes().to_vec();
         over.push(0);
         let mut r = &over[..];
-        assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Bad(_))));
+        let mut buf = BytesMut::new();
+        assert!(matches!(recv_frame(&mut r, &mut buf).await, Err(AgentError::Bad(_))));
         // A frame cut in two is the guest going mid-write, the same as a clean close.
         let mut cut = 10u32.to_be_bytes().to_vec();
         cut.extend_from_slice(&[ty::OK, 1, 2]);
         let mut r = &cut[..];
-        assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Gone)));
+        let mut buf = BytesMut::new();
+        assert!(matches!(recv_frame(&mut r, &mut buf).await, Err(AgentError::Gone)));
         // A frame whose body is cut in two as well.
         let mut cut_body = 3u32.to_be_bytes().to_vec();
         cut_body.extend_from_slice(&[ty::OK, 1]);
         let mut r = &cut_body[..];
-        assert!(matches!(recv_frame(&mut r).await, Err(AgentError::Gone)));
+        let mut buf = BytesMut::new();
+        assert!(matches!(recv_frame(&mut r, &mut buf).await, Err(AgentError::Gone)));
     }
 
     #[test]
-    fn a_guest_gone_mid_frame_answers_as_a_clean_close_and_a_whole_wrong_frame_does_not() {
+    fn a_guest_gone_mid_frame_and_a_whole_wrong_frame_are_both_the_guests_side() {
         // A read, a stream or a command's answer cut off mid-frame: the guest went, and the
         // answer is the clean close's: 502 `broker_upstream`.
         let e = map_refusal(AgentError::Gone, "a read");
         assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
         assert_eq!(e.message, "the sandbox's guest closed the connection (a read)");
         // A frame that is whole but wrong (a length the protocol does not have, an answer that
-        // does not read) is the broker's or the image's to answer for: `broker_internal`.
+        // does not read) is the guest misbehaving too, not a broker bug: the same word, its
+        // own sentence.
         let e = map_refusal(AgentError::Bad("an answer that does not read"), "a read");
-        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        assert_eq!(e.message, "the sandbox's guest sent a frame the protocol does not have (a read)");
     }
 
     #[test]
@@ -503,8 +721,89 @@ mod tests {
         let e = map_word(proto::code::IO_ERROR, format!("bad\u{1b}[2J\u{202e}{}", "q".repeat(500)), "an upload");
         assert!(e.message.len() < 200, "{}", e.message.len());
         assert!(!e.message.chars().any(|c| c.is_control() || c == '\u{202e}'), "{e:?}");
-        // A word the table maps to the broker's own fault stays there.
+        // A word the table maps to the broker's own fault stays there: `bad_frame` as an
+        // agent's `error` code is the agent reporting a frame it was SENT does not read —
+        // one only the broker could have sent — so it is the broker's fault (500), not the
+        // guest's. The broker's own read of a bad frame FROM the guest is `AgentError::Bad`,
+        // which answers `broker_upstream` above; SPEC.md's agent row says the two apart.
         let e = map_word("bad_frame", "not the protocol".into(), "a read");
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+    }
+
+    fn a_frame(t: u8, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(payload.len() + 5);
+        frame::write(&mut b, t, payload).unwrap();
+        b
+    }
+
+    #[tokio::test]
+    async fn a_recv_cancelled_after_the_header_comes_back_and_the_frame_is_whole() {
+        // The KVM proof's break: a recv dropped part-way (`App::while_running`'s when the row
+        // left running, a stream's `timeout_at`) left the next read inside the frame — "a
+        // frame of a length the protocol does not have", the command's exit wrong. On the
+        // buffered recv the cancelled one leaves what it read, and the next finishes the
+        // frame: the header arrives in two pieces, the recv is held, dropped, and read again.
+        let whole = a_frame(ty::STDOUT, b"hi");
+        let guest = Dribble::new(
+            vec![whole[..2].to_vec(), whole[2..4].to_vec(), whole[4..].to_vec()],
+            2,
+        );
+        let mut a = agent_over(guest.clone());
+        // Polled by hand (no executor, a noop waker): one poll reads piece by piece until
+        // the header is whole and the body is not there, and holds there.
+        {
+            let recv = a.recv();
+            tokio::pin!(recv);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(recv.as_mut().poll(&mut cx), Poll::Pending), "the recv is held mid-frame");
+        }
+        assert_eq!(&a.buf[..], &whole[..4], "the header is buffered, the body is not");
+        // Read again, as the drain after a `while_running` drop is: the same frame, whole.
+        guest.resume();
+        assert_eq!(a.recv().await.unwrap(), Some((ty::STDOUT, b"hi".to_vec())));
+        assert!(a.buf.is_empty(), "the frame left the buffer whole");
+        // The connection's end after the frame is a clean one, at the boundary.
+        assert!(matches!(a.recv().await, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_recv_lost_to_a_select_is_taken_up_where_it_stopped() {
+        // The shape of `Lines::recv`: the recv races something that completes first (the
+        // row's end under `App::while_running`, a deadline under `timeout_at`), loses, and
+        // is read again after. What the lost recv had read is the next one's to go on from;
+        // on the old three-read_exact recv the next one started inside the frame.
+        let whole = a_frame(ty::DATA, b"abc");
+        let guest = Dribble::new(vec![whole[..1].to_vec(), whole[1..].to_vec()], 1);
+        let mut a = agent_over(guest.clone());
+        let won = tokio::select! {
+            r = a.recv() => panic!("the recv was to be dropped mid-frame: {r:?}"),
+            () = tokio::task::yield_now() => "the row left running",
+        };
+        assert_eq!(won, "the row left running");
+        guest.resume();
+        assert_eq!(a.recv().await.unwrap(), Some((ty::DATA, b"abc".to_vec())));
+        assert!(a.buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_bytes_the_framed_recv_had_read_go_with_the_raw_stream() {
+        // `into_io` hands the connection to a tunnel's two halves: whatever `recv` had read
+        // past the frame it returned is the handover, and the tunnel's first frames come
+        // from it, not from nothing. The guest said two frames in one go; `recv` took the
+        // first and read the second's bytes ahead.
+        let first = a_frame(ty::STDOUT, b"one");
+        let second = a_frame(ty::STDOUT, b"two");
+        let mut both = first.clone();
+        both.extend_from_slice(&second);
+        let guest = Dribble::new(vec![both], usize::MAX);
+        let mut a = agent_over(guest.clone());
+        assert_eq!(a.recv().await.unwrap(), Some((ty::STDOUT, b"one".to_vec())));
+        let (mut io, handover) = a.into_io();
+        // The tunnel's down half: the handover read first, the stream after.
+        let mut buf = handover;
+        assert_eq!(&buf[..], &second[..], "the frame read ahead is the handover");
+        assert_eq!(recv_frame(&mut io, &mut buf).await.unwrap(), Some((ty::STDOUT, b"two".to_vec())));
+        // The guest said all it had: the connection's end is a clean one.
+        assert!(matches!(recv_frame(&mut io, &mut buf).await, Ok(None)));
     }
 }

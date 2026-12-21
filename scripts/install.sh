@@ -1877,7 +1877,19 @@ run_install() {
     done
 
     # 3. Kernel and guest image (under runner's state_dir so hard links share one filesystem).
-    ensure_dir 0700 root root /var/lib/hostside-runner
+    # Unlike other existing directories, the runner's state directory holds private guest disks,
+    # so it is always set to root:root 0700 even when it already exists.
+    if [ -d "${ROOT}/var/lib/hostside-runner" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '[dry-run] set runner state directory %s to root:root 0700\n' "${ROOT}/var/lib/hostside-runner"
+        else
+            chown root:root "${ROOT}/var/lib/hostside-runner"
+            chmod 0700 "${ROOT}/var/lib/hostside-runner"
+            printf 'Set runner state directory %s to root:root 0700.\n' "${ROOT}/var/lib/hostside-runner"
+        fi
+    else
+        ensure_dir 0700 root root /var/lib/hostside-runner
+    fi
     ensure_dir 0755 root root /var/lib/hostside-runner/images
     install_upgrade_sparse 0444 "$kernel_src" "/var/lib/hostside-runner/images/${KERNEL_NAME}"
     install_upgrade_sparse 0444 "$image_src" "/var/lib/hostside-runner/images/${IMAGE_NAME}"

@@ -1007,3 +1007,49 @@ fn a_name_off_the_host_is_numbered_by_the_name() {
         "control: user \"tickets\" is also the uid of client x, but no client has user \"billing\""
     );
 }
+
+#[test]
+fn service_uids_must_not_overlap_any_runner_slot_pool() {
+    use hostside_gateway::config::{CallerCfg, CallerListen, UidSpec as GatewayUid};
+    use hostsided::config::UidSpec as BrokerUid;
+    let mut b = broker(&format!("{BROKER}\n[control]\nlisten = {{ path = \"/run/control.sock\", uid = 1000 }}\n"));
+    let mut r = runner(RUNNER);
+    r.cap_uid_base = Some(920000);
+    let mut g = gateway(GATEWAY);
+    g.host_callers.insert("operator".into(), CallerCfg { listen: CallerListen { path: "/run/caller.sock".into(), uid: GatewayUid::Num(1001) }, grants: Default::default() });
+    b.clients.get_mut("coder").unwrap().listen.uid = BrokerUid::Num(1002);
+    r.listen.uid = "1003".into();
+    r.cap_service_uid = Some(hostside_runner::config::Uid::Number(1004));
+    g.listen.runner_uid = GatewayUid::Num(1005);
+    assert!(check(&b, Some(&r), Some(&g)).iter().all(|f| !f.text.contains("slot pool")));
+    for (base, pool) in [(900000, "vm_uid_base"), (910000, "proxy_uid_base"), (920000, "cap_uid_base")] {
+        for (role, uid) in [("clients.coder.listen.uid", base), ("control.listen.uid", base + 1), ("host_callers.operator.listen.uid", base + 7), ("listen.uid (broker runner-listen)", base + 2), ("cap_service_uid (gateway service)", base + 3), ("listen.runner_uid", base + 4)] {
+            let mut b = b.clone();
+            let mut r = r.clone();
+            let mut g = g.clone();
+            match role {
+                "clients.coder.listen.uid" => b.clients.get_mut("coder").unwrap().listen.uid = BrokerUid::Num(uid),
+                "control.listen.uid" => b.control.as_mut().unwrap().listen.uid = BrokerUid::Num(uid),
+                "host_callers.operator.listen.uid" => g.host_callers.get_mut("operator").unwrap().listen.uid = GatewayUid::Num(uid),
+                "listen.uid (broker runner-listen)" => r.listen.uid = uid.to_string(),
+                "cap_service_uid (gateway service)" => r.cap_service_uid = Some(hostside_runner::config::Uid::Number(uid)),
+                _ => g.listen.runner_uid = GatewayUid::Num(uid),
+            }
+            let findings = check(&b, Some(&r), Some(&g));
+            assert!(findings.iter().any(|f| f.path == role && f.text.contains(&format!("uid {uid}")) && f.text.contains("host1") && f.text.contains(pool) && f.text.contains(&format!("[{base}, {})", base + 8))), "{findings:?}");
+        }
+    }
+}
+
+#[test]
+fn service_usernames_are_resolved_before_comparing_to_pools() {
+    let mut b = broker(BROKER);
+    let r = runner(RUNNER);
+    b.clients.get_mut("coder").unwrap().listen.uid = hostsided::config::UidSpec::Name("slot-owner".into());
+    let findings = hostside_check::check_with_user(&b, Some(&r), None, &|name| {
+        if name == "slot-owner" { Ok(900007) } else { Err("unknown".into()) }
+    });
+    assert!(findings.iter().any(|f| f.path == "clients.coder.listen.uid" && f.text.contains("uid 900007") && f.text.contains("[900000, 900008)")), "{findings:?}");
+    let findings = hostside_check::check_with_user(&b, Some(&r), None, &|_| Ok(900008));
+    assert!(findings.iter().all(|f| !f.text.contains("slot pool")), "{findings:?}");
+}

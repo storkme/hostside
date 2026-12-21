@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::Slot;
@@ -69,7 +70,7 @@ impl Jail {
         let base = self.dir.parent().expect("a jail's directory has a parent");
         let id = self.dir.file_name().and_then(|n| n.to_str()).expect("a jail's directory is named by its id");
         // `<state_dir>/jail/firecracker`: root's, made at the start; trusted down to here.
-        fs::create_dir_all(base)?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
         let base = linux::Dir::open(base)?;
         let dir = base.make_dir(id, 0o700).map_err(|e| io::Error::new(e.kind(), format!("the jail's directory: {e}")))?;
         let root = dir.make_dir("root", 0o700)?;
@@ -152,6 +153,8 @@ mod tests {
         jail.build(&images.join("vmlinux"), &images.join("base.ext4"), &disk, None, slot, 1, 1024, &vmconfig::BootOpts::default()).unwrap();
         use std::os::unix::fs::MetadataExt;
         let m = |p: &Path| std::fs::metadata(p).unwrap();
+        assert_eq!(m(&state.join("jail")).mode() & 0o777, 0o700);
+        assert_eq!(m(&state.join("jail/firecracker")).mode() & 0o777, 0o700);
         assert_eq!(jail.root.join("vmlinux").metadata().unwrap().ino(), images.join("vmlinux").metadata().unwrap().ino());
         assert_eq!(m(&jail.root.join("vmlinux")).mode() & 0o777, 0o444);
         assert_eq!(m(&jail.root.join("rootfs.ext4")).mode() & 0o777, 0o444);

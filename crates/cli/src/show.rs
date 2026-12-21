@@ -7,7 +7,8 @@ use serde_json::Value;
 
 /// Rows as aligned columns, two spaces apart; the last column is not padded.
 pub fn table(rows: &[Vec<String>]) -> String {
-    table_with(rows, false)
+    let escaped: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| hostside_frame::escape_terminal(c)).collect()).collect();
+    table_with(&escaped, false)
 }
 
 /// The same layout, with the client's SGR sequences excluded from widths.
@@ -233,7 +234,7 @@ fn names(v: Option<&Value>) -> Option<String> {
 fn expiry(v: &Value) -> String {
     let t = v.get("expires_at").and_then(Value::as_str).or_else(|| v.get("snapshot")?.get("expires_at")?.as_str());
     match t {
-        Some(t) => when(t),
+        Some(t) => hostside_frame::escape_terminal(&when(t)),
         None => "-".into(),
     }
 }
@@ -272,7 +273,7 @@ fn built(e: &Value) -> String {
 /// `PUT /v1/environments/NAME`'s answer as one line: `rust-base  build 7  made`, or
 /// `replaced` for the 200 (`made` is whether it was the 201).
 pub fn environment_saved(e: &Value, made: bool) -> String {
-    format!("{}  build {}  {}\n", s(e, "name"), u(e, "build").map(|b| b.to_string()).unwrap_or_else(|| "-".into()), if made { "made" } else { "replaced" })
+    format!("{}  build {}  {}\n", hostside_frame::escape_terminal(s(e, "name")), u(e, "build").map(|b| b.to_string()).unwrap_or_else(|| "-".into()), if made { "made" } else { "replaced" })
 }
 
 /// `GET /v1/environments`.
@@ -409,7 +410,7 @@ pub fn sandbox_names(v: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(|b| b.get("name").and_then(Value::as_str))
-        .map(|n| format!("{n}\n"))
+        .map(|n| format!("{}\n", hostside_frame::escape_terminal(n)))
         .collect()
 }
 
@@ -498,13 +499,13 @@ pub fn usage(us: &Value) -> String {
 
 /// `POST …/stop`.
 pub fn stopped(b: &Value) -> String {
-    let mut out = format!("{} {}", s(b, "name"), s(b, "status"));
+    let mut out = format!("{} {}", hostside_frame::escape_terminal(s(b, "name")), hostside_frame::escape_terminal(s(b, "status")));
     if let Some(us) = b.get("usage").filter(|v| v.is_object()) {
         out.push_str(&format!(": {}", usage(us)));
     }
     if let Some(snap) = b.get("snapshot").filter(|v| v.is_object()) {
         match snap.get("expires_at").and_then(Value::as_str) {
-            Some(e) => out.push_str(&format!("; workspace kept until {e} ({})", when(e))),
+            Some(e) => out.push_str(&format!("; workspace kept until {} ({})", hostside_frame::escape_terminal(e), hostside_frame::escape_terminal(&when(e)))),
             None => out.push_str("; workspace kept"),
         }
     } else if b.get("persistent").and_then(Value::as_bool) == Some(false) {
@@ -516,12 +517,12 @@ pub fn stopped(b: &Value) -> String {
 
 /// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
-    let mut parts = vec![format!("{} {}", s(b, "name"), s(b, "status")), format!("profile {}", network_text(b))];
+    let mut parts = vec![format!("{} {}", hostside_frame::escape_terminal(s(b, "name")), hostside_frame::escape_terminal(s(b, "status"))), format!("profile {}", network_text(b))];
     if let Some(g) = granted(b) {
         parts.push(format!("grants {g}"));
     }
     if let Some(t) = b.get("expires_at").and_then(Value::as_str) {
-        parts.push(format!("expires {}", when(t)));
+        parts.push(format!("expires {}", hostside_frame::escape_terminal(&when(t))));
     }
     if b.get("protected").and_then(Value::as_bool) == Some(true) {
         parts.push("protected".into());
@@ -786,6 +787,16 @@ pub fn status(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn human_tables_escape_guest_cells() {
+        let value = serde_json::json!({"name": "x\x1b]0;bad\u{9b}\u{202e}", "status": "ok"});
+        let text = sandbox(&value);
+        assert!(text.contains("\\x1B]0;bad\\x9B\\u{202e}"), "{text:?}");
+        assert!(value.to_string().contains("\\u001b"));
+        let notice = notices(&serde_json::json!({"notices": [{"type": "x\u{2066}", "action": "\x1b[2J"}]}));
+        assert!(notice.contains("\\u{2066}") && notice.contains("\\x1B[2J"));
+    }
+
     use super::*;
 
     #[test]

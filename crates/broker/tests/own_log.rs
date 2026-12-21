@@ -335,16 +335,11 @@ fn text_of(r: &Resp) -> String {
     String::from_utf8_lossy(&r.body).into_owned()
 }
 
-/// The broker's fixed sentence in place of a failed runner call's message, for a call that
-/// carried a part (SPEC.md, *A client's own capabilities*).
-const OWN_CALL_MESSAGE: &str = "the runner refused a call that carried a client's own capabilities; its own words are not kept";
-
 /// A runner's answer that says what it should not: the key, the host and the path template of a
 /// definition, under a marker of the runner's own words. Whatever a taken or a wrong runner
 /// answers to a create or a start that carried a part, the broker keeps its code and status
 /// alone: the DEBUG log, the client's answer, every file under the broker's directory and every
-/// audit row hold none of it, and the log holds the broker's sentence in the message's place.
-/// A call without a part is as it ever was (its error keeps the runner's words, in the log).
+/// audit row hold none of it, and logs contain only closed codes and status.
 #[tokio::test]
 async fn a_failed_call_that_carried_a_part_keeps_the_runner_s_code_alone() {
     let logs = Logs::default();
@@ -416,9 +411,7 @@ async fn a_failed_call_that_carried_a_part_keeps_the_runner_s_code_alone() {
         assert_eq!(rows.last().unwrap(), r#"{"refused":"broker_upstream"}"#, "{i}: {rows:?}");
     }
     assert_eq!(h.reqs_to("POST", "/start").len(), 4);
-    // The log: the broker's lines were captured; the fixed sentence is in the message's place on
-    // every line that would have quoted the runner's words, and no line holds a byte of the part
-    // nor the marker.
+    // The captured lines contain closed fields and none of the part or marker.
     let log = logs.0.lock().unwrap().clone();
     let text = String::from_utf8(log.clone()).unwrap();
     // (No resume succeeds here, so no `resumed` line: the one made sandbox's `created` line is
@@ -426,12 +419,12 @@ async fn a_failed_call_that_carried_a_part_keeps_the_runner_s_code_alone() {
     assert!(text.contains(": created ") && text.contains(&name), "the capture saw the broker's lines:\n{text}");
     let failed = text.lines().filter(|l| l.contains("the runner failed a call")).collect::<Vec<_>>();
     assert_eq!(failed.len(), 4, "(a) and (b), a create's and a resume's each:\n{text}");
-    assert!(failed.iter().all(|l| l.contains(OWN_CALL_MESSAGE) && l.contains("code=own_refused") || l.contains("code=internal")), "{failed:?}");
+    assert!(failed.iter().all(|l| l.contains("code=own_refused") || l.contains("code=internal")), "{failed:?}");
     assert!(failed.iter().all(|l| l.contains("word=None")), "a word off the closed list is not logged: {failed:?}");
     let unanswered = text.lines().filter(|l| l.contains("the runner did not answer")).collect::<Vec<_>>();
     assert_eq!(unanswered.len(), 4, "(c) and (c'), a create's and a resume's each:\n{text}");
-    // (c) keeps the byte count alone, as ever; (c') the start of the reason alone.
-    assert!(unanswered.iter().all(|l| l.contains("does not read")), "{unanswered:?}");
+    // Both unreadable and unreachable answers use the closed category.
+    assert!(unanswered.iter().all(|l| l.contains("category=unreachable")), "{unanswered:?}");
     for n in &needles {
         assert!(!holds(&log, n), "the log holds {n:?}");
     }
@@ -449,13 +442,13 @@ async fn a_failed_call_that_carried_a_part_keeps_the_runner_s_code_alone() {
             assert!(!d.contains(n.as_str()), "an audit row holds {n:?}");
         }
     }
-    // A call that carried no part is as it was: the runner's words are the log's.
+    // Calls without a part also keep the runner's words out of the log.
     h.fake.lock().unwrap().fail_next_raw = Some((500, format!(r#"{{"error":{{"code":"internal","message":"{said}"}}}}"#).into_bytes()));
     let r = h.call(ME, "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await;
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
     let log = logs.0.lock().unwrap().clone();
     let text = String::from_utf8(log.clone()).unwrap();
-    assert!(text.contains("PRIVATE-RUNNER-WORDS"), "without a part, the runner's words stay in the log:\n{text}");
+    assert!(!text.contains("PRIVATE-RUNNER-WORDS"), "the runner's words must not enter the log:\n{text}");
     nothing_of_it(&r);
 }
 
@@ -502,7 +495,7 @@ async fn a_code_off_the_runner_api_s_list_is_other_for_a_call_that_carried_a_par
     assert!(text.contains(": created ") && text.contains(&name), "the capture saw the broker's lines:\n{text}");
     let failed = text.lines().filter(|l| l.contains("the runner failed a call")).collect::<Vec<_>>();
     assert_eq!(failed.len(), 2, "{text}");
-    assert!(failed.iter().all(|l| l.contains("code=other") && l.contains(OWN_CALL_MESSAGE) && l.contains("word=None")), "{failed:?}");
+    assert!(failed.iter().all(|l| l.contains("code=other") && l.contains("word=None")), "{failed:?}");
     for n in secrets() {
         assert!(!holds(&log, &n), "the log holds {n:?}");
     }
@@ -603,7 +596,6 @@ async fn a_refused_grant_of_the_call_is_the_client_s_for_a_call_that_carried_a_p
     assert!(kept.iter().all(|l| l.contains("answered=\"502 boot_failed\"") && l.contains("what=\"a resume\"")), "{kept:?}");
     let dropped = failed.iter().filter(|l| l.contains("word=None")).collect::<Vec<_>>();
     assert_eq!(dropped.len(), 6, "the six with a part that are off: {failed:?}");
-    assert!(dropped.iter().all(|l| l.contains(OWN_CALL_MESSAGE)), "each is a call that carried a part: {dropped:?}");
     for n in [low.clone(), "docs.search".to_string(), "not_a_word".to_string(), "git.push".to_string()] {
         assert!(!holds(&log, &n), "the log holds {n:?}");
     }

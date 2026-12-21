@@ -310,7 +310,7 @@ fn copy<R: Read, W: Write>(src: &mut R, dst: &mut W, ctl: &Ctl, limit: u64) -> E
                     return End::Failed;
                 }
                 let now = ctl.now();
-                let quiet = now - ctl.last.load(Ordering::Relaxed);
+                let quiet = idle_duration(now, ctl.last.load(Ordering::Relaxed));
                 if quiet >= ctl.idle.as_millis() as u64 {
                     return End::Idle;
                 }
@@ -324,5 +324,18 @@ fn copy<R: Read, W: Write>(src: &mut R, dst: &mut W, ctl: &Ctl, limit: u64) -> E
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return End::Eof,
             Err(_) => return End::Failed,
         }
+    }
+}
+
+fn idle_duration(now: u64, last: u64) -> u64 {
+    now.saturating_sub(last)
+}
+
+#[cfg(test)]
+mod idle_regression_tests {
+    #[test]
+    fn future_activity_does_not_underflow() {
+        assert_eq!(super::idle_duration(10, 11), 0);
+        assert_eq!(super::idle_duration(11, 10), 1);
     }
 }

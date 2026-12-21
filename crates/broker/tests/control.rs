@@ -889,10 +889,26 @@ async fn a_failed_stop_of_a_running_guest_holds_nothing_and_a_retry_holds() {
     assert_eq!(held_of(&h, &name), 1);
 }
 
-/// HS-96 left the broker's own stops as they were: a guest that ended on its own before a sweep
-/// saw it is not one the operator's stop stopped. The runner refuses the stop (`conflict`), the
-/// call fails and holds nothing, no `control` notice goes out, and the end comes to the row by
-/// the sweep under its own reason; the operator's stop then holds the sandbox as it lies.
+/// A broken runner reference cannot leave a new hold on a running row.
+#[tokio::test]
+async fn a_control_stop_with_no_runner_or_vm_does_not_add_a_hold() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    let runner: String = h.sql(&format!("SELECT runner FROM sandboxes WHERE name = '{name}'"));
+    h.sql_exec("UPDATE sandboxes SET runner = 'missing-runner' WHERE name = ?1", rusqlite::params![&name]);
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 502);
+    assert_eq!(held_of(&h, &name), 0);
+    h.sql_exec("UPDATE sandboxes SET runner = ?1, vm_id = NULL WHERE name = ?2", rusqlite::params![runner, &name]);
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 500);
+    assert_eq!(held_of(&h, &name), 0);
+    h.sql_exec("UPDATE sandboxes SET vm_id = ?1 WHERE name = ?2", rusqlite::params![vm, &name]);
+}
+
+/// A control stop rechecks a conflict: a guest that ended before the sweep is recorded and
+/// held immediately, with the guest's own end reason in the notice.
 #[tokio::test]
 async fn a_control_stop_of_a_guest_that_ended_on_its_own_is_not_the_operators_stop() {
     let h = start_ctl().await;
@@ -904,10 +920,9 @@ async fn a_control_stop_of_a_guest_that_ended_on_its_own_is_not_the_operators_st
         f.tick();
     }
     let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
-    assert_eq!(r.status, 502, "{}", String::from_utf8_lossy(&r.body));
-    assert_eq!((h.status_of(&name).as_str(), held_of(&h, &name)), ("running", 0));
-    assert!(h.notices("assistant").await.is_empty(), "a notice for a stop that was not made");
-    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM usage"), 0, "a session was ledgered by a failed stop");
+    assert_eq!((r.status, r.json()["changed"].clone(), r.json()["held"].clone()), (200, json!(true), json!(true)));
+    assert_eq!((h.status_of(&name).as_str(), held_of(&h, &name)), ("stopped", 1));
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM usage"), 1, "the ended session is ledgered");
     h.sweep(0).await;
     assert_eq!(h.status_of(&name), "stopped");
     let ns = h.notices("assistant").await;

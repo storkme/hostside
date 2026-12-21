@@ -18,6 +18,7 @@ use crate::end;
 use crate::error::BrokerError;
 use crate::profiles;
 use crate::rules;
+use crate::runner::RunnerError;
 use crate::{rfc3339, App, Row};
 use axum::body::Body;
 use axum::extract::State;
@@ -437,16 +438,18 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
         }
     }
     let hold = holds && row.persistent;
+    let runner = app.runner_of(&row)?;
+    let vm_id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
     // The hold is recorded before the runner is asked, under the turn, and the
     // stop's own write keeps it: a stop the runner answers with "no such guest"
     // (the row goes `gone`) or not at all still leaves the sandbox held.
     if hold {
         set_held(app, row.id, true)?;
     }
-    if !app.stop_row_held(&row, end::CONTROL, hold).await {
-        // If the guest still runs, nothing was stopped, so this stop's hold is
-        // taken back (one an earlier stop left stays): the operator retries.
-        // Any other state (gone, stopped) stays held, and says so in the audit.
+    // The stop's failure: if the guest still runs, nothing was stopped, so this stop's hold is
+    // taken back (one an earlier stop left stays): the operator retries. Any other state (gone,
+    // stopped) stays held, and says so in the audit.
+    async fn not_stopped(app: &Arc<App>, row: &Row, hold: bool) -> Result<(), BrokerError> {
         if hold {
             let now = app.row(row.id)?;
             if now.status == "running" {
@@ -464,22 +467,77 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
                 app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
             }
         }
-        return Err(BrokerError::upstream(format!("{} could not be stopped", row.name)));
+        Ok(())
     }
-    let mut body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
-                          "persistent": row.persistent});
-    if hold {
-        body["held"] = json!(true);
+    // The runner's `conflict` is its word for a guest it will not stop because it is not
+    // running (HS-96). One that ended before the sweep saw it (its deadline, a crash: HS-97,
+    // SEC-STATE-03) reads back `stopped` from the runner, and its end is recorded here as the
+    // sweep records it, with the hold kept: the stop answers 200 `stopped`, never 502, and
+    // never takes the hold back from a sandbox whose guest is gone.
+    let (guest, already_ended) = match runner.stop(&vm_id).await {
+        Ok(g) => (g, false),
+        Err(e) => {
+            let conflict = matches!(&e, RunnerError::Refused { code, .. } if code == "conflict");
+            let seen = if conflict {
+                match runner.get(&vm_id).await {
+                    Ok(g) => Some(g),
+                    Err(read_error) => {
+                        // Keep the normal missing-guest transition, including the hold.
+                        let _ = app.runner_err(&row, read_error, "a stop");
+                        None
+                    }
+                }
+            } else {
+                // As in stop_session_held, a missing guest becomes gone before the
+                // failure path decides whether the newly set hold may be released.
+                let _ = app.runner_err(&row, e, "a stop");
+                None
+            };
+            match seen {
+                Some(g) if g.state == "stopped" => (g, true),
+                _ => {
+                    not_stopped(app, &row, hold).await?;
+                    return Err(BrokerError::upstream(format!("{} could not be stopped", row.name)));
+                }
+            }
+        }
+    };
+    let sid = row.session_id.clone().unwrap_or_default();
+    let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
+    let connections = app.connections_of(&row, runner, &guest).await;
+    if app.stopped_held(&row, &sid, Some(&guest), if already_ended { end::HALT } else { end::CONTROL }, hold, connections.as_ref()).is_err() {
+        return Err(BrokerError::internal());
     }
-    app.notice(&row.client, body);
+    if already_ended && reason.as_deref().is_some_and(|r| matches!(r, "deadline" | "crash" | "killed" | "runner_restart" | "halt")) {
+        // The guest's own end, said as the sweep says it (`timeout`, `crash`, `host_restart`).
+        app.notice_ended(&row, reason.as_deref().unwrap_or_default());
+    } else {
+        let mut body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
+                              "persistent": row.persistent});
+        if hold {
+            body["held"] = json!(true);
+        }
+        app.notice(&row.client, body);
+    }
     app.after_stop(&row).await;
     let mut details = json!({"by": "control"});
     if hold {
         details["held"] = json!(true);
     }
+    if already_ended {
+        details["was"] = json!("running");
+        details["guest_already_stopped"] = json!(true);
+        if let Some(r) = &reason {
+            details["end_reason"] = json!(crate::agent::word(r));
+        }
+    }
     app.audit(&row.client, Some(&row.name), kind::STOP, None, details);
     app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
-    info!(client = %row.client, sandbox = %row.name, held = hold, "stopped (control)");
+    if already_ended {
+        info!(client = %row.client, sandbox = %row.name, held = hold, "stopped (control: the guest had ended before the sweep saw it)");
+    } else {
+        info!(client = %row.client, sandbox = %row.name, held = hold, "stopped (control)");
+    }
     Ok(Json(json!({
         "sandbox": row.name, "client": row.client, "status": "stopped", "changed": true,
         "held": hold,

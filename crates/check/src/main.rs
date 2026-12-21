@@ -340,7 +340,13 @@ fn run(args: Vec<String>) -> i32 {
         if off_host {
             report.mixed = hostside_check::mixed_users(broker, gateway.there());
         }
-        for finding in check(broker, runner.there(), gateway.there()) {
+        for finding in if off_host {
+            hostside_check::check_with_user(broker, runner.there(), gateway.there(), &|name| {
+                if name == "root" { Ok(0) } else { name.parse().map_err(|_| "user unknown off host".into()) }
+            })
+        } else {
+            check(broker, runner.there(), gateway.there())
+        } {
             report.line(finding.level, finding.line(&files));
         }
     } else if broker_given {

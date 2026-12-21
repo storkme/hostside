@@ -1060,6 +1060,13 @@ impl Body for GuardedBody {
 /// Strips every guest-supplied `Capability-*` header (case-insensitive) and hop-by-hop headers
 /// (including comma-separated tokens named in any `Connection` header, never stripping `host`),
 /// normalizes the request URI to origin-form, and wraps the body in [`LimitedBody`].
+///
+/// A body that came in chunked goes on chunked: the guest's `Transfer-Encoding` is stripped
+/// with the other hop-by-hop headers and `Transfer-Encoding: chunked` is written in its place
+/// (`SEC-BOUND-03`). Without it hyper sends a `GET` or a `HEAD` that names no framing as
+/// bodyless: it never polls the body, so `LimitedBody` would not be watching `BODY_MAX`, and
+/// the gateway would be asked with nothing to refuse, where it refuses a body on a `GET` or a
+/// `HEAD` from any other caller. Framed as chunked, the body is bounded here and refused there.
 fn sanitize_request(
     req: Request<Incoming>,
     exceeded: Arc<AtomicBool>,
@@ -1068,6 +1075,9 @@ fn sanitize_request(
     let (mut parts, body) = req.into_parts();
     let had_host = parts.headers.contains_key(hyper::header::HOST);
     let authority_host = parts.uri.authority().map(|a| a.to_string());
+    // Said by the guest's own framing, or by the body having no length of its own: the
+    // server read it as chunked, whatever the guest wrote.
+    let chunked = parts.headers.contains_key(hyper::header::TRANSFER_ENCODING) || body.size_hint().exact().is_none();
 
     let pq = parts
         .uri
@@ -1116,6 +1126,9 @@ fn sanitize_request(
         .collect();
     for name in to_remove {
         parts.headers.remove(&name);
+    }
+    if chunked {
+        parts.headers.insert(hyper::header::TRANSFER_ENCODING, hyper::header::HeaderValue::from_static("chunked"));
     }
 
     if !had_host {
@@ -1402,6 +1415,167 @@ mod tests {
         assert_eq!(c.upstream_err, 0);
         assert!(c.egress_bytes > 0 && c.ingress_bytes > 0);
 
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A gateway that answers from the head, as the gateway does a `GET` or a `HEAD` that names a
+    /// body (`plan`'s `NO_BODY`): its refusal, and not a byte of the body read. It keeps what it was
+    /// asked: the method, and whether the request came framed (`framed`) or bodyless (`bodyless`).
+    async fn spawn_refusing_front(sock_path: PathBuf, seen: Arc<Mutex<Vec<(String, String)>>>) -> JoinHandle<()> {
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let bodiless = matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
+                            let framed = req.headers().contains_key("transfer-encoding") || req.headers().get(hyper::header::CONTENT_LENGTH).is_some_and(|v| v.as_bytes() != b"0");
+                            seen.lock().unwrap().push((req.method().to_string(), if framed { "framed".into() } else { "bodyless".into() }));
+                            if bodiless && framed {
+                                return Ok::<_, hyper::Error>(refusal_response(BAD_REQUEST, StatusCode::BAD_REQUEST, "a GET or a HEAD is asked with no body"));
+                            }
+                            let method = req.method().to_string();
+                            let reply = format!("{method} len={}", req.into_body().collect().await.unwrap().to_bytes().len());
+                            Ok(Response::new(Full::new(Bytes::from(reply)).map_err(|never| match never {}).boxed()))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        })
+    }
+
+    /// A request of a guest on a tunnel of its own: the front's whole answer, as text.
+    async fn ask(sock: &std::path::Path, req: &[u8]) -> String {
+        let mut g = UnixStream::connect(sock).await.unwrap();
+        write_frame(&mut g, ty::TUNNEL_DATA, req).await;
+        write_frame(&mut g, ty::TUNNEL_FIN, &[]).await;
+        let (resp, fin) = tokio::time::timeout(Duration::from_secs(20), read_all_frames(&mut g)).await.expect("the front answered");
+        assert!(fin, "the answer ended cleanly: {}", String::from_utf8_lossy(&resp));
+        String::from_utf8_lossy(&resp).to_string()
+    }
+
+    /// `SEC-BOUND-03`: a body on a `GET` or a `HEAD` keeps its chunked framing on the way to the gateway.
+    /// Stripped and not replaced, hyper sent such a request as bodyless: the body was never polled, so
+    /// `LimitedBody` was not watching `BODY_MAX`, and the gateway saw nothing to refuse, where it
+    /// refuses the same request from a client on the host. Bodyless `GET`s and `HEAD`s and a chunked
+    /// `POST` go on as before.
+    #[tokio::test]
+    async fn a_chunked_get_or_head_keeps_its_framing_on_to_the_gateway() {
+        let dir = temp_dir("chunked-get");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), Arc::clone(&seen)).await;
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let text = ask(&guest_sock, b"HEAD /call/x/0 HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        let text = ask(&guest_sock, b"GET /call/x/1 HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("GET /call/x/1 len=0"), "{text}");
+        let text = ask(&guest_sock, b"GET /call/x/2 HTTP/1.1\r\nHost: cap\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("GET /call/x/2 len=5"), "the body reached the gateway: {text}");
+        let text = ask(&guest_sock, b"HEAD /call/x/3 HTTP/1.1\r\nHost: cap\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        let text = ask(&guest_sock, b"POST /call/x/4 HTTP/1.1\r\nHost: cap\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("POST /call/x/4 len=11"), "{text}");
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 5);
+        let get = |i: usize, name: &str| seen[i].iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        // A bodyless `GET` or `HEAD` still goes on with no framing, and a bodied one with the gateway's own `chunked`.
+        for i in [0, 1] {
+            assert!(get(i, "transfer-encoding").is_none() && get(i, "content-length").is_none(), "{i}: {:?}", seen[i]);
+        }
+        for i in [2, 3, 4] {
+            assert_eq!(get(i, "transfer-encoding"), Some("chunked"), "{i}: {:?}", seen[i]);
+        }
+        let c = front.counters();
+        assert_eq!((c.bad_frame, c.bad_http, c.upstream_err), (0, 0, 0));
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SEC-BOUND-03`: a chunked body on a `GET` is the front's to bound as a `POST`'s is. Never
+    /// polled, it went past `BODY_MAX` uncounted; polled now, one over the limit is the front's `413`.
+    #[tokio::test]
+    async fn an_oversized_chunked_get_is_cut_at_body_max() {
+        let dir = temp_dir("chunked-get-max");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_echo_front(front_sock.clone(), Arc::clone(&seen)).await;
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        let mut g = UnixStream::connect(&guest_sock).await.unwrap();
+        write_frame(&mut g, ty::TUNNEL_DATA, b"GET /call/x HTTP/1.1\r\nHost: cap\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+        let chunk = vec![b'a'; 64 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+        for _ in 0..257 {
+            let mut frame_bytes = Vec::with_capacity(chunk_hdr.len() + chunk.len() + 2);
+            frame_bytes.extend_from_slice(chunk_hdr.as_bytes());
+            frame_bytes.extend_from_slice(&chunk);
+            frame_bytes.extend_from_slice(b"\r\n");
+            for part in frame_bytes.chunks(hostside_frame::DATA_MAX) {
+                write_frame(&mut g, ty::TUNNEL_DATA, part).await;
+            }
+        }
+        let mut got = String::new();
+        while let Some((t, p)) = read_frame(&mut g).await {
+            if t == ty::TUNNEL_DATA {
+                got.push_str(&String::from_utf8_lossy(&p));
+            }
+            if t == ty::TUNNEL_FIN || t == ty::TUNNEL_RST {
+                break;
+            }
+        }
+        assert!(got.starts_with("HTTP/1.1 413 "), "{got}");
+        assert!(got.to_ascii_lowercase().contains("capability-refusal: too_large\r\n"), "{got}");
+        assert!(got.ends_with("{\"error\":\"too_large\",\"message\":\"the request body is over the front's limit\"}"), "{got}");
+        assert_eq!(front.counters().bad_http, 1, "the front's own 413, not the gateway's answer to a bodyless GET");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].iter().find(|(k, _)| k == "transfer-encoding").map(|(_, v)| v.as_str()), Some("chunked"), "framed as chunked, so the body was polled: {:?}", seen[0]);
+        front.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SEC-BOUND-03`: the gateway refuses a `GET` or a `HEAD` that names a body from the head, as it
+    /// does for a client on the host. Framed as chunked, the request reaches it with its body, is
+    /// refused, and the refusal (not a `502` of the front's, with the exchange cut by the unread body)
+    /// is the guest's.
+    #[tokio::test]
+    async fn a_bodied_get_or_head_is_refused_by_the_gateway_from_the_head() {
+        let dir = temp_dir("refused-get");
+        let front_sock = dir.join("front.sock");
+        let guest_sock = dir.join("v.sock_1081");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let srv = spawn_refusing_front(front_sock.clone(), Arc::clone(&seen)).await;
+        let listener = StdUnixListener::bind(&guest_sock).unwrap();
+        let front = CapFront::from_listener(listener, front_sock).unwrap();
+
+        for (i, method) in ["GET", "HEAD"].into_iter().enumerate() {
+            let req = format!("{method} /call/x/{i} HTTP/1.1\r\nHost: cap\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            let text = ask(&guest_sock, req.as_bytes()).await;
+            assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{method}: {text}");
+            assert!(text.to_ascii_lowercase().contains("capability-refusal: bad_request\r\n"), "{method}: {text}");
+            if method == "GET" {
+                assert!(text.ends_with("{\"error\":\"bad_request\",\"message\":\"a GET or a HEAD is asked with no body\"}"), "{method}: {text}");
+            }
+        }
+        let text = ask(&guest_sock, b"GET /call/x/2 HTTP/1.1\r\nHost: cap\r\nConnection: close\r\n\r\n").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("GET len=0"), "{text}");
+        assert_eq!(*seen.lock().unwrap(), vec![("GET".to_string(), "framed".to_string()), ("HEAD".to_string(), "framed".to_string()), ("GET".to_string(), "bodyless".to_string())]);
+        let c = front.counters();
+        assert_eq!((c.bad_frame, c.bad_http, c.upstream_err), (0, 0, 0), "the gateway's refusals, whole");
         front.shutdown().await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

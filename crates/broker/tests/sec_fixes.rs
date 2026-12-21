@@ -1,0 +1,468 @@
+//! Regression tests of the 12-20 security review's second round: the sweep and a create in
+//! flight (HS-224) and the sweep's re-reading of a guest before `gone`, `ended` or a stray's
+//! stop (SEC-STATE-01); a control stop of a guest that halted before the sweep (HS-97,
+//! SEC-STATE-03); the audit's last bound (HS-212, SEC-LOG-02); the capability gateway's port
+//! (H-13), the agent's own directory (SEC-BOUND-02), a secret in a git URL (HS-225) and a
+//! profile switch under an upload (SEC-NET-07); a file read that breaks (SEC-BOUND-03); the
+//! error types' `Debug` lines (HS-227, SEC-LOG-01); and a command's timer (SEC-QUOTA-02).
+
+mod common;
+use common::*;
+use hostsided::audit;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+fn sb(name: &str, rest: &str) -> String {
+    format!("/v1/sandboxes/{name}{rest}")
+}
+
+fn ctl(rest: &str) -> String {
+    format!("/control/v1/sandboxes{rest}")
+}
+
+const SLACK: i64 = 30;
+
+/// The audit rows of a kind: each row's sandbox and details.
+fn audit_of(h: &H, kind: &str) -> Vec<(Option<String>, Value)> {
+    let db = h.db();
+    let mut st = db.prepare("SELECT sandbox, details FROM audit WHERE kind = ?1 ORDER BY id").unwrap();
+    st.query_map([kind], |r| {
+        let d: String = r.get(1)?;
+        Ok((r.get(0)?, serde_json::from_str(&d).unwrap()))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn held_of(h: &H, name: &str) -> i64 {
+    h.sql(&format!("SELECT held FROM sandboxes WHERE name = '{name}'"))
+}
+
+// ------------------------------------------------------------- HS-224, SEC-STATE-01
+
+/// A create in flight on a `starting` row past the stale time is never failed by the sweep,
+/// and its guest is never taken for an orphan; once no create is in flight, the stale row is
+/// failed and its guest deleted as before.
+#[tokio::test]
+async fn an_in_flight_create_survives_the_stale_starting_sweep() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let id: i64 = h.sql(&format!("SELECT id FROM sandboxes WHERE name = '{name}'"));
+    let vm = h.vm_id(&name);
+    // The row as a create long under way has it: `starting`, made before the stale time.
+    h.sql_exec("UPDATE sandboxes SET status = 'starting', created = created - 1000 WHERE id = ?1", rusqlite::params![id]);
+    let in_flight = h.app.creating(id);
+    for _ in 0..2 {
+        h.sweep(SLACK).await;
+        assert_eq!(h.status_of(&name), "starting", "a create in flight is never failed as stale");
+        assert!(h.fake.lock().unwrap().vms.contains_key(&vm), "its guest is never an orphan's");
+    }
+    drop(in_flight);
+    h.sweep(SLACK).await;
+    assert_eq!(h.status_of(&name), "failed", "once no create is in flight, the stale row is failed as before");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm), "and its guest is deleted as an orphan");
+}
+
+/// The sweep's list is a snapshot: a guest the list does not have (made since) and one it
+/// shows stopped (resumed since) are asked for again under the row's lock before anything is
+/// written, so neither is marked `gone`, nor ended and ledgered.
+#[tokio::test]
+async fn the_sweep_asks_the_runner_again_before_gone_or_ended() {
+    let h = start().await;
+    let made_since = h.create("assistant", json!({})).await;
+    let resumed_since = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().unlisted.insert(h.vm_id(&made_since));
+    h.fake.lock().unwrap().listed_stopped.insert(h.vm_id(&resumed_since));
+    h.sweep(SLACK).await;
+    for name in [&made_since, &resumed_since] {
+        assert_eq!(h.status_of(name), "running", "{name}");
+        let asked = h.reqs().iter().any(|r| r.method == "GET" && r.path == format!("/v1/vms/{}", h.vm_id(name)));
+        assert!(asked, "the guest was not asked for again under the lock");
+    }
+    assert!(audit_of(&h, audit::kind::SESSION).is_empty(), "no end was ledgered");
+    let m = h.metrics().await;
+    assert!(!m.contains("hostside_sweep_actions_total{action=\"gone\"}") && !m.contains("hostside_sweep_actions_total{action=\"ended\"}"), "{m}");
+    // With the runner's word for it, both go as before: not found is `gone`, stopped is ended.
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.unlisted.clear();
+        f.listed_stopped.clear();
+        f.vms.remove(&h.vm_id(&made_since));
+        f.crash(&h.vm_id(&resumed_since));
+    }
+    h.sweep(SLACK).await;
+    assert_eq!(h.status_of(&made_since), "gone");
+    // Ended by the sweep: its end ledgered once, then (not persistent) deleted.
+    assert_eq!(h.status_of(&resumed_since), "deleted");
+    assert_eq!(audit_of(&h, audit::kind::SESSION).len(), 1);
+}
+
+// ------------------------------------------------------------------ HS-97, SEC-STATE-03
+
+/// A control stop of a persistent sandbox whose guest halted before the sweep saw it: the
+/// runner's `conflict` is read back, the end recorded with the hold kept, 200 `stopped`, and
+/// the notice says how the guest ended.
+#[tokio::test]
+async fn a_control_stop_of_a_guest_that_halted_before_the_sweep_holds_and_answers_200() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    assert_eq!(h.status_of(&name), "running", "the sweep has not seen it");
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = r.json();
+    assert_eq!((v["status"].clone(), v["held"].clone(), v["changed"].clone()), (json!("stopped"), json!(true), json!(true)));
+    assert_eq!(h.status_of(&name), "stopped");
+    assert_eq!(held_of(&h, &name), 1, "the hold is kept, never taken back");
+    let notices = h.notices("assistant").await;
+    let stopped = notices.iter().find(|n| n["type"] == "stopped").expect("a stopped notice");
+    assert_eq!(stopped["reason"], "crash", "the notice says how the guest ended");
+    let stops = audit_of(&h, audit::kind::STOP);
+    assert_eq!(stops.len(), 1);
+    assert_eq!((stops[0].1["by"].clone(), stops[0].1["held"].clone(), stops[0].1["guest_already_stopped"].clone()), (json!("control"), json!(true), json!(true)));
+    // The end is in the audit once, and the client's resume is refused as on any held one.
+    assert_eq!(audit_of(&h, audit::kind::SESSION).len(), 1);
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.code(), "broker_held");
+    // A second stop: held as it lies, nothing changed.
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!((r.status, r.json()["changed"].clone(), r.json()["held"].clone()), (200, json!(false), json!(true)));
+    assert_eq!(audit_of(&h, audit::kind::STOP).len(), 1, "no second stop row");
+}
+
+/// Control stop of a guest that self-halted (`last_end.reason == "halt"`) before the sweep
+/// records `end = "halt"` in the session audit and metrics, not `control`.
+#[tokio::test]
+async fn a_control_stop_of_an_already_halted_guest_records_halt_not_control() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.fake.lock().unwrap().halt(&h.vm_id(&name));
+    assert_eq!(h.status_of(&name), "running", "the sweep has not seen it");
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let sessions = audit_of(&h, audit::kind::SESSION);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].1["end"], "halt", "{}", sessions[0].1);
+    let metrics = h.metrics().await;
+    assert!(metrics.contains("hostside_guest_ends_total{reason=\"halt\"} 1"), "{metrics}");
+    assert!(metrics.contains("hostside_guest_ends_total{reason=\"control\"} 0"), "{metrics}");
+    let notices = h.notices("assistant").await;
+    let stopped = notices.iter().find(|n| n["type"] == "stopped").expect("a stopped notice");
+    assert_eq!(stopped["reason"], "sweep");
+}
+
+// ------------------------------------------------------------- HS-212, SEC-LOG-02
+
+/// A profile change with 100 own hosts before and after is over the audit row's bound: the
+/// bulky list goes for its marker, and the row keeps what says what was widened.
+#[tokio::test]
+async fn huge_allow_lists_never_wipe_the_core_audit_record() {
+    let h = start_with(|s| {
+        let s = s.replacen("widen = \"own-profiles\"", "widen = \"own-profiles\"\ntrusted = true", 1);
+        s.replacen("profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\"]\n", "", 1)
+    })
+    .await;
+    let label = "h".repeat(56);
+    let host = |i: usize| format!("{i:03}-{label}.{label}.{label}.example.com");
+    let hosts: Vec<String> = (0..100).map(host).collect();
+    let name = h.create("chatbot-a", json!({"allow": hosts})).await;
+    // 99 hosts and the profile's: the names together stay within the rule's 100.
+    let r = h.call("chatbot-a", "PUT", &sb(&name, "/profile"), Some(json!({"profile": "github", "allow": hosts[..99].to_vec()}))).await;
+    assert_eq!(r.status, 200, "{} {}", r.status, String::from_utf8_lossy(&r.body));
+    let profiles = audit_of(&h, audit::kind::PROFILE);
+    assert_eq!(profiles.len(), 1);
+    let d = &profiles[0].1;
+    assert!(d.get("details_truncated").is_none(), "the whole row was replaced: {d}");
+    assert!(d.to_string().len() <= audit::DETAILS_MAX, "{} bytes", d.to_string().len());
+    assert_eq!(d["from_allow_truncated"], true, "the bulky list went for its marker: {d}");
+    assert!(d.get("from_allow").is_none());
+    assert_eq!(d["from_profiles"], json!(["deny-all"]));
+    assert_eq!(d["to_profiles"], json!(["github"]));
+    assert_eq!(d["to_allow"].as_array().map(Vec::len), Some(99), "the list that fits stays whole");
+}
+
+/// A create's audit with nine large scopes and a grants change's with as many: the scopes go
+/// for their marker, and `argv`, `root`, `secret_shape`, `widened`, `profiles`, `grants` and
+/// `by`/`held` stay, as the last bound's own function gives them.
+#[test]
+fn nine_large_scopes_are_trimmed_not_whole_rows() {
+    let mut core = json!({
+        "cmd": "c-1", "argv": ["sh", "-c", "echo hello"], "root": false, "cwd": "/work/sandbox",
+        "secret_shape": "github_token", "secret_shape_in": "args", "widened": true,
+        "profiles": ["github", "deps-npm"], "grants": ["git.push", "git.fetch"], "by": "control", "held": true,
+        "detach": false, "timeout_ms": 60000,
+    });
+    let before = core.clone();
+    let scope = |i: usize| json!({"repos": (0..20).map(|k| format!("organization-{i}/a-repository-name-{k}-{}", "n".repeat(90))).collect::<Vec<_>>(), "branch_prefix": "x".repeat(1500)});
+    let scopes: serde_json::Map<String, Value> = (0..9).map(|i| (format!("capability{i}"), scope(i))).collect();
+    core["scopes"] = Value::Object(scopes);
+    core["limits"] = json!({"git.push": {"per_minute": 1, "concurrent": 1}});
+    assert!(core.to_string().len() > audit::DETAILS_MAX, "the row is over the bound");
+    audit::fit_details(&mut core, audit::DETAILS_MAX);
+    assert!(core.to_string().len() <= audit::DETAILS_MAX, "{} bytes", core.to_string().len());
+    assert_eq!(core["scopes_truncated"], true, "{core}");
+    assert!(core.get("scopes").is_none(), "{core}");
+    // What fitted once the scopes went stays: the limits, whole.
+    assert_eq!(core["limits"], json!({"git.push": {"per_minute": 1, "concurrent": 1}}));
+    for (k, v) in before.as_object().unwrap() {
+        assert_eq!(&core[k], v, "{k} stays");
+    }
+    // A row that fits is left as it is, byte for byte.
+    let mut small = before.clone();
+    small["scopes"] = json!({"a": {"repos": ["o/r"]}});
+    let same = small.clone();
+    audit::fit_details(&mut small, audit::DETAILS_MAX);
+    assert_eq!(small, same);
+}
+
+// ------------------------------------------- H-13, SEC-BOUND-02, SEC-CRED-03, SEC-NET-07
+
+/// The capability gateway's port is refused as a stream target, as the bridge's and the
+/// agent's are.
+#[tokio::test]
+async fn the_capability_gateways_port_is_refused_as_a_stream_target() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    for port in [18787, 1080, 2500] {
+        let path = sb(&name, &format!("/stream?port={port}"));
+        let mut req = Req::new("POST", &path);
+        req.headers.push(("connection", "upgrade".into()));
+        req.headers.push(("upgrade", "sb-stream".into()));
+        let r = h.send("assistant", &req).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"), "port {port}: {}", String::from_utf8_lossy(&r.body));
+    }
+    assert!(h.frames_to("connect").is_empty(), "the agent was not asked");
+}
+
+/// The agent's own directory under `/work` is neither written nor read through the broker,
+/// however the path is written.
+#[tokio::test]
+async fn the_agents_own_directory_is_out_of_reach_of_files() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
+    let put = |q: &str| sb(&name, &format!("/files{q}"));
+    let tar = targz(&[("x", b"hello")]);
+    let refused = |r: Resp, what: &str| {
+        assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"), "{what}: {}", String::from_utf8_lossy(&r.body));
+    };
+    for cwd in ["/work/.sb", "/work/.sb/", "/work/.sb/cmd", "/work/./.sb", "/work//.sb", "/work/x/../.sb"] {
+        let r = h.send("assistant", &Req::new("PUT", &put(&format!("?cwd={}", urlencode(cwd)))).gzip(tar.clone())).await;
+        refused(r, cwd);
+    }
+    for q in [
+        "?path=/work/.sb",
+        "?path=/work/.sb/cmd/c-1/log",
+        "?path=/work/./.sb/daemon/log",
+        "?cwd=/work/.sb&path=daemon/log",
+        "?cwd=/work&path=.sb/cmd",
+        "?cwd=/work/x/..&path=.sb",
+    ] {
+        let r = h.call("assistant", "GET", &put(q), None).await;
+        refused(r, q);
+    }
+    assert!(h.frames_to("files_put").is_empty() && h.frames_to("files_get").is_empty(), "the agent was not asked");
+    // The workspace itself is still written and read.
+    let files = sb(&name, "/files");
+    let r = h.send("assistant", &Req::new("PUT", &files).gzip(tar)).await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let r = h.call("assistant", "GET", &put("?path=x"), None).await;
+    assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]), "{}", String::from_utf8_lossy(&r.body));
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'/' => "%2F".into(),
+        b'.' => ".".into(),
+        b => (b as char).to_string(),
+    }).collect()
+}
+
+/// A secret shape anywhere in a git source's URL, path and query included, is refused as a
+/// command's argument would be.
+#[tokio::test]
+async fn a_secret_in_a_git_urls_query_is_refused() {
+    let h = start().await;
+    let before = h.reqs().len();
+    for url in [
+        format!("https://github.com/org/repo?token={}", a_secret()),
+        format!("https://github.com/org/repo/{}/{}/tree/main", "x".repeat(3), a_secret()),
+    ] {
+        let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"profile": "open", "source": {"git": {"url": url}}}))).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"), "{}", String::from_utf8_lossy(&r.body));
+        assert!(!String::from_utf8_lossy(&r.body).contains(&a_secret()), "the value is never echoed");
+    }
+    assert_eq!(h.reqs().len(), before, "the runner was not asked");
+    // A plain URL and legitimate percent-encoded URLs clone as before.
+    for url in [
+        "https://github.com/org/repo?depth=1",
+        "https://github.com/org/my%20repo",
+        "https://dev.azure.com/org/My%20Project/_git/repo",
+    ] {
+        let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"profile": "open", "source": {"git": {"url": url}}}))).await;
+        assert_eq!(r.status, 201, "{url}: {}", String::from_utf8_lossy(&r.body));
+    }
+}
+
+/// Trusted clients are also held to the git source secret check, on both raw and percent-decoded URLs.
+#[tokio::test]
+async fn a_trusted_client_git_source_still_refuses_raw_and_percent_encoded_secrets() {
+    let h = start_with(|s| s.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1)).await;
+    let secret = a_secret();
+    for url in [
+        format!("https://github.com/org/repo?token={secret}"),
+        format!("https://github.com/org/{}", secret.replace('_', "%5F")),
+    ] {
+        let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"profile": "open", "source": {"git": {"url": url}}}))).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "broker_secret"), "{url}");
+    }
+}
+
+/// An upload under way on a sandbox: a switch of its profile to `allow-all` is refused until
+/// the upload ends, and goes through after.
+#[tokio::test]
+async fn a_switch_to_allow_all_is_refused_while_an_upload_is_in_flight() {
+    const PROMPT: Duration = Duration::from_secs(20);
+    // A trusted client whose widen rule is not written: no rule judges its switches, so the
+    // one to `allow-all` is open to it, upload or no upload.
+    let h = start_with(|s| {
+        let s = s.replacen("widen = \"own-profiles\"", "trusted = true", 1);
+        s.replacen("profiles = [\"github\", \"deps-npm\", \"deps-rust\", \"deps-py\"]", "profiles = [\"deps-npm\", \"open\"]", 1)
+    })
+    .await;
+    let me = "chatbot-a";
+    let name = h.create(me, json!({"profile": "deps-npm"})).await;
+    h.fake.lock().unwrap().silent_put = true;
+    let before = h.frames_to("files_put").len();
+    let files = sb(&name, "/files");
+    let req = Req::new("PUT", &files).gzip(targz(&[("a.txt", b"hello")]));
+    let mut upload: std::pin::Pin<Box<dyn std::future::Future<Output = Resp> + '_>> =
+        Box::pin(h.send(me, &req));
+    tokio::select! {
+        r = &mut upload => panic!("the stalled upload answered {}", r.status),
+        _ = h.until("the upload to reach the agent", |h| h.frames_to("files_put").len() > before) => {}
+    }
+    let profile = |h: &H| h.sql::<String>(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'"));
+    let r = h.call(me, "PUT", &sb(&name, "/profile"), Some(json!({"profile": "open"}))).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_conflict"), "{}", r.json());
+    assert_eq!(profile(&h), "deps-npm", "the network did not open under the upload");
+    assert!(h.reqs_to("POST", "/names").is_empty(), "the runner was not asked");
+    // A switch that is not to `allow-all` goes as ever.
+    let r = h.call(me, "PUT", &sb(&name, "/profile"), Some(json!({"profile": "deny-all"}))).await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    h.fake.lock().unwrap().release_puts = true;
+    let r = tokio::time::timeout(PROMPT, &mut upload).await.expect("the upload was not answered");
+    assert_eq!(r.status, 204, "{}", r.json());
+    drop(upload);
+    let r = h.call(me, "PUT", &sb(&name, "/profile"), Some(json!({"profile": "open"}))).await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(profile(&h), "open");
+}
+
+// ------------------------------------------------------------- SEC-BOUND-03, HS-227
+
+/// A file read the agent does not finish as it announced (no `end`, fewer bytes, more) breaks
+/// the HTTP stream: never a clean 200 with a short or long body.
+#[tokio::test]
+async fn a_file_read_that_does_not_end_as_announced_breaks_the_stream() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    let files = sb(&name, "/files");
+    let up = Req::new("PUT", &files).gzip(targz(&[("package.json", b"{}\n")]));
+    let r = h.send("assistant", &up).await;
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let path = sb(&name, "/files?path=package.json");
+    let whole = h.call("assistant", "GET", &path, None).await;
+    assert_eq!(whole.status, 200);
+    h.until("complete transfer audit", |h| audit_of(h, audit::kind::FILES_GET).len() == 1).await;
+    let rows = audit_of(&h, audit::kind::FILES_GET);
+    assert_eq!(rows[0].1["size"], 3);
+    assert!(rows[0].1.get("aborted").is_none());
+    for (i, (fault, sent)) in [("no_end", 3), ("short", 3), ("long", 0)].into_iter().enumerate() {
+        h.fake.lock().unwrap().get_fault = Some(fault);
+        let r = h.try_send("assistant", &Req::new("GET", &path)).await;
+        assert!(r.is_err(), "{fault}");
+        h.until("aborted transfer audit", |h| audit_of(h, audit::kind::FILES_GET).len() == i + 2).await;
+        let rows = audit_of(&h, audit::kind::FILES_GET);
+        assert_eq!(rows[i + 1].1["size"], sent, "{fault}");
+        assert_eq!(rows[i + 1].1["aborted"], true, "{fault}");
+    }
+    h.fake.lock().unwrap().get_fault = None;
+    let again = h.call("assistant", "GET", &path, None).await;
+    assert_eq!((again.status, again.body), (200, whole.body));
+}
+
+#[tokio::test]
+async fn a_file_read_cut_by_the_stream_cap_audits_only_forwarded_bytes() {
+    let h = start_with(|s| s.replace("stream_byte_cap = 4096", "stream_byte_cap = 2")).await;
+    let name = h.create("assistant", json!({})).await;
+    let files = sb(&name, "/files");
+    let r = h.send("assistant", &Req::new("PUT", &files).gzip(targz(&[("a", b"123")]))).await;
+    assert_eq!(r.status, 204);
+    assert!(h.try_send("assistant", &Req::new("GET", &sb(&name, "/files?path=a"))).await.is_err());
+    h.until("the aborted audit", |h| !audit_of(h, audit::kind::FILES_GET).is_empty()).await;
+    let details = &audit_of(&h, audit::kind::FILES_GET)[0].1;
+    assert_eq!(details["size"], 0);
+    assert_eq!(details["aborted"], true);
+}
+
+/// The error types' `Debug` lines and log shapes hold the closed category, code and status
+/// alone: never a guest's or a runner's message, grant or where.
+#[test]
+fn error_debug_lines_hold_no_peer_text() {
+    use hostsided::agent::AgentError;
+    use hostsided::runner::{RefusedOwn, RunnerError};
+    let secret = "a_disk_s_path_private";
+    let e = RunnerError::Refused {
+        status: 500,
+        code: "internal".into(),
+        message: format!("{secret} message"),
+        grant: Some((format!("{secret}_grant"), "word".into())),
+        own: Some(Box::new(RefusedOwn(format!("{secret}_where"), "per_day".into()))),
+    };
+    let d = format!("{e:?}");
+    assert!(d.contains("internal") && d.contains("500"), "{d}");
+    assert!(!d.contains(secret), "{d}");
+    assert_eq!(e.shape(), ("refused", Some(500)));
+    // A code off the runner API's list is closed too, and an `Unreachable`'s text is not printed.
+    let e = RunnerError::Refused { status: 400, code: format!("Bad-{secret}"), message: String::new(), grant: None, own: None };
+    let d = format!("{e:?}");
+    assert!(d.contains("other") && !d.contains(secret), "{d}");
+    let d = format!("{:?}", RunnerError::Unreachable(format!("the runner said {secret}")));
+    assert!(!d.contains(secret), "{d}");
+    let d = format!("{:?}", RunnerError::TooBig(99999));
+    assert!(d.contains("TooBig") && !d.contains("99999") && e.shape() == ("refused", Some(400)));
+    // The agent's.
+    let e = AgentError::Refused { code: "spawn".into(), message: format!("{secret} message") };
+    let d = format!("{e:?}");
+    assert!(d.contains("spawn") && !d.contains(secret), "{d}");
+    assert_eq!(e.shape(), ("refused", Some("spawn"), None));
+    let e = AgentError::Refused { code: format!("Bad-{secret}"), message: format!("{secret} message") };
+    let d = format!("{e:?}");
+    assert!(d.contains("other") && !d.contains(secret), "{d}");
+    let e = AgentError::Runner(RunnerError::Refused { status: 404, code: "not_found".into(), message: format!("{secret} message"), grant: None, own: None });
+    let d = format!("{e:?}");
+    assert!(d.contains("not_found") && d.contains("404") && !d.contains(secret), "{d}");
+    assert_eq!(e.shape(), ("refused", None, Some(404)));
+}
+
+// ------------------------------------------------------------- SEC-QUOTA-02
+
+/// A detached command's timeout timer leaves with the command: once the command has ended,
+/// no task of the broker sleeps on until its `timeout_ms`.
+#[tokio::test]
+async fn the_timeout_timer_leaves_with_its_command() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "true", "detach": true, "timeout_ms": 600_000}))).await;
+    assert_eq!(r.status, 200, "{} {}", r.status, String::from_utf8_lossy(&r.body));
+
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let r = h.call("assistant", "GET", &sb(&name, &format!("/commands/{id}?wait=true")), None).await;
+    assert_eq!((r.status, r.json()["status"].as_str()), (200, Some("finished")), "{}", r.json());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    assert!(after <= before, "the command's timer outlived it: {before} tasks before, {after} after");
+}

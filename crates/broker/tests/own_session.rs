@@ -235,10 +235,10 @@ async fn a_deadline_a_crash_and_a_guest_gone_keep_the_names() {
     h.sweep(0).await;
     assert_eq!(h.status_of(&name), "stopped");
     assert!(kept(&h, &name).is_some(), "kept at the crash");
-    // A guest the runner no longer lists: the row is `gone`, and keeps none.
+    // A guest the runner no longer has: the row is `gone` after the recheck.
     resume(&h, &name, json!({"own": own()})).await;
     assert!(kept(&h, &name).is_some());
-    h.fake.lock().unwrap().unlisted.insert(vm.clone());
+    h.fake.lock().unwrap().vms.remove(&vm);
     h.sweep(0).await;
     assert_eq!(h.status_of(&name), "gone");
     assert!(kept(&h, &name).is_some(), "kept when the row went gone");

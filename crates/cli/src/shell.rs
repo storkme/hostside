@@ -106,7 +106,7 @@ async fn wait_ready(c: &Client, name: &str, id: &str) -> Result<String, ReadyFai
     loop {
         let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
             Err(_) => return Err(ReadyFail::Err(Error::other(format!("the helper did not say it was ready within {WAIT_SECS} s")))),
-            Ok(None) => return Err(ReadyFail::Err(Error::other(format!("the helper's log ended before it was ready: {}", said.trim())))),
+            Ok(None) => return Err(ReadyFail::Err(Error::other(format!("the helper's log ended before it was ready: {}", hostside_frame::escape_terminal(said.trim()))))),
             Ok(Some(Err(e))) => return Err(ReadyFail::Err(Error::other(format!("the helper's log broke off: {e}")))),
             Ok(Some(Ok(f))) => f,
         };
@@ -130,9 +130,9 @@ async fn wait_ready(c: &Client, name: &str, id: &str) -> Result<String, ReadyFai
                         return Err(ReadyFail::Missing);
                     }
                     let code = code.map(|c| c.to_string()).unwrap_or_else(|| "none".into());
-                    return Err(ReadyFail::Err(Error::other(format!("the helper ended (exit code {code}): {}", said.trim()))));
+                    return Err(ReadyFail::Err(Error::other(format!("the helper ended (exit code {code}): {}", hostside_frame::escape_terminal(said.trim())))));
                 }
-                Line::Error { code, message } => return Err(ReadyFail::Err(Error::other(format!("the helper's log: {code}: {message}")))),
+                Line::Error { code, message } => return Err(ReadyFail::Err(Error::other(format!("the helper's log: {}: {}", hostside_frame::escape_terminal(&code), hostside_frame::escape_terminal(&message))))),
                 // A console's lines are no command's: passed over, as an unknown line is.
                 Line::Console { .. } | Line::Cut { .. } | Line::Running | Line::Other => {}
             }
@@ -393,5 +393,130 @@ mod tests {
         assert_eq!(a.len(), 24);
         assert_ne!(a, b);
         assert!("/work/.hostside-XXXXXX/".len() + a.len() + ".sock".len() <= 107, "a socket path fits sun_path");
+    }
+
+    /// The helper's log is the guest's to write (it is a command's output), so what it says
+    /// can hold anything. A helper that says hostile bytes and ends without a ready line is
+    /// reported with what it said, through `escape_terminal`, at every rendering `wait_ready`
+    /// makes: the log's end before a ready line, an exit line, and an `error` line. No raw
+    /// C0, C1 or bidi byte reaches any of the three errors; without the escaping at any one
+    /// of the three, this fails.
+    #[tokio::test]
+    async fn wait_ready_escapes_a_hostile_helpers_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "sbx-wait-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let hostile = "evil\x1b]0;p\u{9b}\u{202e}\u{200b}";
+        let hostile_code = "nope\x7f\u{202d}\u{2067}";
+        let stderr = format!("{{\"stream\":\"stderr\",\"data\":{}}}\n", serde_json::to_string(hostile).unwrap());
+        let bodies = [
+            // The helper's log ends without a ready line and without its end line: reported
+            // with what it said, its end the server's to make.
+            stderr.clone(),
+            // A hostile line on stderr, then an exit. No ready line ever.
+            format!("{stderr}{{\"exit_code\":7}}\n"),
+            // An `error` line whose code and message are hostile bytes both.
+            format!(
+                "{{\"error\":{{\"code\":{},\"message\":{}}}}}\n",
+                serde_json::to_string(hostile_code).unwrap(),
+                serde_json::to_string(hostile).unwrap(),
+            ),
+        ];
+        let server = tokio::spawn(async move {
+            // One answer per call, each on its own connection, in the bodies' order. The
+            // request's head first, so the answer is written to a connection the client is
+            // still writing on.
+            for (i, body) in bodies.into_iter().enumerate() {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let mut head = Vec::new();
+                loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head_out = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\n\r\n",
+                    body.len(),
+                );
+                let _ = s.write_all(head_out.as_bytes()).await;
+                let _ = s.write_all(body.as_bytes()).await;
+                if i == 0 {
+                    // The first answer's log ends here: the connection dropped, so the
+                    // client's read ends before any exit or error line.
+                    drop(s);
+                } else {
+                    // Held until the client hangs up: a log read's end is its own to make.
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                }
+            }
+        });
+        // Each error says the hostile bytes only escaped: every escaped form present, no raw
+        // C0, C1 or bidi byte anywhere in it.
+        let assert_escaped = |said: String| {
+            assert!(
+                said.contains("evil\\x1B]0;p")
+                    && said.contains("\\x9B")
+                    && said.contains("\\u{202e}")
+                    && said.contains("\\u{200b}"),
+                "{said}"
+            );
+            assert!(
+                !said.contains('\x1b')
+                    && !said.contains('\u{9b}')
+                    && !said.contains('\u{7f}')
+                    && !said.contains('\u{202e}')
+                    && !said.contains('\u{202d}')
+                    && !said.contains('\u{200b}')
+                    && !said.contains('\u{2067}'),
+                "{said}"
+            );
+        };
+        let c = Client::new(&sock);
+        // The log's end before a ready line.
+        let Err(why) = wait_ready(&c, "sw-x", "c-1").await else {
+            panic!("the helper said no ready line");
+        };
+        let ReadyFail::Err(e) = why else {
+            panic!("a helper whose log ends is not a missing helper");
+        };
+        let said = e.to_string();
+        assert!(said.contains("log ended before it was ready"), "{said}");
+        assert_escaped(said);
+        // An exit line.
+        let Err(why) = wait_ready(&c, "sw-x", "c-1").await else {
+            panic!("the helper said no ready line");
+        };
+        let ReadyFail::Err(e) = why else {
+            panic!("a helper that exits 7 is not a missing helper");
+        };
+        let said = e.to_string();
+        assert!(said.contains("exit code 7"), "{said}");
+        assert_escaped(said);
+        // An `error` line.
+        let Err(why) = wait_ready(&c, "sw-x", "c-1").await else {
+            panic!("the helper said no ready line");
+        };
+        let ReadyFail::Err(e) = why else {
+            panic!("a helper whose log errors is not a missing helper");
+        };
+        let said = e.to_string();
+        assert!(said.contains("the helper's log: "), "{said}");
+        assert_escaped(said.clone());
+        // The code's hostile bytes too, escaped as they alone are: no raw one anywhere.
+        assert!(said.contains("nope\\x7F") && said.contains("\\u{202d}") && said.contains("\\u{2067}"), "{said}");
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

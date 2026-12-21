@@ -249,7 +249,9 @@ A directory it has to make (`/etc/sysusers.d`, `/etc/systemd/system`,
 umask; then `systemctl daemon-reload`.
 
 It never touches: a config file, a key or a fragment (`--check` and the
-`hostside-check` at the end of an install only read them); an existing directory's owner or mode;
+`hostside-check` at the end of an install only read them); an existing directory's owner or mode,
+except `/var/lib/hostside-runner`, which the installer sets to root:root 0700 even when it
+already exists, to protect guest disks and satisfy the runner's state directory check;
 `/var/lib/hostside` and `/var/lib/hostside-gateway`, which the units'
 `StateDirectory=` makes, 0700, at the first start; everything in
 `/var/lib/hostside-runner` but the two files it replaces there,

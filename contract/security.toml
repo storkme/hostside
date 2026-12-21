@@ -1,0 +1,657 @@
+version = 1
+
+
+[[contract]]
+id = "SEC-ID-01"
+domain = "identity"
+claim = "Only configured broker client UIDs may issue requests on the client socket."
+attacker = ["local_host_user"]
+docs = ["SECURITY.md", "SPEC.md"]
+enforcers = ["crates/broker/src/lib.rs", "crates/broker/src/config.rs"]
+oracle = "An unconfigured Unix peer is closed before HTTP parsing."
+status = "enforced"
+tests = ["crates/broker/tests/broker.rs::wrong_uid_is_refused"]
+exceptions = ["Relies on kernel SO_PEERCRED and configured UID ownership."]
+
+[[contract]]
+id = "SEC-ID-02"
+domain = "identity"
+claim = "Only the configured broker UID can use the private runner socket."
+attacker = ["local_host_user"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/api.rs", "crates/runner/src/linux.rs"]
+oracle = "A peer with a different UID cannot make a runner API request."
+status = "enforced"
+tests = ["crates/runner/src/linux.rs::a_private_socket_is_0600_from_its_bind_and_listens"]
+
+[[contract]]
+id = "SEC-ID-03"
+domain = "identity"
+claim = "Gateway registration and front connections are attributed to the Unix peer UID."
+attacker = ["local_host_user", "guest_root"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/cap-gateway/src/register.rs", "crates/cap-gateway/src/lib.rs"]
+oracle = "A registration from another instance cannot replace a live holder."
+status = "enforced"
+tests = ["crates/cap-gateway/src/register.rs::a_claim_under_another_instance_is_refused_until_the_holder_connection_has_ended"]
+
+[[contract]]
+id = "SEC-ID-04"
+domain = "identity"
+claim = "Guest-supplied Capability headers never assert gateway identity."
+attacker = ["guest_root"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/cap-front/src/lib.rs", "crates/cap-gateway/src/backend.rs"]
+oracle = "A request containing Capability headers reaches the upstream without those headers."
+status = "enforced"
+tests = ["crates/cap-front/src/lib.rs::round_trip_get_post_chunked_and_strips_capability_headers"]
+
+[[contract]]
+id = "SEC-ID-05"
+domain = "identity"
+claim = "Control socket identities are disjoint from broker client identities."
+attacker = ["broker_client", "local_host_user"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/control.rs", "crates/broker/src/config.rs"]
+oracle = "Configuration rejects a control UID also assigned to a client."
+status = "enforced"
+tests = ["crates/broker/tests/control.rs::the_start_refuses_a_control_socket_on_an_clients_uid"]
+
+[[contract]]
+id = "SEC-ID-06"
+domain = "identity"
+claim = "The guest agent accepts vsock connections only from the host CID."
+attacker = ["guest_root"]
+docs = ["docs/engine.md"]
+enforcers = ["crates/agent/src/serve.rs"]
+oracle = "A connection from a non-host vsock CID is closed before a request."
+status = "known_gap"
+tests = []
+exceptions = ["No direct automated test or proof is recorded for this whole claim; enforcement is not established by this registry."]
+
+[[contract]]
+id = "SEC-ISO-01"
+domain = "isolation"
+claim = "Each client can access only its own sandboxes and related resources."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/api.rs", "crates/broker/src/db.rs"]
+oracle = "A client lookup of another client’s sandbox returns no resource."
+status = "enforced"
+tests = ["crates/broker/tests/broker.rs::a_listener_never_reaches_another_clients_sandboxes_or_caps"]
+
+[[contract]]
+id = "SEC-ISO-02"
+domain = "isolation"
+claim = "Environment creation and source selection use the calling client’s namespace."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/api/environments.rs", "crates/broker/src/db.rs"]
+oracle = "A source.from name owned by a different client is refused."
+status = "enforced"
+tests = ["crates/broker/tests/environments.rs::put_refusals_change_nothing", "crates/broker/tests/broker.rs::create_from_another_sandbox_is_owned_and_no_wider"]
+
+[[contract]]
+id = "SEC-ISO-03"
+domain = "isolation"
+claim = "Runner VM identifiers are not returned as client sandbox identifiers."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/api.rs", "crates/broker/src/db.rs"]
+oracle = "A client sandbox response contains its broker name rather than the opaque runner VM ID."
+status = "enforced"
+tests = ["crates/broker/tests/broker.rs::a_listener_never_reaches_another_clients_sandboxes_or_caps"]
+
+[[contract]]
+id = "SEC-ISO-04"
+domain = "isolation"
+claim = "Each client is bound to its configured runner."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/config.rs", "crates/broker/src/api.rs"]
+oracle = "A create request cannot select a different runner."
+status = "enforced"
+tests = ["crates/broker/tests/environments.rs::a_create_on_another_runner_is_refused"]
+
+[[contract]]
+id = "SEC-ISO-05"
+domain = "isolation"
+claim = "Guest boot configuration contains no broker client, sandbox, or task identifier."
+attacker = ["guest_root"]
+docs = ["docs/engine.md"]
+enforcers = ["crates/runner/src/vmconfig.rs", "crates/agent/src/init.rs"]
+oracle = "A guest boot argument and metadata inspection reveals no broker identifiers."
+status = "enforced"
+tests = ["crates/runner/src/vmconfig.rs::the_shape_of_vm_json"]
+
+[[contract]]
+id = "SEC-VM-01"
+domain = "vm"
+claim = "Each VM runs under a jailer slot UID and cgroup without a guest NIC."
+attacker = ["guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/jail.rs", "crates/runner/src/vmconfig.rs", "crates/runner/src/cgroup.rs"]
+oracle = "The generated Firecracker configuration has no network interface and the jail uses a slot identity."
+status = "enforced"
+tests = ["crates/runner/src/vmconfig.rs::the_shape_of_vm_json", "crates/runner/src/jail.rs::build_links_and_modes", "scripts/kvm_proof.sh"]
+exceptions = ["The absence of a NIC is structural in vmconfig.rs; the KVM proof exercises the deployed stack rather than directly asserting every isolation property."]
+
+[[contract]]
+id = "SEC-VM-02"
+domain = "vm"
+claim = "Proxy and capability front use separate unprivileged identities and cgroups from the VM."
+attacker = ["guest_root", "hostile_tool"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/linux.rs", "crates/runner/src/launcher.rs", "crates/runner/src/config.rs"]
+oracle = "Overlapping proxy and VM UID pools are rejected before launch."
+status = "known_gap"
+tests = ["crates/runner/src/config.rs::checks_refuse_the_wrong_values", "crates/runner/src/config.rs::cap_config_validation", "scripts/kvm_proof.sh"]
+exceptions = ["Runtime cgroup separation and UID enforcement are exercised by scripts/kvm_proof.sh but are not directly asserted by the cited unit tests or the proof script."]
+
+[[contract]]
+id = "SEC-VM-03"
+domain = "vm"
+claim = "The privileged runner links no guest frame parser."
+attacker = ["guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/Cargo.toml"]
+oracle = "The runner dependency graph contains no guest-agent parser crate."
+status = "enforced"
+tests = ["crates/runner/tests/api.rs::h8_runner_cargo_toml_has_no_proto_proxy_or_cap_front"]
+
+[[contract]]
+id = "SEC-VM-04"
+domain = "vm"
+claim = "Runner connects to the agent only after checking the socket peer and process identity."
+attacker = ["guest_root", "local_host_user"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/linux.rs", "crates/runner/src/agent.rs"]
+oracle = "A planted vsock Unix socket is refused before any request bytes are sent."
+status = "enforced"
+tests = ["crates/runner/src/agent.rs::a_planted_socket_is_refused_before_a_byte_is_written"]
+
+[[contract]]
+id = "SEC-VM-05"
+domain = "vm"
+claim = "Jail and kept-slot operations never follow planted symlinks, and every failed start parks its disk."
+attacker = ["local_host_user", "guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/jail.rs", "crates/runner/src/kept.rs"]
+oracle = "A planted jail symlink is rejected and cleanup of an unfinished start parks its disk."
+status = "enforced"
+tests = ["crates/runner/src/jail.rs::a_planted_symlink_is_never_followed", "crates/runner/src/runtime.rs::failed_start_parks_disk_before_releasing_slot", "crates/runner/src/runtime.rs::unfinished_start_records_the_disks_actual_length"]
+
+[[contract]]
+id = "SEC-VM-06"
+domain = "vm"
+claim = "Runner state directories and service identities are private and disjoint from slot UIDs."
+attacker = ["local_host_user", "guest_root"]
+docs = ["docs/runner.md", "docs/install.md"]
+enforcers = ["crates/runner/src/config.rs", "crates/runner/src/runtime.rs", "crates/check/src/lib.rs"]
+oracle = "A symlinked, non-root-owned or non-0700 state directory and any service UID overlapping a slot are rejected."
+status = "enforced"
+tests = ["crates/runner/src/config.rs::checks_the_files", "crates/runner/src/config.rs::state_directory_must_be_private_root_owned_and_can_use_safe_symlinks", "crates/runner/src/config.rs::state_directory_rejects_unsafe_ancestors_and_intermediate_symlink_targets", "crates/check/tests/checks.rs::service_uids_must_not_overlap_any_runner_slot_pool", "crates/check/tests/checks.rs::service_usernames_are_resolved_before_comparing_to_pools"]
+
+[[contract]]
+id = "SEC-VM-07"
+domain = "vm"
+claim = "Inbound streams never reach the guest capability relay or reserved agent endpoints."
+attacker = ["broker_client"]
+docs = ["SPEC.md", "docs/cap.md"]
+enforcers = ["crates/agent/src/connect.rs", "crates/agent/src/cap.rs", "crates/broker/src/api.rs"]
+oracle = "A stream request for guest TCP port 18787 is refused."
+status = "enforced"
+tests = ["crates/agent/src/connect.rs::h13_reserved_tcp_ports_are_refused", "crates/broker/tests/sec_fixes.rs::the_capability_gateways_port_is_refused_as_a_stream_target"]
+
+[[contract]]
+id = "SEC-NET-01"
+domain = "network"
+claim = "Guest egress accepts only hostnames on TCP port 443."
+attacker = ["guest_root"]
+docs = ["site/docs/src/security.md"]
+enforcers = ["crates/proxy/src/name.rs", "crates/proxy/src/socks.rs", "crates/agent/src/bridge.rs"]
+oracle = "A SOCKS request for an IP literal or a port other than 443 is refused."
+status = "enforced"
+tests = ["crates/proxy/src/name.rs::the_policy_judges_the_name_then_the_port"]
+
+[[contract]]
+id = "SEC-NET-02"
+domain = "network"
+claim = "Outbound DNS results are screened for global unicast and pinned for connection."
+attacker = ["guest_root", "hostile_tool"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/addr/src/address.rs", "crates/addr/src/interfaces.rs", "crates/proxy/src/proxy.rs", "crates/cap-gateway/src/outbound.rs"]
+oracle = "A hostname resolving to a private address is refused without connecting."
+status = "enforced"
+tests = ["crates/cap-gateway/src/outbound.rs::a_private_answer_is_refused_before_any_connection"]
+
+[[contract]]
+id = "SEC-NET-03"
+domain = "network"
+claim = "TLS name checking defaults to enforce and rejects absent or mismatched SNI and ECH."
+attacker = ["guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/proxy/src/tls.rs", "crates/proxy/src/tunnel.rs", "deploy/runner.toml", "crates/runner/src/config.rs"]
+oracle = "Default configuration enforces SNI equality and rejects ECH."
+status = "enforced"
+tests = ["crates/runner/src/config.rs::a_config_without_the_key_gives_enforce", "crates/proxy/src/tls.rs::no_name_and_ech"]
+
+[[contract]]
+id = "SEC-NET-04"
+domain = "network"
+claim = "Untrusted clients can only tighten network policy within their own profiles."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/profiles.rs", "crates/broker/src/api.rs"]
+oracle = "A profile switch that widens an untrusted client’s list is refused."
+status = "enforced"
+tests = ["crates/broker/src/profiles.rs::the_switch_rule_over_lists"]
+
+[[contract]]
+id = "SEC-NET-05"
+domain = "network"
+claim = "Trusted clients may add only valid host patterns within own-host limits."
+attacker = ["trusted_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/profiles.rs", "crates/frame/src/names.rs"]
+oracle = "A malformed own host pattern or a list exceeding the configured bound is refused."
+status = "enforced"
+tests = ["crates/broker/src/profiles.rs::a_union_past_one_hundred"]
+
+[[contract]]
+id = "SEC-NET-06"
+domain = "network"
+claim = "Policy narrowing closes disallowed and unchecked tunnels and shutdown cancels handshakes."
+attacker = ["guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/proxy/src/proxy.rs"]
+oracle = "A stop that precedes the first poll cancels every in-progress proxy handshake."
+status = "enforced"
+tests = ["crates/proxy/src/tests.rs::set_policy_closes_a_live_tunnel_and_leaves_a_passing_one", "crates/proxy/src/proxy.rs::already_stopped_connection_never_starts_handshake"]
+
+[[contract]]
+id = "SEC-NET-07"
+domain = "network"
+claim = "Uploads are refused while allow-all is active, and source Git URLs contain no secret-shaped data."
+attacker = ["trusted_client", "broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/api.rs", "crates/broker/src/rules.rs"]
+oracle = "An upload cannot overlap a switch to allow-all and a secret-shaped Git URL path is rejected."
+status = "enforced"
+tests = ["crates/broker/tests/broker.rs::upload_refuses_agent_directory", "crates/broker/tests/sec_fixes.rs::a_switch_to_allow_all_is_refused_while_an_upload_is_in_flight", "crates/broker/tests/sec_fixes.rs::a_secret_in_a_git_urls_query_is_refused", "crates/broker/tests/sec_fixes.rs::a_trusted_client_git_source_still_refuses_raw_and_percent_encoded_secrets", "crates/broker/src/rules.rs::git_source_decodes_valid_percent_escapes_and_checks_secrets"]
+
+[[contract]]
+id = "SEC-NET-08"
+domain = "network"
+claim = "Gateway outbound requests use HTTPS with TLS 1.2 or newer, no redirects and no ambient proxy."
+attacker = ["hostile_tool"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/cap-gateway/src/outbound.rs"]
+oracle = "An external HTTP URL or redirect cannot be used to obtain a second outbound request."
+status = "enforced"
+tests = ["crates/cap-gateway/src/outbound.rs::a_target_that_is_not_private_is_https_to_a_name"]
+
+[[contract]]
+id = "SEC-CRED-01"
+domain = "credentials"
+claim = "Gateway-held credentials and caller authorization headers never reach the guest or unauthorized upstream."
+attacker = ["guest_root", "hostile_tool"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/cap-gateway/src/backend.rs", "crates/cap-gateway/src/serve.rs", "crates/cap-gateway/src/secret.rs"]
+oracle = "An upstream echo of the injected credential is removed from the returned response."
+status = "enforced"
+tests = ["crates/cap-gateway/src/backend.rs::an_echoed_credential_does_not_go_back_to_the_caller"]
+
+[[contract]]
+id = "SEC-CRED-02"
+domain = "credentials"
+claim = "GitHub App tokens are scoped to one repository and git_fetch requires contents read permission."
+attacker = ["guest_root"]
+docs = ["docs/capabilities-file.md"]
+enforcers = ["crates/cap-gateway/src/github.rs", "crates/cap-gateway/src/config.rs"]
+oracle = "A token mint request names exactly one repository and the required read permission."
+status = "enforced"
+tests = ["crates/cap-gateway/src/github.rs::the_mint_asks_for_one_repository_and_its_permissions_and_nothing_wider"]
+
+[[contract]]
+id = "SEC-CRED-03"
+domain = "credentials"
+claim = "Secret-shaped values are rejected for clients with the corresponding check enabled, and create environment values are transient."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/rules.rs", "crates/broker/src/api.rs", "crates/broker/src/db.rs"]
+oracle = "A Git source URL containing a secret-shaped path or query is refused."
+status = "enforced"
+tests = ["crates/broker/src/rules.rs::secret_shapes", "crates/broker/src/rules.rs::git_source_decodes_valid_percent_escapes_and_checks_secrets", "crates/broker/tests/sec_fixes.rs::a_secret_in_a_git_urls_query_is_refused", "crates/broker/tests/sec_fixes.rs::a_trusted_client_git_source_still_refuses_raw_and_percent_encoded_secrets"]
+
+[[contract]]
+id = "SEC-CRED-04"
+domain = "credentials"
+claim = "Uploaded compressed archives are size bounded after decompression and scanned for secrets, with refusal when the client check is enabled."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/rules.rs", "crates/broker/src/api.rs"]
+oracle = "An over-cap gzip archive is refused, and a secret-shaped upload is refused when the client check is enabled."
+status = "enforced"
+tests = ["crates/broker/tests/trusted_lift.rs::an_uploads_secret_check_is_the_clients_own_even_when_it_is_trusted", "crates/broker/tests/broker.rs::files_round_trip_and_rules"]
+
+[[contract]]
+id = "SEC-CRED-05"
+domain = "credentials"
+claim = "Errors and audit output do not reveal gateway credentials or client environment values."
+attacker = ["broker_client", "hostile_tool"]
+docs = ["SECURITY.md"]
+enforcers = ["crates/cap-gateway/src/secret.rs", "crates/broker/src/audit.rs"]
+oracle = "A secret-file parse error contains its path but never its contents."
+status = "enforced"
+tests = ["crates/cap-gateway/src/secret.rs::an_error_names_the_path_and_never_the_content"]
+
+[[contract]]
+id = "SEC-CRED-06"
+domain = "credentials"
+claim = "Client-supplied capability keys remain isolated by client and own-socket peer UID."
+attacker = ["trusted_client", "local_host_user"]
+docs = ["docs/capabilities-file.md", "docs/proposals/0013-a-trusted-clients-own-capabilities.md"]
+enforcers = ["crates/cap-gateway/src/register.rs", "crates/cap-gateway/src/serve.rs", "crates/cap-gateway/src/backend.rs", "crates/broker/src/api.rs", "crates/cli/src/own.rs"]
+oracle = "An own socket owned by a different UID is rejected before sending a key."
+status = "enforced"
+tests = ["crates/cap-gateway/src/backend.rs::own_socket_requires_the_directory_owners_uid"]
+
+[[contract]]
+id = "SEC-CAP-01"
+domain = "capability"
+claim = "Only authorized menu or own capabilities within the configured ceiling and supplier may be granted."
+attacker = ["broker_client", "trusted_client"]
+docs = ["docs/cap.md", "docs/capabilities-file.md"]
+enforcers = ["crates/cap-gateway/src/config.rs", "crates/cap-gateway/src/route.rs", "crates/cap-gateway/src/path.rs", "crates/cap-gateway/src/plan.rs", "crates/cap-gateway/src/scope.rs"]
+oracle = "An own grant outside the ceiling is rejected without altering the current table."
+status = "enforced"
+tests = ["crates/cap-gateway/src/scope.rs::a_ceiling_holds_a_grant_and_a_whole_owner_only_under_the_same"]
+
+[[contract]]
+id = "SEC-CAP-02"
+domain = "capability"
+claim = "Broker grant overrides can narrow but never widen configured scopes and limits."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/narrow.rs", "crates/broker/src/sandbox_limits.rs"]
+oracle = "A requested repository outside the configured scope is refused."
+status = "enforced"
+tests = ["crates/broker/src/narrow.rs::repos_are_covered_by_a_configured_entry"]
+
+[[contract]]
+id = "SEC-CAP-03"
+domain = "capability"
+claim = "Git push requests must satisfy the strict packet and ref policy."
+attacker = ["guest_root"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/cap-gateway/src/gitpkt.rs", "crates/cap-gateway/src/plan.rs", "crates/cap-gateway/src/serve.rs"]
+oracle = "A push containing a malformed packet length is refused."
+status = "enforced"
+tests = ["crates/cap-gateway/src/gitpkt.rs::a_pkt_line_length_is_four_lowercase_hex_digits"]
+
+[[contract]]
+id = "SEC-CAP-04"
+domain = "capability"
+claim = "Pull request operations require the repository’s own head and permitted branch prefix."
+attacker = ["guest_root"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/cap-gateway/src/pull.rs", "crates/cap-gateway/src/plan.rs"]
+oracle = "A pull request with unequal repository IDs is refused."
+status = "enforced"
+tests = ["crates/cap-gateway/src/pull.rs::a_pull_request_is_the_repositorys_own_by_two_ids_that_are_numbers_and_equal"]
+
+[[contract]]
+id = "SEC-CAP-05"
+domain = "capability"
+claim = "Body key and mention policies accept only the specified flat JSON object."
+attacker = ["guest_root"]
+docs = ["docs/capabilities-file.md"]
+enforcers = ["crates/cap-gateway/src/body.rs", "crates/cap-gateway/src/plan.rs"]
+oracle = "A duplicate JSON key or prohibited mention is rejected."
+status = "enforced"
+tests = ["crates/cap-gateway/src/body.rs::a_body_is_one_json_object_with_each_key_once"]
+
+[[contract]]
+id = "SEC-CAP-06"
+domain = "capability"
+claim = "Revocation and timed grant expiry terminate affected calls without terminating unrelated calls."
+attacker = ["guest_root", "trusted_client"]
+docs = ["docs/capabilities-file.md"]
+enforcers = ["crates/cap-gateway/src/register.rs", "crates/cap-gateway/src/table.rs", "crates/broker/src/api.rs"]
+oracle = "A changed grant ends calls it touches and leaves calls under unchanged grants running."
+status = "enforced"
+tests = ["crates/cap-gateway/src/table.rs::a_change_ends_the_calls_it_touches_and_no_others", "crates/broker/tests/grant_time_limits.rs::running_expiry_removes_one_and_sends_runner_change"]
+
+[[contract]]
+id = "SEC-QUOTA-01"
+domain = "quota"
+claim = "Runner admission bounds VM memory, disk, slots and lifetime."
+attacker = ["broker_client", "compromised_broker"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/runtime.rs", "crates/runner/src/config.rs"]
+oracle = "A request beyond configured runner resource limits is refused."
+status = "enforced"
+tests = ["crates/runner/src/config.rs::checks_refuse_the_wrong_values"]
+
+[[contract]]
+id = "SEC-QUOTA-02"
+domain = "quota"
+claim = "Broker budgets bound concurrent work and timeout task lifetime."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/api.rs", "crates/broker/src/waiting.rs", "crates/broker/src/lib.rs"]
+oracle = "A command that ends early leaves no detached timeout sleep running."
+status = "enforced"
+tests = ["crates/broker/tests/long_calls.rs::a_client_at_its_cap_is_refused_and_nothing_else_is", "crates/broker/tests/sec_fixes.rs::the_timeout_timer_leaves_with_its_command", "crates/broker/tests/agent_stall.rs::a_timeout_with_no_ready_ends_the_command_and_frees_its_watcher"]
+
+[[contract]]
+id = "SEC-QUOTA-03"
+domain = "quota"
+claim = "Gateway limits concurrency, rates, request and response sizes and call duration."
+attacker = ["guest_root"]
+docs = ["docs/capabilities-file.md"]
+enforcers = ["crates/cap-gateway/src/quota.rs", "crates/cap-gateway/src/serve.rs"]
+oracle = "A second concurrent call exceeding a capability’s configured per-caller limit is refused."
+status = "enforced"
+tests = ["crates/cap-gateway/src/quota.rs::concurrency_is_per_caller_and_capability"]
+
+[[contract]]
+id = "SEC-QUOTA-04"
+domain = "quota"
+claim = "Agent, proxy, front and gateway connections and frames are bounded fairly per peer."
+attacker = ["guest_root"]
+docs = ["docs/cap.md"]
+enforcers = ["crates/agent/src/serve.rs", "crates/proxy/src/proxy.rs", "crates/cap-front/src/lib.rs", "crates/cap-gateway/src/serve.rs"]
+oracle = "One UID cannot take more than its reserved gateway front connection allowance."
+status = "enforced"
+tests = ["crates/proxy/src/tests.rs::the_cap", "crates/cap-gateway/src/serve.rs::a_bursting_uid_takes_at_most_its_four_of_the_kept_back_room_and_gives_all_back"]
+
+[[contract]]
+id = "SEC-STATE-01"
+domain = "state"
+claim = "Turn locks and sweep reconciliation preserve current session attribution and in-flight creates."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/sweep.rs", "crates/broker/src/api.rs", "crates/runner/src/runtime.rs"]
+oracle = "A runner guest created after sweep list is not declared gone and an in-flight create is not failed as stale."
+status = "gap_open"
+tests = ["crates/broker/tests/sweep.rs::a_late_rising_read_touches_neither_a_stopped_row_nor_a_new_session", "crates/broker/tests/sec_fixes.rs::the_sweep_asks_the_runner_again_before_gone_or_ended", "crates/broker/tests/sec_fixes.rs::an_in_flight_create_survives_the_stale_starting_sweep"]
+open_findings = ["crates/broker/src/api.rs:2856 re-reads the row and session after the command body is read (the audit's finding is addressed in code), but no regression test fails without that re-read, so the registry does not count it proven."]
+
+[[contract]]
+id = "SEC-STATE-02"
+domain = "state"
+claim = "Operator revoke remains in effect until explicitly changed by an operator."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/control.rs", "crates/broker/src/api.rs"]
+oracle = "A revoked sandbox stays tighten-only on resume and widening profiles or grants remains refused until operator intervention."
+status = "enforced"
+tests = ["crates/broker/tests/trusted_lift.rs::a_revoked_sandbox_of_a_trusted_client_stays_tighten_only"]
+
+[[contract]]
+id = "SEC-STATE-03"
+domain = "state"
+claim = "Operator stop leaves a persistent sandbox held even when its guest has already halted."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/control.rs", "crates/broker/src/lib.rs"]
+oracle = "A stop after an unswept guest halt succeeds and leaves held set."
+status = "enforced"
+tests = ["crates/broker/tests/control.rs::a_control_stop_holds_and_refuses_the_clients_resume_and_delete", "crates/broker/tests/sec_fixes.rs::a_control_stop_of_a_guest_that_halted_before_the_sweep_holds_and_answers_200", "crates/broker/tests/sec_fixes.rs::a_control_stop_of_an_already_halted_guest_records_halt_not_control", "crates/broker/tests/control.rs::a_control_stop_with_no_runner_or_vm_does_not_add_a_hold"]
+
+[[contract]]
+id = "SEC-STATE-04"
+domain = "state"
+claim = "Protected sandboxes and sealed environment disks survive unauthorized mutation and deletion."
+attacker = ["broker_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/api.rs", "crates/broker/src/api/environments.rs", "crates/runner/src/runtime.rs"]
+oracle = "A protected sandbox cannot be deleted by an ordinary client."
+status = "enforced"
+tests = ["crates/broker/tests/protected.rs::a_protected_sandbox_is_not_resumed_or_deleted_until_unprotected"]
+
+[[contract]]
+id = "SEC-STATE-05"
+domain = "state"
+claim = "A guest is stopped if its proxy or capability front dies."
+attacker = ["guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/proxy.rs", "crates/runner/src/launcher.rs", "crates/runner/src/runtime.rs"]
+oracle = "Killing the proxy process causes the corresponding guest to stop."
+status = "known_gap"
+tests = ["crates/runner/tests/api.rs::a_swap_the_proxy_does_not_confirm_kills_it_and_its_guest", "crates/runner/tests/api.rs::a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it", "crates/runner/tests/api.rs::a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once"]
+exceptions = ["External proxy kill and capability-front death remain untested by these cases."]
+
+[[contract]]
+id = "SEC-STATE-06"
+domain = "state"
+claim = "Temporary network openings expire and restore the configured profile."
+attacker = ["trusted_client"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/sweep.rs", "crates/broker/src/profiles.rs"]
+oracle = "After the open-window deadline the sandbox no longer has widened network access."
+status = "enforced"
+tests = ["crates/broker/tests/sweep.rs::a_client_with_idle_secs_zero_still_has_open_network_cut"]
+
+[[contract]]
+id = "SEC-LOG-01"
+domain = "logging"
+claim = "Shared logs and metrics never contain guest-controlled raw errors or sandbox content."
+attacker = ["guest_root", "compromised_broker"]
+docs = ["SECURITY.md"]
+enforcers = ["crates/broker/src/lib.rs", "crates/broker/src/sweep.rs", "crates/broker/src/api.rs", "crates/broker/src/metrics.rs"]
+oracle = "A guest-supplied error string never appears in shared broker logs."
+status = "enforced"
+tests = ["crates/broker/tests/sec_fixes.rs::error_debug_lines_hold_no_peer_text", "crates/broker/src/runner.rs::runner_controlled_strings_never_reach_failure_logs", "crates/broker/src/runner.rs::a_runner_limit_does_not_log_its_message"]
+
+[[contract]]
+id = "SEC-LOG-02"
+domain = "logging"
+claim = "Private audit databases are bounded and retain essential fields even for client-supplied large details."
+attacker = ["trusted_client", "guest_root"]
+docs = ["SPEC.md"]
+enforcers = ["crates/broker/src/audit.rs", "crates/broker/src/lib.rs", "crates/cap-gateway/src/store.rs"]
+oracle = "A profile update with two maximal own-host lists retains its essential audit fields."
+status = "enforced"
+tests = ["crates/cap-gateway/src/store.rs::the_file_is_private_and_a_wider_one_is_refused", "crates/broker/tests/sec_fixes.rs::huge_allow_lists_never_wipe_the_core_audit_record", "crates/broker/tests/sec_fixes.rs::nine_large_scopes_are_trimmed_not_whole_rows", "crates/broker/src/audit.rs::fit_details_trims_largest_first_and_skips_tiny_fields", "crates/broker/src/lib.rs::audit_trims_large_optional_fields_before_environment_names"]
+
+[[contract]]
+id = "SEC-LOG-03"
+domain = "logging"
+claim = "Connection records and capability counts report loss when a session’s counts cannot be recovered."
+attacker = ["guest_root"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/records.rs", "crates/runner/src/cap.rs", "crates/proxy/src/record.rs"]
+oracle = "A gateway reconnect before clear reports counts_lost for the ended session."
+status = "enforced"
+tests = ["crates/runner/src/records.rs::invalid_rows_are_dropped_and_the_set_lost", "crates/runner/src/cap.rs::background_reconnect_after_eof_reports_counts_lost", "crates/runner/src/cap.rs::clear_after_lost_connection_reclaims_slot_but_reports_lost_counts", "crates/runner/src/cap.rs::reconnected_active_slots_keep_counts_lost_through_later_sets", "crates/runner/src/cap.rs::failed_set_retry_marks_other_slots_and_missing_slot_as_lost"]
+
+[[contract]]
+id = "SEC-LOG-04"
+domain = "logging"
+claim = "Console output is isolated to its sandbox and its private bounded console log."
+attacker = ["guest_root", "broker_client"]
+docs = ["docs/runner.md"]
+enforcers = ["crates/runner/src/console.rs", "crates/broker/src/api.rs"]
+oracle = "A console read returns only the requested sandbox’s retained tail."
+status = "enforced"
+tests = ["crates/runner/src/console.rs::a_read_is_the_tail_and_says_whether_the_start_went"]
+
+[[contract]]
+id = "SEC-LOG-05"
+domain = "logging"
+claim = "Every admin and CLI rendering escapes C0, C1 and bidirectional terminal controls."
+attacker = ["guest_root", "broker_client"]
+docs = ["docs/cli.md"]
+enforcers = ["crates/broker/src/admin.rs", "crates/broker/src/control.rs", "crates/cli/src/term.rs", "crates/cli/src/show.rs", "crates/cli/src/shell.rs", "crates/cli/src/recipe.rs"]
+oracle = "A hostile C1 or bidi character in every CLI display is escaped."
+status = "enforced"
+tests = ["crates/broker/src/admin.rs::clean_escapes_what_a_terminal_would_act_on", "crates/frame/src/lib.rs::escapes_controls_and_invisible_unicode", "crates/cli/src/show.rs::human_tables_escape_guest_cells", "crates/cli/src/git/fetch.rs::fetch_branch_is_escaped_for_terminal", "crates/cli/src/git/push.rs::push_branch_is_escaped_for_terminal", "crates/cli/src/main.rs::console_sanitizes_only_terminal_output", "crates/cli/src/recipe.rs::recipe_display_escapes_terminal_sequences", "crates/cli/src/shell.rs::wait_ready_escapes_a_hostile_helpers_output", "crates/cli/src/ndjson.rs::stream_error_outcome_escapes_untrusted_terminal_text"]
+
+[[contract]]
+id = "SEC-BOUND-01"
+domain = "boundary"
+claim = "Host frames and command teardown remain bounded even if a guest ignores kill."
+attacker = ["guest_root"]
+docs = ["SPEC.md"]
+enforcers = ["crates/frame/src/lib.rs", "crates/broker/src/agent.rs", "crates/broker/src/api.rs"]
+oracle = "Attached command and wait responses terminate within timeout_ms plus KILL_END_WAIT after an ignored SIGKILL."
+status = "enforced"
+tests = ["crates/broker/src/agent.rs::a_frame_stream_read_by_the_broker_is_bounded_by_the_protocols_length", "crates/broker/tests/agent_bounds.rs::a_wait_and_live_logs_end_when_sigkill_leaves_the_command_lost", "crates/broker/tests/agent_bounds.rs::a_guest_accepting_sigkill_then_stalling_wait_open_becomes_lost", "crates/broker/tests/agent_bounds.rs::attached_output_stalling_after_finish_ends_with_error_not_clean_exit", "crates/broker/tests/agent_bounds.rs::a_snapshot_read_of_a_running_command_ends_when_the_guest_goes_quiet", "crates/broker/tests/agent_bounds.rs::command_get_wait_rejects_a_non_exit_frame_promptly", "crates/broker/tests/agent_stall.rs::a_timeout_with_no_ready_ends_the_command_and_frees_its_watcher", "crates/broker/tests/agent_stall.rs::an_attached_command_whose_guest_stops_sending_ready_after_started_is_lost", "crates/broker/tests/agent_bounds.rs::plain_exec_ignoring_sigkill_becomes_lost"]
+
+[[contract]]
+id = "SEC-BOUND-02"
+domain = "boundary"
+claim = "Agent file transfer stays under the workspace, excludes .sb, never blocks on FIFOs and bounds archive metadata."
+attacker = ["broker_client", "guest_root"]
+docs = ["SPEC.md"]
+enforcers = ["crates/agent/src/tarput.rs", "crates/agent/src/files.rs", "crates/agent/src/cmd.rs"]
+oracle = "A tar symlink depth collapse cannot change permissions outside staging; .sb and FIFOs are refused without blocking."
+status = "enforced"
+tests = ["crates/agent/src/tarput.rs::escapes_are_refused", "crates/agent/src/tarput.rs::extract_refuses_a_planted_staging_symlink", "crates/agent/src/tarput.rs::refuses_symlink_collapse_and_duplicates", "crates/agent/src/tarput.rs::many_directory_modes_do_not_exhaust_descriptors", "crates/agent/src/tarput.rs::metadata_size_is_checked_before_payload_is_read", "crates/agent/src/tarput.rs::metadata_cap_tracks_pax_size_override", "crates/agent/src/tarput.rs::reserved_directory_only_at_workspace_root", "crates/agent/src/files.rs::fifo_is_refused_without_opening_it_for_reading", "crates/agent/src/files.rs::get_refuses_agent_directory", "crates/agent/src/cmd.rs::fifo_command_log_is_refused_by_all_readers", "crates/agent/src/cmd.rs::fifo_daemon_log_is_replaced_without_waiting", "crates/agent/src/cmd.rs::reading_a_fifo_refuses_without_waiting_for_a_writer", "crates/broker/tests/sec_fixes.rs::the_agents_own_directory_is_out_of_reach_of_files"]
+
+[[contract]]
+id = "SEC-BOUND-03"
+domain = "boundary"
+claim = "HTTP and framed tunnels reject ambiguous framing and report premature EOF without idle underflow."
+attacker = ["hostile_tool", "guest_root"]
+docs = ["docs/cap.md", "SPEC.md"]
+enforcers = ["crates/cap-gateway/src/outbound.rs", "crates/cap-gateway/src/backend.rs", "crates/cap-front/src/lib.rs", "crates/broker/src/api.rs", "crates/agent/src/relay.rs"]
+oracle = "An upstream TE plus Content-Length response, chunked GET, or stream EOF without END fails closed."
+status = "enforced"
+tests = ["crates/broker/tests/sec_fixes.rs::a_file_read_that_does_not_end_as_announced_breaks_the_stream", "crates/broker/tests/sec_fixes.rs::a_file_read_cut_by_the_stream_cap_audits_only_forwarded_bytes", "crates/broker/tests/agent_bounds.rs::a_stalled_file_read_aborts_and_audits_forwarded_bytes", "crates/agent/src/relay.rs::future_activity_does_not_underflow", "crates/cap-gateway/src/outbound.rs::a_transfer_encoding_beside_a_content_length_is_not_framed", "crates/cap-gateway/src/backend.rs::a_length_beside_an_encoding_does_not_go_back_to_the_caller", "crates/cap-gateway/tests/gateway.rs::an_answer_framed_two_ways_at_once_is_refused_never_relayed_short", "crates/cap-front/src/lib.rs::a_chunked_get_or_head_keeps_its_framing_on_to_the_gateway", "crates/cap-front/src/lib.rs::a_bodied_get_or_head_is_refused_by_the_gateway_from_the_head", "crates/cap-front/src/lib.rs::an_oversized_chunked_get_is_cut_at_body_max"]
+
+[[contract]]
+id = "SEC-BOUND-04"
+domain = "boundary"
+claim = "CLI Git transfer uses private exclusive temporary directories and validates remote object IDs before invoking local Git."
+attacker = ["guest_root", "local_host_user"]
+docs = ["docs/cli.md"]
+enforcers = ["crates/cli/src/git/land.rs", "crates/cli/src/git/fetch.rs", "crates/cli/src/git/push.rs"]
+oracle = "A precreated temporary path and non-OID facts.dst are refused before local Git runs."
+status = "enforced"
+tests = ["crates/cli/src/git/land.rs::rejects_dot_git_tree_without_leaving_any_objects", "crates/cli/src/git/push.rs::private_temp_directory_retries_collisions", "crates/cli/src/git/push.rs::facts_reject_invalid_object_ids"]
+
+[[contract]]
+id = "SEC-BOUND-05"
+domain = "boundary"
+claim = "CLI forward accepts loopback TCP only and creates 0600 Unix sockets without a redundant post-bind path chmod."
+attacker = ["local_host_user"]
+docs = ["docs/cli.md"]
+enforcers = ["crates/cli/src/forward.rs"]
+oracle = "A socket path replacement between bind and post-bind chmod cannot change another file’s permissions."
+status = "enforced"
+tests = ["crates/cli/src/forward.rs::loopback_only", "crates/cli/src/forward.rs::socket_verification_never_chmods_symlink_target"]
+
+[[contract]]
+id = "SEC-BOUND-06"
+domain = "boundary"
+claim = "Agent and host reject incompatible protocol versions before handling guest requests."
+attacker = ["guest_root"]
+docs = ["docs/engine.md"]
+enforcers = ["crates/frame/src/lib.rs", "crates/runner/src/agent.rs", "crates/broker/src/agent.rs"]
+oracle = "A ready frame carrying another protocol version is refused immediately."
+status = "enforced"
+tests = ["crates/runner/src/agent.rs::a_ready_of_another_protocol_version_is_refused_at_once"]

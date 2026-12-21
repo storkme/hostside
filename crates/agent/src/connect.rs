@@ -68,8 +68,8 @@ pub fn handle(conn: &Arc<Conn>, reader: Stream, req: Connect, state: &State) {
 }
 
 fn connect_tcp(port: u16, state: &State) -> Result<TcpStream, (&'static str, String)> {
-    if port == 0 {
-        return Err((code::REFUSED, "connect tcp_port 0 is refused".into()));
+    if port == 0 || port == crate::cap::CAP_PORT {
+        return Err((code::REFUSED, "connect tcp_port is refused".into()));
     }
     if state.cfg.bridge.map(|a| a.port()) == Some(port) {
         return Err((code::REFUSED, "connect tcp_port matches bridge port".into()));
@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn h13_reserved_tcp_ports_are_refused() {
         let state = test_state(Some(1080));
-        for port in [0u16, 1080] {
+        for port in [0u16, 1080, crate::cap::CAP_PORT] {
             let (conn, reader, mut host) = pair();
             handle(&conn, reader, Connect { unix: None, tcp_port: Some(port) }, &state);
             assert_eq!(read_error(&mut host).code, code::REFUSED, "port {port}");

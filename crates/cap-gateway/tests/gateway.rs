@@ -187,6 +187,10 @@ kind = "unix"
 socket = "DIR/tool.sock"
 timeout_secs = 60
 
+[upstreams.both]
+kind = "unix"
+socket = "DIR/both.sock"
+
 [capabilities."tool.echo"]
 kind = "backend"
 upstream = "tool"
@@ -266,6 +270,13 @@ upstream = "nohead"
 methods = ["GET"]
 allow_prefixes = ["/hang"]
 ceiling = { per_day = 100, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1000, max_secs = 2 }
+
+[capabilities."tool.both"]
+kind = "backend"
+upstream = "both"
+methods = ["GET", "HEAD"]
+allow_prefixes = ["/"]
+ceiling = { per_day = 10, per_minute = 1000, concurrent = 1, body_max_bytes = 1, response_max_bytes = 100 }
 "#;
 
 impl Rig {
@@ -283,6 +294,9 @@ impl Rig {
         spawn_old_tool(&dir.path().join("old.sock"), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf an ans");
         // `chunked` that is not the last coding: an HTTP client reads such a body to the connection's end.
         spawn_old_tool(&dir.path().join("odd.sock"), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked, identity\r\n\r\nhalf an ans");
+        // Framed two ways at once (`SEC-BOUND-03`): the gateway's client reads the ten chunked bytes and
+        // ignores the length.
+        spawn_old_tool(&dir.path().join("both.sock"), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\na\r\n0123456789\r\n0\r\n\r\n");
         let running = start(&cfg).await.unwrap();
         let reg = CapRegistry::new(dir.path().join("register.sock"), Some(uid()));
         Rig { dir, cfg, running: Some(running), reg: Some(reg) }
@@ -851,6 +865,32 @@ async fn a_tool_that_misbehaves_is_an_upstream_error_and_never_a_short_answer() 
     let r = rig.get("/call/tool.echo/echo").await;
     let head: usize = r.headers.iter().map(|(n, v)| n.len() + v.len()).sum();
     assert!(r.status == 200 && r.whole && head + r.body.len() <= 4096, "{}", r.text());
+}
+
+/// An upstream that frames its answer two ways at once, `Transfer-Encoding: chunked` beside
+/// `Content-Length: 2` (`SEC-BOUND-03`): the gateway's client reads the ten chunked bytes, and the
+/// gateway used to pass the length on alone (the encoding is hop-by-hop), so the caller's client cut
+/// the body to `01` and the answer read as a whole `200`. Such an answer is refused: a caller never
+/// gets a short body that looks whole, on a `GET` or a `HEAD`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_framed_two_ways_at_once_is_refused_never_relayed_short() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"tool.both": {}})).await.unwrap();
+    for method in ["GET", "HEAD"] {
+        let r = call(&rig.front(), &request(method, "/call/tool.both/x", &[], b"")).await;
+        assert_eq!(r.refusal(), (502, "upstream_error"), "{method}: {}", r.text());
+        // The gateway's own refusal, never the tool's `200` with its body cut to the two bytes the length said.
+        assert_ne!(r.status, 200, "{method}: {}", r.text());
+        if method == "GET" {
+            assert_eq!((r.json()["error"].as_str(), r.whole), (Some("upstream_error"), true), "{method}");
+        } else {
+            assert!(r.body.is_empty(), "a HEAD's refusal carries its header and no body: {method}");
+        }
+    }
+    rig.gateway().store.flush().await;
+    let rows = hostside_gateway::store::read(&rig.cfg.db_path, &hostside_gateway::store::Query { limit: 1000, ..Default::default() }).unwrap();
+    let both: Vec<_> = rows.iter().filter(|r| r.capability == "tool.both").map(|r| (r.outcome.as_str(), r.end, r.status)).collect();
+    assert_eq!(both, vec![("refused:upstream_error", "refused", 502), ("refused:upstream_error", "refused", 502)]);
 }
 
 /// A call the gateway sent and then refused its caller the answer of (too

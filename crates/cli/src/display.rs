@@ -9,8 +9,15 @@ pub fn escape_display(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if !c.is_ascii() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c if !c.is_ascii() => {
+                let escaped = hostside_frame::escape_terminal(&c.to_string());
+                if escaped.starts_with("\\u{") {
+                    out.push_str(&escaped);
+                } else {
+                    out.push_str(&format!("\\u{{{:x}}}", c as u32));
+                }
+            }
+            c if c.is_ascii_control() => out.push_str(&hostside_frame::escape_terminal(&c.to_string())),
             c => out.push(c),
         }
     }

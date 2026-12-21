@@ -254,7 +254,7 @@ close). The host's first frame says what the connection is for.
 | `0x25` | `halt` | host → agent | `{}` | `halting`, then the guest ends |
 | `0x26` | `halting` | agent → host | `{}` | |
 | `0x27` | `ok` | agent → host | `{"files":n,"bytes":n}` | an upload's, `connect`'s, or cmd control's answer |
-| `0x28` | `connect` | host → agent | `{"unix":"/run/..."}` or `{"tcp_port":n}` | `ok {}`, then the connection switches one-way to the framed tunnel (`0x00`/`0x01`/`0x02`); or `error` (`refused` for disallowed targets, `io_error` on dial failure). Unix targets must be absolute printable paths under `/run/` or `/work/`, with no empty or `.` components, no `..`, and no `sb` or `.sb` first component; they are opened with `openat2` beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0 and the bridge port are refused; connect timeout is 5 s. |
+| `0x28` | `connect` | host → agent | `{"unix":"/run/..."}` or `{"tcp_port":n}` | `ok {}`, then the connection switches one-way to the framed tunnel (`0x00`/`0x01`/`0x02`); or `error` (`refused` for disallowed targets, `io_error` on dial failure). Unix targets must be absolute printable paths under `/run/` or `/work/`, with no empty or `.` components, no `..`, and no `sb` or `.sb` first component; they are opened with `openat2` beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0, the bridge port and 18787 (the capability relay) are refused; connect timeout is 5 s. |
 | `0x30` | `data` | both | bytes | a tar or a file, in frames of ≤ 64 KiB |
 | `0x31` | `end` | both | `{}` | the last `data` of a stream |
 | `0x40` | `error` | agent → host | `{"code":"…","message":"…"}` | **the last frame** of a failed operation |
@@ -364,6 +364,11 @@ file descriptor, never in memory, and
 | a pax global header (`g`) | always, as metadata and not an entry: passed over, its keywords not applied (`git archive` writes one first, with the commit id; HS-55). A GNU long name and a pax `x` header are folded into the entry they describe |
 | anything else | **never**: hard links, devices, fifos, sparse files → `unsupported_entry` |
 
+A path may appear twice only when both entries are directories (the later
+mode wins); any other repeat (a file, a link, or a change of kind) is `escape`.
+Unpacked at `/work`, no entry may be `.sb` or under it (`escape`). A GNU long
+name, long link or pax header over 64 KiB is `bad_request`.
+
 One bad entry refuses the whole upload (`escape`), and nothing is written.
 A tar that passes is unpacked into a fresh staging directory under `.sb`
 (no symlink of the sandbox's own can be walked there; `tar`'s own checks
@@ -392,10 +397,17 @@ Refused with `work_unavailable` when the workspace is `none` or `ro`.
 
 ### files_get
 
-`path` is a file under `/work` (not `/work` itself, no `..`). It is opened
+`path` is a file under `/work` (not `/work` itself, no `..`), never
+`/work/.sb` or anything beneath it (`not_under_work`, as an upload's
+destination is). It is opened
 relative to `/work` with `openat2` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`,
 so a symlink of the sandbox's own leads nowhere (`symlink`). A regular
-file only (`not_a_file`); at most **64 MiB** (`GET_MAX`): over it is
+file only, and the kind is judged before a read is attempted: the path is
+opened `O_PATH | O_NOFOLLOW` first and anything but a regular file — a
+directory, a device, a fifo, a Unix socket — is refused `not_a_file` from that
+look alone, so a fifo blocks nothing and a socket never reads as an
+`io_error`; then the file is opened for reading. At most **64 MiB**
+(`GET_MAX`): over it is
 `too_large`, as a refusal **before a byte**, never a short file that looks
 whole. (The broker has a limit of its own, its `stream_byte_cap` (16 MiB
 by default; it may be set below or above 64 MiB), and cuts a read past it
@@ -427,12 +439,12 @@ may say the cause, never content. The log on the console says the code.
 | `bad_frame` | a frame of a length the protocol does not have, or one cut in two |
 | `unknown_frame` | a type the agent does not know (its number is in the message), or a frame where another was looked for |
 | `bad_request` | a body that does not read; `argv` empty or with a NUL; a cwd that is not absolute; an env key that is empty or holds `=`; not a tar (or not a gzip stream); a detached exec without an id or with one not `^[a-z0-9][a-z0-9-]{0,63}$`, or with an id a command has already; an `attach` with `offset` and `tail` together, or a negative one; a `cmd_forget` of a running command |
-| `not_under_work` | a path not under `/work`, that does not stay under it, or an upload destination under `/work/.sb`; a component that is not a directory |
+| `not_under_work` | a path not under `/work`, that does not stay under it, or a read of, or an upload destination under, `/work/.sb`; a component that is not a directory |
 | `escape` | an entry or a symlink target that would leave the destination |
 | `unsupported_entry` | an entry of a kind not taken |
 | `too_large` | a tar over 1 GiB (by `size` or as read); a file over 64 MiB |
 | `no_such_file` | nothing at the path (or a path through a file) |
-| `not_a_file` | a directory, a device, a fifo: not a regular file |
+| `not_a_file` | a directory, a device, a fifo, a Unix socket: not a regular file |
 | `symlink` | a symlink on the way to a file |
 | `bad_request` also | an entry whose name the filesystem cannot hold (`ENAMETOOLONG`): the upload's own doing, so not a fault |
 | `not_under_work` also | an entry's path with something in its way (`ELOOP`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EEXIST`) |

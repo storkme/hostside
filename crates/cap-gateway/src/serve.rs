@@ -160,7 +160,10 @@ pub struct Gateway {
     pub metrics: Metrics,
     /// The head branches of the pull requests already asked about (`R-22`).
     pub pulls: pull::Memo,
-    conns: Mutex<HashMap<u32, u32>>,
+    /// How many connections each uid holds on `front.sock`: raised where it is
+    /// checked ([`Gateway::front_room`]), and lowered when one of them ends
+    /// ([`ConnGuard`]).
+    conns: Arc<Mutex<HashMap<u32, u32>>>,
     /// Room for request bodies read whole before they are sent on, in KiB.
     buffers: Arc<tokio::sync::Semaphore>,
     /// How much of that room each caller holds now, in KiB, by its quota key.
@@ -198,7 +201,7 @@ impl Gateway {
             store,
             metrics: Metrics::default(),
             pulls: pull::Memo::default(),
-            conns: Mutex::new(HashMap::new()),
+            conns: Arc::new(Mutex::new(HashMap::new())),
             buffers: Arc::new(tokio::sync::Semaphore::new((BUFFER_BUDGET >> 10) as usize)),
             buffers_held: Mutex::new(HashMap::new()),
             front_conns: Arc::new(tokio::sync::Semaphore::new(FRONT_CONNS - FRONT_RESERVE)),
@@ -308,17 +311,29 @@ fn json_ok(v: Value) -> Response<RespBody> {
 }
 
 impl Gateway {
-    /// Room for one more connection of `uid` on `front.sock`: from the shared
-    /// room, or, for a uid that holds few, from the room kept back.
-    pub(crate) fn front_room(&self, uid: u32) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if let Ok(p) = Arc::clone(&self.front_conns).try_acquire_owned() {
-            return Some(p);
+    /// Room for one more connection of `uid` on `front.sock`: the gateway's
+    /// permit, from the shared room or, for a uid that holds few, from the room
+    /// kept back; and the uid's count, raised by one. Both are taken together,
+    /// under the one lock and before the connection's task exists, or neither
+    /// is (`SEC-QUOTA-04`): counted where it is checked, a uid that bursts
+    /// connections before any of their tasks runs is refused at its
+    /// [`FRONT_RESERVE_PER_UID`] like any other, and cannot take the whole of
+    /// the kept-back room. A uid at [`CONNS_PER_UID`] is refused whatever room
+    /// is left. Both are given back when the returned pair is dropped.
+    pub(crate) fn front_room(&self, uid: u32) -> Option<(tokio::sync::OwnedSemaphorePermit, ConnGuard)> {
+        let mut conns = self.conns.lock().unwrap();
+        let held = conns.get(&uid).copied().unwrap_or(0);
+        if held >= CONNS_PER_UID {
+            return None;
         }
-        let held = self.conns.lock().unwrap().get(&uid).copied().unwrap_or(0);
-        if held < FRONT_RESERVE_PER_UID {
-            return Arc::clone(&self.front_reserve).try_acquire_owned().ok();
-        }
-        None
+        let permit = match Arc::clone(&self.front_conns).try_acquire_owned() {
+            Ok(p) => p,
+            // The shared room is full: the room kept back is for a uid that holds few.
+            Err(_) if held < FRONT_RESERVE_PER_UID => Arc::clone(&self.front_reserve).try_acquire_owned().ok()?,
+            Err(_) => return None,
+        };
+        *conns.entry(uid).or_default() += 1;
+        Some((permit, ConnGuard { conns: Arc::clone(&self.conns), uid }))
     }
 
     /// Counts one call under `key`, with who supplied it (none for [`OTHERS`]).
@@ -1117,14 +1132,15 @@ impl Drop for Tracked {
     }
 }
 
-struct ConnGuard {
-    gw: Arc<Gateway>,
+/// One connection of a uid on `front.sock`, as its count holds it: given back when the connection ends.
+pub(crate) struct ConnGuard {
+    conns: Arc<Mutex<HashMap<u32, u32>>>,
     uid: u32,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        let mut conns = self.gw.conns.lock().unwrap();
+        let mut conns = self.conns.lock().unwrap();
         if let Some(n) = conns.get_mut(&self.uid) {
             *n -= 1;
             if *n == 0 {
@@ -1136,19 +1152,25 @@ impl Drop for ConnGuard {
 
 /// Serves one connection. On `front.sock` a connection carries one request
 /// and a uid holds a bounded number of them; a client's socket keeps alive.
+/// A front connection handed here directly takes its room now
+/// ([`Gateway::front_room`]): the accept loop takes a connection's room before
+/// it spawns the task that serves it, and hands it to [`serve_room`].
 pub async fn serve_conn(gw: Arc<Gateway>, stream: UnixStream, caller: Caller) {
-    let _guard = match &caller {
-        Caller::Front(uid) => {
-            let mut conns = gw.conns.lock().unwrap();
-            let n = conns.entry(*uid).or_default();
-            if *n >= CONNS_PER_UID {
-                return;
-            }
-            *n += 1;
-            Some(ConnGuard { gw: Arc::clone(&gw), uid: *uid })
-        }
+    let room = match &caller {
+        Caller::Front(uid) => gw.front_room(*uid),
         Caller::Host(_) => None,
     };
+    serve_room(gw, stream, caller, room).await
+}
+
+/// As [`serve_conn`], with a front connection's room taken already. `None`
+/// for a front caller is a connection refused its room: closed unread.
+pub(crate) async fn serve_room(gw: Arc<Gateway>, stream: UnixStream, caller: Caller, room: Option<(tokio::sync::OwnedSemaphorePermit, ConnGuard)>) {
+    if room.is_none() && matches!(caller, Caller::Front(_)) {
+        return;
+    }
+    // Held until the connection ends: the gateway's permit and the uid's count.
+    let _room = room;
     let keep_alive = matches!(caller, Caller::Host(_));
     let mut stop = gw.stop.subscribe();
     // A call's watchdog ends this connection: an answer its caller has stopped
@@ -1175,7 +1197,133 @@ pub async fn serve_conn(gw: Arc<Gateway>, stream: UnixStream, caller: Caller) {
 
 #[cfg(test)]
 mod tests {
-    use super::not_granted;
+    use super::*;
+    use crate::table::Menu;
+    use std::collections::BTreeMap;
+    use tokio::io::AsyncReadExt;
+
+    /// A gateway with nothing on its menu: only its rooms are asked of it.
+    fn gateway() -> (tempfile::TempDir, Arc<Gateway>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("audit.db"), 30).unwrap();
+        let net = crate::net::Net::build(&BTreeMap::new()).unwrap();
+        (dir, Gateway::new(Menu::new(), BTreeMap::new(), net, store))
+    }
+
+    fn held(gw: &Gateway, uid: u32) -> u32 {
+        gw.conns.lock().unwrap().get(&uid).copied().unwrap_or(0)
+    }
+
+    /// `SEC-QUOTA-04`: a uid's count is raised where it is checked, under the one lock with the
+    /// gateway's permit. A uid that bursts connections before any of their tasks runs (the accept
+    /// loop takes the room and only then spawns) gets its four of the kept-back room, and no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bursting_uid_takes_at_most_its_four_of_the_kept_back_room_and_gives_all_back() {
+        let (_dir, gw) = gateway();
+        let shared = FRONT_CONNS - FRONT_RESERVE;
+        let (front_conns, front_reserve) = (&gw.front_conns, &gw.front_reserve);
+        assert_eq!((front_conns.available_permits(), front_reserve.available_permits(), FRONT_RESERVE_PER_UID, CONNS_PER_UID), (shared, FRONT_RESERVE, 4, 64));
+
+        // The shared room open: a uid's connections come out of it, up to its bound and not past.
+        let first: Vec<_> = (0..CONNS_PER_UID).map(|_| gw.front_room(7).expect("room while the shared room is open")).collect();
+        assert_eq!((front_conns.available_permits(), front_reserve.available_permits(), held(&gw, 7)), (shared - CONNS_PER_UID as usize, FRONT_RESERVE, CONNS_PER_UID));
+        assert!(gw.front_room(7).is_none(), "a uid at CONNS_PER_UID is refused whatever room is left");
+        assert_eq!(held(&gw, 7), CONNS_PER_UID, "a refusal counts nothing");
+        drop(first);
+        assert_eq!((front_conns.available_permits(), held(&gw, 7)), (shared, 0));
+
+        // The shared room taken by everyone else: what is left is the room kept back.
+        let theirs = Arc::clone(front_conns).acquire_many_owned(shared as u32).await.unwrap();
+        assert_eq!(front_conns.available_permits(), 0);
+
+        // The burst, one call after another with no task run between them: as the accept loop makes it.
+        let mut burst: Vec<_> = (0..CONNS_PER_UID).filter_map(|_| gw.front_room(9)).collect();
+        assert_eq!(burst.len(), FRONT_RESERVE_PER_UID as usize, "a uid holds at most FRONT_RESERVE_PER_UID of the kept-back room");
+        assert_eq!((front_reserve.available_permits(), held(&gw, 9)), (FRONT_RESERVE - FRONT_RESERVE_PER_UID as usize, FRONT_RESERVE_PER_UID));
+
+        // The same burst from tasks that race each other.
+        let mut racing = Vec::new();
+        for _ in 0..CONNS_PER_UID {
+            let gw = Arc::clone(&gw);
+            racing.push(tokio::spawn(async move { gw.front_room(11) }));
+        }
+        let mut raced = Vec::new();
+        for r in racing {
+            if let Some(room) = r.await.unwrap() {
+                raced.push(room);
+            }
+        }
+        assert_eq!(raced.len(), FRONT_RESERVE_PER_UID as usize, "tasks racing for the kept-back room");
+        assert_eq!((front_reserve.available_permits(), held(&gw, 11)), (FRONT_RESERVE - 2 * FRONT_RESERVE_PER_UID as usize, FRONT_RESERVE_PER_UID));
+
+        // Another uid's few still have theirs: the kept-back room is each uid's own four, not one pool to take.
+        let another: Vec<_> = (0..FRONT_RESERVE_PER_UID).map(|_| gw.front_room(12).expect("another uid's four")).collect();
+        assert!(gw.front_room(12).is_none());
+        assert_eq!(front_reserve.available_permits(), FRONT_RESERVE - 3 * FRONT_RESERVE_PER_UID as usize);
+
+        // One let go is one to take again: the count is the uid's connections now, not its most ever.
+        drop(burst.pop());
+        drop(raced.remove(0));
+        assert_eq!((held(&gw, 9), held(&gw, 11)), (FRONT_RESERVE_PER_UID - 1, FRONT_RESERVE_PER_UID - 1));
+        let again9 = gw.front_room(9).expect("back to four");
+        let again11 = gw.front_room(11).expect("back to four");
+        assert!(gw.front_room(9).is_none() && gw.front_room(11).is_none(), "and no further");
+
+        // All given back: the counts are gone, and the rooms are as they were.
+        drop((burst, raced, another, again9, again11));
+        assert!(gw.conns.lock().unwrap().is_empty());
+        assert_eq!((front_conns.available_permits(), front_reserve.available_permits()), (0, FRONT_RESERVE));
+        drop(theirs);
+        assert_eq!(front_conns.available_permits(), shared);
+
+        // A connection served holds both for as long as it lasts, and neither after: as the accept
+        // loop hands a room to `serve_room`, and as `serve_conn` takes one for a connection given it directly.
+        for direct in [false, true] {
+            let (caller_side, gateway_side) = UnixStream::pair().unwrap();
+            let room = if direct { None } else { Some(gw.front_room(21).expect("room")) };
+            let task = tokio::spawn({
+                let gw = Arc::clone(&gw);
+                async move {
+                    match room {
+                        Some(room) => serve_room(gw, gateway_side, Caller::Front(21), Some(room)).await,
+                        None => serve_conn(gw, gateway_side, Caller::Front(21)).await,
+                    }
+                }
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while held(&gw, 21) != 1 || front_conns.available_permits() != shared - 1 {
+                assert!(tokio::time::Instant::now() < deadline, "the connection never took its room, direct={direct}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(caller_side);
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("the connection ended").unwrap();
+            assert_eq!((held(&gw, 21), front_conns.available_permits(), front_reserve.available_permits()), (0, shared, FRONT_RESERVE), "direct={direct}");
+        }
+
+        // A front connection with no room to have is closed unserved and holds nothing: handed to
+        // `serve_room` with none, or come to `serve_conn` when neither room has any.
+        let theirs = Arc::clone(front_conns).acquire_many_owned(shared as u32).await.unwrap();
+        let kept = Arc::clone(front_reserve).acquire_many_owned(FRONT_RESERVE as u32).await.unwrap();
+        for direct in [false, true] {
+            let (mut caller_side, gateway_side) = UnixStream::pair().unwrap();
+            let task = tokio::spawn({
+                let gw = Arc::clone(&gw);
+                async move {
+                    match direct {
+                        false => serve_room(gw, gateway_side, Caller::Front(22), None).await,
+                        true => serve_conn(gw, gateway_side, Caller::Front(22)).await,
+                    }
+                }
+            });
+            let mut byte = [0u8; 1];
+            let read = tokio::time::timeout(Duration::from_secs(5), caller_side.read(&mut byte)).await;
+            assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "closed unserved, direct={direct}: {read:?}");
+            task.await.unwrap();
+            assert!(!gw.conns.lock().unwrap().contains_key(&22), "counted nothing, direct={direct}");
+        }
+        drop((theirs, kept));
+        assert_eq!((front_conns.available_permits(), front_reserve.available_permits()), (shared, FRONT_RESERVE));
+    }
 
     #[test]
     fn not_granted_names_a_plain_capability_and_never_echoes_any_other_bytes() {

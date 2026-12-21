@@ -66,7 +66,8 @@ async fn list(
         // timeout per sweep, not two.
         let health = if listed.is_ok() { Some(r.health().await) } else { None };
         if let Some(Err(e)) = &health {
-            warn!(runner = %name, error = ?e, "sweep: the runner did not answer its health");
+            let (category, status) = e.shape();
+            warn!(runner = %name, category, status = status.unwrap_or(0), "sweep: the runner did not answer its health");
         }
         let health = health.and_then(Result::ok);
         if let Some(h) = &health {
@@ -85,7 +86,8 @@ async fn list(
                 }
             }
             Err(e) => {
-                warn!(runner = %name, error = ?e, "sweep: could not list a runner's guests; its sandboxes are left to the next pass");
+                let (category, status) = e.shape();
+                warn!(runner = %name, category, status = status.unwrap_or(0), "sweep: could not list a runner's guests; its sandboxes are left to the next pass");
             }
         }
     }
@@ -240,26 +242,40 @@ async fn pass(app: &Arc<App>, now: i64) {
         error!(error = %e, "network counts past their time not dropped");
     }
     // A create the broker never heard back from is failed; if its guest
-    // exists on a runner, the orphan rule below deletes it.
-    let held: bool = app
+    // exists on a runner, the orphan rule below deletes it. Never one in flight (HS-224):
+    // a create the broker is making holds its row (`App::creating`) from `insert_starting`
+    // until it is promoted or failed, however long the runner takes to boot the guest, and its
+    // row is left `starting` and its guest is never an orphan's.
+    let stale_at = now - app.cfg.sweep.starting_stale_secs;
+    let stale_rows: Vec<(i64, bool)> = app
         .db()
         .conn
-        .query_row(
-            "SELECT COUNT(*) > 0 FROM sandboxes WHERE status = 'starting' AND created <= ?1 AND env IS NOT NULL",
-            params![now - app.cfg.sweep.starting_stale_secs],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    let stale = match app.db().conn.execute(
-        "UPDATE sandboxes SET status = 'failed', env = NULL WHERE status = 'starting' AND created <= ?1",
-        params![now - app.cfg.sweep.starting_stale_secs],
-    ) {
-        Ok(n) => n,
-        Err(e) => {
+        .prepare("SELECT id, env IS NOT NULL FROM sandboxes WHERE status = 'starting' AND created <= ?1")
+        .and_then(|mut s| {
+            let rows = s.query_map(params![stale_at], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?;
+            rows.collect()
+        })
+        .unwrap_or_else(|e| {
             error!(error = %e, "sweep: writing the table");
-            0
+            vec![]
+        });
+    let held = stale_rows.iter().any(|(id, env)| *env && !app.is_creating(*id));
+    let mut stale = 0usize;
+    for (id, _) in stale_rows {
+        if app.is_creating(id) {
+            info!(sandbox = %app.row(id).map(|r| r.name).unwrap_or_default(), "sweep: a create is in flight on a starting row past the stale time; left alone");
+            continue;
         }
-    };
+        match app.db().conn.execute(
+            "UPDATE sandboxes SET status = 'failed', env = NULL WHERE id = ?1 AND status = 'starting'",
+            params![id],
+        ) {
+            Ok(n) => stale += n,
+            Err(e) => {
+                error!(error = %e, "sweep: writing the table");
+            }
+        }
+    }
     if stale > 0 {
         let _ = app.db().wipe_wal_if(held);
         for client in app.cfg.clients.keys() {
@@ -346,24 +362,34 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
     // is not counted or ledgered again (the loss counted `gone` when the row
     // went `gone`).
     for row in &held_gone {
-        let Some(seen) = row.vm_id.as_deref().and_then(|v| listed.get(v)).filter(|s| s.guest.running()) else {
+        let Some(vm_id) = row.vm_id.as_deref().filter(|v| listed.get(*v).is_some_and(|s| s.guest.running())) else {
             continue;
         };
         let Some((_held, now)) = hold(app, row).await else { continue };
         if !now.held || now.status != "gone" {
             continue;
         }
-        if let Some(r) = app.runners_map().get(&seen.runner) {
-            match r.stop(&seen.guest.id).await {
-                Ok(_) => {
-                    act(app, "stray_stop");
-                    app.capacity_freed(&seen.runner);
-                    info!(sandbox = %row.name, "sweep: a held sandbox's guest ran again on its runner; stopped, and kept");
+        let Some(r) = now.runner.as_deref().and_then(|name| app.runners_map().get(name)) else { continue };
+        // Under the lock, asked for again: only a guest the runner still has running is stopped (one
+        // the list showed may have ended since, and its stop would be refused for a stopped guest).
+        match r.get(vm_id).await {
+            Ok(g) if g.running() => {
+                match r.stop(&g.id).await {
+                    Ok(_) => {
+                        act(app, "stray_stop");
+                        app.capacity_freed(&now.runner.unwrap_or_default());
+                        info!(sandbox = %row.name, "sweep: a held sandbox's guest ran again on its runner; stopped, and kept");
+                    }
+                    Err(e) => {
+                        let (category, status) = e.shape();
+                        warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop a held sandbox's guest; the next pass retries")
+                    }
                 }
-                Err(e) => {
-                    let (category, status) = e.shape();
-                    warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop a held sandbox's guest; the next pass retries")
-                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let (category, status) = e.shape();
+                warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: a held sandbox's guest could not be read; the next pass looks again");
             }
         }
     }
@@ -378,7 +404,13 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             let Some((_held, now)) = hold(app, row).await else {
                 continue;
             };
-            if now.status != row.status {
+            if now.status != row.status || now.session_id != row.session_id {
+                continue;
+            }
+            // Under the lock, the guest is asked for again (as `env_gone` is): the list was read
+            // before the rows, so a guest made since (a create's, a resume's) is on its runner
+            // now though the list did not have it. Only a `not_found` marks the row `gone`.
+            if !runner_says_gone(app, &now).await {
                 continue;
             }
             // A running session lost so ended without counts: an earlier session's are not
@@ -410,29 +442,52 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             continue;
         }
         // A call on this sandbox (a resume, a stop) may be mid-way: wait for
-        // it, then act only if the row still says the same.
+        // it, then act only if the row still says the same, and only on what the
+        // runner says now.
         let Some((_held, now)) = hold(app, row).await else {
             continue;
         };
-        if now.status != row.status {
+        if now.status != row.status || now.session_id != row.session_id {
             continue;
         }
+        let Some(r) = app.runners_map().get(&seen.runner) else {
+            continue;
+        };
+        // The list's guest is a snapshot from before the rows were read (TOCTOU, SEC-STATE-01):
+        // under the lock the guest is read again, and that read decides. A guest resumed since
+        // runs a new session; a guest that ended since is not stopped as a stray; and an end's
+        // usage and `last_end` are the fresh read's, never a snapshot taken before a resume.
+        let g = match r.get(row.vm_id.as_deref().unwrap_or("")).await {
+            Ok(g) => g,
+            Err(e) => {
+                let (category, status) = e.shape();
+                warn!(sandbox = %now.name, category, status = status.unwrap_or(0),
+                      "sweep: a guest the list showed ended or stray could not be read again; left to the next pass");
+                continue;
+            }
+        };
         if stray {
-            stop_stray(app, &now, seen).await;
+            if g.running() && now.status != "running" {
+                stop_stray(app, &now, &Seen { runner: seen.runner.clone(), guest: g }).await;
+            } else {
+                info!(sandbox = %now.name, status = %now.status, "sweep: a guest the list showed running is not; nothing to stop");
+            }
+            continue;
+        }
+        if g.running() {
+            // Resumed since the list (a new session): leave the row alone.
+            info!(sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a guest the list showed ended is not; left alone");
             continue;
         }
         // Ended on the runner's side without the broker: its deadline, a
         // crash, a restart. The runner kept its usage.
-        let sid = row.session_id.clone().unwrap_or_default();
-        let reason = seen.guest.last_end.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
-        let connections = match app.runners_map().get(&seen.runner) {
-            Some(r) => app.connections_of(row, r, &seen.guest).await,
-            None => None,
-        };
-        if app.stopped(row, &sid, Some(&seen.guest), end::HALT, connections.as_ref()).unwrap_or(false) {
+        let sid = now.session_id.clone().unwrap_or_default();
+        let reason = g.last_end.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
+        let connections = app.connections_of(&now, r, &g).await;
+        if app.stopped(&now, &sid, Some(&g), end::HALT, connections.as_ref()).unwrap_or(false) {
             act(app, "ended");
-            app.notice_ended(row, &reason);
-            app.after_stop(row).await;
+            app.notice_ended(&now, &reason);
+            app.after_stop(&now).await;
         }
     }
     for env in &envs {
@@ -445,6 +500,32 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         // nominates: absence is decided under the lock, by the runner's answer for that disk.
         if answered.contains(&env.runner) && !listed.contains_key(&env.vm_id) {
             env_gone(app, env).await;
+        }
+    }
+}
+
+/// A live row the list did not have, read again under the row's lock: `true` only when the
+/// row's runner answers `not_found` for the guest now (as `env_gone` decides a disk). A guest
+/// the runner has (made since the list: a create's, a resume's), a runner that cannot be asked,
+/// and any other answer, say `false`: the row is left to the next pass (SEC-STATE-01).
+async fn runner_says_gone(app: &App, now: &Row) -> bool {
+    let Some(r) = now.runner.as_deref().and_then(|name| app.runners_map().get(name)) else {
+        return false;
+    };
+    let Some(vm_id) = now.vm_id.as_deref() else {
+        return true;
+    };
+    match r.get(vm_id).await {
+        Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => true,
+        Ok(g) => {
+            info!(sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a sandbox the list did not have is on its runner; left alone");
+            false
+        }
+        Err(e) => {
+            let (category, status) = e.shape();
+            warn!(sandbox = %now.name, category, status = status.unwrap_or(0),
+                  "sweep: a sandbox the list did not have could not be read again; left to the next pass");
+            false
         }
     }
 }
@@ -474,7 +555,8 @@ async fn env_gone(app: &Arc<App>, env: &Env) {
         Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => {}
         Ok(_) => return,
         Err(e) => {
-            warn!(client = %env.client, environment = %env.name, error = ?e,
+            let (category, status) = e.shape();
+            warn!(client = %env.client, environment = %env.name, category, status = status.unwrap_or(0),
                   "sweep: an environment's disk was not listed and its runner did not say it is gone; left");
             return;
         }
@@ -713,7 +795,8 @@ async fn look(app: &App, row: &Row, answered: &HashSet<String>) {
                   "sweep: the runner's network counts are not the running session's; the idle stop goes on");
         }
         Err(e) => {
-            warn!(sandbox = %row.name, error = ?e,
+            let (category, status) = e.shape();
+            warn!(sandbox = %row.name, category, status = status.unwrap_or(0),
                   "sweep: the runner did not answer a network read before an idle stop; stopped as before");
         }
     }
@@ -991,7 +1074,8 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                     disks = bytes(h.disks_bytes);
                 }
                 Err(e) => {
-                    warn!(runner = %name, error = ?e,
+                    let (category, status) = e.shape();
+                    warn!(runner = %name, category, status = status.unwrap_or(0),
                           "sweep: the runner did not answer its health after its owed deletes; reclaim left to the next pass");
                     continue;
                 }
@@ -1066,7 +1150,8 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                     disks = bytes(h.disks_bytes);
                 }
                 Err(e) => {
-                    warn!(runner = %name, error = ?e,
+                    let (category, status) = e.shape();
+                    warn!(runner = %name, category, status = status.unwrap_or(0),
                           "sweep: the runner did not answer its health; reclaim left to the next pass");
                     break;
                 }
@@ -1108,7 +1193,7 @@ async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg
             true
         }
         Err(e) => {
-            warn!(sandbox = %row.name, error = ?e,
+            warn!(sandbox = %row.name, code = e.code, status = e.status.as_u16(),
                   "sweep: the disk-pressure delete failed; the next candidate goes on");
             false
         }

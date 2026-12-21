@@ -503,7 +503,14 @@ hosts of its own beside them or in place of them, judged with them there
 `source` is one of three: `{"git": {…}}` for a public repo, no credentials,
 on a host one of the create's profiles allows, cloned into `/work/sandbox` before the
 201 (its `revision`: a branch or a tag by its name, or a commit by its full id,
-*What the broker asks of the runner on create*); `{"from": "<one of the
+*What the broker asks of the runner on create*). A git `url` names its host
+plainly (no port, IP literal, percent-encoding or trailing dot) and is checked for
+secret shapes on its raw and its percent-decoded form, the `revision` on its own,
+a trusted client's as any other's (`broker_secret`, 403). Valid percent-escapes in
+the path and query are taken as they are given (`%20` for a repo or a project
+name with a space); percent-encoding in the host, a malformed `%` escape, and a
+decoded control or non-space whitespace character are `broker_refused` (403).
+`{"from": "<one of the
 caller's own sandbox names>"}`, which starts from
 a copy of that sandbox's kept workspace; or `{"environment": "<one of the
 caller's environments>"}`, which starts from a copy of that environment's
@@ -599,6 +606,23 @@ is not touched. `follow=true` and no `follow` are the follow; any other value
 is `broker_bad_request`. The same goes for `…/commands/daemon/logs`, whose
 daemon is the command that runs.
 
+**A read of a command's output is bounded but a follow of the daemon's.** A
+read that has nothing left to wait for but the guest's next frame is held to
+an idle deadline of `KILL_END_WAIT` (the same wait a SIGKILL's end is given),
+reset only by a non-empty output frame: a logs read of a command that has
+finished, an attached stream's draining once the command's end has been read,
+and a snapshot read (`follow=false`) of one that still runs — a read of
+`…/commands/daemon/logs` included — are all held to it, whatever the guest's
+`attached` answer said of `running` (that word is the guest's), so a guest
+that announces bytes it never sends, goes quiet, sends only empty frames, or
+claims its running command has ended, ends the read with
+`{"error": {"code": "broker_upstream", …}}`
+in that wait's time — never an exit line — and the command itself is not
+touched. A quiet command that still runs on an attached stream is its own
+`timeout_ms`'s to end, as before. A follow of the daemon's log has no such
+bound: the daemon is the client's own long-lived service and may sit quiet
+for hours, so only the client ends that read.
+
 **The daemon's log.** A client with a `daemon_entrypoint` has a daemon
 started at boot (*Create*); its stdout and stderr are kept, and
 `GET …/commands/daemon/logs` serves them as a pretend command's: the same
@@ -655,6 +679,22 @@ it). `?wait=true` answers at the end;
 The command runs on whatever a wait does. The table keeps every command's
 object for the life of its sandbox, so a stopped sandbox's commands are
 read as they ended.
+
+**Files.** A `GET …/files` whose `path`, or a `PUT` of files whose destination,
+is `/work/.sb` — the agent's own directory — or anything beneath it is refused
+by the broker before the guest is asked: `broker_bad_request` (400), "the
+agent refused the request (not_under_work)" — the same refusal the agent
+itself gives (docs/engine.md, *files_get*, *files_put*). Beneath it means the
+path that normalizes there: empty segments and `.` dropped and `..` resolved,
+so `/work/./.sb`, `/work//.sb/cmd` and `/work/x/../.sb` are refused as the
+plain form is. A
+read of a file over `stream_byte_cap` aborts its body mid-transfer (*Byte caps
+on streams*), and so does one whose guest goes wrong: a connection that closes
+without the file's `end` frame, one that sends fewer or more bytes than the
+agent announced, and one that sends no data past the read's idle deadline
+(above) all break the body, so a client never takes a short transfer for the
+whole file. The read's `files_get` audit row is written when the body ends,
+whatever way it ends (*The audit*).
 
 ### The console
 
@@ -792,7 +832,11 @@ and bounds, but read from the runner, never from the audit:
   gave its counters, killed or ended before it answered for them; an end
   that stopped half-way after taking the proxy's last counters, which the
   end that takes it up cannot read again; for one with capabilities, a
-  gateway that never answered the end's clear, which carries its caps) is
+  gateway that never answered the end's clear, which carries its caps, and a
+  session whose capability registration connection was lost or replaced at
+  any point in it — even one the runner reconnected on and registered its
+  slots again before the end, since the gateway drops a connection's counters
+  with the connection, so a count across one may not be whole) is
   `broker_logs_gone` whatever its state, until its `logs_until` once it
   has one: counts that were lost are never answered as none.
   Another client's sandbox looks like none.
@@ -1014,14 +1058,14 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`), the broker's own `over_ceiling` for a sandbox's `limits` over its client's grant, before anything is asked of the runner, at any of the three calls (a stopped sandbox's resume included: *Limits for one sandbox*), or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the client's resume or delete of a sandbox an operator's stop holds, a create whose `source.from` is one, or an environment `PUT` from one; it clears when the operator releases it (*Control socket*) |
 | `broker_protected` | 409 | the client's resume or delete of a sandbox it protected, or an environment `PUT` from one; it clears when the client unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
-| `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox |
+| `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox; a `PUT …/profile` that would make the network `allow-all` while an upload is in flight on that sandbox (`files are being written to this sandbox; its network cannot be allow-all until that ends` — the upload read the profile under the sandbox's turn and writes to the guest outside it, and the change is sent again once the upload ends); a create whose `starting` row another hand transitioned (failed, or deleted) while the runner made its guest (`the sandbox's create did not complete; retry`) |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
 | `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays. The console of a sandbox that ended, which the host dropped before its `logs_until` (*The console*); the network counts of one whose end kept none, or whose counts the host lost (a runner's restart, a proxy or a gateway that never gave them) (*The network counts*) |
-| `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB; an `own`, or a keys renewal's part, over 48 KiB written compactly, as the broker sends it to the runner (*A client's own capabilities*) |
+| `broker_too_large` | 413 | a JSON body over 1 MiB, an upload over 32 MiB, one that unpacks past its cap, a file over the agent's 64 MiB; and a request whose call would make a frame over the protocol's 1 MiB frame limit (a command whose arguments and environment do not fit in one frame to the guest; the broker sends none of it) (*Commands*); an `own`, or a keys renewal's part, over 48 KiB written compactly, as the broker sends it to the runner (*A client's own capabilities*) |
 | `broker_clone_failed` | 422 | a create's `git clone` failed or ran out of `clone_secs` (for a `revision` that is a commit id, one of the four git steps in its place, under the one `clone_secs`: *What the broker asks of the runner on create*): git's `exit_code` (128 + the signal's number if a signal ended it, as every command's) and `stderr_tail` (its last 2 KiB of stderr, the caller's own content returned to the caller, never logged); the sandbox is stopped and deleted, its usage ledgered. When git's exit is 128 and the `revision` is shaped like an abbreviated commit id (4 to 63 hex digits), which git cannot fetch and was taken as a branch or a tag's name, the message says so and that a commit is given by its full id |
 | `broker_own_refused` | 422 | the gateway refused a client's own capabilities when the runner registered the sandbox, at a create, a resume that boots, or a keys renewal: `where` is the part, an upstream, a key or a capability (in the gateway's own forms, a capability's name included), and `word` one of its closed words, which quote nothing of a definition (docs/cap.md lists them; `per_day` for a daily ceiling, which stage 1 refuses in an own definition). At a create or resume nothing boots; a refused renewal leaves the previous keys in force. A refusal off those forms is `broker_upstream` (*A client's own capabilities*) |
-| `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call (mid-frame included: a frame cut in two is the guest going mid-write), or the guest's side failed a call (`io_error`, the agent-mapping table below): `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume that boots reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
+| `broker_upstream` | 502 | the runner failed or did not answer, or the guest closed a connection mid-call (mid-frame included: a frame cut in two is the guest going mid-write), or the guest's side failed a call (`io_error`, `bad_frame`, the agent-mapping table below): `upstream_status` and `upstream_code` are the runner's (null when it did not answer), save one case in the runner-mapping table below: a grant refused at a resume that boots reads `502`, `boot_failed`, as before HS-9. Nothing is mirrored any more: always 502 |
 | `broker_disk_full` | 507 | the workspace had no room for an upload |
 | `broker_internal` | 500 | a broker bug (or a call the runner refused as badly built) |
 | `broker_client_gone` | 499 (nobody receives it) | the client hung up while a call that only reads, or a create or resume waiting for room, was still waiting, so the call was dropped (*Long calls*, *Waiting for room*). It exists for the broker's log and `hostside_refusals_total`. |
@@ -1074,7 +1118,7 @@ How the runner's and the agent's words map:
 | agent | `no_such_command` | `broker_logs_gone` for logs; `lost` for a status |
 | agent | `spawn` | the command's exit (`exit_code` null, `status: finished`), not a refusal |
 | agent | `io_error` | `broker_upstream` (502), "the sandbox's guest failed {the call} (io_error: {the agent's own reason})", the reason cut and blanked as every agent text is: a failure inside the guest's file system (an upload that could not be unpacked or moved into place, a command's directory), which is neither `disk_full` (no room, answered by the agent itself) nor `workspace_unavailable` (a workspace ro or none, answered by the agent itself), so it is what any failure of the guest's side is |
-| agent | `bad_frame` | `broker_internal` |
+| agent | `bad_frame` | two ends, which this table says apart. A frame the broker itself reads from the guest and finds wrong — a length the protocol does not have, or one where another was looked for (a frame other than `exit` on a wait) — is the guest speaking, and misbehaving, not a broker bug: `broker_upstream` (502), "the sandbox's guest sent a frame the protocol does not have ({the call})", as `io_error` and a mid-frame close are. An agent `error` frame whose code is `bad_frame` — the agent saying a frame it was SENT does not read, which only the broker (or its runner) could have sent — stays `broker_internal` (500), as `unknown_frame` is. A frame the broker builds FOR the guest that is itself over the limit is never sent at all: that is the request's size, and `broker_too_large` answers it (above) |
 | agent | `unknown_frame` | `broker_internal`, its message saying the image's agent refused a frame the broker sent (with the type's number, if the agent's message names one; nothing else the agent says is repeated): most often the two are not of one build (rebuild the image, deploy both from one commit). An agent whose `ready` is of another protocol version is refused the same way before a frame is sent |
 
 ### Waiting for room
@@ -2067,7 +2111,7 @@ the gateway refuses a runner's `set` without `own_grants`
 `POST /v1/sandboxes/{name}/stream` requires an HTTP/1.1 upgrade with
 `Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted through 0.2.x and removed in 0.3.0, and the 101 answers with the token the request sent), no request body, and exactly one query target:
 `unix=/run/...` or `/work/...`, or `port=1..65535`. The broker refuses `/run/hostside`,
-`/work/.sb`, port 1080 and port 2500, and the agent refuses invalid or reserved
+`/work/.sb`, port 1080, port 2500 and port 18787 (the guest's capability relay), and the agent refuses invalid or reserved
 targets. It routes through the guest agent to the target; it does not reach
 the runner's or capability service's control sockets. A malformed target or upgrade
 is `broker_bad_request` (400), a reserved target (or a Unix path outside `/run/` and
@@ -3660,7 +3704,10 @@ block is split over several, or to the last argument without one), so
 the audit holds no secret's shape still. This
 covers the operator's own `secret_patterns_extra`: an operator who marks a
 client trusted takes the patterns' refusals off it. A trusted client's
-uploads are taken as any client's are, by its `uploads_secret_check`.
+uploads are taken as any client's are, by its `uploads_secret_check`. The one
+shape the check still refuses for a trusted client is a create's `source.git`:
+its `url`, on the raw and the percent-decoded forms, and its `revision`, are
+`broker_secret` (403) for every client (*Create*).
 A create's `env`, a token in it included, is kept in the broker's database
 (`db_path`, the broker's user's alone, mode 0600) while the sandbox lives,
 because every command it runs gets that `env` under its own; it is cleared
@@ -4341,12 +4388,12 @@ logs, a console, network counts), kills and notices are not kept:
 | `kind` | `details` |
 |---|---|
 | `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), and `allow`, the sandbox's own hosts, when it has any (*A client's own hosts*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `limits` (by grant, when the create gave any: *Limits for one sandbox*), `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
-| `command` | `cmd` (`c-<n>`), `argv` (at most 4096 bytes in all, cut on a char boundary; then `argv_bytes`, its whole size, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
+| `command` | `cmd` (`c-<n>`), `argv` (the array bounded by its serialized JSON size, 4096 bytes, a last word cut on a character boundary; then `argv_bytes`, the words' raw byte count, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
-| `files_get` | `path`, `size` (the file's, as the agent gave it) |
+| `files_get` | `path`, `size` (the bytes the broker actually forwarded, never the size the agent announced), and `aborted: true` when the transfer ended without the agent's `end` frame and its announced byte count — a read that was aborted mid-body, a byte-capped one, a stalled one included (*Files*) |
 | `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always, `from` and `to` beside them for a side of one name (*Profiles that compose*), and `from_allow` and `to_allow`, the sandbox's own hosts before and after, each for a side that has any (*A client's own hosts*); a control revoke's row has the names before as `from_allow` and none after; a control revoke has `by: "control"`; a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
-| `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox; a revoke's fallback stop has `own_revoked` with the names it took from the session, when there were any |
+| `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox; one of a running row whose guest had already stopped on its own has `was: "running"`, `guest_already_stopped: true` and `end_reason`, the guest's own end word (`deadline`, `crash`, `killed`, `runner_restart`, `halt`; *Control socket*); a revoke's fallback stop has `own_revoked` with the names it took from the session, when there were any |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
@@ -4372,13 +4419,26 @@ logs, a console, network counts), kills and notices are not kept:
   agent refused after the exec was sent (eight run, the guest went) has its
   row, with `outcome: "refused: <code>"`; one whose answer never came whole
   has `outcome: "unknown"`.
-- **Bounded.** What a client supplies is cut when kept: a command's argv at
-  4096 bytes in all, any other string (`cwd`, a path, a git URL, `task`, an
+- **Bounded.** What a client supplies is cut when kept: a command's argv bounded
+  by its serialized JSON size at 4096 bytes (a last word cut on a character
+  boundary), any other string (`cwd`, a path, a git URL, `task`, an
   env name) at 1024 bytes, with `<key>_bytes` and `<key>_truncated: true`
   beside a cut string. The `env_names` list keeps at most 64 names and 8 KiB
   of JSON, and may keep fewer to leave room for the row's other fields and a
   command's end; when names are omitted, `env_names_truncated: true` and
-  `env_names_count` give the original count. No row's details exceed 32 KiB.
+  `env_names_count` give the original count. A row over the bound of 32 KiB is
+  brought back under it field by field, its largest bulky optional field first
+  (`scopes`, `limits`, `from_allow`, `to_allow`, `allow`, `own`, `own_granted`,
+  `until`, `from`, `to`, `from_profiles`, `to_profiles`, `secret_env_allowed`,
+  `names`, `caps`, `env_names` — none of them a security decision's own
+  record), each removed one leaving `<field>_truncated: true` and
+  `<field>_bytes` (its whole size) and nothing else of the row touched, so the
+  fields a refusal is read from stay whole; `env_names` is the one exception:
+  when its `env_names_count` is already beside it, the count stays and no
+  `env_names_bytes` is added. If a row were still over 32 KiB with every
+  trimmable field gone — a fallback every remaining field's own bound keeps
+  unreached today — the whole row gives way to `details_truncated: true` with
+  `details_bytes`, its size as it stood. No row's details exceed 32 KiB.
   The 1 MiB body of a request is no longer the size of a row.
 - **A trusted client's secret shapes and widenings** (*Trusted clients*).
   A command or create that held a secret shape, taken because its client is
@@ -4494,7 +4554,7 @@ exactly what it was.
 |---|---|
 | `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, `profiles` and `profile` (by the key rule of *Profiles that compose*), `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, `allow` when it has hosts of its own (*A client's own hosts*), `own` when the sandbox holds own capabilities, running or stopped, the names sorted as the sandbox object says them (*A client's own capabilities*), and `net_since` (null on `deny-all` alone or stopped); a held `gone` one is not in `hostsided ps` |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`, and the grants call is `PUT /v1/vms/{id}/grants` with `{"grants": {}, "own_grants": [], "revoke": true}` when capabilities are enabled, grants are present, or own names are present, which has the runner take the session's own capabilities back with its grants; a sandbox made without capabilities has no registration and is sent no grants call (its proxy list is still swapped to `deny-all`) (a runner from before the field refuses `revoke` as unknown, `bad_request`, which is a failure of the call as any other); the network swap kills open tunnels and the grant swap cuts capability streams. The revoked mark, the empty grants and the deny-all profile are written in one statement before the runner calls (HS-206). The row's own names are cleared when the whole revoke is confirmed (the network swap and the grants call both) or when the guest stops. If either call is not confirmed the guest is stopped instead; if that stop fails too, the names stay on the row and stay visible while it runs (even where the grants call itself was answered). Any later end of a revoked sandbox's session, an ordinary stop, its deadline or the sweep's, a failure, its guest found gone or a delete, clears its names, and takes any of them out of its stored grants. While it runs, a revoked sandbox is granted none of its client's capabilities it was not granted already (`PUT …/grants`, and a resume of it that names grants, are `broker_widen`; a resume that names none changes nothing), and takes no fresh keys (`PUT …/own/keys` is `broker_refused`). A stopped one: its stored profiles are forced to `deny-all` (a list of one) and its stored grants to `[]`, so the next resume starts shut; nothing is sent to the runner. If either runner update fails, including any grants refusal, the guest is stopped instead (fail closed). The `revoked` mark is sticky. |
-| `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is then the broker's to delete (*Resume*). With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). The answer carries `held`. |
+| `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is then the broker's to delete (*Resume*). With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). A stop of a running row whose guest already stopped on its own before the sweep recorded it answers 200 with `{"sandbox", "client", "status": "stopped", "changed": true, "held": <bool>}`: the hold is kept, the session's usage is ledgered at once as the sweep would have ledgered it, and the client is sent the guest's own `stopped` notice with the end's reason (`timeout`, `crash`, `host_restart`, `sweep`), with the end recorded as the guest's (`"end": "halt"`, or the word its end gives, rather than `"control"`) and the audit row's `was: "running"`, `guest_already_stopped: true` and `end_reason`; before this, the stop answered `broker_upstream` (502) and held and ledgered nothing. The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
 | `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"client", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
 | `GET /control/v1/environments` | every client's environments (*Environments*), by client and then name: `{"environments": [{"client", "name", "build", "built_ms", "runner", "disk_mib", "disk_used_bytes"}…]}` (a new list, so its size has the new name alone). Its defaults, its record and its `recipe` are its client's, and are not in it |
@@ -4524,7 +4584,8 @@ The `stopped` notice of a held stop has
 sandbox's row, so it survives a restart. Set `stop_holds = false` in
 `[control]` and a stop holds nothing: the client may resume at once, as before
 holds existed. A stop that finds its sandbox stopped already does nothing
-then, as before.
+then, as before; a stop of a running row whose guest has already stopped on
+its own does the row's end, as above, held or not by `stop_holds` alone.
 
 The hold is recorded before the runner is asked to stop, and by the stop's own
 write: a stop the runner cannot make because it no longer has the guest still

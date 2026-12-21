@@ -602,6 +602,9 @@ SUMS_BEFORE="${TMP_DIR}/sums.before"
 SUMS_AFTER="${TMP_DIR}/sums.after"
 sha256sum "${PRESERVED[@]}" > "$SUMS_BEFORE"
 
+# An existing runner state directory is made private again, including its owner.
+chmod 0770 "${STAGE}/var/lib/hostside-runner"
+chown 12345:12345 "${STAGE}/var/lib/hostside-runner"
 write_fake_artifacts "v2"
 UPGRADE_OUT="${TMP_DIR}/upgrade.out"
 "${FAKE_REPO}/scripts/install.sh" --root "$STAGE" --cache "$FAKE_CACHE" > "$UPGRADE_OUT"
@@ -609,6 +612,8 @@ UPGRADE_OUT="${TMP_DIR}/upgrade.out"
 sha256sum "${PRESERVED[@]}" > "$SUMS_AFTER"
 diff -u "$SUMS_BEFORE" "$SUMS_AFTER" || fail "second run modified preserved files"
 assert_runtime_dirs_preserved
+assert_entry d "${STAGE}/var/lib/hostside-runner" "0:0" "700"
+grep -Fq "Set runner state directory ${STAGE}/var/lib/hostside-runner to root:root 0700." "$UPGRADE_OUT" || fail "upgrade did not report the runner state directory change"
 
 # Project-owned units, tmpfiles and sysusers snippets must be replaced on re-run.
 cmp -s "${FAKE_REPO}/deploy/hostside-runner.service" "${STAGE}/etc/systemd/system/hostside-runner.service" \

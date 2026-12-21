@@ -593,6 +593,9 @@ struct SlotReg {
     slot: u16,
     uid: u32,
     generation: u64,
+    /// The gateway may have discarded some counts during this slot's session.
+    #[serde(skip)]
+    counts_lost: bool,
     principal: Principal,
     /// The menu's grants alone.
     grants: serde_json::Value,
@@ -822,6 +825,13 @@ fn refused(what: &str, reply: &serde_json::Value) -> SetError {
     SetError::Other(format!("the gateway refused the {what}: {phrase}"))
 }
 
+/// Marks every currently active slot as having potentially lost counters on the gateway.
+fn lose_counts(active: &mut BTreeMap<u16, SlotReg>) {
+    for entry in active.values_mut() {
+        entry.counts_lost = true;
+    }
+}
+
 /// Connects, and on that connection registers every active slot again: a `claim` naming each
 /// by its slot and the generation it was last set with, and the runner process by its
 /// `instance`, then one `set` for each, in slot order, each a round trip, each the line the
@@ -845,8 +855,10 @@ async fn connect_and_claim(
     path: &PathBuf,
     service_uid: Option<u32>,
     instance: u64,
-    active: &BTreeMap<u16, SlotReg>,
+    active: &mut BTreeMap<u16, SlotReg>,
 ) -> Result<RegConn, SetError> {
+    // A claim cannot establish whether a prior connection's counters survived.
+    lose_counts(active);
     let mut conn = RegConn::connect(path, service_uid)
         .await
         .map_err(|e| SetError::Other(format!("register.sock connect {}: {e}", path.display())))?;
@@ -1112,7 +1124,7 @@ async fn run_registry(
     let instance = new_instance();
     let mut active: BTreeMap<u16, SlotReg> = BTreeMap::new();
     let mut generation: u64 = 0;
-    let mut conn: Option<RegConn> = connect_and_claim(&register_sock, service_uid, instance, &active).await.ok();
+    let mut conn: Option<RegConn> = connect_and_claim(&register_sock, service_uid, instance, &mut active).await.ok();
 
     loop {
         if let Some(c) = conn.as_mut() {
@@ -1121,7 +1133,7 @@ async fn run_registry(
                     let Some(cmd) = cmd else { return; };
                     handle_reg_cmd(&register_sock, service_uid, instance, &mut conn, &mut active, &mut generation, cmd).await;
                     if conn.is_none() && !active.is_empty() {
-                        if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                        if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &mut active).await {
                             tracing::info!(slots = active.len(), "capability register.sock reconnected and registered its slots again immediately");
                             conn = Some(fresh);
                         }
@@ -1133,8 +1145,9 @@ async fn run_registry(
                         Ok(_) => tracing::warn!("capability register.sock unexpected data; reconnecting"),
                         Err(e) => tracing::warn!(error = %e, "capability register.sock read failed; reconnecting"),
                     }
+                    lose_counts(&mut active);
                     conn = None;
-                    if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                    if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &mut active).await {
                         tracing::info!(slots = active.len(), "capability register.sock reconnected and registered its slots again");
                         conn = Some(fresh);
                     }
@@ -1146,14 +1159,14 @@ async fn run_registry(
                     let Some(cmd) = cmd else { return; };
                     handle_reg_cmd(&register_sock, service_uid, instance, &mut conn, &mut active, &mut generation, cmd).await;
                     if conn.is_none() && !active.is_empty() {
-                        if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                        if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &mut active).await {
                             tracing::info!(slots = active.len(), "capability register.sock reconnected and registered its slots again immediately");
                             conn = Some(fresh);
                         }
                     }
                 }
                 _ = tokio::time::sleep(REG_RECONNECT_INTERVAL) => {
-                    if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &active).await {
+                    if let Ok(fresh) = connect_and_claim(&register_sock, service_uid, instance, &mut active).await {
                         tracing::info!(slots = active.len(), "capability register.sock connected and registered its slots again");
                         conn = Some(fresh);
                     }
@@ -1240,6 +1253,7 @@ async fn handle_set(
     own: OwnArg,
 ) -> Result<u64, SetError> {
     let keys_only = matches!(&own, OwnArg::Keys(_));
+    let revoke = matches!(&own, OwnArg::Revoke);
     if keys_only {
         match active.get(&slot) {
             Some(entry) if entry.own.is_none() => return Err(SetError::Other("the guest has no own capabilities".into())),
@@ -1304,7 +1318,7 @@ async fn handle_set(
     }
     *generation += 1;
     let gen = *generation;
-    let entry = SlotReg { slot, uid, generation: gen, principal, grants, own_grants, own: held };
+    let mut entry = SlotReg { slot, uid, generation: gen, counts_lost: active.get(&slot).map_or(revoke, |s| s.counts_lost), principal, grants, own_grants, own: held };
     let mut msg = entry.line();
     // A renewal says so, and the gateway judges it so (proposal 0016, `R-112`). Only this line:
     // a later one (a change's, a reconnect's) states the slot's part as any set does.
@@ -1330,6 +1344,9 @@ async fn handle_set(
         Err(first_err) => {
             // F-5(a): a grants change may already have been applied; never restore
             // old, wider grants. Renewals retain the old part for reconnection.
+            let existed = active.contains_key(&slot);
+            lose_counts(active);
+            if existed { entry.counts_lost = true; }
             if !keys_only { active.remove(&slot); }
             *conn = None;
             if first_err.kind() == io::ErrorKind::TimedOut {
@@ -1389,7 +1406,8 @@ async fn handle_clear(
     slot: u16,
 ) -> (BTreeMap<String, CapCounts>, bool) {
     // Remove from local active table immediately so the claim of a reconnect never registers this slot again.
-    active.remove(&slot);
+    let previous = active.remove(&slot);
+    let had_conn = conn.is_some();
     if conn.is_none() {
         match connect_and_claim(register_sock, service_uid, instance, active).await {
             Ok(c) => *conn = Some(c),
@@ -1404,6 +1422,7 @@ async fn handle_clear(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(slot, error = %e, "cap register.sock clear failed");
+            lose_counts(active);
             *conn = None;
             return (BTreeMap::new(), false);
         }
@@ -1412,10 +1431,11 @@ async fn handle_clear(
         // F-13: drop the connection on a refused clear so the reconnect's claim clears stale grants
         // instead of leaving them registered on the capability service.
         tracing::warn!(slot, "cap register.sock clear refused; dropping connection");
+        lose_counts(active);
         *conn = None;
         return (BTreeMap::new(), false);
     }
-    (caps_of(&resp), true)
+    (caps_of(&resp), had_conn && previous.is_some_and(|entry| !entry.counts_lost))
 }
 
 /// The `caps` of a `clear` or `counts` answer: at most [`CAP_NAMES_MAX`] of them.
@@ -1438,7 +1458,7 @@ async fn handle_counts(
     service_uid: Option<u32>,
     instance: u64,
     conn: &mut Option<RegConn>,
-    active: &BTreeMap<u16, SlotReg>,
+    active: &mut BTreeMap<u16, SlotReg>,
     slot: u16,
 ) -> Option<BTreeMap<String, CapCounts>> {
     if !active.contains_key(&slot) {
@@ -1457,6 +1477,7 @@ async fn handle_counts(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(slot, error = %e, "cap register.sock counts failed");
+            lose_counts(active);
             *conn = None;
             return None;
         }
@@ -2433,7 +2454,7 @@ mod tests {
         let (stop_tx, task) = standin(&sock, &st);
         let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
         let grants = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(48 * 1024))] } } });
-        let one = SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), own_grants: vec![], grants: grants.clone(), own: None }.line();
+        let one = SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: grants.clone(), own: None }.line();
         let one = serde_json::to_vec(&one).unwrap().len();
         assert!((47 * 1024..=49 * 1024).contains(&one), "one slot is about 48 KiB: {one}");
         assert!(one * 6 > LINE_MAX, "six of them cannot go in one line: the old `sync` could not have carried them");
@@ -2817,9 +2838,9 @@ mod tests {
         let (_stop_tx, task) = standin(&sock, &st);
         let huge = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(LINE_MAX))] } } });
         let mut active = BTreeMap::new();
-        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), own_grants: vec![], grants: huge, own: None });
-        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 4, principal: principal("sw-1"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: None });
-        let (res, log) = logged(async { connect_and_claim(&sock, Some(crate::linux::euid()), 7, &active).await }).await;
+        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: huge, own: None });
+        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 4, counts_lost: false, principal: principal("sw-1"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: None });
+        let (res, log) = logged(async { connect_and_claim(&sock, Some(crate::linux::euid()), 7, &mut active).await }).await;
         assert!(res.is_ok(), "the sequence finished");
         let s = st.lock().unwrap();
         assert_eq!(s.conns, vec![vec!["claim", "clear", "set"]], "the oversized set is not sent; its slot is cleared, and the next goes on");
@@ -3064,7 +3085,7 @@ mod tests {
         let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
         // A `clear` answered: the registry's connection is made and claimed before the line
         // to drop is counted, whatever the stand-in has seen first.
-        assert!(reg.clear_status(2).await.1);
+        assert!(!reg.clear_status(2).await.1, "slot 2 was never registered");
         if let Some(first) = setup {
             reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), first).await.unwrap();
         }
@@ -3133,7 +3154,7 @@ mod tests {
             assert!(text.contains("OwnPart(..)") || !text.contains("OwnPart"), "{text}");
             assert!(!text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example") && !text.contains("search"), "{text}");
         }
-        let reg = SlotReg { slot: 3, uid: 920003, generation: 2, principal: principal("sw-3"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: Some(part.clone()) };
+        let reg = SlotReg { slot: 3, uid: 920003, generation: 2, counts_lost: false, principal: principal("sw-3"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: Some(part.clone()) };
         let text = format!("{reg:?}");
         assert!(text.contains("OwnPart(..)") && !text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example"), "{text}");
         // The line carries the part as it came, or null when there is none.
@@ -3255,7 +3276,7 @@ mod tests {
                 assert_eq!(line["own_grants"], serde_json::json!(["own.search.query"]));
             }
             drop(conn);
-            let restored = connect_and_claim(&sock, None, 42, &active).await.unwrap();
+            let restored = connect_and_claim(&sock, None, 42, &mut active).await.unwrap();
             assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), active[&0].own.as_ref().unwrap().0);
             drop(restored);
             stop.send(true).unwrap();
@@ -3310,7 +3331,7 @@ mod tests {
             st.lock().unwrap().drop_after = None;
             let (stop2, task2) = standin(&sock, &st);
             // The reconnect's line, and then a change's, carry the keys the slot holds.
-            conn = Some(connect_and_claim(&sock, None, 42, &active).await.unwrap());
+            conn = Some(connect_and_claim(&sock, None, 42, &mut active).await.unwrap());
             assert_eq!(own_of(&st.lock().unwrap(), 0).unwrap(), want, "{mode}: the reconnect");
             let line = st.lock().unwrap().slots[&0].line.clone();
             assert_eq!(line["own_grants"], serde_json::json!(["own.search.query"]), "{mode}: the reconnect states the names granted");
@@ -3321,6 +3342,112 @@ mod tests {
             stop2.send(true).unwrap();
             task2.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn clear_after_lost_connection_reclaims_slot_but_reports_lost_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Replace(None, vec![])).await.unwrap();
+        assert!(st.lock().unwrap().slots.contains_key(&0));
+        drop(conn.take());
+        let (_, acked) = handle_clear(&sock, None, 42, &mut conn, &mut active, 0).await;
+        assert!(!acked);
+        assert!(!active.contains_key(&0));
+        assert!(!st.lock().unwrap().slots.contains_key(&0));
+        assert_eq!(st.lock().unwrap().conns.last().unwrap(), &["claim", "clear"]);
+        drop(conn);
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnected_active_slots_keep_counts_lost_through_later_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        for slot in 0..2 {
+            handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, slot, 920000 + u32::from(slot), principal("sw-0"), serde_json::json!({}), OwnArg::Replace(None, vec![])).await.unwrap();
+        }
+        drop(conn.take());
+        conn = Some(connect_and_claim(&sock, None, 42, &mut active).await.unwrap());
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Change(vec![])).await.unwrap();
+        for slot in 0..2 {
+            assert!(!handle_clear(&sock, None, 42, &mut conn, &mut active, slot).await.1);
+        }
+        handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 2, 920002, principal("sw-0"), serde_json::json!({}), OwnArg::Replace(None, vec![])).await.unwrap();
+        assert!(handle_clear(&sock, None, 42, &mut conn, &mut active, 2).await.1, "new slot has complete counts");
+        drop(conn);
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_set_retry_marks_other_slots_and_missing_slot_as_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop, task) = standin(&sock, &st);
+        let mut active = BTreeMap::new();
+        let mut conn = None;
+        let mut generation = 0;
+        for slot in 0..2 {
+            handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, slot, 920000 + u32::from(slot), principal("sw-0"), serde_json::json!({}), OwnArg::Replace(None, vec![])).await.unwrap();
+        }
+        {
+            let mut state = st.lock().unwrap();
+            state.drop_after = Some((0, state.conns[0].len() + 1));
+            state.refuse_set = Some((0, "grant: refused"));
+        }
+        assert!(handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Change(vec![])).await.is_err());
+        assert!(conn.is_some(), "the retry reconnected");
+        assert!(!active.contains_key(&0));
+        assert!(!handle_clear(&sock, None, 42, &mut conn, &mut active, 0).await.1);
+        assert!(!handle_clear(&sock, None, 42, &mut conn, &mut active, 1).await.1);
+        drop(conn);
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_reconnect_after_eof_reports_counts_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("register.sock");
+        let st = Arc::new(Mutex::new(StandIn::default()));
+        let (stop1, task1) = standin(&sock, &st);
+        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(None, vec![])).await.unwrap();
+        // Gateway restarts: drops the connection (EOF) and comes back with an empty table.
+        stop1.send(true).unwrap();
+        task1.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+        st.lock().unwrap().slots.clear();
+        let (stop2, task2) = standin(&sock, &st);
+        // Wait for run_registry's reconnect loop to reconnect and re-register slot 0.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !st.lock().unwrap().slots.contains_key(&0) {
+            assert!(tokio::time::Instant::now() < deadline, "registry did not reconnect and re-register slot 0");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Connection is live again, yet slot 0's prior counts were lost across the reconnect.
+        let (_, acked) = reg.clear_status(0).await;
+        assert!(!acked, "counts_lost must be true after background reconnect");
+        // A new slot registered on the restored connection reports intact counts.
+        reg.set(1, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(None, vec![])).await.unwrap();
+        let (_, acked1) = reg.clear_status(1).await;
+        assert!(acked1, "slot registered after reconnect has intact counts");
+        drop(reg);
+        stop2.send(true).unwrap();
+        task2.await.unwrap();
     }
 
     /// A change of grants that finds the gateway restarted (its connection gone, its slots with
@@ -3370,7 +3497,7 @@ mod tests {
         st.lock().unwrap().slots.clear();
         st.lock().unwrap().refuse_set = Some((0, "own: part: not_a_part"));
         let (stop, task) = standin(&sock, &st);
-        conn = Some(connect_and_claim(&sock, None, 42, &active).await.unwrap());
+        conn = Some(connect_and_claim(&sock, None, 42, &mut active).await.unwrap());
         assert!(st.lock().unwrap().slots.is_empty());
         assert_eq!(active[&0].own.as_ref().unwrap().0, part.0);
         let result = handle_set(&sock, None, 42, &mut conn, &mut active, &mut generation, 0, 920000, principal("sw-0"), grants, OwnArg::Change(vec![])).await;
@@ -3415,7 +3542,7 @@ mod tests {
         st.lock().unwrap().slots.clear();
         st.lock().unwrap().refuse_set = Some((0, "own: capability foo: over_concurrent"));
         let (stop, task) = standin(&sock, &st);
-        conn = Some(connect_and_claim(&sock, None, 42, &active).await.unwrap());
+        conn = Some(connect_and_claim(&sock, None, 42, &mut active).await.unwrap());
         assert!(st.lock().unwrap().slots.is_empty(), "the re-registration was refused");
         assert_eq!(active[&0].own.as_ref().unwrap().0["capabilities"]["foo"]["ceiling"]["concurrent"], 8, "the runner keeps the part");
         // A change of grants for the slot: the line carries the part and `own_grants`, and the
@@ -3773,7 +3900,7 @@ mod tests {
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
         let huge = OwnPart::of_body(Some(serde_json::json!({ "upstreams": { "search": { "kind": "http", "base": format!("https://{}.", "h".repeat(LINE_MAX)) } } }))).unwrap().unwrap();
-        let line = SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), own_grants: vec![], grants: serde_json::json!({}), own: Some(huge.clone()) }.line();
+        let line = SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: serde_json::json!({}), own: Some(huge.clone()) }.line();
         assert!(serde_json::to_vec(&line).unwrap().len() > LINE_MAX);
         let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
 
@@ -3802,9 +3929,9 @@ mod tests {
         let st2 = Arc::new(Mutex::new(StandIn::default()));
         let (_stop_tx, task) = standin(&sock2, &st2);
         let mut active = BTreeMap::new();
-        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, principal: principal("sw-0"), own_grants: vec![], grants: serde_json::json!({}), own: Some(huge) });
-        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 1, principal: principal("sw-1"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: None });
-        let (res, log) = logged(async { connect_and_claim(&sock2, Some(crate::linux::euid()), 7, &active).await }).await;
+        active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: serde_json::json!({}), own: Some(huge) });
+        active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 1, counts_lost: false, principal: principal("sw-1"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: None });
+        let (res, log) = logged(async { connect_and_claim(&sock2, Some(crate::linux::euid()), 7, &mut active).await }).await;
         let e = res.as_ref().err().map(ToString::to_string);
         assert!(res.is_ok(), "{e:?}");
         let s = st2.lock().unwrap();

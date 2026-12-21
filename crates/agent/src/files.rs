@@ -110,11 +110,11 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
 
     // Pass 1: the whole archive, judged. A gzip stream is capped as it is
     // expanded, by the same PUT_MAX, so a bomb is refused, not expanded.
-    let (mut archive, hit) = match open_archive(&mut tar_file, &req.format) {
+    let (archive, hit) = match open_archive(&mut tar_file, &req.format) {
         Ok(a) => a,
         Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
     };
-    let stats = match tarput::validate(&mut archive) {
+    let stats = match tarput::validate(archive, parts.is_empty()) {
         Ok(s) => s,
         Err(Refusal::Escape) => return cleanup(conn, code::ESCAPE, "an entry would leave the destination".into()),
         Err(Refusal::Unsupported) => {
@@ -130,11 +130,11 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
     if let Err(e) = std::fs::create_dir(&tree_path) {
         return cleanup(conn, code::IO_ERROR, format!("staging directory: {}", e.kind()));
     }
-    let (mut archive, hit) = match open_archive(&mut tar_file, &req.format) {
+    let (archive, hit) = match open_archive(&mut tar_file, &req.format) {
         Ok(a) => a,
         Err(e) => return cleanup(conn, code::IO_ERROR, format!("the staged tar: {}", e.kind())),
     };
-    if let Err(e) = tarput::extract(&mut archive, &tree_path, USER) {
+    if let Err(e) = tarput::extract(archive, &tree_path, USER, parts.is_empty()) {
         if hit.load(std::sync::atomic::Ordering::SeqCst) {
             return cleanup(conn, code::TOO_LARGE, format!("unpacking: {}", e.kind()));
         }
@@ -273,6 +273,21 @@ pub(crate) fn open_beneath(dir: RawFd, name: &std::ffi::CStr, flags: libc::c_int
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
+/// Open only a regular file, inspecting its inode before any potentially blocking open.
+pub(crate) fn open_regular(dir: RawFd, name: &std::ffi::CStr) -> io::Result<File> {
+    open_regular_mode(dir, name, false)
+}
+
+/// As `open_regular`, but also allow truncation and other writes to the same inode.
+pub(crate) fn open_regular_mode(dir: RawFd, name: &std::ffi::CStr, write: bool) -> io::Result<File> {
+    let fd = open_beneath(dir, name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0)?;
+    let meta = File::from(fd.try_clone()?).metadata()?;
+    if meta.file_type().is_symlink() { return Err(io::Error::from_raw_os_error(libc::ELOOP)); }
+    if !meta.is_file() { return Err(io::Error::from_raw_os_error(libc::EINVAL)); }
+    std::fs::OpenOptions::new().read(true).write(write).custom_flags(libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
 /// Whether an `open_beneath` fault means "a symlink, or not a directory,
 /// is in the way".
 pub(crate) fn is_in_the_way(e: &io::Error) -> bool {
@@ -399,30 +414,36 @@ pub fn get(conn: &Arc<Conn>, _reader: &mut Stream, req: FilesGet, state: &Arc<St
     if state.work() == Work::None {
         return conn.refuse(code::WORK_UNAVAILABLE, "no workspace is mounted");
     }
+    get_from(conn, req, Path::new(WORK));
+}
+
+fn get_from(conn: &Arc<Conn>, req: FilesGet, work_root: &Path) {
     let Some(relative) = req.path.strip_prefix("/work/") else {
         return conn.refuse(code::NOT_UNDER_WORK, "the path is not a file under /work");
     };
     if req.path.len() > 4096 || relative.is_empty() {
         return conn.refuse(code::NOT_UNDER_WORK, "the path is not a file under /work");
     }
-    if Path::new(relative).components().any(|c| !matches!(c, Component::Normal(_))) {
+    if Path::new(relative).components().any(|c| !matches!(c, Component::Normal(_)))
+        || Path::new(relative).components().next() == Some(Component::Normal(std::ffi::OsStr::new(".sb"))) {
         return conn.refuse(code::NOT_UNDER_WORK, "the path does not stay under /work");
     }
     let Ok(cpath) = std::ffi::CString::new(relative) else {
         return conn.refuse(code::BAD_REQUEST, "the path holds a NUL");
     };
-    let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(WORK) {
+    let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(work_root) {
         Ok(d) => d,
         Err(e) => return conn.refuse(code::IO_ERROR, format!("/work: {}", e.kind())),
     };
-    let opened = open_beneath(dir.as_raw_fd(), &cpath, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0);
+    let opened = open_regular(dir.as_raw_fd(), &cpath);
     drop(dir);
     let mut file = match opened {
-        Ok(fd) => File::from(fd),
+        Ok(file) => file,
         Err(e) => {
             let c = match e.raw_os_error() {
                 Some(libc::ENOENT) | Some(libc::ENOTDIR) => code::NO_SUCH_FILE,
                 Some(libc::ELOOP) => code::SYMLINK,
+                Some(libc::EINVAL) => code::NOT_A_FILE,
                 Some(libc::EXDEV) | Some(libc::EAGAIN) => code::NOT_UNDER_WORK,
                 _ => code::IO_ERROR,
             };
@@ -476,6 +497,48 @@ pub fn get(conn: &Arc<Conn>, _reader: &mut Stream, req: FilesGet, state: &Arc<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_refuses_agent_directory() {
+        let state = Arc::new(State::new(crate::cmdline::Config::default(), Work::Rw, std::time::Instant::now(), 0));
+        for path in ["/work/.sb/foo", "/work/./.sb/foo", "/work//.sb/foo"] {
+            let (agent, mut host) = Stream::pair().unwrap();
+            let (conn, mut reader) = Conn::new(agent).unwrap();
+            get(&conn, &mut reader, FilesGet { path: path.into() }, &state);
+            let Ok(Ok(frame::Found::Frame(kind, body))) = frame::read(&mut host) else { panic!("expected refusal") };
+            assert_eq!(kind, ty::ERROR);
+            let err: hostside_proto::proto::Error = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.code, code::NOT_UNDER_WORK);
+        }
+    }
+
+    #[test]
+    fn fifo_is_refused_without_opening_it_for_reading() {
+        let dir = std::env::temp_dir().join(format!("hostside-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("fifo"), rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        let (agent, mut host) = Stream::pair().unwrap();
+        let (conn, _) = Conn::new(agent).unwrap();
+        let root = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            get_from(&conn, FilesGet { path: "/work/fifo".into() }, &root);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let Ok(Ok(frame::Found::Frame(kind, body))) = frame::read(&mut host) else { panic!("expected refusal") };
+        assert_eq!(kind, ty::ERROR);
+        let err: hostside_proto::proto::Error = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, code::NOT_A_FILE);
+        let parent = File::open(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = open_regular(parent.as_raw_fd(), c"fifo").unwrap_err().raw_os_error();
+            tx.send(result).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(libc::EINVAL));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn upload_refuses_agent_directory() {
@@ -577,8 +640,8 @@ mod tests {
             b.append_data(&mut h, "x".repeat(300), &b"hi"[..]).unwrap();
             b.finish().unwrap();
         }
-        let mut archive = tar::Archive::new(&tar_bytes[..]);
-        let err = tarput::extract(&mut archive, &dir, (unsafe { libc::getuid() }, unsafe { libc::getgid() })).unwrap_err();
+        let archive = tar::Archive::new(&tar_bytes[..]);
+        let err = tarput::extract(archive, &dir, (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw()), false).unwrap_err();
         assert_eq!(caused_by_the_upload(&err).map(|c| c.0), Some(code::BAD_REQUEST), "{err:?}");
         // A directory member with a name no filesystem holds: told the same way.
         let mut tar_dir = Vec::new();
@@ -594,8 +657,8 @@ mod tests {
         }
         let dir3 = dir.join("third");
         std::fs::create_dir_all(&dir3).unwrap();
-        let mut archive = tar::Archive::new(&tar_dir[..]);
-        let err = tarput::extract(&mut archive, &dir3, (unsafe { libc::getuid() }, unsafe { libc::getgid() })).unwrap_err();
+        let archive = tar::Archive::new(&tar_dir[..]);
+        let err = tarput::extract(archive, &dir3, (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw()), false).unwrap_err();
         assert_eq!(caused_by_the_upload(&err).map(|c| c.0), Some(code::BAD_REQUEST), "{err:?}");
         // A destination component too long is the request's own fault, before a byte is read.
         let long = format!("/work/{}", "a".repeat(300));
@@ -616,8 +679,8 @@ mod tests {
         }
         let dir2 = dir.join("second");
         std::fs::create_dir_all(&dir2).unwrap();
-        let mut archive = tar::Archive::new(&tar_bytes[..]);
-        let err = tarput::extract(&mut archive, &dir2, (unsafe { libc::getuid() }, unsafe { libc::getgid() })).unwrap_err();
+        let archive = tar::Archive::new(&tar_bytes[..]);
+        let err = tarput::extract(archive, &dir2, (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw()), false).unwrap_err();
         let got = caused_by_the_upload(&err).map(|c| c.0);
         assert!(got == Some(code::NOT_UNDER_WORK) || got.is_none(), "{err:?}");
         // Faults are faults: no errno, or one that is the workspace's.

@@ -3,6 +3,7 @@
 //! starting, ending, deadlines, turns, the reconciliation at a start). The
 //! API (api.rs) calls this; the launcher does what needs a jailer.
 
+use std::os::unix::fs::DirBuilderExt;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1005,7 +1006,7 @@ impl Runtime {
                 return Err(e);
             }
         };
-        if let Err(e) = std::fs::create_dir(&dir) {
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             // Not made here (it was there already): left as it is.
             undo(self, Some(slot), false);
             return Err(ApiError::internal(format!("the guest's directory: {e}")));
@@ -1213,6 +1214,9 @@ impl Runtime {
                 });
                 guest.persist();
                 if !e.survives {
+                    if let Err(error) = Jail::park_disk(&guest.disk) {
+                        tracing::warn!(id, %error, "the disk was not taken back after the failed start");
+                    }
                     self.free_slot(slot.n, id);
                 }
                 Err(ApiError::boot_failed(e.to_string()))
@@ -1499,6 +1503,11 @@ impl Runtime {
         if !self.launcher.clear(id).await {
             tracing::error!(id, "what an unfinished start left could not be cleared: the slot stays taken, the jail stays");
             return Err(ApiError::conflict("a process of this guest's unfinished start is still there: the guest stays until the runner restarts"));
+        }
+        if let Err(error) = Jail::park_disk(&guest.disk) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(id, %error, "the disk was not taken back after the unfinished start");
+            }
         }
         if let Some(n) = guest.meta().slot.filter(|n| self.holds_slot(*n, id)) {
             if let Some(reg) = &self.cap_registry {
@@ -1895,8 +1904,8 @@ impl Runtime {
     /// cgroups (by id, their pids) that would not empty.
     fn reconcile_with(&self, stale: impl FnOnce() -> Option<(usize, Vec<(String, Vec<u32>)>)>) {
         let vms = self.cfg.state_dir.join("vms");
-        let _ = std::fs::create_dir_all(&vms);
-        let _ = std::fs::create_dir_all(self.cfg.state_dir.join("jail").join("firecracker"));
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&vms);
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.cfg.state_dir.join("jail").join("firecracker"));
         // The records first, read and left as they are, for the slot each one says it held.
         let mut records: Vec<(String, PathBuf, Option<Meta>)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&vms) {
@@ -2140,6 +2149,37 @@ mod tests {
     use super::*;
     use crate::error::{Refused, RefusedGrant, RefusedOwn};
 
+    #[tokio::test]
+    async fn failed_start_parks_disk_before_releasing_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let fake = Arc::new(crate::launcher::FakeLauncher::new());
+        let rt = Runtime::new(cfg, fake.clone(), None);
+        rt.reconcile();
+        let deadline_ms = now_ms() + 600_000;
+        rt.create(CreateReq {
+            id: "disk".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64),
+            policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
+            cap_enabled: false, principal: None, grants: serde_json::Value::Null,
+            own_grants: vec![], audit_connections: false, own: None,
+        }).await.unwrap();
+        rt.stop("disk").await.unwrap();
+        let guest = rt.get("disk").unwrap();
+        crate::linux::chmod(&guest.disk, 0o666).unwrap();
+        if crate::linux::is_root() { crate::linux::chown(&guest.disk, 12345, 12345).unwrap(); }
+        fake.set(|b| b.fail_boot = true);
+        assert!(rt.start("disk", StartReq {
+            vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
+            daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
+            grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
+        }).await.is_err());
+        let disk = crate::linux::stat(&guest.disk).unwrap();
+        assert_eq!(disk.mode, 0o600);
+        if crate::linux::is_root() { assert_eq!(disk.uid, 0); }
+        assert_eq!(guest.state(), State::Stopped);
+        assert_eq!(rt.slots_free(), 2);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unfinished_start_records_the_disks_actual_length() {
         let dir = tempfile::tempdir().unwrap();
@@ -2156,6 +2196,9 @@ mod tests {
         }).await.unwrap();
         rt.stop("src").await.unwrap();
         let guest = rt.get("src").unwrap();
+        for path in [dir.path().join("vms"), guest.dir.clone(), dir.path().join("jail"), dir.path().join("jail/firecracker")] {
+            assert_eq!(crate::linux::stat(&path).unwrap().mode & 0o077, 0, "{}", path.display());
+        }
         fake.set(|b| b.boot_delay = Duration::from_secs(30));
         let call = tokio::spawn({
             let rt = rt.clone();
@@ -2176,9 +2219,14 @@ mod tests {
         std::fs::OpenOptions::new().write(true).open(&guest.disk).unwrap().set_len(160 << 20).unwrap();
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
+        crate::linux::chmod(&guest.disk, 0o666).unwrap();
+        if crate::linux::is_root() { crate::linux::chown(&guest.disk, 12345, 12345).unwrap(); }
         let _turn = guest.turn.lock().await;
         rt.clear_unfinished_start(&guest).await.unwrap();
         assert_eq!(guest.state(), State::Stopped);
+        let disk = crate::linux::stat(&guest.disk).unwrap();
+        assert_eq!(disk.mode, 0o600);
+        if crate::linux::is_root() { assert_eq!(disk.uid, 0); }
         assert_eq!(guest.meta().disk_size_bytes, 160 << 20, "cleanup records the real length");
         let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(saved.disk_size_bytes, 160 << 20);

@@ -796,6 +796,11 @@ impl Sandbox for LocalSandbox {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tail_preserves_guest_terminal_sequences_for_json() {
+        assert_eq!(tail("hello\n\x1b]x\u{9d}\u{202e}"), "hello | \x1b]x\u{9d}\u{202e}");
+    }
+
     use super::*;
 
     #[test]

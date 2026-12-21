@@ -112,7 +112,7 @@ pub fn outcome(end: &End) -> (i32, Option<String>) {
         End::Exit { code: None, capped, .. } => {
             (EXIT_NOT_STARTED, Some(format!("the command could not be started in the sandbox (no exit code){}", if *capped { "; output past the cap was not kept" } else { "" })))
         }
-        End::Error { code, message } => (EXIT_FAILED, Some(format!("{code}: {message}"))),
+        End::Error { code, message } => (EXIT_FAILED, Some(format!("{}: {}", hostside_frame::escape_terminal(code), hostside_frame::escape_terminal(message)))),
         // No command's stream ends so: one that does is no command's.
         End::Cut(_) => (EXIT_FAILED, Some("the output stream ended with a console's last line".into())),
         // What there is now of a command that runs on: read, and nothing failed.
@@ -205,6 +205,12 @@ mod tests {
         assert_eq!(s.push(b":2}"), Vec::<Vec<u8>>::new());
         assert_eq!(s.rest(), Some(br#"{"y":2}"#.to_vec()));
         assert_eq!(s.rest(), None);
+    }
+
+    #[test]
+    fn stream_error_outcome_escapes_untrusted_terminal_text() {
+        let end = End::Error { code: "bad\x1b[31m".into(), message: "x\u{9d}\u{202e}".into() };
+        assert_eq!(outcome(&end), (EXIT_FAILED, Some("bad\\x1B[31m: x\\x9D\\u{202e}".into())));
     }
 
     #[test]

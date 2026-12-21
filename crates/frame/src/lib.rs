@@ -21,6 +21,41 @@ pub mod names;
 
 use std::io::{self, Write};
 
+/// Escape control and invisible formatting characters in untrusted terminal text.
+/// Printable Unicode is preserved.
+pub fn escape_terminal(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' => {
+                write!(out, "\\x{:02X}", c as u32).unwrap();
+            }
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' | '\u{feff}' => {
+                write!(out, "\\u{{{:x}}}", c as u32).unwrap();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::escape_terminal;
+    #[test]
+    fn escapes_controls_and_invisible_unicode() {
+        assert_eq!(escape_terminal("hello café 世界 🦀"), "hello café 世界 🦀");
+        assert_eq!(escape_terminal("\x1b]0;bad\x07\x1b[31m\u{9b}31m\u{9d}x"),
+                   "\\x1B]0;bad\\x07\\x1B[31m\\x9B31m\\x9Dx");
+        for c in (0..=0x1f).chain(0x7f..=0x9f).chain([0x61c, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff]) {
+            let input = char::from_u32(c).unwrap().to_string();
+            assert!(!escape_terminal(&input).contains(&input), "{c:x}");
+        }
+    }
+}
+
 /// The most bytes in one frame, type byte included.
 pub const FRAME_MAX: usize = 1 << 20;
 /// The most payload the agent puts in one data frame.

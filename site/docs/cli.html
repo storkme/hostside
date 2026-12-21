@@ -140,6 +140,19 @@ ND-JSON lines), and on a refusal also prints the broker's error body on stdout
 usage error, <em>environment build</em>; <code>git push</code> and <code>git fetch</code> print one of
 their own on success too, and a broker's refusal is still the broker's own
 answer, <em>git push</em>).</p>
+<p>Text the guest or the broker supplies is escaped on its way to the terminal,
+by two escapings. A refusal's line, a single-line summary and a console's text
+on a terminal keep every printable character (Unicode included) as it is and
+escape only what could move the cursor or reorder the line it sits in: control
+characters (0x00–0x1f and 0x7f–0x9f) as <code>\xNN</code> and the invisible formatting
+ones (bidirectional marks and overrides, zero-width characters and the
+byte-order mark) as <code>\u{hex}</code> — a console read keeps newline and tab as the
+line and indent they are, and on a pipe prints its text as it came. Table
+cells and a build's status lines are escaped for display instead: backslash as
+<code>\\</code>, newline, carriage return and tab by name, other ASCII control characters
+as <code>\xNN</code>, and every non-ASCII character — printable Unicode included — as
+<code>\u{hex}</code>, so a cell stays one line of ASCII whatever came into it. <code>--json</code>
+prints the text as it came.</p>
 <p>A refusal is one line on stderr, the broker's code and message, with its
 extra fields and the HTTP status:</p>
 <pre tabindex="0"><code>hostside: broker_quota: the client's running cap is reached (cap: running, scope: client) [HTTP 403]

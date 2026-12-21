@@ -457,10 +457,35 @@ pub struct Fake {
     pub mute_kill: bool,
     /// Set: a `wait` is answered a `stdout` frame (which no wait carries), then held.
     pub chatty_wait: bool,
+    /// How the next `files_get` misbehaves (SEC-BOUND-03): `no_end`, its data sent and the
+    /// connection closed without the `end` frame; `short`, one byte less than it announced;
+    /// `long`, one byte more; `stall`, announces `FILE` then goes silent; `stall_mid`, sends
+    /// data then goes silent before `end`; `empty`, sends data then loops sending empty `DATA`
+    /// frames; `slow`, sends 1-byte `DATA` chunks 600 ms apart then `end`. None: as the agent is.
+    pub get_fault: Option<&'static str>,
     /// The `wait` connections held open now (`silent_wait`, `chatty_wait`).
     pub waits_held: usize,
     /// Set: a `cmd_kill` is answered `ok` and kills nothing.
     pub kill_ignored: bool,
+    /// Set: after `exec` sends `started`, flip `silent_ready = true` so subsequent agent opens stall.
+    pub silent_ready_after_started: bool,
+    /// Set: after `cmd_kill` answers `ok`, flip `silent_ready = true` so `kill_sent`'s `wait` open stalls.
+    pub silent_ready_after_kill: bool,
+    /// Set: in `follow(with_output = true)`, emit each log record separately with this delay (ms) between them.
+    pub follow_frame_delay_ms: u64,
+    /// Set: in `follow(with_output = true)` once `exit` is present, do not send `exit`:
+    /// `"silent"` holds the stream quiet, `"empty"` sends empty stdout/unknown frames,
+    /// `"flood"` sends non-empty stdout frames continuously.
+    pub stalled_follow_after_exit: Option<&'static str>,
+    /// Added to the `size` an `attached` answer announces, so a snapshot read of a running
+    /// command waits for bytes that never come (a guest that lies about its log's size).
+    pub attach_size_pad: u64,
+    /// Set: the `running` an `attached` answer reports is `false`, even of a command that
+    /// still runs (a guest's lie about its own state).
+    pub attached_running_lie: bool,
+    /// Set: in `follow(with_output = true)` while the command still runs (no `exit` yet), do
+    /// not follow it: `"silent"` holds the stream quiet, `"empty"` sends empty stdout frames.
+    pub stalled_snapshot: Option<&'static str>,
     /// Set: after its `ready` the agent reads nothing more, for as long as this stays set.
     pub deaf_after_ready: bool,
     /// Set: a `connect` is answered `ok` and nothing of the tunnel is read, for as long as
@@ -469,6 +494,10 @@ pub struct Fake {
     pub deaf_tunnel: bool,
     /// The bytes of tunnel data read after a `deaf_tunnel` ended.
     pub tunnel_taken: usize,
+    /// Set: a command's follow answers a `ty::ERROR` frame whose payload is not
+    /// `proto::Error` JSON (a guest's `error` frame the broker cannot read), instead of the
+    /// command's `exit`.
+    pub stream_bad_error: bool,
     /// Set: the next command is oom-killed while it runs (`oom: true`).
     pub oom_next: bool,
     /// Set: the next detached command ends as one whose log reached the
@@ -507,6 +536,9 @@ pub struct Fake {
     pub seal_error: Option<(u16, &'static str)>,
     /// Guests left out of `GET /v1/vms`, but found by their own `GET`.
     pub unlisted: std::collections::HashSet<String>,
+    /// Guests `GET /v1/vms` shows `stopped` while their own `GET` tells the truth (a list
+    /// read before a resume, as the sweep's may be: SEC-STATE-01).
+    pub listed_stopped: std::collections::HashSet<String>,
     /// The `GET /v1/vms/{id}` of these guests answers this status and code instead.
     pub get_fails: BTreeMap<String, (u16, &'static str)>,
     /// Set: every `POST /v1/vms` waits for a notification on it before it does anything;
@@ -591,8 +623,17 @@ impl Default for Fake {
             silent_waits: 0,
             mute_kill: false,
             chatty_wait: false,
+            get_fault: None,
             waits_held: 0,
             kill_ignored: false,
+            silent_ready_after_started: false,
+            silent_ready_after_kill: false,
+            follow_frame_delay_ms: 0,
+            stalled_follow_after_exit: None,
+            stream_bad_error: false,
+            attach_size_pad: 0,
+            attached_running_lie: false,
+            stalled_snapshot: None,
             deaf_after_ready: false,
             deaf_tunnel: false,
             tunnel_taken: 0,
@@ -613,6 +654,7 @@ impl Default for Fake {
             seal_fails_after_marking: false,
             seal_error: None,
             unlisted: Default::default(),
+            listed_stopped: Default::default(),
             get_fails: BTreeMap::new(),
             hold_create: None,
             creates_held: 0,
@@ -641,6 +683,14 @@ impl Fake {
         if self.vms.get(id).is_some_and(|v| v.running()) {
             let u = self.usage_values();
             end_vm(self.vms.get_mut(id).unwrap(), "crash", &u);
+        }
+    }
+
+    pub fn halt(&mut self, id: &str) {
+        self.tick();
+        if self.vms.get(id).is_some_and(|v| v.running()) {
+            let u = self.usage_values();
+            end_vm(self.vms.get_mut(id).unwrap(), "halt", &u);
         }
     }
 
@@ -1324,7 +1374,17 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
         }
         ("GET", ["v1", "vms"]) => {
             let g = f.lock().unwrap();
-            ok(json!({"vms": g.vms.iter().filter(|(id, _)| !g.unlisted.contains(*id)).map(|(id, v)| v.obj(id)).collect::<Vec<_>>()}))
+            ok(json!({"vms": g.vms.iter().filter(|(id, _)| !g.unlisted.contains(*id)).map(|(id, v)| {
+                let o = v.obj(id);
+                match g.listed_stopped.contains(id) {
+                    false => o,
+                    true => {
+                        let mut o = o;
+                        o["state"] = json!("stopped");
+                        o
+                    }
+                }
+            }).collect::<Vec<_>>()}))
         }
         ("GET", ["v1", "vms", id]) => {
             let g = f.lock().unwrap();

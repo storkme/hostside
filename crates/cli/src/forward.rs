@@ -149,14 +149,12 @@ pub async fn run(c: Client, name: &str, target: &Target, listen: &Listen) -> Res
                 return Err(Error::other(format!("{path} exists: a server of yours may be on it; remove it first")));
             }
             // 0600 from its first moment: nobody connects in the gap before a chmod.
-            let old = unsafe { libc::umask(0o177) };
+            let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
             let bound = UnixListener::bind(path);
-            unsafe { libc::umask(old) };
+            rustix::process::umask(old);
             let l = bound.map_err(|e| Error::other(format!("cannot listen on {path}: {e}")))?;
             let _gone = Unlink::new(PathBuf::from(path));
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| Error::other(format!("{path}: {e}")))?;
+            verify_socket(path, _gone.id).map_err(|e| Error::other(format!("{path}: {e}")))?;
             log(&format!("{path} -> {name} {what}; Ctrl-C stops"));
             loop {
                 tokio::select! {
@@ -170,6 +168,16 @@ pub async fn run(c: Client, name: &str, target: &Target, listen: &Listen) -> Res
             }
         }
     }
+}
+
+// Inspect the directory entry itself, never a symlink target.
+fn verify_socket(path: &str, id: Option<(u64, u64)>) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(path)?;
+    if id != Some((meta.dev(), meta.ino())) || !meta.file_type().is_socket() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::other("listener path is not a private socket"));
+    }
+    Ok(())
 }
 
 /// SIGINT, SIGTERM and SIGHUP, as one receiver: the listener stops and its
@@ -191,6 +199,27 @@ fn stop_signals() -> Result<tokio::sync::mpsc::Receiver<()>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn socket_verification_never_chmods_symlink_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = hostside_client::git::push::TempDir::new("socket-test").unwrap();
+        let socket = d.path().join("socket");
+        // Not by umask: it is the whole process's, and tests run side by side on threads.
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
+        let guard = Unlink::new(socket.clone());
+        verify_socket(socket.to_str().unwrap(), guard.id).unwrap();
+        let target = d.path().join("target");
+        std::fs::write(&target, "x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        symlink(&target, &socket).unwrap();
+        assert!(verify_socket(socket.to_str().unwrap(), guard.id).is_err());
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
+        drop(listener);
+    }
+
     use super::*;
 
     #[test]

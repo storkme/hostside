@@ -23,7 +23,7 @@ use ndjson::{Line, EXIT_FAILED};
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use std::future::Future;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 /// Exit statuses of this program's own (a usage error's 2 is clap's).
@@ -648,14 +648,24 @@ async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out
 /// A console (SPEC.md, *The console*): its pieces to stdout as they come, and on stderr a
 /// line when its start is left out. 0 when it ended with its last line; 1 otherwise (an error
 /// line, a stream that broke), as for every call that is not a command's.
+fn console_text(data: &str, terminal: bool) -> String {
+    if !terminal { return data.to_string(); }
+    data.split_inclusive(['\n', '\t']).map(|part| {
+        if let Some(last) = part.chars().last().filter(|c| *c == '\n' || *c == '\t') {
+            format!("{}{last}", hostside_frame::escape_terminal(&part[..part.len() - 1]))
+        } else { hostside_frame::escape_terminal(part) }
+    }).collect()
+}
+
 async fn console_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool) -> i32 {
     let mut so = std::io::stdout();
+    let terminal = so.is_terminal();
     let end = ndjson::follow(resp.into_body(), |l, bytes| {
         if json_out {
             let _ = so.write_all(bytes);
             let _ = so.write_all(b"\n");
         } else if let Line::Console { data } = l {
-            let _ = so.write_all(data.as_bytes());
+            let _ = so.write_all(console_text(data, terminal).as_bytes());
         }
         let _ = so.flush();
     })
@@ -669,7 +679,7 @@ async fn console_out(resp: hyper::Response<hyper::body::Incoming>, json_out: boo
         }
         ndjson::End::Error { code, message } => {
             if !json_out {
-                eprintln!("hostside: {code}: {message}");
+                eprintln!("hostside: {}: {}", hostside_frame::escape_terminal(&code), hostside_frame::escape_terminal(&message));
             }
             EXIT_REFUSED
         }
@@ -2177,6 +2187,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn console_sanitizes_only_terminal_output() {
+        let raw = "a\n\t\x1b]0;x\x07\u{9b}\u{202e}";
+        assert_eq!(super::console_text(raw, false), raw);
+        assert_eq!(super::console_text(raw, true), "a\n\t\\x1B]0;x\\x07\\x9B\\u{202e}");
+    }
+
     use super::*;
     use clap::CommandFactory;
     use std::iter::once;

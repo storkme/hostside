@@ -354,7 +354,7 @@ impl Cmd {
     /// The log's size on the workspace: the file's, headers and all.
     fn log_size(&self) -> io::Result<u64> {
         let dir = self.dir.get().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no directory yet"))?;
-        let file = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_RDONLY | libc::O_CLOEXEC, 0)?);
+        let file = files::open_regular(dir.as_raw_fd(), LOG)?;
         Ok(file.metadata()?.len())
     }
 
@@ -442,7 +442,7 @@ impl Cmd {
     /// The command's log, for reading, through its directory.
     fn open_log(&self) -> io::Result<File> {
         let dir = self.dir.get().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no directory yet"))?;
-        Ok(File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_RDONLY | libc::O_CLOEXEC, 0)?))
+        files::open_regular(dir.as_raw_fd(), LOG)
     }
 }
 
@@ -639,8 +639,8 @@ fn open_dir_in(cmds: RawFd, id: &CStr) -> io::Result<OwnedFd> {
 
 /// A file of a command's directory, read whole; `None` when it is not there.
 fn read_in(dir: RawFd, name: &CStr) -> io::Result<Option<Vec<u8>>> {
-    let mut file = match open_beneath(dir, name, libc::O_RDONLY | libc::O_CLOEXEC, 0) {
-        Ok(fd) => File::from(fd),
+    let mut file = match files::open_regular(dir, name) {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
@@ -841,10 +841,8 @@ fn load_in(dir: RawFd, rw: bool) -> io::Result<Option<Loaded>> {
         return Ok(Some(Loaded { start, exit, measured: None }));
     }
     // Read, and cut back when the disk is writable (a read-only descriptor cannot be truncated).
-    let how = libc::O_CLOEXEC | if rw { libc::O_RDWR } else { libc::O_RDONLY };
-    let measured = match open_beneath(dir, LOG, how, 0) {
-        Ok(fd) => {
-            let file = File::from(fd);
+    let measured = match files::open_regular_mode(dir, LOG, rw) {
+        Ok(file) => {
             let mut rd = LogReader::new(file.try_clone()?);
             let found = rd.scan(u64::MAX)?;
             if rw && file.metadata()?.len() > found.1 {
@@ -1360,8 +1358,8 @@ pub(crate) struct DaemonPipes {
     pub ended: SyncSender<i32>,
 }
 
-/// The daemon's log for this boot, **fresh**: the last boot's is truncated as
-/// it is opened. Its two readers and its one writer are started, and the
+/// The daemon's log for this boot, **fresh**: the last boot's is replaced
+/// before it is opened. Its two readers and its one writer are started, and the
 /// pipes' writing ends are for the fork.
 pub(crate) fn daemon_log() -> io::Result<DaemonPipes> {
     let work = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/work")?;
@@ -1374,10 +1372,14 @@ pub(crate) fn daemon_log() -> io::Result<DaemonPipes> {
 /// [`daemon_log`] under a workspace's directory descriptor.
 fn daemon_log_under(work: RawFd) -> io::Result<(DaemonPipes, Arc<Cmd>)> {
     let dir = open_daemon_dir(work)?;
+    match rustix::fs::unlinkat(&dir, LOG, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
     let log = File::from(open_beneath(
         dir.as_raw_fd(),
         LOG,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         0o600,
     )?);
     daemon_log_in(dir, log)
@@ -1606,6 +1608,59 @@ mod tests {
     /// that sets the flag holds it for writing and clears the flag before it
     /// lets go, so neither sees the other's state.
     static HALT_STATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    #[test]
+    fn reading_a_fifo_refuses_without_waiting_for_a_writer() {
+        let dir = std::env::temp_dir().join(format!("hostside-cmd-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("fifo"), rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        let parent = File::open(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(read_in(parent.as_raw_fd(), c"fifo").unwrap_err().raw_os_error()).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(libc::EINVAL));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fifo_command_log_is_refused_by_all_readers() {
+        let (path, dir) = scratch();
+        std::fs::write(path.join("start"), serde_json::to_vec(&Start { started_ms: 1, seq: 1 }).unwrap()).unwrap();
+        rustix::fs::mkfifoat(&dir, "log", rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        let mut receivers = Vec::new();
+        for action in 0..4 {
+            let fd = dir.try_clone().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let error = match action {
+                    0 => { let cmd = Cmd::new("test", 1, false); cmd.set_dir(fd); cmd.log_size().unwrap_err() }
+                    1 => { let cmd = Cmd::new("test", 1, false); cmd.set_dir(fd); cmd.open_log().unwrap_err() }
+                    2 => load_in(fd.as_raw_fd(), false).err().expect("read-only log must be refused"),
+                    _ => load_in(fd.as_raw_fd(), true).err().expect("writable log must be refused"),
+                };
+                let _ = tx.send(error.raw_os_error());
+            });
+            receivers.push(rx);
+        }
+        let results: Vec<_> = receivers.into_iter().map(|rx| rx.recv_timeout(std::time::Duration::from_secs(1))).collect();
+        assert_eq!(results, vec![Ok(Some(libc::EINVAL)); 4]);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn fifo_daemon_log_is_replaced_without_waiting() {
+        let (path, work) = scratch();
+        std::fs::create_dir_all(path.join(".sb/daemon")).unwrap();
+        let daemon_dir = File::open(path.join(".sb/daemon")).unwrap();
+        rustix::fs::mkfifoat(&daemon_dir, "log", rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(daemon_log_under(work.as_raw_fd())); });
+        let (pipes, _cmd) = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("daemon log open blocked").unwrap();
+        assert!(std::fs::metadata(path.join(".sb/daemon/log")).unwrap().is_file());
+        drop(pipes);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn the_exit_forms() {

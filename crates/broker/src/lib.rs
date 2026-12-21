@@ -120,6 +120,13 @@ pub struct App {
     /// The commands whose end is being asked for after a SIGKILL (`kill_sent`), by sandbox
     /// and id: one asking each.
     ends_due: Mutex<HashSet<(i64, String)>>,
+    /// The creates in flight (a `starting` row whose guest the runner is being asked for), by
+    /// row: [`Creating`] holds a place from `insert_starting` until the row is promoted or
+    /// failed, and the sweep never fails such a row as stale or deletes its guest (HS-224).
+    creating: Mutex<HashSet<i64>>,
+    /// The uploads under way per sandbox row (`PUT /files`): a profile switch to `allow-all`
+    /// is refused while one is in flight (SEC-NET-07).
+    uploads_active: Mutex<HashMap<i64, u32>>,
     /// Half-close linger timeout (ms) for `/stream` once the client closes (`F-8`).
     stream_linger_ms: std::sync::atomic::AtomicU64,
     /// Live create/resume room queues. This mutex is never held across an await.
@@ -500,7 +507,8 @@ impl App {
                 true
             }
             Err(e) => {
-                warn!(runner = %runner, disk = %vm_id, error = ?e, "an environment's disk was not deleted; it stays owed");
+                let (category, status) = e.shape();
+                warn!(runner = %runner, disk = %vm_id, category, status = status.unwrap_or(0), "an environment's disk was not deleted; it stays owed");
                 false
             }
         }
@@ -661,6 +669,31 @@ impl App {
         }
     }
 
+    /// A create in flight on this row (HS-224): its `starting` row is never failed as stale by
+    /// the sweep, and its guest is never taken for an orphan, for as long as the guard lives.
+    #[doc(hidden)]
+    pub fn creating(self: &Arc<Self>, id: i64) -> Creating {
+        self.creating.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+        Creating(Arc::clone(self), id)
+    }
+
+    /// Whether a create is in flight on the row.
+    #[doc(hidden)]
+    pub fn is_creating(&self, id: i64) -> bool {
+        self.creating.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+    }
+
+    /// An upload under way on this row: its place is kept until the guard is dropped.
+    pub(crate) fn upload_active(self: &Arc<Self>, id: i64) -> UploadActive {
+        *self.uploads_active.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default() += 1;
+        UploadActive(Arc::clone(self), id)
+    }
+
+    /// Whether an upload is in flight on the row.
+    pub(crate) fn upload_in_flight(&self, id: i64) -> bool {
+        self.uploads_active.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|n| *n > 0)
+    }
+
     pub(crate) fn begin_use(&self, id: i64) {
         *self.db().inflight.entry(id).or_default() += 1;
     }
@@ -722,13 +755,15 @@ impl App {
     /// its transition (HS-111): one transaction, so a row not stored leaves the end to retry.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn audit_row(db: &Db, at_ms: i64, client: &str, sandbox: Option<&str>, kind: &'static str, cmd: Option<&str>, mut details: Value) -> rusqlite::Result<()> {
-        // A command's end is added later; reserve space for it as well as the
-        // other fields already in the row before keeping optional env names.
+        // Trim bulky optional fields before cutting environment names for the reserved end.
+        audit::fit_details(&mut details, audit::DETAILS_MAX);
         if matches!(kind, audit::kind::COMMAND | audit::kind::CREATE) {
             audit::fit_env_names(&mut details, audit::DETAILS_MAX - 1024);
         }
-        // The last bound: whatever a handler put in, a row is not larger
-        // than `audit::DETAILS_MAX` (its strings are cut one by one first).
+        // The last bound: whatever a handler put in, a row is not larger than
+        // `audit::DETAILS_MAX`. Unreached once every field left is bounded on its own (the
+        // strings cut, `argv` and the lists of names under their own caps): it stays as the
+        // guarantee.
         let details = match details.to_string().len() {
             n if n > audit::DETAILS_MAX => json!({"details_truncated": true, "details_bytes": n}),
             _ => details,
@@ -1107,11 +1142,14 @@ impl App {
     }
 
     /// The structured line paired with every counted session end. `reason` keeps the runner's
-    /// word when it supplied one; `cause` is the closed end vocabulary used by the metric.
+    /// word only when recognized; `cause` is the closed end vocabulary used by the metric.
     fn log_stopped(sandbox: Option<&str>, guest_id: Option<&str>, cause: &'static str, guest: Option<&runner::Guest>) {
         let reason = guest
             .and_then(|g| g.last_end.as_ref())
-            .map(|e| e.reason.as_str())
+            .map(|e| match e.reason.as_str() {
+                "deadline" | "crash" | "killed" | "runner_restart" | "halt" => e.reason.as_str(),
+                _ => "other",
+            })
             .unwrap_or("halt");
         let cause = Self::end_reason(cause, guest);
         if let Some(sandbox) = sandbox {
@@ -1585,16 +1623,16 @@ impl App {
         let app = Arc::clone(self);
         tokio::spawn(async move {
             let now = now_ms();
-            if at > now {
-                tokio::time::sleep(Duration::from_millis((at - now) as u64)).await;
-            }
-            let still_running = app
-                .db()
-                .command_on(&id, sandbox)
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.status == "running");
-            if !still_running {
+            // Asleep only for as long as the row says `running` (`while_running`, woken by the
+            // command's end and looking every `WATCH_CHECK`): the task leaves at once when the
+            // command ends or the sandbox stops, not at `at` (SEC-QUOTA-02: a timer per
+            // command that outlived it no longer piles up).
+            let wait = async {
+                if at > now {
+                    tokio::time::sleep(Duration::from_millis((at - now) as u64)).await;
+                }
+            };
+            if app.while_running(&id, sandbox, wait).await.is_none() {
                 return;
             }
             let Ok(row) = app.row(sandbox) else { return };
@@ -1605,22 +1643,23 @@ impl App {
             // before the guest is opened for the kill, whatever becomes of the kill.
             app.mark_timed_out(&id, sandbox);
             info!(sandbox = %row.name, cmd = %id, "a command reached its timeout_ms; killing it");
-            let r = async {
+            let opened = agent::within(agent::ANSWER_TIMEOUT, "a timeout's kill", async {
                 let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
                 let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
                 let k = hostside_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
                 a.send_json(hostside_proto::proto::ty::CMD_KILL, &k).await?;
-                // The kill has gone to the agent whole: from here the command's end is due,
-                // whether the kill is answered or not (`kill_sent`). A kill that never
-                // reached the agent (the guest would not open, or did not take the frame)
-                // leaves the row running, with its mark: the command's true end is still to
-                // be written.
-                app.kill_sent(&row, &id);
-                a.expect_json_prompt::<hostside_proto::proto::Ok>(hostside_proto::proto::ty::OK).await
-            }
-            .await;
+                Ok(a)
+            }).await;
+            // The command's end is due even if opening or sending the kill failed.
+            app.kill_sent(&row, &id);
+            let r = match opened {
+                Ok(mut a) => a.expect_json_prompt::<hostside_proto::proto::Ok>(hostside_proto::proto::ty::OK).await,
+                Err(e) => Err(e),
+            };
             if let Err(e) = &r {
-                warn!(sandbox = %row.name, cmd = %id, error = ?e, "could not kill a command at its timeout");
+                let (category, code, status) = e.shape();
+                warn!(sandbox = %row.name, cmd = %id, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
+                      "could not kill a command at its timeout");
             }
         });
     }
@@ -1643,22 +1682,23 @@ impl App {
         tokio::spawn(async move {
             use hostside_proto::proto::{self, ty};
             let said = async {
-                let asked = async {
-                    let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
-                    let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
-                    a.send_json(ty::WAIT, &proto::Wait { id: cid.clone() }).await?;
-                    Ok::<_, agent::AgentError>(a)
-                };
-                let mut a = asked.await.ok()?;
-                let exit = async {
-                    match a.expect(ty::EXIT, |_, _| Err(agent::AgentError::Bad("a frame on a wait that is not its exit"))).await {
+                // Bound the whole operation, including opening the agent and sending WAIT:
+                // a guest that accepts SIGKILL but will not answer a new connection must not
+                // extend the command's life beyond the end deadline.
+                let ask_and_wait = async {
+                    let asked = async {
+                        let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
+                        let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
+                        a.send_json(ty::WAIT, &proto::Wait { id: cid.clone() }).await?;
+                        a.expect(ty::EXIT, |_, _| Err(agent::AgentError::Bad("a frame on a wait that is not its exit"))).await
+                    };
+                    match asked.await {
                         Ok(payload) => payload,
-                        // An asking that broke says nothing: the time runs on, for the
-                        // watcher to hear the end in.
+                        // Another watcher may still hear the exit before the deadline.
                         Err(_) => std::future::pending().await,
                     }
                 };
-                tokio::time::timeout(agent::waits(KILL_END_WAIT), exit).await.ok()
+                tokio::time::timeout(agent::waits(KILL_END_WAIT), ask_and_wait).await.ok()
             };
             let end = match app.while_running(&cid, row.id, said).await {
                 // Written by another hand meanwhile.
@@ -1682,7 +1722,7 @@ impl App {
     /// `fut`, for as long as the command's row says `running`: `None` once it does not (its
     /// end was written by another hand: a stream, a wait, a stop, a timeout's `lost`). The row
     /// is read when a command's end is told (`cmd_ended`) and every `WATCH_CHECK` besides.
-    async fn while_running<T>(&self, cid: &str, sandbox: i64, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    pub(crate) async fn while_running<T>(&self, cid: &str, sandbox: i64, fut: impl std::future::Future<Output = T>) -> Option<T> {
         tokio::pin!(fut);
         loop {
             let ended = self.cmd_ended.notified();
@@ -1784,7 +1824,9 @@ impl App {
                         if !app.still_runs(&row).await {
                             break Some(lost);
                         }
-                        warn!(sandbox = %row.name, cmd = %cid, error = ?e, again_in_secs = retry.as_secs(), "the watcher's wait broke; asking again");
+                        let (category, code, status) = e.shape();
+                        warn!(sandbox = %row.name, cmd = %cid, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
+                              again_in_secs = retry.as_secs(), "the watcher's wait broke; asking again");
                         if app.while_running(&cid, row.id, tokio::time::sleep(retry)).await.is_none() {
                             break None;
                         }
@@ -1835,12 +1877,40 @@ const WATCH_RETRY: Duration = Duration::from_secs(2);
 /// The longest a watcher waits between two askings.
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// A create in flight (HS-224): made by [`App::creating`] right after the `starting` row is
+/// written, and dropped when the create ends (the row promoted, failed or deleted). While it
+/// lives the sweep leaves the row `starting` and its guest alone.
+pub struct Creating(Arc<App>, i64);
+
+impl Drop for Creating {
+    fn drop(&mut self) {
+        self.0.creating.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
+/// An upload under way on a sandbox row (`PUT /files`, from the moment its turn comes to the
+/// moment the guest has it or the call fails): while it lives, no switch of that sandbox's
+/// profile to `allow-all` goes through (SEC-NET-07).
+pub(crate) struct UploadActive(Arc<App>, i64);
+
+impl Drop for UploadActive {
+    fn drop(&mut self) {
+        let mut all = self.0.uploads_active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = all.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// How often a watcher reads its command's row besides when an end is told (`cmd_ended`).
 const WATCH_CHECK: Duration = Duration::from_secs(5);
 
 /// How long an agent has to say a command's end once a SIGKILL for it has gone to it and the
 /// end has been asked for, before the row says `lost`: a SIGKILL takes at once.
-const KILL_END_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const KILL_END_WAIT: Duration = Duration::from_secs(10);
 
 /// A watcher's place among its sandbox's (`App::watch_slot`), given back when dropped.
 pub(crate) struct WatchSlot {
@@ -2213,6 +2283,8 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         cmd_ended: Notify::new(),
         grant_due: Notify::new(),
         ends_due: Mutex::new(HashSet::new()),
+        creating: Mutex::new(HashSet::new()),
+        uploads_active: Mutex::new(HashMap::new()),
         long,
         stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
         waiting: Default::default(),
@@ -2370,6 +2442,12 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    use super::App;
+
     #[test]
     fn a_signal_the_table_has_no_name_for_is_not_kept() {
         use hostside_proto::proto::Exit;
@@ -2411,6 +2489,25 @@ mod tests {
     }
 
     #[test]
+    fn audit_trims_large_optional_fields_before_environment_names() {
+        let db = super::db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        let details = serde_json::json!({
+            "scopes": {"git": {"repos": ["a/b"]}},
+            "from": null,
+            "env_names": ["ONE", "TWO"],
+            "allow": ["x".repeat(35_000)],
+            "profiles": ["github"]
+        });
+        super::App::audit_row(&db, 0, "client", None, super::audit::kind::CREATE, None, details).unwrap();
+        let raw: String = db.conn.query_row("SELECT details FROM audit", [], |r| r.get(0)).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved["env_names"], serde_json::json!(["ONE", "TWO"]));
+        assert_eq!(saved["scopes"], serde_json::json!({"git": {"repos": ["a/b"]}}));
+        assert!(saved.get("from").is_some() && saved["from"].is_null());
+        assert_eq!(saved["allow_truncated"], true);
+    }
+
+    #[test]
     fn stopped_log_captures_broker_and_runner_ends_once_with_closed_causes() {
         assert_eq!(super::App::end_reason(super::end::STOP, None), super::end::STOP);
         let guest = super::runner::Guest {
@@ -2439,10 +2536,126 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             super::App::log_stopped(Some("broker-ended"), None, super::end::STOP, None);
             super::App::log_stopped(Some("runner-ended"), None, super::end::HALT, Some(&guest));
+            let mut untrusted = guest.clone();
+            untrusted.last_end.as_mut().unwrap().reason = "private_runner_text_123".into();
+            super::App::log_stopped(Some("other-ended"), None, super::end::HALT, Some(&untrusted));
         });
         let lines = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(lines.contains("stopped sandbox=\"broker-ended\" reason=\"halt\" cause=\"stop\""), "{lines}");
         assert!(lines.contains("stopped sandbox=\"runner-ended\" reason=\"deadline\" cause=\"timeout\""), "{lines}");
-        assert_eq!(lines.lines().count(), 2, "{lines}");
+        assert!(lines.contains("reason=\"other\"") && !lines.contains("private_runner_text_123"), "{lines}");
+        assert_eq!(lines.lines().count(), 3, "{lines}");
+    }
+
+    /// A broker like the one `start` builds, minus the listeners and the sweep: enough for
+    /// `while_running` (its own db, no runner asked), with one running sandbox and one
+    /// running detached command (`cmd_cs`) on it.
+    fn an_app_with_a_running_command() -> (Arc<App>, i64) {
+        let cfg = super::config::Config::parse(
+            "db_path = \"while-running-test.db\"\n\
+             metrics_listen = \"127.0.0.1:0\"\n\
+             [runners.host1]\n\
+             socket = \"/tmp/hostside-while-running-test.sock\"\n\
+             [clients.assistant]\n\
+             listen = { kind = \"unix\", path = \"/tmp/hostside-while-running-test/assistant.sock\", uid = 0 }\n\
+             runner = \"host1\"\n",
+        )
+        .unwrap();
+        let db = super::db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded)\
+                 VALUES ('assistant', NULL, 'sbx_cs', 'deps-npm', 0, 1, 1, 1, 'running', 0)",
+                [],
+            )
+            .unwrap();
+        let sbx = db.conn.last_insert_rowid();
+        db.insert_command("cmd_cs", sbx, "sbx_cs", 1, 1, None, "detached").unwrap();
+        let app = Arc::new(App {
+            cfg,
+            db: Mutex::new(db),
+            runners: BTreeMap::new(),
+            secrets: super::rules::Secrets::new(&[]).unwrap(),
+            metrics: Default::default(),
+            notify: HashMap::new(),
+            foreign_seen: Default::default(),
+            locks: Default::default(),
+            uploads: Default::default(),
+            watchers: Default::default(),
+            cmd_ended: Notify::new(),
+            grant_due: Notify::new(),
+            ends_due: Mutex::new(HashSet::new()),
+            creating: Mutex::new(HashSet::new()),
+            uploads_active: Mutex::new(HashMap::new()),
+            long: HashMap::new(),
+            stream_linger_ms: std::sync::atomic::AtomicU64::new(super::api::STREAM_LINGER_MS),
+            waiting: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            wait_recheck_ms: std::sync::atomic::AtomicU64::new(30_000),
+            #[cfg(feature = "test-hooks")]
+            network_read_ms: std::sync::atomic::AtomicU64::new(
+                super::sweep::NETWORK_READ_WAIT.as_millis() as u64,
+            ),
+            #[cfg(feature = "test-hooks")]
+            wait_join_gate: Default::default(),
+            env_locks: Default::default(),
+            images: Default::default(),
+            audits: Default::default(),
+            counts_seen: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            env_reclaim_gate: Default::default(),
+        });
+        (app, sbx)
+    }
+
+    #[tokio::test]
+    async fn while_running_drops_a_recv_mid_frame_and_the_next_read_of_the_agent_is_whole() {
+        // A command stream's recv runs for as long as the row says running (`while_running`):
+        // an end another hand writes (a watcher's `lost`, a stop) drops it, and the drain
+        // after reads the same connection again. What the dropped recv had read is the next
+        // one's to go on from: the KVM proof's break was a frame read half by one recv and
+        // half by another ("a frame of a length the protocol does not have", the command's
+        // exit wrong although its output was complete).
+        #[cfg(feature = "test-hooks")]
+        crate::agent::shorten_waits_for_tests(20);
+        let (app, sbx) = an_app_with_a_running_command();
+        let whole = {
+            let mut b = Vec::new();
+            hostside_proto::frame::write(&mut b, hostside_proto::proto::ty::STDOUT, b"pay").unwrap();
+            b
+        };
+        // The frame arrives in two pieces; after the first (half a header) nothing more
+        // comes, so the recv is held mid-frame, where a drop lands.
+        let guest = crate::agent::Dribble::new(vec![whole[..2].to_vec(), whole[2..].to_vec()], 1);
+        let mut a = crate::agent::agent_over(guest.clone());
+        // The recv and the row's end, as the stream has them: the end is written by another
+        // hand once the recv is seen to be holding on the frame's first bytes, and told
+        // (`cmd_ended`), which wakes the wait at once.
+        let (outcome, ()) = tokio::join! {
+            app.while_running("cmd_cs", sbx, a.recv()),
+            async {
+                while guest.served() < 1 {
+                    tokio::task::yield_now().await;
+                }
+                app.db()
+                    .conn
+                    .execute("UPDATE commands SET status = 'finished' WHERE id = 'cmd_cs'", [])
+                    .unwrap();
+                app.cmd_ended.notify_waiters();
+            },
+        };
+        assert!(outcome.is_none(), "the row left running, and the recv with it");
+        // The drain after: the frame the dropped recv had started comes out whole, and the
+        // exit that follows it (here, the connection's end) is read as itself.
+        guest.resume();
+        assert_eq!(
+            a.recv().await.unwrap(),
+            Some((hostside_proto::proto::ty::STDOUT, b"pay".to_vec()))
+        );
+        // The buffer went out with the frame: what follows on the connection is
+        // its end, read as itself.
+        assert!(matches!(a.recv().await, Ok(None)));
     }
 }

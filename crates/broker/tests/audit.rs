@@ -103,9 +103,35 @@ async fn long_env_names_make_room_for_json_escaped_command_details() {
     assert_eq!(r.status, 200);
     let details = &of_kind(&h, "command")[0].details;
     assert_cut_env(details);
-    assert_eq!(details["argv"], json!(["echo", arg]));
+    assert_eq!(details["argv_truncated"], true);
+    assert!(details["argv"].to_string().len() <= hostsided::audit::ARGV_MAX);
     assert_eq!(details["cwd"], "/work/sandbox");
     assert!(details.get("outcome").is_some());
+}
+
+#[tokio::test]
+async fn escaped_and_empty_arguments_preserve_the_command_audit() {
+    let h = start_with(|c| c.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1)).await;
+    let name = h.create("assistant", json!({})).await;
+    for args in [vec![""; 12_000], vec!["\u{1}"; 4096]] {
+        let secret = a_secret();
+        let mut args = args;
+        args.push(&secret);
+        let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({
+            "command": "echo", "args": args, "cwd": "/work/sandbox", "detach": true
+        }))).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let row = of_kind(&h, "command").pop().unwrap();
+        let d = &row.details;
+        assert!(d.to_string().len() < hostsided::audit::DETAILS_MAX, "{d}");
+        assert!(d["cmd"].is_string() && d["argv"].is_array(), "{d}");
+        assert!(d["argv"].to_string().len() <= hostsided::audit::ARGV_MAX);
+        assert_eq!(d["argv_truncated"], true);
+        assert_eq!(d["root"], false);
+        assert_eq!(d["cwd"], "/work/sandbox");
+        assert_eq!(d["secret_shape"], "a GitHub token");
+        assert!(!d.to_string().contains(&secret));
+    }
 }
 
 #[tokio::test]
@@ -670,8 +696,9 @@ async fn what_an_client_supplies_is_cut_in_the_row() {
     assert_eq!(rows.len(), 1);
     let d = &rows[0].details;
     let words: Vec<&str> = d["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    assert_eq!(words.iter().map(|w| w.len()).sum::<usize>(), 4095, "4096, less the half char");
-    assert_eq!(words[1].len(), 4094);
+    assert_eq!(words.iter().map(|w| w.len()).sum::<usize>(), 4089);
+    assert_eq!(words[1].len(), 4088);
+    assert!(d["argv"].to_string().len() <= hostsided::audit::ARGV_MAX);
     assert_eq!(words[0], "e");
     assert!(words[1].chars().all(|c| c == 'é'));
     assert_eq!((d["argv_bytes"].as_u64(), d["argv_truncated"].as_bool()), (Some(200_001), Some(true)));

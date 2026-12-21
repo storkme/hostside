@@ -116,7 +116,7 @@ impl Done {
                 if n == 1 { "" } else { "s" }, short(&self.commit), short(of)
             ));
         }
-        l
+        l.into_iter().map(|line| hostside_frame::escape_terminal(&line)).collect()
     }
 }
 
@@ -171,13 +171,13 @@ struct Printer {
 impl Printer {
     fn say(&mut self, s: &str) {
         if !self.json {
-            let _ = writeln!(std::io::stderr(), "hostside: {s}");
+            let _ = writeln!(std::io::stderr(), "hostside: {}", hostside_frame::escape_terminal(s));
         }
     }
 
     fn plain(&mut self, s: &str) {
         if !self.json {
-            let _ = writeln!(std::io::stderr(), "{s}");
+            let _ = writeln!(std::io::stderr(), "{}", hostside_frame::escape_terminal(s));
         }
     }
 }
@@ -224,7 +224,7 @@ impl<'a> St<'a> {
 
     fn note(&mut self, line: impl Into<String>) {
         let line = line.into();
-        self.p.say(&line);
+        self.p.say(&hostside_frame::escape_terminal(&line));
         self.f.lines.push(line);
     }
 
@@ -442,7 +442,7 @@ impl<'a> St<'a> {
             Ok(b) => b,
             Err(f) => return Err(f),
         };
-        if let Err(e) = std::fs::write(&path, &bytes) {
+        if let Err(e) = write_private(&path, &bytes) {
             return Err(self.fail(format!("{}: {e}", path.display())));
         }
         #[cfg(test)]
@@ -664,7 +664,14 @@ fn over_cap(src: &str, size: u64, cap: u64) -> String {
     }
 }
 
-fn valid_oid(s: &str) -> bool {
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(bytes)
+}
+
+pub(super) fn valid_oid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -1115,6 +1122,26 @@ fn note_interrupt(f: &mut Failed, p: &mut Printer) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_guest_json_tail_and_snapshot_refusal() {
+        let raw = "bad\x1b]0;x\u{202e}";
+        let facts = Facts { name: "box".into(), head_branch: Some(raw.into()), src_name: raw.into(), ..Facts::default() };
+        let message = facts.snapshot_ok().unwrap_err();
+        let failed = Failed { tail: Some(sandbox::tail(raw)), lines: vec![message], ..Failed::default() };
+        let json = failed.to_json();
+        assert_eq!(json["tail"], raw);
+        assert!(json["lines"][0].as_str().unwrap().contains(raw));
+        let encoded = json.to_string();
+        assert!(encoded.contains("\\u001b"), "{encoded}");
+        assert!(!encoded.contains("\\\\x1B"), "{encoded}");
+    }
+
+    #[test]
+    fn fetch_branch_is_escaped_for_terminal() {
+        let d = Done { commit: "a".repeat(40), branch: "evil\u{9b}31m\u{2066}".into(), old: None, new: "a".repeat(40), new_branch: true, forced: false, up_to_date: false, uncommitted_files: 0, snapshot_of: None };
+        assert!(d.lines("box", "local")[1].contains("\\x9B31m\\u{2066}"));
+    }
+
     #[test]
     fn interrupt_line_is_in_json() {
         let mut f = Failed::default();

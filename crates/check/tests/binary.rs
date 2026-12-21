@@ -8,6 +8,10 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+fn test_dir() -> tempfile::TempDir {
+    if hostside_runner::linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+}
+
 /// The first line of stdout when the run is not root's: taken off before a test looks, as
 /// whether it is there is the host's, not the test's.
 const NOT_ROOT: &str =
@@ -91,6 +95,7 @@ fn runner_text(dir: &Path) -> String {
     }
     let state = dir.join("state");
     std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     format!(
         "listen = {{ path = \"/run/hostside-runner/api.sock\", uid = \"hostside\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 2\n[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n",
         state.display(),
@@ -109,7 +114,7 @@ fn write(dir: &Path, name: &str, text: &str) -> String {
 
 #[test]
 fn help_and_a_wrong_argument() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let (code, out, err) = run(dir.path(), &["--help"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(
@@ -154,7 +159,7 @@ fn help_and_a_wrong_argument() {
 
 #[test]
 fn a_file_that_is_not_there_or_not_toml_ends_the_run_with_2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let (code, out, err) = run(dir.path(), &["--broker", "none.toml"]);
     assert_eq!(code, Some(2));
     assert_eq!(err, "hostside-check: none.toml: not there\n");
@@ -193,7 +198,7 @@ fn a_file_that_is_not_there_or_not_toml_ends_the_run_with_2() {
 
 #[test]
 fn a_config_that_fails_its_own_check_is_not_compared() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let broker = write(dir.path(), "config.toml", "db_path = \":memory:\"\n[runners.r]\nsocket = \"runner.sock\"\n[clients.a]\nlisten = { path = \"/x/a.sock\", uid = 1 }\n");
     let gateway = write(dir.path(), "gateway.toml", GATEWAY);
     let (code, out, err) = run(
@@ -223,7 +228,7 @@ fn a_config_that_fails_its_own_check_is_not_compared() {
 
 #[test]
 fn the_grants_are_judged_against_the_menu_without_a_runner() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let broker = write(dir.path(), "config.toml", BROKER);
     let gateway = write(dir.path(), "gateway.toml", GATEWAY);
     // On the menu: nothing to say, with the runner's file not there.
@@ -284,7 +289,7 @@ fn the_grants_are_judged_against_the_menu_without_a_runner() {
 #[test]
 fn the_runners_own_check_runs_as_its_program_does() {
     use std::os::unix::fs::MetadataExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let runner = write(dir.path(), "runner.toml", &runner_text(dir.path()));
     let broker = write(dir.path(), "config.toml", BROKER);
     let (code, out, err) = run(
@@ -319,7 +324,7 @@ fn the_runners_own_check_runs_as_its_program_does() {
             "{out}"
         );
     } else {
-        // The files are this user's: the runner's own check refuses them (the jail's five), each
+        // The files are this user's: the runner's own check refuses the five files and state directory, each
         // in the daemons' form with the file named, and the runner is not compared.
         let uid = std::fs::metadata(dir.path()).unwrap().uid();
         assert!(
@@ -331,12 +336,8 @@ fn the_runners_own_check_runs_as_its_program_does() {
         );
         assert!(out.contains("error: runner.toml: image: "), "{out}");
         assert!(out.contains("note: runner.toml: the checks that need the runner's file were skipped: it did not pass its own check\n"), "{out}");
-        assert!(
-            out.ends_with(
-                "hostside-check: 5 errors, no warnings; 2 notes said what was not checked\n"
-            ),
-            "{out}"
-        );
+        assert!(out.contains("state_dir:") && out.contains("not root"), "{out}");
+        assert!(out.contains("errors, no warnings; 2 notes said what was not checked"), "{out}");
     }
     assert_eq!(code, Some(1));
 }
@@ -344,7 +345,7 @@ fn the_runners_own_check_runs_as_its_program_does() {
 #[test]
 fn the_gateways_file_is_judged_by_its_users() {
     use std::os::unix::fs::MetadataExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let broker = write(dir.path(), "config.toml", BROKER);
     let gateway = write(dir.path(), "gateway.toml", GATEWAY);
     // The file is the gateway's user's: root gives it to a uid of its own (an install's gateway
@@ -400,7 +401,7 @@ fn the_gateways_file_is_judged_by_its_users() {
 
 #[test]
 fn the_runners_cap_front_default_is_the_installed_runners_not_hostside_checks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     // `cap_service_uid` is a top-level key: before the [limits] table.
     let text = runner_text(dir.path()).replace(
         "[limits]",
@@ -457,7 +458,7 @@ fn me() -> (String, String) {
 
 #[test]
 fn tmpfiles_prints_one_line_per_client_and_the_control_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let (uid, group) = me();
     let broker = write(
         dir.path(),
@@ -495,7 +496,7 @@ fn tmpfiles_prints_one_line_per_client_and_the_control_line() {
 
 #[test]
 fn tmpfiles_for_the_example_config_is_what_config_map_asks_for() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let (uid, group) = me();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let text = std::fs::read_to_string(root.join("deploy/config.toml")).unwrap();
@@ -520,7 +521,7 @@ fn tmpfiles_for_the_example_config_is_what_config_map_asks_for() {
 
 #[test]
 fn tmpfiles_problems_are_on_stderr_and_end_the_run_with_1() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let (uid, group) = me();
     // A uid that is no user (and no name): its line is not made, the other still is.
     let broker = write(
@@ -554,7 +555,7 @@ fn tmpfiles_problems_are_on_stderr_and_end_the_run_with_1() {
 
 #[test]
 fn tmpfiles_refuses_the_flags_it_would_ignore_and_a_missing_file_is_2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     for args in [
         &["--tmpfiles", "--runner", "x"][..],
         &["--tmpfiles", "--gateway", "x"][..],

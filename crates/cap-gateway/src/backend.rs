@@ -179,13 +179,23 @@ fn stripped_from_response(name: &HeaderName, tokens: &[String]) -> bool {
 /// The response headers a caller is sent: the tool's, minus the above, and
 /// minus the header the gateway's own credential went out under (`credential`),
 /// whatever its name: an upstream that echoes its request would hand it back.
+///
+/// `Transfer-Encoding` is hop-by-hop and never goes on: the gateway writes
+/// the framing of the body it relays. A `Content-Length` that came beside one
+/// is not the length of that body as the gateway read it (chunks: the client
+/// takes the encoding over the length), so it goes with the encoding: sent on
+/// alone it would have the caller's client cut the body to it, a short answer
+/// that reads as whole (`SEC-BOUND-03`). Such an answer is refused before it
+/// gets here ([`crate::outbound::close_delimited`]); this is the second lock.
 pub fn response_headers(from: &HeaderMap, credential: Option<&HeaderName>) -> HeaderMap {
     let tokens = connection_tokens(from);
+    let was_encoded = from.contains_key(TRANSFER_ENCODING);
     let mut out = HeaderMap::with_capacity(from.len());
     for (name, value) in from {
-        if !stripped_from_response(name, &tokens) && credential != Some(name) {
-            out.append(name.clone(), value.clone());
+        if stripped_from_response(name, &tokens) || credential == Some(name) || (was_encoded && name == CONTENT_LENGTH) {
+            continue;
         }
+        out.append(name.clone(), value.clone());
     }
     out
 }
@@ -415,5 +425,21 @@ mod tests {
         let out = response_headers(&from, Some(&name("x-api-key")));
         assert!(!out.contains_key("x-api-key"), "the credential's own header, whatever its name");
         assert_eq!(out["content-type"], "application/json");
+    }
+
+    #[test]
+    fn a_length_beside_an_encoding_does_not_go_back_to_the_caller() {
+        let mut from = HeaderMap::new();
+        from.insert("transfer-encoding", "chunked".parse().unwrap());
+        from.insert("content-length", "2".parse().unwrap());
+        from.insert("content-type", "text/plain".parse().unwrap());
+        let out = response_headers(&from, None);
+        // The gateway read the body as chunks; the length is not its, and sent on alone it would have
+        // the caller's client cut the body to it (`SEC-BOUND-03`). The encoding is hop-by-hop.
+        assert!(!out.contains_key("transfer-encoding") && !out.contains_key("content-length"), "{out:?}");
+        assert_eq!(out["content-type"], "text/plain");
+        // A length on its own is the body's, and goes on; a bodiless one does too, with nothing to cut.
+        from.remove("transfer-encoding");
+        assert_eq!(response_headers(&from, None)["content-length"], "2");
     }
 }

@@ -520,6 +520,12 @@ pub fn stopped(b: &Value) -> String {
     out
 }
 
+/// The sandbox's session end, as `up`'s line and the changed-sandbox line say it:
+/// `session ends in 4m30s`. One helper, so the two wordings cannot drift apart.
+pub fn session_ends(t: &str) -> String {
+    format!("session ends {}", answer_text(&when(t)))
+}
+
 /// `extend`, `profile`, `grants`, `resume`, `protect`, `unprotect`: the one line that changed.
 pub fn changed(b: &Value) -> String {
     let mut parts = vec![format!("{} {}", answer_text(s(b, "name")), answer_text(s(b, "status"))), format!("profile {}", network_text(b))];
@@ -527,7 +533,7 @@ pub fn changed(b: &Value) -> String {
         parts.push(format!("grants {g}"));
     }
     if let Some(t) = b.get("expires_at").and_then(Value::as_str) {
-        parts.push(format!("expires {}", answer_text(&when(t))));
+        parts.push(session_ends(t));
     }
     if b.get("protected").and_then(Value::as_bool) == Some(true) {
         parts.push("protected".into());

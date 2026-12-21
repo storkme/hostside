@@ -357,7 +357,7 @@ def main():
         st, out, err = hs("profile", box, "no-such-profile")
         check(st == 1 and err.startswith("hostside: broker_unknown_profile:") and len(err.splitlines()) == 1, "profile: an unknown one, refused in one line, exit 1", err)
         st, out, err = hs("extend", box, "5m")
-        check(st == 0 and "expires in" in out, "extend", f"{st} {out} {err}")
+        check(st == 0 and "session ends in" in out, "extend", f"{st} {out} {err}")
         st, out, err = hs("extend", box)
         check(st == 0 or "broker_quota" in err, "extend with no duration: the client's extend cap", f"{st} {out} {err}")
         st, out, err = hs("stop", box)

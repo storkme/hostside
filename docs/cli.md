@@ -705,7 +705,7 @@ status` shows it; clamped to the extend cap and to what is left of the
 session's lifetime). A trusted client with no extend cap of its own gives a
 `DURATION` (with none, hostside says the status names no extend cap), and
 one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
-(`sw-dev-1 running, profile deps-rust+github, expires in …`): its name,
+(`sw-dev-1 running, profile deps-rust+github, session ends in …`): its name,
 status, profile (several joined by `+`, then its own hosts, each after
 a `+`), grants (a name with a time limit followed by `(until HH:MM)`, your
 local time: `sw-dev-12 running, grants tracker.read (host), tracker.write (host)

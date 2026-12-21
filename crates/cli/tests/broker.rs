@@ -185,7 +185,7 @@ async fn sandboxes_commands_and_refusals() {
     assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_widen: "), "{o:?}");
     let o = hs(&sock, &["extend", &name, "1m"]).await;
     assert_eq!(o.code, 0, "{o:?}");
-    assert!(o.stdout.contains("expires in"), "{o:?}");
+    assert!(o.stdout.contains("session ends in"), "{o:?}");
     let o = hs(&sock, &["extend", &name]).await;
     assert_eq!(o.code, 0, "with no duration, the client's extend cap: {o:?}");
 
@@ -892,6 +892,21 @@ async fn ctrl_c_with_header_kills_only_its_own_concurrent_command() {
     assert!(cmds[&other_id].killed.is_none(), "the concurrent command must keep running: {:?}", cmds[&other_id].killed);
 }
 
+// Accept a clock refusal only when the independent readings show a sufficiently large step.
+fn clock_refusal(err: &str, start: (std::time::SystemTime, std::time::Instant), end: (std::time::SystemTime, std::time::Instant)) -> bool {
+    if !err.contains("the clock moved") {
+        return false;
+    }
+    let wall = match end.0.duration_since(start.0) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    let mono = end.1.duration_since(start.1).as_nanos() as i128;
+    assert!((wall - mono).abs() > 5_000_000, "unexpected clock refusal: {err}");
+    assert!(err.contains("so none was stopped: hostside cmds "), "{err}");
+    true
+}
+
 /// Against a broker that does not send `Broker-Command-Id`, Ctrl-C falls back to matching
 /// `started_at` in `GET …/commands` (stopping the one matching command, and refusing to guess
 /// when another command started in the same window). The ambiguous pair runs in a sandbox of
@@ -915,6 +930,7 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // 1. Single command through the header-stripping proxy: fallback kills it cleanly.
+    let clock_start = (std::time::SystemTime::now(), std::time::Instant::now());
     let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&proxy_sock)
@@ -942,17 +958,25 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let clock_end = (std::time::SystemTime::now(), std::time::Instant::now());
     let mut err = String::new();
     child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
     assert_eq!(status.code(), Some(130), "{err}");
-    assert!(
-        err.contains(&format!("interrupted; sent SIGTERM to {one_id} in {name}, and it ended")),
-        "{err}"
-    );
+    let refused = clock_refusal(&err, clock_start, clock_end);
+    if !refused {
+        assert!(
+            err.contains(&format!("interrupted; sent SIGTERM to {one_id} in {name}, and it ended")),
+            "{err}"
+        );
+    }
     assert!(stripped.load(Ordering::SeqCst) >= 1, "proxy actually stripped Broker-Command-Id");
     {
         let g = h.fake.lock().unwrap();
-        assert_eq!(g.vms[&vm].ws.cmds[&one_id].killed.as_deref(), Some("SIGTERM"));
+        if refused {
+            assert!(g.vms[&vm].ws.cmds[&one_id].killed.is_none());
+        } else {
+            assert_eq!(g.vms[&vm].ws.cmds[&one_id].killed.as_deref(), Some("SIGTERM"));
+        }
         assert!(g.vms[&vm].ws.cmds[&older_id].killed.is_none());
     }
 
@@ -962,6 +986,7 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
     let name2 = h.create("assistant", json!({})).await;
     let vm2 = h.vm_id(&name2);
+    let clock_start = (std::time::SystemTime::now(), std::time::Instant::now());
     let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&proxy_sock)
@@ -993,10 +1018,13 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) };
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
+    let clock_end = (std::time::SystemTime::now(), std::time::Instant::now());
     let mut err = String::new();
     child.stderr.take().unwrap().read_to_string(&mut err).await.ok();
     assert_eq!(status.code(), Some(130), "{err}");
-    assert!(err.contains("2 commands started at that moment, so none was stopped"), "{err}");
+    if !clock_refusal(&err, clock_start, clock_end) {
+        assert!(err.contains("2 commands started at that moment, so none was stopped"), "{err}");
+    }
     let g = h.fake.lock().unwrap();
     assert!(g.vms[&vm2].ws.cmds[&ambig_id].killed.is_none());
     assert!(g.vms[&vm2].ws.cmds[&peer_id].killed.is_none());

@@ -185,7 +185,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "profile",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -193,7 +193,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "grants",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -241,7 +241,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "extend",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },
@@ -249,7 +249,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "resume",
         Io {
-            human: "one line: `BOX status, profile P, grants G, expires in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },

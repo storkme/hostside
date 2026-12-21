@@ -182,14 +182,9 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool, end:
             }
         }
     };
-    // The window's end is `sent` plus the time elapsed on the monotonic clock, not a second wall
-    // clock reading: a step of the wall clock between the request and the answer (seen under
-    // load on WSL2, HS-42) would otherwise invert the window. A step in the few ms between `sent`
-    // and the broker's stamp of `started_at` can still move this run's command out of the
-    // window: then it is "not found, none stopped", or, if another command of this sandbox was
-    // stamped in the window just before the step, that one is taken for this run's. The second
-    // was as possible with two wall-clock readings; the monotonic end does not widen the window.
-    let answered = sent + sent_at.elapsed().as_millis() as i64;
+    let answered_wall = units::now_ms();
+    let answered_at = std::time::Instant::now();
+    let window = command_window(sent, sent_at, answered_wall, answered_at);
     let cmd_id = command_id(resp.headers());
     if !interrupted {
         // The stream's end comes first when both are ready, so a finished command's status is
@@ -209,7 +204,7 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool, end:
     // with it; any other is stopped here.
     let line = tokio::select! {
         biased;
-        l = stop_own(c, name, cmd_id.as_deref(), sent, answered) => l,
+        l = stop_own(c, name, cmd_id.as_deref(), window) => l,
         _ = int.recv() => again(name),
     };
     interrupted_line(line)
@@ -225,7 +220,7 @@ fn interrupted_line(line: String) -> Result<i32, Error> {
 /// else finding it by its start time), sends it SIGTERM and waits a little for its end. What
 /// was done, as one line. (The kill answers 204 also when the guest has no such command left,
 /// so its end is read back rather than taken from the 204.)
-async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to_ms: i64) -> String {
+async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, window: Option<(i64, i64)>) -> String {
     let hint = format!("hostside cmds {name}");
     let bound = std::time::Duration::from_secs(10);
     let id = match cmd_id {
@@ -242,11 +237,17 @@ async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to
             }
         }
         None => {
+            let Some((from_ms, to_ms)) = window else {
+                return format!("interrupted; the clock moved while the command was starting, so none was stopped: {hint}");
+            };
             let list = match tokio::time::timeout(bound, c.json(Method::GET, &sb(name, "/commands"), None)).await {
                 Ok(Ok((v, _))) => v,
                 Ok(Err(e)) => return format!("interrupted; the command may still run (the list of commands: {e}): {hint}"),
                 Err(_) => return format!("interrupted; the command may still run (no answer for the list of commands): {hint}"),
             };
+            if clock_before_window_end(to_ms, units::now_ms()) {
+                return format!("interrupted; the clock moved, so none was stopped: {hint}");
+            }
             match own_command(&list, from_ms, to_ms) {
                 Own::Running(id) => id,
                 Own::Ended(id) => return format!("interrupted; {} had already ended", hostside_frame::escape_terminal(&id)),
@@ -273,6 +274,29 @@ async fn stop_own(c: &Client, name: &str, cmd_id: Option<&str>, from_ms: i64, to
     }
 }
 
+const ROOM_MS: i64 = 5;
+
+/// Adjacent wall and monotonic readings at send and at the answer head define a wall-ms
+/// window for the broker's start stamp. Return None when elapsed readings disagree by more
+/// than ROOM_MS (HS-247); the caller then stops nothing. The end uses sent plus monotonic
+/// elapsed so a wall-clock step cannot invert it (HS-42); room covers millisecond rounding.
+/// Only net displacement is detected, so opposite steps can cancel. A false detection only
+/// causes a refusal.
+fn command_window(sent: i64, sent_at: std::time::Instant, answered: i64, answered_at: std::time::Instant) -> Option<(i64, i64)> {
+    let elapsed = answered_at.duration_since(sent_at).as_millis() as i64;
+    if (i128::from(answered) - i128::from(sent) - i128::from(elapsed)).abs() > i128::from(ROOM_MS) {
+        None
+    } else {
+        Some((sent, sent + elapsed))
+    }
+}
+
+/// Whether the wall clock has fallen behind the end of the startup window.
+/// A backward step after the answer head can pull a later command’s stamp into the window.
+fn clock_before_window_end(end_ms: i64, now_ms: i64) -> bool {
+    now_ms < end_ms
+}
+
 /// What a `GET …/commands` list says of this run's command.
 #[derive(Debug, PartialEq)]
 enum Own {
@@ -288,7 +312,6 @@ enum Own {
 /// so the room is only for rounding to the millisecond. With none, or more than one (another
 /// command started in the same moment, even one that has ended since), there is no guess.
 fn own_command(list: &Value, from_ms: i64, to_ms: i64) -> Own {
-    const ROOM_MS: i64 = 5;
     let found: Vec<&Value> = list
         .get("commands")
         .and_then(Value::as_array)
@@ -1858,7 +1881,7 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
             }
         } else { "not kept; deleted when it stops (an idle stop can come before the session ends)".into() };
         let end_line = v.get("expires_at").and_then(Value::as_str)
-            .map(|t| format!("session ends {}", hostside_frame::escape_terminal(&units::when(t))))
+            .map(show::session_ends)
             .unwrap_or_else(|| "session end is not in the broker's answer".into());
         let keep_line = if default_not_allowed {
             "this client may not keep sandboxes, so it is not kept: deleted when it stops (an idle stop can come before the session ends)".to_string()
@@ -2302,6 +2325,22 @@ mod tests {
         assert_eq!(command_id(&h), Some("c-42".into()));
         h.insert("broker-command-id", HeaderValue::from_static(" c-7 "));
         assert_eq!(command_id(&h), Some("c-7".into()));
+    }
+
+    #[test]
+    fn wall_clock_before_window_end_refuses_matching() {
+        assert!(clock_before_window_end(1040, 1039));
+        assert!(!clock_before_window_end(1040, 1040));
+        assert!(!clock_before_window_end(1040, 1041));
+    }
+
+    #[test]
+    fn command_window_rejects_clock_steps() {
+        let start = std::time::Instant::now();
+        let end = start + std::time::Duration::from_millis(40);
+        assert_eq!(command_window(1000, start, -60, end), None);
+        assert_eq!(command_window(1000, start, 2140, end), None);
+        assert_eq!(command_window(1000, start, 1040, end), Some((1000, 1040)));
     }
 
     #[test]

@@ -27,6 +27,7 @@ A release's commit is the one its tag names in the public repository,
 
 | date | change |
 |---|---|
+| 2026-12-21 | The one line `hostside grants`, `hostside profile`, `hostside extend`, `hostside resume`, `hostside protect` and `hostside unprotect` print now ends `session ends in 39m28s`, the words `hostside up`'s line already uses for the same thing, where it said `expires in 39m28s`, which beside a grant's `(until 22:30)` read as the grant's. `--json` is unchanged. ([docs/cli.md](docs/cli.md)) |
 | 2026-12-20 | The CLI escapes control, bidirectional and zero-width characters supplied by the guest or broker in terminal output; `--json` keeps the original text. |
 
 ## HTTP API

@@ -520,7 +520,7 @@ impl Runtime {
     fn deadline_at(deadline_ms: i64) -> Result<Instant, ApiError> {
         let now = now_ms();
         if deadline_ms <= now {
-            return Err(ApiError::bad_request("the deadline is in the past"));
+            return Err(ApiError::deadline_in_the_past());
         }
         Ok(Instant::now() + Duration::from_millis((deadline_ms - now) as u64))
     }
@@ -1125,7 +1125,7 @@ impl Runtime {
             return Err(ApiError::conflict("the guest is sealed: it never starts again"));
         }
         if Instant::now() >= deadline {
-            return Err(ApiError::bad_request("the deadline is in the past"));
+            return Err(ApiError::deadline_in_the_past());
         }
         // A session starts here, as at a create: its deadline is bounded from now, and the
         // record's `session_start_ms` will say so for the extends that follow, whatever it said

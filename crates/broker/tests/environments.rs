@@ -1505,6 +1505,35 @@ async fn create_that_ran_out_its_deadline_asks_for_a_longer_timeout() {
     assert_eq!(rc(&r), (500, "broker_internal".into()), "{}", text(&r));
 }
 
+/// A boot whose deadline had already run out when the runner read the call — the session's own
+/// time (`timeout_ms`), spent before the guest could be made, as under load (HS-248): the
+/// runner refuses the well-built call `bad_request` with reason `deadline_in_the_past`, and the
+/// answer is the one `deadline_passed` gets, not `broker_internal`. A resume that boots, whose
+/// deadline passed in its wait, is the same call's shape.
+#[tokio::test]
+async fn a_boot_whose_deadline_had_run_out_asks_for_a_longer_timeout() {
+    let h = start_with(envs(2)).await;
+    h.fake.lock().unwrap().fail_on = Some((
+        "POST /v1/vms ".to_string(),
+        400,
+        json!({"error": {"code": "bad_request", "message": "the deadline is in the past", "reason": "deadline_in_the_past"}}),
+    ));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"timeout_ms": 1000}))).await;
+    assert_eq!(rc(&r), (502, "broker_upstream".into()), "{}", text(&r));
+    assert!(text(&r).contains("the host could not make the sandbox in the time given; ask a longer --timeout"), "{}", text(&r));
+    // A resume that boots: the same answer, from the same refusal at the start.
+    let s = kept(&h, "assistant", json!({})).await;
+    let vm = h.vm_id(&s);
+    h.fake.lock().unwrap().fail_on = Some((
+        format!("POST /v1/vms/{vm}/start"),
+        400,
+        json!({"error": {"code": "bad_request", "message": "the deadline is in the past", "reason": "deadline_in_the_past"}}),
+    ));
+    let r = h.call("assistant", "POST", &sb(&s, "/resume"), Some(json!({}))).await;
+    assert_eq!(rc(&r), (502, "broker_upstream".into()), "{}", text(&r));
+    assert!(text(&r).contains("the host could not make the sandbox in the time given; ask a longer --timeout"), "{}", text(&r));
+}
+
 // ------------------------------------------------------------ beyond
 
 /// F1: every delete of an environment's disk (a replacement's, the client's `DELETE`, the

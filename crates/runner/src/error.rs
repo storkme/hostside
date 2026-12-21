@@ -4,7 +4,8 @@
 //! add fields: `grant_refused`, with `grant` and `word`, and `own_refused`,
 //! with `where` and `word` ([`Refused`], one of the two and never both), and
 //! one `limit` refusal adds a word of its own: the aggregate-disk case
-//! carries `reason: "disks_full"` ([`ApiError::limit_disks_full`]).
+//! carries `reason: "disks_full"` ([`ApiError::limit_disks_full`]); an expired
+//! boot deadline carries `reason: "deadline_in_the_past"`.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -19,8 +20,8 @@ pub struct ApiError {
     /// its word, or the own part refused, with where and its word.
     pub refused: Option<Refused>,
     /// A closed reason word one refusal adds to the body, beside `code` and
-    /// `message`: today only the aggregate-disk `limit` has one
-    /// ([`ApiError::limit_disks_full`]). `None` adds nothing.
+    /// `message`: the aggregate-disk limit or an expired boot deadline.
+    /// `None` adds nothing.
     pub reason: Option<&'static str>,
 }
 
@@ -97,6 +98,12 @@ impl ApiError {
     /// gives up on, `broker_upstream`, telling the client to ask a longer `--timeout`.
     pub fn deadline_passed(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::BAD_REQUEST, "deadline_passed", message)
+    }
+    /// A boot deadline has already expired.
+    pub fn deadline_in_the_past() -> ApiError {
+        let mut e = Self::bad_request("the deadline is in the past");
+        e.reason = Some("deadline_in_the_past");
+        e
     }
     pub fn no_own() -> ApiError {
         Self::new(StatusCode::CONFLICT, "no_own", "the guest has no own capabilities")
@@ -244,6 +251,16 @@ mod tests {
         );
         // Small enough that no caller's `Result` grows a clippy lint for it.
         assert_eq!(std::mem::size_of::<ApiError>(), 112, "one refusal and a reason word beside the rest, and no clippy lint for a large Err");
+    }
+
+    #[tokio::test]
+    async fn expired_boot_deadline_has_reason() {
+        let response = ApiError::deadline_in_the_past().into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["reason"], "deadline_in_the_past");
+        assert_eq!(value["error"]["code"], "bad_request");
     }
 
     #[tokio::test]

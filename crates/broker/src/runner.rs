@@ -366,10 +366,8 @@ pub enum RunnerError {
     /// keeps none of the message, and a `code` only when it is one of the runner API's
     /// ([`closed_for_own`](Self::closed_for_own)).
     Refused { status: u16, code: String, message: String, grant: Option<(String, String)>, own: Option<Box<RefusedOwn>>,
-        /// A `limit` answer's closed reason word ([`LimitReason`], HS-232): today only
-        /// `DisksFull`, the host's total-disk cap ([`map_err`]'s disks sentence and the
-        /// wait loops' disk label on the waiting entry). A word off the list is `None`, and
-        /// the `limit` maps as it always did. Matched by name, never printed.
+        /// A closed refusal reason ([`LimitReason`]). Unknown words are dropped.
+        /// Matched by name, never printed.
         reason: Option<LimitReason> },
     /// Not reached, or an answer that broke off or would not read.
     Unreachable(String),
@@ -922,7 +920,7 @@ fn refused_own(v: &Value) -> Option<Box<RefusedOwn>> {
     Some(Box::new(RefusedOwn(text("where", 80, b" ._()-")?, text("word", 64, b"_")?)))
 }
 
-/// A `limit` answer's reason word (HS-232), closed as the grant words are: the runner and
+/// A refusal's reason word (HS-232), closed as the grant words are: the runner and
 /// the broker ship together, and a word off the list is dropped (`None`), so a runner of
 /// another wording maps as it always did. One byte, so [`RunnerError`] stays as small as
 /// every caller's `Result` clippy allows.
@@ -932,6 +930,8 @@ pub enum LimitReason {
     /// stopped and kept guests and environments count — and only deleting a sandbox or an
     /// environment frees it.
     DisksFull,
+    /// The boot deadline has already expired.
+    DeadlineInThePast,
 }
 
 impl LimitReason {
@@ -939,13 +939,14 @@ impl LimitReason {
     pub fn closed(word: &str) -> Option<Self> {
         match word {
             "disks_full" => Some(Self::DisksFull),
+            "deadline_in_the_past" => Some(Self::DeadlineInThePast),
             _ => None,
         }
     }
 }
 
-/// A `limit` answer's reason word ([`LimitReason`]), kept only in the closed form: today
-/// only `disks_full`, the host's total-disk cap, which [`map_err`] matches by name.
+/// A refusal's reason word ([`LimitReason`]), kept only in the closed form: today
+/// `disks_full` and `deadline_in_the_past`, which [`map_err`] matches by name.
 fn refused_reason(v: &Value) -> Option<LimitReason> {
     v.pointer("/error/reason").and_then(Value::as_str).and_then(LimitReason::closed)
 }
@@ -981,7 +982,9 @@ async fn read_body(body: Incoming) -> Result<Bytes, RunnerError> {
 
 /// The broker's refusal for a runner call that failed (the table in
 /// SPEC.md, *Refusals*): `bad_request`, `exists` and `conflict`
-/// are the broker's own fault and say so in the log; `limit` is the host's
+/// are the broker's own fault and say so in the log — except a boot's `bad_request` whose
+/// deadline had run out, which is the `deadline_in_the_past` reason and answered as
+/// `deadline_passed` is; `limit` is the host's
 /// room; `too_big` is a request over a host maximum; `too_long` is a deadline past the host's
 /// `max_lifetime_secs` after the session's start, which the caller can only fix by asking for less;
 /// `not_found` is the caller's (`App::runner_err`: the row is `gone`); the rest
@@ -1014,6 +1017,17 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 BrokerError::upstream("the host could not make the sandbox in the time given; ask a longer --timeout")
             }
             "bad_request" | "exists" | "conflict" => {
+                // A boot whose deadline had run out by the time the runner read the call — not
+                // the bad call the blanket answer below assumes, but the `deadline_passed`
+                // case one step earlier (the time was the request's `timeout_ms` to give, and
+                // the runner made nothing): under load a create's whole `timeout_ms` can be
+                // spent before the boot is even asked (HS-248). A resume that boots, whose
+                // deadline passed in its wait, is the same shape. The runner sends the word on a past
+                // deadline's extend too, but only a boot's refusal is mapped here.
+                if code == "bad_request" && reason == Some(LimitReason::DeadlineInThePast) && matches!(what, "a create" | "a resume") {
+                    warn!(runner_status = status, code = %closed_code(&code), what, "the deadline had run out when the runner read the call; it made nothing");
+                    return BrokerError::upstream("the host could not make the sandbox in the time given; ask a longer --timeout");
+                }
                 error!(runner_status = status, code = %closed_code(&code), what, "the broker made a call the runner refused");
                 BrokerError::internal()
             }
@@ -1669,13 +1683,42 @@ mod map_err_tests {
     }
 
     #[test]
-    fn a_past_deadline_is_still_the_broker_s_own_fault() {
+    fn a_boot_past_its_deadline_asks_for_a_longer_timeout_and_any_other_call_stays_internal() {
+        let parsed = Runner::refusal(StatusCode::BAD_REQUEST, br#"{"error":{"code":"bad_request","message":"changed","reason":"deadline_in_the_past"}}"#);
+        let e = map_err(parsed, "a create");
+        assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+        let parsed = Runner::refusal(StatusCode::BAD_REQUEST, br#"{"error":{"code":"bad_request","message":"the deadline is in the past"}}"#);
+        let e = map_err(parsed, "a create");
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+        let refused = |reason| RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None, reason };
+        // A boot whose deadline — the request's own `timeout_ms` — had run out when the runner
+        // read the call (HS-248): the `deadline_passed` case one step earlier, answered as that
+        // one is, at a resume that boots as at a create.
         let sink = Sink::default();
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
-        let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None, reason: None }, "a resume")
+        tracing::subscriber::with_default(log, || {
+            let e = map_err(refused(Some(LimitReason::DeadlineInThePast)), "a resume");
+            assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
+            assert_eq!(e.message, "the host could not make the sandbox in the time given; ask a longer --timeout");
+            let e = map_err(refused(Some(LimitReason::DeadlineInThePast)), "a create");
+            assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
         });
+        // The log says what happened, and never that the broker built a bad call.
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("the deadline had run out when the runner read the call"), "{out}");
+        assert!(!out.contains("the broker made a call the runner refused"), "{out}");
+        // Only a boot sets a deadline: the same sentence at another call, and another
+        // `bad_request` at a boot, are still the broker's own fault.
+        let sink = Sink::default();
+        let w = sink.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+        let e = tracing::subscriber::with_default(log, || map_err(refused(Some(LimitReason::DeadlineInThePast)), "an extend"));
+        assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
+        let sink = Sink::default();
+        let w = sink.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+        let e = tracing::subscriber::with_default(log, || map_err(refused(None), "a create"));
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("the broker made a call the runner refused"), "{out}");

@@ -1313,7 +1313,7 @@ cgroups would not see it. A runner that stops ends such a jailer with
 itself (the parent-death signal holds until the jailer's <code>setuid</code>, and the
 unit's <code>KillMode=control-group</code>).</p>
 <p>Errors are <code>{"error":{"code","message"}}</code>, with a closed <code>code</code>:
-<code>bad_request</code> (400), <code>not_found</code> (404), <code>exists</code> (409), <code>conflict</code> (409: the
+<code>bad_request</code> (400; a deadline already past adds <code>"reason": "deadline_in_the_past"</code>: on a boot, including a start that waited for the guest's turn, and on <code>POST /v1/vms/:id/deadline</code>), <code>not_found</code> (404), <code>exists</code> (409), <code>conflict</code> (409: the
 guest is in the wrong state), <code>slot_kept</code> (409: a slot is kept for a process
 of a last session that survived SIGKILL, so a start, a growth of the disk, a
 copy of it, a create of the id, a delete of the guest and a seal of it are

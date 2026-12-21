@@ -770,7 +770,7 @@ impl Fake {
         // As the runner: a session starts at each boot, and runs at most `max_lifetime_secs` from it.
         let max = lim.max_lifetime_secs * 1000;
         if deadline_ms <= t {
-            return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past"));
+            return Err(deadline_in_the_past());
         }
         if deadline_ms > t + max {
             return Err(error(StatusCode::BAD_REQUEST, "too_long", &too_far(lim.max_lifetime_secs)));
@@ -910,6 +910,10 @@ fn too_far(max_lifetime_secs: i64) -> String {
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({"error": {"code": code, "message": message}}))).into_response()
+}
+
+fn deadline_in_the_past() -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "bad_request", "message": "the deadline is in the past", "reason": "deadline_in_the_past"}}))).into_response()
 }
 
 /// A refusal with the reason word of the runner's total-disk `limit` (HS-232): the same
@@ -1449,7 +1453,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     Some(_) if vcpus <= 0 || mem_mib <= 0 => Err(error(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1")),
                     Some(_) if vcpus > lim.vcpus_max => Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({})", lim.vcpus_max))),
                     Some(_) if mem_mib > lim.mem_mib_max => Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({})", lim.mem_mib_max))),
-                    Some(_) if deadline_ms <= now_ms() => Err(error(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past")),
+                    Some(_) if deadline_ms <= now_ms() => Err(deadline_in_the_past()),
                     Some(vm) if vm.state != "stopped" => Err(error(StatusCode::CONFLICT, "conflict", "the guest is not stopped")),
                     Some(vm) if vm.sealed => Err(error(StatusCode::CONFLICT, "conflict", "the guest is sealed")),
                     Some(_) => Ok(()),
@@ -1507,7 +1511,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             // As the real runner (runtime.rs `set_deadline`): a deadline in the past first, then
             // only a running guest's deadline moves, and nothing is kept on any other.
             if deadline_ms <= t {
-                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the deadline is in the past");
+                return Err(deadline_in_the_past());
             }
             if vm.state != "running" {
                 return refuse(StatusCode::CONFLICT, "conflict", &format!("the guest is {}", vm.state));

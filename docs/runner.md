@@ -1350,7 +1350,7 @@ itself (the parent-death signal holds until the jailer's `setuid`, and the
 unit's `KillMode=control-group`).
 
 Errors are `{"error":{"code","message"}}`, with a closed `code`:
-`bad_request` (400), `not_found` (404), `exists` (409), `conflict` (409: the
+`bad_request` (400; a deadline already past adds `"reason": "deadline_in_the_past"`: on a boot, including a start that waited for the guest's turn, and on `POST /v1/vms/:id/deadline`), `not_found` (404), `exists` (409), `conflict` (409: the
 guest is in the wrong state), `slot_kept` (409: a slot is kept for a process
 of a last session that survived SIGKILL, so a start, a growth of the disk, a
 copy of it, a create of the id, a delete of the guest and a seal of it are

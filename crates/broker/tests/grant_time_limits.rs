@@ -351,7 +351,9 @@ async fn expiry_removes_only_expired_scopes_and_resource_limits() {
 #[tokio::test]
 async fn a_duration_equal_to_a_boot_timeout_is_accepted() {
     let h = start_with(caps).await;
-    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent":true,"timeout_ms":1000,"grants":["a.read"],"for_ms":{"a.read":1000}}))).await;
+    // The pair is large enough that a loaded host's boot (the full suite's) cannot spend it
+    // before the runner is asked: what the name checks is that equal is accepted (HS-248).
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent":true,"timeout_ms":10000,"grants":["a.read"],"for_ms":{"a.read":10000}}))).await;
     assert_eq!(r.status, 201, "{}", r.json());
     assert!(r.json()["until"]["a.read"].is_string());
 }

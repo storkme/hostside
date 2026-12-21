@@ -410,8 +410,7 @@ look alone, so a fifo blocks nothing and a socket never reads as an
 (`GET_MAX`): over it is
 `too_large`, as a refusal **before a byte**, never a short file that looks
 whole. (The broker has a limit of its own, its `stream_byte_cap` (16 MiB
-by default; it may be set below or above 64 MiB), and cuts a read past it
-mid-transfer; so a client holds what it asks for to the smaller of the two,
+by default; it may be set below or above 64 MiB), and refuses a read announced over it before sending file bytes; so a client holds what it asks for to the smaller of the two,
 and `hostside git fetch` reads that cap from the status and refuses a bundle
 over it before the bundle is read.) Then `file {"size":n}`, `data` frames, `end`: **exactly
 the announced size is sent**, no more; a file that shrinks under the read
@@ -461,7 +460,7 @@ may say the cause, never content. The log on the console says the code.
 |---|---|
 | a frame | 1 MiB whole; data frames ≤ 64 KiB of payload |
 | an upload | 1 GiB of tar (the broker's own caps are lower: 32 MiB gz, 512 MiB unpacked) |
-| a file out | 64 MiB, the agent's own (the broker's caps are lower: a client's read has its body cut at `stream_byte_cap`, 16 MiB by default) |
+| a file out | 64 MiB, the agent's own (the broker's caps are lower: a read announced over `stream_byte_cap`, 16 MiB by default, is refused before file bytes) |
 | connections from the host | 256 at once; past it, closed unread |
 | a request's strings | no NUL; a path ≤ 4096 bytes |
 | the bridge | 64 connections at once (past it, closed as accepted); a handshake ≤ 10 s; an HTTP head ≤ 16 KiB; a name ≤ 253 bytes |

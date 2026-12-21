@@ -21,8 +21,8 @@
 //! broke off: exit 4 once anything may have changed) and the rest ([`Error::Other`]: exit 3).
 //!
 //! Two caps are read from the broker's status (`GET /v1/status`): an upload's
-//! ([`Sandbox::upload_cap`]) and a read's ([`Sandbox::read_cap`]). The broker aborts a file's
-//! body past its `stream_byte_cap` (SPEC.md, *Byte caps on streams*), lower than the agent's
+//! ([`Sandbox::upload_cap`]) and a read's ([`Sandbox::read_cap`]). The broker refuses a file announced over its
+//! `stream_byte_cap` (SPEC.md, *Byte caps on streams*), lower than the agent's
 //! own 64 MiB by default, so a file read whole is refused over it before a byte.
 
 use crate::api::{self, pct, sb, Client, Error as ApiError};
@@ -114,7 +114,7 @@ pub trait Sandbox {
     /// (`caps.upload_max_bytes`), the broker's hard cap when it names none.
     fn upload_cap(&self) -> BoxFuture<'_, Result<u64, Error>>;
     /// The most one read from a sandbox takes whole: the client's cap as the broker's status
-    /// gives it (`caps.stream_byte_cap`: past it the broker aborts a file's body), at most the
+    /// gives it (`caps.stream_byte_cap`: files announced over it are refused), at most the
     /// agent's own [`GET_MAX`]. `Ok(None)` when the status names none: the limit is not known,
     /// and the caller refuses rather than reads.
     fn read_cap(&self) -> BoxFuture<'_, Result<Option<u64>, Error>>;
@@ -619,7 +619,7 @@ impl LocalSandbox {
     }
 
     /// What the broker's status says of `stream_byte_cap`: `Some(n)`, or `None` for a status
-    /// that names none. A file read whole over it is a broken transfer, as the broker's.
+    /// that names none. A file announced over it is refused by the broker.
     pub fn set_stream_cap(&self, cap: Option<u64>) {
         *self.stream_cap.lock().unwrap() = cap;
     }
@@ -768,7 +768,7 @@ impl Sandbox for LocalSandbox {
         Box::pin(async move {
             let mut out = Vec::new();
             std::fs::File::open(&path).map_err(|e| Error::other(format!("{}: {e}", path.display())))?.read_to_end(&mut out).map_err(|e| Error::other(format!("{}: {e}", path.display())))?;
-            // As the broker's: past its `stream_byte_cap` the body is aborted, so the read is a
+            // As the broker's: past its `stream_byte_cap` a read is refused, so the read is a
             // call not answered, never a cut that looks whole.
             if let Some(cap) = cap.filter(|cap| out.len() as u64 > *cap) {
                 return Err(Error::Unanswered(ApiError::other(format!("the file's transfer broke off: byte cap reached ({} over {})", crate::units::fmt_bytes(out.len() as u64), crate::units::fmt_bytes(cap)))));

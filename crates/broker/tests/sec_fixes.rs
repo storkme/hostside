@@ -482,17 +482,21 @@ async fn a_file_read_that_does_not_end_as_announced_breaks_the_stream() {
 }
 
 #[tokio::test]
-async fn a_file_read_cut_by_the_stream_cap_audits_only_forwarded_bytes() {
+async fn a_file_read_over_the_stream_cap_is_refused() {
     let h = start_with(|s| s.replace("stream_byte_cap = 4096", "stream_byte_cap = 2")).await;
     let name = h.create("assistant", json!({})).await;
     let files = sb(&name, "/files");
-    let r = h.send("assistant", &Req::new("PUT", &files).gzip(targz(&[("a", b"123")]))).await;
+    let r = h.send("assistant", &Req::new("PUT", &files).gzip(targz(&[("a", b"123"), ("b", b"12")]))).await;
     assert_eq!(r.status, 204);
-    assert!(h.try_send("assistant", &Req::new("GET", &sb(&name, "/files?path=a"))).await.is_err());
-    h.until("the aborted audit", |h| !audit_of(h, audit::kind::FILES_GET).is_empty()).await;
-    let details = &audit_of(&h, audit::kind::FILES_GET)[0].1;
-    assert_eq!(details["size"], 0);
-    assert_eq!(details["aborted"], true);
+    let over = h.call("assistant", "GET", &sb(&name, "/files?path=a"), None).await;
+    assert_eq!(over.status, 413);
+    let error: Value = serde_json::from_slice(&over.body).unwrap();
+    assert_eq!(error["error"]["code"], "broker_too_large");
+    assert!(error["error"]["message"].as_str().unwrap().contains("limit of 2 bytes"));
+    assert_eq!(audit_of(&h, audit::kind::FILES_GET)[0].1, json!({"refused": "broker_too_large"}));
+    let under = h.call("assistant", "GET", &sb(&name, "/files?path=b"), None).await;
+    assert_eq!(under.status, 200);
+    assert_eq!(under.body.as_ref(), b"12");
 }
 
 /// The error types' `Debug` lines and log shapes hold the closed category, code and status

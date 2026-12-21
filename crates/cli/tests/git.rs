@@ -296,13 +296,10 @@ async fn a_bundle_over_the_brokers_stream_cap_is_refused_before_it_is_read() {
     let status = h.call("assistant", "GET", "/v1/status", None).await.json();
     assert_eq!(status["caps"]["stream_byte_cap"], 4096, "{status}");
     assert_eq!(sb.read_cap().await.unwrap(), Some(4096));
-    // What the cap means on a read: a file over it is a call not answered, never a short file
-    // that looks whole. The broker aborts the body: after its head, and the transfer breaks
-    // off; or, when the frame that reaches the cap is the first, before any head, and the
-    // connection closes with no answer.
+    // A read over the broker's cap is refused before file bytes.
     sb.put_file(&PathBuf::from("/work/sandbox/big.bin"), vec![7u8; 5000]).await.unwrap();
     match sb.get_file(&PathBuf::from("/work/sandbox/big.bin")).await {
-        Err(Error::Unanswered(e)) => assert!(e.to_string().contains("the file's transfer broke off") || e.to_string().contains("the broker did not answer"), "{e}"),
+        Err(Error::Broker(e)) => assert_eq!(e.code(), Some("broker_too_large")),
         other => panic!("{other:?}"),
     }
     // A fetch whose bundle would be 5000 bytes: the sandbox's `main` is at a commit the local

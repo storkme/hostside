@@ -1275,7 +1275,7 @@ async fn files_round_trip_and_rules() {
     assert_eq!((r.status, r.code().as_str()), (404, "broker_no_such_file"));
     let r = h.call("assistant", "GET", &put(&name, ""), None).await;
     assert_eq!(r.code(), "broker_bad_request", "path is required");
-    // Past the byte cap a read breaks rather than looking whole.
+    // Past the byte cap a read is refused before its file bytes.
     {
         let mut f = h.fake.lock().unwrap();
         let id = h.vm_id(&name);
@@ -1283,7 +1283,8 @@ async fn files_round_trip_and_rules() {
     }
     let big_path = put(&name, "?path=big");
     let big = Req::new("GET", &big_path);
-    assert!(h.try_send("assistant", &big).await.is_err());
+    let r = h.send("assistant", &big).await;
+    assert_eq!((r.status, r.code().as_str()), (413, "broker_too_large"));
 
     let h2 = start_with(|s| {
         s.replace(

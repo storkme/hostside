@@ -2297,6 +2297,10 @@ async fn sandbox_op(
                 .timed("files", async { unless_gone(&meta.hangup, opened).await })
                 .await
                 .unwrap_or_else(|| Err(BrokerError::client_gone()))?;
+            let cap = app.cfg.limits.stream_byte_cap;
+            if size > cap {
+                return Err(BrokerError::too_large(format!("the file is over the broker's limit of {cap} bytes")));
+            }
             // The body may end later or be dropped by its client. Its finish guard audits
             // the bytes actually forwarded and whether the guest's END was complete.
             meta.audited = true;
@@ -4307,9 +4311,8 @@ fn under_sb_dir(path: &str) -> bool {
     parts.len() >= 2 && parts[0] == "work" && parts[1] == ".sb"
 }
 
-/// A file's bytes from the agent's `data` frames, unbuffered. Past the byte
-/// cap the body is aborted, so a client sees a broken transfer rather than a
-/// short file that looks whole. The agent announced the file's `size`: a
+/// A file's bytes from the agent's `data` frames, unbuffered. The agent
+/// announced the file's `size`: a
 /// transfer that ends without its `end` frame, that sends more than `size`,
 /// that ends with less, or that stalls past the idle deadline is aborted the
 /// same way (SEC-BOUND-03), never closed as a clean 200 that a client would
@@ -4325,13 +4328,10 @@ fn raw_stream(
     let mut finish = Finish::new(ctx, "files_get", row, 0, slot);
     finish.file_audit = Some((path, false));
     let fin = Arc::new(std::sync::Mutex::new(finish));
-    let cap = ctx.app.cfg.limits.stream_byte_cap;
-    let app = ctx.app.clone();
-    let client = ctx.client.clone();
     let sandbox = row.name.clone();
     let deadline = tokio::time::Instant::now() + crate::agent::waits(crate::KILL_END_WAIT);
     let s = futures_util::stream::unfold((ag, 0u64, deadline), move |(mut ag, mut got, mut deadline)| {
-        let (fin, app, client, sandbox) = (fin.clone(), app.clone(), client.clone(), sandbox.clone());
+        let (fin, sandbox) = (fin.clone(), sandbox.clone());
         async move {
             let broken = |why: &'static str, next: (Agent, u64, tokio::time::Instant)| {
                 warn!(sandbox = %sandbox, why, "file read aborted; the body is broken off");
@@ -4350,13 +4350,6 @@ fn raw_stream(
                         return broken("more bytes than the file's announced size", (ag, got, deadline));
                     }
                     let mut f = fin.lock().unwrap_or_else(|e| e.into_inner());
-                    if f.sent.saturating_add(payload.len() as u64) > cap {
-                        drop(f);
-                        let l = [("client", client.as_ref()), ("op", "files_get")];
-                        app.metrics.inc("hostside_stream_truncated_total", &l);
-                        warn!(sandbox = %sandbox, cap, "file read aborted at the byte cap");
-                        return Some((Err(std::io::Error::other("byte cap reached")), (ag, got, deadline)));
-                    }
                     f.sent += payload.len() as u64;
                     drop(f);
                     got += payload.len() as u64;

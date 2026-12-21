@@ -645,3 +645,13 @@ mod tests {
         assert_eq!(hint(&Error::other("cannot connect")), None);
     }
 }
+
+#[cfg(test)]
+mod download_cap_display_test {
+    #[test]
+    fn displays_the_brokers_download_limit() {
+        let body = bytes::Bytes::from_static(br#"{"error":{"code":"broker_too_large","message":"the file is over the broker's limit of 2097152 bytes"}}"#);
+        let message = super::refusal(413, body).to_string();
+        assert!(message.contains("the file is over the broker's limit of 2097152 bytes"), "{message}");
+    }
+}

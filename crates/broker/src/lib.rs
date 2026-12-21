@@ -120,6 +120,9 @@ pub struct App {
     /// The commands whose end is being asked for after a SIGKILL (`kill_sent`), by sandbox
     /// and id: one asking each.
     ends_due: Mutex<HashSet<(i64, String)>>,
+    /// Rows whose revoke the start owes its runner again (HS-208), each until it is applied: the
+    /// sweep retries what is left.
+    revoke_owed: Mutex<HashSet<i64>>,
     /// The creates in flight (a `starting` row whose guest the runner is being asked for), by
     /// row: [`Creating`] holds a place from `insert_starting` until the row is promoted or
     /// failed, and the sweep never fails such a row as stale or deletes its guest (HS-224).
@@ -2283,6 +2286,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         cmd_ended: Notify::new(),
         grant_due: Notify::new(),
         ends_due: Mutex::new(HashSet::new()),
+        revoke_owed: Mutex::new(HashSet::new()),
         creating: Mutex::new(HashSet::new()),
         uploads_active: Mutex::new(HashMap::new()),
         long,
@@ -2344,6 +2348,9 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             warn!(held, "sandboxes are held by an operator's stop, but config has no [control]: nothing can release them, so their clients can neither resume nor delete them and the sweep keeps them");
         }
     }
+
+    // A revoke a crash cut short, before any socket can carry a call.
+    control::revoke_at_start(&app).await.map_err(|e| format!("revoked sandboxes not read: {e}"))?;
 
     let mut grant_timer = grant_time::Timer::default();
     let grant_wait = grant_timer.pass(&app).await;
@@ -2585,6 +2592,7 @@ mod tests {
             cmd_ended: Notify::new(),
             grant_due: Notify::new(),
             ends_due: Mutex::new(HashSet::new()),
+            revoke_owed: Mutex::new(HashSet::new()),
             creating: Mutex::new(HashSet::new()),
             uploads_active: Mutex::new(HashMap::new()),
             long: HashMap::new(),

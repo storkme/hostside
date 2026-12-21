@@ -214,6 +214,82 @@ async fn revoke(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Brok
     }
 }
 
+/// How long the broker's start, or a sweep pass, waits for the revokes it applies again.
+const OWED_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// At the broker's start, before any socket is bound: the revoke again for every running
+/// sandbox marked revoked (HS-208). The mark is written before the runner is asked, so a
+/// broker that died between the two left the runner holding what the row says is gone.
+pub(crate) async fn revoke_at_start(app: &Arc<App>) -> rusqlite::Result<()> {
+    let ids: Vec<i64> = app
+        .db()
+        .conn
+        .prepare("SELECT id FROM sandboxes WHERE status = 'running' AND revoked = 1 ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(&ids);
+    revoke_owed(app, ids).await;
+    Ok(())
+}
+
+/// Applies owed revokes, all at once, and waits [`OWED_WAIT`] for them at most: what is not
+/// done by then goes on by itself, each under its sandbox's lock, to the runner client's own
+/// limits. An id leaves `App::revoke_owed` only once its revoke is applied (or its row owes
+/// none), so one that fails, or whose task ends any other way, is there for the next sweep.
+pub(crate) async fn revoke_owed(app: &Arc<App>, ids: Vec<i64>) {
+    let mut calls = tokio::task::JoinSet::new();
+    for id in ids {
+        let app = app.clone();
+        calls.spawn(async move {
+            // An earlier try may still hold the sandbox: this one gives its turn up, and the
+            // id stays owed.
+            let Ok(_held) = tokio::time::timeout(OWED_WAIT, app.lock(id)).await else {
+                return;
+            };
+            // Applied by that earlier try, meanwhile.
+            if !app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+                return;
+            }
+            if revoke_again(&app, id).await {
+                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            }
+        });
+    }
+    let all = async {
+        while let Some(done) = calls.join_next().await {
+            if let Err(e) = done {
+                error!(error = %e, "a revoke did not finish; it is still owed");
+            }
+        }
+    };
+    if tokio::time::timeout(OWED_WAIT, all).await.is_err() {
+        warn!(left = calls.len(), "a runner is slow to answer; these revokes finish by themselves");
+        calls.detach_all();
+    }
+}
+
+/// The revoke of one row once more, by the revoke's own running half; the caller holds the
+/// sandbox's lock. `false`: it is still owed. A row no longer running and revoked owes none.
+async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
+    let row = match app.row(id) {
+        Ok(row) => row,
+        Err(e) => {
+            warn!(code = e.code, error = %e.message, "a revoked sandbox's row was not read; its revoke is still owed");
+            return false;
+        }
+    };
+    if row.status != "running" || !row.revoked {
+        return true;
+    }
+    match revoke_running(app, &row).await {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(client = %row.client, sandbox = %row.name, code = e.code, error = %e.message, "a revoke was not applied again; the sandbox may still hold what was revoked");
+            false
+        }
+    }
+}
+
 /// The running half of a revoke.
 async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerError> {
     let prev = row.profile.clone();

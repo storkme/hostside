@@ -284,6 +284,7 @@ async fn pass(app: &Arc<App>, now: i64) {
     }
     let (listed, answered, healths) = list(app).await;
     reconcile(app, &listed, &answered).await;
+    revokes_owed(app, &answered).await;
     // The disks awaiting deletion: a replaced environment's old disk, a deleted one's, whose
     // runner's delete has not yet answered 204 or not_found. The runners where one went have
     // their health read again before the disk pressure is judged there.
@@ -297,6 +298,20 @@ async fn pass(app: &Arc<App>, now: i64) {
     persistent(app, now).await;
     reclaim_disk(app, now, &healths, &freed).await;
     notices(app, now);
+}
+
+/// The revokes still owed from the start (`control::revoke_at_start`), once their runner
+/// answers. One whose runner the config no longer has is tried too: that fails, and its log
+/// line is how the operator learns of it.
+async fn revokes_owed(app: &Arc<App>, answered: &HashSet<String>) {
+    let mut owed: Vec<i64> = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    owed.retain(|id| {
+        app.row(*id).is_ok_and(|row| {
+            let away = |r: &String| app.runners_map().contains_key(r) && !answered.contains(r);
+            row.status != "running" || !row.runner.as_ref().is_some_and(away)
+        })
+    });
+    crate::control::revoke_owed(app, owed).await;
 }
 
 async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) {

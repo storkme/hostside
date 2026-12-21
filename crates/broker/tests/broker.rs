@@ -2869,7 +2869,10 @@ async fn a_guest_the_runner_no_longer_has_is_gone() {
 
 /// A caller's copy of the row can be stale: a stop that finished meanwhile
 /// has counted the session's end, so the same session is not counted again as
-/// `gone`; the end is counted by the one transition that makes it.
+/// `gone`; the end is counted by the one transition that makes it. HS-230: the
+/// same transition counts its CPU as lost, once — a session whose guest its
+/// runner no longer has gets no `session` audit row and no ledger entry, so the metric is what
+/// says so, beside `hostside_guest_ends_total{reason="gone"}`.
 #[tokio::test]
 async fn a_stale_row_is_not_counted_gone_twice() {
     let h = start().await;
@@ -2881,18 +2884,60 @@ async fn a_stale_row_is_not_counted_gone_twice() {
         };
         (n("stop"), n("gone"))
     };
+    let lost = |m: &str| -> i64 {
+        m.lines()
+            .find_map(|l| l.strip_prefix("hostside_usage_lost_total "))
+            .map_or(0, |v| v.parse().unwrap())
+    };
+    let m = h.metrics().await;
+    assert!(m.contains("hostside_usage_lost_total 0"), "at 0 from the start: {m}");
     let kept = h.create("chatbot-a", json!({"persistent": true})).await;
     h.stop("chatbot-a", &kept).await;
     assert_eq!(ends(&h.metrics().await), (1, 0));
+    assert_eq!(lost(&h.metrics().await), 0, "an end with usage counts none");
     // A caller that read the row while it ran finds the runner without the guest.
     h.app.guest_missing_as_seen(&kept, "running");
     assert_eq!(h.status_of(&kept), "gone");
     assert_eq!(ends(&h.metrics().await), (1, 0), "the stop was counted; the stale status does not count it again");
+    assert_eq!(lost(&h.metrics().await), 0, "no transition, nothing counted");
     // A row that really is running counts once, and a second finding of it not at all.
     let live = h.create("chatbot-a", json!({})).await;
+    let charged = h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage");
+    let session_rows = h.sql::<i64>("SELECT COUNT(*) FROM audit WHERE kind = 'session'");
     h.app.guest_missing_as_seen(&live, "running");
     h.app.guest_missing_as_seen(&live, "running");
     assert_eq!(ends(&h.metrics().await), (1, 1));
+    assert_eq!(lost(&h.metrics().await), 1, "once at the transition that made it: {}", h.metrics().await);
+    // And no end is recorded for it: no new `session` audit row, no ledger entry (HS-230).
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM audit WHERE kind = 'session'"), session_rows);
+    assert_eq!(h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage"), charged, "a guest gone with its CPU charges nothing");
+}
+
+/// HS-230: a client's call may find the guest missing while the sweep asks the runner about it:
+/// the row's one move to `gone` is counted, and said, once.
+#[tokio::test]
+async fn a_guest_found_gone_by_a_call_during_the_sweep_is_counted_once() {
+    let h = start().await;
+    let name = h.create("chatbot-a", json!({})).await;
+    let vm = h.vm_id(&name);
+    let held = common::fake_runner::Hold::new(format!("GET /v1/vms/{vm}"));
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.remove(&vm);
+        f.holds.push(held.clone());
+    }
+    let meanwhile = async {
+        held.reached.notified().await;
+        h.app.guest_missing_as_seen(&name, "running");
+        held.open.notify_one();
+    };
+    tokio::join!(h.sweep(0), meanwhile);
+    assert_eq!(h.status_of(&name), "gone");
+    let m = h.metrics().await;
+    for line in ["hostside_usage_lost_total 1", "hostside_guest_ends_total{reason=\"gone\"} 1"] {
+        assert!(m.lines().any(|l| l == line), "{line}: {m}");
+    }
+    assert_eq!(h.notices("chatbot-a").await.iter().filter(|n| n["sandbox"] == json!(name)).count(), 1, "one notice");
 }
 
 #[tokio::test]

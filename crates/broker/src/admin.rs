@@ -468,6 +468,11 @@ fn what_base(r: &AuditRow) -> String {
                 text(&u["egress_bytes"]),
                 text(&u["ingress_bytes"])
             );
+            // HS-230: the end came with no usage, so the CPU above is the table's dash: the
+            // session was charged nothing, and this says so.
+            if d["usage_lost"] == true {
+                out += "; usage lost";
+            }
             let shown: Vec<String> = d["names"]
                 .as_object()
                 .map(|m| {
@@ -883,7 +888,7 @@ mod tests {
         db.audit(1, "a", Some("sb"), kind::CONNECTION, None, &row).unwrap();
         db.audit(2, "a", Some("sb"), kind::CONNECTION, None, &json!({"session": "s-1", "host": null, "port": null, "outcome": "greeting", "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 1_500})).unwrap();
         db.audit(3, "a", Some("sb"), kind::CONNECTION_TOTAL, None, &json!({"session": "s-1", "count": 2, "egress_bytes": 7, "ingress_bytes": 9, "duration_ms": 11})).unwrap();
-        db.audit(4, "a", Some("sb"), kind::SESSION, None, &json!({"session": "s-1", "end": "stop", "runner_reason": "halt", "usage": {}, "connections": "on", "connections_lost": true, "connections_capped": true})).unwrap();
+        db.audit(4, "a", Some("sb"), kind::SESSION, None, &json!({"session": "s-1", "end": "stop", "runner_reason": "halt", "usage": {}, "usage_lost": true, "connections": "on", "connections_lost": true, "connections_capped": true})).unwrap();
         assert!(kind::ALL.contains(&kind::CONNECTION_TOTAL));
         let all = query(&db.conn, None, None, None, None).unwrap();
         let kinds: Vec<&str> = all.iter().map(|r| r.kind.as_str()).collect();
@@ -896,7 +901,7 @@ mod tests {
         assert_eq!(what(&records[0]), "s-1 h.example.net port 443: both_fin, out 10 bytes, in 20 bytes, 0.0s");
         assert_eq!(what(&records[1]), "s-1 - port -: greeting, out 0 bytes, in 0 bytes, 1.5s", "a host or port not known shows as the table's dash");
         assert_eq!(what(&all[0]), "s-1: 2 attempts without a row, out 7 bytes, in 9 bytes, 0.0s");
-        assert_eq!(what(&all[1]), "s-1 ended stop (halt): cpu - ms, - ms, out - bytes, in - bytes; connections on (lost, capped)");
+        assert_eq!(what(&all[1]), "s-1 ended stop (halt): cpu - ms, - ms, out - bytes, in - bytes; usage lost; connections on (lost, capped)");
         let off = AuditRow { kind: kind::SESSION.into(), details: json!({"session": "s-2", "end": "stop", "runner_reason": "halt", "usage": {}, "connections": "off"}), ..AuditRow { id: 0, at: 0, client: String::new(), sandbox: None, kind: String::new(), details: Value::Null } };
         assert_eq!(what(&off), "s-2 ended stop (halt): cpu - ms, - ms, out - bytes, in - bytes; connections off", "no flag when none is set");
     }

@@ -3596,7 +3596,15 @@ error.
   `broker_bad_request` (*Refusals*).
 - The ledger sums each ended session's CPU: the runner's
   `last_end.usage.cpu_usec / 1000`, read from the stop's answer (or the
-  sweep's list, for a session that ended on its own).
+  sweep's list, for a session that ended on its own). A session whose end
+  came with no usage is charged nothing, and no estimate stands in for it
+  (HS-230): it is free against the caps below, its audit row says
+  `usage_lost: true`, and `hostside_usage_lost_total` counts it, as it
+  counts a running sandbox whose guest its runner no longer has — charged
+  nothing either, its end recorded by no ledger entry at all (*Metrics*;
+  how an operator sees it). A session whose end names a figure is charged
+  that figure, even where its network counts were lost with it (a
+  `runner_restart` end names the last figure the runner sampled).
 - **Caps are checked at create, resume and cmd** against the ledger. When a
   cap is reached, those calls are refused with `broker_quota`.
   - The runner reports usage only when a session ends, so the ledger holds
@@ -4423,7 +4431,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
-| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
+| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-230: an end that came with no usage also has `usage_lost: true` — its CPU is not known, so nothing was charged for it, and no estimate stands in (*Budgets and caps*) — while `counts_lost` keeps its own meaning, the session's network counts; each key is left out when false. A guest its runner no longer has gets no `session` row at all, and its lost usage is counted in `hostside_usage_lost_total` alone (*Metrics*). HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
 | `connection` | one connection attempt of a session that kept its records (HS-111): `session`, `host` (normalised hostname or null), `port` (or null), `outcome` (a word of the closed vocabulary), `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the attempt's start; shown only with `--kind connection` |
 | `connection_total` | a session's total of the connection attempts without a row of their own (HS-111), one row when any were omitted: `session`, `count`, `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the earliest start among them |
 | `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); `until` (the end time by name, unix ms) when the change set a time limit, and a removal the broker made because a time limit passed has `by: "time_limit"` (*A grant with a time limit*); a control revoke has `by: "control"`, and `own_revoked` (the names of the client's own capabilities it took, sorted) when it took any, and no `own` (*A client's own capabilities*); a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
@@ -4515,7 +4523,8 @@ runner's list in `ps` answers the broker's uid alone.
   counts and duration; `connection_total` WHAT shows session, omitted count,
   summed byte counts and duration; `--kind connection_total` selects totals;
   unfiltered output includes totals and the session's connection summary
-  (`; connections on (lost, capped)`, or `; connections off`). The JSON form
+  (`; connections on (lost, capped)`, or `; connections off`), and before it
+  `; usage lost` when the session's CPU was not known (HS-230). The JSON form
   carries the same details. A `profile` row's WHAT prints a list
   of profiles as its names joined by `+`, where one name was
   (`profile deps-rust+github`; a change `github -> deps-rust+github`), and
@@ -4783,6 +4792,17 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `gone` | the runner no longer had a running sandbox's guest |
 | `other` | an end the runner gave a word the broker does not know |
 | `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`); its series is there from the start only when `[control]` is configured (*Control socket*) |
+
+`hostside_usage_lost_total` counts each session whose active CPU the
+broker could not charge because it was not known (HS-230): an end ledgered
+with no usage, and a running sandbox whose guest its runner no longer had —
+that one's end is recorded by no row at all (no `session` audit row, no
+ledger entry), so the counter, with `hostside_guest_ends_total{reason="gone"}`
+and the row's `gone`, is what an operator reads. No labels; 0 from the
+start; once per session, counted only once the transaction that ledgered
+its end has committed, so an end that fails and is retried counts once
+(the audit's `session` row for the first case says `usage_lost: true`,
+*The audit*; *Budgets and caps* says what is charged).
 
 `hostside_commands_total{client,outcome}` counts each command's end
 once, whoever records it first (its stream, a wait, the watcher, a stop),

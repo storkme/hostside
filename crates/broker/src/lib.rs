@@ -202,6 +202,9 @@ pub(crate) struct Ended {
     client: String,
     refused: Vec<(&'static str, i64)>,
     cap_refused: Vec<(&'static str, i64)>,
+    /// The session's CPU was not charged, its usage not known (HS-230): counted in
+    /// `hostside_usage_lost_total` here, so only once the transaction committed.
+    usage_lost: bool,
 }
 
 impl Ended {
@@ -211,6 +214,9 @@ impl Ended {
         }
         for (word, n) in &self.cap_refused {
             metrics.add("hostside_cap_refusals_total", &[("client", self.client.as_str()), ("word", word)], *n);
+        }
+        if self.usage_lost {
+            metrics.add("hostside_usage_lost_total", &[], 1);
         }
     }
 }
@@ -1029,9 +1035,12 @@ impl App {
     /// reports it), `connections_lost: true` when the records are not whole (the runner's
     /// answer said so, a record was not the proxy's, the answer never came, or the counts
     /// themselves were lost) and `connections_capped: true` when attempts were omitted; each
+    /// left out when false. It says `usage_lost: true` when its end came with no usage, so
+    /// its CPU is not known and nothing was charged for it, never an estimate (HS-230);
     /// left out when false. A failure is given back, so the caller's transaction is not
     /// committed: the end is retried, never recorded half. The metrics to count are given
-    /// back to be counted once it is.
+    /// back to be counted once it is (`hostside_usage_lost_total` with the refusals,
+    /// `Ended::count`).
     pub(crate) fn session_ended(
         &self,
         db: &Db,
@@ -1043,6 +1052,17 @@ impl App {
     ) -> rusqlite::Result<Ended> {
         let end = guest.and_then(|g| g.last_end.as_ref());
         let usage = end.and_then(|e| e.usage.as_ref());
+        // HS-230: a CPU the end does not name is not known, so it is not charged, and no
+        // estimate stands in for it: the session is free against `cpu_day` and `cpu_month`,
+        // and said so — the row's `usage_lost` below, and `hostside_usage_lost_total` once
+        // this transaction has committed. An end whose usage exists is charged what it
+        // reads, whatever else went with it: the runner reads the guest's cgroup at the end
+        // and samples it every few seconds while it runs, so a figure that arrives is a
+        // reading even where the network counts were lost (a `runner_restart` end's is the
+        // last one sampled, partial at worst). Only for a guest whose cgroup never was does
+        // the runner fall back to a 0 that means unknown, with no word that says so
+        // (crates/runner/src/runtime.rs, `last_end_of`'s `unwrap_or(0)`): the broker cannot
+        // tell it from a genuine 0, so it is charged as it reads.
         match usage.map(|u| u.cpu_usec / 1000) {
             Some(ms) => db.add_usage(&row.client, &day(now()), ms)?,
             None => warn!(sandbox = %row.name, "an ended session without usage; not recorded"),
@@ -1077,6 +1097,10 @@ impl App {
             if !caps.as_object().is_none_or(|m| m.is_empty()) {
                 details["caps"] = caps;
             }
+        }
+        if usage.is_none() {
+            // HS-230: no usage, no charge: the row says so, an empty usage would not.
+            details["usage_lost"] = json!(true);
         }
         // HS-111: the setting the session ran with, as the runner's guest object reports it
         // (never the config as it stands now). A boot that was asked the setting and ran
@@ -1117,7 +1141,7 @@ impl App {
         }
         let refused = refused.into_iter().map(|(w, n)| (w, i64::try_from(n).unwrap_or(i64::MAX))).collect();
         let cap_refused = cap_refused.into_iter().map(|(w, n)| (w, i64::try_from(n).unwrap_or(i64::MAX))).collect();
-        Ok(Ended { client: row.client.clone(), refused, cap_refused })
+        Ok(Ended { client: row.client.clone(), refused, cap_refused, usage_lost: usage.is_none() })
     }
 
     /// A session's usage as `/v1`'s stop answer has it.
@@ -1398,6 +1422,11 @@ impl App {
     }
 
     /// The runner does not have the row's guest: the row is `gone`.
+    ///
+    /// No end is recorded for such a session (HS-230): no `session` audit row and no ledger
+    /// entry — the audit shows only what it held before, and the metric
+    /// `hostside_usage_lost_total` (counted here, once, at the transition) with
+    /// `hostside_guest_ends_total{reason="gone"}` is what says its CPU went uncharged.
     pub(crate) fn guest_missing(&self, row: &Row) -> BrokerError {
         // The end is counted by the transition that makes it, never by the
         // caller's copy of the row, which a watcher or the sweep may have
@@ -1409,6 +1438,11 @@ impl App {
         let marked = ran + other;
         if ran == 1 {
             self.count_end(end::GONE, None, Some(&row.name), None);
+            // HS-230: the session's CPU went with the guest, and no end is recorded for one
+            // its runner no longer has — no `session` audit row, no ledger entry: the audit
+            // shows only what it held before. The metric, with the `gone` end above and the
+            // row's `gone` state, is what says so, once, here at the transition.
+            self.metrics.inc("hostside_usage_lost_total", &[]);
         }
         if marked == 1 {
             self.room_freed_by(&row.client, row.runner.as_deref(), None);
@@ -2308,6 +2342,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         env_reclaim_gate: Default::default(),
     });
     app.metrics.add("hostside_orphans_total", &[], 0);
+    app.metrics.add("hostside_usage_lost_total", &[], 0);
     app.metrics.set("hostside_foreign_sandboxes", &[], 0);
     for reason in end::ALL {
         app.metrics.add("hostside_guest_ends_total", &[("reason", reason)], 0);

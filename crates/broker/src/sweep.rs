@@ -430,11 +430,21 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             }
             // A running session lost so ended without counts: an earlier session's are not
             // kept for it (SPEC.md, *The network counts*); a stopped one's last are its own.
-            if app.db().mark_gone(row.id).is_err() {
+            // What this call moved, not the row as it was read: a client's call to the guest's
+            // agent holds no row lock, and may have found it missing and marked the row while
+            // the runner was asked above (`App::guest_missing`, which has then said all this).
+            let Ok((ran, other)) = app.db().mark_gone(row.id) else {
+                continue;
+            };
+            if ran + other == 0 {
                 continue;
             }
-            if now.status == "running" {
+            if ran == 1 {
                 app.count_end(end::GONE, None, Some(&now.name), None);
+                // HS-230: the CPU went with the guest, and no end is recorded for one its
+                // runner no longer has — no `session` audit row, no ledger entry. The metric, with
+                // the `gone` end above, is what says so, once, here at the transition.
+                app.metrics.inc("hostside_usage_lost_total", &[]);
             }
             app.room_freed_by(&now.client, now.runner.as_deref(), None);
             act(app, "gone");

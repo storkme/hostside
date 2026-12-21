@@ -217,6 +217,9 @@ async fn running_waiter_is_served_when_sweep_finds_guest_gone() {
     h.sweep(0).await;
     assert_eq!(pending.await.unwrap().status, 201);
     assert_eq!(h.app.waiting_calls(), 0);
+    // HS-230: the lost session's CPU counts as lost here too, once — no end is recorded
+    // for a guest its runner no longer has.
+    assert!(h.metrics().await.contains("hostside_usage_lost_total 1"), "{}", h.metrics().await);
 }
 
 #[tokio::test]

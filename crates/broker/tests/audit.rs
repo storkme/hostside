@@ -427,23 +427,32 @@ async fn a_session_whose_counts_were_lost_says_so_in_its_row() {
     assert_eq!(s.details["counts_lost"], true, "{}", s.details);
     assert!(s.details.get("names").is_none() && s.details.get("caps").is_none(), "{}", s.details);
     assert_eq!(s.details["usage"]["egress_bytes"], 7555, "its usage stays: {}", s.details);
+    // The usage was there: its CPU is charged, and the row does not say it was lost (HS-230).
+    assert!(s.details.get("usage_lost").is_none(), "{}", s.details);
+    assert_eq!(h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage"), 1433);
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(0), "{}", h.metrics().await);
     // The next session's counts are read: its row has them, and no `counts_lost`.
     h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().next_counts_lost = false;
     assert_eq!(h.call(me, "POST", &sb(&name, "/resume"), None).await.status, 200);
     h.stop(me, &name).await;
     let s = &of_kind(&h, "session")[1];
     assert!(s.details.get("counts_lost").is_none(), "{}", s.details);
+    assert!(s.details.get("usage_lost").is_none(), "an ordinary end says neither: {}", s.details);
     assert_eq!(s.details["names"]["github.com"]["granted"], 2, "{}", s.details);
     assert_eq!(s.details["caps"]["github.pr"]["granted"], 2, "{}", s.details);
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(0), "an end with usage counts none");
 }
 
 /// HS-59: a session whose end came with no usage (the runner reports its guest stopped with no
 /// last end: a start it reconciled to stopped, an older runner) read no counts: its row says
-/// `counts_lost`, with neither names nor caps, as for counts that were lost.
+/// `counts_lost`, with neither names nor caps, as for counts that were lost. HS-230: its CPU
+/// is not known, so nothing is charged for it and the row says `usage_lost`; the metric
+/// counts the session once.
 #[tokio::test]
 async fn a_session_whose_end_had_no_usage_says_its_counts_were_lost() {
     let h = start().await;
     let me = "chatbot-a";
+    assert!(h.metrics().await.contains("hostside_usage_lost_total 0"), "at 0 from the start: {}", h.metrics().await);
     let name = h.create(me, json!({"profile": "github", "persistent": true})).await;
     {
         let mut f = h.fake.lock().unwrap();
@@ -457,8 +466,51 @@ async fn a_session_whose_end_had_no_usage_says_its_counts_were_lost() {
     let s = &of_kind(&h, "session")[0];
     assert_eq!(s.sandbox.as_deref(), Some(name.as_str()));
     assert_eq!(s.details["counts_lost"], true, "{}", s.details);
+    assert_eq!(s.details["usage_lost"], true, "{}", s.details);
     assert!(s.details.get("names").is_none() && s.details.get("caps").is_none(), "{}", s.details);
     assert!(s.details["usage"]["egress_bytes"].is_null(), "no usage: {}", s.details);
+    // Free against the ledger: nothing was charged, and no estimate stands in.
+    assert_eq!(h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage"), 0);
+    // Counted once, and only now that the end's transaction committed.
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1), "{}", h.metrics().await);
+    // A second pass writes and counts nothing: the end is already there.
+    h.sweep(0).await;
+    assert_eq!(of_kind(&h, "session").len(), 1);
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1));
+}
+
+/// HS-230: an end whose write fails is not counted at all — the metric waits for the
+/// transaction that ledgers the end, as the refusals do — and the end is retried (HS-111):
+/// once it can be written, whole, it is counted once, never once per try.
+#[tokio::test]
+async fn a_usage_lost_end_that_is_retried_is_counted_once() {
+    let h = start().await;
+    let me = "chatbot-a";
+    let name = h.create(me, json!({"persistent": true})).await;
+    // The session's end, as the sweep will find it: no usage at all (HS-230's case).
+    let vm = h.vm_id(&name);
+    {
+        let mut f = h.fake.lock().unwrap();
+        let v = f.vms.get_mut(&vm).unwrap();
+        v.state = "stopped".into();
+        v.last_end = None;
+    }
+    h.sql_exec("CREATE TRIGGER no_session BEFORE INSERT ON audit WHEN NEW.kind = 'session' BEGIN SELECT RAISE(ABORT, 'refused'); END", []);
+    let stopped = h.call(me, "POST", &sb(&name, "/stop"), None).await;
+    assert_eq!((stopped.status, stopped.json()["error"]["code"].as_str()), (500, Some("broker_internal")), "not a stop that succeeded: {}", String::from_utf8_lossy(&stopped.body));
+    assert_eq!(h.status_of(&name), "running", "the row runs on, the end unrecorded");
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(0), "nothing counted while nothing was written: {}", h.metrics().await);
+    h.sql_exec("DROP TRIGGER no_session", []);
+    // The sweep finds the runner's guest stopped and records the end whole.
+    h.sweep(0).await;
+    assert_eq!(h.status_of(&name), "stopped");
+    let s = &of_kind(&h, "session")[0];
+    assert_eq!(s.details["usage_lost"], true, "{}", s.details);
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1), "{}", h.metrics().await);
+    // The retried end is the one that counted: a pass that writes nothing adds nothing.
+    h.sweep(0).await;
+    assert_eq!(of_kind(&h, "session").len(), 1);
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1));
 }
 
 #[tokio::test]

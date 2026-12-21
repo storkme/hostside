@@ -410,8 +410,9 @@ async fn a_running_resume_refuses_grants_as_a_grants_change_does() {
     let h = start_all().await;
     let name = h.create("foreman", json!({})).await;
     let _again = restart(&h, |s| format!("{s}\n[clients.foreman.grants.\"local.kv\"]\negress = false\nscope = {{ prefix = \"tmp/\" }}\n")).await;
+    // Not `last_used`: any call of the client's sets it, in seconds, a refused one too.
     let row = |h: &H| -> String {
-        h.sql(&format!("SELECT quote(status) || quote(grants) || quote(grant_scopes) || quote(grant_limits) || quote(grant_until) || quote(last_used) || quote(names) FROM sandboxes WHERE name = '{name}'"))
+        h.sql(&format!("SELECT quote(status) || quote(grants) || quote(grant_scopes) || quote(grant_limits) || quote(grant_until) || quote(names) FROM sandboxes WHERE name = '{name}'"))
     };
     let (before, sent) = (row(&h), h.reqs().len());
     let body = json!({"grants": ["local.kv"]});

@@ -512,13 +512,14 @@ fn error_debug_lines_hold_no_peer_text() {
         message: format!("{secret} message"),
         grant: Some((format!("{secret}_grant"), "word".into())),
         own: Some(Box::new(RefusedOwn(format!("{secret}_where"), "per_day".into()))),
+        reason: None,
     };
     let d = format!("{e:?}");
     assert!(d.contains("internal") && d.contains("500"), "{d}");
     assert!(!d.contains(secret), "{d}");
     assert_eq!(e.shape(), ("refused", Some(500)));
     // A code off the runner API's list is closed too, and an `Unreachable`'s text is not printed.
-    let e = RunnerError::Refused { status: 400, code: format!("Bad-{secret}"), message: String::new(), grant: None, own: None };
+    let e = RunnerError::Refused { status: 400, code: format!("Bad-{secret}"), message: String::new(), grant: None, own: None, reason: None };
     let d = format!("{e:?}");
     assert!(d.contains("other") && !d.contains(secret), "{d}");
     let d = format!("{:?}", RunnerError::Unreachable(format!("the runner said {secret}")));
@@ -533,7 +534,7 @@ fn error_debug_lines_hold_no_peer_text() {
     let e = AgentError::Refused { code: format!("Bad-{secret}"), message: format!("{secret} message") };
     let d = format!("{e:?}");
     assert!(d.contains("other") && !d.contains(secret), "{d}");
-    let e = AgentError::Runner(RunnerError::Refused { status: 404, code: "not_found".into(), message: format!("{secret} message"), grant: None, own: None });
+    let e = AgentError::Runner(RunnerError::Refused { status: 404, code: "not_found".into(), message: format!("{secret} message"), grant: None, own: None, reason: None });
     let d = format!("{e:?}");
     assert!(d.contains("not_found") && d.contains("404") && !d.contains(secret), "{d}");
     assert_eq!(e.shape(), ("refused", None, Some(404)));

@@ -440,11 +440,13 @@ async fn a_call_moves_from_running_to_capacity_without_losing_order() {
     let later = spawn_create(&h, "chatbot-b", json!({"disk_mib": 2048, "wait_ms": 10000}));
     wait_queued(&h, 2).await;
     h.stop("assistant", &group_occupant).await;
-    // Do not merely observe the old queue length: wait for the actual move.
+    // Do not merely observe the old queue length: wait for the actual move. The runner's
+    // refusal here is its total-disk one (HS-232), so the row says `disk` in the capacity
+    // queue where it said `capacity` before that change.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let status = h.call("chatbot-a", "GET", "/v1/status", None).await;
-            if status.json()["waiting"][0]["waits_for"] == "capacity" { break; }
+            if status.json()["waiting"][0]["waits_for"] == "disk" { break; }
             tokio::task::yield_now().await;
         }
     }).await.unwrap();

@@ -1363,7 +1363,8 @@ the call failed and made nothing), `too_long` (400: a deadline further than
 `max_lifetime_secs` after the session's start), `too_big` (400: the guest
 would not fit on this host even if it ran nothing else), `limit` (429: room
 that can clear: no slot, no memory budget, the state filesystem below its
-reserve, or aggregate disk room),
+reserve, or aggregate disk room, whose body alone of the four adds
+`"reason": "disks_full"`, HS-232),
 `boot_failed` (502), `internal` (500),
 two about grants, since HS-9: `no_capabilities` (400: `cap_enabled` was
 asked of a runner with no capability setup, its `cap_*` keys missing) and
@@ -1387,7 +1388,12 @@ new, copied-grown or grown disk over `disk_mib_max`, a guest whose own memory
 cost is over the whole memory budget, and a disk over `disks_max_bytes`.
 The answer names the maximum it exceeds. `limit` means the same request
 could fit if this host ran nothing else. The state filesystem below its
-reserve stays `limit`. A broker maps `too_big` to `broker_bad_request`,
+reserve stays `limit`. A `limit` whose room was the sum of the disks held
+(stopped and kept guests and environments included) carries
+`"reason": "disks_full"`: its message keeps the sum for the operator, and a
+broker paired with this runner reads only the word, to tell the client the
+disks are what is full — a sandbox ending frees no disk, deleting one does.
+A broker maps `too_big` to `broker_bad_request`,
 naming the host maximum; a broker paired with an older runner still receives
 `limit` for these cases and maps it to `broker_quota`, `cap: "capacity"`.
 

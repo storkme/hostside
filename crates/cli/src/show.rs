@@ -879,11 +879,13 @@ mod tests {
     fn status_prints_waiting_calls_and_omits_an_empty_or_old_key() {
         let calls = json!({"waiting": [
             {"kind": "create", "waits_for": "running", "arrived_at": "2026-12-14T12:00:00Z", "wait_until": "2026-12-14T12:10:00Z", "ahead": 0},
-            {"kind": "resume", "sandbox": "sw-c-1", "waits_for": "capacity", "arrived_at": "2026-12-14T12:01:00Z", "wait_until": "2026-12-14T12:11:00Z", "ahead": 2}
+            {"kind": "resume", "sandbox": "sw-c-1", "waits_for": "capacity", "arrived_at": "2026-12-14T12:01:00Z", "wait_until": "2026-12-14T12:11:00Z", "ahead": 2},
+            {"kind": "create", "waits_for": "disk", "arrived_at": "2026-12-14T12:02:00Z", "wait_until": "2026-12-14T12:12:00Z", "ahead": 1}
         ]});
         let printed = status(&calls);
         assert!(printed.contains("waiting create") && printed.contains("for running") && printed.contains("0 ahead"), "{printed}");
         assert!(printed.contains("waiting resume sw-c-1") && printed.contains("for capacity") && printed.contains("2 ahead"), "{printed}");
+        assert!(printed.contains("for disk"), "the host's disks being full says disk (HS-232): {printed}");
         assert!(!status(&json!({"waiting": []})).contains("waiting"));
         assert!(!status(&json!({})).contains("waiting"));
     }

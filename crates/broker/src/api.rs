@@ -931,8 +931,10 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
         }
         if let Some(p) = place.as_mut() {
             if p.entry.waits_for != key {
-                p.move_to(key.clone());
+                p.move_to(key.clone(), e.waits_disk);
                 newly_queued = true;
+            } else {
+                p.entry.waits_disk.store(e.waits_disk, Ordering::SeqCst);
             }
         } else {
             #[cfg(feature = "test-hooks")]
@@ -945,6 +947,7 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
                 arrived,
                 arrived_wall,
                 deadline.expect("wait_ms supplied"),
+                e.waits_disk,
             );
             place = Some(crate::waiting::QueuePlace::new(&ctx.app.waiting, entry));
             newly_queued = true;
@@ -3299,8 +3302,10 @@ async fn resume_wait(
         }
         if let Some(p) = place.as_mut() {
             if p.entry.waits_for != key {
-                p.move_to(key.clone());
+                p.move_to(key.clone(), e.waits_disk);
                 newly_queued = true;
+            } else {
+                p.entry.waits_disk.store(e.waits_disk, Ordering::SeqCst);
             }
         } else {
             #[cfg(feature = "test-hooks")]
@@ -3309,7 +3314,7 @@ async fn resume_wait(
                 arrival,
                 &ctx.client,
                 crate::waiting::Kind::Resume(row.name.clone()),
-                key.clone(), arrived, arrived_wall, deadline.expect("wait_ms supplied"),
+                key.clone(), arrived, arrived_wall, deadline.expect("wait_ms supplied"), e.waits_disk,
             );
             place = Some(crate::waiting::QueuePlace::new(&ctx.app.waiting, entry));
             newly_queued = true;
@@ -5044,7 +5049,7 @@ fn waiting_calls(app: &App, client: &str) -> Vec<Value> {
                     o.insert("sandbox".into(), json!(name))
                 }
             };
-            o.insert("waits_for".into(), json!(e.waits_for.cap()));
+            o.insert("waits_for".into(), json!(e.waits_word()));
             o.insert("arrived_at".into(), json!(at(e.arrived_wall)));
             o.insert("wait_until".into(), json!(at(e.arrived_wall + wait)));
             o.insert("ahead".into(), json!(ahead));

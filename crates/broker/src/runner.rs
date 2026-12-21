@@ -365,7 +365,12 @@ pub enum RunnerError {
     /// ([`own_refusal`]). A call that carried a client's own capabilities
     /// keeps none of the message, and a `code` only when it is one of the runner API's
     /// ([`closed_for_own`](Self::closed_for_own)).
-    Refused { status: u16, code: String, message: String, grant: Option<(String, String)>, own: Option<Box<RefusedOwn>> },
+    Refused { status: u16, code: String, message: String, grant: Option<(String, String)>, own: Option<Box<RefusedOwn>>,
+        /// A `limit` answer's closed reason word ([`LimitReason`], HS-232): today only
+        /// `DisksFull`, the host's total-disk cap ([`map_err`]'s disks sentence and the
+        /// wait loops' disk label on the waiting entry). A word off the list is `None`, and
+        /// the `limit` maps as it always did. Matched by name, never printed.
+        reason: Option<LimitReason> },
     /// Not reached, or an answer that broke off or would not read.
     Unreachable(String),
     /// The body the broker built for a create or a start is over the runner's [`BODY_MAX`], by
@@ -455,7 +460,7 @@ impl RunnerError {
 
     pub fn closed_for_own(self, grants: &[String]) -> Self {
         match self {
-            RunnerError::Refused { status, code, message, grant, own } => {
+            RunnerError::Refused { status, code, message, grant, own, reason } => {
                 if code == "bad_request" && (message.contains("unknown field `own`") || message.contains(UNKNOWN_OWN_GRANTS)) {
                     return RunnerError::BeforeOwn;
                 }
@@ -474,6 +479,7 @@ impl RunnerError {
                     message,
                     grant: grant.filter(|(g, w)| grants.iter().any(|sent| sent == g) && grant_word::closed(w).is_some()),
                     own: own.filter(|o| crate::rules::own_place_ok(&o.0) && crate::error::own_word::closed(&o.1).is_some()),
+                    reason,
                 }
             }
             RunnerError::Unreachable(why) if why.starts_with(UNREAD) => RunnerError::Unreachable(UNREAD.into()),
@@ -576,6 +582,7 @@ impl Runner {
                 message: message.unwrap_or("").to_string(),
                 grant: refused_grant(&v),
                 own: refused_own(&v),
+                reason: refused_reason(&v),
             },
             _ => RunnerError::Unreachable(format!("an error that does not read ({} bytes)", bytes.len())),
         }
@@ -915,6 +922,34 @@ fn refused_own(v: &Value) -> Option<Box<RefusedOwn>> {
     Some(Box::new(RefusedOwn(text("where", 80, b" ._()-")?, text("word", 64, b"_")?)))
 }
 
+/// A `limit` answer's reason word (HS-232), closed as the grant words are: the runner and
+/// the broker ship together, and a word off the list is dropped (`None`), so a runner of
+/// another wording maps as it always did. One byte, so [`RunnerError`] stays as small as
+/// every caller's `Result` clippy allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitReason {
+    /// `"disks_full"`: the host's total-disk cap (`disks_max_bytes`) is what has no room —
+    /// stopped and kept guests and environments count — and only deleting a sandbox or an
+    /// environment frees it.
+    DisksFull,
+}
+
+impl LimitReason {
+    /// The word itself when it is one of these.
+    pub fn closed(word: &str) -> Option<Self> {
+        match word {
+            "disks_full" => Some(Self::DisksFull),
+            _ => None,
+        }
+    }
+}
+
+/// A `limit` answer's reason word ([`LimitReason`]), kept only in the closed form: today
+/// only `disks_full`, the host's total-disk cap, which [`map_err`] matches by name.
+fn refused_reason(v: &Value) -> Option<LimitReason> {
+    v.pointer("/error/reason").and_then(Value::as_str).and_then(LimitReason::closed)
+}
+
 /// `fut`, or `Unreachable` once `by` has passed: one deadline over a whole exchange.
 async fn within<T>(by: tokio::time::Instant, fut: impl std::future::Future<Output = Result<T, RunnerError>>) -> Result<T, RunnerError> {
     tokio::time::timeout_at(by, fut)
@@ -969,7 +1004,7 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             warn!(what, "this host's runner is from before a client's own capabilities: it refused the call at the own field");
             BrokerError::runner_old(what)
         }
-        RunnerError::Refused { status, code, message, grant, .. } => match code.as_str() {
+        RunnerError::Refused { status, code, message, grant, own: _, reason } => match code.as_str() {
             "deadline_passed" => {
                 // The create ran past the deadline the request set while its disk was still
                 // being made: the runner made nothing, and the time was the client's to give.
@@ -992,11 +1027,25 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             }
             "limit" => {
                 warn!(runner_status = status, code = %closed_code(&code), what, "the runner has no room for a call");
-                BrokerError::quota_cap(
-                format!("the host has no room for {what} now (the runner's limit); wait for a sandbox to end"),
-                cap::CAPACITY,
-                None,
-                )
+                // The runner's `reason` word tells the host's total-disk cap from its other
+                // `limit`s (HS-232): a sandbox ending frees no disk, so the general sentence's
+                // advice would be false. The same code and cap either way; the disks' sentence
+                // has no numbers of the host's (they hold other clients' disks).
+                if reason == Some(LimitReason::DisksFull) {
+                    let mut e = BrokerError::quota_cap(
+                        "this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room",
+                        cap::CAPACITY,
+                        None,
+                    );
+                    e.waits_disk = true;
+                    e
+                } else {
+                    BrokerError::quota_cap(
+                        format!("the host has no room for {what} now (the runner's limit); wait for a sandbox to end"),
+                        cap::CAPACITY,
+                        None,
+                    )
+                }
             }
             "too_long" => {
                 // Only a numeric limit in the expected shape reaches the client.
@@ -1288,6 +1337,7 @@ mod map_err_tests {
             message: "capability registration failed".into(),
             grant: grant.map(|(g, w)| (g.to_string(), w.to_string())),
             own: None,
+            reason: None,
         }
     }
 
@@ -1467,7 +1517,7 @@ mod map_err_tests {
         for code in ["limit", "too_big", "too_long", "bad_request", "no_capabilities", "grant_refused", marker] {
             let (out, _) = logged(|| map_err(RunnerError::Refused {
                 status: 500, code: code.into(), message: marker.into(),
-                grant: Some(("hidden_grant".into(), marker.into())), own: None,
+                grant: Some(("hidden_grant".into(), marker.into())), own: None, reason: None,
             }, "a test"));
             assert!(!out.contains(marker) && !out.contains("hidden_grant"), "{code}: {out}");
             if code == marker { assert!(out.contains("code=other"), "{out}"); }
@@ -1485,7 +1535,7 @@ mod map_err_tests {
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(log, || {
             let _ = map_err(
-                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None, own: None },
+                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None, own: None, reason: None },
                 "a create",
             );
         });
@@ -1494,6 +1544,51 @@ mod map_err_tests {
         assert!(!out.contains("no slot free: 8 of 8 taken"), "{out}");
         // The fields by name: a bare "429" is also in a timestamp's microseconds now and then.
         assert!(out.contains("runner_status=429") && out.contains("code=limit") && out.contains("a create"), "{out}");
+    }
+
+    /// HS-232: the runner's total-disk `limit` (its `reason` word) is answered in the disks'
+    /// words, since waiting for a sandbox to end frees no disk. The same code and cap as the
+    /// general `limit`; the marker is the disk label the wait loops set on the waiting entry.
+    #[test]
+    fn a_limit_saying_the_disks_are_full_is_answered_in_the_disks_words() {
+        let refused = |reason: Option<LimitReason>| RunnerError::Refused {
+            status: 429,
+            code: "limit".into(),
+            message: "the disks would hold 1000 bytes, over disks_max_bytes".into(),
+            grant: None,
+            own: None,
+            reason,
+        };
+        let (out, e) = map_err_logged(refused(Some(LimitReason::DisksFull)), "a create");
+        assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_quota"));
+        assert_eq!(
+            e.body(),
+            serde_json::json!({"error": {
+                "code": "broker_quota",
+                "message": "this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room",
+                "cap": "capacity",
+            }})
+        );
+        assert!(e.waits_disk, "the wait loops label the waiting entry as waiting on disk");
+        assert!(!out.contains("1000"), "no number of the host's disks is logged: {out}");
+        // The other `limit`s keep today's words, and never say disk.
+        let (_, e) = map_err_logged(refused(None), "a resume");
+        assert_eq!(e.message, "the host has no room for a resume now (the runner's limit); wait for a sandbox to end");
+        assert!(!e.waits_disk);
+        assert_eq!((e.code, e.cap), ("broker_quota", Some((cap::CAPACITY, None))));
+        // The word is read only in the closed form, off the body: another word, a word that
+        // is not one, and a runner from before the word are all `None`.
+        let parse = |body: &str| Runner::refusal(StatusCode::TOO_MANY_REQUESTS, body.as_bytes());
+        let RunnerError::Refused { reason, code, .. } = parse(r#"{"error":{"code":"limit","message":"x","reason":"disks_full"}}"#) else { panic!("refused") };
+        assert_eq!((reason, code.as_str()), (Some(LimitReason::DisksFull), "limit"));
+        for said in ["no_slot", "Not_A_Word", "disks_full ", "", &format!("x{}", "y".repeat(64))] {
+            let body = serde_json::json!({"error": {"code": "limit", "message": "x", "reason": said}}).to_string();
+            let RunnerError::Refused { reason, .. } = parse(&body) else { panic!("refused") };
+            assert_eq!(reason, None, "{said:?}");
+        }
+        // The word is kept on other codes as it came, and matched only at `limit`.
+        let RunnerError::Refused { reason, code, .. } = Runner::refusal(StatusCode::BAD_REQUEST, r#"{"error":{"code":"too_big","message":"x","reason":"disks_full"}}"#.as_bytes()) else { panic!("refused") };
+        assert_eq!((reason, code.as_str()), (Some(LimitReason::DisksFull), "too_big"));
     }
 
     #[test]
@@ -1506,7 +1601,7 @@ mod map_err_tests {
             ("disks_max_bytes", "a disk of 209715200 bytes is over disks_max_bytes (104857600)", "this host allows at most 104857600 bytes of disk in total (the runner's disks_max_bytes)"),
         ] {
             let said = said.to_string();
-            let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.clone(), grant: None, own: None }, "a create");
+            let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.clone(), grant: None, own: None, reason: None }, "a create");
             assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"), "{key}");
             assert_eq!(e.message, expected, "{key}");
             assert!(e.message.contains(expected.split_whitespace().nth(5).unwrap()), "the host maximum appears: {key}");
@@ -1517,7 +1612,7 @@ mod map_err_tests {
     #[test]
     fn an_unknown_runner_too_big_message_does_not_leak_a_host_path() {
         let said = "the host path /run/private is over a limit that this broker does not know";
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None, own: None }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None, own: None, reason: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host has a maximum lower than the request (the runner's limits)");
         assert!(!e.message.contains("/run/private") && !e.message.contains("host path"));
@@ -1532,7 +1627,7 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into(), grant: None, own: None }, "an extend")
+            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into(), grant: None, own: None, reason: None }, "an extend")
         });
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.upstream, None, "nothing of the runner's travels as fields");
@@ -1544,7 +1639,7 @@ mod map_err_tests {
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("WARN") && !out.contains(said) && out.contains("runner_status=400") && out.contains("code=too_long") && out.contains("an extend"), "{out}");
         // The deploy's limit, said as the docs say it.
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into(), grant: None, own: None }, "an extend");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into(), grant: None, own: None, reason: None }, "an extend");
         assert_eq!(
             e.message,
             "this host allows at most 11520 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"
@@ -1558,7 +1653,7 @@ mod map_err_tests {
         for other in ["", "no deadline further than s after the session's start", "no deadline further than 12x s after the session's start", "no deadline further than -5 s after the session's start", "no deadline further than 99999999999999999999 s after the session's start", "no deadline further than 12 s after the session's starts", "no deadline further than 12", "a disk's path, private"] {
             assert_eq!(lifetime_secs_in(other), None, "{other:?}");
         }
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into(), grant: None, own: None }, "a resume");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into(), grant: None, own: None, reason: None }, "a resume");
         assert_eq!(e.code, "broker_bad_request");
         assert_eq!(e.message, "this host allows at most 90 s per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
     }
@@ -1567,7 +1662,7 @@ mod map_err_tests {
     /// its text reaches the client.
     #[test]
     fn a_too_long_of_other_words_is_still_bad_request_and_names_no_number() {
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None, own: None }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None, own: None, reason: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host allows less per session than was asked for (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
         assert!(!e.message.contains("private"));
@@ -1579,7 +1674,7 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None }, "a resume")
+            map_err(RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None, reason: None }, "a resume")
         });
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
@@ -1696,7 +1791,7 @@ mod map_err_tests {
         // HS-227: even the raw error's Debug line holds no word of the runner's.
         assert!(!format!("{raw:?}").contains(secret), "the raw error's Debug line holds the runner's words no more: {raw:?}");
         let e = raw.closed_for_own(&[]);
-        let RunnerError::Refused { status, code, message, grant, own } = &e else { panic!("refused") };
+        let RunnerError::Refused { status, code, message, grant, own, .. } = &e else { panic!("refused") };
         assert_eq!((*status, code.as_str(), message.as_str()), (400, "own_refused", OWN_CALL_MESSAGE));
         assert!(grant.is_none() && own.is_none(), "a place off the forms is dropped: {own:?}");
         let printed = format!("{e:?}");
@@ -1711,7 +1806,7 @@ mod map_err_tests {
         // (b) another code with the key in the message, and a grant the broker never asked for
         // (the lower-case key, which the plain-word filter takes).
         let e = parse(StatusCode::INTERNAL_SERVER_ERROR, &format!(r#"{{"error":{{"code":"internal","message":"{secret} at /run/private","grant":"{low}","word":"{low}"}}}}"#)).closed_for_own(&[]);
-        let RunnerError::Refused { status, code, message, grant, own } = &e else { panic!("refused") };
+        let RunnerError::Refused { status, code, message, grant, own, .. } = &e else { panic!("refused") };
         assert_eq!((*status, code.as_str(), message.as_str()), (500, "internal", OWN_CALL_MESSAGE));
         assert!(grant.is_none() && own.is_none(), "{}", format!("{e:?}"));
         let printed = format!("{e:?}");
@@ -1888,7 +1983,7 @@ mod map_err_tests {
     }
 
     fn said(status: u16, code: &str, message: &str) -> RunnerError {
-        RunnerError::Refused { status, code: code.into(), message: message.into(), grant: None, own: None }
+        RunnerError::Refused { status, code: code.into(), message: message.into(), grant: None, own: None, reason: None }
     }
 
     /// A create that ran past its deadline while its disk was made: the same answer a create

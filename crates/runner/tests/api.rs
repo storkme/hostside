@@ -1299,6 +1299,7 @@ async fn a_create_refused_for_want_of_a_slot_reserves_nothing() {
         let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body(id, now_ms() + 60_000)), &[]);
         assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"));
         assert!(String::from_utf8_lossy(&body).contains("slot"), "{}", String::from_utf8_lossy(&body));
+        assert!(json(&body)["error"].get("reason").is_none(), "a slot refusal has no reason word: {}", String::from_utf8_lossy(&body));
     }
     let (status, _, _) = http(&sock, "DELETE", "/v1/vms/a", None, &[]);
     assert_eq!(status, 204);
@@ -1306,6 +1307,28 @@ async fn a_create_refused_for_want_of_a_slot_reserves_nothing() {
     assert_eq!(status, 201, "the refusals reserved nothing: {v}");
     let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
     assert_eq!(json(&body)["disks_bytes"], 64 << 20);
+}
+
+/// HS-232: the runner's total-disk refusal is the one `limit` that carries a reason word,
+/// so the broker answers it in the disks' words instead of "wait for a sandbox to end".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_total_disk_refusal_carries_its_reason_word() {
+    let mut limits = Limits::default();
+    limits.disks_max_bytes = 130 << 20; // two 64 MiB disks fit, a third does not
+    let (_dir, _rt, _fake, _server, sock) = setup("disks-full", limits, None);
+    for id in ["a", "b"] {
+        let (status, v) = create(&sock, id, now_ms() + 60_000);
+        assert_eq!(status, 201, "{v}");
+    }
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("c", now_ms() + 60_000)), &[]);
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (429, "limit"), "{text}");
+    assert!(text.contains("the disks would hold"), "{text}");
+    assert_eq!(json(&body)["error"]["reason"].as_str(), Some("disks_full"), "{text}");
+    // A further create is refused the same way: the word is on every total-disk refusal.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("d", now_ms() + 60_000)), &[]);
+    assert_eq!(status, 429);
+    assert_eq!(json(&body)["error"]["reason"].as_str(), Some("disks_full"), "{}", String::from_utf8_lossy(&body));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

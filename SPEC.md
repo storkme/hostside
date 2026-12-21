@@ -1003,7 +1003,10 @@ the key has neither key and every key below, as before.
   hosts.
 - `waiting` is this client's calls waiting for room. Each has `kind`
   (`"create"` or `"resume"`); `sandbox` on a resume only; `waits_for`
-  (`"running"` or `"capacity"`); `arrived_at`, when the broker accepted the
+  (`"running"`, `"capacity"`, or `"disk"` — the last when the room it lacks
+  is the host's total disk, HS-232: the runner refused the call for the disks
+  it holds, stopped sandboxes and environments included, and only deleting a
+  sandbox or an environment frees that); `arrived_at`, when the broker accepted the
   call and therefore the time that orders the queue; `wait_until`,
   `arrived_at` plus `wait_ms`; and `ahead`, the number already before it in
   that queue, including other clients but naming none of them. `arrived_at`
@@ -1079,7 +1082,7 @@ which may name a path of its host's, stays in the broker's log).
 `running`, `persistent`, `protected`, `environments`, `workspaces`,
 `cpu_day` and `cpu_month` carry **`scope`**, `client` or `group`.
 `environments`: the client holds `environments_max` environments already,
-and the `PUT` names a new one (*Environments*). `capacity`: the host has no room now (the runner's `limit`): wait.
+and the `PUT` names a new one (*Environments*). `capacity`: the host has no room now (the runner's `limit`): wait; where the runner's answer names the host's total disk as the room it lacks, the message is `this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room`, since a sandbox ending frees no disk (*Refusals*, the runner's `limit`).
 `detached`: the guest already runs eight detached commands (a `/v1`
 detach is refused; an attached command at the limit runs as a plain exec
 instead, whose connection is its life). `disk` and `mem`: the size asked for is over
@@ -1094,7 +1097,7 @@ How the runner's and the agent's words map:
 | runner | `disk_too_big` (a resume's start of a sandbox whose disk, as it lies on the runner, is over `disk_mib_max`) | `broker_refused` (403), "NAME's disk is X MiB, over this host's limit of N MiB a disk: it cannot be started here; delete it (hostside rm NAME)"; of the runner's message only its two numbers are read, for X and N, and another wording keeps the answer without them |
 | runner | `not_found` | the row `gone` (with the sweep's notice), then `broker_not_found`. At a console read the row is left as it is: `broker_logs_gone` while its `logs_until` is to come, `broker_not_found` for a sandbox gone or deleted, else `broker_upstream` with the runner's 404 and `not_found` (a runner from before the console call answers every guest so; the sweep finds a guest that is really gone). At a network read likewise, except that within its `logs_until` the row's own copy answers, and a sandbox still `starting` has no counts yet. At a create from an environment (the copy's source is the environment's disk) the environment is removed, as the sweep removes one whose disk is gone (*Environments*), and the answer is `broker_not_found` |
 | runner | an answer to a seal that is not a success, and no answer (an environment `PUT`'s step 3, *Environments*; a 200 goes on to the commit) | a mapping of its own, and no other row applies: `conflict` (the guest runs, or is about to) is `broker_refused` — "the runner has NAME's guest running or about to run; stop it and send the PUT again" — with nothing sealed; `slot_kept` (a process survived its kill and holds the slot) is `broker_refused` saying nothing can be saved from the sandbox until the host's runner restarts; anything else, `not_found` and no answer included, is `broker_upstream` (`upstream_status` and `upstream_code` the runner's, null when it did not answer), with the row left as it is and never marked `gone` (a runner from before the seal answers `not_found` for the path whatever guest it holds), and the guest may be sealed |
-| runner | `limit` | `broker_quota`, `cap: "capacity"`; it means the guest could fit on an empty host, but does not fit now |
+| runner | `limit` | `broker_quota`, `cap: "capacity"`; it means the guest could fit on an empty host, but does not fit now. Where the runner's answer carries `reason: "disks_full"` (HS-232), the host's total disk is what has no room — stopped sandboxes and environments count — and the message is `this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room`: only deleting a sandbox or an environment frees that, so the message does not say to wait. The other `limit` answers keep `the host has no room for {the call} now (the runner's limit); wait for a sandbox to end`. No number of the host's disks is in any of them |
 | runner | `too_big` (any call reaching the runner: create, copy, resume or disk growth) | `broker_bad_request`; the broker builds its own message naming the host maximum the request exceeds, and does not pass on the runner's message. An older runner still sends `limit` for these cases, which maps to `broker_quota`, `cap: "capacity"` |
 | runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; of the runner's message only its number is read, for N |
 | runner | `deadline_passed` (a create's deadline passed while its disk was made: nothing made, the row failed) | `broker_upstream` (502), "the host could not make the sandbox in the time given; ask a longer --timeout", as a create the broker gives up on is (*Every call has a limit*). The time was the request's `timeout_ms` to give |
@@ -1135,7 +1138,11 @@ Only a create or resume that would be refused with `broker_quota`,
 `cap: "running"` or `cap: "capacity"`, waits. Every other refusal answers at
 once. There is one `running` queue for each budget (the refusal's
 `scope: "group"`) and one `capacity` queue for each runner. A client with no
-budget has no running cap and therefore never waits for one.
+budget has no running cap and therefore never waits for one. A call whose
+runner refusal named the host's total disk (`reason: "disks_full"`) waits in
+that runner's capacity queue too, and its `/v1/status` waiting row says
+`disk`: the same order and cap, and the same wake when room on the runner
+changes, though only a delete of a sandbox or an environment frees the disks.
 
 The broker assigns each accepted call an arrival number. A queue is strictly
 in that order, and only its head tries for room. While anyone waits, a later

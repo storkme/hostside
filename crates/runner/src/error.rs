@@ -2,7 +2,9 @@
 //! (docs/runner.md, *The API*). A message says the cause in the host's
 //! words: never a name a guest asked for, never a byte of a body. Two codes
 //! add fields: `grant_refused`, with `grant` and `word`, and `own_refused`,
-//! with `where` and `word` ([`Refused`], one of the two and never both).
+//! with `where` and `word` ([`Refused`], one of the two and never both), and
+//! one `limit` refusal adds a word of its own: the aggregate-disk case
+//! carries `reason: "disks_full"` ([`ApiError::limit_disks_full`]).
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -16,6 +18,10 @@ pub struct ApiError {
     /// What a refused registration adds to the body: the grant refused, with
     /// its word, or the own part refused, with where and its word.
     pub refused: Option<Refused>,
+    /// A closed reason word one refusal adds to the body, beside `code` and
+    /// `message`: today only the aggregate-disk `limit` has one
+    /// ([`ApiError::limit_disks_full`]). `None` adds nothing.
+    pub reason: Option<&'static str>,
 }
 
 /// A grant the gateway refused at a registration: its name, as the call's
@@ -47,7 +53,7 @@ pub enum Refused {
 
 impl ApiError {
     fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> ApiError {
-        ApiError { status, code, message: message.into(), refused: None }
+        ApiError { status, code, message: message.into(), refused: None, reason: None }
     }
     pub fn bad_request(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
@@ -98,6 +104,19 @@ impl ApiError {
     pub fn limit(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "limit", message)
     }
+    /// The host's total-disk cap is what has no room (`check_space`'s sum over the disks held,
+    /// stopped and kept guests and environments included): the call fits no empty-host rule of
+    /// its own, but not beside the disks already there, and only deleting a guest frees room.
+    /// The code is `limit` as ever; the body adds `reason: "disks_full"`, a closed word the
+    /// broker matches to answer the client in the disks' words (HS-232), where its general
+    /// `limit` sentence would tell the client to wait for a sandbox to end, which frees no
+    /// disk. The message keeps its numbers: they are the operator's, in no client's answer
+    /// (the broker's own words replace them).
+    pub fn limit_disks_full(message: impl Into<String>) -> ApiError {
+        let mut e = Self::new(StatusCode::TOO_MANY_REQUESTS, "limit", message);
+        e.reason = Some("disks_full");
+        e
+    }
     pub fn boot_failed(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::BAD_GATEWAY, "boot_failed", message)
     }
@@ -142,6 +161,9 @@ impl std::fmt::Display for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut error = serde_json::json!({"code": self.code, "message": self.message});
+        if let Some(reason) = self.reason {
+            error["reason"] = serde_json::json!(reason);
+        }
         match self.refused {
             Some(Refused::Grant(RefusedGrant { grant, word })) => {
                 error["grant"] = serde_json::json!(grant);
@@ -221,6 +243,27 @@ mod tests {
             serde_json::json!({"error": {"code": "boot_failed", "message": "capability registration failed"}})
         );
         // Small enough that no caller's `Result` grows a clippy lint for it.
-        assert_eq!(std::mem::size_of::<ApiError>(), 96, "as before the own part: one refusal beside the rest, and no clippy lint for a large Err");
+        assert_eq!(std::mem::size_of::<ApiError>(), 112, "one refusal and a reason word beside the rest, and no clippy lint for a large Err");
+    }
+
+    #[tokio::test]
+    async fn the_disks_full_limit_adds_its_reason_word() {
+        let r = ApiError::limit_disks_full("the disks would hold 100 bytes, over disks_max_bytes").into_response();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"error": {"code": "limit", "message": "the disks would hold 100 bytes, over disks_max_bytes", "reason": "disks_full"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_other_limits_add_no_reason() {
+        for e in [ApiError::limit("no slot free"), ApiError::limit("the state filesystem has 1 bytes free, under its reserve"), ApiError::bad_request("no")] {
+            let r = e.into_response();
+            let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            let v = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+            assert!(v["error"].get("reason").is_none(), "{v}");
+        }
     }
 }

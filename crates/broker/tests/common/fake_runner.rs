@@ -911,6 +911,12 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({"error": {"code": code, "message": message}}))).into_response()
 }
 
+/// A refusal with the reason word of the runner's total-disk `limit` (HS-232): the same
+/// body the real runner sends, which the broker reads to answer in the disks' words.
+fn disks_full(status: StatusCode, sum: i64, max: i64) -> Response {
+    (status, Json(json!({"error": {"code": "limit", "message": format!("the disks would hold {} bytes, over disks_max_bytes ({max})", sum), "reason": "disks_full"}}))).into_response()
+}
+
 /// A refusal, as a handler's answer.
 fn refuse(status: StatusCode, code: &str, message: &str) -> Result<Response, Response> {
     Err(error(status, code, message))
@@ -1338,7 +1344,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("a disk of {} bytes is over disks_max_bytes ({})", disk_mib << 20, g.limits.disks_max_bytes)));
                 }
                 if g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
-                    return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner"));
+                    return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, g.disks_bytes() + (disk_mib << 20), g.limits.disks_max_bytes));
                 }
                 if g.free() - (disk_mib << 20) < g.limits.state_reserve_bytes {
                     return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "the state filesystem is below its reserve"));
@@ -1608,7 +1614,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("a disk of {} bytes is over disks_max_bytes ({})", new_mib << 20, lim.disks_max_bytes));
             }
             if disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
-                return refuse(StatusCode::TOO_MANY_REQUESTS, "limit", "over a limit of this runner");
+                return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, disks - (vm.disk_mib << 20) + (new_mib << 20), lim.disks_max_bytes));
             }
             vm.disk_mib = new_mib;
             ok(vm.obj(id))

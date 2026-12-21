@@ -1326,7 +1326,8 @@ the call failed and made nothing), <code>too_long</code> (400: a deadline furthe
 <code>max_lifetime_secs</code> after the session's start), <code>too_big</code> (400: the guest
 would not fit on this host even if it ran nothing else), <code>limit</code> (429: room
 that can clear: no slot, no memory budget, the state filesystem below its
-reserve, or aggregate disk room),
+reserve, or aggregate disk room, whose body alone of the four adds
+<code>"reason": "disks_full"</code>, HS-232),
 <code>boot_failed</code> (502), <code>internal</code> (500),
 two about grants, since HS-9: <code>no_capabilities</code> (400: <code>cap_enabled</code> was
 asked of a runner with no capability setup, its <code>cap_*</code> keys missing) and
@@ -1349,7 +1350,12 @@ new, copied-grown or grown disk over <code>disk_mib_max</code>, a guest whose ow
 cost is over the whole memory budget, and a disk over <code>disks_max_bytes</code>.
 The answer names the maximum it exceeds. <code>limit</code> means the same request
 could fit if this host ran nothing else. The state filesystem below its
-reserve stays <code>limit</code>. A broker maps <code>too_big</code> to <code>broker_bad_request</code>,
+reserve stays <code>limit</code>. A <code>limit</code> whose room was the sum of the disks held
+(stopped and kept guests and environments included) carries
+<code>"reason": "disks_full"</code>: its message keeps the sum for the operator, and a
+broker paired with this runner reads only the word, to tell the client the
+disks are what is full — a sandbox ending frees no disk, deleting one does.
+A broker maps <code>too_big</code> to <code>broker_bad_request</code>,
 naming the host maximum; a broker paired with an older runner still receives
 <code>limit</code> for these cases and maps it to <code>broker_quota</code>, <code>cap: "capacity"</code>.</p>
 <p>An <code>id</code> is the broker's, opaque to the runner: <code>^[a-z0-9][a-z0-9-]{0,39}$</code>

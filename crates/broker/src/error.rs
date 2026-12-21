@@ -167,6 +167,12 @@ pub struct Refusal {
     pub grant: Option<(String, &'static str)>,
     /// `where` and `word`, for `broker_own_refused`.
     pub own: Option<(String, &'static str)>,
+    /// Not in the body: the room this `broker_quota` gates is the host's total disk (HS-232),
+    /// which only deleting a sandbox or an environment frees. The create's and resume's wait
+    /// loops read it to set the disk label on the waiting entry (`Entry::waits_disk`), so
+    /// `/v1/status`'s waiting row says `disk` where a capacity wait says `capacity`. The
+    /// refusal's code and cap are the general ones either way.
+    pub waits_disk: bool,
 }
 
 impl std::ops::Deref for BrokerError {
@@ -229,6 +235,7 @@ impl BrokerError {
             clone: None,
             grant: None,
             own: None,
+            waits_disk: false,
         }))
     }
     /// An operator's stop holds the sandbox: the client may neither resume nor

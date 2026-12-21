@@ -218,3 +218,119 @@ async fn a_waiting_resume_names_its_sandbox_and_a_capacity_wait_says_capacity() 
     h.fake.lock().unwrap().limits.slots = 4;
     pending.abort();
 }
+
+/// HS-232: the runner's total-disk refusal is answered in the disks' words, and a create
+/// that waits for that room is shown as waiting on `disk`, not only on `capacity`. The
+/// gauge keeps the cap's word (`capacity`): the refusal's cap is the same one.
+#[tokio::test]
+async fn a_create_the_runner_refused_for_the_hosts_disks_says_so() {
+    let h = start().await;
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    // A 4 GiB disk on the runner, and a total-disk cap below the sum with another.
+    h.fake.lock().unwrap().limits.disks_max_bytes = 5 << 30;
+    let holder = h.create("assistant", json!({"persistent": true, "disk_mib": 4096})).await;
+
+    // Without `wait_ms`: the disks' sentence, the same code and cap as any capacity refusal.
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!((r.status, r.code().as_str(), r.json()["error"]["cap"].as_str()), (403, "broker_quota", Some("capacity")));
+    assert_eq!(
+        r.json()["error"]["message"].as_str(),
+        Some("this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room"),
+        "{}",
+        r.json()["error"]["message"]
+    );
+    assert!(r.json()["error"].get("reason").is_none(), "no new field in the answer: {}", r.json());
+    assert!(!r.json().to_string().contains("bytes"), "no number of the host's disks: {}", r.json());
+
+    // With `wait_ms` it queues, and the waiting row says `disk`.
+    let pending = spawn_create(&h, "assistant", json!({"wait_ms": 20000}));
+    wait_queued(&h, 1).await;
+    let w = waiting_of(&h, "assistant").await;
+    assert_eq!((w[0]["kind"].as_str(), w[0]["waits_for"].as_str()), (Some("create"), Some("disk")), "{w:?}");
+    let m = h.metrics().await;
+    assert!(m.contains("hostside_waiting_calls{client=\"assistant\",cap=\"capacity\"} 1"), "{m}");
+
+    // Stopping frees no disk: the create stays queued, saying disk. Deleting the holder
+    // (the only thing that frees the host's disks) makes it.
+    h.stop("assistant", &holder).await;
+    let w = waiting_of(&h, "assistant").await;
+    assert_eq!(w.len(), 1, "a stop frees no disk: {w:?}");
+    assert_eq!(w[0]["waits_for"].as_str(), Some("disk"), "{w:?}");
+    h.call("assistant", "DELETE", &format!("/v1/sandboxes/{holder}"), None).await;
+    assert_eq!(pending.await.unwrap().status, 201, "the delete freed the disks and the create");
+    assert!(waiting_of(&h, "assistant").await.is_empty());
+}
+
+/// The same for a resume whose disk growth the runner refuses for the host's disks: stopped
+/// sandboxes' disks count toward the cap, so a stopped blocker is enough to fill it.
+#[tokio::test]
+async fn a_resume_refused_for_the_hosts_disks_waits_on_disk() {
+    let h = start().await;
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    h.fake.lock().unwrap().limits.disks_max_bytes = 5 << 30;
+    let blocker = h.create("assistant", json!({"persistent": true, "disk_mib": 4096})).await;
+    h.stop("assistant", &blocker).await; // kept stopped, and its disk still counts
+    let kept = h.create("assistant", json!({"persistent": true, "disk_mib": 1024})).await;
+    h.stop("assistant", &kept).await;
+
+    let pending = spawn_resume(&h, "assistant", kept.clone(), json!({"wait_ms": 20000, "disk_mib": 2048}));
+    wait_queued(&h, 1).await;
+    let w = waiting_of(&h, "assistant").await;
+    assert_eq!((w[0]["kind"].as_str(), w[0]["sandbox"].as_str(), w[0]["waits_for"].as_str()), (Some("resume"), Some(kept.as_str()), Some("disk")), "{w:?}");
+    h.call("assistant", "DELETE", &format!("/v1/sandboxes/{blocker}"), None).await;
+    assert_eq!(pending.await.unwrap().status, 200, "the delete freed the disks and the resume");
+    assert!(waiting_of(&h, "assistant").await.is_empty());
+}
+
+/// The review's regression test (HS-232 follow-up): the disk reason is a label on the
+/// waiting entry, never a queue of its own, so a waiter whose reason flips — disks full,
+/// then slots full — re-labels without a move. The wake from the delete gives the head one
+/// attempt and it sleeps again: no move's self-wake, no second attempt.
+#[tokio::test]
+async fn a_reason_flip_relables_the_row_without_another_queue_move() {
+    let h = start().await;
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    h.fake.lock().unwrap().limits.disks_max_bytes = 5 << 30;
+    // The holder is stopped: a stopped sandbox's disk still counts toward the cap, and its
+    // delete frees the disks with one wake (a running one also wakes the head for its stop).
+    let holder = h.create("assistant", json!({"persistent": true, "disk_mib": 4096})).await;
+    h.stop("assistant", &holder).await;
+    let pending = spawn_create(&h, "assistant", json!({"wait_ms": 20000}));
+    wait_queued(&h, 1).await;
+    let w = waiting_of(&h, "assistant").await;
+    assert_eq!(w[0]["waits_for"].as_str(), Some("disk"), "{w:?}");
+
+    // Now the slots are full too: once the disks clear, the next refusal is the plain one.
+    h.fake.lock().unwrap().limits.slots = 0;
+    let creates = |h: &H| h.reqs().iter().filter(|r| r.method == "POST" && r.path == "/v1/vms").count();
+    // A newly queued head retries at once; let that first burst settle so the count below
+    // holds only what the delete's wake brings (the slow re-check is an hour out).
+    let mut last = creates(&h);
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = creates(&h);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let before = last;
+    h.call("assistant", "DELETE", &format!("/v1/sandboxes/{holder}"), None).await;
+
+    // The wake gives the head one attempt, refused for a slot, and the row re-labels.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while waiting_of(&h, "assistant").await.first().and_then(|w| w["waits_for"].as_str()) != Some("capacity") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The call is asleep again (the slow re-check is an hour out): no attempt more came.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let further = creates(&h) - before;
+    let bodies: Vec<String> = h.reqs().iter().filter(|r| r.method == "POST" && r.path == "/v1/vms").map(|r| String::from_utf8_lossy(&r.body).to_string()).collect();
+    assert_eq!(further, 1, "one attempt for the wake, not a move's self-wakes: {further}; {bodies:?}");
+    let w = waiting_of(&h, "assistant").await;
+    assert_eq!((w[0]["kind"].as_str(), w[0]["waits_for"].as_str()), (Some("create"), Some("capacity")), "{w:?}");
+    pending.abort();
+}

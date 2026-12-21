@@ -2,7 +2,7 @@
 //! protected by one short std mutex; a call never holds it while it awaits.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::Notify;
@@ -40,6 +40,12 @@ pub(crate) struct Entry {
     pub(crate) client: String,
     pub(crate) kind: Kind,
     pub(crate) waits_for: WaitFor,
+    /// The runner's last refusal named the host's total disk as the room it lacks (HS-232).
+    /// A label on the entry, set from each refusal (`waits_disk` on the mapped error), never
+    /// a queue of its own: the queue, its order and its wakes are `Capacity`'s, as before
+    /// HS-232. `/v1/status`'s `waits_for` says `disk` while it is set, `capacity` else
+    /// ([`Entry::waits_word`]); the gauge keeps the cap's word (`counts`).
+    pub(crate) waits_disk: AtomicBool,
     pub(crate) arrived_at: Instant,
     pub(crate) arrived_wall: SystemTime,
     pub(crate) wait_until: Instant,
@@ -58,6 +64,17 @@ impl Entry {
         match self.waits_for {
             WaitFor::Running(_) => stage < 1,
             WaitFor::Capacity(_) => stage < 2,
+        }
+    }
+
+    /// The word the status's waiting row shows in `waits_for`: the queue's cap word, except
+    /// that a call whose runner refusal named the host's disks says so (HS-232). The gauge
+    /// keeps the cap's word for both (`counts`): it counts room waits, not the reasons.
+    pub(crate) fn waits_word(&self) -> &'static str {
+        match self.waits_for {
+            WaitFor::Running(_) => crate::error::cap::RUNNING,
+            WaitFor::Capacity(_) if self.waits_disk.load(Ordering::SeqCst) => "disk",
+            WaitFor::Capacity(_) => crate::error::cap::CAPACITY,
         }
     }
 }
@@ -110,12 +127,14 @@ impl Queues {
         arrived_at: Instant,
         arrived_wall: SystemTime,
         wait_until: Instant,
+        waits_disk: bool,
     ) -> Arc<Entry> {
         let entry = Arc::new(Entry {
             arrival,
             client: client.to_string(),
             kind,
             waits_for: key.clone(),
+            waits_disk: AtomicBool::new(matches!(key, WaitFor::Capacity(_)) && waits_disk),
             arrived_at,
             arrived_wall,
             wait_until,
@@ -198,7 +217,7 @@ impl Queues {
         }
     }
 
-    fn move_entry(&self, entry: &Arc<Entry>, key: WaitFor) -> Arc<Entry> {
+    fn move_entry(&self, entry: &Arc<Entry>, key: WaitFor, waits_disk: bool) -> Arc<Entry> {
         let mut s = self.state();
         let old = entry.waits_for.clone();
         let old_queues = Self::queues(&mut s, &old);
@@ -213,6 +232,7 @@ impl Queues {
             client: old_entry.client.clone(),
             kind: old_entry.kind.clone(),
             waits_for: key.clone(),
+            waits_disk: AtomicBool::new(matches!(key, WaitFor::Capacity(_)) && waits_disk),
             arrived_at: old_entry.arrived_at,
             arrived_wall: old_entry.arrived_wall,
             wait_until: old_entry.wait_until,
@@ -300,11 +320,11 @@ impl<'a> QueuePlace<'a> {
         Self { queues, entry }
     }
 
-    pub(crate) fn move_to(&mut self, key: WaitFor) {
+    pub(crate) fn move_to(&mut self, key: WaitFor, waits_disk: bool) {
         if self.entry.waits_for == key {
             return;
         }
-        self.entry = self.queues.move_entry(&self.entry, key);
+        self.entry = self.queues.move_entry(&self.entry, key, waits_disk);
     }
 }
 

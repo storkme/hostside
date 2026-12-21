@@ -237,7 +237,8 @@ profiles          deny-all   no network
                   open       every host (closes after 15m)
 ```
  It also prints your waiting creates and
-resumes (with the sandbox name for a resume), what room each waits for, its
+resumes (with the sandbox name for a resume), what room each waits for —
+`for running`, `for capacity`, or `for disk` when the room it lacks is the host's disks — its
 arrival time, wait deadline and how many calls are ahead of it.
 
 It prints `trusted  yes` for a trusted client (SPEC.md, *Trusted clients*) and `trusted  no` for any other. For a trusted client it prints

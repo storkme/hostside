@@ -580,7 +580,9 @@ impl Runtime {
         let mut reserved = self.reserved.lock().unwrap();
         let sum = self.disks_bytes() + *reserved + delta;
         if sum > self.cfg.limits.disks_max_bytes {
-            return Err(ApiError::limit(format!("the disks would hold {sum} bytes, over disks_max_bytes")));
+            // The broker reads the `reason` word (`disks_full`) to tell this case from its other
+            // `limit`s: waiting for a sandbox to end frees no disk (crates/broker/src/runner.rs).
+            return Err(ApiError::limit_disks_full(format!("the disks would hold {sum} bytes, over disks_max_bytes")));
         }
         *reserved += delta;
         Ok(())

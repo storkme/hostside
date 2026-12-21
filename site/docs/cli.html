@@ -274,7 +274,8 @@ on several profiles is held to the smallest of their limits. A broker from befor
                   open       every host (closes after 15m)
 </code></pre>
 <p> It also prints your waiting creates and
-resumes (with the sandbox name for a resume), what room each waits for, its
+resumes (with the sandbox name for a resume), what room each waits for —
+<code>for running</code>, <code>for capacity</code>, or <code>for disk</code> when the room it lacks is the host's disks — its
 arrival time, wait deadline and how many calls are ahead of it.</p>
 <p>It prints <code>trusted  yes</code> for a trusted client (SPEC.md, <em>Trusted clients</em>) and <code>trusted  no</code> for any other. For a trusted client it prints
 a <code>profile rule</code> line only when its config writes <code>widen</code>, and each limit the client has none of its own

@@ -485,8 +485,7 @@ async fn console(State(rt): State<Shared>, Path(id): Path<String>, RawQuery(quer
 /// that reads nothing of what it carries.
 async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request<Body>) -> R {
     let headers = req.headers();
-    // compat(HS-36): `sb-agent` is the old name of `hostside-agent`; the broker still sends the old one
-    // (it may be an older build), so both are taken and the one sent is answered. Drop the old with the compat release.
+    // compat(HS-36): `sb-agent` is the old name of `hostside-agent`; accept both and answer with the one sent until removal.
     let token = headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).and_then(|v| {
         ["hostside-agent", "sb-agent"].into_iter().find(|t| v.eq_ignore_ascii_case(t))
     });

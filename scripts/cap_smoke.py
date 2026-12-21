@@ -321,8 +321,8 @@ def raw_stream_upgrade(sock_path, name, query):
         f"POST /v1/sandboxes/{name}/stream?{query} HTTP/1.1\r\n"
         f"Host: broker\r\n"
         f"Connection: upgrade\r\n"
-        # compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)
-        f"Upgrade: sb-stream\r\n"
+        # compat(HS-36): receivers still accept sb-stream until the compatibility removal
+        f"Upgrade: hostside-stream\r\n"
         f"Content-Length: 0\r\n\r\n"
     ).encode("ascii")
     s.sendall(req)

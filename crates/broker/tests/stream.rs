@@ -780,3 +780,22 @@ async fn both_stream_tokens_upgrade_and_are_answered_alike() {
         srv.join().unwrap();
     }
 }
+
+#[tokio::test]
+async fn broker_sends_hostside_agent_upgrade_to_runner() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (_socket, _) = listener.accept().unwrap();
+    });
+    let _stream = open_stream(&h, "assistant", &sb(&name, &format!("/stream?port={port}"))).await;
+    server.join().unwrap();
+    let requests = h.fake.lock().unwrap().requests.clone();
+    let opens: Vec<_> = requests.iter().filter(|r| r.path.ends_with("/open")).collect();
+    assert!(!opens.is_empty(), "broker did not open a runner connection");
+    for open in opens {
+        assert_eq!(open.upgrade.as_deref(), Some("hostside-agent"), "{open:?}");
+    }
+}

@@ -356,8 +356,8 @@ impl Client {
             .uri(format!("{}?{query}", sb(name, "/stream")))
             .header("host", "broker")
             .header("connection", "upgrade")
-            // compat(HS-36): switch to "hostside-stream" when compat goes (a broker of the last release knows only the old name)
-            .header("upgrade", "sb-stream")
+            // compat(HS-36): receivers still accept "sb-stream" until the compatibility removal
+            .header("upgrade", "hostside-stream")
             .body(Full::new(Bytes::new()))
             .map_err(|e| Error::other(format!("a request: {e}")))?;
         let resp = tx.send_request(req).await.map_err(|e| Error::other(format!("the broker did not answer: {e}")))?;
@@ -653,5 +653,36 @@ mod download_cap_display_test {
         let body = bytes::Bytes::from_static(br#"{"error":{"code":"broker_too_large","message":"the file is over the broker's limit of 2097152 bytes"}}"#);
         let message = super::refusal(413, body).to_string();
         assert!(message.contains("the file is over the broker's limit of 2097152 bytes"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod stream_upgrade_test {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn sends_hostside_stream_upgrade() {
+        let dir = std::env::temp_dir().join(format!("hostside-stream-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = super::Client::new(&path);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: hostside-stream\r\n\r\n").await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let _ = client.stream("example", "port=80").await.unwrap();
+        let request = server.await.unwrap().to_ascii_lowercase();
+        assert!(request.contains("\r\nupgrade: hostside-stream\r\n"), "{request}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

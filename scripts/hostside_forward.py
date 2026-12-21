@@ -7,7 +7,7 @@
     curl http://127.0.0.1:PORT/                    # a client of a --listen-tcp one
 
 Each connection to the listener is a stream of its own: POST /v1/sandboxes/<name>/stream (Connection: upgrade,
-Upgrade: sb-stream) on the client's socket, 101, then the bytes both ways, with half-close (a client that shuts its
+Upgrade: hostside-stream) on the client's socket, 101, then the bytes both ways, with half-close (a client that shuts its
 write side ends the service's read side, and the service's end reaches the client). Both sockets are closed when the
 stream ends, however it ends: a half-close both ways, a reset on either side, a client gone. A failed upgrade closes
 that connection and logs one line with the broker's status and code. Standard library only.
@@ -35,10 +35,10 @@ import sys
 import threading
 import urllib.parse
 
-# compat(HS-36): switch to hostside-stream when compat goes (a broker of the last release knows only sb-stream)
+# compat(HS-36): receivers still accept sb-stream until the compatibility removal
 CHUNK = 65536
 UPGRADE = ("POST /v1/sandboxes/{name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"
-           "Connection: upgrade\r\nUpgrade: sb-stream\r\nContent-Length: 0\r\n\r\n")
+           "Connection: upgrade\r\nUpgrade: hostside-stream\r\nContent-Length: 0\r\n\r\n")
 
 
 def log(line):

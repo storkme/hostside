@@ -836,8 +836,8 @@ impl Runner {
             .uri(format!("/v1/vms/{id}/open"))
             .header("host", "runner")
             .header("connection", "upgrade")
-            // compat(HS-36): switch to "hostside-agent" when compat goes (a runner of the last release only knows the old name)
-            .header("upgrade", "sb-agent");
+            // compat(HS-36): receivers still accept "sb-agent" until the compatibility removal
+            .header("upgrade", "hostside-agent");
         if let Some(id) = request_id() {
             req = req.header(REQUEST_ID_HEADER, id);
         }

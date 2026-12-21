@@ -44,6 +44,7 @@ pub struct Recorded {
     pub body: Vec<u8>,
     /// Its `Broker-Request-Id`, if it carried one.
     pub request_id: Option<String>,
+    pub upgrade: Option<String>,
 }
 
 impl Recorded {
@@ -1190,6 +1191,7 @@ fn record(f: &mut Fake, method: &Method, uri: &Uri, headers: &HeaderMap, body: &
         query: uri.query().unwrap_or("").to_string(),
         body: body.to_vec(),
         request_id: request_id(headers),
+        upgrade: headers.get("upgrade").and_then(|v| v.to_str().ok()).map(str::to_string),
     });
 }
 
@@ -1768,7 +1770,7 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         let mut g = f.lock().unwrap();
         g.tick();
         let request_id = request_id(req.headers());
-        g.requests.push(Recorded { method: "POST".into(), path: format!("/v1/vms/{id}/open"), query: String::new(), body: vec![], request_id });
+        g.requests.push(Recorded { method: "POST".into(), path: format!("/v1/vms/{id}/open"), query: String::new(), body: vec![], request_id, upgrade: req.headers().get("upgrade").and_then(|v| v.to_str().ok()).map(str::to_string) });
         if let Some((st, b)) = g.fail_next.take() {
             return (StatusCode::from_u16(st).unwrap(), Json(b)).into_response();
         }
@@ -1777,10 +1779,10 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         .headers()
         .get("upgrade")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|u| u == "sb-agent")
+        .is_some_and(|u| u.eq_ignore_ascii_case("hostside-agent") || u.eq_ignore_ascii_case("sb-agent"))
         && req.headers().get("connection").and_then(|v| v.to_str().ok()).is_some_and(|c| c.to_ascii_lowercase().contains("upgrade"));
     if !upgrade {
-        return error(StatusCode::BAD_REQUEST, "bad_request", "open is an upgrade: Connection: upgrade, Upgrade: sb-agent");
+        return error(StatusCode::BAD_REQUEST, "bad_request", "open is an upgrade: Connection: upgrade, Upgrade: hostside-agent");
     }
     let running = f.lock().unwrap().vms.get(&id).map(|v| v.running());
     match running {
@@ -1788,6 +1790,7 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         Some(false) => return error(StatusCode::CONFLICT, "conflict", "the guest is not running"),
         Some(true) => {}
     }
+    let token = if req.headers()["upgrade"].to_str().unwrap().eq_ignore_ascii_case("hostside-agent") { "hostside-agent" } else { "sb-agent" };
     let on = hyper::upgrade::on(&mut req);
     let (host, agent_side) = std::os::unix::net::UnixStream::pair().unwrap();
     host.set_nonblocking(true).unwrap();
@@ -1809,5 +1812,5 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         // The relay's end closes the agent's side.
         drop(host);
     });
-    (StatusCode::SWITCHING_PROTOCOLS, [("connection", "upgrade"), ("upgrade", "sb-agent")]).into_response()
+    (StatusCode::SWITCHING_PROTOCOLS, [("connection", "upgrade"), ("upgrade", token)]).into_response()
 }

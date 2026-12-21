@@ -310,10 +310,14 @@ async fn a_waiter_leaving_wakes_the_next_queue_head() {
     let first = h.create("chatbot-b", json!({"disk_mib": 2048})).await;
     // This head cannot fit, while the tail can.  No broker room-freed event
     // happens when the head's deadline removes it.
-    let leaving = spawn_create(&h, "assistant", json!({"disk_mib": 2048, "wait_ms": 1000}));
+    // Both queue watchdogs fit within the head's deadline; advance only after both join.
+    let leaving = spawn_create(&h, "assistant", json!({"disk_mib": 2048, "wait_ms": 45_000}));
     wait_queued(&h, 1).await;
-    let next = spawn_create(&h, "chatbot-a", json!({"disk_mib": 512, "wait_ms": 10000}));
+    let next = spawn_create(&h, "chatbot-a", json!({"disk_mib": 512, "wait_ms": 120_000}));
     wait_queued(&h, 2).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::time::resume();
     assert_eq!(leaving.await.unwrap().code(), "broker_quota");
     let served = tokio::time::timeout(Duration::from_secs(5), next).await.unwrap().unwrap();
     assert_eq!(served.status, 201, "{}", String::from_utf8_lossy(&served.body));

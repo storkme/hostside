@@ -894,7 +894,11 @@ async fn ctrl_c_with_header_kills_only_its_own_concurrent_command() {
 
 /// Against a broker that does not send `Broker-Command-Id`, Ctrl-C falls back to matching
 /// `started_at` in `GET …/commands` (stopping the one matching command, and refusing to guess
-/// when another command started in the same window).
+/// when another command started in the same window). The ambiguous pair runs in a sandbox of
+/// its own, so the count is exactly the pair's: the fallback counts the commands of one
+/// sandbox, and a command of the part above could otherwise join it — its stamp and the
+/// window's start are wall-clock readings taken apart (HS-42), and a step of the clock in
+/// between moves the stamp against the start, as a hosted CI run once showed (HS-246).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_without_header_falls_back_to_start_time() {
     use std::sync::atomic::Ordering;
@@ -952,12 +956,16 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
         assert!(g.vms[&vm].ws.cmds[&older_id].killed.is_none());
     }
 
-    // 2. Same concurrent-start scenario without the header: fallback sees 2 matches and stops neither.
+    // 2. Same concurrent-start scenario without the header: fallback sees 2 matches and stops
+    // neither. In a sandbox of its own (HS-246, the test's doc above): only the pair can be
+    // counted, whatever the wall clock does between the parts.
     h.fake.lock().unwrap().frame_delay.push(("exec".into(), 400));
+    let name2 = h.create("assistant", json!({})).await;
+    let vm2 = h.vm_id(&name2);
     let mut child = hostside_cmd()
         .arg("--sock")
         .arg(&proxy_sock)
-        .args(["run", &name, "--", "forever", "fallback-ambig"])
+        .args(["run", &name2, "--", "forever", "fallback-ambig"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -966,7 +974,7 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     let ambig_id = loop {
         let found = {
             let g = h.fake.lock().unwrap();
-            g.vms[&vm]
+            g.vms[&vm2]
                 .ws
                 .cmds
                 .iter()
@@ -979,7 +987,7 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     // The delay stays set, as in the test above.
-    let o = hs(&real_sock, &["run", &name, "--detach", "forever", "fallback-peer"]).await;
+    let o = hs(&real_sock, &["run", &name2, "--detach", "forever", "fallback-peer"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let peer_id = o.stdout.trim().to_string();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -990,8 +998,8 @@ async fn ctrl_c_without_header_falls_back_to_start_time() {
     assert_eq!(status.code(), Some(130), "{err}");
     assert!(err.contains("2 commands started at that moment, so none was stopped"), "{err}");
     let g = h.fake.lock().unwrap();
-    assert!(g.vms[&vm].ws.cmds[&ambig_id].killed.is_none());
-    assert!(g.vms[&vm].ws.cmds[&peer_id].killed.is_none());
+    assert!(g.vms[&vm2].ws.cmds[&ambig_id].killed.is_none());
+    assert!(g.vms[&vm2].ws.cmds[&peer_id].killed.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

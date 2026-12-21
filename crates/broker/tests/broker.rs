@@ -3406,3 +3406,85 @@ async fn command_responses_carry_broker_command_id() {
     let ro_list = h.call("assistant", "GET", &sb(&ro, "/commands"), None).await.json();
     assert_eq!(ro_list["commands"][0]["id"].as_str(), Some(plain_id.as_str()));
 }
+
+/// A kept sandbox whose session ended by itself still says `running` until a sweep pass. A
+/// resume then records the end and boots it, as it does a stopped one.
+#[tokio::test]
+async fn a_resume_of_a_guest_that_ended_boots_it_without_waiting_for_the_sweep() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let session = |h: &H| -> String { h.sql(&format!("SELECT session_id FROM sandboxes WHERE name = '{name}'")) };
+    for end in ["crash", "deadline"] {
+        let before = session(&h);
+        {
+            let mut f = h.fake.lock().unwrap();
+            let id = h.vm_id(&name);
+            if end == "crash" {
+                f.crash(&id);
+            } else {
+                f.vms.get_mut(&id).unwrap().deadline_ms = Some(1);
+                f.tick();
+            }
+        }
+        assert_eq!(h.status_of(&name), "running");
+        let sent = h.reqs().len();
+        let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await;
+        assert_eq!((r.status, r.json()["status"].clone()), (200, json!("running")), "{end}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(h.on_runner(&name).0, "running", "{end}");
+        assert_ne!(session(&h), before, "{end}: a new session");
+        let paths: Vec<String> = h.reqs().split_off(sent).into_iter().map(|q| q.path).collect();
+        assert!(paths.iter().any(|p| p.ends_with("/start")) && !paths.iter().any(|p| p.ends_with("/names")), "{end}: {paths:?}");
+        assert_eq!(h.sql::<i64>(&format!("SELECT COUNT(*) FROM audit WHERE sandbox = '{name}' AND kind = 'session' AND json_extract(details, '$.session') = '{before}'")), 1, "{end}: the ended session is recorded once");
+    }
+    // A sweep pass after it has nothing left to end.
+    let session_now = session(&h);
+    h.sweep(0).await;
+    assert_eq!((h.status_of(&name), session(&h)), ("running".to_string(), session_now));
+}
+
+/// The guest ends after the resume found it running and before the runner is told its names:
+/// the resume is made again, of a stopped sandbox.
+#[tokio::test]
+async fn a_resume_whose_guest_ends_under_it_boots_it() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let id = h.vm_id(&name);
+    h.fake.lock().unwrap().end_before = Some((format!("PUT /v1/vms/{id}/names"), id));
+    let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await;
+    assert_eq!((r.status, r.json()["status"].clone()), (200, json!("running")), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.reqs_to("PUT", "/names").len(), 1);
+    assert_eq!(h.reqs_to("POST", "/start").len(), 1);
+    assert_eq!(h.on_runner(&name).0, "running");
+}
+
+/// A sandbox that is not kept, its guest ended: the answer of a stopped one, and it is deleted
+/// as the sweep deletes it.
+#[tokio::test]
+async fn a_resume_of_an_ended_throwaway_guest_says_there_is_nothing_to_resume() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await;
+    assert_eq!((r.status, r.code()), (403, "broker_refused".to_string()), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "deleted");
+}
+
+/// Two resumes and a sweep pass at once on an ended guest: the end is recorded once and the
+/// guest is booted once.
+#[tokio::test]
+async fn resumes_and_a_sweep_at_once_end_the_session_once_and_boot_once() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let before: String = h.sql(&format!("SELECT session_id FROM sandboxes WHERE name = '{name}'"));
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    let path = format!("/v1/sandboxes/{name}/resume");
+    let (a, b, ()) = tokio::join!(
+        h.call("assistant", "POST", &path, Some(json!({}))),
+        h.call("assistant", "POST", &path, Some(json!({}))),
+        h.sweep(0),
+    );
+    assert_eq!((a.status, b.status), (200, 200), "{} {}", String::from_utf8_lossy(&a.body), String::from_utf8_lossy(&b.body));
+    assert_eq!(h.reqs_to("POST", "/start").len(), 1);
+    assert_eq!(h.status_of(&name), "running");
+    assert_eq!(h.sql::<i64>(&format!("SELECT COUNT(*) FROM audit WHERE sandbox = '{name}' AND kind = 'session' AND json_extract(details, '$.session') = '{before}'")), 1);
+}

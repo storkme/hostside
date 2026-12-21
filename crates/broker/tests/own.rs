@@ -645,7 +645,7 @@ async fn a_resume_of_a_running_sandbox_takes_no_own() {
     let r = resume(&h, ME, &name, json!({"own": own(None)})).await;
     assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", text(&r));
     assert_eq!(r.json()["error"]["message"], format!("{name}{RUNNING}"));
-    assert_eq!(h.reqs().len(), before, "the runner was not asked");
+    assert!(h.reqs().iter().skip(before).all(|r| r.method == "GET"), "nothing but the guest's state is read");
     let rows = audited(&h, "resume");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].details, json!({"refused": "broker_not_running"}), "{}", rows[0].details);

@@ -374,6 +374,12 @@ pub struct Fake {
     /// A request whose `"<METHOD> <path>?<query> <body>"` contains the key is
     /// applied at once but answered this many ms later.
     pub delay: Vec<(String, u64)>,
+    /// (key, guest): the guest ends (a crash) as the next request whose
+    /// `"<METHOD> <path> <body>"` contains the key arrives, before it is served.
+    pub end_before: Option<(String, String)>,
+    /// The next request whose `"<METHOD> <path> <body>"` contains the key is served, and its
+    /// answer's body breaks off before a byte of it: the act done, the reply lost.
+    pub lose_reply: Option<String>,
     /// A frame of the agent (by its type's name) is answered this many ms
     /// later: a `files_get` that never comes, a `wait` held open, an `exec`
     /// whose command runs but whose `started` is late.
@@ -585,6 +591,8 @@ impl Default for Fake {
             fail_next_raw: None,
             fail_on: None,
             delay: vec![],
+            end_before: None,
+            lose_reply: None,
             frame_delay: vec![],
             boot_ms: 0,
             boot_fail: false,
@@ -1149,15 +1157,23 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let key = format!("{method} {uri} {}", String::from_utf8_lossy(&body));
-    let (delay, hold, stall) = {
+    let (delay, hold, stall, lost) = {
         let mut g = f.lock().unwrap();
+        if g.end_before.as_ref().is_some_and(|(k, _)| key.contains(k.as_str())) {
+            let (_, id) = g.end_before.take().unwrap();
+            g.crash(&id);
+        }
+        let lost = g.lose_reply.as_ref().is_some_and(|k| key.contains(k.as_str()));
+        if lost {
+            g.lose_reply = None;
+        }
         let delay = g.delay.iter().find(|(k, _)| key.contains(k.as_str())).map(|d| d.1);
         let hold = g.holds.iter().position(|h| key.contains(h.key.as_str())).map(|i| g.holds.remove(i));
         let stall = g.stall_body.as_ref().is_some_and(|k| key.contains(k.as_str()));
         if stall {
             g.stall_body = None;
         }
-        (delay, hold, stall)
+        (delay, hold, stall, lost)
     };
     let r = answer(&f, method, uri, headers, body).await;
     let r = r.unwrap_or_else(|r| r);
@@ -1171,6 +1187,9 @@ async fn handle(
     if stall {
         return stalled(r).await;
     }
+    if lost {
+        return broken_off(r);
+    }
     r
 }
 
@@ -1181,6 +1200,14 @@ async fn stalled(r: Response) -> Response {
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     let half = bytes.slice(..bytes.len() / 2);
     let s = futures_util::stream::once(async move { Ok::<_, std::io::Error>(half) }).chain(futures_util::stream::pending());
+    Response::from_parts(parts, axum::body::Body::from_stream(s))
+}
+
+/// The answer's status and head; its body breaks off before a byte.
+fn broken_off(r: Response) -> Response {
+    let (mut parts, _) = r.into_parts();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let s = futures_util::stream::iter([Err::<Bytes, _>(std::io::Error::other("the reply is lost"))]);
     Response::from_parts(parts, axum::body::Body::from_stream(s))
 }
 

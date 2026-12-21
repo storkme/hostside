@@ -400,3 +400,110 @@ fn check_config_refuses_secret_env_allow_on_a_trusted_client_and_the_key_wants_a
     assert_eq!(code, Some(1));
     assert!(err.contains("trusted"), "{err}");
 }
+
+// ---- a session booted without capability support ----
+
+/// A sandbox booted before its client had any capability can be given none while it runs. A
+/// resume of it, running, is refused as a grants change is, and stores and sends nothing.
+#[tokio::test]
+async fn a_running_resume_refuses_grants_as_a_grants_change_does() {
+    let h = start_all().await;
+    let name = h.create("foreman", json!({})).await;
+    let _again = restart(&h, |s| format!("{s}\n[clients.foreman.grants.\"local.kv\"]\negress = false\nscope = {{ prefix = \"tmp/\" }}\n")).await;
+    let row = |h: &H| -> String {
+        h.sql(&format!("SELECT quote(status) || quote(grants) || quote(grant_scopes) || quote(grant_limits) || quote(grant_until) || quote(last_used) || quote(names) FROM sandboxes WHERE name = '{name}'"))
+    };
+    let (before, sent) = (row(&h), h.reqs().len());
+    let body = json!({"grants": ["local.kv"]});
+    let put = h.call("foreman", "PUT", &sb(&name, "/grants"), Some(body.clone())).await;
+    assert_eq!((put.status, put.code()), (409, "broker_conflict".to_string()), "{}", say(&put));
+    let resumed = h.call("foreman", "POST", &sb(&name, "/resume"), Some(body)).await;
+    assert_eq!((resumed.status, resumed.json()), (put.status, put.json()), "{}", say(&resumed));
+    assert_eq!(row(&h), before);
+    assert!(h.reqs().iter().skip(sent).all(|r| r.method == "GET"), "nothing but the guest's state is read");
+    // A resume that names no grants, or the ones the row has, answers as ever.
+    for body in [json!({}), json!({"grants": []})] {
+        let r = h.call("foreman", "POST", &sb(&name, "/resume"), Some(body.clone())).await;
+        assert_eq!(r.status, 200, "{body}: {}", say(&r));
+    }
+}
+
+// ---- a running resume whose grants swap fails ----
+
+fn with_kv(s: String) -> String {
+    format!("{}\n[clients.foreman.grants.\"local.kv\"]\negress = false\nscope = {{ prefix = \"tmp/\" }}\n", clients(s))
+}
+
+/// A running kept sandbox with capability support and no grant yet.
+async fn kept_without_grants(h: &H) -> String {
+    h.create("foreman", json!({"persistent": true, "grants": []})).await
+}
+
+async fn resume_with_kv(h: &H, name: &str) -> (Resp, Vec<String>) {
+    let sent = h.reqs().len();
+    let r = h.call("foreman", "POST", &sb(name, "/resume"), Some(json!({"grants": ["local.kv"]}))).await;
+    let paths = h.reqs().split_off(sent).into_iter().map(|q| format!("{} {}", q.method, q.path.rsplit('/').next().unwrap())).collect();
+    (r, paths)
+}
+
+/// The swap fails, the guest is stopped to fail closed and the stop's reply is lost: the resume
+/// answers the failure, and the guest it stopped is not booted again.
+#[tokio::test]
+async fn a_failed_swap_whose_stop_reply_is_lost_is_not_booted_again() {
+    let h = start_with(with_kv).await;
+    let name = kept_without_grants(&h).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.fail_grants = true;
+        f.lose_reply = Some("/stop".into());
+    }
+    let (r, paths) = resume_with_kv(&h, &name).await;
+    assert!(r.status >= 500, "{}", say(&r));
+    assert!(paths.contains(&"POST stop".to_string()) && !paths.contains(&"POST start".to_string()), "{paths:?}");
+    assert_eq!(h.on_runner(&name).0, "stopped");
+}
+
+/// The guest ends just before the swap: its end is recorded with no stop sent, and the resume
+/// boots it once.
+#[tokio::test]
+async fn a_guest_that_ends_before_the_swap_is_resumed_and_not_stopped() {
+    let h = start_with(with_kv).await;
+    let name = kept_without_grants(&h).await;
+    let id = h.vm_id(&name);
+    h.fake.lock().unwrap().end_before = Some((format!("PUT /v1/vms/{id}/grants"), id));
+    let (r, paths) = resume_with_kv(&h, &name).await;
+    assert_eq!((r.status, r.json()["grants"].clone()), (200, json!(["local.kv"])), "{}", say(&r));
+    assert!(!paths.contains(&"POST stop".to_string()), "{paths:?}");
+    assert_eq!(paths.iter().filter(|p| *p == "POST start").count(), 1, "{paths:?}");
+}
+
+/// A grant the host refuses is the answer: the guest is not asked for again.
+#[tokio::test]
+async fn a_refused_grant_of_a_running_resume_is_passed_on() {
+    let h = start_with(with_kv).await;
+    let name = kept_without_grants(&h).await;
+    let error = json!({"error": {"code": "grant_refused", "message": "no", "grant": "local.kv", "word": "unknown_capability"}});
+    h.fake.lock().unwrap().fail_on = Some(("/grants".into(), 400, error));
+    let (r, paths) = resume_with_kv(&h, &name).await;
+    assert_eq!((r.status, r.code()), (409, "broker_grant_refused".to_string()), "{}", say(&r));
+    // The read before the resume chooses its path, and none after the refusal.
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert_eq!((&paths[1], &paths[2]), (&"PUT names".to_string(), &"PUT grants".to_string()), "{paths:?}");
+    assert!(paths[0].starts_with("GET "), "{paths:?}");
+}
+
+/// A row an earlier broker left naming grants on a session without capability support: naming
+/// them is refused as a grants change is, and a resume that names none answers as ever.
+#[tokio::test]
+async fn a_resume_naming_the_grants_a_row_cannot_have_is_refused() {
+    let h = start_with(with_kv).await;
+    let name = h.create("foreman", json!({"grants": ["local.kv"]})).await;
+    assert_eq!(h.sql_exec("UPDATE sandboxes SET cap_enabled = 0 WHERE name = ?1", [&name]), 1);
+    let body = json!({"grants": ["local.kv"]});
+    let put = h.call("foreman", "PUT", &sb(&name, "/grants"), Some(body.clone())).await;
+    assert_eq!((put.status, put.code()), (409, "broker_conflict".to_string()), "{}", say(&put));
+    let resumed = h.call("foreman", "POST", &sb(&name, "/resume"), Some(body)).await;
+    assert_eq!((resumed.status, resumed.json()), (put.status, put.json()), "{}", say(&resumed));
+    let bare = h.call("foreman", "POST", &sb(&name, "/resume"), Some(json!({}))).await;
+    assert_eq!(bare.status, 200, "{}", say(&bare));
+}

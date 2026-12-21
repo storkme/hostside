@@ -494,15 +494,8 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             info!(sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a guest the list showed ended is not; left alone");
             continue;
         }
-        // Ended on the runner's side without the broker: its deadline, a
-        // crash, a restart. The runner kept its usage.
-        let sid = now.session_id.clone().unwrap_or_default();
-        let reason = g.last_end.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
-        let connections = app.connections_of(&now, r, &g).await;
-        if app.stopped(&now, &sid, Some(&g), end::HALT, connections.as_ref()).unwrap_or(false) {
+        if record_end(app, &now, r, &g).await {
             act(app, "ended");
-            app.notice_ended(&now, &reason);
-            app.after_stop(&now).await;
         }
     }
     for env in &envs {
@@ -516,6 +509,41 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         if answered.contains(&env.runner) && !listed.contains_key(&env.vm_id) {
             env_gone(app, env).await;
         }
+    }
+}
+
+/// A guest that ended on the runner's side without the broker (its deadline, a crash, a
+/// restart), read under the row's lock: the row to stopped, the runner's usage kept, the
+/// client told, and a sandbox that is not persistent deleted. `true` if this call recorded it.
+async fn record_end(app: &App, now: &Row, r: &runner::Runner, g: &runner::Guest) -> bool {
+    let sid = now.session_id.clone().unwrap_or_default();
+    let reason = g.last_end.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
+    let connections = app.connections_of(now, r, g).await;
+    let recorded = app.stopped(now, &sid, Some(g), end::HALT, connections.as_ref()).unwrap_or(false);
+    if recorded {
+        app.notice_ended(now, &reason);
+        app.after_stop(now).await;
+    }
+    recorded
+}
+
+/// The pass's rule for a guest that ended, for one row and ahead of the pass: a resume's,
+/// whose caller holds the row's lock. `true` if the row said `running`, its runner says the
+/// guest is not, and the end is now recorded. A runner that cannot say, a guest that runs and
+/// one the runner does not have leave the row as it was.
+pub(crate) async fn reconcile_ended(app: &App, id: i64) -> bool {
+    let Ok(now) = app.row(id) else {
+        return false;
+    };
+    if now.status != "running" {
+        return false;
+    }
+    let Some(r) = now.runner.as_deref().and_then(|name| app.runners_map().get(name)) else {
+        return false;
+    };
+    match r.get(now.vm_id.as_deref().unwrap_or("")).await {
+        Ok(g) if !g.running() => record_end(app, &now, r, &g).await,
+        _ => false,
     }
 }
 

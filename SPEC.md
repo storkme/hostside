@@ -1610,7 +1610,9 @@ is loaded, so the runner and the gateway see what they would had it been
 written on the grant. `PUT …/grants`
 changes a running session through the runner. It requires capabilities to
 have been enabled at boot; otherwise adding a non-empty set is
-`broker_conflict` (409). A runner failure is fail-closed by stopping the
+`broker_conflict` (409). A resume of a running sandbox that names a non-empty
+set (`grants` or `grant_set`), the set it has included, is refused the same
+way, and changes nothing; one that names none answers as ever. A runner failure is fail-closed by stopping the
 guest. A successful change is audited (a `grants` row).
 
 A grant the host refuses at a **create**, a live change of grants or a resume of a running sandbox is the client's to know (HS-9):
@@ -2596,7 +2598,13 @@ by itself (its deadline, a crash) is the sweep's to delete when it next finds it
 that fails may be made again by a later sweep, and the
 operator may have the sweep off (`[sweep] interval_secs = 0`). Until it is
 deleted it is still listed and can be read (*The sandbox object* has its
-`status`). The broker:
+`status`).
+
+A sandbox whose session ended by itself may still say `running`, until the
+sweep records the end. A resume asks its runner first: where the guest has
+ended, the broker records that end as the sweep would, and the resume is of a
+stopped sandbox (one that was not persistent is deleted, and refused). Where
+the runner does not answer, the resume goes by the row. The broker:
 
 1. with a body `{"disk_mib": n, "grants": […]}` or `{"grant_set": "…"}`, first grows the stopped workspace
    (`POST /v1/vms/{id}/disk`: grow only, within `disk_mib_max`; the agent

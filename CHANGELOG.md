@@ -27,6 +27,8 @@ A release's commit is the one its tag names in the public repository,
 
 | date | change |
 |---|---|
+| 2026-12-21 | A resume of a sandbox whose session ended by itself (its deadline, a crash), made before the sweep had recorded the end, answered `broker_internal` (500). It now records the end and resumes a persistent sandbox; one that is not persistent is `broker_refused`, as any stopped one is. ([SPEC.md](SPEC.md), *Resume*) |
+| 2026-12-21 | A resume of a running sandbox that would grant capabilities to a session booted without capability support is now `broker_conflict` (409), as `PUT …/grants` is, and changes nothing. It answered 200 and listed grants the guest could not use. ([SPEC.md](SPEC.md)) |
 | 2026-12-21 | A broker that died during an operator's revoke no longer leaves a running sandbox with the grants it was losing: at its next start, before it serves, it revokes every running sandbox marked revoked again, and `hostside_control_actions_total` counts each one. (HS-208; [SPEC.md](SPEC.md)) |
 | 2026-12-21 | The one line `hostside grants`, `hostside profile`, `hostside extend`, `hostside resume`, `hostside protect` and `hostside unprotect` print now ends `session ends in 39m28s`, the words `hostside up`'s line already uses for the same thing, where it said `expires in 39m28s`, which beside a grant's `(until 22:30)` read as the grant's. `--json` is unchanged. ([docs/cli.md](docs/cli.md)) |
 | 2026-12-20 | The CLI escapes control, bidirectional and zero-width characters supplied by the guest or broker in terminal output; `--json` keeps the original text. |

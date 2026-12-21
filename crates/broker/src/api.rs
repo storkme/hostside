@@ -1043,6 +1043,72 @@ struct GrantChange {
     timed_out: bool,
 }
 
+/// Whether the row's running session can be given these grants, the menu's (`next`) and the
+/// client's (`own_granted`): one booted without capability support can be given none. A grants
+/// change and a resume of a running sandbox both ask here.
+fn session_takes_grants(row: &Row, next: &[String], own_granted: &[String]) -> Result<(), BrokerError> {
+    if row.cap_enabled || (next.is_empty() && own_granted.is_empty()) {
+        return Ok(());
+    }
+    Err(BrokerError::new(
+        StatusCode::CONFLICT,
+        "broker_conflict",
+        "capabilities are not enabled on this sandbox's running session",
+    ))
+}
+
+/// What a refusal of a live change of grants calls the call that made it.
+struct GrantCall {
+    what: &'static str,
+    refused: &'static str,
+    /// A resume's alone: at a `conflict` the guest is read before any stop, and one that had
+    /// ended has its end recorded instead.
+    record_ended: bool,
+}
+
+fn conflict(e: &RunnerError) -> bool {
+    matches!(e, RunnerError::Refused { code, .. } if code == "conflict")
+}
+
+/// The runner's side of a live change of grants, for a session with capability support: a
+/// grants change's, an expiry's and a running resume's. The guest as the runner then has it;
+/// a refusal of one of the grants, or a guest the runner does not have, leaves it as it was,
+/// and any other failure stops it (fail closed) and is the answer. `None` for an expiry
+/// (`timed_out`) whose guest was stopped and whose row is still to be written, and for a resume
+/// (`record_ended`) whose guest had ended by itself and is now recorded so.
+#[allow(clippy::too_many_arguments)]
+async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_granted: &[String], timed_out: bool, call: GrantCall, timings: Option<&mut Timings>) -> Result<Option<runner::Guest>, BrokerError> {
+    let swap = app.runner_of(row)?.grants(row.vm_id.as_deref().unwrap_or(""), grants, own_granted);
+    let res = match timings { Some(t) => t.timed("runner", swap).await, None => swap.await };
+    let e = match res {
+        Ok(g) => return Ok(Some(g)),
+        Err(e) => e,
+    };
+    if !timed_out && matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
+        return Err(app.runner_err(row, e, call.what));
+    }
+    if !timed_out && matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
+        return Err(runner::map_grant_refused(e, &row.client, &row.name, next, &row.runner.clone().unwrap_or_default(), call.what, call.refused));
+    }
+    // Asked before the stop: after one, a guest that is down may be down by our own hand.
+    if call.record_ended && conflict(&e) && crate::sweep::reconcile_ended(app, row.id).await {
+        return Ok(None);
+    }
+    warn!(sandbox = %row.name, what = call.what, "grants swap failed; stopping guest to fail closed");
+    let stopped = app.stop_row(row, crate::end::CUT_NETWORK).await;
+    if stopped {
+        let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
+        app.notice(&row.client, body);
+        app.after_stop(row).await;
+    } else if timed_out {
+        error!(sandbox = %row.name, "expired grant could not be removed and guest could not be stopped");
+    }
+    if timed_out && stopped {
+        return Ok(None);
+    }
+    Err(app.runner_err(row, e, call.what))
+}
+
 // Caller holds the row's turn. Expiry and PUT share the runner, fail-closed write and audit.
 async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Option<&mut Timings>) -> Result<(), BrokerError> {
     let GrantChange { next, own_granted, scopes, limits, until, widened, timed_out } = change;
@@ -1065,29 +1131,9 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     }
     if running && row.cap_enabled {
         let a = client.ok_or_else(BrokerError::internal)?;
-        let runner_grants = runner_grants(a, &next, &scopes, &limits);
-        let call = app.runner_of(row)?.grants(row.vm_id.as_deref().unwrap_or(""), &runner_grants, &own_granted);
-        let res = match timings { Some(t) => t.timed("runner", call).await, None => call.await };
-        if let Err(e) = res {
-            if !timed_out && matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
-                return Err(app.runner_err(row, e, "a grants change"));
-            }
-            if !timed_out && matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
-                return Err(runner::map_grant_refused(e, &row.client, &row.name, &next, &row.runner.clone().unwrap_or_default(), "a grants change", "the gateway refused a grant of a grants change"));
-            }
-            warn!(sandbox = %row.name, "grants swap failed; stopping guest to fail closed");
-            if app.stop_row(row, crate::end::CUT_NETWORK).await {
-                let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
-                app.notice(&row.client, body);
-                app.after_stop(row).await;
-                running = false;
-            } else if timed_out {
-                error!(sandbox = %row.name, "expired grant could not be removed and guest could not be stopped");
-            }
-            if !timed_out || running {
-                return Err(app.runner_err(row, e, "a grants change"));
-            }
-        }
+        let grants = runner_grants(a, &next, &scopes, &limits);
+        let call = GrantCall { what: "a grants change", refused: "the gateway refused a grant of a grants change", record_ended: false };
+        running = swap_grants(app, row, &next, &grants, &own_granted, timed_out, call, timings).await?.is_some();
     }
     let to = with_own(&next, &own_granted);
     let written = app.db().set_grants_scoped(row.id, &to, &scopes, &limits, &until);
@@ -2141,13 +2187,7 @@ async fn sandbox_op(
             let limits = sandbox_limits::effective(a, &cur, &req, sandbox_limits::parse(&m, &own)?, &cur_limits)?;
             let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
             let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
-            if !row.cap_enabled && !(next.is_empty() && req_own.is_empty()) {
-                return Err(BrokerError::new(
-                    StatusCode::CONFLICT,
-                    "broker_conflict",
-                    "capabilities are not enabled on this sandbox's running session",
-                ));
-            }
+            session_takes_grants(&row, &next, &req_own)?;
             let change = GrantChange { next, own_granted: req_own, scopes, limits, until, widened, timed_out: false };
             change_grants(app, &row, change, Some(&mut meta.timings)).await?;
             meta.audited = true;
@@ -3340,6 +3380,10 @@ async fn resume_wait(
     }
 }
 
+fn nothing_to_resume() -> BrokerError {
+    BrokerError::refused("a non-persistent sandbox has nothing to resume")
+}
+
 /// One attempt of a resume ([`resume_wait`]). `own_part` is the client's own capabilities
 /// the call carried, for a resume that boots: taken out of its body before the first attempt
 /// and held in memory alone (H-56).
@@ -3354,12 +3398,16 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
     }
     match row.status.as_str() {
         "gone" | "starting" => return Err(BrokerError::not_running(&row)),
-        "stopped" if !row.persistent => {
-            return Err(BrokerError::refused(
-                "a non-persistent sandbox has nothing to resume",
-            ))
-        }
+        "stopped" if !row.persistent => return Err(nothing_to_resume()),
         _ => {}
+    }
+    // A session that ended by itself leaves its row `running` until a sweep pass: the end is
+    // recorded first, so that the path below is chosen from what the runner says now.
+    if row.status == "running" && crate::sweep::reconcile_ended(app, row.id).await {
+        if !row.persistent {
+            return Err(nothing_to_resume());
+        }
+        row = app.row(row.id)?;
     }
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::no_guest(&row))?;
     let runner = app.runner_of(&row)?;
@@ -3477,6 +3525,15 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         }
         widened = true;
     }
+    // A running resume that names grants is judged as a grants change is, whether or not they
+    // differ from the row's, here, before anything is written or sent. One that names none
+    // asks for nothing new.
+    if row.status == "running" && grants_named {
+        session_takes_grants(&row, &active_grants, &own_active)?;
+    }
+    // Whether the grants after this resume are other than the row's: what a running guest is
+    // then sent.
+    let grants_changed = with_own(&active_grants, &own_active) != row.grant_names() || scopes != cur_scopes || limits != cur_limits;
     // An optional body grows the stopped workspace first: the runner's disk
     // grows (grow only), and the agent grows the filesystem at the boot.
     let grow_to = match disk {
@@ -3566,48 +3623,36 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
     let started = if already_running {
         // Already running: the proxy's list is the policy, so it is set again
         // and nothing is booted.
-        let g = meta
-            .timings
-            .timed("runner", runner.names(&vm_id, &names, any_name))
-            .await
-            .map_err(|e| app.runner_err(&row, e, "a resume"))?;
-        if row.cap_enabled && (with_own(&active_grants, &own_active) != row.grant_names() || scopes != cur_scopes || limits != cur_limits) {
-            let res = meta
-                .timings
-                .timed("runner", runner.grants(&vm_id, &runner_grants(a, &active_grants, &scopes, &limits), &own_active))
-                .await;
-            match res {
+        // `None`: the guest had ended since it was asked for above, and its end is now recorded.
+        // Only the runner's `conflict` says it may have: after any other failure a guest found
+        // down may be one this resume stopped.
+        let live: Result<Option<runner::Guest>, BrokerError> = async {
+            let g = match meta.timings.timed("runner", runner.names(&vm_id, &names, any_name)).await {
                 Ok(g) => g,
-                Err(e) => {
-                    if matches!(e, RunnerError::Refused { ref code, .. } if code == "not_found") {
-                        return Err(app.runner_err(&row, e, "a resume"));
-                    }
-                    // As a grants change: a refusal of a grant of this resume applied nothing, so the
-                    // guest keeps running and its grants, and the row (no write has been made
-                    // for an already-running resume) is as it was.
-                    if matches!(e, RunnerError::Refused { ref code, .. } if code == "grant_refused") {
-                        return Err(runner::map_grant_refused(
-                            e,
-                            &row.client,
-                            &row.name,
-                            &active_grants,
-                            &row.runner.clone().unwrap_or_default(),
-                            "a resume",
-                            "the gateway refused a grant of a resume",
-                        ));
-                    }
-                    warn!(sandbox = %row.name, "resume grants swap failed; stopping guest to fail closed");
-                    if app.stop_row(&row, crate::end::CUT_NETWORK).await {
-                        let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
-                                          "persistent": row.persistent});
-                        app.notice(&row.client, body);
-                        app.after_stop(&row).await;
-                    }
-                    return Err(app.runner_err(&row, e, "a resume"));
-                }
+                Err(e) if conflict(&e) && crate::sweep::reconcile_ended(app, row.id).await => return Ok(None),
+                Err(e) => return Err(app.runner_err(&row, e, "a resume")),
+            };
+            if !(row.cap_enabled && grants_changed) {
+                return Ok(Some(g));
             }
-        } else {
-            g
+            // As a grants change: a refusal of a grant of this resume applied nothing, so the
+            // guest keeps running and its grants, and the row (no write has been made for an
+            // already-running resume) is as it was.
+            let grants = runner_grants(a, &active_grants, &scopes, &limits);
+            let call = GrantCall { what: "a resume", refused: "the gateway refused a grant of a resume", record_ended: true };
+            swap_grants(app, &row, &active_grants, &grants, &own_active, false, call, Some(&mut meta.timings)).await
+        }
+        .await;
+        match live? {
+            Some(g) => g,
+            // Made again, of a stopped sandbox. Nothing of this one is written.
+            None => {
+                if !row.persistent {
+                    return Err(nothing_to_resume());
+                }
+                let row = app.row(row.id)?;
+                return Box::pin(resume_attempt(ctx, meta, row, m, arrival, waiting, grew_disk, own_part)).await;
+            }
         }
     } else {
         // A new lifetime: now plus the row's timeout, capped at timeout_max_ms from now (a trusted

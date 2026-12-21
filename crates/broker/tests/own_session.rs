@@ -318,7 +318,7 @@ async fn a_revoke_of_a_running_session_with_own_capabilities_sends_revoke_and_na
     let before = h.reqs().len();
     let r = resume(&h, &name, json!({"own": own()})).await;
     assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "running still: as any resume with the field of a running one: {}", text(&r));
-    assert_eq!(h.reqs().len(), before);
+    assert!(h.reqs().iter().skip(before).all(|r| r.method == "GET"), "nothing but the guest's state is read");
     h.stop(ME, &name).await;
     let r = resume(&h, &name, json!({"own": own()})).await;
     assert_eq!((r.status, r.code().as_str()), (403, "broker_widen"), "{}", text(&r));

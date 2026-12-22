@@ -67,7 +67,7 @@ pub struct Config {
     /// The configured identities, by name. `[agents.<name>]` is the table's old
     /// name (HS-86: an agent is a client, and the guest's program keeps the
     /// name `agent`).
-    // compat(HS-86): the old table name, still read for one release.
+    // compat(HS-86): the old table name, read until 0.4.0.
     #[serde(alias = "agents")]
     pub clients: BTreeMap<String, ClientCfg>,
     /// The old key names the file used, each once. Nothing of the config's
@@ -676,7 +676,7 @@ pub struct Control {
     /// anything on that uid could stop, revoke, release and unprotect every client's
     /// sandboxes. On, for a machine where every listener is one uid (a
     /// desktop, a test), the start says so in its log.
-    // compat(HS-86): `share_agent_uid` is the old name, still read for one release.
+    // compat(HS-86): `share_agent_uid` is the old name, read until 0.4.0.
     #[serde(default, alias = "share_agent_uid")]
     pub share_client_uid: bool,
 }

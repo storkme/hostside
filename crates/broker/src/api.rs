@@ -2551,7 +2551,7 @@ async fn stream(
 ) -> Result<Response, BrokerError> {
     let Some(token) = wanted_stream_token(headers) else {
         return Err(BrokerError::bad(
-            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is accepted through 0.2.x and removed in 0.3.0)",
+            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is accepted through 0.3.x and removed in 0.4.0)",
         ));
     };
     if headers.contains_key(header::TRANSFER_ENCODING) {

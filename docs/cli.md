@@ -30,7 +30,7 @@ listener*). `hostside` takes the first of:
 2. `$HOSTSIDE_SOCK`;
 3. `/run/hostside/$USER/api.sock`, if it exists;
 4. `/run/sandbox-broker/$USER/api.sock`, the old path, if it exists and the
-   third does not: it is read with a warning through 0.2.x and removed in 0.3.0.
+   third does not: it is read with a warning through 0.3.x and removed in 0.4.0.
 
 With none of them it says which to set, and exits 1 (an attached `run`, `logs` and
 `shell` exit 255 for it, as for any failure of theirs; `environment build`
@@ -147,9 +147,9 @@ line is the one that prints. `hostside help COMMAND` is `hostside COMMAND
 --help`. A `--eli5` that is an option's value (`--task --eli5`) or a word of
 run's or shell's command is not the flag.
 
-`hostside --version` (or `-V`) prints `hostside 0.2.0`, with the commit the
+`hostside --version` (or `-V`) prints `hostside 0.3.0`, with the commit the
 program was built from after the version when the build has one:
-`hostside 0.2.0 (7d36640)`. Every program of hostside says the same of itself
+`hostside 0.3.0 (7d36640)`. Every program of hostside says the same of itself
 with `--version`: `hostsided`, `hostside-runner`, `hostside-gateway`,
 `hostside-check`, `hostside-proxy` and `hostside-gateway-front`. It reads no
 config and needs no root. `hostside status` says the same of the host's
@@ -217,7 +217,7 @@ the line on stderr shows what was given, its first 40 characters, and says
 `new --from` are judged the same way.
 
 **`status`**: first a `host` line, the version and commit of the broker you
-are talking to (`host  hostside 0.2.0 (7d36640)`; the commit is left out when
+are talking to (`host  hostside 0.3.0 (7d36640)`; the commit is left out when
 that broker's build has none, and a broker from before the line sends neither
 and prints no `host` line). Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The

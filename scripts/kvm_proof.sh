@@ -333,7 +333,7 @@ for _v in $(compgen -v SB_ || true); do
     _n=HOSTSIDE_${_v#SB_}
     if [ -z "${!_n+x}" ]; then
         export "$_n=${!_v}"
-        echo "warning: $_v is now $_n (the old name is read through 0.2.x and removed in 0.3.0)" >&2
+        echo "warning: $_v is now $_n (the old name is read through 0.3.x and removed in 0.4.0)" >&2
     fi
 done
 unset _v _n

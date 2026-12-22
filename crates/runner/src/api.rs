@@ -491,7 +491,7 @@ async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request
     });
     let wants_upgrade = headers.get(header::CONNECTION).and_then(|v| v.to_str().ok()).map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false);
     let (true, Some(token)) = (wants_upgrade, token) else {
-        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: hostside-agent` (`sb-agent` is accepted through 0.2.x and removed in 0.3.0)"));
+        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: hostside-agent` (`sb-agent` is accepted through 0.3.x and removed in 0.4.0)"));
     };
     let stream = rt.open(&id).await?;
     let on_upgrade = hyper::upgrade::on(&mut req);

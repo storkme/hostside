@@ -211,7 +211,7 @@ fn check_config_says_an_old_path_and_an_old_user_name() {
     assert_eq!(
         err,
         format!(
-            "hostsided: WARNING: {}: `runners.host1.socket` is /run/sb-runner/api.sock: the name is now /run/hostside-runner/api.sock; the old one is read through 0.2.x and removed in 0.3.0\n",
+            "hostsided: WARNING: {}: `runners.host1.socket` is /run/sb-runner/api.sock: the name is now /run/hostside-runner/api.sock; the old one is read through 0.3.x and removed in 0.4.0\n",
             c.shown()
         )
     );

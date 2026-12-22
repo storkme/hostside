@@ -25,7 +25,7 @@ pub struct Global {
         display_order = 90,
         help = "the broker's socket, $HOSTSIDE_SOCK or /run/hostside/$USER/api.sock",
         long_help = "Where the broker listens for you. The first of these is used: this, \
-                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (if it exists), else the old /run/sandbox-broker/$USER/api.sock with a warning (read through 0.2.x and removed in 0.3.0). With \
+                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (if it exists), else the old /run/sandbox-broker/$USER/api.sock with a warning (read through 0.3.x and removed in 0.4.0). With \
                      none, hostside says which to set and exits 1 (an attached run, logs and \
                      shell: 255, as for any failure of theirs)."
     )]

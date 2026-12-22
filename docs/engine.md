@@ -124,7 +124,7 @@ a guest that runs, its root can raise the level (`dmesg -n 7`).
 
 Every key is also read as `hostside.<name>` (`hostside.work`, ...), which wins when both are given. The runner of this
 release still passes the `sb.*` names and `init=/usr/local/bin/sb-agent` (in the image, `sb-agent` is a link to
-`hostside-agent`), so that an image of the last release boots too; both go in the release after the rename.
+`hostside-agent`), so that an image of the last release boots too; both go in 0.4.0.
 
 A value that does not parse ends the guest (the agent says why, waits 10 s,
 reboots): a sandbox with a half-read configuration is not a sandbox.

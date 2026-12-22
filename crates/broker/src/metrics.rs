@@ -145,7 +145,7 @@ impl Metrics {
     }
 }
 
-/// compat(HS-36): remove with the old metric names, in the release after the rename.
+/// compat(HS-36): remove with the old metric names, in 0.4.0.
 /// Every line of `text` that starts with `from` (a sample, or a `# TYPE` line), again, starting with `to`.
 pub fn legacy_twin(text: &str, from: &str, to: &str) -> String {
     let mut out = String::new();

@@ -162,7 +162,7 @@ console then holds the warnings and no line saying how far the boot got, and the
 a guest that runs, its root can raise the level (<code>dmesg -n 7</code>).</p>
 <p>Every key is also read as <code>hostside.&lt;name&gt;</code> (<code>hostside.work</code>, ...), which wins when both are given. The runner of this
 release still passes the <code>sb.*</code> names and <code>init=/usr/local/bin/sb-agent</code> (in the image, <code>sb-agent</code> is a link to
-<code>hostside-agent</code>), so that an image of the last release boots too; both go in the release after the rename.</p>
+<code>hostside-agent</code>), so that an image of the last release boots too; both go in 0.4.0.</p>
 <p>A value that does not parse ends the guest (the agent says why, waits 10 s,
 reboots): a sandbox with a half-read configuration is not a sandbox.</p>
 <p>As PID 1, with no systemd, in order (each step timed on the console):</p>

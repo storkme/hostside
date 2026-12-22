@@ -1,4 +1,4 @@
-//! compat(HS-36): what the rename of sandbox-broker to hostside keeps working for one release, and says.
+//! compat(HS-36): what the rename of sandbox-broker to hostside keeps working until 0.4.0, and says.
 //! Delete this file with the compat release (`git grep -l 'compat(HS-36)'` lists every other piece).
 //!
 //! The old paths still work, through symlinks `scripts/install.sh --migrate` leaves, and the old user
@@ -40,7 +40,7 @@ pub fn renamed(s: &str) -> Option<String> {
 }
 
 /// One line per string value of the TOML `text` that is an old path or an old user name:
-/// `<path>: <key> is <value>: the name is now <new>; the old one is read through 0.2.x and removed in 0.3.0`.
+/// `<path>: <key> is <value>: the name is now <new>; the old one is read through 0.3.x and removed in 0.4.0`.
 /// A text that does not parse says nothing (the caller has already parsed it).
 pub fn old_names_in(path: &str, text: &str) -> Vec<String> {
     let Ok(value) = text.parse::<toml::Value>() else { return Vec::new() };
@@ -50,7 +50,7 @@ pub fn old_names_in(path: &str, text: &str) -> Vec<String> {
             // compat(HS-86): a file that still spells the table `agents` is named by the new table, as every other line does.
             let shown = key.strip_prefix("agents.").map(|rest| format!("clients.{rest}"));
             let key = shown.as_deref().unwrap_or(key);
-            lines.push(format!("{path}: `{key}` is {s}: the name is now {new}; the old one is read through 0.2.x and removed in 0.3.0"));
+            lines.push(format!("{path}: `{key}` is {s}: the name is now {new}; the old one is read through 0.3.x and removed in 0.4.0"));
         }
     });
     lines
@@ -79,7 +79,7 @@ pub fn default_config() -> (String, Option<String>) {
     const NEW: &str = "/etc/hostside/config.toml";
     const OLD: &str = "/etc/sandbox-broker/config.toml";
     if !std::path::Path::new(NEW).exists() && std::path::Path::new(OLD).exists() {
-        return (OLD.to_string(), Some(format!("{OLD}: the config is at {NEW} now; the old path is read through 0.2.x and removed in 0.3.0")));
+        return (OLD.to_string(), Some(format!("{OLD}: the config is at {NEW} now; the old path is read through 0.3.x and removed in 0.4.0")));
     }
     (NEW.to_string(), None)
 }

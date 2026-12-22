@@ -121,7 +121,7 @@ Versions are `0.MINOR.PATCH` while hostside is alpha: a minor release may
 break things, and each break is a **Breaking:** row; a patch release only
 fixes. A release is a tag `vX.Y.Z`; the changelog's *Releases* table names
 each one with its date and commit, and a row belongs to the first release
-dated on or after the row's date. Cutting a release adds its table row; no
+whose tag holds it. Cutting a release adds its table row; no
 change adds a row for the release it will be in.
 
 hostside.dev's Changes page shows the changelog and, below it, every merge.

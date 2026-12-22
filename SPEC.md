@@ -24,7 +24,7 @@ may move, budgets, cleanup, and telling clients about their sandboxes.
 A **client** is one identity the broker is configured with: a Unix socket of
 its own, and the caps, profiles and grants that go with it
 (`[clients.<name>]`). Until December 2026 it was called an *agent*, and the
-config's `[agents.<name>]` is still read through 0.2.x and removed in 0.3.0. *Agent* now means the
+config's `[agents.<name>]` is still read through 0.3.x and removed in 0.4.0. *Agent* now means the
 program in the guest (`hostside-agent`, PID 1 of every guest) and, in a few
 sentences, the AI agent that a client's tooling runs.
 
@@ -888,7 +888,7 @@ the key has neither key and every key below, as before.
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "commit": "7d36640",
   "client": "assistant",
   "cap_group": "assistant",
@@ -2140,7 +2140,7 @@ the gateway refuses a runner's `set` without `own_grants`
 ## Stream
 
 `POST /v1/sandboxes/{name}/stream` requires an HTTP/1.1 upgrade with
-`Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted through 0.2.x and removed in 0.3.0, and the 101 answers with the token the request sent), no request body, and exactly one query target:
+`Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted through 0.3.x and removed in 0.4.0, and the 101 answers with the token the request sent), no request body, and exactly one query target:
 `unix=/run/...` or `/work/...`, or `port=1..65535`. The broker refuses `/run/hostside`,
 `/work/.sb`, port 1080, port 2500 and port 18787 (the guest's capability relay), and the agent refuses invalid or reserved
 targets. It routes through the guest agent to the target; it does not reach

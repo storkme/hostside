@@ -37,7 +37,7 @@ impl Metrics {
     /// calls made again because a token minted a moment ago was refused.
     pub fn render(&self, active_slots: usize, inflight: u64, mints: (u64, u64), new_token_retries: u64) -> String {
         let new = self.render_new(active_slots, inflight, mints, new_token_retries);
-        // compat(HS-36): the old `sb_cap_*` names, for dashboards that have not moved; remove in the next release.
+        // compat(HS-36): the old `sb_cap_*` names, for dashboards that have not moved; remove in 0.4.0.
         let twin = legacy_twin(&new, "hostside_gateway_", "sb_cap_");
         new + &twin
     }

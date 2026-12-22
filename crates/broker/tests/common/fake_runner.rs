@@ -546,6 +546,12 @@ pub struct Fake {
     /// Guests `GET /v1/vms` shows `stopped` while their own `GET` tells the truth (a list
     /// read before a resume, as the sweep's may be: SEC-STATE-01).
     pub listed_stopped: std::collections::HashSet<String>,
+    /// Guests `stopping` whose end was interrupted: a stop takes it up and finishes it, as the
+    /// runner's does (runtime.rs `stop`). Any other guest `stopping` refuses a stop (`conflict`).
+    pub end_interrupted: std::collections::HashSet<String>,
+    /// Guests with a start still waiting for their turn: a `GET` shows them `stopped`, and a stop,
+    /// which waits for the same turn, comes after that start (runtime.rs `turn_of`).
+    pub start_queued: std::collections::HashSet<String>,
     /// The `GET /v1/vms/{id}` of these guests answers this status and code instead.
     pub get_fails: BTreeMap<String, (u16, &'static str)>,
     /// Set: every `POST /v1/vms` waits for a notification on it before it does anything;
@@ -664,6 +670,8 @@ impl Default for Fake {
             seal_error: None,
             unlisted: Default::default(),
             listed_stopped: Default::default(),
+            end_interrupted: Default::default(),
+            start_queued: Default::default(),
             get_fails: BTreeMap::new(),
             hold_create: None,
             creates_held: 0,
@@ -822,10 +830,11 @@ impl Fake {
         Ok(())
     }
 
-    /// What a running guest's end reports, as the runner's stop answer.
+    /// What a running guest's end reports, as the runner's stop answer. A guest whose end was
+    /// interrupted (`end_interrupted`) has it taken up and finished.
     pub(crate) fn stop_vm(&mut self, id: &str) {
         self.tick();
-        if self.vms.get(id).is_some_and(|v| v.running()) {
+        if self.vms.get(id).is_some_and(|v| v.running()) || self.end_interrupted.remove(id) {
             let u = self.usage_values();
             end_vm(self.vms.get_mut(id).unwrap(), "halt", &u);
         }
@@ -1521,8 +1530,14 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 } else {
                     g.tick();
                     // As the runner (docs/runner.md, the API table; runtime.rs `stop`): a guest
-                    // that is stopped, by its own end or by an earlier stop, is `conflict`.
-                    if g.vms[*id].running() {
+                    // that is stopped, by its own end or by an earlier stop, is `conflict`; one
+                    // whose end was interrupted has it finished, as one running is stopped.
+                    if g.start_queued.remove(*id) {
+                        let vm = g.vms.get_mut(*id).unwrap();
+                        vm.state = "running".into();
+                        vm.started_ms = Some(now_ms());
+                    }
+                    if g.vms[*id].running() || g.end_interrupted.contains(*id) {
                         g.stop_vm(id);
                         Ok(g.boot_ms as i64)
                     } else {

@@ -180,8 +180,15 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
             return false;
         }
     };
+    stray_stopped(app, row, r, g).await
+}
+
+/// The metric and the capacity of a stop the sweep made, then the end recorded once: what
+/// `stop_stray` does once its stop has answered, shared with `settle_boot_asked` (HS-251),
+/// whose stop answers the same way. Whether the end is in the audit.
+async fn stray_stopped(app: &App, row: &Row, r: &runner::Runner, g: runner::Guest) -> bool {
     act(app, "stray_stop");
-    app.capacity_freed(&seen.runner);
+    app.capacity_freed(&r.name);
     stray_end(app, row, r, &g).await
 }
 
@@ -190,15 +197,103 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
 /// (`App::stray_ended`), which writes nothing when the audit already holds the
 /// end. `g` is the guest as the runner reports it stopped: the stop's answer,
 /// or the list's guest of one an earlier pass stopped. Whether the end is in
-/// the audit.
+/// the audit. HS-251: when it is, a boot mark on the row (`boot_asked_ms`) is
+/// settled with it — the end it was waiting to hear of is in the audit, whether
+/// this call wrote it or an earlier one's did.
 async fn stray_end(app: &App, row: &Row, r: &runner::Runner, g: &runner::Guest) -> bool {
     let sid = row.session_id.clone().unwrap_or_default();
-    // A row whose session the table never knew (`session_id` NULL) gets the empty id, as before.
+    // HS-251: the mark is settled by the same transaction that finds or writes the end
+    // (`App::stray_ended` clears it in both of its arms), so neither the early return here —
+    // the end already in the audit — nor a clear that fails leaves a mark behind an end that
+    // is in the audit: nothing commits without the mark gone, and a failed clear counts as
+    // unsettled (`false`), the end left for the pass that can commit it.
     if app.db().session_end_recorded(&row.name, &sid).unwrap_or(false) {
-        return true;
+        // Already there: the same transaction settles the mark alone, and answers false.
+        app.stray_ended(row, &sid, g, end::STRAY, None).is_ok()
+    } else {
+        let connections = app.connections_of(row, r, g).await;
+        app.stray_ended(row, &sid, g, end::STRAY, connections.as_ref()).is_ok()
     }
-    let connections = app.connections_of(row, r, g).await;
-    app.stray_ended(row, &sid, g, end::STRAY, connections.as_ref()).is_ok()
+}
+
+/// HS-251: what came of a boot a resume asked the runner for and the broker never heard back
+/// about. The mark is the row's `boot_asked_ms`, written with the pending session id before
+/// `runner.start` and cleared by the write that records the boot; it means the broker asked
+/// for this row's `session_id` to boot and has not settled what came of it. The mark, not the
+/// audit's silence, is the only trigger: audit rows are pruned after `audit.retention_days`,
+/// so a kept sandbox stopped longer ago than that holds no row to look for, and its silence
+/// would charge an old session a second time.
+///
+/// Called with the row's lock held and `row` read under it, wherever the row goes on past the
+/// mark: the sweep's pass for such rows, a resume about to boot the row again (before its own
+/// session id and mark are written over the lost boot's: a retry after the crash must not lose
+/// the session the crashed one booted), and a delete of the row (before the guest's delete
+/// takes the session's records with it; a delete is never blocked by this). Nothing here
+/// changes the row's state, and no client is told, as for a stray: the row never ran, per the
+/// table.
+///
+/// The runner is asked to stop the guest first, and read only when it says there was nothing to
+/// stop. A read alone is not enough: the runner answers it at once, while a start may still wait
+/// for the guest's turn (behind a copy of its disk, say), the guest `stopped` until it has it. A
+/// stop waits for the same turn, so it comes after any start already asked for.
+/// - The stop answers: the lost boot ran (or its interrupted end is now finished). Recorded as
+///   the sweep records a stray it stopped, the mark cleared in the same transaction.
+/// - `conflict`, and the guest reads `stopped`, its boot past the mark: it ran and ended.
+///   Recorded, whether or not the runner has a `last_end` for it: the runner writes the two
+///   together, so a stopped guest without one never gains it, and is a lost usage.
+/// - `conflict`, and it reads `stopped` otherwise: the boot never ran. The mark is cleared and
+///   nothing is recorded, the earlier session least of all.
+/// - `conflict`, and it reads anything else: nothing known yet ([`Unsettled::Busy`]).
+/// - Any other error is the runner's ([`Unsettled::Runner`]). A guest the runner no longer has
+///   is left to the `gone` rule, mark and all.
+///
+/// The runner's `started_ms` read against the mark is the runner's clock against the broker's,
+/// as when the broker gives the runner its deadlines on its own clock: accepted.
+pub(crate) async fn settle_boot_asked(app: &App, row: &Row) -> Result<(), Unsettled> {
+    let Some(mark) = row.boot_asked_ms else { return Ok(()) };
+    if row.status == "running" {
+        // Its boot was recorded: the row's own rules end it.
+        return Ok(());
+    }
+    if app.db().resuming.contains_key(&row.id) {
+        return Err(Unsettled::Busy);
+    }
+    let Some(r) = row.runner.as_deref().and_then(|name| app.runners_map().get(name)) else {
+        return Err(Unsettled::Busy);
+    };
+    let id = row.vm_id.as_deref().unwrap_or("");
+    let failed = |e: runner::RunnerError| {
+        let (category, status) = e.shape();
+        warn!(sandbox = %row.name, category, status = status.unwrap_or(0),
+              "a boot the broker asked for could not be settled with its runner; its mark is left for the next pass");
+        Unsettled::Runner(e)
+    };
+    let written = match r.stop(id).await {
+        Ok(g) => stray_stopped(app, row, r, g).await,
+        Err(runner::RunnerError::Refused { code, .. }) if code == "conflict" => {
+            let g = r.get(id).await.map_err(failed)?;
+            if g.state != "stopped" {
+                return Err(Unsettled::Busy);
+            }
+            if g.started_ms.is_some_and(|started| started >= mark) {
+                stray_end(app, row, r, &g).await
+            } else {
+                app.db().conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![row.id]).is_ok()
+            }
+        }
+        Err(e) => return Err(failed(e)),
+    };
+    written.then_some(()).ok_or(Unsettled::Db)
+}
+
+/// Why a lost boot is not settled yet; its mark is as it was.
+pub(crate) enum Unsettled {
+    /// The guest is on its way up or down, a resume has it, or the config has no such runner.
+    Busy,
+    /// The broker's own write failed.
+    Db,
+    /// The runner's answer to the call that failed.
+    Runner(runner::RunnerError),
 }
 
 fn rows(app: &App, cond: &str, p: impl rusqlite::Params) -> Vec<Row> {
@@ -464,6 +559,18 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         let ended = row.status == "running" && !seen.guest.running();
         let stray = row.status != "running" && seen.guest.running();
         if !ended && !stray {
+            // HS-251: a row with a boot the broker asked for and never heard back about, whose
+            // guest its runner has stopped: settled here, under the row's lock, once. A guest
+            // the list showed running is the stray rule's, just below, and settles the mark
+            // with its end.
+            if row.boot_asked_ms.is_some() {
+                let Some((_held, now)) = hold(app, row).await else {
+                    continue;
+                };
+                // Bounded, as an orphan's delete is: the pass goes on to its other rules. Cut
+                // short, the stop still finishes on the runner, and the next pass records it.
+                let _ = tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), settle_boot_asked(app, &now)).await;
+            }
             continue;
         }
         // A call on this sandbox (a resume, a stop) may be mid-way: wait for

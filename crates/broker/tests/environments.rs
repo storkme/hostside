@@ -1335,15 +1335,86 @@ async fn sealed_resume_fallbacks() {
         let r = resume(&h, "chatbot-a", &s).await;
         assert_eq!(rc(&r), (500, "broker_internal".into()), "{fail:?}: {}", text(&r));
         assert_eq!(h.status_of(&s), "stopped", "{fail:?}: not gone");
+        // A `conflict` whose guest could not be read keeps the boot's mark (HS-251); taken back,
+        // so that the next resume comes to its own start.
+        h.sql_exec("UPDATE sandboxes SET boot_asked_ms = NULL WHERE name = ?1", [&s]);
     }
     h.fake.lock().unwrap().get_fails.clear();
     h.fake.lock().unwrap().fail_on = Some((format!("GET /v1/vms/{vm}"), 200, json!("not a guest")));
     assert_eq!(rc(&resume(&h, "chatbot-a", &s).await), (500, "broker_internal".into()));
+    h.sql_exec("UPDATE sandboxes SET boot_asked_ms = NULL WHERE name = ?1", [&s]);
     assert_eq!(rc(&resume(&h, "chatbot-a", &s).await), (403, "broker_refused".into()));
     let r = h.call("chatbot-a", "POST", &sb(&s, "/resume"), Some(json!({"disk_mib": 4096}))).await;
     assert_eq!(rc(&r), (403, "broker_refused".into()), "at the growth: {}", text(&r));
     assert_eq!(col::<i64>(&h, &s, "disk_mb"), 2048, "nothing grown");
     assert_eq!(h.status_of(&s), "stopped");
+}
+
+/// The sessions whose ends the audit holds, under this sandbox, oldest first.
+fn session_rows(h: &H, name: &str) -> Vec<String> {
+    let db = h.db();
+    let mut st = db
+        .prepare(&format!(
+            "SELECT details FROM audit WHERE kind = 'session' AND sandbox = '{name}' ORDER BY id"
+        ))
+        .unwrap();
+    st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// HS-251: a `PUT` of an environment whose source holds a boot the broker asked for and never
+/// heard back about settles it first, with the row's lock held: the seal and the commit would
+/// take this stopped sandbox out of the sweep's reach for ever (no live row, the disk the
+/// environment's), its session unrecorded with it. Not settled, nothing is committed, and the
+/// refusal is the seal's own conflict.
+#[tokio::test]
+async fn an_environment_put_settles_a_lost_boot_first() {
+    let h = start_with(envs(2)).await;
+    let s = kept(&h, "assistant", json!({})).await;
+    // The resume's start boots the guest and its answer is lost: the row keeps the pending
+    // session id and the mark, and the guest runs on the runner.
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(resume(&h, "assistant", &s).await.status, 502);
+    let lost = h.sid(&s);
+    assert_eq!(h.on_runner(&s).0, "running");
+    // Before, the put came to the seal and was refused with the guest running; ended, the
+    // seal would succeed and the session would be lost with the row. The settle comes first:
+    // the guest is stopped and its session recorded, and the put goes on as today.
+    let r = put(&h, "assistant", "e", from(&s)).await;
+    assert!(r.status == 201 || r.status == 200, "{}", text(&r));
+    assert_eq!(h.status_of(&s), "deleted", "the row went to the environment");
+    assert!(sealed(&h, &s), "the guest was sealed");
+    let sessions = session_rows(&h, &s);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "the lost session's CPU ledgered");
+
+    // Not settled, nothing is committed: a guest the runner is still starting never settles
+    // (its stop is refused `conflict`), and the put is refused as the seal's conflict.
+    let s2 = kept(&h, "assistant", json!({})).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(resume(&h, "assistant", &s2).await.status, 502);
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&s2)).unwrap().state = "starting".into();
+    let r = put(&h, "assistant", "e2", from(&s2)).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
+    assert_eq!(
+        r.json()["error"]["message"],
+        format!("the runner has {s2}'s guest running or about to run; stop it and send the PUT again"),
+        "{}",
+        text(&r)
+    );
+    assert_eq!(h.status_of(&s2), "stopped", "nothing was committed");
+    assert_eq!(get(&h, "assistant", "e2").await.status, 404, "no environment was made");
+
+    // The broker's own write failing is its own error, not a word about the guest.
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&s2)).unwrap().state = "running".into();
+    h.sql_exec("CREATE TRIGGER fail_end BEFORE INSERT ON audit WHEN NEW.kind = 'session' BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+    let r = put(&h, "assistant", "e2", from(&s2)).await;
+    assert_eq!(rc(&r), (500, "broker_internal".into()), "{}", text(&r));
+    assert!(!sealed(&h, &s2), "nothing sealed");
+    h.sql_exec("DROP TRIGGER fail_end", []);
+    let r = put(&h, "assistant", "e2", from(&s2)).await;
+    assert!(r.status == 201 || r.status == 200, "{}", text(&r));
+    assert_eq!(session_rows(&h, &s2).len(), 2, "recorded once the write went through");
 }
 
 // ------------------------------------------------- a host that cannot run the sandbox

@@ -425,6 +425,12 @@ async fn a_failed_call_that_carried_a_part_keeps_the_runner_s_code_alone() {
         nothing_of_it(&r);
         assert_eq!(h.status_of(&name), "stopped", "{i}: the sandbox is left stopped");
         assert_eq!(h.on_runner(&name).0, "stopped", "{i}: nothing boots");
+        // A 5xx or an unanswered call leaves the mark of a boot that may have booted (HS-251);
+        // taken back here, so the next iteration's one-shot answer is the start's, not the
+        // settle's read of the guest. A 4xx's mark is gone already.
+        if i > 0 {
+            h.sql_exec("UPDATE sandboxes SET boot_asked_ms = NULL WHERE name = ?1", [name.as_str()]);
+        }
         let rows = h.db().prepare("SELECT details FROM audit WHERE kind = 'resume' ORDER BY id").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(rows.last().unwrap(), r#"{"refused":"broker_upstream"}"#, "{i}: {rows:?}");
     }

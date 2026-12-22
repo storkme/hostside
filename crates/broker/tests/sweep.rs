@@ -589,6 +589,482 @@ async fn a_stray_end_whose_rows_fail_is_retried_whole_never_written_half() {
     assert_eq!(h.reqs_to("DELETE", &format!("/v1/vms/{lost_vm}")).len(), 1, "and deletes nothing more");
 }
 
+/// The sessions whose ends the audit holds, under this sandbox, oldest first: each row's
+/// details JSON, with the session id and the usage in it.
+fn session_rows(h: &H, name: &str) -> Vec<String> {
+    let db = h.db();
+    let mut st = db
+        .prepare(&format!(
+            "SELECT details FROM audit WHERE kind = 'session' AND sandbox = '{name}' ORDER BY id"
+        ))
+        .unwrap();
+    st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// HS-251, test 1: the start's answer is lost (the guest boots), the guest ends, then a sweep:
+/// one `session` audit row under the session id the resume wrote before it asked the runner,
+/// with its CPU, the ledger charged once; a second sweep adds nothing. Without the mark, this
+/// session was lost: the row said stopped, the runner said stopped, and neither the sweep's
+/// `ended` nor its `stray` rule looked at it again.
+#[tokio::test]
+async fn a_lost_boots_session_whose_guest_ended_is_recorded_once_by_a_sweep() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "the first session's charge");
+    // The resume's start boots the guest and its answer is lost (a 500 after the boot): the
+    // row keeps the pending session id, the guest runs under it on the runner.
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 502);
+    let sid = h.sid(&name);
+    assert_ne!(sid, "s-1", "a new session id was written before the start");
+    // The guest ends by itself: row and runner both say stopped, and no sweep has run.
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "nothing recorded yet");
+    h.sweep(0).await;
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{sid}\"")), "{sessions:?}");
+    assert!(sessions[1].contains("\"active_cpu_ms\":1433"), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "the lost session's CPU ledgered");
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    assert_eq!(h.status_of(&name), "stopped", "no state of the row changes for a stray");
+    assert!(h.notices("assistant").await.is_empty(), "no client notice");
+    // Once: a second pass adds nothing.
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 2, "recorded once");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "charged once");
+}
+
+/// HS-251, test 2: the write that would record the boot fails (a trigger on the row's
+/// `running` write, as the tests fail a write), and the resume stops its guest, fail closed as
+/// it must: the row keeps the pending session id and the mark, the guest's end is the stop's
+/// answer, and the next sweep records the session, once.
+#[tokio::test]
+async fn a_lost_boot_whose_recording_write_failed_is_recorded_by_the_next_sweep() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    let sid1 = h.sid(&name);
+    h.sql_exec(
+        "CREATE TRIGGER fail_row BEFORE UPDATE OF status ON sandboxes WHEN NEW.status = 'running' BEGIN SELECT RAISE(FAIL, 'injected'); END",
+        [],
+    );
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    h.sql_exec("DROP TRIGGER fail_row", []);
+    assert_eq!(r.status, 500, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "stopped", "the row_write failed: the row was not written");
+    assert_eq!(h.on_runner(&name).0, "stopped", "the resume stopped its guest, fail closed");
+    let sid = h.sid(&name);
+    assert_ne!(sid, sid1, "the pending session id stayed on the row");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "nothing recorded yet");
+    h.sweep(0).await;
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{sid}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "the lost session's CPU ledgered");
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 2, "once");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+}
+
+/// HS-251, test 3: as the lost boot above, but a resume comes before any sweep: the lost
+/// session is recorded at the resume's start, and the new one runs under its own id.
+#[tokio::test]
+async fn a_resume_before_the_sweep_records_the_lost_session_and_boots_its_own() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 502);
+    let lost = h.sid(&name);
+    // The lost boot's guest ends by itself; no sweep has run.
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    // The next resume settles the lost session before it writes its own session id and mark.
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "the lost session's CPU ledgered");
+    let new = h.sid(&name);
+    assert_ne!(new, lost);
+    assert_eq!(h.status_of(&name), "running", "the new session runs");
+    assert_eq!(h.sql::<Option<i64>>(&format!("SELECT boot_asked_ms FROM sandboxes WHERE name = '{name}'")), None, "the new boot's mark was cleared by its row_write");
+    // Once: the sweep that follows adds nothing, and the new session is the row's own.
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 2);
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+}
+
+/// HS-251, test 4: as the lost boot above, but a delete comes before any sweep: the lost
+/// session is recorded before the guest is deleted, which would take its records with it.
+#[tokio::test]
+async fn a_delete_before_the_sweep_records_the_lost_session() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 502);
+    let lost = h.sid(&name);
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    let vm = h.vm_id(&name);
+    let r = h.call("assistant", "DELETE", &sb(&name, ""), None).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(h.status_of(&name), "deleted");
+    assert!(!h.fake.lock().unwrap().vms.contains_key(&vm), "the guest was deleted");
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "recorded before the delete took the records");
+}
+
+/// HS-251: the lost boot's guest still runs when the client's retry comes. The retry stops and
+/// records it, then boots its own; before, the runner refused the retry (`conflict`) with its
+/// session id and mark already written over the lost boot's, which was then never recorded if the
+/// guest ended before a sweep.
+#[tokio::test]
+async fn a_resume_while_the_lost_boots_guest_still_runs_records_it_and_boots_its_own() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+    let lost = h.sid(&name);
+    assert_eq!(h.on_runner(&name).0, "running", "the lost boot's guest runs");
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_ne!(h.sid(&name), lost);
+    assert_eq!((h.status_of(&name).as_str(), h.on_runner(&name).0.as_str()), ("running", "running"));
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 2, "once");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+}
+
+/// HS-251: a retry that cannot settle the lost boot (the runner's answer fails) is refused and
+/// writes nothing over its session id and mark; the next pass still records it.
+#[tokio::test]
+async fn a_resume_that_cannot_settle_the_lost_boot_leaves_its_mark() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+    let (lost, vm) = (h.sid(&name), h.vm_id(&name));
+    let starts = h.reqs_to("POST", "/start").len();
+    h.fake.lock().unwrap().crash(&vm);
+    h.fake.lock().unwrap().get_fails.insert(vm.clone(), (500, "internal"));
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert!(r.status >= 500, "{}: {}", r.status, String::from_utf8_lossy(&r.body));
+    assert_eq!(h.reqs_to("POST", "/start").len(), starts, "no start was asked");
+    assert_eq!(h.sid(&name), lost, "the lost boot's session id stays");
+    h.fake.lock().unwrap().get_fails.clear();
+    h.sweep(0).await;
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+}
+
+/// HS-251: a delete while the lost boot's guest still runs: the runner's delete would end it and
+/// take its records, so it is stopped and recorded first.
+#[tokio::test]
+async fn a_delete_while_the_lost_boots_guest_still_runs_records_it() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+    let lost = h.sid(&name);
+    assert_eq!(h.on_runner(&name).0, "running");
+    assert_eq!(h.call("assistant", "DELETE", &sb(&name, ""), None).await.status, 204);
+    assert_eq!(h.status_of(&name), "deleted");
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+}
+
+/// HS-251, test 5: the start was refused before the guest booted: nothing is recorded, the
+/// mark is cleared, and the PREVIOUS session is not charged again.
+#[tokio::test]
+async fn a_refused_start_records_nothing_and_clears_the_mark() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    let sid1 = h.sid(&name);
+    // No slot free: the runner refuses the start before the guest boots, and the guest is
+    // exactly as it was: stopped, the first session's end its last.
+    h.fake.lock().unwrap().limits.slots = 0;
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"), "{}", String::from_utf8_lossy(&r.body));
+    let sid = h.sid(&name);
+    assert_ne!(sid, sid1, "the pending session id was written before the refused start");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433);
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 1, "nothing recorded for the refused boot");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "the previous session is not charged again");
+    assert_eq!(h.status_of(&name), "stopped");
+    assert_eq!(h.on_runner(&name).0, "stopped");
+}
+
+/// HS-251, test 6: the mark, not the audit's silence, is the only trigger. A normally stopped
+/// sandbox's audit rows are pruned after `audit.retention_days`; a sweep after that records
+/// nothing again and charges nothing again.
+#[tokio::test]
+async fn a_normally_stopped_sandbox_whose_audit_rows_are_pruned_is_not_recorded_again() {
+    // No time limit deletes the sandbox here: the unused expiry off, and the snapshot
+    // expiry's max 0, which makes an omitted `snapshot_expiry_ms` no expiry at all.
+    let h = start_with(|s| {
+        s.replace("persistent_unused_secs = 604800", "persistent_unused_secs = 0")
+            .replace("snapshot_expiration_max_ms = 604800000", "snapshot_expiration_max_ms = 0")
+    })
+    .await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    assert_eq!(session_rows(&h, &name).len(), 1, "the stop's own session row");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433);
+    // A sweep far enough on prunes the audit (30 days' retention), and the kept sandbox stays.
+    h.sweep(40 * DAY).await;
+    assert_eq!(session_rows(&h, &name).len(), 0, "the audit rows are pruned");
+    assert_eq!(h.status_of(&name), "stopped", "the sandbox stays");
+    // And a sweep records nothing again, though the audit holds no end of this session.
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 0, "not recorded again from the audit's silence");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "not charged again");
+}
+
+/// HS-251, review finding 1: the lost boot's guest the runner has STOPPED without an end the
+/// broker can read (`last_end` none) is recorded as a lost usage, as `record_end` records the
+/// others': on the runner a guest's `stopped` state and its `last_end` are written together
+/// (runtime.rs), so none is not "its end not told yet" and the mark may not answer "not
+/// settled" for ever — before, every sweep and every resume refused to go on, and the sandbox
+/// could never be resumed again.
+#[tokio::test]
+async fn a_lost_boot_stopped_without_its_end_is_recorded_lost_and_resumes() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+    let (lost, vm) = (h.sid(&name), h.vm_id(&name));
+    // The guest stopped with no end reported: as after a runner restart whose record of the
+    // end was lost with it.
+    {
+        let mut f = h.fake.lock().unwrap();
+        let vm_stopped = f.vms.get_mut(&vm).unwrap();
+        vm_stopped.state = "stopped".into();
+        vm_stopped.last_end = None;
+    }
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    // A resume settles the mark first: the session is recorded once, as a lost usage, and the
+    // resume then boots its own.
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(h.metrics().await.contains("hostside_usage_lost_total 1"), "a lost usage counted: {}", h.metrics().await);
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert!(sessions[1].contains("\"usage_lost\":true"), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "a lost usage is charged nothing");
+    assert_eq!((h.status_of(&name).as_str(), h.on_runner(&name).0.as_str()), ("running", "running"), "the resume booted its own");
+    assert_eq!(h.sql::<Option<i64>>(&format!("SELECT boot_asked_ms FROM sandboxes WHERE name = '{name}'")), None, "the mark went with the recorded end");
+    // Once: the sweep that follows adds nothing.
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 2, "recorded once");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433);
+}
+
+/// HS-251, review finding 3: a delete of a sandbox whose lost boot's guest the runner still
+/// has is settled first, whatever the guest's state: one `stopping`, whose interrupted end the
+/// stop takes up (as the runner's stop does, waiting for the guest's turn), and one that ran
+/// when the settle read it but had ended by the time its stop had the turn (`conflict`: read
+/// again, record). Before, both deletes went straight on and the sessions' records went with
+/// the guests.
+#[tokio::test]
+async fn a_delete_settles_a_stopping_guest_and_one_ended_between_read_and_stop() {
+    let h = start().await;
+    let stopping = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &stopping).await;
+    let raced = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &raced).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&stopping, "/resume"), None).await.status, 502);
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&raced, "/resume"), None).await.status, 502);
+    let (s_stopping, s_raced) = (h.sid(&stopping), h.sid(&raced));
+    let (vm_stopping, vm_raced) = (h.vm_id(&stopping), h.vm_id(&raced));
+    // `stopping`: an end under way that never finished (its answer lost, say).
+    h.fake.lock().unwrap().vms.get_mut(&vm_stopping).unwrap().state = "stopping".into();
+    h.fake.lock().unwrap().end_interrupted.insert(vm_stopping.clone());
+    // `raced`: running at the settle's read, ended by the time its stop had the turn.
+    h.fake.lock().unwrap().end_before = Some((format!("POST /v1/vms/{vm_raced}/stop"), vm_raced.clone()));
+    assert_eq!(h.call("assistant", "DELETE", &sb(&stopping, ""), None).await.status, 204);
+    assert_eq!(h.call("assistant", "DELETE", &sb(&raced, ""), None).await.status, 204);
+    assert_eq!(h.status_of(&stopping), "deleted");
+    assert_eq!(h.status_of(&raced), "deleted");
+    for (name, sid) in [(&stopping, &s_stopping), (&raced, &s_raced)] {
+        let sessions = session_rows(&h, name);
+        assert_eq!(sessions.len(), 2, "{name}: the first stop's row and the lost boot's: {sessions:?}");
+        assert!(sessions[1].contains(&format!("\"session\":\"{sid}\"")), "{sessions:?}");
+    }
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 4 * 1433, "both settled sessions' CPU ledgered");
+}
+
+/// HS-251, review finding 4: the mark is cleared in the same transaction that records the end
+/// (`App::stray_ended`), also when it finds the end already in the audit: a clear that fails
+/// commits nothing, so an end is never in the audit with its mark left behind it — audit rows
+/// are pruned, and a later settle of a mark that outlived its end charges the session again.
+/// Before, the end committed and the clear was a statement of its own whose failure was
+/// logged and ignored: the first sweep below recorded the session and left the mark.
+#[tokio::test]
+async fn a_stray_end_and_its_mark_clear_commit_together() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+    let lost = h.sid(&name);
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    // The clear of the mark fails: nothing of the end may commit with it.
+    h.sql_exec(
+        "CREATE TRIGGER fail_mark BEFORE UPDATE OF boot_asked_ms ON sandboxes BEGIN SELECT RAISE(FAIL, 'injected'); END",
+        [],
+    );
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 1, "the end did not commit without the clear: {:#?}", session_rows(&h, &name));
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "nothing charged");
+    assert_ne!(h.sql::<Option<i64>>(&format!("SELECT boot_asked_ms FROM sandboxes WHERE name = '{name}'")), None, "the mark is left, for the next pass");
+    h.sql_exec("DROP TRIGGER fail_mark", []);
+    h.sweep(0).await;
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the next pass records it, once: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+    assert_eq!(h.sql::<Option<i64>>(&format!("SELECT boot_asked_ms FROM sandboxes WHERE name = '{name}'")), None, "the mark went with the end");
+}
+
+/// HS-251, review finding 5: a settle whose stop the runner refuses, or never answers, comes
+/// back as the stop's own error, as a start's failure would be answered: a 500 the runner
+/// answered is `broker_upstream` with its status and code, a lost answer `broker_upstream`
+/// without them. Before, the failure was collapsed into "not settled" and the resume answered
+/// the broker's own conflict mapping, `broker_internal`, accusing the broker of a call the
+/// runner refused.
+#[tokio::test]
+async fn a_settling_stops_failure_is_answered_as_the_stops_error() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+    let (lost, vm) = (h.sid(&name), h.vm_id(&name));
+    assert_eq!(h.on_runner(&name).0, "running");
+    let starts = h.reqs_to("POST", "/start").len();
+    // The stop the settle asks for fails with a 500 the runner answered.
+    h.fake.lock().unwrap().fail_on = Some((format!("POST /v1/vms/{vm}/stop"), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["error"]["upstream_status"], 500, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["error"]["upstream_code"], "internal", "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.reqs_to("POST", "/start").len(), starts, "no start was asked");
+    assert_eq!(h.sid(&name), lost, "the lost boot's session id stays");
+    // An answer that never comes is the same shape, without the runner's words.
+    h.fake.lock().unwrap().fail_on = None;
+    h.fake.lock().unwrap().lose_reply = Some(format!("POST /v1/vms/{vm}/stop"));
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["error"]["message"], "the runner did not answer a resume", "{}", String::from_utf8_lossy(&r.body));
+    h.fake.lock().unwrap().lose_reply = None;
+    // Settled once the stop answers: the lost session recorded, the retry boots its own.
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let sessions = session_rows(&h, &name);
+    assert_eq!(sessions.len(), 2, "the first stop's row and the lost boot's: {sessions:?}");
+    assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{sessions:?}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433);
+    assert_eq!(h.status_of(&name), "running");
+}
+
+/// HS-251, review finding 6: a start the runner refused before it booted anything clears its
+/// mark there and then. Every 4xx of the runner's `start` is returned before `boot`, so a 4xx
+/// refusal proves nothing was booted; a mark left on one would take a guest whose
+/// `started_ms` stands at or past the mark (the same millisecond, a runner's clock a hair
+/// ahead) for the refused boot's, and charge the session before it a second time.
+#[tokio::test]
+async fn a_refused_start_clears_its_mark_at_once() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    let sid1 = h.sid(&name);
+    // The stopped guest's `started_ms` is at the mark a refused resume would write.
+    h.fake.lock().unwrap().vms.get_mut(&h.vm_id(&name)).unwrap().started_ms = Some(hostsided::now_ms() + 60_000);
+    // The runner refuses the start before it boots anything: no slot free.
+    h.fake.lock().unwrap().limits.slots = 0;
+    let r = h.call("assistant", "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"), "{}", String::from_utf8_lossy(&r.body));
+    let pending = h.sid(&name);
+    assert_ne!(pending, sid1, "the pending session id was written before the refused start");
+    assert_eq!(h.sql::<Option<i64>>(&format!("SELECT boot_asked_ms FROM sandboxes WHERE name = '{name}'")), None, "the refused start's mark went at once");
+    h.fake.lock().unwrap().limits.slots = 8;
+    h.sweep(0).await;
+    assert_eq!(session_rows(&h, &name).len(), 1, "the earlier session is not recorded again");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433, "nor charged again");
+    assert_eq!(h.sid(&name), pending, "the pending session id stays on the row, harmless now");
+}
+
+/// HS-251: the lost start still waits for the guest's turn on the runner, so a read shows the
+/// guest `stopped`, never booted past the mark. The settle's stop comes after that start: its
+/// session is recorded, by a sweep, a retry and a delete alike.
+#[tokio::test]
+async fn a_lost_start_still_queued_on_the_runner_is_recorded() {
+    for by in ["sweep", "resume", "delete"] {
+        let h = start().await;
+        let name = h.create("assistant", json!({"persistent": true})).await;
+        h.stop("assistant", &name).await;
+        let vm = h.vm_id(&name);
+        // No answer to the start, which the runner has not begun.
+        h.fake.lock().unwrap().fail_on = Some((format!("POST /v1/vms/{vm}/start"), 500, json!({"error": {"code": "internal", "message": "no"}})));
+        assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 502);
+        h.fake.lock().unwrap().fail_on = None;
+        h.fake.lock().unwrap().start_queued.insert(vm);
+        let lost = h.sid(&name);
+        assert_eq!(h.on_runner(&name).0, "stopped", "{by}: not begun");
+        match by {
+            "sweep" => h.sweep(0).await,
+            "resume" => assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 200),
+            _ => assert_eq!(h.call("assistant", "DELETE", &sb(&name, ""), None).await.status, 204),
+        }
+        let sessions = session_rows(&h, &name);
+        assert_eq!(sessions.len(), 2, "{by}: {sessions:?}");
+        assert!(sessions[1].contains(&format!("\"session\":\"{lost}\"")), "{by}: {sessions:?}");
+        assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 2 * 1433, "{by}");
+    }
+}
+
+/// HS-251: a start refused with `conflict` says the guest runs, not that nothing booted: the mark
+/// stays, and the next pass settles it.
+#[tokio::test]
+async fn a_start_refused_with_conflict_keeps_its_mark() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    let vm = h.vm_id(&name);
+    let mark = format!("SELECT boot_asked_ms FROM sandboxes WHERE name = '{name}'");
+    h.fake.lock().unwrap().fail_on = Some((format!("POST /v1/vms/{vm}/start"), 409, json!({"error": {"code": "conflict", "message": "the guest is running"}})));
+    assert!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status >= 400);
+    h.fake.lock().unwrap().fail_on = None;
+    assert!(h.sql::<Option<i64>>(&mark).is_some(), "kept");
+    h.sweep(0).await;
+    assert_eq!(h.sql::<Option<i64>>(&mark), None, "the guest never booted: cleared");
+    assert_eq!(session_rows(&h, &name).len(), 1);
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433);
+}
+
 #[tokio::test]
 async fn idle_sandboxes_are_stopped() {
     let h = start().await;

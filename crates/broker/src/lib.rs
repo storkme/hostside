@@ -1285,19 +1285,28 @@ impl App {
     /// row, its connection rows and the ledger are one transaction, as any end's are, and
     /// inside it nothing is written when the audit already holds this session's end
     /// (`Db::session_end_recorded`): a retry after a failure, or a delete that did not go
-    /// through, never writes or ledgers twice. `Ok(true)`: written now, and counted with it.
-    /// `Ok(false)`: already there; nothing written, nothing counted. `Err`: nothing written
-    /// (rolled back whole); the guest and the row are left as they are for the next pass.
+    /// through, never writes or ledgers twice. HS-251: the boot mark on the row
+    /// (`boot_asked_ms`) is cleared in that same transaction, also when the end is already in
+    /// the audit (its earlier writer may have died before its clear), so a mark never outlives
+    /// the end it was waiting for: a clear that fails commits nothing, and the end does not
+    /// count as written — a session can never be in the audit with a mark left to charge it a
+    /// second time after the audit's rows are pruned. `Ok(true)`: written now, and counted
+    /// with it. `Ok(false)`: already there; nothing written, nothing counted, the mark
+    /// settled. `Err`: nothing written (rolled back whole); the guest and the row are left as
+    /// they are for the next pass.
     pub(crate) fn stray_ended(&self, row: &Row, sid: &str, guest: &runner::Guest, cause: &'static str, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
         let db = self.db();
         let done: rusqlite::Result<Option<Ended>> = (move || {
             let tx = db.conn.unchecked_transaction()?;
-            if db.session_end_recorded(&row.name, sid)? {
-                return Ok(None);
-            }
-            let ended = self.session_ended(&db, row, sid, cause, Some(guest), connections)?;
+            let recorded = db.session_end_recorded(&row.name, sid)?;
+            // HS-251: the mark goes with the end, in this one transaction, whichever arm runs.
+            db.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![row.id])?;
+            let ended = match recorded {
+                true => None,
+                false => Some(self.session_ended(&db, row, sid, cause, Some(guest), connections)?),
+            };
             tx.commit()?;
-            Ok(Some(ended))
+            Ok(ended)
         })();
         match done {
             Ok(Some(ended)) => {
@@ -1558,6 +1567,12 @@ impl App {
     /// `[logs] retention_secs` (its `logs_until`), but a failed or undone
     /// create's, whose name its client never had.
     pub(crate) async fn delete_row(&self, row: &Row, cause: &'static str) -> Result<(), BrokerError> {
+        // HS-251: a boot the broker asked for and never heard back about is settled before the
+        // guest's delete takes the session's records with it. A guest stopping or starting has
+        // its end waited for and recorded (the settle's stop takes the guest's turn on the
+        // runner); the delete itself never blocks on the settle: whatever it settled, and
+        // whatever it could not, the delete goes on.
+        let _ = crate::sweep::settle_boot_asked(self, row).await;
         if row.status == "running" {
             let _ = self.stop_session(row, cause).await?;
         }

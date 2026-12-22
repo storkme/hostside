@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     logs_until       INTEGER,         -- unix s: its console is served until then once it has ended (SPEC.md, *The console*); set once
     network          TEXT,            -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
     own              TEXT,            -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
-    describe         TEXT             -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
+    describe         TEXT,            -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
+    boot_asked_ms    INTEGER          -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; NULL otherwise
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -181,6 +182,10 @@ const ADDED: &[(&str, &str, &str)] = &[
     // The environment's lines for the names a sandbox was made with (proposal 0016, `R-108`): a
     // JSON object; NULL for none, as every row from before it reads.
     ("sandboxes", "describe", "TEXT"),
+    // HS-251: unix ms a resume asked the runner to boot this row's session_id and the broker has
+    // not settled what came of it; NULL otherwise. The mark alone is the trigger that records a
+    // boot whose answer was lost: the audit's rows are pruned, so its silence proves nothing.
+    ("sandboxes", "boot_asked_ms", "INTEGER"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -271,6 +276,12 @@ pub struct Row {
     /// the create: a JSON object, name to line, for the names granted or held then; NULL for none.
     /// Kept across every end, as the names are.
     pub describe: Option<String>,
+    /// HS-251: unix ms a resume asked the runner to boot this row's `session_id`, its answer not
+    /// settled; NULL otherwise, as every row from before the column reads. Set with the pending
+    /// session id before `runner.start`, cleared when the row is written `running`, and settled
+    /// by [`crate::sweep::settle_boot_asked`]: a boot whose answer was lost is charged and
+    /// audited once, from this mark alone.
+    pub boot_asked_ms: Option<i64>,
 }
 
 impl Row {
@@ -373,7 +384,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -421,6 +432,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         audit_asked: r.get(40)?,
         own: r.get(41)?,
         describe: r.get(42)?,
+        boot_asked_ms: r.get(44)?,
     })
 }
 
@@ -1702,9 +1714,10 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
                     r.revoked,
                     r.held,
                     r.protected,
-                    r.vm_id.as_deref()
+                    r.vm_id.as_deref(),
+                    r.boot_asked_ms
                 ),
-                ("running", "deps-npm", Some(99000), None, false, false, false, false, false, None)
+                ("running", "deps-npm", Some(99000), None, false, false, false, false, false, None, None)
             );
             assert_eq!(db.tag().len(), 6);
             if tag.is_empty() {

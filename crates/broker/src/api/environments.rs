@@ -12,6 +12,7 @@ use crate::db::{Env, NewEnv};
 use crate::error::{cap, scope, BrokerError};
 use crate::rules;
 use crate::runner::RunnerError;
+use crate::sweep::Unsettled;
 use crate::{now, now_ms, App};
 use tracing::warn;
 use axum::body::Body;
@@ -172,8 +173,27 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         }
     }
 
-    // Step 3, the seal: its own three ways.
+    // HS-251: a boot the broker asked for and never heard back about is settled before the
+    // seal, with the row's lock held (the settle's stop waits for a guest that still runs): a
+    // seal and the commit below would take this stopped sandbox out of the sweep's reach for
+    // ever — no live row, the disk the environment's — its session unrecorded with it. Not
+    // settled: the seal's own refusal, and nothing done. The runner not answerable: as the
+    // seal's other errors.
+    let seal_conflict = || {
+        BrokerError::refused(format!(
+            "the runner has {}'s guest running or about to run; stop it and send the PUT again",
+            row.name
+        ))
+    };
     let runner = app.runner_of(&row)?;
+    match crate::sweep::settle_boot_asked(app, &row).await {
+        Ok(()) => {}
+        Err(Unsettled::Busy) => return Err(seal_conflict()),
+        Err(Unsettled::Db) => return Err(BrokerError::internal()),
+        Err(Unsettled::Runner(e)) => return Err(upstream(e, "the seal")),
+    }
+
+    // Step 3, the seal: its own three ways.
     let vm_id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
     let sealed = match meta.timings.timed("runner", runner.seal(&vm_id)).await {
         Ok(g) => g,
@@ -184,10 +204,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
             return Err(crate::runner::slot_kept_seal(&row.name));
         }
         Err(RunnerError::Refused { code, .. }) if code == "conflict" => {
-            return Err(BrokerError::refused(format!(
-                "the runner has {}'s guest running or about to run; stop it and send the PUT again",
-                row.name
-            )));
+            return Err(seal_conflict());
         }
         Err(e) => return Err(upstream(e, "the seal")),
     };

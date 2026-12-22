@@ -11,6 +11,7 @@ use crate::sandbox_limits;
 use crate::profiles;
 use crate::rules::{self, printable};
 use crate::runner::{Guest, RunnerError};
+use crate::sweep::Unsettled;
 use crate::{agent, day, month, now, now_ms, rfc3339, rfc3339_ms, runner, App};
 use axum::body::{Body, HttpBody};
 use axum::extract::State;
@@ -3420,6 +3421,17 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
     }
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::no_guest(&row))?;
     let runner = app.runner_of(&row)?;
+    // HS-251: a boot an earlier resume asked for, whose answer the broker never heard, is
+    // settled before this one writes its own session id and mark over it: a retry after the
+    // crash must not lose the session the crashed one booted. Not settled yet: this resume is
+    // refused here, as its own start would be, with the mark left as it is. A guest the runner no
+    // longer has goes on: the start's `not_found` marks the row `gone`, as ever.
+    match crate::sweep::settle_boot_asked(app, &row).await {
+        Ok(()) => {}
+        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" => {}
+        Err(Unsettled::Runner(e)) => return Err(app.runner_err(&row, e, "a resume")),
+        Err(Unsettled::Busy | Unsettled::Db) => return Err(BrokerError::internal()),
+    }
     let a = app.client(&row.client);
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
     if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until")) {
@@ -3623,9 +3635,15 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         // the new sid matching the capability service's audit principal. HS-111: the ask is
         // written with them, so that guest ends, when the sweep stops it, under the setting
         // its boot was asked, never the earlier session's.
+        // HS-251: with them, the mark that this boot was asked, a time read just now: the
+        // broker asked the runner to boot this session and has not yet settled what came of
+        // it. The start's answer lost, or the write below that would record the boot failed,
+        // the sweep, the next resume and a delete settle the mark; a start the runner refused
+        // leaves it, to be cleared as one that never ran.
+        let boot_asked = now_ms();
         app.db().conn.execute(
-            "UPDATE sandboxes SET session_id = ?1, cap_enabled = ?2, audit_asked = ?4 WHERE id = ?3",
-            params![&s, cap_enabled, row.id, audit_asked],
+            "UPDATE sandboxes SET session_id = ?1, cap_enabled = ?2, audit_asked = ?4, boot_asked_ms = ?5 WHERE id = ?3",
+            params![&s, cap_enabled, row.id, audit_asked, boot_asked],
         )?;
         Some(s)
     };
@@ -3710,6 +3728,26 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
                         slot.5 = false;
                     }
                 }
+                // HS-251: a start refused before it booted anything needs no mark: cleared here,
+                // so that a guest whose `started_ms` stands at the mark (the same millisecond, a
+                // runner's clock a hair ahead) is never taken for this boot, and the session
+                // before it charged again. Every 4xx of the runner's `start` comes before its
+                // `boot` (runtime.rs). Not a `conflict`: it says the guest runs, or is sealed
+                // (`resume_refused` tells the two apart). After a 5xx or no answer it may have
+                // booted: the mark stays, to be settled.
+                let refused_before_boot = match &e {
+                    RunnerError::TooBig(_) | RunnerError::BeforeOwn => true,
+                    RunnerError::Refused { status, code, .. } => *status < 500 && code != "conflict",
+                    RunnerError::Unreachable(_) => false,
+                };
+                if refused_before_boot {
+                    if let Err(db) = app.db().conn.execute(
+                        "UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1",
+                        params![row.id],
+                    ) {
+                        error!(error = %db, sandbox = %row.name, "a refused start's boot mark was not cleared; the sweep settles it");
+                    }
+                }
                 return Err(resume_refused(app, meta, &row, runner, &vm_id, e, "a start", own_part).await);
             }
         }
@@ -3735,7 +3773,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
-             timeout_ms = COALESCE(?12, timeout_ms) WHERE id = ?9",
+             timeout_ms = COALESCE(?12, timeout_ms), boot_asked_ms = NULL WHERE id = ?9",
             params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked, new_timeout.map(|t| t as i64)],
         )?;
         db.set_grants_scoped(row.id, &with_own(&active_grants, &own_active), &scopes, &limits, &until)?;
@@ -3839,6 +3877,8 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
     if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
         if let Ok(g) = meta.timings.timed("runner", runner.get(vm_id)).await {
             if g.sealed {
+                // Never started again: no boot to settle (HS-251).
+                let _ = app.db().conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![row.id]);
                 return BrokerError::refused(format!(
                     "{}'s guest was sealed by an environment PUT that did not finish; send the PUT again, or delete the sandbox",
                     row.name
@@ -5187,6 +5227,7 @@ mod tests {
             allow: None,
             own: None,
             describe: None,
+            boot_asked_ms: None,
         }
     }
 

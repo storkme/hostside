@@ -42,6 +42,12 @@ hostside-frame.workspace = true
 # The image's hash (src/image.rs).
 sha2 = "0.10"
 
+# SHA-256 in hardware on arm64, for the image's hash: sha2 0.10 uses it on x86-64 by itself,
+# and on aarch64 only with this feature. It adds sha2-asm, which compiles C, so the gnu target
+# alone (the host's programs): the musl cross check has no C compiler for it.
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [dev-dependencies]
 tempfile = "3"
 # The paused clock, for a unit test of a wait of seconds. Tests only: the binary's tokio is

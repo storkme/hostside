@@ -891,6 +891,8 @@ pub struct FakeState {
     pub behaviours: Mutex<FakeBehaviours>,
     /// The CPU time every fake guest reports.
     pub cpu: AtomicU64,
+    /// The guests' cgroups cannot be read.
+    pub cpu_unread: std::sync::atomic::AtomicBool,
     pub egress: AtomicU64,
     pub ingress: AtomicU64,
     /// The names every fake guest's proxy reports.
@@ -933,6 +935,7 @@ impl FakeLauncher {
             state: Arc::new(FakeState {
                 behaviours: Mutex::new(FakeBehaviours { halt_takes: Duration::from_millis(50), ..Default::default() }),
                 cpu: AtomicU64::new(0),
+                cpu_unread: std::sync::atomic::AtomicBool::new(false),
                 egress: AtomicU64::new(0),
                 ingress: AtomicU64::new(0),
                 names: Mutex::new(Default::default()),
@@ -1074,7 +1077,7 @@ impl GuestHandle for FakeGuest {
     }
 
     fn cpu_usec(&self) -> Option<u64> {
-        Some(self.state.cpu.load(Ordering::SeqCst))
+        (!self.state.cpu_unread.load(Ordering::SeqCst)).then(|| self.state.cpu.load(Ordering::SeqCst))
     }
 
     fn agent_endpoint(&self) -> Option<agent::Endpoint> {

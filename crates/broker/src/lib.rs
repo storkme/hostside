@@ -1035,8 +1035,9 @@ impl App {
     /// reports it), `connections_lost: true` when the records are not whole (the runner's
     /// answer said so, a record was not the proxy's, the answer never came, or the counts
     /// themselves were lost) and `connections_capped: true` when attempts were omitted; each
-    /// left out when false. It says `usage_lost: true` when its end came with no usage, so
-    /// its CPU is not known and nothing was charged for it, never an estimate (HS-230);
+    /// left out when false. It says `usage_lost: true` when its end came with no CPU figure
+    /// (no usage at all, or a CPU the runner never read), so its CPU is not known and nothing
+    /// was charged for it, never an estimate (HS-230);
     /// left out when false. A failure is given back, so the caller's transaction is not
     /// committed: the end is retried, never recorded half. The metrics to count are given
     /// back to be counted once it is (`hostside_usage_lost_total` with the refusals,
@@ -1059,13 +1060,11 @@ impl App {
         // reads, whatever else went with it: the runner reads the guest's cgroup at the end
         // and samples it every few seconds while it runs, so a figure that arrives is a
         // reading even where the network counts were lost (a `runner_restart` end's is the
-        // last one sampled, partial at worst). Only for a guest whose cgroup never was does
-        // the runner fall back to a 0 that means unknown, with no word that says so
-        // (crates/runner/src/runtime.rs, `last_end_of`'s `unwrap_or(0)`): the broker cannot
-        // tell it from a genuine 0, so it is charged as it reads.
-        match usage.map(|u| u.cpu_usec / 1000) {
+        // last one sampled, partial at worst). A session it never read has none (HS-253).
+        let cpu_ms = usage.and_then(|u| u.cpu_usec).map(|c| c / 1000);
+        match cpu_ms {
             Some(ms) => db.add_usage(&row.client, &day(now()), ms)?,
-            None => warn!(sandbox = %row.name, "an ended session without usage; not recorded"),
+            None => warn!(sandbox = %row.name, "an ended session whose CPU is not known; not charged"),
         }
         let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
         let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
@@ -1098,8 +1097,8 @@ impl App {
                 details["caps"] = caps;
             }
         }
-        if usage.is_none() {
-            // HS-230: no usage, no charge: the row says so, an empty usage would not.
+        if cpu_ms.is_none() {
+            // HS-230: no CPU, no charge: the row says so, a null in its usage would not.
             details["usage_lost"] = json!(true);
         }
         // HS-111: the setting the session ran with, as the runner's guest object reports it
@@ -1141,13 +1140,13 @@ impl App {
         }
         let refused = refused.into_iter().map(|(w, n)| (w, i64::try_from(n).unwrap_or(i64::MAX))).collect();
         let cap_refused = cap_refused.into_iter().map(|(w, n)| (w, i64::try_from(n).unwrap_or(i64::MAX))).collect();
-        Ok(Ended { client: row.client.clone(), refused, cap_refused, usage_lost: usage.is_none() })
+        Ok(Ended { client: row.client.clone(), refused, cap_refused, usage_lost: cpu_ms.is_none() })
     }
 
     /// A session's usage as `/v1`'s stop answer has it.
     pub(crate) fn usage_json(u: &Option<runner::Usage>) -> Value {
         json!({
-            "active_cpu_ms": u.as_ref().map(|u| u.cpu_usec / 1000),
+            "active_cpu_ms": u.as_ref().and_then(|u| u.cpu_usec).map(|c| c / 1000),
             "duration_ms": u.as_ref().map(|u| u.duration_ms),
             "ingress_bytes": u.as_ref().map(|u| u.ingress_bytes),
             "egress_bytes": u.as_ref().map(|u| u.egress_bytes),

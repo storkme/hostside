@@ -479,6 +479,32 @@ async fn a_session_whose_end_had_no_usage_says_its_counts_were_lost() {
     assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1));
 }
 
+/// HS-253: an end whose CPU the runner never read, the rest of its usage known: nothing is
+/// charged, the row and the metric say its usage was lost, the stop's answer has a null CPU,
+/// and its network counts are kept. A CPU that read 0 is a figure.
+#[tokio::test]
+async fn an_end_whose_cpu_was_never_read_is_a_lost_usage() {
+    let h = start().await;
+    let me = "chatbot-a";
+    let name = h.create(me, json!({"profile": "github", "persistent": true})).await;
+    h.fake.lock().unwrap().cpu_unread = true;
+    let r = h.call(me, "POST", &sb(&name, "/stop"), None).await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(r.json()["usage"], json!({"active_cpu_ms": null, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555}));
+    let s = &of_kind(&h, "session")[0];
+    assert_eq!(s.details["usage_lost"], true, "{}", s.details);
+    assert!(s.details.get("counts_lost").is_none() && s.details["names"].is_object(), "the counts were read: {}", s.details);
+    assert_eq!(h.sql::<i64>("SELECT COUNT(*) FROM usage"), 0, "nothing charged");
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1));
+    // A real 0.
+    h.fake.lock().unwrap().cpu_unread = false;
+    h.fake.lock().unwrap().cpu_usec = 0;
+    assert_eq!(h.call(me, "POST", &sb(&name, "/resume"), None).await.status, 200);
+    assert_eq!(h.call(me, "POST", &sb(&name, "/stop"), None).await.json()["usage"]["active_cpu_ms"], 0);
+    assert!(of_kind(&h, "session").iter().filter(|s| s.details.get("usage_lost").is_some()).count() == 1);
+    assert_eq!(metric(&h.metrics().await, "hostside_usage_lost_total"), Some(1));
+}
+
 /// HS-230: an end whose write fails is not counted at all — the metric waits for the
 /// transaction that ledgers the end, as the refusals do — and the end is retried (HS-111):
 /// once it can be written, whole, it is counted once, never once per try.

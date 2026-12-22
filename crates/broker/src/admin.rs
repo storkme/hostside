@@ -468,7 +468,7 @@ fn what_base(r: &AuditRow) -> String {
                 text(&u["egress_bytes"]),
                 text(&u["ingress_bytes"])
             );
-            // HS-230: the end came with no usage, so the CPU above is the table's dash: the
+            // HS-230: the end came with no CPU figure, so the CPU above is the table's dash: the
             // session was charged nothing, and this says so.
             if d["usage_lost"] == true {
                 out += "; usage lost";

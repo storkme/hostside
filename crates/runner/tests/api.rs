@@ -720,7 +720,7 @@ async fn a_start_finds_what_the_last_runner_left() {
     let r = rt.get("running-1").unwrap();
     assert_eq!(r.state(), State::Stopped);
     assert_eq!(r.meta().last_end.unwrap().reason, "runner_restart");
-    assert_eq!(r.meta().last_end.unwrap().usage.cpu_usec, 321000, "the last reading stands");
+    assert_eq!(r.meta().last_end.unwrap().usage.cpu_usec, Some(321000), "the last reading stands");
     let d = r.meta().last_end.unwrap().usage.duration_ms;
     assert!((3900..=5000).contains(&d), "duration {d}");
     assert!(r.meta().last_end.unwrap().usage.egress_bytes == 0);
@@ -2746,6 +2746,27 @@ async fn a_create_whose_caller_hangs_up_runs_to_its_end() {
     assert_eq!(fake.alive(), 0);
     assert!(!dir.path().join("state/vms/v-1").exists());
     assert_eq!(health(&sock)["slots_free"], 2);
+    server.abort();
+}
+
+/// HS-253: a session whose cgroup was never read ends with `cpu_usec` null, never a 0, and never
+/// the session before's figure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_with_no_cpu_reading_says_null() {
+    let (_dir, _rt, fake, server, sock) = setup("no-cpu", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    fake.burn(700_000);
+    let (_, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(json(&body)["last_end"]["usage"]["cpu_usec"], 700_000);
+    fake.state.cpu_unread.store(true, Ordering::SeqCst);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let usage = json(&body)["last_end"]["usage"].clone();
+    assert_eq!(usage.get("cpu_usec"), Some(&serde_json::Value::Null), "named, and null: {usage}");
+    assert!(usage["duration_ms"].is_u64(), "the rest is known: {usage}");
     server.abort();
 }
 

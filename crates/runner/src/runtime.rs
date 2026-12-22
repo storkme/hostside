@@ -248,6 +248,23 @@ impl Guest {
         f(&mut self.meta.lock().unwrap());
     }
 
+    /// Keeps a CPU reading of `session` in the record, for an end that has none of its own. Only
+    /// while the record is that session's and not ended: the 5 s sampler does not hold the turn,
+    /// and its reading may come when the next session has booted, which would then be charged for
+    /// it. Never a lower one over a higher: a session's CPU only grows.
+    fn read_cpu(&self, session: u64, cpu: Option<u64>) {
+        let mut kept = false;
+        self.update(|m| {
+            if m.session == Some(session) && m.state != State::Stopped && cpu > m.last_cpu_usec {
+                m.last_cpu_usec = cpu;
+                kept = true;
+            }
+        });
+        if kept {
+            self.persist();
+        }
+    }
+
     pub fn live(&self) -> Option<Arc<Live>> {
         self.live.lock().unwrap().clone()
     }
@@ -799,7 +816,7 @@ impl Runtime {
             m.boot_ms = Some(booted.boot_ms);
             m.work = booted.work.map(str::to_string);
             m.deadline_ms = Some(deadline_ms_of(deadline));
-            m.last_cpu_usec = Some(0);
+            m.last_cpu_usec = None; // the session before's goes; none read yet of this one
             // The previous boot's image goes now: it is not this guest's, and the new one is
             // set below, once its hash is known.
             m.image = None;
@@ -1308,6 +1325,9 @@ impl Runtime {
         } else {
             live.handle.finish().await
         };
+        // Kept at once: the cgroup may be gone now, and an end that takes this one up, should it
+        // stop half-way, could not read it again.
+        guest.read_cpu(live.session, fin.cpu_usec);
         // HS-111: the session's connection records, from the proxy's pages at its shutdown,
         // into their private file for the broker's route alone: whole, or saying they are lost.
         // A file of this session already there (an end taken up) is kept as it is. A session
@@ -1346,7 +1366,7 @@ impl Runtime {
         guest.update(|m| {
             m.state = State::Stopped;
             m.last_end = Some(last_end.clone());
-            m.last_cpu_usec = Some(cpu_usec);
+            m.last_cpu_usec = cpu_usec;
             if !slot_stays {
                 m.slot = None; // kept otherwise: a restart keeps it taken if the process is still there
             }
@@ -1372,7 +1392,7 @@ impl Runtime {
         caps: BTreeMap<String, crate::meta::CapCounts>,
         clear_acked: bool,
     ) -> LastEnd {
-        let cpu_usec = fin.cpu_usec.or_else(|| guest.meta().last_cpu_usec).unwrap_or(0);
+        let cpu_usec = fin.cpu_usec.or_else(|| guest.meta().last_cpu_usec);
         // A proxy that never gave its counters (killed, ended or deaf before its first counters
         // answer, a read's or the shutdown's): its names were never read (HS-59), and its bytes
         // are none.
@@ -1973,7 +1993,7 @@ impl Runtime {
             if meta.state != State::Stopped {
                 let was = state_word(meta.state);
                 let now = now_ms();
-                let cpu = meta.last_cpu_usec.unwrap_or(0);
+                let cpu = meta.last_cpu_usec;
                 let duration_ms = now.saturating_sub(meta.started_ms.unwrap_or(now)).max(0) as u64;
                 meta.last_end = Some(LastEnd {
                     reason: REASON_RESTART.to_string(),
@@ -2126,10 +2146,7 @@ async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut de
                     continue;
                 }
                 if now >= next_sample {
-                    if let Some(cpu) = live.handle.cpu_usec() {
-                        guest.update(|m| m.last_cpu_usec = Some(cpu));
-                        guest.persist();
-                    }
+                    guest.read_cpu(live.session, live.handle.cpu_usec());
                     next_sample = now + SAMPLE_EVERY;
                 }
             }
@@ -2366,7 +2383,7 @@ mod tests {
                 Of::Unnumbered => None,
             };
             let at_ms = started + at_offset_ms;
-            let written = LastEnd { reason: REASON_HALT.into(), at_ms, usage: Usage { cpu_usec: 7, names, ..Default::default() }, session: marker };
+            let written = LastEnd { reason: REASON_HALT.into(), at_ms, usage: Usage { cpu_usec: Some(7), names, ..Default::default() }, session: marker };
             guest.update(|m| {
                 m.state = State::Stopped;
                 m.last_end = Some(written.clone());
@@ -2766,6 +2783,31 @@ mod tests {
         assert_eq!(rt.disks_bytes(), 176 << 20);
         assert_eq!(*rt.reserved.lock().unwrap(), 0, "nothing stays reserved");
         assert_eq!(rt.slots_free(), 2);
+    }
+
+    #[test]
+    fn a_cpu_reading_is_kept_for_its_own_session_alone() {
+        // HS-253: a sample taken of session 1 may come once session 2 has booted.
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = Meta::new("g", 1, 512, 1 << 20);
+        (meta.state, meta.session) = (State::Running, Some(1));
+        let g = Guest::new("g", dir.path().to_path_buf(), meta);
+        g.read_cpu(1, None);
+        assert_eq!(g.meta().last_cpu_usec, None, "no reading is not a 0");
+        g.read_cpu(1, Some(0));
+        assert_eq!(g.meta().last_cpu_usec, Some(0), "a 0 that was read is one");
+        g.read_cpu(1, Some(700_000));
+        g.read_cpu(1, Some(500_000));
+        g.read_cpu(1, None);
+        assert_eq!(g.meta().last_cpu_usec, Some(700_000), "the highest stands");
+        let on_disk: Meta = serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.last_cpu_usec, Some(700_000), "written");
+        g.update(|m| (m.session, m.last_cpu_usec) = (Some(2), None));
+        g.read_cpu(1, Some(800_000));
+        assert_eq!(g.meta().last_cpu_usec, None, "the session before's late sample");
+        g.update(|m| m.state = State::Stopped);
+        g.read_cpu(2, Some(1));
+        assert_eq!(g.meta().last_cpu_usec, None, "ended: its end is written");
     }
 
     #[test]

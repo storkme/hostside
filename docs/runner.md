@@ -1225,7 +1225,7 @@ guest's own process is after its SIGKILL; the console's pipe drained to
 its end; `cpu.stat`
 read once more if the cgroup is still there (the last 5 s reading stands if
 the jailer removed it first, so a session's CPU is exact to within 5 s at
-worst); the disk chowned back to root 0600; the jail and the guest's and the
+worst, or `null` if there was none); the disk chowned back to root 0600; the jail and the guest's and the
 proxy's cgroups removed; the slot freed. One exception, fail closed: a
 process that survives SIGKILL for 5 s (uninterruptible, in the kernel) still
 holds its slot's uid and CID, so it is left everything (the jail, the
@@ -1297,8 +1297,8 @@ nobody asks.
 file is longer than it says takes the file's length (a growth whose record
 was not written; one line in the log); every guest that was
 `running` or `stopping` is marked stopped (`last_end.reason =
-"runner_restart"`, its usage the last CPU reading and the time since the
-session's start, no bytes, and `counts_lost: true`: its names and caps were
+"runner_restart"`, its usage the last CPU reading (`null` if none was taken
+yet) and the time since the session's start, no bytes, and `counts_lost: true`: its names and caps were
 never read, HS-59), its disk chowned back, and stale jails, sockets
 and cgroups removed (a stale cgroup that still holds a process is killed
 through `cgroup.kill` first, and waited for, 5 s at most). A guest that was
@@ -1505,7 +1505,8 @@ records also has `"audit_connections": true` (HS-111; left out otherwise: a
 session that ran off, or one whose proxy from before kept none). The records
 themselves are never in the object (*A guest's connection records*).
 `last_end` is `null` until a first session ends, and stays from the session
-before while a new one runs. **Usage of a session**: `cpu_usec` as above;
+before while a new one runs. **Usage of a session**: `cpu_usec` as above,
+`null` when the cgroup was never read in the session (not known, never a 0);
 `duration_ms` from the runner's monotonic clock, the jailer's start to the
 process's end; the bytes from the proxy's last counters (its answer to
 `shutdown`, or from a proxy that gives none the last it gave: real counts,

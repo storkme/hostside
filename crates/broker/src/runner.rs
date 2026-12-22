@@ -216,7 +216,10 @@ pub struct Network {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Usage {
-    pub cpu_usec: i64,
+    /// `None` when the runner never read the session's CPU (HS-253): not known, so not charged
+    /// and counted as lost, never a 0.
+    #[serde(default)]
+    pub cpu_usec: Option<i64>,
     pub duration_ms: i64,
     pub egress_bytes: i64,
     pub ingress_bytes: i64,

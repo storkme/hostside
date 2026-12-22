@@ -392,6 +392,8 @@ pub struct Fake {
     pub work: String,
     /// What a session's end reports: the CPU it used, and the bytes.
     pub cpu_usec: i64,
+    /// Set: the CPU was never read, so an end says null for it.
+    pub cpu_unread: bool,
     pub duration_ms: i64,
     pub ingress_bytes: i64,
     pub egress_bytes: i64,
@@ -604,6 +606,7 @@ impl Default for Fake {
             boot_fail: false,
             work: "rw".into(),
             cpu_usec: 1_433_000,
+            cpu_unread: false,
             duration_ms: 7498,
             ingress_bytes: 12360,
             egress_bytes: 7555,
@@ -738,7 +741,7 @@ impl Fake {
 
     /// What a session's end reports, as every end reports the same.
     pub(crate) fn usage_values(&self) -> Usage {
-        (self.cpu_usec, self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone())
+        ((!self.cpu_unread).then_some(self.cpu_usec), self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone())
     }
 
     /// Deadlines pass: a running guest past its deadline is ended.
@@ -896,7 +899,7 @@ impl Fake {
 }
 
 /// A session's end as the fake reports it: CPU, duration, bytes, names.
-pub(crate) type Usage = (i64, i64, i64, i64, Value);
+pub(crate) type Usage = (Option<i64>, i64, i64, i64, Value);
 
 /// Ends a running guest: its usage recorded, its running commands lost.
 pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {

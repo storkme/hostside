@@ -28,7 +28,9 @@ pub const REASON_RESTART: &str = "runner_restart";
 /// monotonic clock, the bytes and the names from the proxy's last counters.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct Usage {
-    pub cpu_usec: u64,
+    /// `None` (`null` in the answer and the record) when the cgroup was never read in the
+    /// session (HS-253): not known, never a 0.
+    pub cpu_usec: Option<u64>,
     pub duration_ms: u64,
     pub egress_bytes: u64,
     pub ingress_bytes: u64,

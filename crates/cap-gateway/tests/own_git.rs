@@ -181,6 +181,9 @@ fn text_git(dir: &Path, args: &[&str]) -> String { String::from_utf8(git(dir, ar
 impl Rig {
     async fn new() -> Self { Self::with_installation(7).await }
     async fn with_installation(installation: u64) -> Self {
+        // In every test, before anything can log: a line first logged with no subscriber may
+        // never be captured (HS-98).
+        capture_logs();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("hub");
         let bare = root.join("example-org/one.git");
@@ -419,7 +422,6 @@ fn capture_logs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grants_debug_logs_and_clear_keep_app_secrets_private() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    capture_logs();
     let rig = Rig::with_installation(987654321).await;
     let key = second_key();
     rig.set_custom(0, 74129873, &key, "unique-app-upstream", 987654321, false);

@@ -2465,7 +2465,14 @@ mod tests {
 
     /// What the registry logs while `f` runs: a default subscriber for this thread, so the
     /// runtime must be a current-thread one, which polls the registry's task on it.
+    ///
+    /// `SECOND` keeps another subscriber registered (HS-98). With one alone, `tracing` settles
+    /// whether anyone wants a call site's lines by asking the thread that logs it first, once for
+    /// the whole process: a line first logged by another test's thread while `f` runs would be
+    /// cached as wanted by nobody, and be missing here. With two it asks them all.
     async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&out);
         let subscriber = tracing_subscriber::fmt()
@@ -2480,6 +2487,20 @@ mod tests {
         drop(guard);
         let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
         (result, text)
+    }
+
+    /// HS-98: a line another thread logs first, while a capture runs, is still captured here.
+    #[tokio::test]
+    async fn a_line_first_logged_by_another_thread_is_still_captured() {
+        fn line() {
+            tracing::warn!("first logged elsewhere");
+        }
+        let ((), log) = logged(async {
+            std::thread::spawn(line).join().unwrap();
+            line();
+        })
+        .await;
+        assert_eq!(log.matches("first logged elsewhere").count(), 1, "this thread's alone: {log:?}");
     }
 
     fn principal(sandbox: &str) -> Principal {

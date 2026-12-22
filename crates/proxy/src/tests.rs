@@ -1046,24 +1046,29 @@ async fn from_listener_serves_anothers_socket() {
 /// What is logged: words and counts, never a name, an address or a byte
 /// (G-9).
 ///
-/// The subscriber is the process's, and its writer keeps this test's thread's
-/// lines alone (the proxy here runs on that thread). A subscriber scoped to the
-/// thread (`with_default`) lost lines now and then: the other tests hit the same
-/// call sites from their threads meanwhile, and a call site's interest, cached
-/// across threads, could be settled without it.
+/// Run in a process of its own, where no other test logs (HS-98). `tracing` caches, for the
+/// whole process, whether anyone wants a call site's lines, at the first line it logs. With at
+/// most one subscriber it settles that without a lock, by asking the current default: a line
+/// first logged by another test's thread before this one's subscriber is the default is cached
+/// as wanted by nobody, and is missing here.
 #[test]
 fn the_log_has_words_and_counts_only() {
-    thread_local! {
-        static CAPTURING: std::cell::RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { std::cell::RefCell::new(None) };
+    const ALONE: &str = "HOSTSIDE_PROXY_LOG_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_log_has_words_and_counts_only"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // `1 passed`: the name above still names this test.
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
     }
-    struct Capture;
+    struct Capture(Arc<Mutex<Vec<u8>>>);
     impl Write for Capture {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            CAPTURING.with(|c| {
-                if let Some(v) = &*c.borrow() {
-                    v.lock().unwrap().extend_from_slice(buf);
-                }
-            });
+            self.0.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -1071,9 +1076,9 @@ fn the_log_has_words_and_counts_only() {
         }
     }
     let captured = Arc::new(Mutex::new(Vec::new()));
-    CAPTURING.with(|c| *c.borrow_mut() = Some(captured.clone()));
+    let sink = captured.clone();
     let subscriber = tracing_subscriber::fmt()
-        .with_writer(|| Capture)
+        .with_writer(move || Capture(sink.clone()))
         .without_time()
         .with_level(false)
         .with_target(false)
@@ -1109,7 +1114,6 @@ fn the_log_has_words_and_counts_only() {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         })
     }
-    CAPTURING.with(|c| *c.borrow_mut() = None);
     let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert!(!lines.is_empty(), "something was logged");

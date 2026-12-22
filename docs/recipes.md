@@ -55,10 +55,14 @@ made from that read, together.
 What hostside refuses before anything is made (exit 2, one line for each
 problem):
 
-Each line is one physical line, whatever the names in it: a control
-character (below 0x20, and 0x7f) is shown as `\n`, `\r`, `\t` or `\xNN`, and a
-backslash is shown doubled, so the text says exactly what the name was. The
-bytes hashed and packed are the name's own.
+Each line is one physical line, whatever the names in it: a name is shown
+with its printable ASCII as itself, spaces included, a backslash doubled, a
+control character as `\n`, `\r`, `\t` or `\xNN`, every other character as
+`\u{hex}`, and a byte that is not UTF-8 as `\xNN`, so the text says exactly
+what the name was and nothing in it moves the cursor. A word of `recipe.toml`
+shown in double quotes is shown the same way, with `\"` for a double quote in
+it. The bytes hashed and
+packed are the name's own.
 
 - `DIR` is not a directory, is reached through a symbolic link
   (`rust-web: rust-web is a symbolic link; a recipe directory is not reached

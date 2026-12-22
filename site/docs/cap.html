@@ -1515,8 +1515,16 @@ A grant of one is not a grant of the other.</p>
 <p><strong>The query.</strong> A query is refused unless its keys are listed, and Anthropic's
 CLI calls <code>POST /v1/messages?beta=true</code> (the SDK's beta namespace): without
 <code>allow_query_keys = ["beta"]</code> the real CLI's every call is <code>bad_request</code> 400,
-"this capability does not take that query" (seen in the proof, 2026-12-05).
-Any other key is still refused.</p>
+<code>this capability does not take the query key "beta"</code> (seen in the proof of
+2026-12-05, then worded "this capability does not take that query"). A key is
+named only when it is a plain name — ASCII, short, as a capability name is —
+and only the key is named, never a value: an odd or percent-encoded key, an
+empty one, a raw <code>;</code>, and a git capability's query (git has no such setting)
+keep the older sentence. Any other key is still refused. One line goes to the
+gateway's log for these refusals, naming the client, the capability and the
+<code>allow_query_keys</code> setting — never the key, which the guest chose — at most
+one every ten seconds, the first at once and the rest counted; for a
+sandbox's own capability it says the definition is the client's.</p>
 <p>The guest's own <code>x-api-key</code> and <code>Authorization</code> are not on it, so they do
 not go on (the credential's header cannot be named in <code>allow_headers</code> at
 all), and neither does anything else the SDKs add (<code>x-stainless-*</code>, <code>x-app</code>,

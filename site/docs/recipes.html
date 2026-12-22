@@ -140,10 +140,14 @@ following a link at any part of its path: the digest and the upload are
 made from that read, together.</p>
 <p>What hostside refuses before anything is made (exit 2, one line for each
 problem):</p>
-<p>Each line is one physical line, whatever the names in it: a control
-character (below 0x20, and 0x7f) is shown as <code>\n</code>, <code>\r</code>, <code>\t</code> or <code>\xNN</code>, and a
-backslash is shown doubled, so the text says exactly what the name was. The
-bytes hashed and packed are the name's own.</p>
+<p>Each line is one physical line, whatever the names in it: a name is shown
+with its printable ASCII as itself, spaces included, a backslash doubled, a
+control character as <code>\n</code>, <code>\r</code>, <code>\t</code> or <code>\xNN</code>, every other character as
+<code>\u{hex}</code>, and a byte that is not UTF-8 as <code>\xNN</code>, so the text says exactly
+what the name was and nothing in it moves the cursor. A word of <code>recipe.toml</code>
+shown in double quotes is shown the same way, with <code>\"</code> for a double quote in
+it. The bytes hashed and
+packed are the name's own.</p>
 <ul>
 <li><code>DIR</code> is not a directory, is reached through a symbolic link
 (<code>rust-web: rust-web is a symbolic link; a recipe directory is not reached through a symbolic link (its real path is …)</code>), or cannot be opened or

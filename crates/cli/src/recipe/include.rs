@@ -31,7 +31,7 @@ const DEPS: &[u8] = b"deps";
 
 /// One pattern, checked: the reason (without the key's prefix) when it is not one.
 fn parts(pattern: &str) -> Result<Vec<Part>, String> {
-    let shown = format!("{pattern:?}");
+    let shown = crate::display::quoted(pattern);
     if pattern.is_empty() {
         return Err(format!("{shown} is empty"));
     }
@@ -114,10 +114,10 @@ pub(super) fn peek(root: &fs::File) -> Peek {
 /// nearer marker, which makes the top smaller, never larger. Git is asked too, with every `GIT_*` variable
 /// of the caller's removed, and its top of the work tree must be that same directory; when it
 /// says anything else (a `.git` file naming an enclosing repository, `core.worktree`, a bare
-/// repository) it is refused: git's answer never moves the top. The text is not escaped: it is
-/// a line's, and the line is escaped where it is printed.
+/// repository) it is refused: git's answer never moves the top. Every path in the text is
+/// escaped as `escaped_path` escapes it, so the line it joins is printed as it comes.
 pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
-    let shown = dir.display().to_string();
+    let shown = escaped_path(dir);
     let real = fs::canonicalize(dir).map_err(|e| format!("{shown}: {e}"))?;
     let top = nearest_marker(&real, &shown)?.ok_or_else(|| format!("{shown} is not in a git checkout"))?;
     let mut git = std::process::Command::new("git");
@@ -136,7 +136,7 @@ pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
         Some(t) if t == top => Ok(top),
         _ => Err(format!(
             "{shown} is not in a git checkout of its own: the nearest directory with a .git is {}, and git does not take it for the top of its work tree (a .git file naming another repository, core.worktree, or a bare repository)",
-            top.display()
+            escaped_path(&top)
         )),
     }
 }
@@ -149,14 +149,14 @@ fn nearest_marker(real: &Path, shown: &str) -> Result<Option<std::path::PathBuf>
     for part in real.components().skip(1) {
         let (path, fd) = levels.last().expect("the root is first");
         let path = path.join(part);
-        let next = open_at(fd.as_raw_fd(), part.as_os_str().as_bytes(), SEARCH | libc::O_DIRECTORY).map_err(|e| format!("{shown} is not in a git checkout of its own: {} could not be examined ({e})", path.display()))?;
+        let next = open_at(fd.as_raw_fd(), part.as_os_str().as_bytes(), SEARCH | libc::O_DIRECTORY).map_err(|e| format!("{shown} is not in a git checkout of its own: {} could not be examined ({e})", escaped_path(&path)))?;
         levels.push((path, next));
     }
     for (path, fd) in levels.iter().rev() {
         match lstat_at(fd.as_raw_fd(), b".git") {
             Ok(_) => return Ok(Some(path.clone())),
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-            Err(e) => return Err(format!("{shown} is not in a git checkout of its own: {} could not be examined ({e})", path.display())),
+            Err(e) => return Err(format!("{shown} is not in a git checkout of its own: {} could not be examined ({e})", escaped_path(path))),
         }
     }
     Ok(None)
@@ -187,7 +187,7 @@ pub(super) struct Found {
 pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<Source<'_>>, peek: &Peek, nodes: &[Entry], lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Option<Found>, Vec<String>> {
     if peek.patterns.is_empty() {
         return match source {
-            Some(Source::Given(s)) if peek.ok && !peek.has_key => Err(vec![format!("--source {}: recipe.toml has no include, so no file is read from there", s.display())]),
+            Some(Source::Given(s)) if peek.ok && !peek.has_key => Err(vec![format!("--source {}: recipe.toml has no include, so no file is read from there", escaped_path(s))]),
             _ => Ok(None),
         };
     }
@@ -198,7 +198,7 @@ pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<S
         Some(Source::Given(s) | Source::Implicit(s)) => s.to_path_buf(),
         None => checkout_top(dir).map_err(|why| vec![format!("recipe.toml: include: {why}; give --source DIR")])?,
     };
-    let mut src_shown = src.display().to_string();
+    let mut src_shown = escaped_path(&src);
     while src_shown.len() > 1 && src_shown.ends_with('/') {
         src_shown.pop();
     }
@@ -290,7 +290,7 @@ pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<S
             }
         }
         if mine.is_empty() && !refused {
-            problems.push(format!("recipe.toml: include: {text:?} matches no file in {src_shown}"));
+            problems.push(format!("recipe.toml: include: {} matches no file in {src_shown}", crate::display::quoted(text)));
         }
         for h in mine {
             let at = display(&src_shown, Path::new(OsStr::from_bytes(&h.path)));
@@ -299,9 +299,9 @@ pub(super) fn phase(dir: &Path, recipe: &fs::File, shown: &str, source: Option<S
                     // git's two modes: the digest does not depend on the machine's umask or the source's modes.
                     files.insert(h.path.clone(), (if h.mode & 0o100 != 0 { 0o755 } else { 0o644 }, h.mtime));
                 }
-                libc::S_IFDIR => problems.push(format!("recipe.toml: include: {text:?} matches {at}, which is a directory, not a regular file")),
-                libc::S_IFLNK => problems.push(format!("recipe.toml: include: {text:?} matches {at}, which is a symlink, not a regular file")),
-                _ => problems.push(format!("recipe.toml: include: {text:?} matches {at}, which is not a regular file")),
+                libc::S_IFDIR => problems.push(format!("recipe.toml: include: {} matches {at}, which is a directory, not a regular file", crate::display::quoted(text))),
+                libc::S_IFLNK => problems.push(format!("recipe.toml: include: {} matches {at}, which is a symlink, not a regular file", crate::display::quoted(text))),
+                _ => problems.push(format!("recipe.toml: include: {} matches {at}, which is not a regular file", crate::display::quoted(text))),
             }
         }
     }

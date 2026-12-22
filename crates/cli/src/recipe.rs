@@ -6,7 +6,7 @@
 mod include;
 pub use include::{checkout_top, Source};
 
-use crate::display::escape_display;
+use crate::display::{escape_display, escaped_path, quoted};
 use crate::units::{parse_duration_ms, parse_mib};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -201,8 +201,10 @@ fn read_listing_with(dir: &Path, name: &str, between: &dyn Fn(&Path), lister: &L
 /// [`read_listing_with`], with the source directory `--source` gave (`None`: the checkout that
 /// holds `dir`, when the recipe has an `include`).
 fn read_listing_from(dir: &Path, name: &str, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<(Recipe, Packed), Vec<String>> {
-    // Every line is one physical line: control characters are escaped, and a backslash doubled.
-    read_lines(dir, name, source, between, lister, cancel).map_err(|lines| lines.iter().map(|l| escape_display(l)).collect())
+    // Every line is already one physical line: each path and name in it is escaped where it is
+    // put in (`escaped_path` for one, `escape_display` for a word from recipe.toml), so the line
+    // is printed as it comes and nothing is escaped a second time.
+    read_lines(dir, name, source, between, lister, cancel)
 }
 
 
@@ -269,7 +271,7 @@ struct Tree {
 type Lister = dyn Fn(RawFd) -> std::io::Result<Vec<Vec<u8>>>;
 
 fn tree(dir: &Path, source: Option<Source<'_>>, between: &dyn Fn(&Path), lister: &Lister, cancel: &Arc<AtomicBool>) -> Result<Tree, Vec<String>> {
-    let mut shown = dir.display().to_string();
+    let mut shown = escaped_path(dir);
     while shown.len() > 1 && shown.ends_with('/') {
         shown.pop();
     }
@@ -581,8 +583,8 @@ fn open_physical(dir: &Path, shown: &str) -> Result<fs::File, String> {
             Err(e) => {
                 if let Ok(st) = lstat_at(cur.as_raw_fd(), part) {
                     if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                        let real = fs::canonicalize(&walked).map(|r| format!(" (its real path is {})", r.display())).unwrap_or_default();
-                        return Err(format!("{shown}: {} is a symbolic link; a recipe directory is not reached through a symbolic link{real}", walked.display()));
+                        let real = fs::canonicalize(&walked).map(|r| format!(" (its real path is {})", escaped_path(&r))).unwrap_or_default();
+                        return Err(format!("{shown}: {} is a symbolic link; a recipe directory is not reached through a symbolic link{real}", escaped_path(&walked)));
                     }
                     if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
                         return Err(format!("{shown}: not a directory"));
@@ -606,13 +608,16 @@ const SEARCH: i32 = libc::O_SEARCH;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const SEARCH: i32 = libc::O_RDONLY;
 
+/// A path for a line a person reads: `shown` is escaped text already, and the entry's path
+/// under it as `escaped_path` escapes it, so the line says exactly what the name was and
+/// nothing in it moves the cursor or is escaped twice.
 fn display(shown: &str, rel: &Path) -> String {
     if rel.as_os_str().is_empty() {
         shown.to_string()
     } else if shown.ends_with('/') {
-        format!("{shown}{}", rel.display())
+        format!("{shown}{}", escaped_path(rel))
     } else {
-        format!("{shown}/{}", rel.display())
+        format!("{shown}/{}", escaped_path(rel))
     }
 }
 
@@ -646,7 +651,9 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
         let before = &text[..s.start.min(text.len())];
         format!("line {}, column {}: ", before.matches('\n').count() + 1, before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1)
     });
-    format!("recipe.toml: {}{}", at.unwrap_or_default(), e.message())
+    // The message may quote a key as the recipe wrote it, so it is escaped as every word from
+    // the file is.
+    format!("recipe.toml: {}{}", at.unwrap_or_default(), escape_display(e.message()))
 }
 
 /// What `hostside up` reads of a checkout before its build (item 10): the `name` the recipe
@@ -657,8 +664,8 @@ pub struct CheckoutRecipe {
     pub capabilities_file: bool,
 }
 
-/// Why `up` reads no recipe from a checkout: there is none, or the line (without `hostside: `,
-/// not escaped) saying why not.
+/// Why `up` reads no recipe from a checkout: there is none, or the line (without `hostside: `;
+/// every path in it escaped, as the read's lines are) saying why not.
 #[derive(Debug, PartialEq)]
 pub enum NoRecipe {
     Missing,
@@ -672,8 +679,8 @@ pub enum NoRecipe {
 /// from the same `.hostside`, as itself: a link there is refused like the others. Only the file's
 /// text and its `name` are looked at; the build reads the whole directory and judges the rest.
 pub fn checkout_recipe(top: &Path) -> Result<CheckoutRecipe, NoRecipe> {
-    let shown = top.display().to_string();
-    let linked = |rel: &str| NoRecipe::Line(format!("{} is a symlink; hostside up reads the recipe directory of the checkout itself, not through a symlink", top.join(rel).display()));
+    let shown = escaped_path(top);
+    let linked = |rel: &str| NoRecipe::Line(format!("{} is a symlink; hostside up reads the recipe directory of the checkout itself, not through a symlink", escaped_path(&top.join(rel))));
     let top_fd = open_physical(top, &shown).map_err(NoRecipe::Line)?;
     // One step down, from a directory opened before: a link refused, a missing one missing.
     let step = |from: RawFd, name: &str, rel: &str, flags: i32| -> Result<OwnedFd, NoRecipe> {
@@ -681,7 +688,7 @@ pub fn checkout_recipe(top: &Path) -> Result<CheckoutRecipe, NoRecipe> {
             Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => linked(rel),
             Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFDIR && flags & libc::O_DIRECTORY != 0 => NoRecipe::Missing,
             Err(e2) if e2.raw_os_error() == Some(libc::ENOENT) => NoRecipe::Missing,
-            _ => NoRecipe::Line(format!("{}: {e}", top.join(rel).display())),
+            _ => NoRecipe::Line(format!("{}: {e}", escaped_path(&top.join(rel)))),
         })
     };
     let hostside = step(top_fd.as_raw_fd(), ".hostside", ".hostside", SEARCH | libc::O_DIRECTORY)?;
@@ -694,7 +701,7 @@ pub fn checkout_recipe(top: &Path) -> Result<CheckoutRecipe, NoRecipe> {
     let file = step(env.as_raw_fd(), "recipe.toml", ".hostside/env/recipe.toml", libc::O_RDONLY | libc::O_NONBLOCK)?;
     let path = top.join(".hostside/env/recipe.toml");
     let file = fs::File::from(file);
-    if !file.metadata().map_err(|e| NoRecipe::Line(format!("{}: {e}", path.display())))?.is_file() {
+    if !file.metadata().map_err(|e| NoRecipe::Line(format!("{}: {e}", escaped_path(&path))))?.is_file() {
         return Err(NoRecipe::Missing);
     }
     let name = declared_name(file, &path).map_err(NoRecipe::Line)?;
@@ -704,7 +711,7 @@ pub fn checkout_recipe(top: &Path) -> Result<CheckoutRecipe, NoRecipe> {
 /// The `name` an opened recipe.toml states, for a command that was not given one: `None` when
 /// it states none; the line when it cannot say.
 fn declared_name(file: fs::File, path: &Path) -> Result<Option<String>, String> {
-    let shown = path.display();
+    let shown = escaped_path(path);
     let mut bytes = Vec::new();
     file.take(TOML_MAX as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{shown}: {e}"))?;
     if bytes.len() > TOML_MAX {
@@ -759,14 +766,14 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
                 Some(t) => {
                     for (name, line) in t {
                         if !cap_name(name) {
-                            p.add(&format!("describe.{name}"), "is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit");
+                            p.add(&format!("describe.{}", escape_display(name)), "is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit");
                             continue;
                         }
                         match line.as_str() {
                             Some(l) if describe_ok(l) => {
                                 r.describe.insert(name.clone(), l.to_string());
                             }
-                            _ => p.add(&format!("describe.{name}"), &format!("one line of 1 to {DESCRIBE_MAX} characters, none a control, invisible or line-separator character")),
+                            _ => p.add(&format!("describe.{}", escape_display(name)), &format!("one line of 1 to {DESCRIBE_MAX} characters, none a control, invisible or line-separator character")),
                         }
                     }
                 }
@@ -804,7 +811,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
                 allow_given = true;
                 r.allow = p.allow(k, v).unwrap_or_default();
             }
-            other => p.add(other, NOT_A_KEY),
+            other => p.add(&escape_display(other), NOT_A_KEY),
         }
     }
     if both {
@@ -816,7 +823,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
     // A line for a name the recipe asks for, and for no other (`R-94`).
     let asked: Vec<&String> = r.grants.iter().flatten().chain(r.sandbox.grants.iter().flatten()).chain(r.sandbox.wants.iter().flatten()).collect();
     for name in r.describe.keys().filter(|n| !asked.contains(n)) {
-        p.add(&format!("describe.{name}"), "names no capability of grants, sandbox.grants or sandbox.wants");
+        p.add(&format!("describe.{}", escape_display(name)), "names no capability of grants, sandbox.grants or sandbox.wants");
     }
     match setup {
         None if !table.contains_key("setup") => p.add("setup", "required: a path inside the directory, such as \"setup.sh\""),
@@ -851,7 +858,8 @@ fn sandbox(t: &toml::Table, p: &mut Problems) -> Defaults {
     let mut d = Defaults::default();
     let both = t.contains_key("profile") && t.contains_key("profiles");
     for (k, v) in t {
-        let key = format!("sandbox.{k}");
+        // The key is shown in every line of the table, as the recipe wrote it.
+        let key = format!("sandbox.{}", escape_display(k));
         match k.as_str() {
             "profile" | "profiles" if both => {}
             "profile" => d.profile = p.string(&key, v, "a profile of yours, such as \"deps-rust\"").map(Profiles::from),
@@ -918,15 +926,16 @@ fn setup_path(s: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Result<(), Stri
     if unread.iter().any(|u| u == s.as_bytes()) {
         return Ok(()); // already a problem of its own
     }
+    let shown = escape_display(s);
     match entries.iter().find(|e| e.path == s.as_bytes()) {
         Some(e) if e.kind == b'f' => {
             if e.mode & 0o100 == 0 {
-                Err(format!("{s} is not executable by its owner (chmod u+x)"))
+                Err(format!("{shown} is not executable by its owner (chmod u+x)"))
             } else {
                 Ok(())
             }
         }
-        _ => Err(format!("{s} is not a regular file of the directory (a symlink, or a path through one, is not)")),
+        _ => Err(format!("{shown} is not a regular file of the directory (a symlink, or a path through one, is not)")),
     }
 }
 
@@ -964,7 +973,7 @@ impl Problems {
         }
         let mut seen = std::collections::BTreeSet::new();
         if let Some(twice) = names.iter().find(|n| !seen.insert(n.as_str())) {
-            self.add(key, &format!("names {twice:?} twice"));
+            self.add(key, &format!("names {} twice", quoted(twice)));
             return None;
         }
         Some(Profiles::list(names))
@@ -990,7 +999,7 @@ impl Problems {
             let lower = n.to_ascii_lowercase();
             if let Some(word) = hostside_frame::names::name_fault(&lower) {
                 // As the broker shows it: lowercased, cut at 80 characters, then `...`.
-                let mut shown = format!("{:?}", lower.chars().take(80).collect::<String>());
+                let mut shown = quoted(&lower.chars().take(80).collect::<String>());
                 if lower.chars().count() > 80 {
                     shown.push_str("...");
                 }
@@ -1006,7 +1015,7 @@ impl Problems {
             Some(Some(g)) => match g.iter().find(|n| !cap_name(n)) {
                 // Judged when the recipe is read: nothing is built for a name the broker refuses.
                 Some(bad) => {
-                    self.add(key, &format!("{bad} is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit"));
+                    self.add(key, &format!("{} is not a capability's name: 1 to 64 of a-z, 0-9, ., _ and -, the first a letter or a digit", escape_display(bad)));
                     None
                 }
                 None => Some(g),
@@ -2862,6 +2871,83 @@ mod tests {
         // A wildcard that meets the untracked link refuses by its kind too, as it did before.
         let lines = read_from(&include_recipe("[\"*.toml\"]"), Some(&s)).unwrap_err();
         assert!(lines.iter().any(|l| l.ends_with("which is a symlink, not a regular file")), "{lines:?}");
+    }
+
+    /// What a checkout's names do to a line: a hostile directory name is said escaped, with no
+    /// raw character and no second escaping, and a missing `include` is said with the source's
+    /// path as it is.
+    #[test]
+    fn a_directory_name_with_a_bidi_override_and_a_missing_include_are_escaped() {
+        let s = source_dir();
+        assert!(git_ok(&s, &["init", "-q"]));
+        mkdir(&s, "d\u{202e}", 0o755);
+        let lines = read_from(&include_recipe("[\"d\\u202e\"]"), Some(&s)).unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("\\u{202e}"), "the name is reported, escaped: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\u{202e}')), "no raw bidi override reaches a line: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("\\\\")), "nothing is escaped twice: {lines:?}");
+        // A recipe with no `include` reads nothing from a source it was given one of, and says
+        // so with the source's path, as it is written.
+        let r = scratch().join("no-include");
+        fs::create_dir(&r).unwrap();
+        put(&r, "recipe.toml", 0o644, "setup = \"setup.sh\"\nprofile = \"deps-apt\"\n");
+        put(&r, "setup.sh", 0o755, SETUP);
+        assert_eq!(
+            read_from(&r, Some(&s)).unwrap_err(),
+            [format!("--source {}: recipe.toml has no include, so no file is read from there", s.display())],
+        );
+    }
+
+    /// A file name with a C1 control is said escaped, and a plain name with a space stays
+    /// itself: a path a person may copy is its own while it is printable ASCII.
+    #[test]
+    fn a_file_name_with_a_c1_control_is_escaped_and_a_plain_name_stays_itself() {
+        let s = source_dir();
+        assert!(git_ok(&s, &["init", "-q"]));
+        symlink("Cargo.toml", s.join("x\u{9b}.toml")).unwrap();
+        assert!(git_ok(&s, &["add", "x\u{9b}.toml"]));
+        let lines = read_from(&include_recipe("[\"x\\u009b.toml\"]"), Some(&s)).unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("\\u{9b}"), "the name is reported, escaped: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\u{9b}')), "no raw C1 control reaches a line: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("\\\\")), "nothing is escaped twice: {lines:?}");
+        symlink("Cargo.toml", s.join("a b.toml")).unwrap();
+        assert!(git_ok(&s, &["add", "a b.toml"]));
+        let lines = read_from(&include_recipe("[\"a b.toml\"]"), Some(&s)).unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(&format!("{}, which is a symlink", s.join("a b.toml").display())), "a plain name with a space is said as it is: {lines:?}");
+    }
+
+    /// A word of recipe.toml said in quotes is ASCII alone, whatever its script: `{:?}` would
+    /// leave right-to-left letters as they are.
+    #[test]
+    fn a_quoted_word_of_the_recipe_is_ascii_alone() {
+        let word = r#"b\u001b\u05d0\u00e9\\x\"y"#;
+        for (line, key) in [("allow = [\"W\"]", "allow"), ("include = [\"/W\"]", "include"), ("profiles = [\"W\", \"W\"]", "profiles"), ("mem = \"W\"", "mem"), ("timeout = \"W\"", "timeout")] {
+            let r = scratch().join(format!("quoted-{key}"));
+            fs::create_dir(&r).unwrap();
+            put(&r, "setup.sh", 0o755, SETUP);
+            put(&r, "recipe.toml", 0o644, &format!("setup = \"setup.sh\"\n{}\n", line.replace('W', word)));
+            let lines = read_from(&r, None).unwrap_err();
+            assert!(lines.iter().any(|l| l.contains(r#"b\x1B\u{5d0}\u{e9}\\x\"y""#) || l.contains(r#"b\x1b\u{5d0}\u{e9}\\x\"y""#)), "{key}: {lines:?}");
+            assert!(lines.iter().all(|l| l.bytes().all(|b| (0x20..0x7f).contains(&b))), "{key}: {lines:?}");
+        }
+    }
+
+    /// A name that is not UTF-8 is said with its bytes, `\xNN` each, not lost to a
+    /// replacement character.
+    #[test]
+    fn a_name_that_is_not_utf8_is_said_with_its_bytes() {
+        let s = source_dir();
+        assert!(git_ok(&s, &["init", "-q"]));
+        let raw = OsStr::from_bytes(b"bad\xff.toml");
+        symlink("Cargo.toml", s.join(raw)).unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&s).arg("add").arg(raw).status().unwrap().success());
+        let lines = read_from(&include_recipe("[\"*.toml\"]"), Some(&s)).unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("bad\\xFF.toml"), "the name is reported with its bytes: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\u{fffd}')), "no replacement character stands in for the bytes: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("\\\\")), "nothing is escaped twice: {lines:?}");
     }
 
     #[test]

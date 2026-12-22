@@ -43,8 +43,9 @@ pub struct Refusal {
     pub word: &'static str,
     pub status: StatusCode,
     /// Plain ASCII, one sentence or two. Built from the gateway's own words, the grant's own
-    /// settings, and at most a capability name the caller asked for when that is a plain name
-    /// (`serve::not_granted`): never from any other byte the caller sent.
+    /// settings, and at most a capability name the caller asked for, or a query key it sent,
+    /// when that is a plain name (`serve::not_granted`, `plan::query_refusal`: one rule,
+    /// `path::plain_name`): never from any other byte the caller sent, and never a value.
     pub message: std::borrow::Cow<'static, str>,
 }
 

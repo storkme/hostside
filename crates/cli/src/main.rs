@@ -1983,8 +1983,13 @@ fn dry_run(name: &str, dir: &std::path::Path, source: Option<&std::path::Path>, 
                 raw(json!({"recipe": digest, "included": packed.included}).to_string().as_bytes());
             } else {
                 out(&format!("{digest}\n"));
-                for f in &packed.included {
-                    out(&format!("{f}\n"));
+                // The files `include` brought, by their own bytes (`included` is JSON's, and has
+                // lost any that are not UTF-8): a recipe with `include` has no `deps` of its own.
+                if !packed.included.is_empty() {
+                    for e in packed.entries.iter().filter(|e| e.kind == b'f' && e.path.starts_with(b"deps/")) {
+                        let path = std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&e.path));
+                        out(&format!("{}\n", hostside_client::display::escaped_path(path)));
+                    }
                 }
             }
             0
@@ -2062,7 +2067,6 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     use hostside_client::recipe;
     // 1. The checkout, and its recipe.
     let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
-    let esc = hostside_client::display::escape_display;
     let top = match recipe::checkout_top(&here) {
         Ok(t) => t,
         Err(why) => {
@@ -2070,7 +2074,8 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
                 Some(head) => format!("{head}is not in a git checkout; hostside up is run inside one"),
                 None => why,
             };
-            eprintln!("hostside: {}", esc(&why));
+            // The checkout's own words in the line are escaped where it was built.
+            eprintln!("hostside: {why}");
             return Ok(2);
         }
     };
@@ -2088,7 +2093,8 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
             return Ok(2);
         }
         Err(recipe::NoRecipe::Line(line)) => {
-            eprintln!("hostside: {}", esc(&line));
+            // The line names the checkout's own paths, escaped where it was built.
+            eprintln!("hostside: {line}");
             return Ok(2);
         }
     };

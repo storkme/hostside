@@ -2491,6 +2491,14 @@ async fn dry_run_resolves_include_and_asks_the_broker_nothing() {
     assert_eq!(json_of(&o), json!({"recipe": digest, "included": ["deps/Cargo.toml"]}), "{o:?}");
     let o = hs(nowhere, &["--json", "environment", "build", "x", path(&recipe(SIMPLE, &[])), "--dry-run"]).await;
     assert_eq!(json_of(&o)["included"], json!([]), "{o:?}");
+    // Names that are not UTF-8 are listed by their bytes, so two of them stay two (HS-196).
+    let odd = recipe(SIMPLE, &[]);
+    for name in [&b"a\xfe.lock"[..], b"a\xff.lock"] {
+        std::fs::write(odd.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name)), "x").unwrap();
+    }
+    let all = recipe(&toml.replace("Cargo.toml", "*.lock"), &[]);
+    let o = hs(nowhere, &["environment", "build", "x", path(&all), "--source", path(&odd), "--dry-run"]).await;
+    assert_eq!(o.stdout.lines().skip(1).collect::<Vec<_>>(), ["deps/a\\xFE.lock", "deps/a\\xFF.lock"], "{o:?}");
     // The refusals of a build, the same, with the same exit.
     let o = hs(nowhere, &["environment", "build", "x", path(&d), "--source", path(&src.join("none")), "--dry-run"]).await;
     assert_eq!(o.code, 2, "{o:?}");

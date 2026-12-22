@@ -70,27 +70,60 @@ pub fn prefix_allows(prefixes: &[String], rest: &str) -> bool {
     })
 }
 
-/// Whether a query string may pass: none always may; any, when the menu
-/// says so; otherwise each `key=value` pair's key must be listed, as its
-/// bytes stand (a key that needs decoding matches nothing).
-pub fn query_allowed(query: Option<&str>, allow_any: bool, keys: &[String]) -> bool {
-    let Some(q) = query.filter(|q| !q.is_empty()) else { return true };
+/// Why a query string may not pass: the first fault [`query_refused`] finds,
+/// for the refusal's message and the log's line beside it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryFault<'a> {
+    /// A raw `;`. Some servers part a query at `;` as at `&` (Rack before
+    /// 3.0, Python's `parse_qs` before 3.10): to those, `state=open;admin=1`
+    /// is two keys, where this read one listed key and its value. A call
+    /// that leaves with a credential is refused it, so that the keys the
+    /// menu lists are the keys its upstream reads; a `;` that belongs to a
+    /// value is written `%3B`.
+    SecondSeparator,
+    /// The key of the first pair the list does not cover, as its bytes
+    /// stand. Never a value.
+    Key(&'a str),
+}
+
+/// The first reason a query string may not pass, and the one judgement of it:
+/// `query_allowed` is this in a plain yes and no, and whoever builds the
+/// refusal's message and the log's line asks here, never over the query again.
+/// The key is the pair's key as its bytes stand, so the caller's message can
+/// name it when it is a plain name ([`plain_name`]), and is never a value.
+pub fn query_refused<'a>(query: Option<&'a str>, allow_any: bool, keys: &[String]) -> Option<QueryFault<'a>> {
+    let q = query.filter(|q| !q.is_empty())?;
     if allow_any {
-        return true;
+        return None;
     }
-    if keys.is_empty() {
-        return false;
+    fn key_of(pair: &str) -> &str {
+        pair.split('=').next().unwrap_or("")
     }
+    // Before the list is looked at: the answer does not tell an empty list from another.
     // Some servers part a query at `;` as at `&`: to those, `a=1;b=2` is two
     // keys where this read one. With a list of keys, the keys listed must be
     // the keys read; a `;` that belongs to a value is written `%3B`.
     if q.contains(';') {
-        return false;
+        return Some(QueryFault::SecondSeparator);
     }
-    q.split('&').all(|pair| {
-        let key = pair.split('=').next().unwrap_or("");
-        keys.iter().any(|k| k == key)
-    })
+    let pair = q.split('&').find(|pair| !keys.iter().any(|k| *k == key_of(pair)))?;
+    Some(QueryFault::Key(key_of(pair)))
+}
+
+/// Whether a query string may pass: none always may; any, when the menu
+/// says so; otherwise each `key=value` pair's key must be listed, as its
+/// bytes stand (a key that needs decoding matches nothing).
+pub fn query_allowed(query: Option<&str>, allow_any: bool, keys: &[String]) -> bool {
+    query_refused(query, allow_any, keys).is_none()
+}
+
+/// Whether a name the caller sent may be said back to the caller: ASCII
+/// letters and digits, `.`, `_` and `-`, and short. The one rule for echoing
+/// a caller's bytes in a refusal's message: a capability name
+/// (`serve::not_granted`) and a query key (`plan::query_refusal`) are named
+/// by it, and nothing else the caller sent ever is.
+pub fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[cfg(test)]
@@ -139,6 +172,40 @@ mod tests {
         assert!(!prefix_allows(&p(&["/a", "/b/c"]), "/b"));
         assert!(prefix_allows(&p(&["/"]), ""));
         assert!(prefix_allows(&p(&["/"]), "/anything/at/all"));
+    }
+
+    #[test]
+    fn a_refused_query_says_its_first_fault_and_never_a_value() {
+        let keys = vec!["q".to_string(), "page".to_string()];
+        assert_eq!(query_refused(None, false, &keys), None);
+        assert_eq!(query_refused(Some(""), false, &keys), None, "an empty query is none");
+        assert_eq!(query_refused(Some("anything=%00;admin"), true, &[]), None, "any query is any query");
+        // With nothing listed, the first key of it is the one not allowed: no key is.
+        assert_eq!(query_refused(Some("beta=1&admin=2"), false, &[]), Some(QueryFault::Key("beta")));
+        // The first pair that is not listed, by its key alone, never a value.
+        assert_eq!(query_refused(Some("q=secret&admin=hush"), false, &keys), Some(QueryFault::Key("admin")));
+        assert_eq!(query_refused(Some("q=1&admin=hush&x=2"), false, &keys), Some(QueryFault::Key("admin")));
+        // As its bytes stand: encoded, odd, empty, and a bare key.
+        assert_eq!(query_refused(Some("q=1&st%61te=open"), false, &keys), Some(QueryFault::Key("st%61te")));
+        assert_eq!(query_refused(Some("q!x=1"), false, &keys), Some(QueryFault::Key("q!x")));
+        assert_eq!(query_refused(Some("q=1&"), false, &keys), Some(QueryFault::Key("")));
+        assert_eq!(query_refused(Some("q"), false, &keys), None);
+        // The separator, whatever the pairs around it say.
+        assert_eq!(query_refused(Some("q=1;admin=1"), false, &keys), Some(QueryFault::SecondSeparator));
+        assert_eq!(query_refused(Some(";"), false, &keys), Some(QueryFault::SecondSeparator));
+        assert_eq!(query_refused(Some("beta=1;x=2"), false, &[]), Some(QueryFault::SecondSeparator), "an empty list answers as any other");
+    }
+
+    #[test]
+    fn a_plain_name_is_short_ascii_letters_and_digits_and_no_more() {
+        for yes in ["web.fetch", "git_push-2", "a", "A.9_"] {
+            assert!(plain_name(yes), "{yes}");
+        }
+        let long = "a".repeat(65);
+        for no in ["", &long, "a b", "a!b", "café", "a\nb", "a;b", "a/b", "%71"] {
+            assert!(!plain_name(no), "{no:?}");
+        }
+        assert!(plain_name(&"a".repeat(64)), "64 is plain");
     }
 
     #[test]

@@ -103,6 +103,45 @@ pub const HOST_CONNS: usize = 256;
 /// row must not be the caller's to fill.
 const AUDIT_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 
+/// A call refused for its query is said in the log at most once every
+/// [`QUERY_LINE_EVERY`], as [`crate::store::Lost`] says what it did not keep:
+/// the first at once, the rest counted, the next line saying how many. A
+/// guest can repeat a refused call at will, so a line for each would be the
+/// guest's to write the log with.
+const QUERY_LINE_EVERY: Duration = Duration::from_secs(10);
+const QUERY_LINE: &str = "a call was refused for a query the capability does not take";
+
+/// That line's counter, one to a gateway.
+#[derive(Default)]
+struct QueryRefusals {
+    total: AtomicU64,
+    /// How many since the last line, and when that line was written.
+    unsaid: Mutex<(u64, Option<Instant>)>,
+}
+
+impl QueryRefusals {
+    /// Whether a line is due is decided under the lock; the line is written
+    /// once the lock is let go, so a log that is slow to take it holds up
+    /// the one call that writes it and no other (`store::Lost::one`).
+    fn one(&self, who: &Who, supplier: Supplier, cap: &str) {
+        let total = self.total.fetch_add(1, Ordering::Relaxed) + 1;
+        let due = {
+            let mut unsaid = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
+            unsaid.0 += 1;
+            if unsaid.1.is_none_or(|at| at.elapsed() >= QUERY_LINE_EVERY) {
+                let refused = unsaid.0;
+                *unsaid = (0, Some(Instant::now()));
+                Some(refused)
+            } else {
+                None
+            }
+        };
+        if let Some(refused) = due {
+            tracing::warn!(client = who.client(), capability = cap, supplier = supplier.word(), setting = "allow_query_keys", refused, total, "{QUERY_LINE}");
+        }
+    }
+}
+
 fn audit_method(method: &Method) -> String {
     let m = method.as_str();
     if AUDIT_METHODS.contains(&m) { m.to_string() } else { "(other)".to_string() }
@@ -176,6 +215,8 @@ pub struct Gateway {
     pub(crate) host_conns: Arc<tokio::sync::Semaphore>,
     /// Ends every connection's task: the gateway's own end (`crate::Running`).
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
+    /// The line for calls refused for their query ([`QueryRefusals`]).
+    query_refusals: QueryRefusals,
 }
 
 impl Gateway {
@@ -208,6 +249,7 @@ impl Gateway {
             front_reserve: Arc::new(tokio::sync::Semaphore::new(FRONT_RESERVE)),
             host_conns: Arc::new(tokio::sync::Semaphore::new(HOST_CONNS)),
             stop: tokio::sync::watch::channel(false).0,
+            query_refusals: QueryRefusals::default(),
         })
     }
 }
@@ -278,12 +320,12 @@ fn refusal(word: &'static str, status: StatusCode, message: &'static str) -> Ref
 }
 
 /// `not_granted`, naming the capability the caller asked for. `cap` is a name
-/// the caller sent, so it is echoed only when it is a plain capability name; the
+/// the caller sent, so it is echoed only when it is a plain name
+/// (`path::plain_name`, the rule a query key is named by too); the
 /// gateway does not know what the sandbox's creator intends, so it offers no
 /// alternative.
 fn not_granted(cap: &str, host_caller: bool) -> Refusal {
-    let plain = !cap.is_empty() && cap.len() <= 64 && cap.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    let which = if plain { format!("the capability {cap}") } else { "that capability".to_string() };
+    let which = if path::plain_name(cap) { format!("the capability {cap}") } else { "that capability".to_string() };
     let mut r = refusal("not_granted", StatusCode::FORBIDDEN, "");
     // A host client is not a sandbox, and its grants are not a sandbox creator's.
     r.message = if host_caller {
@@ -600,7 +642,20 @@ pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, ki
     let asked = Asked { method: &method, rest: call.rest, query: uri.query(), headers: req.headers() };
     let mut planned = match plan::plan(net, upstreams, entry, &held.grant, &asked, &stamps) {
         Ok(p) => p,
-        Err(r) => return gw.refused(&who, cap, Some(supplier), &method, call.rest, r, started, 0, false),
+        Err(r) => {
+            // A query the capability does not take: one line for the operator's
+            // log, naming the client, the capability and the setting, and never
+            // the key — the guest chose the key, so it is the caller's to know.
+            // Only a kind that has the setting (a git capability's query has
+            // none to mend); a client's capability has its definition from the
+            // client, and the line says so.
+            if plan::is_query_refusal(&r)
+                && matches!(entry, Capability::Backend { .. } | Capability::HttpApi { .. } | Capability::HttpRoute { .. })
+            {
+                gw.query_refusals.one(&who, supplier, cap);
+            }
+            return gw.refused(&who, cap, Some(supplier), &method, call.rest, r, started, 0, false);
+        }
     };
     if is_own {
         if let plan::Dest::Unix { socket, timeout } = &planned.dest {
@@ -1336,6 +1391,56 @@ mod tests {
             let r = not_granted(odd, false);
             assert!(r.message.contains("that capability") && r.message.is_ascii() && r.message.len() < 300, "{odd:?}: {}", r.message);
             assert!(odd.is_empty() || !r.message.contains(odd), "{odd:?}");
+        }
+    }
+
+    /// A writer for the log that keeps what is written to it, as `store`'s tests read a line by.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_line_for_a_refused_query_is_the_first_at_once_then_counted() {
+        let q = QueryRefusals::default();
+        let who = Who::Host(Arc::new(HostCaller { name: "agent-a".to_string(), grants: BTreeMap::new() }));
+        let text = |lines: &Lines| String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        // The first is a line; the next, within the window, is counted only.
+        let first = Lines::default();
+        let sink = first.clone();
+        let log = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
+        tracing::subscriber::with_default(log, || {
+            q.one(&who, Supplier::Host, "web.fetch");
+            q.one(&who, Supplier::Host, "web.fetch");
+        });
+        let full = text(&first);
+        let said: Vec<&str> = full.lines().collect();
+        assert_eq!(said.len(), 1, "one line for two refusals within the window: {}", text(&first));
+        for want in ["WARN", QUERY_LINE, "client=\"agent-a\"", "capability=\"web.fetch\"", "supplier=\"host\"", "setting=\"allow_query_keys\"", "refused=1", "total=1"] {
+            assert!(said[0].contains(want), "{want}: {}", said[0]);
+        }
+        assert!(!said[0].contains("beta"), "the key is the caller's to know: {}", said[0]);
+        // The window over, the next refusal is a line again, and says how many were unsaid:
+        // the second one was counted since the first line, this one makes two.
+        q.unsaid.lock().unwrap().1 = Some(Instant::now() - QUERY_LINE_EVERY - Duration::from_millis(1));
+        let second = Lines::default();
+        let sink = second.clone();
+        let log = tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish();
+        tracing::subscriber::with_default(log, || q.one(&who, Supplier::Client, "web.fetch"));
+        let full = text(&second);
+        let said: Vec<&str> = full.lines().collect();
+        assert_eq!(said.len(), 1, "{}", text(&second));
+        for want in ["supplier=\"client\"", "refused=2", "total=3"] {
+            assert!(said[0].contains(want), "{want}: {}", said[0]);
         }
     }
 }

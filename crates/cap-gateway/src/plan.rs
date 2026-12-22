@@ -58,6 +58,36 @@ const fn refusal(word: &'static str, status: StatusCode, message: &'static str) 
 const METHOD: Refusal = refusal("bad_request", StatusCode::METHOD_NOT_ALLOWED, "this capability does not take that method");
 const OUTSIDE: Refusal = refusal("scope", StatusCode::FORBIDDEN, "that path is outside this capability; use a path it covers (see GET /_grants), no other path will work");
 const QUERY: Refusal = refusal("bad_request", StatusCode::BAD_REQUEST, "this capability does not take that query");
+/// How the message for a query the capability does not take begins when it
+/// names the key ([`query_refusal`]): how [`is_query_refusal`] knows one,
+/// so the wording of the one cannot drift from the other.
+const QUERY_KEY_MESSAGE: &str = "this capability does not take the query key";
+
+/// The refusal for the fault [`path::query_refused`] found: the key named
+/// when it is a plain name ([`path::plain_name`], the rule
+/// `serve::not_granted` names a capability by), today's sentence for
+/// anything else — a raw `;`, a key that is odd, encoded, empty or long, a
+/// query no key of which is listed. Never a value, and nothing of the
+/// operator's menu: the caller sees the one key it used, and no other word
+/// of what the capability takes.
+fn query_refusal(fault: path::QueryFault<'_>) -> Refusal {
+    let path::QueryFault::Key(key) = fault else { return QUERY };
+    if !path::plain_name(key) {
+        return QUERY;
+    }
+    let mut r = QUERY;
+    r.message = format!("{QUERY_KEY_MESSAGE} \"{key}\"").into();
+    r
+}
+
+/// Whether a refusal is the one a call gets for its query, however
+/// [`query_refusal`] built its message: the constant sentence, or a key
+/// named by the rule. A git capability's query is refused with the same
+/// constant and has no such setting; whoever asks judges the kind beside
+/// this.
+pub fn is_query_refusal(r: &Refusal) -> bool {
+    *r == QUERY || (r.word == QUERY.word && r.status == QUERY.status && r.message.starts_with(QUERY_KEY_MESSAGE))
+}
 const NOT_YOURS: Refusal = refusal("scope", StatusCode::FORBIDDEN, "that is outside what this grant reaches; ask for what the grant lists at GET /_grants, nothing else will work");
 /// One message for every way a pull request is not the caller's: a number
 /// that is not a number, one that names nothing, another branch's, another
@@ -140,16 +170,6 @@ fn with_query(mut path: String, query: Option<&str>) -> String {
     path
 }
 
-/// Whether a query holds a raw `;`. Some servers part a query at `;` as at
-/// `&` (Rack before 3.0, Python's `parse_qs` before 3.10): to those,
-/// `state=open;admin=1` is two keys, where `path::query_allowed` read one
-/// listed key and its value. A call that leaves with a credential is
-/// refused it, so that the keys the menu lists are the keys its upstream
-/// reads; a `;` that belongs to a value is written `%3B`.
-fn second_separator(query: Option<&str>) -> bool {
-    query.is_some_and(|q| q.contains(';'))
-}
-
 /// Whether a request's own framing says a body follows its head.
 fn framed_body(headers: &HeaderMap) -> bool {
     headers.contains_key(TRANSFER_ENCODING) || headers.get_all(CONTENT_LENGTH).iter().any(|v| v.as_bytes() != b"0")
@@ -166,8 +186,8 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
             if !path::prefix_allows(allow_prefixes, asked.rest) {
                 return Err(OUTSIDE);
             }
-            if !path::query_allowed(asked.query, *allow_query, allow_query_keys) {
-                return Err(QUERY);
+            if let Some(fault) = path::query_refused(asked.query, *allow_query, allow_query_keys) {
+                return Err(query_refusal(fault));
             }
             let Some(Upstream::Unix { socket, timeout_secs }) = upstreams.get(upstream) else {
                 return Err(backend::UPSTREAM_ERROR);
@@ -194,8 +214,8 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
             if !path::prefix_allows(allow_prefixes, asked.rest) {
                 return Err(OUTSIDE);
             }
-            if !path::query_allowed(asked.query, *allow_query, allow_query_keys) {
-                return Err(QUERY);
+            if let Some(fault) = path::query_refused(asked.query, *allow_query, allow_query_keys) {
+                return Err(query_refusal(fault));
             }
             // No placeholder, repository or head prefix is ever held: a grant that has
             // any is not obeyed in part (it is refused when it is registered).
@@ -229,8 +249,8 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
             }
             let template = Template::parse(path_template).map_err(|_| backend::UPSTREAM_ERROR)?;
             let bound = template.matches(asked.rest).ok_or(OUTSIDE)?;
-            if !path::query_allowed(asked.query, false, allow_query_keys) || second_separator(asked.query) {
-                return Err(QUERY);
+            if let Some(fault) = path::query_refused(asked.query, false, allow_query_keys) {
+                return Err(query_refusal(fault));
             }
             let value = |name: &Option<String>| name.as_ref().and_then(|n| bound.iter().find(|(k, _)| k == n)).map(|(_, v)| *v);
             let Rules::Route { repos, placeholders, head_prefix } = &grant.rules else {
@@ -732,6 +752,9 @@ db_path = "/var/lib/hostside-gateway/audit.db"
 [listen]
 front_sock = "/run/hostside-gateway/front.sock"
 register_sock = "/run/hostside-gateway/register.sock"
+[upstreams.tool]
+kind = "unix"
+socket = "/var/run/hostside-gateway/tool.sock"
 [upstreams.api]
 kind = "http"
 base = "http://127.0.0.1:9"
@@ -741,6 +764,13 @@ kind = "github_app"
 app_id = 1
 installations = { "example-org" = 7 }
 private_key_file = "/etc/hostside-gateway/keys/app.pem"
+[capabilities."tool.echo"]
+kind = "backend"
+upstream = "tool"
+methods = ["GET"]
+allow_prefixes = ["/echo"]
+allow_query_keys = ["q"]
+ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }
 [capabilities."api.items"]
 kind = "http_route"
 upstream = "api"
@@ -793,6 +823,64 @@ ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes 
 
     fn word(r: Result<Plan, Refusal>) -> Option<Refusal> {
         r.err()
+    }
+
+    /// The key a query refusal names, when its message names one at all.
+    fn named_key(r: Option<Refusal>) -> Option<String> {
+        r.expect("refused")
+            .message
+            .strip_prefix("this capability does not take the query key \"")
+            .map(|rest| rest.trim_end_matches('"').to_string())
+    }
+
+    /// A query the capability does not take: `word` and status are what they were,
+    /// the key is named when it is a plain name, and the sentence is today's for
+    /// anything else. One kind each: `backend`, `http_api`, `http_route`.
+    #[test]
+    fn a_refused_query_names_a_plain_key_and_never_a_value_or_an_odd_one() {
+        let (cfg, net) = rig();
+        let none = HeaderMap::new();
+        let get = |entry: &Capability, grant: &Grant, rest: &str, q: Option<&str>| {
+            word(plan(&net, &cfg.upstreams, entry, grant, &Asked { method: &Method::GET, rest, query: q, headers: &none }, &[]))
+        };
+        for (name, rest) in [("tool.echo", "/echo"), ("api.all", "/v1/a"), ("api.items", "/items/7")] {
+            let entry = &cfg.capabilities[name];
+            let grant = entry.judge(&json!({})).unwrap();
+            // A plain key is named: word and status stay as they were.
+            let r = get(entry, &grant, rest, Some("admin=1")).unwrap();
+            assert_eq!((r.word, r.status.as_u16()), (QUERY.word, QUERY.status.as_u16()), "{name}");
+            assert_eq!(r.message, "this capability does not take the query key \"admin\"", "{name}");
+            // The value is never in the message: the key alone.
+            let r = get(entry, &grant, rest, Some("admin=top-secret&x=1")).unwrap();
+            assert_eq!(named_key(Some(r.clone())), Some("admin".to_string()), "{name}");
+            assert!(!r.message.contains("top-secret"), "{name}: {}", r.message);
+            // An odd key, a long one, one with a control byte or a non-ASCII one, an
+            // encoded one, an empty one, and a raw `;`: the sentence is today's, and
+            // nothing of the caller's is named.
+            let long = "a".repeat(65);
+            for odd in ["q!x=1", long.as_str(), "q\u{7f}=1", "café=1", "st%61te=1", "=1", "q=1;admin=1"] {
+                let r = get(entry, &grant, rest, Some(odd)).unwrap();
+                assert_eq!(r.message, QUERY.message, "{name}: {odd:?}");
+                assert!(r.message.is_ascii(), "{name}: {odd:?}");
+            }
+            // An empty query is no query at all: it is never refused.
+            assert_eq!(get(entry, &grant, rest, Some("")), None, "{name}");
+        }
+        // Any query when the menu says so, still: none of this refuses one.
+        let entry = &cfg.capabilities["api.any"];
+        let grant = entry.judge(&json!({})).unwrap();
+        assert_eq!(get(entry, &grant, "/", Some("anything=!;x=%00")), None);
+    }
+
+    #[test]
+    fn is_query_refusal_knows_its_own_by_either_message() {
+        assert!(is_query_refusal(&QUERY));
+        let mut r = QUERY.clone();
+        r.message = "this capability does not take the query key \"beta\"".into();
+        assert!(is_query_refusal(&r));
+        for other in [METHOD, OUTSIDE, GIT_HEADER, NO_BODY] {
+            assert!(!is_query_refusal(&other));
+        }
     }
 
     #[test]
@@ -868,8 +956,8 @@ ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes 
             assert_eq!(word(ask(&Method::GET, outside, None, &guest)), Some(OUTSIDE), "{outside}");
         }
         assert_eq!(word(ask(&Method::DELETE, "/v1/a", None, &guest)), Some(METHOD));
-        assert_eq!(word(ask(&Method::GET, "/v1/a", Some("admin=1"), &guest)), Some(QUERY));
-        assert_eq!(word(ask(&Method::GET, "/v1/a", Some("q=1;q=2"), &guest)), Some(QUERY));
+        assert_eq!(named_key(ask(&Method::GET, "/v1/a", Some("admin=1"), &guest).err()), Some("admin".to_string()), "the key is named where it is a plain name");
+        assert_eq!(word(ask(&Method::GET, "/v1/a", Some("q=1;q=2"), &guest)), Some(QUERY), "a raw ; is not named");
         assert_eq!(word(ask(&Method::GET, "/v1/a", None, &headers(&[("content-length", "3")]))), Some(NO_BODY));
         assert_eq!(word(ask(&Method::GET, "/v1/a", None, &headers(&[("transfer-encoding", "chunked")]))), Some(NO_BODY));
         // A body on another method goes on unjudged.
@@ -909,9 +997,10 @@ ceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes 
         for ok in ["q=1", "q=1&q=2", "q=a%3Bb", "q"] {
             assert_eq!(ask(ok), None, "{ok}");
         }
-        for bad in ["q=1;admin=1", "q=1;q=2", "q=1;", ";q=1", "q=1&x=2", "q;admin"] {
-            assert_eq!(ask(bad), Some(QUERY), "{bad}");
+        for bad in ["q=1;admin=1", "q=1;q=2", "q=1;", ";q=1", "q;admin"] {
+            assert_eq!(ask(bad), Some(QUERY), "{bad}: a raw ; is not named");
         }
+        assert_eq!(named_key(ask("q=1&x=2")), Some("x".to_string()), "the key of the pair that is not listed");
     }
 
     // ------------------------------------------------------------------ a token the code host does not know yet

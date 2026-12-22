@@ -23,6 +23,13 @@ pub fn escape_display(value: &str) -> String {
     }
     out
 }
+/// A word as someone wrote it, in double quotes, for a line a person reads: escaped as
+/// [`escape_display`] does, and a double quote in it as `\"`. Not `{:?}`, which leaves the letters
+/// of other scripts as they are, right-to-left ones too.
+pub fn quoted(value: &str) -> String {
+    format!("\"{}\"", escape_display(value).replace('"', "\\\""))
+}
+
 pub fn escaped_path(path: &Path) -> String {
     let mut bytes = path.as_os_str().as_bytes();
     let mut out = String::new();

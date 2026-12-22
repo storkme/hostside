@@ -8,7 +8,7 @@ pub const MIB: u64 = 1024 * 1024;
 /// `2d`, `1.5h`. Units are ms, s, m, h, d; a bare number is seconds. Zero is
 /// refused: every duration the API takes is positive.
 pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
-    let bad = || format!("{s:?} is not a duration (examples: 90, 30s, 5m, 1h30m, 500ms)");
+    let bad = || format!("{} is not a duration (examples: 90, 30s, 5m, 1h30m, 500ms)", crate::display::quoted(s));
     let t = s.trim();
     if t.is_empty() {
         return Err(bad());
@@ -38,7 +38,7 @@ pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
     }
     let ms = total.round();
     if !(1.0..1e15).contains(&ms) {
-        return Err(format!("{s:?}: a duration must be more than zero"));
+        return Err(format!("{}: a duration must be more than zero", crate::display::quoted(s)));
     }
     Ok(ms as u64)
 }
@@ -47,7 +47,7 @@ pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
 /// also as KB/KiB and the like, any case; all of them 1024-based). A bare
 /// number is in `bare_unit` bytes.
 pub fn parse_size(s: &str, bare_unit: u64) -> Result<u64, String> {
-    let bad = || format!("{s:?} is not a size (examples: 512M, 2G, 1.5GiB, 4096)");
+    let bad = || format!("{} is not a size (examples: 512M, 2G, 1.5GiB, 4096)", crate::display::quoted(s));
     let t = s.trim();
     let num_len = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
     if num_len == 0 {
@@ -75,7 +75,7 @@ pub fn parse_size(s: &str, bare_unit: u64) -> Result<u64, String> {
 pub fn parse_mib(s: &str) -> Result<u64, String> {
     let b = parse_size(s, MIB)?;
     if b == 0 || b % MIB != 0 {
-        return Err(format!("{s:?}: a whole number of MiB, more than zero (examples: 512, 512M, 2G)"));
+        return Err(format!("{}: a whole number of MiB, more than zero (examples: 512, 512M, 2G)", crate::display::quoted(s)));
     }
     Ok(b / MIB)
 }

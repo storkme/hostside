@@ -40,9 +40,9 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -207,10 +207,29 @@ struct Inner {
     finished: Option<Exit>,
     /// The host signalled before the pid was known: the parent signals.
     signal_pending: Option<i32>,
+    /// A SIGKILL has been sent to the command's process group.
+    killed: bool,
+    /// Wakes the writer when SIGKILL is sent so it can start the grace once reaped.
+    kill_wake: Option<SyncSender<Chunk>>,
     /// The start was undone before anything ran: the writer ends without an exit file.
     aborted: bool,
     /// The guest's `oom_kill` count when the command started, if it could be read.
     oom_kills_at_start: Option<u64>,
+}
+
+impl Inner {
+    /// Notes that `sig` was just sent to the command's process group. On the
+    /// first `SIGKILL`, returns the writer's wake channel if one is registered.
+    fn mark_killed(&mut self, sig: i32) -> Option<SyncSender<Chunk>> {
+        if sig == libc::SIGKILL {
+            let first = !self.killed;
+            self.killed = true;
+            if first {
+                return self.kill_wake.clone();
+            }
+        }
+        None
+    }
 }
 
 /// One detached command, as the agent holds it: running or finished, of
@@ -246,6 +265,8 @@ impl Cmd {
                 pid: None,
                 finished: None,
                 signal_pending: None,
+                killed: false,
+                kill_wake: None,
                 aborted: false,
                 oom_kills_at_start: None,
             }),
@@ -301,21 +322,57 @@ impl Cmd {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).aborted
     }
 
+    fn is_killed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).killed
+    }
+
+    /// Creates the bounded chunk channel between this command's pipe readers
+    /// and its writer, and keeps a wake handle so `SIGKILL` wakes the writer
+    /// even while every pipe is silent.
+    fn channel(&self) -> (SyncSender<Chunk>, Receiver<Chunk>) {
+        let (tx, rx) = sync_channel::<Chunk>(8);
+        let already_killed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.aborted && inner.finished.is_none() {
+                inner.kill_wake = Some(tx.clone());
+            }
+            inner.killed
+        };
+        if already_killed {
+            let _ = tx.try_send(Chunk::Wake);
+        }
+        (tx, rx)
+    }
+
+    fn clear_kill_wake(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).kill_wake = None;
+    }
+
     fn abort(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).aborted = true;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.aborted = true;
+        inner.kill_wake = None;
     }
 
     /// The command runs: what was asked of it before the pid was known
     /// (a signal of the host's) is done now.
     fn set_pid(&self, pid: libc::pid_t) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pid = Some(pid);
-        let sig = inner.signal_pending;
-        inner.signal_pending = None;
-        if let Some(sig) = sig {
-            unsafe {
-                libc::kill(-pid, sig);
+        let wake = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pid = Some(pid);
+            let sig = inner.signal_pending;
+            inner.signal_pending = None;
+            if let Some(sig) = sig {
+                unsafe {
+                    libc::kill(-pid, sig);
+                }
+                inner.mark_killed(sig)
+            } else {
+                None
             }
+        };
+        if let Some(tx) = wake {
+            let _ = tx.try_send(Chunk::Wake);
         }
     }
 
@@ -323,15 +380,26 @@ impl Cmd {
     /// signal is kept for it. `false` when nothing runs here for it:
     /// finished, or of an earlier boot.
     pub fn signal(&self, sig: i32) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.finished.is_some() || !self.live {
-            return false;
-        }
-        match inner.pid {
-            Some(pid) => unsafe {
-                libc::kill(-pid, sig);
-            },
-            None => inner.signal_pending = Some(sig),
+        let wake = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.finished.is_some() || !self.live {
+                return false;
+            }
+            match inner.pid {
+                Some(pid) => {
+                    unsafe {
+                        libc::kill(-pid, sig);
+                    }
+                    inner.mark_killed(sig)
+                }
+                None => {
+                    inner.signal_pending = Some(sig);
+                    None
+                }
+            }
+        };
+        if let Some(tx) = wake {
+            let _ = tx.try_send(Chunk::Wake);
         }
         true
     }
@@ -1058,6 +1126,8 @@ fn wait_loop(conn: &Arc<Conn>, reader: &mut Stream, cmd: &Arc<Cmd>, wake: RawFd)
 enum Chunk {
     Bytes(u8, Vec<u8>),
     End(u8),
+    /// Sent by `Cmd::signal`/`Cmd::set_pid` on `SIGKILL` to wake a quiet writer.
+    Wake,
 }
 
 /// `exec {id, detach: true}`: the command is started under its id and kept
@@ -1125,7 +1195,7 @@ fn start(conn: &Arc<Conn>, reader: &mut Stream, req: &Checked, state: &Arc<State
             return undo((code::SPAWN, format!("stderr pipe: {e}")));
         }
     };
-    let (tx, rx) = sync_channel::<Chunk>(8);
+    let (tx, rx) = cmd.channel();
     let (status_tx, status_rx) = sync_channel::<i32>(1);
     // Every thread of the command is there before anything runs: after the
     // fork nothing can fail. A thread that could not start takes its pipe with it.
@@ -1217,14 +1287,14 @@ fn reader_thread(pipe: RawFd, stream: u8, tx: SyncSender<Chunk>) -> io::Result<s
 }
 
 /// What the one writer does with what the pipes' readers send, until both
-/// streams have ended: the records in order; at the cap `on_cap` is called; a disk without room or a failed write ends the
+/// streams have ended (or `next` stops): the records in order; at the cap `on_cap` is called; a disk without room or a failed write ends the
 /// *logging*, and the chunks go on being taken, so a pipe is never left full
 /// under the process that fills it. `write` puts a chunk in the log and gives
 /// its outcome with the log's counts, or `None` when the log takes no more. `what` names the
 /// log's owner for the console ("the daemon's"), `who` the process that goes on ("the daemon").
 fn pump(
     cmd: &Cmd,
-    rx: &Receiver<Chunk>,
+    mut next: impl FnMut() -> Option<Chunk>,
     what: &str,
     who: &str,
     on_cap: impl Fn(),
@@ -1232,8 +1302,9 @@ fn pump(
 ) {
     let mut ended = [false; 2];
     while !(ended[0] && ended[1]) {
-        let Ok(chunk) = rx.recv() else { break };
+        let Some(chunk) = next() else { break };
         match chunk {
+            Chunk::Wake => {}
             Chunk::End(s) => ended[usize::from(s == STDERR)] = true,
             Chunk::Bytes(s, bytes) => {
                 let Some((outcome, out_bytes, file_len)) = write(s, &bytes) else { continue };
@@ -1260,14 +1331,79 @@ fn pump(
     }
 }
 
+/// How long after a `SIGKILL`ed detached command is reaped its output pipes
+/// are still read before the command ends anyway (a process that left its
+/// group may hold them open). Must stay well under the broker's `KILL_END_WAIT` (10 s).
+const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// How often a `SIGKILL`ed command whose main process is not yet reaped checks
+/// the reaper's channel while its pipes stay quiet.
+const REAP_POLL: Duration = Duration::from_millis(20);
+
+/// Clears [`Cmd`]'s wake sender when [`writer_thread`] stops taking chunks.
+struct ClearKillWake<'a>(&'a Cmd);
+
+impl Drop for ClearKillWake<'_> {
+    fn drop(&mut self) {
+        self.0.clear_kill_wake();
+    }
+}
+
 /// The one writer of a command's log: the records in order, the cap, a disk
-/// without room. When both streams have ended and the reaper has spoken,
-/// the log is put on the disk and the exit file written over it; then every
-/// follower is woken and told.
+/// without room. When both streams have ended and the reaper has spoken — or
+/// after [`KILL_GRACE`] once a `SIGKILL` has been sent to the command's group
+/// and the reaper has given the main process's status — the log is put on the
+/// disk and the exit file written over it; then every follower is woken and
+/// told.
 fn writer_thread(cmd: Arc<Cmd>, mut log: Writer, dir: OwnedFd, rx: Receiver<Chunk>, status: Receiver<i32>) {
+    let clear_wake = ClearKillWake(&cmd);
+    let mut reaped: Option<i32> = None;
+    let mut deadline: Option<Instant> = None;
     pump(
         &cmd,
-        &rx,
+        || loop {
+            if let Some(end) = deadline {
+                let left = end.checked_duration_since(Instant::now())?;
+                if left.is_zero() {
+                    return None;
+                }
+                return match rx.recv_timeout(left) {
+                    Ok(Chunk::Wake) => continue,
+                    Ok(chunk) => Some(chunk),
+                    Err(_) => None,
+                };
+            }
+            if cmd.is_killed() {
+                if reaped.is_none() {
+                    match status.try_recv() {
+                        Ok(st) => reaped = Some(st),
+                        Err(TryRecvError::Disconnected) => {
+                            return match rx.recv() {
+                                Ok(Chunk::Wake) => continue,
+                                Ok(chunk) => Some(chunk),
+                                Err(_) => None,
+                            };
+                        }
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+                if reaped.is_some() {
+                    deadline = Some(Instant::now() + KILL_GRACE);
+                    continue;
+                }
+                match rx.recv_timeout(REAP_POLL) {
+                    Ok(Chunk::Wake) => continue,
+                    Ok(chunk) => return Some(chunk),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            match rx.recv() {
+                Ok(Chunk::Wake) => continue,
+                Ok(chunk) => return Some(chunk),
+                Err(_) => return None,
+            }
+        },
         "a detached command's",
         "the command",
         || crate::log!("a detached command's log reached its cap of {LOG_MAX} bytes; logging stopped, the command goes on"),
@@ -1276,7 +1412,9 @@ fn writer_thread(cmd: Arc<Cmd>, mut log: Writer, dir: OwnedFd, rx: Receiver<Chun
             Some((r, log.out_bytes(), log.file_len()))
         },
     );
-    let status = status.recv().unwrap_or(0);
+    drop(clear_wake);
+    drop(rx);
+    let status = reaped.unwrap_or_else(|| status.recv().unwrap_or(0));
     // The command's end: whether the guest's OOM killer killed while it ran is read now.
     let oom = cmd.oom_while_it_ran();
     // Under one lock with the halt, from the look at its flag to the rename:
@@ -1422,7 +1560,7 @@ type DaemonWriter = Mutex<(Writer, bool)>;
 fn daemon_writer(cmd: Arc<Cmd>, log: Arc<DaemonWriter>, rx: Receiver<Chunk>, drained: SyncSender<()>) {
     pump(
         &cmd,
-        &rx,
+        || rx.recv().ok(),
         "the daemon's",
         "the daemon",
         || crate::log!("the daemon's log reached its cap of {LOG_MAX} bytes; logging stopped, the daemon goes on"),
@@ -2336,7 +2474,7 @@ mod tests {
             .unwrap();
         let out_r = child.stdout.take().unwrap().into_raw_fd();
         let err_r = child.stderr.take().unwrap().into_raw_fd();
-        let (tx, rx) = sync_channel::<Chunk>(8);
+        let (tx, rx) = cmd.channel();
         let (status_tx, status_rx) = sync_channel::<i32>(1);
         let kept = Arc::clone(&cmd);
         let writer = std::thread::Builder::new()
@@ -2413,6 +2551,364 @@ mod tests {
         assert_eq!(cmd.bytes().unwrap(), 128);
         let disk: Exit = serde_json::from_slice(&std::fs::read(path.join("exit")).unwrap()).unwrap();
         assert_eq!(disk, exit);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Kills a test's escaped holder process on drop so a panic never leaks one.
+    struct KillHolder(Option<i32>);
+
+    impl KillHolder {
+        fn arm(&mut self, pid: i32) {
+            self.0 = Some(pid);
+        }
+
+        fn kill_now(&mut self) {
+            if let Some(raw) = self.0.take() {
+                if let Some(pid) = rustix::process::Pid::from_raw(raw) {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+            }
+        }
+    }
+
+    impl Drop for KillHolder {
+        fn drop(&mut self) {
+            self.kill_now();
+        }
+    }
+
+    fn holder_alive(raw: i32) -> bool {
+        rustix::process::Pid::from_raw(raw)
+            .map(|pid| rustix::process::test_kill_process(pid).is_ok())
+            .unwrap_or(false)
+    }
+
+    fn wait_pid_file(path: &std::path::Path) -> i32 {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < limit {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("holder pid file did not appear at {}", path.display());
+    }
+
+    #[test]
+    fn killed_command_with_setsid_holder_ends_with_its_own_exit_code() {
+        let _not_halting = HALT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        let (path, dir) = scratch();
+        let mut holder = KillHolder(None);
+        let cmd = Registry::new().reserve("setsid-exited", 1).unwrap();
+        cmd.set_dir(dir.try_clone().unwrap());
+        create_in(dir.as_raw_fd(), START, &serde_json::to_vec(&Start { started_ms: 1, seq: cmd.seq() }).unwrap(), 0o600).unwrap();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "setsid sh -c 'echo $$ > holder.tmp && mv holder.tmp holder.pid; exec sleep 60' </dev/null 2>/dev/null & \
+                 while [ ! -f holder.pid ]; do sleep 0.01; done; echo before; exit 0",
+            ])
+            .current_dir(&path)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.set_pid(child.id().try_into().unwrap());
+        let out_r = child.stdout.take().unwrap().into_raw_fd();
+        let err_r = child.stderr.take().unwrap().into_raw_fd();
+        let (tx, rx) = cmd.channel();
+        let (status_tx, status_rx) = sync_channel::<i32>(1);
+        let kept = Arc::clone(&cmd);
+        let writer = std::thread::spawn(move || writer_thread(kept, Writer::new(log), dir, rx, status_rx));
+        reader_thread(out_r, STDOUT, tx.clone()).unwrap();
+        reader_thread(err_r, STDERR, tx).unwrap();
+        let status = child.wait().unwrap();
+        status_tx.send(status.into_raw()).unwrap();
+        let holder_pid = wait_pid_file(&path.join("holder.pid"));
+        holder.arm(holder_pid);
+        assert!(holder_alive(holder_pid), "holder must be alive before kill");
+        assert!(!cmd.is_finished(), "not killed yet: command stays running while stdout is held");
+
+        let (conn, mut reader, host) = pair();
+        let host_rx = reading(host);
+        let mut rd = LogReader::new(cmd.open_log().unwrap());
+        let conn2 = Arc::clone(&conn);
+        let followed = Arc::clone(&cmd);
+        let follower = std::thread::spawn(move || follow(&conn2, &mut reader, &followed, &mut rd));
+
+        let killed_at = std::time::Instant::now();
+        assert!(cmd.signal(libc::SIGKILL));
+        within(4, move || follower.join().expect("follower panicked")).unwrap();
+        conn.close();
+        within(4, move || writer.join().expect("writer panicked"));
+        assert!(killed_at.elapsed() < std::time::Duration::from_secs(4), "took too long: {:?}", killed_at.elapsed());
+
+        // The holder was not in the command's process group and must live on.
+        assert!(holder_alive(holder_pid), "setsid holder must still be alive");
+        let got = joined(host_rx);
+        let out: Vec<u8> = got[..got.len() - 1]
+            .iter()
+            .filter(|(t, _)| *t == ty::STDOUT)
+            .flat_map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(out, b"before\n");
+        let exit: Exit = serde_json::from_slice(&got.last().unwrap().1).unwrap();
+        assert_eq!((exit.exit_code, exit.code, exit.signal.as_deref()), (Some(0), Some(0), None));
+        assert_eq!(cmd.exit().as_ref(), Some(&exit));
+        let on_disk: Exit = serde_json::from_slice(&std::fs::read(path.join("exit")).unwrap()).unwrap();
+        assert_eq!(on_disk, exit);
+
+        holder.kill_now();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn killed_running_command_with_setsid_holder_ends_with_sigkill() {
+        let _not_halting = HALT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        let (path, dir) = scratch();
+        let mut holder = KillHolder(None);
+        let cmd = Registry::new().reserve("setsid-running", 1).unwrap();
+        cmd.set_dir(dir.try_clone().unwrap());
+        create_in(dir.as_raw_fd(), START, &serde_json::to_vec(&Start { started_ms: 1, seq: cmd.seq() }).unwrap(), 0o600).unwrap();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "setsid sh -c 'echo $$ > holder.tmp && mv holder.tmp holder.pid; exec sleep 60' </dev/null 2>/dev/null & \
+                 while [ ! -f holder.pid ]; do sleep 0.01; done; echo before; exec sleep 60",
+            ])
+            .current_dir(&path)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.set_pid(child.id().try_into().unwrap());
+        let out_r = child.stdout.take().unwrap().into_raw_fd();
+        let err_r = child.stderr.take().unwrap().into_raw_fd();
+        let (tx, rx) = cmd.channel();
+        let (status_tx, status_rx) = sync_channel::<i32>(1);
+        let kept = Arc::clone(&cmd);
+        let writer = std::thread::spawn(move || writer_thread(kept, Writer::new(log), dir, rx, status_rx));
+        reader_thread(out_r, STDOUT, tx.clone()).unwrap();
+        reader_thread(err_r, STDERR, tx).unwrap();
+        let reaper = std::thread::spawn(move || {
+            let status = child.wait().unwrap();
+            let _ = status_tx.send(status.into_raw());
+        });
+
+        let holder_pid = wait_pid_file(&path.join("holder.pid"));
+        holder.arm(holder_pid);
+        let wait_out = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cmd.bytes().unwrap() < 7 && std::time::Instant::now() < wait_out {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(cmd.bytes().unwrap(), 7, "output before kill was logged");
+        assert!(!cmd.is_finished(), "main process still runs");
+
+        let (conn, mut reader, host) = pair();
+        let host_rx = reading(host);
+        let mut rd = LogReader::new(cmd.open_log().unwrap());
+        let conn2 = Arc::clone(&conn);
+        let followed = Arc::clone(&cmd);
+        let follower = std::thread::spawn(move || follow(&conn2, &mut reader, &followed, &mut rd));
+
+        let killed_at = std::time::Instant::now();
+        assert!(cmd.signal(libc::SIGKILL));
+        within(4, move || reaper.join().expect("reaper panicked"));
+        within(4, move || follower.join().expect("follower panicked")).unwrap();
+        conn.close();
+        within(4, move || writer.join().expect("writer panicked"));
+        assert!(killed_at.elapsed() < std::time::Duration::from_secs(4), "took too long: {:?}", killed_at.elapsed());
+
+        assert!(holder_alive(holder_pid), "setsid holder must still be alive");
+        let got = joined(host_rx);
+        let out: Vec<u8> = got[..got.len() - 1]
+            .iter()
+            .filter(|(t, _)| *t == ty::STDOUT)
+            .flat_map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(out, b"before\n");
+        let exit: Exit = serde_json::from_slice(&got.last().unwrap().1).unwrap();
+        assert_eq!((exit.exit_code, exit.code, exit.signal.as_deref()), (Some(137), None, Some("SIGKILL")));
+        assert_eq!(cmd.exit().as_ref(), Some(&exit));
+        let on_disk: Exit = serde_json::from_slice(&std::fs::read(path.join("exit")).unwrap()).unwrap();
+        assert_eq!(on_disk, exit);
+
+        holder.kill_now();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn killed_command_whose_setsid_holder_writes_without_pause_ends_by_grace() {
+        let _not_halting = HALT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        let (path, dir) = scratch();
+        let mut holder = KillHolder(None);
+        let cmd = Registry::new().reserve("setsid-noisy", 1).unwrap();
+        cmd.set_dir(dir.try_clone().unwrap());
+        create_in(dir.as_raw_fd(), START, &serde_json::to_vec(&Start { started_ms: 1, seq: cmd.seq() }).unwrap(), 0o600).unwrap();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "setsid sh -c 'echo $$ > holder.tmp && mv holder.tmp holder.pid; exec yes' </dev/null 2>/dev/null & \
+                 while [ ! -f holder.pid ]; do sleep 0.01; done; exit 0",
+            ])
+            .current_dir(&path)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.set_pid(child.id().try_into().unwrap());
+        let out_r = child.stdout.take().unwrap().into_raw_fd();
+        let err_r = child.stderr.take().unwrap().into_raw_fd();
+        let (tx, rx) = cmd.channel();
+        let (status_tx, status_rx) = sync_channel::<i32>(1);
+        let kept = Arc::clone(&cmd);
+        let writer = std::thread::spawn(move || writer_thread(kept, Writer::with_cap(log, 64 * 1024), dir, rx, status_rx));
+        let out_reader = reader_thread(out_r, STDOUT, tx.clone()).unwrap();
+        let err_reader = reader_thread(err_r, STDERR, tx).unwrap();
+
+        let status = child.wait().unwrap();
+        status_tx.send(status.into_raw()).unwrap();
+        let holder_pid = wait_pid_file(&path.join("holder.pid"));
+        holder.arm(holder_pid);
+        let wait_out = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cmd.bytes().unwrap() == 0 && std::time::Instant::now() < wait_out {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(cmd.bytes().unwrap() > 0, "holder is writing");
+
+        let killed_at = std::time::Instant::now();
+        assert!(cmd.signal(libc::SIGKILL));
+        within(4, move || writer.join().expect("writer panicked"));
+        let elapsed = killed_at.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(4), "continuous writes put off the end: {:?}", elapsed);
+        assert!(elapsed >= KILL_GRACE.saturating_sub(std::time::Duration::from_millis(50)), "ended before grace: {:?}", elapsed);
+
+        // Once the writer drops rx, the noisy reader's next send fails and it stops and closes its pipe.
+        within(4, move || out_reader.join().expect("out reader panicked"));
+        within(4, move || err_reader.join().expect("err reader panicked"));
+        let len_at_end = std::fs::metadata(path.join("log")).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(std::fs::metadata(path.join("log")).unwrap().len(), len_at_end, "nothing more written after end");
+
+        let exit = cmd.exit().unwrap();
+        assert_eq!((exit.exit_code, exit.code), (Some(0), Some(0)));
+        let on_disk: Exit = serde_json::from_slice(&std::fs::read(path.join("exit")).unwrap()).unwrap();
+        assert_eq!(on_disk, exit);
+
+        holder.kill_now();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn unkilled_or_sigterm_command_with_setsid_holder_stays_running() {
+        let _not_halting = HALT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        let (path, dir) = scratch();
+        let mut holder = KillHolder(None);
+        let cmd = Registry::new().reserve("setsid-sigterm", 1).unwrap();
+        cmd.set_dir(dir.try_clone().unwrap());
+        create_in(dir.as_raw_fd(), START, &serde_json::to_vec(&Start { started_ms: 1, seq: cmd.seq() }).unwrap(), 0o600).unwrap();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "setsid sh -c 'echo $$ > holder.tmp && mv holder.tmp holder.pid; exec sleep 60' </dev/null 2>/dev/null & \
+                 while [ ! -f holder.pid ]; do sleep 0.01; done; echo before; exit 0",
+            ])
+            .current_dir(&path)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.set_pid(child.id().try_into().unwrap());
+        let out_r = child.stdout.take().unwrap().into_raw_fd();
+        let err_r = child.stderr.take().unwrap().into_raw_fd();
+        let (tx, rx) = cmd.channel();
+        let (status_tx, status_rx) = sync_channel::<i32>(1);
+        let kept = Arc::clone(&cmd);
+        let writer = std::thread::spawn(move || writer_thread(kept, Writer::new(log), dir, rx, status_rx));
+        reader_thread(out_r, STDOUT, tx.clone()).unwrap();
+        reader_thread(err_r, STDERR, tx).unwrap();
+
+        let status = child.wait().unwrap();
+        status_tx.send(status.into_raw()).unwrap();
+        let holder_pid = wait_pid_file(&path.join("holder.pid"));
+        holder.arm(holder_pid);
+
+        // Past KILL_GRACE without any kill: still running.
+        std::thread::sleep(KILL_GRACE + std::time::Duration::from_millis(300));
+        assert!(!cmd.is_finished(), "must stay running while not killed");
+
+        // SIGTERM only (not SIGKILL): still running past KILL_GRACE.
+        assert!(cmd.signal(libc::SIGTERM));
+        std::thread::sleep(KILL_GRACE + std::time::Duration::from_millis(300));
+        assert!(!cmd.is_finished(), "SIGTERM must not trigger the SIGKILL grace");
+        assert!(holder_alive(holder_pid));
+
+        // Once the holder goes and closes stdout, the command ends with its own exit 0.
+        holder.kill_now();
+        within(4, move || writer.join().expect("writer panicked"));
+        let exit = cmd.exit().unwrap();
+        assert_eq!((exit.exit_code, exit.code), (Some(0), Some(0)));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn killed_command_whose_streams_close_within_grace_ends_without_delay() {
+        let _not_halting = HALT_STATE.read().unwrap_or_else(|e| e.into_inner());
+        let (path, dir) = scratch();
+        let cmd = Registry::new().reserve("sigkill-fast", 1).unwrap();
+        cmd.set_dir(dir.try_clone().unwrap());
+        create_in(dir.as_raw_fd(), START, &serde_json::to_vec(&Start { started_ms: 1, seq: cmd.seq() }).unwrap(), 0o600).unwrap();
+        let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .current_dir(&path)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.set_pid(child.id().try_into().unwrap());
+        let out_r = child.stdout.take().unwrap().into_raw_fd();
+        let err_r = child.stderr.take().unwrap().into_raw_fd();
+        let (tx, rx) = cmd.channel();
+        let (status_tx, status_rx) = sync_channel::<i32>(1);
+        let kept = Arc::clone(&cmd);
+        let writer = std::thread::spawn(move || writer_thread(kept, Writer::new(log), dir, rx, status_rx));
+        reader_thread(out_r, STDOUT, tx.clone()).unwrap();
+        reader_thread(err_r, STDERR, tx).unwrap();
+        let reaper = std::thread::spawn(move || {
+            let status = child.wait().unwrap();
+            let _ = status_tx.send(status.into_raw());
+        });
+
+        let killed_at = std::time::Instant::now();
+        assert!(cmd.signal(libc::SIGKILL));
+        within(4, move || reaper.join().expect("reaper panicked"));
+        within(4, move || writer.join().expect("writer panicked"));
+        assert!(killed_at.elapsed() < std::time::Duration::from_millis(700), "added grace delay when streams closed: {:?}", killed_at.elapsed());
+        let exit = cmd.exit().unwrap();
+        assert_eq!((exit.exit_code, exit.signal.as_deref()), (Some(137), Some("SIGKILL")));
         std::fs::remove_dir_all(path).unwrap();
     }
 

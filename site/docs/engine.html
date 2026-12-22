@@ -321,8 +321,10 @@ the exception, below): when the connection closes
 before <code>exit</code> (or a frame is broken), the command's <strong>process group is
 killed</strong> (<code>SIGKILL</code>). A process that left the group (<code>setsid</code>) lives on
 in the guest, as in any machine, until the next <code>halt</code>, which ends
-everything. A command that outlives its connection is a detached one
-(below, step 2).</li>
+everything; for a detached command killed with <code>SIGKILL</code>, the agent stops
+waiting on any pipe such a process still holds after a 1 s grace
+(<em>Detached commands</em>, below). A command that outlives its connection is a
+detached one (below, step 2).</li>
 <li><strong>PID 1 reaps.</strong> One thread of the agent waits for every child and hands
 each status to the exec that asked for it; a process whose parent ended
 before it did is buried there, counted in <code>pong.orphans</code>: no zombie
@@ -457,7 +459,14 @@ the command is finished in this boot's table, and <code>lost</code> at the next 
 A command whose output outlives it (a background child holding its pipe) is finished
 only when the pipe closes: <code>running</code> means no exit yet (the broker's <code>timeout_ms</code> ends such
 a command, and the broker's record of it then says <code>timed_out</code>, with the main process's own
-exit code: <code>SPEC.md</code>, <em>A command object</em>). Its body:
+exit code: <code>SPEC.md</code>, <em>A command object</em>). Once <code>SIGKILL</code> has been sent to the command's
+process group <em>and</em> the reaper has given the main process's status (in either order), the
+agent goes on taking output for at most a <strong>1 s</strong> grace (<code>KILL_GRACE</code>, a fixed deadline) and
+then ends the command with that status even if a process that left its group (<code>setsid</code>)
+still holds a pipe; the escaped process is not killed, but the pipe has no reader any more, so
+its next write to it fails (<code>SIGPIPE</code>, which ends most programs); nothing more is written to the log, and
+if both streams close within the grace the command ends at once. Any other signal, or the
+main process exiting without a <code>SIGKILL</code>, still waits for the pipes to close. Its body:
 <code>{"exit_code":n,"code":n}</code>, <code>{"exit_code":128+signo,"signal":"…"}</code>,
 <code>{"exit_code":null,"error":"spawn","message":"…"}</code> or (below)
 <code>{"exit_code":null,"lost":true}</code>, each with <code>"ended_ms"</code> (the guest's wall

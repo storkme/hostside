@@ -327,8 +327,10 @@ as its `base`, from the runner's answer to its seal (SPEC.md,
   before `exit` (or a frame is broken), the command's **process group is
   killed** (`SIGKILL`). A process that left the group (`setsid`) lives on
   in the guest, as in any machine, until the next `halt`, which ends
-  everything. A command that outlives its connection is a detached one
-  (below, step 2).
+  everything; for a detached command killed with `SIGKILL`, the agent stops
+  waiting on any pipe such a process still holds after a 1 s grace
+  (*Detached commands*, below). A command that outlives its connection is a
+  detached one (below, step 2).
 - **PID 1 reaps.** One thread of the agent waits for every child and hands
   each status to the exec that asked for it; a process whose parent ended
   before it did is buried there, counted in `pong.orphans`: no zombie
@@ -526,7 +528,14 @@ the command is finished in this boot's table, and `lost` at the next boot).
 A command whose output outlives it (a background child holding its pipe) is finished
 only when the pipe closes: `running` means no exit yet (the broker's `timeout_ms` ends such
 a command, and the broker's record of it then says `timed_out`, with the main process's own
-exit code: `SPEC.md`, *A command object*). Its body:
+exit code: `SPEC.md`, *A command object*). Once `SIGKILL` has been sent to the command's
+process group *and* the reaper has given the main process's status (in either order), the
+agent goes on taking output for at most a **1 s** grace (`KILL_GRACE`, a fixed deadline) and
+then ends the command with that status even if a process that left its group (`setsid`)
+still holds a pipe; the escaped process is not killed, but the pipe has no reader any more, so
+its next write to it fails (`SIGPIPE`, which ends most programs); nothing more is written to the log, and
+if both streams close within the grace the command ends at once. Any other signal, or the
+main process exiting without a `SIGKILL`, still waits for the pipes to close. Its body:
 `{"exit_code":n,"code":n}`, `{"exit_code":128+signo,"signal":"…"}`,
 `{"exit_code":null,"error":"spawn","message":"…"}` or (below)
 `{"exit_code":null,"lost":true}`, each with `"ended_ms"` (the guest's wall

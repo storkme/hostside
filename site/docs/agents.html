@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run a coding agent · hostside</title>
+<meta name="description" content="The agent works in a microVM with no network, on a copy of your repository. It reaches its model through a capability: the API key stays on the host, and">
+<link rel="canonical" href="https://hostside.dev/docs/agents.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Run a coding agent · hostside">
+<meta property="og:description" content="The agent works in a microVM with no network, on a copy of your repository. It reaches its model through a capability: the API key stays on the host, and">
+<meta property="og:url" content="https://hostside.dev/docs/agents.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./agents.html" aria-current="page">Run a coding agent</a></li>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+<li><a href="./status.html">What is proven</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./capabilities-file.html">Your own capabilities</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="run-a-coding-agent-in-a-sandbox">Run a coding agent in a sandbox</h1>
+<p>The agent works in a microVM with no network, on a copy of your repository. It
+reaches its model through a capability: the API key stays on the host, and the
+agent is given an address and a dummy key. You fetch its commits when it is done.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>agent</th><th>how it was run here</th><th>last run</th></tr></thead><tbody><tr><td><a href="#claude-code">Claude Code</a> 2.1.355</td><td>model as a capability</td><td>22 December 2026</td></tr><tr><td><a href="#opencode">opencode</a> 1.19.6</td><td>model as a capability</td><td>22 December 2026</td></tr><tr><td><a href="#pi">pi</a> 1.11.0</td><td>model as a capability</td><td>22 December 2026</td></tr><tr><td><a href="#codex">Codex</a> 0.162.1</td><td>signed in inside the sandbox</td><td>11 December 2026</td></tr><tr><td><a href="#agy">agy</a> 1.5.29</td><td>signed in inside the sandbox</td><td>11 December 2026</td></tr></tbody></table></div>
+<p>On 22 December the three agents did the same small task: add a function and a
+test, run the tests, commit. The model was GLM 5.3 Flash, through z.ai's
+Anthropic-compatible API.</p>
+<h2 id="an-api-key-or-your-subscription">An API key, or your subscription</h2>
+<p>The two ways are not equally safe.</p>
+<ul>
+<li><strong>An API key, as a capability.</strong> The key stays on the host, and nothing in the
+sandbox can read it. But anything that runs there can use it while the sandbox
+holds the grant: a test, a build script or a dependency as well as the agent.
+The gateway counts calls, not tokens or money, so put a spend limit on the key.</li>
+<li><strong>A subscription, signed in inside the sandbox.</strong> The login is then a file in
+the sandbox. Anything that runs there can read it, and can send it to any host
+the network profile allows: the repository's own scripts and its
+dependencies too. It stays on the workspace until you delete the sandbox, and
+goes into every copy of it (<code>hostside environment save</code>, <code>hostside new --from</code>).
+Do this only with code you trust, and not for an agent that other people can
+instruct.</li>
+</ul>
+<p>Either way, what the agent reads goes to the model's provider, even with the
+network at <code>deny-all</code>. Text in a repository or a ticket can also mislead an agent.
+Grant the sandbox only what the task needs.</p>
+<p>Do not put a subscription's login behind a capability: see
+<a href="cap.html">cap.md</a>, <em>An API key, not a subscription</em>.</p>
+<h2 id="before-you-start">Before you start</h2>
+<p>The steps are for a <a href="config-cookbook.html#8-a-trusted-client-your-own-tool-on-your-own-machine">trusted client</a>
+with no <code>widen</code> and no <code>profiles</code> of its own in the config: your own client on
+your own machine. In <code>hostside status</code>, <code>trusted</code> is <code>yes</code>.</p>
+<p>Another client needs <code>kept sandboxes</code> to be <code>yes</code> there, room for an environment,
+and these changes:</p>
+<ul>
+<li><strong>Grants.</strong> Under <code>tighten-only</code> or <code>own-profiles</code> (the client's <code>widen</code>), add
+<code>grants = ["model.messages"]</code> at the top level of the recipe as well: a list in <code>[sandbox]</code> may only name what the build held. The setup script
+can then use the model too. Under <code>own-profiles</code> there is another way: a grant
+set that has the model, named as <code>grant_set</code> in <code>[sandbox]</code> in place of <code>grants</code>.</li>
+<li><strong>Network.</strong> A client under <code>tighten-only</code> cannot open the network later with
+<code>hostside profile</code>. Install everything in <code>setup.sh</code>. The steps for Codex below
+do not work for it, as they open the network after the start.</li>
+<li><strong>Your own capabilities file</strong> is for trusted clients alone. The operator adds
+the model.</li>
+</ul>
+<p><strong>1. Have a model capability.</strong> The agents below use one called <code>model.messages</code>,
+an Anthropic-style Messages API. The host's operator adds it
+(<a href="quickstart.html#4-a-model-cli-inside">quickstart.md</a>), or you define it in
+<a href="capabilities-file.html">your own capabilities file</a> if your client may send its own.
+<code>hostside status</code> lists the ones the host gives you, under <code>grants</code>;
+<code>hostside capabilities</code> lists your own.</p>
+<p><strong>2. Write a recipe that installs the agent.</strong> The build may reach the npm
+registry. The sandbox made from it has no network, and holds the model grant.</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-comment"># .hostside/env/recipe.toml</span>
+<span class="hl-key">name</span> <span class="hl-punct">=</span> <span class="hl-string">"my-project"</span>
+<span class="hl-key">setup</span> <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deps-npm"</span>
+<span class="hl-key">vcpus</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">mem</span> <span class="hl-punct">=</span> <span class="hl-string">"1G"</span>
+<span class="hl-key">disk</span> <span class="hl-punct">=</span> <span class="hl-string">"4G"</span>
+<span class="hl-key">timeout</span> <span class="hl-punct">=</span> <span class="hl-string">"15m"</span>
+
+<span class="hl-section">[sandbox]</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deny-all"</span>
+<span class="hl-key">grants</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"model.messages"</span><span class="hl-punct">]</span>
+<span class="hl-key">mem</span> <span class="hl-punct">=</span> <span class="hl-string">"1G"</span>
+<span class="hl-key">keep</span> <span class="hl-punct">=</span> <span class="hl-string">"1d"</span>
+<span class="hl-key">timeout</span> <span class="hl-punct">=</span> <span class="hl-string">"30m"</span>
+</code></pre>
+<pre tabindex="0"><code class="language-sh"><span class="hl-comment">#!/bin/sh</span>
+<span class="hl-comment"># .hostside/env/setup.sh: runs once, as root, while the environment is built</span>
+set -eu
+git config --system user.name <span class="hl-string">"agent"</span>
+git config --system user.email <span class="hl-string">"agent@example.com"</span>
+<span class="hl-comment"># then the lines for your agent, from its section below</span>
+</code></pre>
+<p>Make it executable: <code>chmod +x .hostside/env/setup.sh</code>. <a href="recipes.html">recipes.md</a>
+has every key, and <code>hostside status</code> shows the most memory, disk and time you may
+ask for. Put no key and no login in the script: they would be on the disk
+of every sandbox made from it.</p>
+<p><strong>3. Start it, run the agent, fetch the work.</strong> The repository needs at least one
+commit: <code>up</code> sends the commit you have checked out, on its branch, and prints the
+sandbox's name.</p>
+<pre tabindex="0"><code class="language-sh">hostside up
+hostside run BOX -- claude -p <span class="hl-string">"Add a test for parse() and commit it."</span> --dangerously-skip-permissions
+hostside git fetch BOX
+git log HEAD..hostside/BOX
+</code></pre>
+<p><code>BOX</code> is the name <code>up</code> printed. <code>hostside rm BOX</code> deletes the sandbox when you
+are done with it. The other agents' run lines are below. Each one
+lets the agent act without asking: nobody is there to answer, and the sandbox is
+what holds it.</p>
+<p>If the project needs packages, install them in <code>setup.sh</code>, or open the network
+for a while with <code>hostside profile BOX deps-npm</code>. <code>hostside network BOX</code> shows
+which hosts were asked for and refused, and how many model calls were made.</p>
+<h2 id="claude-code">Claude Code</h2>
+<p>In <code>setup.sh</code>:</p>
+<pre tabindex="0"><code class="language-sh">npm install --cache /tmp/npm-cache --prefix /opt/agent --no-fund --no-audit @anthropic-ai/claude-code
+rm -rf /tmp/npm-cache
+ln -s /opt/agent/node_modules/.bin/claude /usr/local/bin/claude
+
+mkdir -p /etc/claude-code
+cat <span class="hl-punct">&gt;</span> /etc/claude-code/managed-settings.json <span class="hl-punct">&lt;&lt;</span><span class="hl-string">'JSON'</span>
+<span class="hl-string">{</span>
+<span class="hl-string">  "env": {</span>
+<span class="hl-string">    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18787/call/model.messages",</span>
+<span class="hl-string">    "ANTHROPIC_API_KEY": "guest-dummy-key",</span>
+<span class="hl-string">    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"</span>
+<span class="hl-string">  }</span>
+<span class="hl-string">}</span>
+<span class="hl-punct">JSON</span>
+</code></pre>
+<p>Run it:</p>
+<pre tabindex="0"><code class="language-sh">hostside run BOX -- claude -p <span class="hl-string">"TASK"</span> --dangerously-skip-permissions
+</code></pre>
+<p>With another provider's model, name it: <code>--model glm-5.3-flash</code> is what was run
+here. Claude Code then warned that it does not know the model, and worked. Runs
+against Anthropic's own API were on 7 December, with an earlier version
+(<a href="status.html">status.md</a>).</p>
+<h2 id="opencode">opencode</h2>
+<p>In <code>setup.sh</code>. This is opencode's built-in <code>anthropic</code> provider with another
+address, and that address ends in <code>/v1</code>. Put your own model's name in both places.</p>
+<pre tabindex="0"><code class="language-sh">npm install --cache /tmp/npm-cache --prefix /opt/agent --no-fund --no-audit opencode-ai
+rm -rf /tmp/npm-cache
+ln -s /opt/agent/node_modules/.bin/opencode /usr/local/bin/opencode
+
+mkdir -p /etc/opencode
+cat <span class="hl-punct">&gt;</span> /etc/opencode/opencode.json <span class="hl-punct">&lt;&lt;</span><span class="hl-string">'JSON'</span>
+<span class="hl-string">{</span>
+<span class="hl-string">  "$schema": "https://opencode.ai/config.json",</span>
+<span class="hl-string">  "model": "anthropic/glm-5.3-flash",</span>
+<span class="hl-string">  "autoupdate": false,</span>
+<span class="hl-string">  "share": "disabled",</span>
+<span class="hl-string">  "provider": {</span>
+<span class="hl-string">    "anthropic": {</span>
+<span class="hl-string">      "options": {</span>
+<span class="hl-string">        "baseURL": "http://127.0.0.1:18787/call/model.messages/v1",</span>
+<span class="hl-string">        "apiKey": "guest-dummy-key"</span>
+<span class="hl-string">      },</span>
+<span class="hl-string">      "models": { "glm-5.3-flash": {} }</span>
+<span class="hl-string">    }</span>
+<span class="hl-string">  }</span>
+<span class="hl-string">}</span>
+<span class="hl-punct">JSON</span>
+</code></pre>
+<p>Run it:</p>
+<pre tabindex="0"><code class="language-sh">hostside run BOX -- opencode run --auto <span class="hl-string">"TASK"</span>
+</code></pre>
+<p><code>hostside network BOX</code> shows <code>models.opencode.ai</code> refused: opencode asks for its list
+of models at each start, and works without it.</p>
+<h2 id="pi">pi</h2>
+<p>In <code>setup.sh</code>, with your own model's name as the <code>id</code>:</p>
+<pre tabindex="0"><code class="language-sh">npm install --cache /tmp/npm-cache --prefix /opt/agent --no-fund --no-audit @earendil-works/pi-coding-agent
+rm -rf /tmp/npm-cache
+ln -s /opt/agent/node_modules/.bin/pi /usr/local/bin/pi
+
+install -d -o sandbox -g sandbox /home/sandbox/.pi /home/sandbox/.pi/agent
+cat <span class="hl-punct">&gt;</span> /home/sandbox/.pi/agent/models.json <span class="hl-punct">&lt;&lt;</span><span class="hl-string">'JSON'</span>
+<span class="hl-string">{</span>
+<span class="hl-string">  "providers": {</span>
+<span class="hl-string">    "host": {</span>
+<span class="hl-string">      "baseUrl": "http://127.0.0.1:18787/call/model.messages",</span>
+<span class="hl-string">      "api": "anthropic-messages",</span>
+<span class="hl-string">      "apiKey": "guest-dummy-key",</span>
+<span class="hl-string">      "models": [{ "id": "glm-5.3-flash" }]</span>
+<span class="hl-string">    }</span>
+<span class="hl-string">  }</span>
+<span class="hl-string">}</span>
+<span class="hl-punct">JSON</span>
+</code></pre>
+<p>Run it:</p>
+<pre tabindex="0"><code class="language-sh">hostside run BOX -- pi -p --model host/glm-5.3-flash <span class="hl-string">"TASK"</span>
+</code></pre>
+<p><code>host</code> is the provider's name in that file.</p>
+<h2 id="codex">Codex</h2>
+<p>Codex was run signed in with a ChatGPT plan, so its login was in the sandbox
+(<a href="#an-api-key-or-your-subscription">what that means</a>). Running it on an API key
+through a capability has not been tried.</p>
+<p>It needs a network profile with its vendor's hosts, in the broker's config:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[profiles.vendor-openai]</span>
+<span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"chatgpt.com"</span><span class="hl-punct">,</span> <span class="hl-string">"auth.openai.com"</span><span class="hl-punct">,</span> <span class="hl-string">"ab.chatgpt.com"</span><span class="hl-punct">,</span> <span class="hl-string">"api.openai.com"</span><span class="hl-punct">]</span>
+<span class="hl-key">open_secs</span> <span class="hl-punct">=</span> <span class="hl-number">7200</span>
+</code></pre>
+<p>A trusted client with no <code>profiles</code> list has it at once. Do not write a list for
+it: that turns off the client's own hosts and own capabilities. For a client that
+has a list, the operator adds the name there.</p>
+<p>In <code>setup.sh</code>:</p>
+<pre tabindex="0"><code class="language-sh">npm install --cache /tmp/npm-cache --prefix /opt/agent --no-fund --no-audit @openai/codex
+rm -rf /tmp/npm-cache
+ln -s /opt/agent/node_modules/.bin/codex /usr/local/bin/codex
+</code></pre>
+<p>Then sign in, in the sandbox. The command prints an address and a code for your
+own browser:</p>
+<pre tabindex="0"><code class="language-sh">hostside profile BOX vendor-openai
+hostside run BOX -- codex login --device-auth
+hostside run BOX -- codex exec <span class="hl-string">"TASK"</span>
+</code></pre>
+<p>On 11 December the login and a small task worked with version 0.162.1, its files
+copied in by hand. The npm install was checked on 22 December with 0.179.0: it
+installs, and <code>codex --version</code> answers. That version was not signed in. Codex
+runs its tools through a second program, <code>codex-code-mode-host</code>. The npm package
+has it; if you copy Codex in yourself, copy that too.</p>
+<p>Do not save a sandbox as an environment after signing in: every sandbox made from
+it would hold the login.</p>
+<h2 id="agy">agy</h2>
+<p>Google's agy was also run signed in inside the sandbox. <strong>Its login asks for the
+<code>cloud-platform</code> scope</strong>, which covers every Google Cloud project the account can
+reach. Whoever holds that login holds all of it, so use an account with no
+projects that matter.</p>
+<p>On 11 December, version 1.5.29 was copied in by hand, and signed in with
+<code>agy login --no-browser</code> on a profile that allowed Google's sign-in and API hosts.
+The login worked. The task was refused because the account's quota was spent. A
+job runner on the author's machine has finished jobs with agy in sandboxes since
+(<a href="status.html">status.md</a>). There is no tested recipe for it here yet.</p>
+<h2 id="tools-for-the-agent">Tools for the agent</h2>
+<p>An agent that speaks MCP can use the sandbox's other capabilities as tools.
+<code>hostside-cap-mcp</code>, in the image, offers them, except the model's and git's
+(<a href="cap.html#capabilities-as-mcp-tools-hostside-cap-mcp">cap.md</a>). A remote MCP server
+can be a capability itself, with its key on the host
+(<a href="capabilities-file.html#mcp-servers">capabilities-file.md</a>).</p>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./capabilities.html"><span>Previous</span><strong>← Capabilities</strong></a>
+        <a class="next" href="./walkthroughs.html"><span>Next</span><strong>Walkthroughs →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/agents.md">docs/agents.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#an-api-key-or-your-subscription">An API key, or your subscription</a></li>
+<li class="toc-2"><a href="#before-you-start">Before you start</a></li>
+<li class="toc-2"><a href="#claude-code">Claude Code</a></li>
+<li class="toc-2"><a href="#opencode">opencode</a></li>
+<li class="toc-2"><a href="#pi">pi</a></li>
+<li class="toc-2"><a href="#codex">Codex</a></li>
+<li class="toc-2"><a href="#agy">agy</a></li>
+<li class="toc-2"><a href="#tools-for-the-agent">Tools for the agent</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

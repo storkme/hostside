@@ -43,6 +43,11 @@ title = "Concepts"
 title = "Guides"
 
   [[sections.pages]]
+  slug = "agents"
+  title = "Run a coding agent"
+  source = "docs/agents.md"
+
+  [[sections.pages]]
   slug = "walkthroughs"
   title = "Walkthroughs"
   source = "docs/walkthroughs.md"

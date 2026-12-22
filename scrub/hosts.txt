@@ -42,3 +42,8 @@ openrouter.ai          # site/index.html: the recorded session's model capabilit
 mcp.atlassian.com      # site/index.html: the recorded session's tracker capability, Atlassian's public MCP service (the demo's approval table)
 platform.claude.com    # site/index.html: the comparison section cites Claude Managed Agents' public docs (managed-agents/overview)
 llmstxt.org            # scripts/site/build.py: the llms.txt convention the site's index follows
+z.ai                   # docs/agents.md: the model provider the page's runs used, public
+.opencode.ai           # docs/agents.md: opencode's public config schema, and the model list it asks for at start
+chatgpt.com            # docs/agents.md: the example profile for Codex, OpenAI's public API host
+ab.chatgpt.com         # docs/agents.md: the example profile for Codex, a public OpenAI host
+auth.openai.com        # docs/agents.md: the example profile for Codex, OpenAI's public sign-in host

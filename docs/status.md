@@ -56,9 +56,9 @@ These are the author's own records. They are not in this repository.
 - pi, opencode and Claude Code have been run with their model's API **as a capability**: the key is on
   the host and the tool is given the capability's address and a dummy key.
 - Codex, agy and Claude Code have also been run **signed in inside the sandbox** with a profile that
-  lets the vendor's hosts through. Then that login is in the sandbox. The docs show the first way
-  only, and [say why](walkthroughs.md#4-a-model-cli-in-a-deny-all-guest): do not run an agent that
-  others can instruct on someone's personal or subscription credentials.
+  lets the vendor's hosts through. Then that login is in the sandbox.
+  [agents.md](agents.md#an-api-key-or-your-subscription) shows both and says what the difference is:
+  do not run an agent that others can instruct on someone's personal or subscription credentials.
 
 ### A week of jobs
 

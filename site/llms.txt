@@ -20,6 +20,7 @@ The source is at https://github.com/storkme/hostside. Each page below is on host
 
 ## Guides
 
+- [Run a coding agent](https://hostside.dev/docs/agents.html): The agent works in a microVM with no network, on a copy of your repository. It reaches its model through a capability: the API key stays on the host, and the agent is given an address and a dummy key. You fetch its commits when it is done. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/agents.md))
 - [Walkthroughs](https://hostside.dev/docs/walkthroughs.html): Seven short scripts, each against a local stack that holds stand-ins for everything real: no service account, no key, no network. Each one shows one feature and what is refused, and by whom. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/walkthroughs.md))
 - [Config cookbook](https://hostside.dev/docs/config-cookbook.html): Eight common setups: setups 1 to 7 are the lines an operator adds to the files in deploy/, and setup 8 stands alone as a shorter config than deploy/'s client. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/config-cookbook.md))
 - [From another machine](https://hostside.dev/docs/remote.html): The broker listens on Unix sockets and nowhere else, and a client's socket is its identity (README.md, Identity is the listener). To use a host from another machine, forward the client's socket over SSH. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/remote.md))

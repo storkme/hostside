@@ -250,6 +250,9 @@ struct Listed {
 /// The runner's `GET /v1/health`, the figures the broker exports.
 #[derive(Deserialize, Debug, Clone)]
 pub struct Health {
+    /// `x86_64` or `aarch64` (HS-257); absent from an older runner.
+    #[serde(default)]
+    pub arch: Option<String>,
     pub slots_free: u64,
     pub state_free_bytes: u64,
     pub disks_bytes: u64,

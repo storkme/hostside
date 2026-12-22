@@ -322,6 +322,7 @@ pub fn environment(e: &Value) -> String {
     add("made from", dash(e.get("made_from").and_then(Value::as_str).map(String::from)));
     add("built on", dash(environment_ref(e, "from")));
     add("base image", hex12("base"));
+    add("arch", dash(e.get("arch").and_then(Value::as_str).map(hostside_client::display::escape_display)));
     add("recipe", hex12("recipe"));
     add("disk", environment_disk(e));
     add("stale", stale(e).into());
@@ -469,6 +470,9 @@ pub fn sandbox(b: &Value) -> String {
     }
     add("disk", disk);
     add("cwd", s(b, "cwd").into());
+    if let Some(base) = b.get("base").and_then(Value::as_str) {
+        add("base image", hostside_client::display::escape_display(&base.chars().take(12).collect::<String>()));
+    }
     for (k, label) in [("created_at", "created"), ("last_used_at", "last used"), ("expires_at", "expires")] {
         if let Some(t) = b.get(k).and_then(Value::as_str) {
             add(label, format!("{t} ({})", when(t)));
@@ -668,6 +672,13 @@ pub fn status(v: &Value) -> String {
     if let Some(version) = v.get("version").and_then(Value::as_str) {
         let commit = v.get("commit").and_then(Value::as_str);
         add("host", format!("hostside {}", hostside_client::build_stamp::describe(version, commit)));
+    }
+    // What its sandboxes run on (HS-257): no line for one the broker has no reading of.
+    if let Some(arch) = v.get("arch").and_then(Value::as_str) {
+        add("arch", hostside_client::display::escape_display(arch));
+    }
+    if let Some(base) = v.get("base").and_then(Value::as_str) {
+        add("base image", hostside_client::display::escape_display(&base.chars().take(12).collect::<String>()));
     }
     // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
     add("client", client_of(v).into());
@@ -1269,6 +1280,22 @@ mod tests {
         // A name the broker sent no entry for still has its line.
         let partial = status(&json!({"client": "dev", "profiles": ["deny-all", "x"], "profile_networks": {"deny-all": {"mode": "deny-all"}}, "usage": {}, "caps": {}}));
         assert!(partial.lines().any(|l| l == "                  x"), "{partial}");
+    }
+
+    /// HS-257: the architecture and the image, each only when the broker says one.
+    #[test]
+    fn arch_and_base_image_are_shown_when_known() {
+        let base = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let st = |arch: Value, base: Value| status(&json!({"version": "0.4.0", "arch": arch, "base": base, "client": "dev", "profiles": [], "usage": {}, "caps": {}}));
+        let known = st(json!("aarch64"), json!(base));
+        assert!(known.starts_with("host              hostside 0.4.0\narch              aarch64\nbase image        e3b0c44298fc\nclient"), "{known}");
+        assert!(st(Value::Null, Value::Null).starts_with("host              hostside 0.4.0\nclient"));
+        let env = |arch: Value| environment(&json!({"name": "e", "build": 1, "base": base, "arch": arch, "sandbox": {}}));
+        assert!(env(json!("x86_64")).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["arch", "x86_64"]));
+        assert!(env(Value::Null).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["arch", "-"]));
+        let one = |base: Value| sandbox(&json!({"name": "sw-a-1", "status": "stopped", "base": base}));
+        assert!(one(json!(base)).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["base", "image", "e3b0c44298fc"]));
+        assert!(!one(Value::Null).contains("base image"));
     }
 
     #[test]

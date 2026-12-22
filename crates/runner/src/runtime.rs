@@ -114,6 +114,8 @@ pub enum Trigger {
 
 #[derive(serde::Serialize, Clone, Debug)]
 pub struct Health {
+    /// This runner's own architecture, its guests' too (HS-257): `x86_64` or `aarch64`.
+    pub arch: &'static str,
     pub version: &'static str,
     pub running: usize,
     pub slots_free: usize,
@@ -513,6 +515,7 @@ impl Runtime {
             None => host_mem,
         };
         Health {
+            arch: std::env::consts::ARCH,
             version: VERSION,
             running,
             slots_free: self.slots_free(),

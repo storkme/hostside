@@ -219,7 +219,9 @@ the line on stderr shows what was given, its first 40 characters, and says
 **`status`**: first a `host` line, the version and commit of the broker you
 are talking to (`host  hostside 0.3.0 (7d36640)`; the commit is left out when
 that broker's build has none, and a broker from before the line sends neither
-and prints no `host` line). Then your client's profiles, grants and grant sets, caps and usage
+and prints no `host` line). Then what your sandboxes run on, `arch` (`x86_64` or
+`aarch64`) and `base image` (the first 12 hex of the hash of the image the host
+boots now), each left out when the broker does not know it. Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (`deny-all`, `allow-all` and a profile configured with a `mode` only alone:
@@ -288,6 +290,9 @@ hostside ls
 hostside ls -q
 hostside show sw-dev-1
 ```
+
+`show`'s `base image` line is the image the sandbox last booted on, which
+can be another than the host's now; it is left out when the broker has none.
 
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
 `box=$(hostside new)` works. Unless `--json` is given, it prints one line on stderr: whether the
@@ -811,7 +816,7 @@ is the same, and what hostside prints keeps the word `environment`.
   built, and what it was built on (`NAME@BUILD`). With none, it says `no
   environments`.
 - `show NAME` prints one as `key  value` lines: name, build, built, made
-  from, built on, base image (its first 12 hex), recipe (its first 12 hex),
+  from, built on, base image (its first 12 hex), arch, recipe (its first 12 hex),
   disk, stale, and one line per default (`default profile  deps-rust`;
   several joined by `+`, `default profile  deps-rust+github`; the hosts
   joined by `, `, `default allow  api.example.com, cdn.example.com`;

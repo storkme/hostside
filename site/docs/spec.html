@@ -405,7 +405,7 @@ and the steps' times are kept as histograms (<em>Metrics</em>).</p>
  <span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deny-all"</span><span class="hl-punct">,</span> <span class="hl-key">"profiles"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-string">"deny-all"</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
  <span class="hl-key">"persistent"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span> <span class="hl-key">"vcpus"</span><span class="hl-punct">:</span> <span class="hl-number">2</span><span class="hl-punct">,</span> <span class="hl-key">"cwd"</span><span class="hl-punct">:</span> <span class="hl-string">"/work/sandbox"</span><span class="hl-punct">,</span>
  <span class="hl-key">"mem_mib"</span><span class="hl-punct">:</span> <span class="hl-number">512</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mib"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span> <span class="hl-key">"mem_mb"</span><span class="hl-punct">:</span> <span class="hl-number">512</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mb"</span><span class="hl-punct">:</span> <span class="hl-number">2048</span><span class="hl-punct">,</span> <span class="hl-key">"disk_used_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">183500800</span><span class="hl-punct">,</span>
- <span class="hl-key">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">,</span> <span class="hl-key">"work_free_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">1963982848</span><span class="hl-punct">,</span> <span class="hl-key">"mem_available_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">390000000</span><span class="hl-punct">,</span>
+ <span class="hl-key">"timeout_ms"</span><span class="hl-punct">:</span> <span class="hl-number">600000</span><span class="hl-punct">,</span> <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span> <span class="hl-key">"work_free_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">1963982848</span><span class="hl-punct">,</span> <span class="hl-key">"mem_available_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">390000000</span><span class="hl-punct">,</span>
  <span class="hl-key">"created_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"last_used_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span> <span class="hl-key">"expires_at"</span><span class="hl-punct">:</span> <span class="hl-string">"…"</span><span class="hl-punct">,</span>
  <span class="hl-key">"snapshot"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">,</span> <span class="hl-key">"snapshot_expiry_ms"</span><span class="hl-punct">:</span> <span class="hl-keyword">null</span><span class="hl-punct">}</span>
 </code></pre>
@@ -434,6 +434,11 @@ before the client's <code>timeout_max_ms</code> is applied, so it is not this se
 length: <code>expires_at</code> is when this session ends (an operator's lower
 <code>timeout_max_ms</code> or an <code>extend</code> makes them differ). It is <code>null</code> only for a
 sandbox from before the broker kept it.</li>
+<li><code>base</code> (HS-257) is the hash of the image its last boot ran on, as the runner's
+guest object names it (docs/runner.md, <em>The image</em>), kept when it stops. A
+resume that boots replaces it. It is <code>null</code> when the runner named none for
+that boot, and for a sandbox last booted before the broker kept it. The
+host's image now is <code>/v1/status</code>'s <code>base</code>.</li>
 <li><code>profiles</code> is the list of profiles the sandbox is on, sorted by name, in
 every object; <code>profile</code> is its one name, there only when the list has one
 (<em>Profiles that compose</em>, <em>The key rule</em>). So a sandbox on one profile
@@ -870,6 +875,8 @@ the key has neither key and every key below, as before.</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span>
   <span class="hl-key">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0.3.0"</span><span class="hl-punct">,</span>
   <span class="hl-key">"commit"</span><span class="hl-punct">:</span> <span class="hl-string">"7d36640"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"arch"</span><span class="hl-punct">:</span> <span class="hl-string">"x86_64"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span>
   <span class="hl-key">"client"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"cap_group"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"budget"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
@@ -942,6 +949,12 @@ short git commit the broker was built from, 7 to 40 lowercase hex digits, when t
 stamped with it (<code>HOSTSIDE_BUILD_COMMIT</code>, docs/install.md); it is <code>null</code> for a build that was
 not. A broker from before these keys sends neither, and a client then has no host version
 to show. They are the broker's, not the client program's: <code>hostside --version</code> says that.</li>
+<li><code>arch</code> and <code>base</code> (HS-257) are what this client's sandboxes run on: its runner's
+architecture, <code>x86_64</code> or <code>aarch64</code> (the words <code>uname -m</code> uses), and the hash of the image the
+runner boots now, which an environment's <code>stale</code> is judged by. Both are the sweep's last
+reading of the runner's health (<em>Stale</em>) and always there, <code>null</code> when the broker has none (the
+sweep is off, or has not read it yet), and <code>arch</code> is also <code>null</code> for a runner from before it, or
+one that names another word. A broker from before these keys sends neither.</li>
 <li><code>profile_networks</code> has one entry for each name in <code>profiles</code> (always, for every client:
 <code>deny-all</code> is always there, so it is never empty), saying what the operator's config says of
 that profile: <code>{"allow": [hosts]}</code> for a profile with an allow list (the hosts, lowercased and
@@ -2537,7 +2550,7 @@ writing them again.</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span><span class="hl-key">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"rust-web"</span><span class="hl-punct">,</span> <span class="hl-key">"build"</span><span class="hl-punct">:</span> <span class="hl-number">3</span><span class="hl-punct">,</span> <span class="hl-key">"built_ms"</span><span class="hl-punct">:</span> <span class="hl-number">1797066720000</span><span class="hl-punct">,</span>
  <span class="hl-key">"made_from"</span><span class="hl-punct">:</span> <span class="hl-string">"sw-chatbot-a-12"</span><span class="hl-punct">,</span>
  <span class="hl-key">"from"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"name"</span><span class="hl-punct">:</span> <span class="hl-string">"rust-base"</span><span class="hl-punct">,</span> <span class="hl-key">"build"</span><span class="hl-punct">:</span> <span class="hl-number">2</span><span class="hl-punct">}</span><span class="hl-punct">,</span>
- <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span> <span class="hl-key">"recipe"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mib"</span><span class="hl-punct">:</span> <span class="hl-number">8192</span><span class="hl-punct">,</span>
+ <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span> <span class="hl-key">"arch"</span><span class="hl-punct">:</span> <span class="hl-string">"x86_64"</span><span class="hl-punct">,</span> <span class="hl-key">"recipe"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span> <span class="hl-key">"disk_mib"</span><span class="hl-punct">:</span> <span class="hl-number">8192</span><span class="hl-punct">,</span>
  <span class="hl-key">"disk_used_bytes"</span><span class="hl-punct">:</span> <span class="hl-number">3649999872</span><span class="hl-punct">,</span> <span class="hl-key">"stale"</span><span class="hl-punct">:</span> <span class="hl-keyword">false</span><span class="hl-punct">,</span>
  <span class="hl-key">"sandbox"</span><span class="hl-punct">:</span> <span class="hl-punct">{</span><span class="hl-key">"profile"</span><span class="hl-punct">:</span> <span class="hl-string">"deps-rust"</span><span class="hl-punct">,</span> <span class="hl-key">"mem_mib"</span><span class="hl-punct">:</span> <span class="hl-number">1536</span><span class="hl-punct">,</span>
              <span class="hl-key">"persistent"</span><span class="hl-punct">:</span> <span class="hl-keyword">true</span><span class="hl-punct">,</span> <span class="hl-key">"snapshot_expiry_ms"</span><span class="hl-punct">:</span> <span class="hl-number">604800000</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
@@ -2567,6 +2580,10 @@ otherwise.</li>
 <em>The API</em>), or <code>null</code> when that boot came before the runner recorded one.
 It is what the build ran on, not what the runner says later, and it
 changes only with a new build.</li>
+<li><code>arch</code> (HS-257) is the architecture of the runner that holds its disk, as
+<code>/v1/status</code> gives a client its runner's, and <code>null</code> as there. It is read, not
+recorded: a disk never leaves its runner. Nothing is refused by it, and
+<code>stale</code> does not read it.</li>
 <li><code>recipe</code> is the 64 lowercase hex the client gave, or <code>null</code>. The broker
 stores and returns it and never checks it. <code>hostside environment build</code>
 sends the SHA-256 of its recipe directory (the files of an <code>include</code> as
@@ -3817,7 +3834,8 @@ sorted, or null for none, which every row from before HS-157 is),
 persistent, vcpus, <code>mem_mb</code>,
 <code>disk_mb</code>, created, last_used, status, <code>timeout_ms</code> (the create's or the last resume's that gave one: a
 resume's lifetime) and <code>env</code> (JSON, under every command's), <code>work</code> (the
-workspace as the agent found it at the last boot), <code>snapshot_*</code> (the kept
+workspace as the agent found it at the last boot), <code>base</code> (the image of the
+last boot, <em>The sandbox object</em>), <code>snapshot_*</code> (the kept
 workspace: its size, its expiry, the create's <code>snapshot_expiry_ms</code>), and
 when the running session started and times out (for extend's lifetime
 cap), active <code>grants</code> (JSON names), <code>grant_scopes</code> and <code>grant_limits</code>

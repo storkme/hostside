@@ -889,7 +889,7 @@ async fn the_environment_object() {
     let o = r.json();
     let mut keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, ["base", "build", "built_ms", "disk_mib", "disk_used_bytes", "made_from", "name", "recipe", "sandbox", "stale"]);
+    assert_eq!(keys, ["arch", "base", "build", "built_ms", "disk_mib", "disk_used_bytes", "made_from", "name", "recipe", "sandbox", "stale"]);
     assert_eq!(o["sandbox"], json!({}));
     assert_eq!((o["recipe"].as_str(), o["base"].as_str(), o["name"].as_str()), (Some(RECIPE), Some(IMG_A), Some("e")));
     assert!(o["built_ms"].as_i64().unwrap() > 1_700_000_000_000);
@@ -2311,4 +2311,95 @@ async fn a_malformed_source_names_its_three_shapes() {
             assert!(m.contains(shape), "{source}: {m}");
         }
     }
+}
+
+fn set_arch(h: &H, arch: Option<&str>) {
+    h.fake.lock().unwrap().arch = arch.map(str::to_string);
+}
+
+/// HS-257: the status and an environment say the runner's architecture and image as the sweep
+/// last read them. Only the two words are passed on; a runner that sends none, or another word,
+/// gives null, and so does a broker with no reading yet.
+#[tokio::test]
+async fn arch_and_base_are_the_runners_last_reading() {
+    let h = start_with(envs(2)).await;
+    set_image(&h, Some(IMG_A));
+    set_arch(&h, Some("x86_64"));
+    let s = kept(&h, "assistant", json!({})).await;
+    let o = made(&h, "assistant", "e", from(&s)).await;
+    let said = async || {
+        let st = h.call("assistant", "GET", "/v1/status", None).await.json();
+        let env = get(&h, "assistant", "e").await.json();
+        assert!(st.as_object().unwrap().contains_key("arch") && env.as_object().unwrap().contains_key("arch"), "always there");
+        (st["arch"].clone(), st["base"].clone(), env["arch"].clone())
+    };
+    assert_eq!(o["arch"], Value::Null, "no reading yet");
+    assert_eq!(said().await, (Value::Null, Value::Null, Value::Null));
+    h.sweep(0).await;
+    assert_eq!(said().await, (json!("x86_64"), json!(IMG_A), json!("x86_64")));
+    set_arch(&h, Some("aarch64"));
+    set_image(&h, Some(IMG_B));
+    assert_eq!(said().await.0, json!("x86_64"), "not until the sweep reads it");
+    h.sweep(0).await;
+    assert_eq!(said().await, (json!("aarch64"), json!(IMG_B), json!("aarch64")));
+    for other in [Some("riscv64"), Some(""), None] {
+        set_arch(&h, Some("x86_64"));
+        h.sweep(0).await;
+        set_arch(&h, other);
+        h.sweep(0).await;
+        assert_eq!(said().await, (Value::Null, json!(IMG_B), Value::Null), "{other:?}");
+    }
+}
+
+/// HS-257: a sandbox's `base` is the image of its last boot: set by the create, kept by a stop
+/// and a restart of the broker, replaced by a resume that boots (with null when the runner names
+/// none), and left alone by a boot the runner refused and by a resume of a running sandbox.
+#[tokio::test]
+async fn a_sandboxs_base_is_its_last_boots_image() {
+    let h = start().await;
+    set_image(&h, Some(IMG_A));
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"persistent": true}))).await;
+    assert_eq!((r.status, r.json()["base"].clone()), (201, json!(IMG_A)));
+    let name = r.json()["name"].as_str().unwrap().to_string();
+    let base = async || h.call("assistant", "GET", &sb(&name, ""), None).await.json()["base"].clone();
+    set_image(&h, Some(IMG_B));
+    let r = resume(&h, "assistant", &name).await;
+    assert_eq!((r.status, r.json()["base"].clone()), (200, json!(IMG_A)), "it was running: nothing booted");
+    // A row from before the column: a resume that boots nothing does not fill it in either.
+    h.sql_exec("UPDATE sandboxes SET base = NULL WHERE name = ?1", [&name]);
+    assert_eq!(resume(&h, "assistant", &name).await.json()["base"], Value::Null, "it was running: nothing booted");
+    h.sql_exec("UPDATE sandboxes SET base = ?1 WHERE name = ?2", [IMG_A, name.as_str()]);
+    h.stop("assistant", &name).await;
+    assert_eq!(base().await, IMG_A, "a stop keeps it");
+    // A boot the runner refuses, for want of a slot.
+    let slots = std::mem::replace(&mut h.fake.lock().unwrap().limits.slots, 0);
+    let r = resume(&h, "assistant", &name).await;
+    assert_eq!(rc(&r).1, "broker_quota", "{}", text(&r));
+    assert_eq!(base().await, IMG_A, "nothing booted");
+    h.fake.lock().unwrap().limits.slots = slots;
+    let r = resume(&h, "assistant", &name).await;
+    assert_eq!((r.status, r.json()["base"].clone()), (200, json!(IMG_B)));
+    h.stop("assistant", &name).await;
+    // From the database: another broker on it says the same, in the list too.
+    let _again = restart(&h, |s| s).await;
+    assert_eq!(base().await, IMG_B);
+    let list = h.call("assistant", "GET", "/v1/status", None).await.json();
+    assert_eq!(list["sandboxes"][0]["base"], IMG_B);
+    set_image(&h, None);
+    assert_eq!(resume(&h, "assistant", &name).await.status, 200);
+    assert_eq!(base().await, Value::Null, "the last boot's image is not known");
+}
+
+/// HS-257, HS-251: a boot whose answer was lost ran all the same. Its image is recorded when the
+/// sweep settles it.
+#[tokio::test]
+async fn a_lost_boots_image_is_recorded_when_it_is_settled() {
+    let h = start().await;
+    set_image(&h, Some(IMG_A));
+    let name = kept(&h, "assistant", json!({})).await;
+    set_image(&h, Some(IMG_B));
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(resume(&h, "assistant", &name).await.status, 502);
+    h.sweep(0).await;
+    assert_eq!(h.call("assistant", "GET", &sb(&name, ""), None).await.json()["base"], IMG_B);
 }

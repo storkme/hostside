@@ -1707,9 +1707,9 @@ pub enum EnvCommands {
     Ls,
 
     #[command(
-        about = "One environment in full: build, disk, base image, defaults",
+        about = "One environment in full: build, disk, base image, architecture, defaults",
         long_about = "One environment, as `key  value` lines: name, build, built, made from, \
-                      built on, base image (its first 12 hex), recipe (its first 12 hex), disk, \
+                      built on, base image (its first 12 hex), arch, recipe (its first 12 hex), disk, \
                       stale, and one line per default (`default profile  deps-rust`).\n\
                       \n\
                       hostside environment show rust-base\n\

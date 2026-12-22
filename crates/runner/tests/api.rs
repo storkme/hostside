@@ -154,6 +154,7 @@ async fn health_and_the_refusals() {
     // Computed here the same way the runner computes it: a character device at /dev/kvm.
     let kvm = std::fs::metadata("/dev/kvm").map(|m| std::os::unix::fs::FileTypeExt::is_char_device(&m.file_type())).unwrap_or(false);
     assert!(h["kvm"].is_boolean(), "{h}");
+    assert_eq!(h["arch"], std::env::consts::ARCH, "{h}");
     assert_eq!(h["kvm"].as_bool(), Some(kvm), "{h}");
 
     let (status, _, body) = http(&sock, "GET", "/v1/vms/nope", None, &[]);

@@ -16,6 +16,7 @@
     },
     "response": {
       "body_json": {
+        "base": null,
         "created_at": "2026-11-08T12:00:00Z",
         "cwd": "/work/sandbox",
         "disk_mb": 2048,
@@ -107,6 +108,7 @@
     },
     "response": {
       "body_json": {
+        "base": null,
         "created_at": "2026-11-08T12:00:00Z",
         "cwd": "/work/sandbox",
         "disk_mb": 2048,
@@ -220,6 +222,8 @@
     "response": {
       "body_json": {
         "allow_all_profiles": [],
+        "arch": null,
+        "base": null,
         "budget": "assistant",
         "cap_group": "assistant",
         "caps": {
@@ -272,6 +276,7 @@
         ],
         "sandboxes": [
           {
+            "base": null,
             "created_at": "2026-11-08T12:00:00Z",
             "cwd": "/work/sandbox",
             "disk_mb": 2048,
@@ -324,6 +329,7 @@
     },
     "response": {
       "body_json": {
+        "base": null,
         "created_at": "2026-11-08T12:00:00Z",
         "cwd": "/work/sandbox",
         "disk_mb": 2048,
@@ -386,6 +392,8 @@
     "response": {
       "body_json": {
         "allow_all_profiles": [],
+        "arch": null,
+        "base": null,
         "budget": "assistant",
         "cap_group": "assistant",
         "caps": {

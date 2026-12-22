@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     own              TEXT,            -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
     describe         TEXT,            -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
     boot_asked_ms    INTEGER          -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; NULL otherwise
+    base             TEXT             -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -186,6 +187,7 @@ const ADDED: &[(&str, &str, &str)] = &[
     // not settled what came of it; NULL otherwise. The mark alone is the trigger that records a
     // boot whose answer was lost: the audit's rows are pruned, so its silence proves nothing.
     ("sandboxes", "boot_asked_ms", "INTEGER"),
+    ("sandboxes", "base", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -282,6 +284,8 @@ pub struct Row {
     /// by [`crate::sweep::settle_boot_asked`]: a boot whose answer was lost is charged and
     /// audited once, from this mark alone.
     pub boot_asked_ms: Option<i64>,
+    /// The image its last boot ran on (HS-257), as the runner's guest object named it.
+    pub base: Option<String>,
 }
 
 impl Row {
@@ -384,7 +388,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -433,6 +437,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         own: r.get(41)?,
         describe: r.get(42)?,
         boot_asked_ms: r.get(44)?,
+        base: r.get(45)?,
     })
 }
 
@@ -1715,9 +1720,10 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
                     r.held,
                     r.protected,
                     r.vm_id.as_deref(),
-                    r.boot_asked_ms
+                    r.boot_asked_ms,
+                    r.base.as_deref()
                 ),
-                ("running", "deps-npm", Some(99000), None, false, false, false, false, false, None, None)
+                ("running", "deps-npm", Some(99000), None, false, false, false, false, false, None, None, None)
             );
             assert_eq!(db.tag().len(), 6);
             if tag.is_empty() {

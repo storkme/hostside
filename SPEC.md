@@ -377,7 +377,7 @@ and the steps' times are kept as histograms (*Metrics*).
  "profile": "deny-all", "profiles": ["deny-all"],
  "persistent": false, "vcpus": 2, "cwd": "/work/sandbox",
  "mem_mib": 512, "disk_mib": 2048, "mem_mb": 512, "disk_mb": 2048, "disk_used_bytes": 183500800,
- "timeout_ms": 600000, "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
+ "timeout_ms": 600000, "base": "<64 hex>", "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
  "created_at": "…", "last_used_at": "…", "expires_at": "…",
  "snapshot": null, "snapshot_expiry_ms": null}
 ```
@@ -409,6 +409,11 @@ answer, the list, a show and `/v1/status`.
   length: `expires_at` is when this session ends (an operator's lower
   `timeout_max_ms` or an `extend` makes them differ). It is `null` only for a
   sandbox from before the broker kept it.
+- `base` (HS-257) is the hash of the image its last boot ran on, as the runner's
+  guest object names it (docs/runner.md, *The image*), kept when it stops. A
+  resume that boots replaces it. It is `null` when the runner named none for
+  that boot, and for a sandbox last booted before the broker kept it. The
+  host's image now is `/v1/status`'s `base`.
 - `profiles` is the list of profiles the sandbox is on, sorted by name, in
   every object; `profile` is its one name, there only when the list has one
   (*Profiles that compose*, *The key rule*). So a sandbox on one profile
@@ -890,6 +895,8 @@ the key has neither key and every key below, as before.
 {
   "version": "0.3.0",
   "commit": "7d36640",
+  "arch": "x86_64",
+  "base": "<64 hex>",
   "client": "assistant",
   "cap_group": "assistant",
   "budget": "assistant",
@@ -962,6 +969,12 @@ the key has neither key and every key below, as before.
   stamped with it (`HOSTSIDE_BUILD_COMMIT`, docs/install.md); it is `null` for a build that was
   not. A broker from before these keys sends neither, and a client then has no host version
   to show. They are the broker's, not the client program's: `hostside --version` says that.
+- `arch` and `base` (HS-257) are what this client's sandboxes run on: its runner's
+  architecture, `x86_64` or `aarch64` (the words `uname -m` uses), and the hash of the image the
+  runner boots now, which an environment's `stale` is judged by. Both are the sweep's last
+  reading of the runner's health (*Stale*) and always there, `null` when the broker has none (the
+  sweep is off, or has not read it yet), and `arch` is also `null` for a runner from before it, or
+  one that names another word. A broker from before these keys sends neither.
 - `profile_networks` has one entry for each name in `profiles` (always, for every client:
   `deny-all` is always there, so it is never empty), saying what the operator's config says of
   that profile: `{"allow": [hosts]}` for a profile with an allow list (the hosts, lowercased and
@@ -2809,7 +2822,7 @@ writing them again.
 {"name": "rust-web", "build": 3, "built_ms": 1797066720000,
  "made_from": "sw-chatbot-a-12",
  "from": {"name": "rust-base", "build": 2},
- "base": "<64 hex>", "recipe": "<64 hex>", "disk_mib": 8192,
+ "base": "<64 hex>", "arch": "x86_64", "recipe": "<64 hex>", "disk_mib": 8192,
  "disk_used_bytes": 3649999872, "stale": false,
  "sandbox": {"profile": "deps-rust", "mem_mib": 1536,
              "persistent": true, "snapshot_expiry_ms": 604800000}}
@@ -2839,6 +2852,10 @@ writing them again.
   *The API*), or `null` when that boot came before the runner recorded one.
   It is what the build ran on, not what the runner says later, and it
   changes only with a new build.
+- `arch` (HS-257) is the architecture of the runner that holds its disk, as
+  `/v1/status` gives a client its runner's, and `null` as there. It is read, not
+  recorded: a disk never leaves its runner. Nothing is refused by it, and
+  `stale` does not read it.
 - `recipe` is the 64 lowercase hex the client gave, or `null`. The broker
   stores and returns it and never checks it. `hostside environment build`
   sends the SHA-256 of its recipe directory (the files of an `include` as
@@ -4205,7 +4222,8 @@ notice is its own business.
   persistent, vcpus, `mem_mb`,
   `disk_mb`, created, last_used, status, `timeout_ms` (the create's or the last resume's that gave one: a
   resume's lifetime) and `env` (JSON, under every command's), `work` (the
-  workspace as the agent found it at the last boot), `snapshot_*` (the kept
+  workspace as the agent found it at the last boot), `base` (the image of the
+  last boot, *The sandbox object*), `snapshot_*` (the kept
   workspace: its size, its expiry, the create's `snapshot_expiry_ms`), and
   when the running session started and times out (for extend's lifetime
   cap), active `grants` (JSON names), `grant_scopes` and `grant_limits`

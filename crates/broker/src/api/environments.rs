@@ -38,6 +38,7 @@ pub(crate) fn object(app: &App, e: &Env) -> Value {
         "built_ms": e.built_ms,
         "made_from": e.made_from,
         "base": e.base,
+        "arch": app.runner_arch(&e.runner),
         "recipe": e.recipe,
         "disk_mib": e.disk_mb,
         "disk_used_bytes": e.disk_used_bytes,

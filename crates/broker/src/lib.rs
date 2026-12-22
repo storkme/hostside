@@ -152,6 +152,8 @@ pub struct App {
     /// The image each runner's health named at the sweep's last read of it (`runner_image`):
     /// absent until the first read, `None` for a runner that reports none.
     images: Mutex<HashMap<String, Option<String>>>,
+    /// The architecture each runner's health named (HS-257), kept as `images` is.
+    arches: Mutex<HashMap<String, Option<String>>>,
     /// Whether each runner's health said it keeps connection records (`connection_audit`,
     /// HS-111) at the sweep's last read of it: absent until then, and false for a runner from
     /// before the field. A create or a start sends `audit_connections` only to one that said
@@ -445,6 +447,17 @@ impl App {
     /// The sweep's reading of a runner's health: its image, or none, replaces the last.
     pub(crate) fn set_runner_image(&self, runner: &str, image: Option<String>) {
         self.images.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), image);
+    }
+
+    /// The runner's architecture at the sweep's last read of it: `x86_64`, `aarch64`, or None
+    /// for no reading, a runner that sends none, and any other word.
+    pub(crate) fn runner_arch(&self, runner: &str) -> Option<String> {
+        self.arches.lock().unwrap_or_else(|e| e.into_inner()).get(runner).cloned().flatten()
+    }
+
+    pub(crate) fn set_runner_arch(&self, runner: &str, arch: Option<String>) {
+        let arch = arch.filter(|a| matches!(a.as_str(), "x86_64" | "aarch64"));
+        self.arches.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), arch);
     }
 
     /// Whether the runner's health said it keeps connection records (HS-111), at the sweep's
@@ -1299,7 +1312,8 @@ impl App {
             let tx = db.conn.unchecked_transaction()?;
             let recorded = db.session_end_recorded(&row.name, sid)?;
             // HS-251: the mark goes with the end, in this one transaction, whichever arm runs.
-            db.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![row.id])?;
+            // A boot whose answer was lost ran on the image the guest now names (HS-257).
+            db.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL, base = ?2 WHERE id = ?1", params![row.id, guest.image])?;
             let ended = match recorded {
                 true => None,
                 false => Some(self.session_ended(&db, row, sid, cause, Some(guest), connections)?),
@@ -2365,6 +2379,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         wait_join_gate: Default::default(),
         env_locks: Default::default(),
         images: Default::default(),
+        arches: Default::default(),
         audits: Default::default(),
         counts_seen: Default::default(),
         #[cfg(feature = "test-hooks")]
@@ -2674,6 +2689,7 @@ mod tests {
             wait_join_gate: Default::default(),
             env_locks: Default::default(),
             images: Default::default(),
+            arches: Default::default(),
             audits: Default::default(),
             counts_seen: Default::default(),
             #[cfg(feature = "test-hooks")]

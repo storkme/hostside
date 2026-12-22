@@ -321,7 +321,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "environment show",
         Io {
-            human: "one environment as `key  value` lines: build, built, made from, built on, base image, recipe, disk, stale, and one line per default (`default profile  P`, P several profiles joined by `+` when there are several; `default allow  H`, its own host names joined by `, `)",
+            human: "one environment as `key  value` lines: build, built, made from, built on, base image, arch, recipe, disk, stale, and one line per default (`default profile  P`, P several profiles joined by `+` when there are several; `default allow  H`, its own host names joined by `, `)",
             json: "GET /v1/environments/NAME: the broker's JSON as it came",
             ends: ORDINARY,
         },

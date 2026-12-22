@@ -4656,7 +4656,7 @@ def smoke_real_cli(cap_sock_path, model):
             safe_delete(cap_sock_path, name)
 
 
-ENV_KEYS = {"name", "build", "built_ms", "made_from", "base", "recipe", "disk_mib", "disk_used_bytes", "stale", "sandbox"}
+ENV_KEYS = {"name", "build", "built_ms", "made_from", "base", "arch", "recipe", "disk_mib", "disk_used_bytes", "stale", "sandbox"}
 
 
 def err_code(body):
@@ -6084,6 +6084,13 @@ def smoke_environments(sock_path, image_sha256):
         check("name and build: the name it was made under, and a build number", env.get("name") == E1 and isinstance(b1, int) and b1 > 0, f"name={env.get('name')} build={b1}")
         check("built_ms is the wall clock of the PUT", isinstance(env.get("built_ms"), int) and abs(env["built_ms"] - before * 1000) < 600000, f"built_ms={env.get('built_ms')} now_ms={int(before * 1000)}")
         check("made_from names the sandbox it took", env.get("made_from") == A, f"made_from={env.get('made_from')}")
+        # HS-257: the status and the environment name this host's architecture, the status the
+        # image it boots now, and the stopped sandbox the image its boot ran on.
+        machine = os.uname().machine
+        check("arch is this host's own, in the environment", env.get("arch") == machine, f"arch={env.get('arch')} uname={machine}")
+        st, now = call(sock_path, "GET", "/v1/status")
+        check("the status says the host's arch and the image it boots now", st == 200 and now.get("arch") == machine and bool(image_sha256) and now.get("base") == image_sha256, f"HTTP {st} arch={now.get('arch')} base={now.get('base')}")
+        check("the stopped sandbox's base is the image its boot ran on", bool(image_sha256) and sb.get("base") == image_sha256, f"base={sb.get('base')}")
         check(
             "base is the SHA-256 of the guest image file the proof printed before it started (the runner hashed the file its jail linked)",
             bool(image_sha256) and env.get("base") == image_sha256,

@@ -612,6 +612,8 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         "mem_mib": r.mem_mb, "disk_mib": r.disk_mb,
         "disk_used_bytes": live.and_then(|l| l.disk_used_bytes),
         "timeout_ms": r.timeout_ms,
+        // The image its last boot ran on (HS-257): null from before, or when the runner named none.
+        "base": r.base,
     });
     // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
     o = profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()));
@@ -1546,9 +1548,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         let tx = db.conn.unchecked_transaction()?;
         let promoted = db.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = ?1, last_used = ?2, net_since = ?3, reminded = ?2,
-             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7 WHERE id = ?8 AND status = 'starting'",
+             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7, base = ?9 WHERE id = ?8 AND status = 'starting'",
             params![sid, t, (plan.profile != Profile::DenyAll).then_some(t), started_ms,
-                    guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id],
+                    guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id, guest.image],
         )? == 1;
         if !promoted {
             // Rolled back with the transaction: nothing of this session is written to a row
@@ -3841,6 +3843,8 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         // of a running sandbox booted nothing, and the session's names stand as they are.
         if !already_running {
             db.set_own(row.id, &own_caps)?;
+            // The image this boot ran on (HS-257); a running sandbox's resume boots nothing.
+            db.conn.execute("UPDATE sandboxes SET base = ?1 WHERE id = ?2", params![started.image, row.id])?;
         }
         tx.commit()?;
         db.resuming.remove(&row.id);
@@ -5092,6 +5096,10 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         // commit it was built from (null if not). Both keys are always there, for every client.
         "version": crate::build_stamp::VERSION,
         "commit": crate::build_stamp::commit(),
+        // What its sandboxes run on (HS-257), as the sweep last read the runner's health: the
+        // architecture and the image's hash, null without a reading.
+        "arch": app.runner_arch(app.cfg.runner(client)),
+        "base": app.runner_image(app.cfg.runner(client)),
         "client": client,
         // The stable key keeps its name; a client with no budget has none.
         // `budget` is the config's word (2026-12-06), beside it, the same value.
@@ -5287,6 +5295,7 @@ mod tests {
             own: None,
             describe: None,
             boot_asked_ms: None,
+            base: None,
         }
     }
 

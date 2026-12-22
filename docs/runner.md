@@ -552,7 +552,9 @@ change of grants is `internal` as before, an own refusal included). An answer th
 refused the registration: refused`: nothing of it goes on, not its place,
 not a last word that is merely plain (which went on as the word until
 2026-12-18), to the caller or the log. A failed `clear` drops the
-registration connection and retries the clear before freeing the slot. A
+registration connection and retries the clear before freeing the slot (a
+reply that only came late retires the connection instead of dropping it,
+as below). A
 line of a `set` over 256 KiB (the gateway's limit) is not sent, and the
 call fails as a refused one (`boot_failed`, no word). An ordinary `set`
 whose connection drops before its answer goes again on a connection of its
@@ -573,7 +575,14 @@ the runner, and asked for again at the next reconnect; the other slots'
 sets go on. A network read (`GET /v1/vms/{id}/network`) sends `counts`,
 which reads the slot's counters and changes nothing; a failed one drops the
 connection (the next call reconnects, claims and sets again) and the read
-fails, and a refused one fails the read alone.
+fails — a reply that only came late retires the connection instead of
+dropping it, as below — and a refused one fails the read alone.
+A reply that does not come in time on a standing connection — a `set`'s, a
+`clear`'s or a `counts`' — fails
+the call, and the runner holds that connection open, unused, until the
+immediate reconnect's `claim` is answered or fails, so that the other
+running sandboxes' calls go on (HS-207; [cap.md](cap.md), *A reply lost to
+the timeout*).
 An unacknowledged `clear` does not hold the slot: a slot's uid is of use only
 to a front the runner started, and it starts one only after a `set` the
 gateway acknowledged, which replaces whatever the slot's record was. What the
@@ -864,7 +873,8 @@ at the defaults. The count takes a reconnect as having no slot to set; a
 reconnect is `1 + slots` round trips, each under the reply timeout (5 s),
 and a `clear` more for each set the gateway refuses, so an end that
 reconnects with other slots running, to a slow gateway, can take 5 s more
-a slot than the read waits. The read's wait does not stretch with it: an
+a slot than the read waits. The read's wait does
+not stretch with it: an
 end that is over within the wait has its end's counts answered; one that
 outlasts it is `internal` (the broker's `broker_upstream`), and the end
 goes on to its end. No swap is ever under way in an end (both hold

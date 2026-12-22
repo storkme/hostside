@@ -1054,6 +1054,44 @@ mod tests {
         assert!(matches!(t.lookup(920000, "a.read"), Lookup::Nobody));
     }
 
+    /// HS-207: what the gateway does while a runner holds a timed-out connection across the
+    /// next claim alone. A call is in flight on slot A under connection 1; connection 2 (the
+    /// same runner process, its claim naming A at its generation and slot B not at all) is
+    /// taken while connection 1 stands: A and the call in flight under it become connection
+    /// 2's, and B — a slot connection 2 did not name — has had its fired at the claim. Then
+    /// connection 1's end (the runner closing the retired connection the moment the claim was
+    /// answered) takes nothing of connection 2's: the call's cancel has not fired, A is served
+    /// from connection 2 on, and connection 1's words are not taken any more.
+    #[test]
+    fn a_claim_before_the_old_connection_s_end_keeps_the_named_call_and_ends_only_the_unnamed() {
+        let (t, m) = (SlotTable::new(), menu());
+        t.claim(1, ONE_RUNNER, &[]).unwrap();
+        t.set(1, raw(slot(0, 920000, "s-a", json!({"a.read": {}}))), &m).unwrap();
+        t.set(1, raw(slot(1, 920001, "s-b", json!({"a.read": {}}))), &m).unwrap();
+        let a_call = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();
+        let b_call = granted(&t, 920001, "a.read").unwrap().cancel.subscribe();
+
+        // The reconnect (a retired connection held open): connection 2 names slot 0 at its
+        // generation, and not slot 1.
+        assert_eq!(t.claim(2, ONE_RUNNER, &[(0, 1)]), Ok(1));
+        assert!(!*a_call.borrow(), "the call in flight under the named slot goes on");
+        assert!(*b_call.borrow(), "a slot connection 2 did not name has had its fired, at the claim");
+        // Connection 1's end takes nothing of connection 2's.
+        assert_eq!(t.drop_conn(1), 0);
+        assert!(!*a_call.borrow());
+        assert!(granted(&t, 920000, "a.read").is_some());
+        // From here connection 2 has the say, and connection 1 has none.
+        assert_eq!(t.set(1, raw(slot(2, 920002, "s-c", json!({}))), &m).unwrap_err(), "stale connection");
+        t.set(2, raw(slot(0, 920000, "s-a", json!({"a.read": {}}))), &m).unwrap();
+        assert!(granted(&t, 920000, "a.read").is_some());
+        assert!(!*a_call.borrow(), "the re-registered grant is the one the call was made under");
+        // And connection 2's end is the runner's end: everything goes.
+        let live = granted(&t, 920000, "a.read").unwrap().cancel.subscribe();
+        assert_eq!(t.drop_conn(2), 1);
+        assert!(*live.borrow());
+        assert!(t.is_empty());
+    }
+
     /// One runner process at a time ([`ANOTHER_RUNNER`]). The gateway knows a caller by its
     /// uid, and every runner numbers its slots from the same base: with two live runners on one
     /// gateway, B's `set` would register B's grants under the uid A's guest runs as, and A's

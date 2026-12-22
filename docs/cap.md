@@ -607,6 +607,26 @@ with it. The entry's generation is the one it was set with, so a slot the
 gateway still holds as it was, set by this process, is kept, not made
 anew, and its calls and counters survive the reconnect.
 
+**A reply lost to the timeout** (HS-207). When an ordinary round trip on a
+standing connection — a `set`, a `clear` or a `counts` — gets no reply
+within the reply timeout, the connection itself stands: the line may have
+gone and the reply may only be late. The runner retires the connection
+rather than closing it: it never writes to it or reads from it again (its
+late reply would be taken for another line's), and it holds it open across
+the immediate reconnect's `claim` alone, so the gateway keeps the slots
+that connection still holds — the calls of every other running sandbox
+with them — until the claim has moved the slots it names to the new
+connection. The retired connection is closed the moment the claim is
+answered, or as soon as that one attempt fails, whichever is first; with
+no active slot to reconnect for, at once. What closed
+the connection before (it dropped, a reply that does not read, a refused
+`clear`) closes it at once still. The slot whose reply
+was lost behaves as it does today: a narrowing `set`, a revoke or a
+`clear` has left the runner's map, so the claim does not name it and the
+gateway ends it; a keys-only renewal keeps the keys it sent. The call
+fails, and its answer comes before any reconnect, so what its caller waits
+for and when are unchanged.
+
 **The line limit.** Both sides take a line of at most 256 KiB. The gateway,
 on a longer one, ends the connection and answers nothing. The runner bounds
 what it writes: a line over the limit is not sent. A `set` of the sequence

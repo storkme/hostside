@@ -35,7 +35,8 @@ The landing page tells this with pictures. The broker has no
 model in it and never reads command output it is not streaming to the client
 that asked.
 
-**Status: alpha.** It is self-hosted and runs on Linux with KVM only (x86-64).
+**Status: alpha.** It is self-hosted and runs on Linux with KVM only (x86-64
+or arm64; on arm64 it has been tested on one machine type, AWS Graviton2).
 It has had no outside security review and has not been audited. Read
 [Security](#security) before you rely on it for anything.
 
@@ -67,7 +68,7 @@ A create boots a guest in about
 
 ## Requirements
 
-- Linux on x86-64 with KVM: `/dev/kvm`, and cgroups v2. A guest's vsock needs
+- Linux on x86-64 or arm64 with KVM: `/dev/kvm`, and cgroups v2. A guest's vsock needs
   no module or device on the host (it is Firecracker's own, over a Unix
   socket in the guest's jail), so `vhost_vsock` may stay unloaded. The
   runner runs as root (Firecracker's jailer needs it: it chroots and drops
@@ -76,14 +77,14 @@ A create boots a guest in about
 - Docker, to build the guest image and to run the live proof.
 - Rust 1.100.1, through rustup: `rust-toolchain.toml` pins it, and rustup
   installs it at the first `cargo` in the checkout. Add the
-  `x86_64-unknown-linux-musl` target for `hostside-agent`
-  (`rustup target add x86_64-unknown-linux-musl`). CI, a release and the
+  musl target of your architecture for `hostside-agent`
+  (`rustup target add "$(uname -m)-unknown-linux-musl"`). CI, a release and the
   guest image all build with that one version; the workspace uses edition
   2021.
 - `image/fetch-kernel.sh` downloads Firecracker's CI kernel 6.18.62 (28 MB)
   from `s3.amazonaws.com`, checked against a SHA-256 pinned in the script,
-  and Firecracker v1.18.0 from its GitHub release, checked against the
-  published sum. Both go into `~/.cache/hostside/` by default
+  and Firecracker v1.18.0 from its GitHub release, checked against
+  SHA-256s pinned there too. Both go into `~/.cache/hostside/` by default
   (`$XDG_CACHE_HOME/hostside/` if that is set).
 - Disk, roughly: 5 GB for a release build's `target/`, 2.2 GB for the docker
   image, and 1.6 GB for the guest's filesystem (`image/out/sandbox-base.ext4`,
@@ -154,8 +155,8 @@ the shape of keys and tokens in the tree; CI runs it, and
 [scripts/kvm_proof.sh](scripts/kvm_proof.sh) is the live proof: real
 Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
 front, the broker and the gateway, inside a docker container that holds the
-runner unit's capabilities and `/dev/kvm`, with docker's seccomp profile off
-for the container (it is not `--privileged`), with a stand-in
+runner unit's capabilities and `/dev/kvm`, with docker's seccomp and
+AppArmor profiles off for the container (it is not `--privileged`), with a stand-in
 code host in GitHub's place. It runs `scripts/cap_smoke.py` across its
 phases. A default run leaves out the last one, which runs Anthropic's CLI in
 a guest against the stand-in model API: it needs that CLI's executable, named

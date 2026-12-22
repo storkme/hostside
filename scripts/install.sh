@@ -32,6 +32,13 @@ umask 022
 
 FC_VERSION="v1.18.0"
 KERNEL_NAME="vmlinux-6.18.62"
+# Firecracker's build for this host (image/fetch-kernel.sh fetches the same one). Anything else is
+# refused by run_install, so that --uninstall and the like still work elsewhere.
+case "$(uname -m)" in
+    x86_64) FC_ARCH="x86_64" ;;
+    aarch64 | arm64) FC_ARCH="aarch64" ;;
+    *) FC_ARCH="" ;;
+esac
 IMAGE_NAME="sandbox-base.ext4"
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -1580,12 +1587,16 @@ compat_snippet_refresh() {
 
 run_install() {
     local target_release="${REPO_ROOT}/target/release"
-    local fc_dir="${CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-x86_64"
+    local fc_dir="${CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}"
     local kernel_src="${CACHE}/kernel/${KERNEL_NAME}"
     local image_src="${REPO_ROOT}/image/out/${IMAGE_NAME}"
     local deploy_dir="${REPO_ROOT}/deploy"
 
     local problems=()
+
+    if [ -z "$FC_ARCH" ]; then
+        problems+=("unsupported architecture $(uname -m): Firecracker is installed for x86_64 and aarch64 hosts")
+    fi
 
     # Under --dry-run nothing of systemd is run (its tools are printed, systemctl is
     # asked only where it is there), so a host without it can preview an install: the
@@ -1641,7 +1652,7 @@ run_install() {
     done
 
     local fc_bin
-    for fc_bin in "jailer-${FC_VERSION}-x86_64" "firecracker-${FC_VERSION}-x86_64"; do
+    for fc_bin in "jailer-${FC_VERSION}-${FC_ARCH}" "firecracker-${FC_VERSION}-${FC_ARCH}"; do
         if [ ! -f "${fc_dir}/${fc_bin}" ]; then
             problems+=("missing ${fc_dir}/${fc_bin} (fetch with: image/fetch-kernel.sh; or pass --cache DIR)")
         elif [ ! -x "${fc_dir}/${fc_bin}" ]; then
@@ -1847,8 +1858,8 @@ run_install() {
     install_upgrade 0755 "${target_release}/hostside-runner" /opt/hostside-runner/hostside-runner
     install_upgrade 0755 "${target_release}/hostside-proxy" /opt/hostside-runner/hostside-proxy
     install_upgrade 0755 "${target_release}/hostside-gateway-front" /opt/hostside-runner/hostside-gateway-front
-    install_upgrade 0755 "${fc_dir}/jailer-${FC_VERSION}-x86_64" /opt/hostside-runner/jailer
-    install_upgrade 0755 "${fc_dir}/firecracker-${FC_VERSION}-x86_64" /opt/hostside-runner/firecracker
+    install_upgrade 0755 "${fc_dir}/jailer-${FC_VERSION}-${FC_ARCH}" /opt/hostside-runner/jailer
+    install_upgrade 0755 "${fc_dir}/firecracker-${FC_VERSION}-${FC_ARCH}" /opt/hostside-runner/firecracker
     install_upgrade 0755 "${target_release}/hostside-gateway" /opt/hostside-gateway/hostside-gateway
     for name in "${PATH_LINKS[@]}"; do
         case " ${foreign_links} " in

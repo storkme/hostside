@@ -55,7 +55,7 @@ and a change to docs alone skips the Rust steps. The top of
 
 In a hostside sandbox the script refuses to start (exit 2): the image's Rust
 toolchain is on the guest's read-only root and has no
-`x86_64-unknown-linux-musl` target, so the guest agent's static build cannot
+musl target, so the guest agent's static build cannot
 run there. The other four steps can. Size the sandbox and fetch the
 dependencies first as [docs/cli.md](docs/cli.md), *A build in a sandbox*,
 says, then:

@@ -14,6 +14,7 @@ crates.io-index        # Cargo.lock: the registry index's name inside the source
 registry.npmjs.org     # deploy/config.toml: the deps-npm profile, a public registry
 archive.ubuntu.com     # deploy/config.toml: the deps-e2e profile, a public archive
 security.ubuntu.com    # deploy/config.toml: the deps-e2e profile, a public archive
+ports.ubuntu.com       # deploy/config.toml: the deps-e2e profile, a public archive (arm64 packages)
 pypi.org               # deploy/config.toml: the deps-py profile, a public registry
 files.pythonhosted.org # deploy/config.toml: the deps-py profile, a public registry
 api.vercel.com         # SPEC.md and contract/: the recorded Vercel contract, its public API

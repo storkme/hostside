@@ -18,7 +18,7 @@ pinned in `Dockerfile` (the apt packages are the archive's of the day):
 | apt | git 2.43.0, python3 3.12.3 with python3-venv, pip 24.0, sudo 1.9.15p5, curl, ca-certificates, e2fsprogs 1.47.0 (`e2fsck`, `mke2fs`), xz-utils, gcc 13.3.0 with libc6-dev, make 4.3, g++ 13.3.0, cmake 3.28.3, pkg-config (pkgconf 1.8.1), python3-dev (`Python.h`, `python3-config`), libssl-dev 3.0.13, libpq-dev 16.15 (`pg_config`), less, bc, time (`/usr/bin/time`), jq 1.7, ripgrep 14.1.0 (`rg`) |
 | Rust | 1.100.1 (released 2026-11-27): rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0c 2026-11-05), the minimal profile with the `rustfmt` and `clippy` components of the same toolchain (rustfmt 1.11.0-stable, clippy 0.1.100, both of rustc's commit: the two tools are in the image, and a project's dependencies, which `cargo clippy` has to build, still come from a registry, by the profile), by rustup 1.29.0; under `/usr/local/rustup` and `/usr/local/cargo`, world-readable, first on `PATH` |
 | Node | 24.22.3 with npm 11.19.1 and the tarball's own corepack, under `/usr/local/node`; `node`, `npm`, `npx` and `corepack` linked into `/usr/local/bin`; npm's prefix is `/usr/local`. corepack fetches the package manager a project names from the npm registry, so it needs a profile that reaches it. Node's headers, which `node-gyp` builds a native addon against, are the tarball's own (`/usr/local/node/include`), and `sandbox` and `root` each have node-gyp's directory for them ready, `~/.cache/node-gyp/24.22.3` (a link to the headers and node-gyp's `installVersion`), so npm's node-gyp and pnpm's build an addon with no flag and without fetching them from `nodejs.org` |
-| pnpm | 12.25.1, a native executable, preinstalled so it runs with no network: the registry's `pnpm` and `@pnpm/exe.linux-x64` tarballs, each checked against a SHA-256 in `Dockerfile`, under `/usr/local/lib/node_modules/pnpm`; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. It is the pnpm that runs whatever a project's `packageManager` names (`pmOnFail: ignore` in `~/.config/pnpm/config.yaml` of `sandbox` and of `root`): `docs/engine.md` says why, and the way back |
+| pnpm | 12.25.1, a native executable, preinstalled so it runs with no network: the registry's `pnpm` and `@pnpm/exe.linux-x64` (`linux-arm64` on arm64) tarballs, each checked against a SHA-256 in `Dockerfile`, under `/usr/local/lib/node_modules/pnpm`; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. It is the pnpm that runs whatever a project's `packageManager` names (`pmOnFail: ignore` in `~/.config/pnpm/config.yaml` of `sandbox` and of `root`): `docs/engine.md` says why, and the way back |
 | the agent and helpers | `hostside-agent`, `git-remote-cap`, `hostside-gateway-relay`, `hostside-cap-mcp` and `hostside-pty`, static (musl), stripped, under `/usr/local/bin/`, root's |
 | the user | `sandbox`, uid and gid 1000, home `/home/sandbox`, bash, passwordless sudo |
 | `/etc/hosts` | `localhost`, and `sandbox` on `127.0.1.1`: the guest's hostname, which the agent sets at boot. Written by `build.sh`, not `Dockerfile` (docker mounts its own at run time) |
@@ -81,7 +81,7 @@ mounts the workspace there. No environment but `LANG`, `RUSTUP_HOME`,
 image/build.sh
 ```
 
-It needs docker, cargo with the `x86_64-unknown-linux-musl` target installed,
+It needs docker, cargo with the host's musl target (`x86_64-` or `aarch64-unknown-linux-musl`) installed,
 and `strip`. Steps, each timed: the agent (four cores), `docker build`, then
 `docker export` untarred and `mke2fs -d` as root inside a container of the
 image itself (the files must keep their owners, which only root can give
@@ -107,7 +107,7 @@ boot by the protocol's version (docs/engine.md, *The version*).
 
 ## How big it is
 
-With the numbers of the last build (`build.sh` prints them):
+With the numbers of the last x86-64 build (`build.sh` prints them):
 
 - the agent, stripped: 1 086 144 bytes, a static-pie x86-64 ELF;
 - the root filesystem: 24 362 entries, 20 449 files, 426 163 of its 1 048 576

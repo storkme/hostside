@@ -2252,7 +2252,7 @@ Profiles agreed so far:
 | `deny-all` | nothing, including DNS | everyone |
 | `github` | `github.com` only (a traced `git clone --depth 1` touched no other host) | the bot |
 | `deps-npm` | `registry.npmjs.org` | the assistant; the bot |
-| `deps-e2e` | `archive.ubuntu.com`, `security.ubuntu.com`, `registry.npmjs.org` | a client that installs system and npm packages before its tree goes in. The image's apt sources are `https://` already, and apt goes through the bridge (docs/engine.md, *The image*). |
+| `deps-e2e` | `archive.ubuntu.com`, `security.ubuntu.com`, `ports.ubuntu.com` (where Ubuntu keeps its arm64 packages), `registry.npmjs.org` | a client that installs system and npm packages before its tree goes in. The image's apt sources are `https://` already, and apt goes through the bridge (docs/engine.md, *The image*). |
 | `deps-rust` | `index.crates.io`, `static.crates.io` | the bot |
 | `deps-py` | `pypi.org`, `files.pythonhosted.org` | the bot |
 

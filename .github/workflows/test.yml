@@ -3,7 +3,8 @@
 # scrub/README.md), the changelog check, the site build's check and tests,
 # then the workspace's tests, the guest agent's static (musl) build, as
 # image/build.sh builds it, and a compile check of the `hostside` CLI for macOS
-# (aarch64-apple-darwin; type-checks only, nothing links or runs there). One job, because each job is billed as at least a
+# (aarch64-apple-darwin; type-checks only, nothing links or runs there) and of the
+# guest binaries for aarch64 musl (also type-checks only: no cross linker). One job, because each job is billed as at least a
 # whole minute and the scrub steps take seconds. The runner is an unprivileged
 # user, as the tests expect (the gateway, the proxy and the capability front
 # each refuse root). Nothing here holds a secret.
@@ -81,7 +82,7 @@ jobs:
       - if: steps.reuse.outputs.reuse != 'true'
         run: python3 -m unittest scripts/site/test_build.py
       - if: steps.changes.outputs.rust == 'true'
-        run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin
+        run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin
       # Cargo's registry and target dir, keyed on the toolchain and Cargo.lock,
       # on GitHub's runners only. Only main saves it; a pull request reads
       # main's. A stale cache can slow a run, never pass one.
@@ -99,6 +100,10 @@ jobs:
         run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl
       - if: steps.changes.outputs.rust == 'true'
         run: cargo check -p hostside --target aarch64-apple-darwin --locked
+      - if: steps.changes.outputs.rust == 'true'
+        run: cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp
+      - if: steps.changes.outputs.rust == 'true'
+        run: cargo check --locked --target aarch64-unknown-linux-musl -p hostside --bin hostside-pty
       # The mark scripts/ci_reuse.py looks for: every step above ran and passed
       # on exactly this pull request head's tree. Keep it the last step.
       - name: reusable

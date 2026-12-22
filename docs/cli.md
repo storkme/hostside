@@ -1807,8 +1807,8 @@ hostside run "$box" --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEB
 ```
 
 The image's Rust toolchain has one target, the guest's own
-(`x86_64-unknown-linux-gnu`), and it is on the read-only root, so a target
-cannot be added to it in a sandbox: a build for `x86_64-unknown-linux-musl`
+(`x86_64-unknown-linux-gnu`, or `aarch64-` on an arm64 host), and it is on the read-only root, so a target
+cannot be added to it in a sandbox: a build for a musl target
 does not run there.
 [CONTRIBUTING.md](../CONTRIBUTING.md) says which of hostside's own checks run
 in one.

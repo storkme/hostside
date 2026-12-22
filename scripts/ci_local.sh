@@ -41,7 +41,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
 
-SETUP="rustup toolchain install && rustup target add x86_64-unknown-linux-musl aarch64-apple-darwin"
+SETUP="rustup toolchain install && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin"
 CI_ONLY=(
   "python3 scripts/ci_reuse.py"
   "scripts/ci_changes.sh"
@@ -58,6 +58,8 @@ STEPS=(
   "cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
   "cargo check -p hostside --target aarch64-apple-darwin --locked"
+  "cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp"
+  "cargo check --locked --target aarch64-unknown-linux-musl -p hostside --bin hostside-pty"
 )
 
 # The workflow's steps, one command a line. A multi-line step (`run: |`) is
@@ -89,7 +91,7 @@ if [ "$(id -u)" = 0 ]; then
   echo "ci_local: run as an unprivileged user (the gateway, the proxy and the capability front refuse root)" >&2
   exit 2
 fi
-for t in x86_64-unknown-linux-musl aarch64-apple-darwin; do
+for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
   if ! rustup target list --installed 2>/dev/null | grep -qx "$t"; then
     echo "ci_local: the $t target is not installed: rustup target add $t" >&2
     exit 2

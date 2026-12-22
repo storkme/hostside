@@ -28,7 +28,7 @@ files are unchanged and the stack's logs follow it, so search the output for `Su
 - **Against:** real microVMs, and two stand-ins: one for the code host (`scripts/mock_github.py`) and
   one for the model API (`scripts/mock_model_api.py`). It does not exercise a tracker or any other
   MCP service: those are under *Checked against real services* below.
-- **Run it:** [the README, "Try it"](../README.md#try-it). It needs Linux on x86-64
+- **Run it:** [the README, "Try it"](../README.md#try-it). It needs Linux on x86-64 or arm64
   with KVM, Docker and Rust, and about 9 GB.
 
 ### The tests

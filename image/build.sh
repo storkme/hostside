@@ -56,11 +56,19 @@ cap_mcp=$agent_dir/hostside-cap-mcp
 hostside_pty=$agent_dir/hostside-pty
 out=$agent_dir/out/sandbox-base.ext4
 target_dir=${CARGO_TARGET_DIR:-target}
-agent_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-agent
-git_remote_cap_target=$target_dir/x86_64-unknown-linux-musl/release/git-remote-cap
-cap_relay_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-gateway-relay
-cap_mcp_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-cap-mcp
-hostside_pty_target=$target_dir/x86_64-unknown-linux-musl/release/hostside-pty
+# The guest is of the host's architecture: docker builds the image natively
+# and Firecracker runs it on the same one (an aarch64 host needs an aarch64
+# image, as `image/fetch-kernel.sh` fetches an aarch64 kernel for it).
+case "$(uname -m)" in
+    x86_64) musl_target=x86_64-unknown-linux-musl ;;
+    aarch64 | arm64) musl_target=aarch64-unknown-linux-musl ;;
+    *) echo "build.sh: unsupported architecture $(uname -m) (x86_64 or aarch64)" >&2; exit 2 ;;
+esac
+agent_target=$target_dir/$musl_target/release/hostside-agent
+git_remote_cap_target=$target_dir/$musl_target/release/git-remote-cap
+cap_relay_target=$target_dir/$musl_target/release/hostside-gateway-relay
+cap_mcp_target=$target_dir/$musl_target/release/hostside-cap-mcp
+hostside_pty_target=$target_dir/$musl_target/release/hostside-pty
 
 # Runs a step and prints its wall time, in seconds.
 step() {
@@ -97,13 +105,13 @@ fi
 # would otherwise be free to replace them in between.
 build_agent() {
     # --locked: the crates Cargo.lock names and no others, as CI builds them.
-    taskset -c 0-3 cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl -j 4
+    taskset -c 0-3 cargo build --release --locked -p hostside-agent --target "$musl_target" -j 4
     # hostside-cap-mcp is a crate of its own (standard library and serde_json): an agent CLI starts it as a stdio MCP server.
-    taskset -c 0-3 cargo build --release --locked -p hostside-cap-mcp --target x86_64-unknown-linux-musl -j 4
+    taskset -c 0-3 cargo build --release --locked -p hostside-cap-mcp --target "$musl_target" -j 4
     # hostside-pty stays in the hostside package (it shares frame.rs and the
     # tests run the real binary): the musl build compiles the package's
     # dependencies once, and the binary itself links only libc.
-    taskset -c 0-3 cargo build --release --locked -p hostside --bin hostside-pty --target x86_64-unknown-linux-musl -j 4
+    taskset -c 0-3 cargo build --release --locked -p hostside --bin hostside-pty --target "$musl_target" -j 4
     cp "$agent_target" "$agent"
     cp "$git_remote_cap_target" "$git_remote_cap"
     cp "$cap_relay_target" "$cap_relay"

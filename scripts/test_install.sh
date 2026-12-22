@@ -19,6 +19,11 @@ set -euo pipefail
 
 FC_VERSION="v1.18.0"
 KERNEL_NAME="vmlinux-6.18.62"
+# install.sh uses the Firecracker build of the host's architecture, so the fake cache holds that one.
+case "$(uname -m)" in
+    aarch64 | arm64) FC_ARCH="aarch64" ;;
+    *) FC_ARCH="x86_64" ;;
+esac
 IMAGE_NAME="sandbox-base.ext4"
 
 fail() {
@@ -77,7 +82,7 @@ mkdir -p \
     "${FAKE_REPO}/target/release" \
     "${FAKE_REPO}/image/out" \
     "${FAKE_CACHE}/kernel" \
-    "${FAKE_CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-x86_64" \
+    "${FAKE_CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}" \
     "$STAGE" \
     "$DRY_STAGE" \
     "$EMPTY_CACHE"
@@ -141,10 +146,10 @@ write_fake_artifacts() {
         printf '%s-%s\n' "$tag" "$bin" > "${FAKE_REPO}/target/release/${bin}"
         chmod 0755 "${FAKE_REPO}/target/release/${bin}"
     done
-    local fc_dir="${FAKE_CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-x86_64"
-    printf '%s-jailer\n' "$tag" > "${fc_dir}/jailer-${FC_VERSION}-x86_64"
-    printf '%s-firecracker\n' "$tag" > "${fc_dir}/firecracker-${FC_VERSION}-x86_64"
-    chmod 0755 "${fc_dir}/jailer-${FC_VERSION}-x86_64" "${fc_dir}/firecracker-${FC_VERSION}-x86_64"
+    local fc_dir="${FAKE_CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}"
+    printf '%s-jailer\n' "$tag" > "${fc_dir}/jailer-${FC_VERSION}-${FC_ARCH}"
+    printf '%s-firecracker\n' "$tag" > "${fc_dir}/firecracker-${FC_VERSION}-${FC_ARCH}"
+    chmod 0755 "${fc_dir}/jailer-${FC_VERSION}-${FC_ARCH}" "${fc_dir}/firecracker-${FC_VERSION}-${FC_ARCH}"
 
     # Make kernel and guest image genuinely sparse so hole preservation is verified.
     printf '%s-kernel\n' "$tag" > "${FAKE_CACHE}/kernel/${KERNEL_NAME}"

@@ -85,10 +85,15 @@ RUN set -eu; \
 # `su`; plain sudo keeps them for the sandbox user). A guest-added http source
 # would still be refused (apt sends GET-absolute for http), but at the
 # bridge, fast, instead of hanging on a route that is not there.
+# On arm64 Ubuntu serves every suite, security included, from one host,
+# ports.ubuntu.com.
 RUN set -eu; \
     sed -i 's|^URIs: http://|URIs: https://|' /etc/apt/sources.list.d/ubuntu.sources; \
-    grep 'URIs: https://archive.ubuntu.com/ubuntu/' /etc/apt/sources.list.d/ubuntu.sources; \
-    grep 'URIs: https://security.ubuntu.com/ubuntu/' /etc/apt/sources.list.d/ubuntu.sources; \
+    case "$(uname -m)" in \
+        aarch64) grep 'URIs: https://ports.ubuntu.com/ubuntu-ports/' /etc/apt/sources.list.d/ubuntu.sources ;; \
+        *) grep 'URIs: https://archive.ubuntu.com/ubuntu/' /etc/apt/sources.list.d/ubuntu.sources; \
+           grep 'URIs: https://security.ubuntu.com/ubuntu/' /etc/apt/sources.list.d/ubuntu.sources ;; \
+    esac; \
     printf '%s\n' \
         'Acquire::https::Proxy "http://127.0.0.1:1080";' \
         'Acquire::http::Proxy "http://127.0.0.1:1080";' \
@@ -114,8 +119,14 @@ RUN set -eu; \
 ARG RUST_VERSION=1.100.1
 ARG RUSTUP_VERSION=1.29.0
 ARG RUSTUP_SHA256=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
+ARG RUSTUP_SHA256_AARCH64=9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792
 RUN set -eu; \
-    base="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu"; \
+    case "$(uname -m)" in \
+        x86_64) triple=x86_64-unknown-linux-gnu ;; \
+        aarch64) triple=aarch64-unknown-linux-gnu; RUSTUP_SHA256=$RUSTUP_SHA256_AARCH64 ;; \
+        *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    base="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/$triple"; \
     curl -sSfLo /tmp/rustup-init "$base/rustup-init"; \
     curl -sSfLo /tmp/rustup-init.sha256 "$base/rustup-init.sha256"; \
     echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -; \
@@ -149,9 +160,15 @@ RUN set -eu; \
 # so it works only where the guest's profile reaches that host.
 ARG NODE_VERSION=24.22.3
 ARG NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+ARG NODE_SHA256_ARM64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
 RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) node_arch=x64 ;; \
+        aarch64) node_arch=arm64; NODE_SHA256=$NODE_SHA256_ARM64 ;; \
+        *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac; \
     dist="https://nodejs.org/dist/v${NODE_VERSION}"; \
-    tarball="node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    tarball="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
     curl -sSfLo "$tarball" "${dist}/${tarball}"; \
     curl -sSfLo SHASUMS256.txt "${dist}/SHASUMS256.txt"; \
     echo "$NODE_SHA256  $tarball" | sha256sum -c -; \
@@ -167,7 +184,7 @@ RUN set -eu; \
 # pnpm, in the image so that it runs in a guest with no network. At this
 # version it is a native executable: the `pnpm` package is a wrapper (an install script
 # and the node-gyp pnpm hands to a build), and the executable is its optional
-# dependency `@pnpm/exe.linux-x64` (glibc), a package of the same version.
+# dependency `@pnpm/exe.linux-x64` (glibc; `linux-arm64` on aarch64), a package of the same version.
 # npm is not asked to resolve anything: the two tarballs come from the
 # registry by their names, each is checked against the SHA-256 pinned here
 # before it is unpacked, and they are laid out as `npm install -g pnpm` lays
@@ -180,12 +197,18 @@ RUN set -eu; \
 ARG PNPM_VERSION=12.25.1
 ARG PNPM_SHA256=afbe1c8fc39c80df66d6ae92fb7454ef4849b51396dbdc0d21fd9c09680d6369
 ARG PNPM_EXE_SHA256=d87a4f26827e8fb8e7f3f32ce67817980b0881ae716ccc94820e65ed7c46669b
+ARG PNPM_EXE_SHA256_ARM64=5af93b74d5cfbb4c8ce24de398f3bff6b24471322a547a9c2ad8380108c6e914
 RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) pnpm_arch=x64 ;; \
+        aarch64) pnpm_arch=arm64; PNPM_EXE_SHA256=$PNPM_EXE_SHA256_ARM64 ;; \
+        *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;; \
+    esac; \
     registry="https://registry.npmjs.org"; \
     dir=/usr/local/lib/node_modules/pnpm; \
-    exe="$dir/node_modules/@pnpm/exe.linux-x64"; \
+    exe="$dir/node_modules/@pnpm/exe.linux-${pnpm_arch}"; \
     curl -sSfLo pnpm.tgz "${registry}/pnpm/-/pnpm-${PNPM_VERSION}.tgz"; \
-    curl -sSfLo pnpm-exe.tgz "${registry}/@pnpm/exe.linux-x64/-/exe.linux-x64-${PNPM_VERSION}.tgz"; \
+    curl -sSfLo pnpm-exe.tgz "${registry}/@pnpm/exe.linux-${pnpm_arch}/-/exe.linux-${pnpm_arch}-${PNPM_VERSION}.tgz"; \
     echo "$PNPM_SHA256  pnpm.tgz" | sha256sum -c -; \
     echo "$PNPM_EXE_SHA256  pnpm-exe.tgz" | sha256sum -c -; \
     mkdir -p "$exe"; \

@@ -488,8 +488,8 @@ run_inner() {
     state_fs=$(stat -f -c %T /var/lib/hostside-runner 2>/dev/null) || state_fs="unknown (stat -f failed)"
     echo "proof: the runner's state is on a filesystem of type $state_fs"
 
-    install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-x86_64 /opt/hostside-runner/firecracker
-    install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-x86_64 /opt/hostside-runner/jailer
+    install -m 0755 -o 0 -g 0 /host/fc/firecracker-v1.18.0-$FC_ARCH /opt/hostside-runner/firecracker
+    install -m 0755 -o 0 -g 0 /host/fc/jailer-v1.18.0-$FC_ARCH /opt/hostside-runner/jailer
     install -m 0755 -o 0 -g 0 /host/bin/hostside-runner /opt/hostside-runner/hostside-runner
     install -m 0755 -o 0 -g 0 /host/bin/hostside-proxy /opt/hostside-runner/hostside-proxy
     install -m 0755 -o 0 -g 0 /host/bin/hostside-gateway-front /opt/hostside-runner/hostside-gateway-front
@@ -536,8 +536,8 @@ PYEOF
     chmod 0444 /var/lib/hostside-runner/images/vmlinux-6.18.62 /var/lib/hostside-runner/images/sandbox-base.ext4
 
     # HS-79: what runs is these copies; each must be the file the host named.
-    check_copy /opt/hostside-runner/firecracker firecracker-v1.18.0-x86_64
-    check_copy /opt/hostside-runner/jailer jailer-v1.18.0-x86_64
+    check_copy /opt/hostside-runner/firecracker "firecracker-v1.18.0-$FC_ARCH"
+    check_copy /opt/hostside-runner/jailer "jailer-v1.18.0-$FC_ARCH"
     check_copy /opt/hostside-runner/hostside-runner hostside-runner
     check_copy /opt/hostside-runner/hostside-proxy hostside-proxy
     check_copy /opt/hostside-runner/hostside-gateway-front hostside-gateway-front
@@ -2203,15 +2203,22 @@ CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside
 # compat(HS-36): the cache of the last release was named `sandbox-broker`; used while the new one is not there
 # (as image/fetch-kernel.sh and scripts/install.sh do).
 if [ ! -d "$CACHE" ] && [ -d "${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker" ]; then CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker; fi
-FC_DIR="$CACHE/firecracker-v1.18.0/release/release-v1.18.0-x86_64"
+# The host's architecture picks the Firecracker build (and the kernel image/fetch-kernel.sh fetched).
+case "$(uname -m)" in
+    x86_64) FC_ARCH=x86_64 ;;
+    aarch64 | arm64) FC_ARCH=aarch64 ;;
+    *) echo "kvm_proof: unsupported architecture $(uname -m) (x86_64 or aarch64)" >&2; exit 2 ;;
+esac
+export FC_ARCH
+FC_DIR="$CACHE/firecracker-v1.18.0/release/release-v1.18.0-$FC_ARCH"
 KERNEL_DIR="$CACHE/kernel"
 TAG=${HOSTSIDE_IMAGE_TAG:-sandbox-base:local}
 BIN_DIR=${HOSTSIDE_BIN_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}/release}
 IMAGE_DIR=${HOSTSIDE_IMAGE_DIR:-$ROOT/image/out}
 
 for req in \
-    "$FC_DIR/firecracker-v1.18.0-x86_64" \
-    "$FC_DIR/jailer-v1.18.0-x86_64" \
+    "$FC_DIR/firecracker-v1.18.0-$FC_ARCH" \
+    "$FC_DIR/jailer-v1.18.0-$FC_ARCH" \
     "$KERNEL_DIR/vmlinux-6.18.62" \
     "$IMAGE_DIR/sandbox-base.ext4" \
     "$BIN_DIR/hostsided" \
@@ -2251,7 +2258,7 @@ while IFS= read -r proof_f; do
     fi
 done <<< "$proof_names"
 proof_add proof_under "$IMAGE_DIR/sandbox-base.ext4" image/sandbox-base.ext4
-for proof_p in "$FC_DIR/firecracker-v1.18.0-x86_64" "$FC_DIR/jailer-v1.18.0-x86_64" "$KERNEL_DIR/vmlinux-6.18.62"; do
+for proof_p in "$FC_DIR/firecracker-v1.18.0-$FC_ARCH" "$FC_DIR/jailer-v1.18.0-$FC_ARCH" "$KERNEL_DIR/vmlinux-6.18.62"; do
     proof_add proof_used "$proof_p" "$proof_p"
 done
 proof_under=$(printf '%s' "$proof_under" | LC_ALL=C sort)
@@ -2684,6 +2691,7 @@ fi
 exec docker run --rm \
     --cgroupns=private \
     --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined \
     --cap-drop ALL \
     --cap-add CHOWN \
     --cap-add DAC_OVERRIDE \
@@ -2703,6 +2711,7 @@ exec docker run --rm \
     ${HOSTSIDE_CLAUDE_BIN:+-v "$HOSTSIDE_CLAUDE_BIN:/host/claude:ro"} \
     ${hold_args[@]+"${hold_args[@]}"} \
     ${state_args[@]+"${state_args[@]}"} \
+    -e FC_ARCH \
     -e HOSTSIDE_LIVE_CHECK \
     -e HOSTSIDE_LIVE_CHECK_ARGS \
     -e HOSTSIDE_PROOF_FILES_UNDER \

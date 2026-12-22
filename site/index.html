@@ -1212,7 +1212,7 @@
       </div>
       <div class="foot-hero">
         <p class="cta"><a class="btn" href="./docs/quickstart.html">Read the quickstart <span aria-hidden="true">→</span></a><a class="btn ghost" href="#player" data-go="player"><svg width="11" height="12" viewBox="0 0 11 12" aria-hidden="true"><path d="M1 0 11 6 1 12Z" fill="currentColor"/></svg> See a real session</a></p>
-        <p class="meta">Self-hosted · x86-64 Linux with KVM <span>· Apache-2.0 or MIT</span></p>
+        <p class="meta">Self-hosted · x86-64 or arm64 Linux with KVM <span>· Apache-2.0 or MIT</span></p>
       </div>
       <p class="wip">0.2.0 · Unaudited alpha: the API and config may change. <a href="#proven">Test status</a>.</p>
     </div>
@@ -1586,7 +1586,7 @@ last used    2026-12-20T22:30:25Z (now)</code></pre>
   <div class="tbl" tabindex="0" role="region" aria-label="Comparison with Claude Managed Agents, Claude Code on the web and Vercel Sandbox"><table class="matrix">
     <thead><tr><th></th><th class="us">hostside</th><th class="lite"><a href="https://platform.claude.com/docs/en/managed-agents/overview">Claude Managed Agents</a></th><th class="lite"><a href="https://code.claude.com/docs/en/claude-code-on-the-web">Claude Code on the web</a></th><th class="lite"><a href="https://vercel.com/docs/sandbox">Vercel Sandbox</a></th></tr></thead>
     <tbody>
-      <tr><th scope="row">Where it runs</th><td class="us" data-label="hostside">A Linux machine of yours (x86-64 with KVM)</td><td data-label="Claude Managed Agents">Anthropic's cloud, or your own worker with Claude on Anthropic's side</td><td data-label="Claude Code on the web">Anthropic's machines. On a host of yours in a beta for Team and Enterprise plans</td><td data-label="Vercel Sandbox">Vercel's machines</td></tr>
+      <tr><th scope="row">Where it runs</th><td class="us" data-label="hostside">A Linux machine of yours (x86-64 or arm64, with KVM)</td><td data-label="Claude Managed Agents">Anthropic's cloud, or your own worker with Claude on Anthropic's side</td><td data-label="Claude Code on the web">Anthropic's machines. On a host of yours in a beta for Team and Enterprise plans</td><td data-label="Vercel Sandbox">Vercel's machines</td></tr>
       <tr><th scope="row">Who holds your keys</th><td class="us" data-label="hostside">The host. It makes the call the sandbox asks for</td><td data-label="Claude Managed Agents">Registered once in a vault, referenced by ID when a session starts</td><td data-label="Claude Code on the web">A proxy attaches the GitHub token, and a secret per host for other APIs</td><td data-label="Vercel Sandbox">The firewall adds it as a header to requests for the domains you name</td></tr>
       <tr><th scope="row">Which agent</th><td class="us" data-label="hostside">Yours: Claude Code, Codex, agy, pi and opencode have each run in it</td><td data-label="Claude Managed Agents">Claude, through Anthropic's agent harness</td><td data-label="Claude Code on the web">Claude Code</td><td data-label="Vercel Sandbox">Your code, through an SDK</td></tr>
       <tr><th scope="row">Network</th><td class="us" data-label="hostside">No network device. Hosts you allow by name, through a proxy on the host; an opened list closes by itself (15 min unless you set another time).</td><td data-label="Claude Managed Agents">Hosts you list, or unrestricted. On your own worker, your own network policy</td><td data-label="Claude Code on the web">An allowlist of package registries and cloud domains. None or full on request</td><td data-label="Vercel Sandbox">Open. Deny-all, domain and CIDR rules on request</td></tr>
@@ -1608,7 +1608,7 @@ last used    2026-12-20T22:30:25Z (now)</code></pre>
   <ol class="gs">
     <li>
       <h3>What you need</h3>
-      <p>Linux on x86-64 with KVM (<code>/dev/kvm</code>), cgroups v2 and systemd to run it. To build it: Docker, and Rust through rustup (about 9 GB of disk for the build).</p>
+      <p>Linux on x86-64 or arm64 with KVM (<code>/dev/kvm</code>), cgroups v2 and systemd to run it. To build it: Docker, and Rust through rustup (about 9 GB of disk for the build).</p>
     </li>
     <li>
       <h3>Build and install</h3>
@@ -1712,7 +1712,7 @@ path_template = <span class="t-str">"/v1/search"</span></pre>
 image/build.sh          <i># the guest image</i>
 cargo build --release --locked
 scripts/kvm_proof.sh</pre>
-    <p>Needs Linux on x86-64 with KVM, Docker and Rust, and about 9 GB of disk for the build. A pass prints <code>Summary: N/N checks passed</code>; more lines follow it, so search the output for <code>Summary:</code>.</p>
+    <p>Needs Linux on x86-64 or arm64 with KVM, Docker and Rust, and about 9 GB of disk for the build. A pass prints <code>Summary: N/N checks passed</code>; more lines follow it, so search the output for <code>Summary:</code>.</p>
   </div>
   <div class="fb-row">
     <a class="btn ghost" href="https://github.com/storkme/hostside/issues/new/choose">Send feedback</a>

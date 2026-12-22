@@ -97,7 +97,7 @@
 <h1 id="run-it">Run it</h1>
 <h2 id="requirements">Requirements</h2>
 <ul>
-<li>Linux on x86-64 with KVM: <code>/dev/kvm</code>, and cgroups v2. A guest's vsock needs
+<li>Linux on x86-64 or arm64 with KVM: <code>/dev/kvm</code>, and cgroups v2. A guest's vsock needs
 no module or device on the host (it is Firecracker's own, over a Unix
 socket in the guest's jail), so <code>vhost_vsock</code> may stay unloaded. The
 runner runs as root (Firecracker's jailer needs it: it chroots and drops
@@ -106,14 +106,14 @@ proxy a uid of its own.</li>
 <li>Docker, to build the guest image and to run the live proof.</li>
 <li>Rust 1.100.1, through rustup: <code>rust-toolchain.toml</code> pins it, and rustup
 installs it at the first <code>cargo</code> in the checkout. Add the
-<code>x86_64-unknown-linux-musl</code> target for <code>hostside-agent</code>
-(<code>rustup target add x86_64-unknown-linux-musl</code>). CI, a release and the
+musl target of your architecture for <code>hostside-agent</code>
+(<code>rustup target add "$(uname -m)-unknown-linux-musl"</code>). CI, a release and the
 guest image all build with that one version; the workspace uses edition
 2021.</li>
 <li><code>image/fetch-kernel.sh</code> downloads Firecracker's CI kernel 6.18.62 (28 MB)
 from <code>s3.amazonaws.com</code>, checked against a SHA-256 pinned in the script,
-and Firecracker v1.18.0 from its GitHub release, checked against the
-published sum. Both go into <code>~/.cache/hostside/</code> by default
+and Firecracker v1.18.0 from its GitHub release, checked against
+SHA-256s pinned there too. Both go into <code>~/.cache/hostside/</code> by default
 (<code>$XDG_CACHE_HOME/hostside/</code> if that is set).</li>
 <li>Disk, roughly: 5 GB for a release build's <code>target/</code>, 2.2 GB for the docker
 image, and 1.6 GB for the guest's filesystem (<code>image/out/sandbox-base.ext4</code>,
@@ -166,8 +166,8 @@ the shape of keys and tokens in the tree; CI runs it, and
 <p><a href="https://github.com/storkme/hostside/blob/main/scripts/kvm_proof.sh">scripts/kvm_proof.sh</a> is the live proof: real
 Firecracker, the jailer, cgroups v2, the runner, the proxy, the capability
 front, the broker and the gateway, inside a docker container that holds the
-runner unit's capabilities and <code>/dev/kvm</code>, with docker's seccomp profile off
-for the container (it is not <code>--privileged</code>), with a stand-in
+runner unit's capabilities and <code>/dev/kvm</code>, with docker's seccomp and
+AppArmor profiles off for the container (it is not <code>--privileged</code>), with a stand-in
 code host in GitHub's place. It runs <code>scripts/cap_smoke.py</code> across its
 phases. A default run leaves out the last one, which runs Anthropic's CLI in
 a guest against the stand-in model API: it needs that CLI's executable, named

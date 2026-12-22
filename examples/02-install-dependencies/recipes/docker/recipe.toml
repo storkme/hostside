@@ -25,7 +25,7 @@
 # the top level and list their names in the client's profiles array:
 #
 #   [profiles.deps-apt]
-#   allow = ["archive.ubuntu.com", "security.ubuntu.com"]
+#   allow = ["archive.ubuntu.com", "security.ubuntu.com"]   # on an arm64 host: ["ports.ubuntu.com"]
 #
 #   [profiles.registries]
 #   allow = ["registry-1.docker.io", "auth.docker.io",

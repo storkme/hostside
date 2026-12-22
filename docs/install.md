@@ -16,10 +16,10 @@ Ubuntu 24.04 VM: install, `--check`, enable, a sandbox, an upgrade,
 
 **What you need.** To build, README's *Requirements*: Docker; rustup (the
 checkout pins its Rust in `rust-toolchain.toml`)
-with the musl target (`rustup target add x86_64-unknown-linux-musl`);
+with the musl target (`rustup target add "$(uname -m)-unknown-linux-musl"`);
 `curl`, `sha256sum`, `sed`, `grep`, `tar`, `strip`, `taskset`, `git`; network
 to `s3.amazonaws.com`, `github.com` and the image's docker build; about
-9 GB in all. To run: Linux x86-64 with KVM (`/dev/kvm`) and cgroups v2,
+9 GB in all. To run: Linux on x86-64 or arm64 with KVM (`/dev/kvm`) and cgroups v2,
 booted with systemd, `setpriv` for `--check`, and root. A guest's vsock
 needs nothing on the host: it is Firecracker's own device over a Unix
 socket in the guest's jail, and guests boot and run with `vhost_vsock`,
@@ -224,7 +224,7 @@ its own.
 | `/opt/hostside/hostsided` | root:root | 0755 | `target/release/hostsided` |
 | `/opt/hostside/hostside-check` | root:root | 0755 | `target/release/hostside-check`; the three configs against each other, as root at the end of an install and in `--check` |
 | `/opt/hostside-runner/hostside-runner`, `/opt/hostside-runner/hostside-proxy`, `/opt/hostside-runner/hostside-gateway-front` | root:root | 0755 | `target/release/` |
-| `/opt/hostside-runner/jailer`, `/opt/hostside-runner/firecracker` | root:root | 0755 | the cache's `jailer-v1.18.0-x86_64`, `firecracker-v1.18.0-x86_64` |
+| `/opt/hostside-runner/jailer`, `/opt/hostside-runner/firecracker` | root:root | 0755 | the cache's `jailer-v1.18.0-x86_64`, `firecracker-v1.18.0-x86_64` (`-aarch64` on arm64) |
 | `/opt/hostside-gateway/hostside-gateway` | root:root | 0755 | `target/release/hostside-gateway` |
 | `/usr/local/bin/hostside` | root:root | 0755 | `target/release/hostside`; the client CLI, see [docs/cli.md](cli.md) |
 | `/usr/local/bin/hostside-check` | root:root | 0755 | `target/release/hostside-check` again, so that it is on `PATH`; `scripts/install.sh --check` and the end of an install still run the copy in `/opt/hostside`. Installed, upgraded and removed by the same rules as `/usr/local/bin/hostside` |

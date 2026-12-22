@@ -18,7 +18,7 @@
 # for an environment:
 #
 #   [profiles.deps-apt]
-#   allow = ["archive.ubuntu.com", "security.ubuntu.com"]
+#   allow = ["archive.ubuntu.com", "security.ubuntu.com"]   # on an arm64 host: ["ports.ubuntu.com"]
 #
 #   [clients.assistant]
 #   profiles = ["deps-apt"]

@@ -81,7 +81,7 @@ mounts the workspace there. No environment but `LANG`, `RUSTUP_HOME`,
 image/build.sh
 ```
 
-It needs docker, cargo with the host's musl target (`x86_64-` or `aarch64-unknown-linux-musl`) installed,
+It needs docker with buildx (Ubuntu: `docker.io docker-buildx`), cargo with the host's musl target (`x86_64-` or `aarch64-unknown-linux-musl`) installed,
 and `strip`. Steps, each timed: the agent (four cores), `docker build`, then
 `docker export` untarred and `mke2fs -d` as root inside a container of the
 image itself (the files must keep their owners, which only root can give

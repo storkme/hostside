@@ -19,12 +19,13 @@ are added.
 
 | version | date | commit |
 |---|---|---|
+| 0.3.0 | 2026-12-22 | b03687a |
 | 0.2.0 | 2026-12-20 | 3077093 |
 
 A release's commit is the one its tag names in the public repository,
 [storkme/hostside](https://github.com/storkme/hostside).
 
-## Unreleased
+## Several parts at once
 
 | date | change |
 |---|---|

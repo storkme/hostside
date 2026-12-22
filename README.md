@@ -74,7 +74,10 @@ A create boots a guest in about
   runner runs as root (Firecracker's jailer needs it: it chroots and drops
   privileges before starting Firecracker) and gives each guest and each
   proxy a uid of its own.
-- Docker, to build the guest image and to run the live proof.
+- Docker with buildx, to build the guest image and to run the live proof. On
+  Ubuntu `apt-get install docker.io docker-buildx`: `docker.io` alone has no
+  BuildKit builder, which the image's Dockerfile needs. Docker's own packages
+  work too (`docker-ce` with `docker-buildx-plugin`).
 - Rust 1.100.1, through rustup: `rust-toolchain.toml` pins it, and rustup
   installs it at the first `cargo` in the checkout. Add the
   musl target of your architecture for `hostside-agent`
@@ -97,7 +100,7 @@ What each activity needs:
 |---|---|
 | `cargo test --workspace --locked` | the pinned Rust (through rustup) and a C linker; no KVM, docker or network at run time |
 | `image/fetch-kernel.sh` | `curl`, `sha256sum`, `sed`, `grep`, `tar`, network access to the two hosts above |
-| `image/build.sh` | docker; cargo with the musl target (it builds `hostside-agent` and four helpers, `git-remote-cap`, `hostside-gateway-relay`, `hostside-cap-mcp` and `hostside-pty`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
+| `image/build.sh` | docker with buildx; cargo with the musl target (it builds `hostside-agent` and four helpers, `git-remote-cap`, `hostside-gateway-relay`, `hostside-cap-mcp` and `hostside-pty`, static); `strip`; `taskset`; `git` (it stamps the build with the commit); network access for the docker build, which installs Ubuntu packages and downloads Rust and Node; root inside a container, which docker gives |
 | `scripts/kvm_proof.sh` | the above done first; `/dev/kvm`, cgroups v2; a user who can run docker, who need not be able to open the device (docker's daemon, as root, gives it to the container). The container it starts runs the image `image/build.sh` tagged `sandbox-base:local` (or `HOSTSIDE_IMAGE_TAG`), which holds the Python 3, Git, OpenSSL, curl and e2fsprogs the script needs; the script builds and pulls nothing itself |
 
 ## Build and test

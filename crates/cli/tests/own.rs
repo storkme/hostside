@@ -221,13 +221,14 @@ fn an_environment_s_lists_are_supplied_by_name_and_approved_once() {
     let wrong = rig.run(&["new", "--environment", "e", "--trust", "sha256:wrong"]);
     assert!(err(&wrong).ends_with(&format!("hostside: nothing was sent; this list's digest is now {digest}, not the one --trust gives\n")), "{}", err(&wrong));
     assert!(!rig.helper_ran());
-    // With it: the needed names, the wanted ones someone supplies; the caller's part has those
-    // capabilities alone, keys read now.
+    // With it: the needed names, and the wanted ones someone supplies in `wants` (HS-216);
+    // the caller's part has those capabilities alone, keys read now.
     let n = rig.count();
     let made = rig.run(&["new", "--environment", "e", "--trust", &digest]);
     assert!(made.status.success(), "{}", err(&made));
     let body = &posts(&rig, n)[0];
-    assert_eq!(body["grants"], serde_json::json!(["gh.read", "repo.push", "tracker.write"]));
+    assert_eq!(body["grants"], serde_json::json!(["gh.read", "repo.push"]));
+    assert_eq!(body["wants"], serde_json::json!(["tracker.write"]));
     assert_eq!(body["source"], serde_json::json!({"environment": "e"}));
     assert_eq!(names(&body["own"]["capabilities"]), ["repo.push", "tracker.write"]);
     assert_eq!(body["own"]["keys"], serde_json::json!({"api": "OWN-TEST-KEY-api1", "trk": "OWN-TEST-KEY-trk1"}));

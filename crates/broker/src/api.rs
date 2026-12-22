@@ -1178,6 +1178,41 @@ pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerEr
     Ok(true)
 }
 
+/// A wanted name on the menu, judged alone (`HS-216`): the same functions, against the same
+/// limit, at the same place, as the create's whole list of grants is judged — one name at a
+/// time, so that one a `broker_widen` refuses is left out where any other refusal is the
+/// create's, as ever. A name left out takes its scope, its limits and its time limit with it:
+/// nothing of it is stored, sent to the runner or counted as a widening. What stays is judged
+/// with the rest of the list by the caller, as today.
+#[allow(clippy::too_many_arguments)]
+fn judge_wanted(
+    a: &crate::config::ClientCfg,
+    cur: &[String],
+    cur_scopes: &narrow::Scopes,
+    revoked: bool,
+    plan: &mut rules::CreatePlan,
+    until: &mut BTreeMap<String, i64>,
+    wanted: &[String],
+    left_out: &mut Vec<(String, String)>,
+) -> Result<(), BrokerError> {
+    for name in wanted {
+        let one = std::slice::from_ref(name);
+        match rules::judge_grant_switch(a, cur, one, None, revoked, narrow::widens(a, cur, cur_scopes, one, &plan.scopes)) {
+            Err(e) if e.code == "broker_widen" => {
+                // The refusal's own message, shown to clients today, is the reason.
+                left_out.push((name.clone(), format!("not allowed on this sandbox: {}", e.message)));
+                plan.grants.retain(|g| g != name);
+                plan.scopes.remove(name);
+                plan.limits.remove(name);
+                until.remove(name);
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
 async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, waiting: bool, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
     meta.sandbox = None;
     // `hostside_create_seconds`: from here to the guest running.
@@ -1190,9 +1225,8 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     // alone first, then the client's environments lock shared, held until the runner answers
     // the copy, then the environment read, its runner, its defaults merged by group.
     let mut from_env: Option<(crate::db::Env, tokio::sync::OwnedRwLockReadGuard<()>)> = None;
-    // Whether the create itself selects its grants, before an environment's defaults are merged.
-    let grants_stated = m.contains_key("grants") || m.contains_key("grant_set");
-    if !m.get("grants").is_some_and(Value::is_array) || m.contains_key("grant_set") {
+    // A stated `wants` names a list too: `for_ms` and `until` may go beside it (HS-216).
+    if !m.get("grants").is_some_and(Value::is_array) && !m.contains_key("wants") || m.contains_key("grant_set") {
         if let Some(key) = ["for_ms", "until"].into_iter().find(|k| m.contains_key(*k)) {
             return Err(BrokerError::bad(format!("{key} limits names of a grants list, and this request has none")));
         }
@@ -1221,23 +1255,23 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let disk_stated = m.contains_key("disk_mb") || m.contains_key("disk_mib");
     // In this sandbox a name its own part has is the client's capability (proposal 0016, `R-88`).
     let own_names = own_part.map(|own| rules::own_names(own.get())).unwrap_or_default();
-    // An environment's `grants` and `wants` are names (proposal 0016, `R-106`), read at a create
-    // that states no grants of its own as a list written out is (`R-88`): a needed name is the
-    // client's where the create's own part has it, else the menu's, and one neither supplies is
-    // refused by name; a wanted name neither supplies is left out.
-    if let (false, Some((env, _))) = (grants_stated, &from_env) {
-        let defaults = env.defaults_map();
-        // `wants` present, even empty, makes the list one of its own: no default grant set
-        // (`R-107`).
-        if defaults.contains_key("wants") {
-            let wants = rules::string_list(defaults.get("wants"));
-            let mut names = rules::string_list(m.get("grants"));
-            names.extend(wants.into_iter().filter(|w| own_names.contains(w) || a.grants.contains_key(w)));
-            m.insert("grants".into(), json!(names));
-        }
+    // A create's `wants` (HS-216), its own field as sent or the environment's stored one, which
+    // a create that states no list reads as its own (`R-106`, merged by the group's rule in
+    // `apply_defaults` above): each wanted name granted where the create's own part or the
+    // client's menu has it, left out with a reason where neither does. What the create states
+    // is `grants`, judged as ever; the names the menu has among the kept ones are judged alone
+    // against the create's limit, at its judging place below.
+    let mut wants = rules::take_wants(a, &mut m, &own_names)?;
+    let mut left_out = std::mem::take(&mut wants.left_out);
+    let mut plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m, &own_names)?;
+    // The time limits are judged over every name the create listed, the ones left out above too:
+    // a bad entry is refused whoever it is for. Then those names' go with them.
+    let mut listed = m.clone();
+    if let Some(Value::Array(names)) = listed.get_mut("grants") {
+        names.extend(left_out.iter().map(|(name, _)| json!(name)));
     }
-    let plan = rules::plan_create(&app.cfg, &ctx.client, &app.secrets, &m, &own_names)?;
-    let until = grant_end_times(&m, now_ms())?;
+    let mut until = grant_end_times(&listed, now_ms())?;
+    until.retain(|name, _| !left_out.iter().any(|(gone, _)| gone == name));
     // A trusted client with no `widen`: a change `tighten-only` would have refused.
     let mut widened = false;
     if let Some((env, _)) = &from_env {
@@ -1251,6 +1285,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         // Judged against the record, as a `source.from` copy against its source.
         widened |= profiles::judge_switch(a, &profiles::now(&app.cfg, &ctx.client, &env.profile, env.allow.as_deref()), &plan.profiles, &plan.names, &plan.profile, false)?;
         let (env_grants, env_scopes) = (env.grant_names(), env.grant_scopes()?);
+        // Each wanted name on the menu, judged alone against the record (`HS-216`): one a
+        // `broker_widen` refuses is left out; the list that remains is judged whole, as today.
+        judge_wanted(a, &env_grants, &env_scopes, false, &mut plan, &mut until, &wants.menu, &mut left_out)?;
         widened |= rules::judge_grant_switch(
             a,
             &env_grants,
@@ -1284,7 +1321,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let (id, name, vm_id, sid, copy_of, tainted, disk_mb, _creating) = {
         let mut db = app.db();
         // A copy's workspace is the source's size.
-        let (copy_of, tainted, revoked, disk_mb) = match &plan.source_from {
+        let (copy_of, tainted, revoked, disk_mb) = match plan.source_from.clone() {
             Some(from) => {
                 let cond = format!("agent = ?1 AND name = ?2 AND {LIVE} AND persistent = 1 AND vm_id IS NOT NULL");
                 let src = db.one(&cond, params![&*ctx.client, from])?.ok_or_else(|| {
@@ -1303,6 +1340,10 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                     ));
                 }
                 widened |= profiles::judge_switch(a, &profiles::now(&app.cfg, &ctx.client, &src.profile, src.allow.as_deref()), &plan.profiles, &plan.names, &plan.profile, src.revoked)?;
+                // Each wanted name on the menu, judged alone against the source, under its
+                // turn (`HS-216`): one a `broker_widen` refuses is left out; the list that
+                // remains is judged whole, as today.
+                judge_wanted(a, &src.menu_grants(), &src.grant_scopes()?, src.revoked, &mut plan, &mut until, &wants.menu, &mut left_out)?;
                 widened |= rules::judge_grant_switch(
                     a,
                     &src.menu_grants(),
@@ -1728,7 +1769,14 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         undo_create(app, &ctx.client, &name, &row).await;
     }
     let show_grants = a.has_caps() || !row.grant_names().is_empty();
-    Ok((StatusCode::CREATED, Json(object(&row, Some(&live), show_grants))).into_response())
+    // A create that read a `wants` says what was left out, its names in order (HS-216): the
+    // key is the create's answer's alone — not stored, and in no other sandbox object.
+    let mut answer = object(&row, Some(&live), show_grants);
+    if wants.read {
+        left_out.sort();
+        answer["left_out"] = json!(left_out.iter().map(|(name, reason)| json!({"name": name, "reason": reason})).collect::<Vec<_>>());
+    }
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
 #[allow(clippy::too_many_arguments)]

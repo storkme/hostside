@@ -2409,8 +2409,9 @@ async fn up_approves_its_lists_once_before_the_build() {
     assert_eq!(made[0]["grants"], serde_json::json!(["fetch.a"]), "{o:?}");
     assert_eq!(made[0]["own"]["capabilities"].as_object().unwrap().keys().collect::<Vec<_>>(), ["fetch.a"]);
     // The sandbox's: the wanted name the caller supplies, from the environment's stored lists,
-    // asked nothing again.
-    assert_eq!(made[1]["grants"], serde_json::json!(["push.a"]), "{o:?}");
+    // in `wants` (HS-216), asked nothing again.
+    assert_eq!(made[1]["grants"], serde_json::json!([]), "{o:?}");
+    assert_eq!(made[1]["wants"], serde_json::json!(["push.a"]), "{o:?}");
     assert_eq!(made[1]["own"]["capabilities"].as_object().unwrap().keys().collect::<Vec<_>>(), ["push.a"]);
     assert_eq!(o.stderr.matches("digest: ").count(), 1, "printed once: {o:?}");
     // The build path's record (proposal 0016, `R-106`): the recipe's [sandbox] lists, stated in
@@ -2428,7 +2429,8 @@ async fn up_approves_its_lists_once_before_the_build() {
     assert_ne!(e, digest);
     let again = hs_in_with(&sock, &top, &["new", "--environment", "dev", "--trust", &e], Some(&xdg)).await;
     assert_eq!(again.code, 0, "{again:?}");
-    assert_eq!(creates(&seen)[2]["grants"], serde_json::json!(["push.a"]));
+    assert_eq!(creates(&seen)[2]["grants"], serde_json::json!([]));
+    assert_eq!(creates(&seen)[2]["wants"], serde_json::json!(["push.a"]));
 }
 
 /// The steps in order, and a failure after the sandbox exists: the environment is built, the
@@ -2866,7 +2868,8 @@ async fn up_s_trust_survives_a_build_skipped_as_unchanged() {
     assert_eq!(bodies[0]["grants"], json!(["fetch.a"]));
     assert_eq!(own_part(&bodies[0]), (vec!["fetch.a".to_string()], json!({"a": OWN_KEY})));
     for (i, which) in [(1, "first"), (2, "second")] {
-        assert_eq!(bodies[i]["grants"], json!(["push.a"]), "{which} sandbox: {:?}", bodies[i]);
+        assert_eq!(bodies[i]["grants"], json!([]), "{which} sandbox: {:?}", bodies[i]);
+        assert_eq!(bodies[i]["wants"], json!(["push.a"]), "{which} sandbox");
         assert_eq!(own_part(&bodies[i]), (vec!["push.a".to_string()], json!({"a": OWN_KEY})), "{which} sandbox");
         assert_eq!(bodies[i]["source"], json!({"environment": "dev"}), "{which} sandbox");
     }
@@ -2974,10 +2977,12 @@ async fn an_up_approval_is_of_its_checkout_and_its_environment() {
     let from_env = hs_in_with(&sock, &top, &["new", "--environment", "dev", "--trust", &e], Some(&xdg)).await;
     assert_eq!(from_env.code, 0, "{from_env:?}");
     assert_eq!(creates(&seen), made + 1);
-    // ... and its create carries the approved list: the name granted, the capability and its key.
+    // ... and its create carries the approved list: the wanted name in `wants` (HS-216), the
+    // capability and its key in `own`.
     let bodies = create_bodies(&seen);
     let last = &bodies[made];
-    assert_eq!(last["grants"], json!(["push.a"]), "{last:?}");
+    assert_eq!(last["grants"], json!([]), "{last:?}");
+    assert_eq!(last["wants"], json!(["push.a"]), "{last:?}");
     assert_eq!(own_part(last), (vec!["push.a".to_string()], json!({"a": OWN_KEY})), "{last:?}");
     assert_eq!(last["source"], json!({"environment": "dev"}));
     assert!(helper_ran(&xdg));
@@ -3641,7 +3646,8 @@ async fn up_does_not_ask_about_a_builds_list_it_does_not_send() {
 /// HS-199: `up` and `environment build` by a client that may not send its own capabilities are
 /// refused before any build or create (no POST reaches the host), `hostside status` says so from
 /// the same rule, and nothing on stderr claims capabilities are being sent on a run that sends
-/// nothing.
+/// nothing. HS-216 (item 9) left one case out of the refusals: a `wants` name only the caller's
+/// file supplies is left out, the list says why, and the start goes without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn up_and_build_by_disallowed_client_refuse_before_any_post_and_never_claim_sending() {
     let add_menu_grant = |c: String| {
@@ -3688,6 +3694,21 @@ async fn up_and_build_by_disallowed_client_refuse_before_any_post_and_never_clai
             let env_dir = top.join(".hostside/env");
             let n0 = seen.lock().unwrap().len();
             let up = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+            if rtag == "sandbox-wants-own" {
+                // HS-216 (item 9): the wanted name only the caller's file supplies is left out
+                // where the status says this client may not send its own — the list says so,
+                // the start goes without it, and the helper is never read. It gets as far as its push, as any run here does.
+                assert!(up.stderr.contains("your file, but this client may not send its own: starting without"), "{tag}/{rtag} up: {up:?}");
+                assert!(!up.stderr.contains("starting without push.a"), "{tag}/{rtag} up: {up:?}");
+                let recorded = seen.lock().unwrap()[n0..].to_vec();
+                let posts: Vec<&(String, String, Vec<u8>)> = recorded.iter().filter(|(m, _, _)| m == "POST").collect();
+                assert!(!posts.is_empty(), "{tag}/{rtag}: the run made its build and its sandbox");
+                for (_, _, body) in posts {
+                    assert!(!std::str::from_utf8(body).unwrap().contains("push.a"), "{tag}/{rtag} sent push.a: {:?}", std::str::from_utf8(body));
+                }
+                assert!(!helper_ran(&xdg), "{tag}/{rtag} up ran helper");
+                continue;
+            }
             assert_eq!(up.code, 1, "{tag}/{rtag} up: {up:?}");
             assert!(!up.stderr.to_ascii_lowercase().contains("sending"), "{tag}/{rtag} up claimed sending: {up:?}");
             assert!(!up.stderr.contains("FROM YOUR FILE"), "{tag}/{rtag} up printed FROM YOUR FILE: {up:?}");

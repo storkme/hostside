@@ -273,8 +273,8 @@ environment*).
 
 - `grants` are needed: a create from the environment where nobody supplies
   one is refused by name. `wants` are granted where someone supplies them
-  (your own file or the host's menu) and left out where nobody does, with a
-  line saying so. A name in both is refused, and so is `wants` with
+  (your own file or the host's menu), and left out where nobody does or where
+  the host does not allow it on this sandbox, with a line saying so. A name in both is refused, and so is `wants` with
   `grant_set`. The lines of `[describe]` for these names go up as
   `sandbox.describe`. A client that may send its own capabilities may name
   ones the host's menu lacks: the broker judges them at each create from

@@ -321,7 +321,7 @@ bodies noted.
 
 | method | path | body / query | returns |
 |---|---|---|---|
-| POST | `/v1/sandboxes` | see *Create* | the sandbox object, 201 |
+| POST | `/v1/sandboxes` | see *Create* | the sandbox object, 201, with `left_out` when a `wants` was read (*Needed and wanted names*) |
 | GET | `/v1/sandboxes` | | `{"sandboxes": [sandbox…]}`, the caller's only |
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
@@ -472,7 +472,7 @@ present only when it has some.
 {"task": "suite", "profile": "deps-npm", "persistent": false, "vcpus": 1,
  "mem_mib": 1024, "disk_mib": 2048,
  "timeout_ms": 600000, "snapshot_expiry_ms": 604800000, "wait_ms": 600000,
- "grants": ["docs.search"],
+ "grants": ["docs.search"], "wants": ["notes.read"],
  "env": {"CI": "1"},
  "source": {"git": {"url": "https://github.com/o/r", "depth": 1, "revision": "main"}}}
 ```
@@ -528,7 +528,7 @@ configured grants for the client; inline scopes and limits are not accepted
 A name in `grants` that the create's `own` has is that capability of the
 client's, granted (*A client's own capabilities*); a grant set selects the
 host's alone.
-A `grants` list may carry `for_ms` or `until`, a time limit by name (*A
+A `grants` or `wants` list may carry `for_ms` or `until`, a time limit by name (*A
 grant with a time limit*).
 An omitted selection uses `default_grant_set`, if configured, otherwise no
 grants. An explicit `"grants": []` is a selection of none, and does not
@@ -538,6 +538,16 @@ only a subset (a trusted client with no `widen` excepted: *Trusted clients*).
 
 `narrow` is optional (HS-64): see *Narrowing a grant's scope*. `limits` is
 optional (HS-159): see *Limits for one sandbox*.
+
+`wants` is optional (HS-216): an array of at most 256 names, each by the
+rule for a capability's name, beside `grants`, and never beside `grant_set`
+or with a name `grants` has (each `broker_bad_request`). Each wanted name is
+granted where the create's own part has it or the client's menu has it. A
+name neither has, and one the create's limit refuses, is left out, with its
+reason in the 201 answer's `left_out`; the create is 201 all the same. A
+create that states `wants` states its list: it takes none of an
+environment's defaults, and no default grant set is added.
+*Needed and wanted names* has the rules.
 
 `own` is optional, and a trusted client's alone (proposal 0013): the
 client's own capabilities for this sandbox, an object of `upstreams`,
@@ -1851,7 +1861,8 @@ client may send it, trusted or not: lowering is free.
 ### A grant with a time limit
 
 A grant may end by itself (proposal 0016, `R-92`). `PUT …/grants`, a create
-and a resume take, beside a `grants` list and for names of that list,
+and a resume take, beside a `grants` list and for names of that list (at a
+create, beside `wants` and for its names too),
 **`for_ms`**, `{"for_ms": {"<name>": <ms>}}`, whole milliseconds from when
 the request is carried out (a create or resume that waits for room: from
 the attempt that starts the session, as its `timeout_ms` is), or
@@ -1863,13 +1874,14 @@ the millisecond.
 
 - **Refused**, each `broker_bad_request` (400) in one fixed sentence:
   `for_ms` or `until` beside a `grant_set`, or in a request with no `grants`
-  list (`for_ms limits names of a grants list, and this request has none`,
+  list (nor, at a create, `wants`; an environment's stored lists are not
+  the request's) (`for_ms limits names of a grants list, and this request has none`,
   or `until …`); a `for_ms` that is not an object of whole numbers above 0
   (`for_ms must map each name to whole milliseconds above 0`); an `until`
   whose value is not a time in the form the object shows (UTC, `Z`, the
   seconds whole or with one to three digits of fraction: `until must map
   each name to a time as the sandbox object shows it`); a name not in the
-  request's `grants` (`for_ms names a capability that grants does not`, or
+  request's `grants` (nor, at a create, its `wants`: `for_ms names a capability that grants does not`, or
   `until …`); a name in both (`for_ms and until both limit one name`); an
   `until` already passed when the request is carried out (`until names a
   time already passed`: the grant is not given, and the request changes
@@ -2923,7 +2935,9 @@ is refused here:
   (*A create from an environment*), and otherwise the client's
   `default_grant_set`; either is that create's, judged at it against the
   same limit, where the create may name another (`"grants": []` among
-  them);
+  them). A `wants` default is never judged here: what its names get is
+  decided at each create, where the supplies are read (*A create from an
+  environment*).
 - sizes against the client's caps: `mem_mib` over `mem_mib_max` is
   `broker_quota` (`cap: "mem"`); `persistent: true` for a client without
   `persistent_allowed`, and `snapshot_expiry_ms` without `persistent: true`,
@@ -3232,7 +3246,8 @@ environment.
 6. A `disk_mib` the create states that is below the environment's:
    `broker_bad_request`.
 7. Against the environment's record, as a `source.from` against its source:
-   the profiles, then the grants and their scopes against the menu's grants
+   the profiles, then each kept wanted name alone (*Needed and wanted
+   names*), then the grants and their scopes against the menu's grants
    it keeps as its limit (`broker_widen`).
 8. The caps a create is held to, as for any create (`broker_quota`).
 
@@ -3241,7 +3256,8 @@ means the environment's disk is gone, and is answered as *A disk gone*
 says (below).
 
 - **Defaults, by group.** `{profile, profiles, allow}` (the network: since
-  HS-158 `allow` is one of it), `{grants, grant_set}` and
+  HS-158 `allow` is one of it), `{grants, grant_set, wants}` (since HS-216
+  `wants` is one of them) and
   `{persistent, snapshot_expiry_ms}` are each taken whole or not at all: a
   create that states any key of a group takes nothing of that group from the
   defaults. So a create that states `profile` over defaults that name
@@ -3250,7 +3266,8 @@ says (below).
   itself. A create's old size names count as the new ones (`mem_mb` states
   `mem_mib`). `env` has no default. So a create that states `"persistent":
   false` takes neither `persistent` nor `snapshot_expiry_ms`, and one that
-  states `"grants": []` has no grant whatever the defaults name. A create
+  states `"grants": []` has no grant whatever the defaults name, and one
+  that states `"wants": []` takes none of the defaults' lists and has none. A create
   that states any of `profile`, `profiles` and `allow` states its whole
   network and takes none of the environment's: `"profile": "deny-all"`
   reaches nothing, whatever names the defaults hold, and `"allow": [...]`
@@ -3260,16 +3277,36 @@ says (below).
   that may no longer name its own, defaults with `allow` make every such
   create `broker_refused` (*A client's own hosts*, *Who may*); a create that
   states its network goes through.
-- **Needed and wanted names** (proposal 0016, `R-106`). A create that
-  states neither `grants` nor `grant_set` reads the environment's names as
-  a list of `grants` written out: the `grants` default, and each name of
-  `wants` that someone supplies, the create's own part (*A client's own
-  capabilities*) or the menu. A wanted name neither supplies is left out;
-  defaults with `wants` give no default grant set, even when every wanted
-  name is left out. The list is then judged as a create's own `grants` is:
-  a needed name is the client's where the create's own part has it, else
-  the menu's, and one neither has is refused, naming it. A create that
-  states `grants` or `grant_set` takes none of these, `wants` included.
+- **Needed and wanted names** (proposal 0016, `R-106`; HS-216). A create
+  that states neither `grants` nor `grant_set` nor `wants` reads the
+  environment's names as a list of `grants` written out: the `grants`
+  default, and each name of `wants` that someone supplies, the create's own
+  part (*A client's own capabilities*) or the menu. A create that states
+  `wants` states its list the same way, alone or with `grants`, and takes
+  nothing of the defaults: no `grants`, no `grant_set`, no `wants`. Each
+  wanted name is granted where the create's own part has it or the menu has
+  it; one neither has is left out at once, with the reason `neither this
+  sandbox's own capabilities nor the host's menu has it`. A kept wanted
+  name the menu has is then judged alone, against the same limit and at the
+  same place the create's list of grants is judged (step 7 above; for a
+  `source.from` copy, under the source's turn): the same functions, one
+  name at a time. Where that refuses a name `broker_widen`, it is left out
+  too, with the refusal's message for its reason (`not allowed on this
+  sandbox: …`); any other refusal of the judging is the create's, as ever.
+  What the judging leaves is judged whole, as today: a needed name not
+  allowed still refuses the create with `broker_widen`, a wanted one beside
+  it or not. Defaults with `wants` give no default grant set, even when
+  every wanted name is left out (`R-107`). A name left out takes its
+  `narrow`, `limits` and `until`/`for_ms` entries with it (a malformed one
+  still refuses the create, as for any name): nothing of it is
+  stored, nothing is sent to the runner, and it is not counted as a
+  widening. The create is 201, and its answer carries `left_out` whenever a
+  `wants` was read, the create's own or the environment's stored one: an
+  array of `{"name", "reason"}`, in name order, `[]` when nothing was left
+  out, and no key at all when no `wants` was read. The key is the create's
+  answer's alone: it is not stored, and no other sandbox object has it.
+  A create that states `grants` or `grant_set` takes none of the defaults'
+  `wants`.
   `describe` is not a create's field: the sandbox keeps the lines of the
   names it is made with, granted or held, as its object's `describe`
   (`R-108`).

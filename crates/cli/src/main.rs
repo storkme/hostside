@@ -1770,7 +1770,16 @@ async fn supply_create(c: &Client, n: &New, up_approved: Option<&[String]>, up_p
         return Ok((None, None));
     }
     let mut fields = Map::new();
-    fields.insert("grants".into(), json!(plan.granted(&[Target::Sandbox])));
+    // The needed names, `--grant`'s and a set's in `grants`; the wanted names someone supplies
+    // in `wants` (HS-216), and no `wants` key when there is none to send. An unsupplied wanted
+    // name is not sent: the list printed above already says `nobody supplies it: starting
+    // without`.
+    let wants = plan.wanted(&[Target::Sandbox]);
+    let granted: Vec<String> = plan.granted(&[Target::Sandbox]).into_iter().filter(|g| !wants.contains(g)).collect();
+    fields.insert("grants".into(), json!(granted));
+    if !wants.is_empty() {
+        fields.insert("wants".into(), json!(wants));
+    }
     if let Some(p) = part {
         fields.insert("own".into(), p);
     }
@@ -1876,6 +1885,12 @@ async fn supply_resume(c: &Client, name: &str, sel: Option<&GrantSel>, own: &arg
     Ok((Some(fields), until, res.pending))
 }
 
+/// One `starting without` line (HS-216): the name and the broker's reason, each escaped.
+fn left_out_line(name: &str, reason: &str) -> String {
+    let esc = hostside_client::display::escape_display;
+    format!("starting without {}: {}", esc(name), esc(reason))
+}
+
 async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<String, Error> {
     let mut n = n;
     let (supplied, pending) = supply_create(c, &n, up_approved, up_pending).await?;
@@ -1928,6 +1943,13 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         let name = v.get("name").and_then(Value::as_str).unwrap_or("");
         if name_on_stdout {
             out(&format!("{name}\n"));
+        }
+        // A wanted name the broker left out: one line each (HS-216), both words escaped; the
+        // broker's answer itself carries the list, and `--json` prints it as it is.
+        for entry in v.get("left_out").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or_default() {
+            let gone = entry.get("name").and_then(Value::as_str).unwrap_or_default();
+            let why = entry.get("reason").and_then(Value::as_str).unwrap_or_default();
+            eprintln!("hostside: {}", left_out_line(gone, why));
         }
         let kept = v.get("persistent").and_then(Value::as_bool).unwrap_or(false);
         let keep_line = if kept {
@@ -2274,6 +2296,12 @@ mod tests {
     #[test]
     fn detached_hint_escapes_broker_id() {
         assert_eq!(detached_hint("box", "x\u{1b}\u{9b}\u{202e}\ny"), "hostside: x\\x1B\\x9B\\u{202e}\\x0Ay runs detached; follow it with: hostside logs box x\\x1B\\x9B\\u{202e}\\x0Ay");
+    }
+
+    #[test]
+    fn a_left_out_line_escapes_its_name_and_reason() {
+        assert_eq!(left_out_line("git.push", "not allowed on this sandbox: no"), "starting without git.push: not allowed on this sandbox: no");
+        assert_eq!(left_out_line("b\ta", "no \"x\"\n"), "starting without b\\ta: no \"x\"\\n");
     }
 
     #[test]

@@ -188,6 +188,9 @@ pub struct Plan {
     /// to): in every digest, so that an approval given on one host
     /// is none on another (item 11).
     pub host: Option<PathBuf>,
+    /// The wanted names only the caller's file has, on a client that may not send capabilities
+    /// of its own: left out, and the list says why (HS-216).
+    barred: Vec<String>,
 }
 
 /// Looks each name up (`R-95`): the caller's own file first, then the host's menu (the
@@ -198,8 +201,19 @@ pub struct Plan {
 /// read or run.
 pub fn lookup(asks: Vec<Ask>, st: &Value) -> Result<Plan, String> {
     let mine = if asks.is_empty() { None } else { own::load_caller()? };
-    let plan = lookup_in(asks, &menu_of(st), mine)?;
+    let menu = menu_of(st);
+    let mut plan = lookup_in(asks, &menu, mine)?;
     if !hostside_client::preflight::may_own(st) {
+        // A wanted name only the caller's file supplies is left out, not refused (HS-216): this
+        // client may not send capabilities of its own, and the start goes without it, as it
+        // would without one nobody supplies. One the menu has too stays refused: it is sent
+        // from the caller's file first, and that is what this line names.
+        for (a, s) in plan.asks.iter_mut() {
+            if a.role == Role::Wanted && *s == Supplier::Mine && !menu.contains(&a.name) {
+                *s = Supplier::Nobody;
+                plan.barred.push(a.name.clone());
+            }
+        }
         if let Some((a, _)) = plan.asks.iter().find(|(_, s)| *s == Supplier::Mine) {
             let menu = if menu_of(st).contains(&a.name) && a.only.is_none() {
                 "; the host's menu has one of that name too: take it out of your file to be granted the host's"
@@ -244,7 +258,7 @@ fn lookup_in(asks: Vec<Ask>, menu: &[String], mine: Option<(Own, PathBuf)>) -> R
         };
         out.push((a, supplier));
     }
-    Ok(Plan { asks: out, mine, whose: Whose::Nobody, host: None })
+    Ok(Plan { asks: out, mine, whose: Whose::Nobody, host: None, barred: Vec::new() })
 }
 
 /// What [`Plan::approve`] settled: the list's digest when a project's list drew on the caller's
@@ -344,6 +358,7 @@ impl Plan {
             let who = match (s, a.role) {
                 (Supplier::Mine, _) => "you",
                 (Supplier::Host, _) => "the host",
+                (Supplier::Nobody, Role::Wanted) if self.barred.contains(&a.name) => "your file, but this client may not send its own: starting without",
                 (Supplier::Nobody, Role::Wanted) => "nobody supplies it: starting without",
                 (Supplier::Nobody, Role::Held) => "your file has none of that name: not sent",
                 (Supplier::Nobody, _) => "nobody supplies it",
@@ -479,6 +494,19 @@ impl Plan {
         g
     }
 
+    /// The names wanted and nothing more that someone supplies, for these targets (HS-216): sent
+    /// in `wants`, beside `grants`; an unsupplied one is not sent. A wanted name the caller asks
+    /// for too (`--grant`, `--grant-set`) is that word's, and stays in `grants`: the start is
+    /// refused without it. Sorted, once each.
+    pub fn wanted(&self, targets: &[Target]) -> Vec<String> {
+        let here = |a: &Ask| targets.contains(&a.target);
+        let asked = |n: &str| self.asks.iter().any(|(a, _)| here(a) && a.name == n && matches!(a.role, Role::Needed | Role::Grant | Role::GrantSet));
+        let mut g: Vec<String> = self.asks.iter().filter(|(a, s)| a.role == Role::Wanted && *s != Supplier::Nobody && here(a) && !asked(&a.name)).map(|(a, _)| a.name.clone()).collect();
+        g.sort();
+        g.dedup();
+        g
+    }
+
     /// The stopped sandbox's held names the caller's file no longer has: dropped, each with a
     /// line (`R-108`).
     pub fn dropped(&self) -> Vec<String> {
@@ -515,7 +543,7 @@ pub fn hold_conflict(hold: &[String], listed: &[String], grant: &[String], whose
 
 #[cfg(test)]
 pub(crate) fn definition_digest(own: &Own, name: &str) -> String {
-    let plan = Plan { asks: vec![(Ask::new(Target::Sandbox, Role::Needed, name, None), Supplier::Mine)], mine: Some((own.clone(), PathBuf::from("/fixture"))), whose: Whose::Nobody, host: None };
+    let plan = Plan { asks: vec![(Ask::new(Target::Sandbox, Role::Needed, name, None), Supplier::Mine)], mine: Some((own.clone(), PathBuf::from("/fixture"))), whose: Whose::Nobody, host: None, barred: Vec::new() };
     plan.digest(&[Target::Sandbox]).unwrap()
 }
 

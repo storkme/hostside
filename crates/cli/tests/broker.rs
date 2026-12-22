@@ -46,6 +46,9 @@ fn own_dirs() -> &'static Path {
 fn hostside_cmd() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin());
     cmd.env("XDG_CONFIG_HOME", own_dirs().join("config")).env("XDG_STATE_HOME", own_dirs().join("state"));
+    // A test that fails must not leave its child running (HS-114): one that serves (`forward`) never
+    // ends by itself, and holds the output the test run is read by.
+    cmd.kill_on_drop(true);
     cmd
 }
 
@@ -1133,7 +1136,17 @@ async fn forward_a_port_with_half_close() {
     for round in 0..2 {
         let l = listen.clone();
         let got = tokio::task::spawn_blocking(move || {
-            let mut s = std::os::unix::net::UnixStream::connect(&l).unwrap();
+            // The socket's file is there from its bind, a moment before its listen: a connect between
+            // the two is refused (HS-114), and is not a stream.
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let mut s = loop {
+                match std::os::unix::net::UnixStream::connect(&l) {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && std::time::Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    r => break r.unwrap(),
+                }
+            };
             s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             s.write_all(format!("hello {round}").as_bytes()).unwrap();
             s.shutdown(std::net::Shutdown::Write).unwrap(); // the service answers only once this travels

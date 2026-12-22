@@ -604,8 +604,24 @@ already (the second cannot bind the API socket while the first answers
 there). The gateway's rule narrows what that fault can do and does not
 close it: a claim keeps no record another process set, and a second
 process's claim is refused while the first one's connection is open, but
-two runners over one range of uids are not kept apart once that connection
-has ended ([cap.md](cap.md), *`register.sock`*, *One runner at a time*).
+two runners over one range of uids are not kept apart by anything at the
+gateway once that connection has ended ([cap.md](cap.md),
+*`register.sock`*, *One runner at a time*). What keeps them apart is the
+runner's own lock, held from before it registers anything, cleans up what
+a dead runner left or starts a guest, to its exit: an exclusive lock on
+one byte per uid of its range (`[cap_uid_base, cap_uid_base + slots)`)
+in `runner-uids.lock` in the gateway's socket directory (the directory of
+`cap_register_sock`, which the shipped unit lists in `ReadWritePaths` —
+the runner must be able to create and lock a file there), and a second
+runner over a range that overlaps refuses to start with one line naming
+the range, the file and that another runner holds it (it asks again for two
+seconds first, so that a restart waits out the last of the runner before it); the file cannot be
+made or locked (a missing or read-only directory, a link there), the
+start refuses the same way, saying the directory must be writable. Two
+things the lock does not hold: runners whose gateways keep different
+`runner-uids.lock` files (different hosts, or a gateway directory
+elsewhere), and a file the gateway's own uid, which owns the directory,
+removes — the rule stays one runner for one range of uids.
 
 ## The runner (`hostside-runner`)
 
@@ -635,7 +651,8 @@ build each guest's jail, and drops every guest to a uid of its own. The unit
   capability by capability.
 - `ProtectSystem=strict` with `ReadWritePaths=` the state directory,
   `/run/hostside-runner`, and `/run/hostside-gateway` when present (the API and capability
-  service sockets); `ProtectHome`, `PrivateTmp`, the kernel's knobs, clock, hostname
+  service sockets, and the runner's `runner-uids.lock` in the gateway's directory, held on
+  its range of capability uids from its start to its exit: *The capability front*); `ProtectHome`, `PrivateTmp`, the kernel's knobs, clock, hostname
   and other users' processes protected (`ProtectProc=invisible`: the runner reads
   no other uid's `/proc`, it holds pidfds and the records' slots; see *A runner
   that starts*); `RestrictNamespaces=mnt` (the jailer's
@@ -1293,7 +1310,9 @@ end), `runner_restart`. A task per running guest watches the process, the
 clock and the deadline, so a guest that ends on its own is `crash` even if
 nobody asks.
 
-**A runner that starts** finds what the last one left: a record whose disk
+**A runner that starts**, with capabilities on, takes its range of
+capability uids before any of this (above: a second runner over an
+overlapping range never gets here). It finds what the last one left: a record whose disk
 file is longer than it says takes the file's length (a growth whose record
 was not written; one line in the log); every guest that was
 `running` or `stopping` is marked stopped (`last_end.reason =

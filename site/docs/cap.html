@@ -545,10 +545,21 @@ gateway, and the first one's connection ends while its guests live on
 under uids the first one's guests still run as, and such a guest is then
 served the second runner's grants. No registration can close that: the
 gateway cannot see which runner a front belongs to. It was as true of
-the single <code>sync</code> line this sequence replaced. The rule an operator must
-keep is <strong>one runner for one range of uids</strong>; a runner refuses to start
-when another answers on its own API socket (<a href="runner.html">runner.md</a>),
-which catches the same configuration started twice and not two
+the single <code>sync</code> line this sequence replaced. What holds the line is
+the runner's own lock (HS-194): from its start — before it registers
+anything, before it cleans up what a dead runner left, before any
+guest — to its exit, the runner holds an exclusive lock on one byte per
+uid of its range (<code>[cap_uid_base, cap_uid_base + slots)</code>) in
+<code>runner-uids.lock</code> in the directory of <code>register.sock</code>, and a second
+runner over a range that overlaps refuses to start with one line
+naming the range, the file and that another runner holds it; ranges
+apart both run. Two things stay open: runners in different places whose
+gateways keep different <code>runner-uids.lock</code> files see nothing of each
+other, and the gateway's own uid owns the directory and can remove the
+file — a lock is of the file's inode, and a file made after it locks
+nothing. The rule an operator must keep is still <strong>one runner for one
+range of uids</strong>: the API socket's bind (<a href="runner.html">runner.md</a>) catches
+the same configuration started twice, and the lock catches two
 configurations that share a range.</li>
 </ul>
 <p><strong>A reconnect</strong> (<em>proposal 0013</em>, stage 1). The runner keeps one connection
@@ -561,7 +572,9 @@ its start and the same on every connection: the gateway keeps a claimed slot
 only if this process set it, so a claim never carries over a record that
 another runner process set (the same slot and generation by chance): that
 record is removed. (That is all it does; <em>One runner at a time</em>, above,
-says what two runners over one range of uids can still do.) The connection counts as established only when the
+says what two runners over one range of uids can still do — and the
+runner's <code>runner-uids.lock</code> refuses the second at its start, before any
+claim of it reaches the gateway.) The connection counts as established only when the
 claim and every <code>set</code> have been answered: a connection error, a timeout or
 a refused <code>claim</code> at any point fails the whole sequence, and the runner
 drops the connection and starts again from the <code>claim</code> (every tenth of a

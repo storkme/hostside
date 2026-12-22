@@ -13,7 +13,8 @@
 //! [`kept`] (what a delete keeps: the console, for the broker's retention),
 //! [`spawner`] (the one thread that forks), [`meta`] (the record),
 //! [`launcher`] (what boots a guest: real and fake), [`runtime`] (turns,
-//! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface).
+//! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface),
+//! [`uids_lock`] (the range of capability uids, held from the start to the exit).
 
 /// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
 #[path = "../../build_stamp.rs"]
@@ -37,6 +38,7 @@ pub mod proxy;
 pub mod records;
 pub mod runtime;
 pub mod spawner;
+pub mod uids_lock;
 pub mod vmconfig;
 
 pub use runtime::Runtime;

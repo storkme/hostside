@@ -1875,6 +1875,18 @@ PYOWN
     RUNNER_PID=$!
     wait_ready hostside-runner "$RUNNER_PID" 50 /run/hostside-runner/api.sock
 
+    # HS-194: a second runner over the same capability uids refuses to start, on its lock, before it
+    # touches anything of the first one's (its own API socket's check comes later and says otherwise).
+    set +e
+    second=$(timeout 10 /opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml 2>&1)
+    second_rc=$?
+    set -e
+    if [ "$second_rc" -ne 1 ] || [[ "$second" != *"are held by another runner (/run/hostside-gateway/runner-uids.lock)"* ]]; then
+        echo "FAIL a second runner was not refused on the uids lock (exit $second_rc): $second"
+        exit 1
+    fi
+    echo "a second runner over the same uids is refused: exit 1, held by another runner"
+
     RUST_LOG=info /opt/hostside/hostsided --config /etc/hostside/config.toml > /tmp/broker.log 2>&1 &
     BROKER_PID=$!
     echo "$BROKER_PID" > /tmp/broker.pid

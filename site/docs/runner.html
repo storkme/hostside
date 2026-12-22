@@ -619,8 +619,24 @@ already (the second cannot bind the API socket while the first answers
 there). The gateway's rule narrows what that fault can do and does not
 close it: a claim keeps no record another process set, and a second
 process's claim is refused while the first one's connection is open, but
-two runners over one range of uids are not kept apart once that connection
-has ended (<a href="cap.html">cap.md</a>, <em><code>register.sock</code></em>, <em>One runner at a time</em>).</p>
+two runners over one range of uids are not kept apart by anything at the
+gateway once that connection has ended (<a href="cap.html">cap.md</a>,
+<em><code>register.sock</code></em>, <em>One runner at a time</em>). What keeps them apart is the
+runner's own lock, held from before it registers anything, cleans up what
+a dead runner left or starts a guest, to its exit: an exclusive lock on
+one byte per uid of its range (<code>[cap_uid_base, cap_uid_base + slots)</code>)
+in <code>runner-uids.lock</code> in the gateway's socket directory (the directory of
+<code>cap_register_sock</code>, which the shipped unit lists in <code>ReadWritePaths</code> —
+the runner must be able to create and lock a file there), and a second
+runner over a range that overlaps refuses to start with one line naming
+the range, the file and that another runner holds it (it asks again for two
+seconds first, so that a restart waits out the last of the runner before it); the file cannot be
+made or locked (a missing or read-only directory, a link there), the
+start refuses the same way, saying the directory must be writable. Two
+things the lock does not hold: runners whose gateways keep different
+<code>runner-uids.lock</code> files (different hosts, or a gateway directory
+elsewhere), and a file the gateway's own uid, which owns the directory,
+removes — the rule stays one runner for one range of uids.</p>
 <h2 id="the-runner-hostside-runner">The runner (<code>hostside-runner</code>)</h2>
 <p><em>Built 2026-11-29 (<code>crates/runner</code>, 4 100 lines and 700 of tests), proven
 under docker as <em>Proving it</em> says. Paths, fields and limits are as the code
@@ -645,7 +661,8 @@ a pidfd);
 capability by capability.</li>
 <li><code>ProtectSystem=strict</code> with <code>ReadWritePaths=</code> the state directory,
 <code>/run/hostside-runner</code>, and <code>/run/hostside-gateway</code> when present (the API and capability
-service sockets); <code>ProtectHome</code>, <code>PrivateTmp</code>, the kernel's knobs, clock, hostname
+service sockets, and the runner's <code>runner-uids.lock</code> in the gateway's directory, held on
+its range of capability uids from its start to its exit: <em>The capability front</em>); <code>ProtectHome</code>, <code>PrivateTmp</code>, the kernel's knobs, clock, hostname
 and other users' processes protected (<code>ProtectProc=invisible</code>: the runner reads
 no other uid's <code>/proc</code>, it holds pidfds and the records' slots; see <em>A runner
 that starts</em>); <code>RestrictNamespaces=mnt</code> (the jailer's
@@ -1262,7 +1279,9 @@ at the same moment), <code>killed</code> (the grace ran out, whatever asked for 
 end), <code>runner_restart</code>. A task per running guest watches the process, the
 clock and the deadline, so a guest that ends on its own is <code>crash</code> even if
 nobody asks.</p>
-<p><strong>A runner that starts</strong> finds what the last one left: a record whose disk
+<p><strong>A runner that starts</strong>, with capabilities on, takes its range of
+capability uids before any of this (above: a second runner over an
+overlapping range never gets here). It finds what the last one left: a record whose disk
 file is longer than it says takes the file's length (a growth whose record
 was not written; one line in the log); every guest that was
 <code>running</code> or <code>stopping</code> is marked stopped (<code>last_end.reason = "runner_restart"</code>, its usage the last CPU reading (<code>null</code> if none was taken

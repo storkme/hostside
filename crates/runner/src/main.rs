@@ -89,6 +89,20 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    // The lock on the runner's range of capability uids, before anything: no thread, no
+    // registration, no reconcile of what a dead runner left, and no guest, before it is held
+    // (docs/cap.md, *One runner at a time*). Off with capabilities off; refused with a line when
+    // another runner holds the range, or the gateway's directory cannot be written.
+    // `--check-config` never comes here.
+    match hostside_runner::uids_lock::take(&cfg) {
+        // Never released by the program: a shutdown still has threads at work after `serve` has
+        // returned, so the range is let go by the process's end and by nothing before it.
+        Ok(lock) => std::mem::forget(lock),
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hostside-runner").build().expect("the tokio runtime");
     runtime.block_on(serve(cfg));
 }

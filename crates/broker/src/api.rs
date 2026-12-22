@@ -1062,12 +1062,13 @@ fn session_takes_grants(row: &Row, next: &[String], own_granted: &[String]) -> R
 struct GrantCall {
     what: &'static str,
     refused: &'static str,
-    /// A resume's alone: at a `conflict` the guest is read before any stop, and one that had
-    /// ended has its end recorded instead.
+    /// A resume's and an expiry's: at a `conflict` the guest is read before any stop, and one
+    /// that had ended has its end recorded instead. Without it (a grants change) such a guest
+    /// makes the call `broker_not_running`, and its end is the sweep's to record (HS-97).
     record_ended: bool,
 }
 
-fn conflict(e: &RunnerError) -> bool {
+pub(crate) fn conflict(e: &RunnerError) -> bool {
     matches!(e, RunnerError::Refused { code, .. } if code == "conflict")
 }
 
@@ -1075,7 +1076,7 @@ fn conflict(e: &RunnerError) -> bool {
 /// grants change's, an expiry's and a running resume's. The guest as the runner then has it;
 /// a refusal of one of the grants, or a guest the runner does not have, leaves it as it was,
 /// and any other failure stops it (fail closed) and is the answer. `None` for an expiry
-/// (`timed_out`) whose guest was stopped and whose row is still to be written, and for a resume
+/// (`timed_out`) whose guest was stopped and whose row is still to be written, and for a call
 /// (`record_ended`) whose guest had ended by itself and is now recorded so.
 #[allow(clippy::too_many_arguments)]
 async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_granted: &[String], timed_out: bool, call: GrantCall, timings: Option<&mut Timings>) -> Result<Option<runner::Guest>, BrokerError> {
@@ -1094,6 +1095,11 @@ async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_
     // Asked before the stop: after one, a guest that is down may be down by our own hand.
     if call.record_ended && conflict(&e) && crate::sweep::reconcile_ended(app, row.id).await {
         return Ok(None);
+    }
+    // A `conflict` is also the runner's word for a running guest without capabilities, so the
+    // guest is read: only one that has ended has nothing left to stop.
+    if !call.record_ended && conflict(&e) && app.guest_ended(row).await {
+        return Err(BrokerError::not_running(row));
     }
     warn!(sandbox = %row.name, what = call.what, "grants swap failed; stopping guest to fail closed");
     let stopped = app.stop_row(row, crate::end::CUT_NETWORK).await;
@@ -1133,7 +1139,7 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     if running && row.cap_enabled {
         let a = client.ok_or_else(BrokerError::internal)?;
         let grants = runner_grants(a, &next, &scopes, &limits);
-        let call = GrantCall { what: "a grants change", refused: "the gateway refused a grant of a grants change", record_ended: false };
+        let call = GrantCall { what: "a grants change", refused: "the gateway refused a grant of a grants change", record_ended: timed_out };
         running = swap_grants(app, row, &next, &grants, &own_granted, timed_out, call, timings).await?.is_some();
     }
     let to = with_own(&next, &own_granted);
@@ -2151,6 +2157,11 @@ async fn sandbox_op(
                 .timed("runner", app.runner_of(&row)?.names(row.vm_id.as_deref().unwrap_or(""), &names, any_name))
                 .await;
             if let Err(e) = res {
+                // The runner's `conflict` to a swap of names is a guest that is not running:
+                // its session ended and the sweep has not recorded it (HS-97).
+                if conflict(&e) {
+                    return Err(BrokerError::not_running(&row));
+                }
                 // The runner refuses a swap it will not make (4xx) before it touches the
                 // proxy. Its own failure, or an answer that never came whole, may be a swap
                 // the proxy took all the same (its `ok` came late): the row would then say

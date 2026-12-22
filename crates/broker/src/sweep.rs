@@ -644,8 +644,9 @@ async fn record_end(app: &App, now: &Row, r: &runner::Runner, g: &runner::Guest)
     recorded
 }
 
-/// The pass's rule for a guest that ended, for one row and ahead of the pass: a resume's,
-/// whose caller holds the row's lock. `true` if the row said `running`, its runner says the
+/// The pass's rule for a guest that ended, for one row and ahead of the pass: a resume's, a
+/// grant expiry's, a control revoke's and the pass's own network cut's, whose caller holds the
+/// row's lock. `true` if the row said `running`, its runner says the
 /// guest is not, and the end is now recorded. A runner that cannot say, a guest that runs and
 /// one the runner does not have leave the row as it was.
 pub(crate) async fn reconcile_ended(app: &App, id: i64) -> bool {
@@ -1026,10 +1027,17 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
         let limit = eff_open(app, &row);
         if open >= limit {
             // The proxy's list is the policy: swapped to deny-all, no readback.
-            let cut = match row.runner.as_deref().and_then(|r| app.runners_map().get(r)) {
-                Some(r) => r.names(row.vm_id.as_deref().unwrap_or(""), &[], false).await.is_ok(),
-                None => false,
+            let swap = match row.runner.as_deref().and_then(|r| app.runners_map().get(r)) {
+                Some(r) => Some(r.names(row.vm_id.as_deref().unwrap_or(""), &[], false).await),
+                None => None,
             };
+            // The guest ended on its own since this pass read the runners' lists: no network is
+            // left to cut, and its end is recorded as its own (HS-97).
+            if matches!(&swap, Some(Err(e)) if crate::api::conflict(e)) && reconcile_ended(app, row.id).await {
+                act(app, "ended");
+                continue;
+            }
+            let cut = matches!(swap, Some(Ok(_)));
             if cut {
                 exec(
                     app,

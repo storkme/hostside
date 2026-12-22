@@ -310,15 +310,24 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     // The proxy's list is the policy: swapped to deny-all, no readback — as
     // the sweep's cut is. Even off a profile that says deny-all already the
     // swap goes out: applying it is what kills the open tunnels.
+    let mut ended = false;
     let cut_net = match runner {
-        Some(r) => r.names(vm_id, &[], false).await.is_ok(),
+        Some(r) => {
+            let swap = r.names(vm_id, &[], false).await;
+            ended |= swap.as_ref().is_err_and(crate::api::conflict);
+            swap.is_ok()
+        }
         None => false,
     };
     let need_cut_caps = row.cap_enabled || !prev_grants.is_empty() || !prev_own.is_empty();
-    let cut_caps = if need_cut_caps {
+    let cut_caps = if need_cut_caps && !ended {
         // A refusal, including a disagreement about capability registration, fails closed.
         match runner {
-            Some(r) => r.revoke_grants(vm_id).await.is_ok(),
+            Some(r) => {
+                let swap = r.revoke_grants(vm_id).await;
+                ended |= cut_net && swap.as_ref().is_err_and(crate::api::conflict);
+                swap.is_ok()
+            }
             None => false,
         }
     } else {
@@ -358,6 +367,16 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
         info!(client = %row.client, sandbox = %row.name, "revoked (network to deny-all)");
+        answer["changed"] = json!(changed);
+        Ok(with_own_removed(answer, &prev_own))
+    } else if ended && crate::sweep::reconcile_ended(app, row.id).await {
+        // The runner's `conflict`, and the guest reads ended: its session was over before this
+        // call and the sweep had not recorded it (HS-97). Its end is recorded now, as its own,
+        // and the revoke is a stopped sandbox's: the revoked state is already written.
+        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
+        let changed = audit_revoked(app, row);
+        info!(client = %row.client, sandbox = %row.name, "revoked (the guest had ended before the sweep saw it)");
+        answer["status"] = json!("stopped");
         answer["changed"] = json!(changed);
         Ok(with_own_removed(answer, &prev_own))
     } else {
@@ -423,29 +442,13 @@ fn revoked_grants(prev_grants: &[String], prev_own: &[String]) -> Value {
 /// (`net_since` cleared with it) and stored grants are cleared to `[]`, so the
 /// next resume boots shut. One already closed is a no-op, whatever the state was.
 async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerError> {
-    let prev = row.profile.clone();
-    let prev_allow = row.allow.clone();
-    let prev_grants = row.grant_names();
     // A stopped sandbox keeps the names its client sent (proposal 0016, `R-111`); a revoke clears
     // them with its grants, and its row names them as a running one's does.
     let prev_own = row.own_names();
-    let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
-    if changed {
+    if !already_revoked(row) {
         set_revoked(app, row, true)?;
-        if prev != "deny-all" || prev_allow.is_some() {
-            app.audit(
-                &row.client,
-                Some(&row.name),
-                kind::PROFILE,
-                None,
-                revoked_to_deny_all(&prev, prev_allow.as_deref()),
-            );
-        }
-        if !prev_grants.is_empty() || !prev_own.is_empty() {
-            app.audit(&row.client, Some(&row.name), kind::GRANTS, None, revoked_grants(&prev_grants, &prev_own));
-        }
-        app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
     }
+    let changed = audit_revoked(app, row);
     // The names it cleared from the row, as a running sandbox's revoke names what it took.
     Ok(with_own_removed(
         json!({
@@ -454,6 +457,34 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }),
         &prev_own,
     ))
+}
+
+/// The row was revoked already and holds nothing a revoke would take.
+fn already_revoked(row: &Row) -> bool {
+    row.profile == "deny-all" && row.allow.is_none() && row.grant_names().is_empty() && row.own_names().is_empty() && row.revoked
+}
+
+/// The audit and the count of a revoke that had no guest to swap, from what the row (`row`, as
+/// it was before) held. `false`, and nothing written, for one already revoked.
+fn audit_revoked(app: &App, row: &Row) -> bool {
+    let changed = !already_revoked(row);
+    if changed {
+        let (prev_grants, prev_own) = (row.grant_names(), row.own_names());
+        if row.profile != "deny-all" || row.allow.is_some() {
+            app.audit(
+                &row.client,
+                Some(&row.name),
+                kind::PROFILE,
+                None,
+                revoked_to_deny_all(&row.profile, row.allow.as_deref()),
+            );
+        }
+        if !prev_grants.is_empty() || !prev_own.is_empty() {
+            app.audit(&row.client, Some(&row.name), kind::GRANTS, None, revoked_grants(&prev_grants, &prev_own));
+        }
+        app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
+    }
+    changed
 }
 
 /// A revoke's answer and notice name `deny-all`, the list the sandbox is on after it, by the

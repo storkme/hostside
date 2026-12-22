@@ -1343,7 +1343,8 @@ impl App {
     /// `stop_session`, with the hold recorded by the stop's own write when
     /// `hold`. `take_ended` says what a stop the runner refuses for a stopped
     /// guest is: with it, the end that guest had (`stop_session`); without it,
-    /// a stop that failed, as every other refusal is (`stop_row_held`).
+    /// a stop that failed (`stop_row_held`), as `broker_not_running`: no fault
+    /// of the broker's, and logged as none (HS-97).
     pub(crate) async fn stop_session_held(
         &self,
         row: &Row,
@@ -1364,6 +1365,9 @@ impl App {
                     true => Some(runner.get(&id).await.map_err(|e| self.runner_err(row, e, "a stop"))?),
                     false => None,
                 };
+                if !take_ended && conflict && self.guest_ended(row).await {
+                    return Err(BrokerError::not_running(row));
+                }
                 match seen {
                     Some(g) if g.state == "stopped" => g,
                     _ => return Err(self.runner_err(row, e, "a stop")),
@@ -1382,6 +1386,13 @@ impl App {
         self.stopped_held(row, &sid, Some(&guest), cause, hold, connections.as_ref()).map_err(|_| BrokerError::internal())?;
         let usage = Self::usage_json(&guest.last_end.as_ref().and_then(|e| e.usage.clone()));
         Ok((usage, reason, guest))
+    }
+
+    /// Whether the row's guest reads `stopped` from its runner, asked after the runner refused a
+    /// call with `conflict`. `false` when the runner cannot say.
+    pub(crate) async fn guest_ended(&self, row: &Row) -> bool {
+        let Ok(runner) = self.runner_of(row) else { return false };
+        matches!(runner.get(row.vm_id.as_deref().unwrap_or("")).await, Ok(g) if g.state == "stopped")
     }
 
     /// A stopped guest's connection records (HS-111), when its session kept them: read from
@@ -1475,6 +1486,10 @@ impl App {
     pub(crate) async fn stop_row_held(&self, row: &Row, cause: &'static str, hold: bool) -> bool {
         match self.stop_session_held(row, cause, hold, false).await {
             Ok(_) => true,
+            Err(e) if e.code == "broker_not_running" => {
+                info!(sandbox = %row.name, "not stopped: the guest had ended on its own; the sweep records its end");
+                false
+            }
             Err(e) => {
                 warn!(sandbox = %row.name, code = e.code, "stop failed");
                 false

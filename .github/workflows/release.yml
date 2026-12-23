@@ -1,0 +1,196 @@
+# A release download for each architecture (docs/proposals/0017, sections 2 and 3), made
+# from a `v*` tag of the public repository on GitHub's hosted runners, and left as a DRAFT
+# release: a person looks at it and publishes it.
+#
+# What can publish or attest is reached by a `v*` tag push alone, which takes write access:
+# there is no pull_request or branch trigger. A manual run (workflow_dispatch) is a TRIAL: it
+# builds, checks, boots and sums as a tag's run does, and keeps the packages for a day as
+# artifacts named trial-*; the two jobs that attest and draft ask for a tag's push by the
+# event itself, so no manual run reaches them, on a tag or not. Nothing is cached, so nothing
+# another run wrote goes into a program. Each job has the permissions it needs and no more,
+# and every action is pinned by commit.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # What a trial's artifacts are named with.
+  PREFIX: ${{ github.event_name == 'workflow_dispatch' && 'trial-' || '' }}
+
+jobs:
+  build:
+    if: github.repository == 'storkme/hostside' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    strategy:
+      matrix:
+        include:
+          # The oldest glibc to be loaded on (Ubuntu 22.04's; Debian 12's is newer).
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # main's history, for the step below
+      # A release is of what main holds: a tag put on a branch or a pull request's commit by
+      # mistake stops here. It is no guard against whoever may push tags, as a tag runs its
+      # own commit's copy of this file: that is the repository's tag rules' to hold.
+      - name: the tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: the tag is the version
+        if: github.event_name == 'push'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME is not v$version, Cargo.toml's" >&2
+            exit 1
+          fi
+      - run: rustup toolchain install && rustup target add ${{ matrix.arch }}-unknown-linux-musl
+      - run: cargo test --workspace --locked --profile ci
+      # The runner's disk is small; the tests' build is done with.
+      - run: cargo clean --profile ci
+      - run: scripts/package_release.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PREFIX }}hostside-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 1 || 7 }}
+
+  # The programs run where the docs say they do: asked of each in a container of that system.
+  load:
+    if: github.repository == 'storkme/hostside' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    needs: build
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+        image: ['ubuntu:22.04', 'debian:12']
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-22.04' || 'ubuntu-22.04-arm' }}
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.PREFIX }}hostside-${{ matrix.arch }}
+          path: dist
+      - name: every program says its version
+        run: |
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz -C unpacked --strip-components=1
+          docker run --rm --network none -v "$PWD/unpacked:/d:ro" ${{ matrix.image }} sh -ec '
+            for p in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside-check hostside; do
+              /d/target/release/$p --version
+            done'
+
+  # A guest is booted from the x86-64 download: unpacked on a clean runner, --starter, one
+  # command in a sandbox. arm64's hosted runners are not asked: that download is booted by
+  # hand on a real machine before a person publishes the draft, as the draft's notes say.
+  # A runner with no /dev/kvm cannot boot one: the job then says `not-run`, which the notes
+  # carry, and x86-64 is by hand too. Every other failure fails the job.
+  smoke:
+    if: github.repository == 'storkme/hostside' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    needs: load
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      guest: ${{ steps.kvm.outputs.kvm == 'yes' && 'booted' || 'not-run' }}
+    steps:
+      - id: kvm
+        run: |
+          if [ -c /dev/kvm ]; then
+            echo kvm=yes >> "$GITHUB_OUTPUT"
+          else
+            echo kvm=no >> "$GITHUB_OUTPUT"
+            echo "::warning::no /dev/kvm on this runner: NO GUEST WAS BOOTED; test x86-64 by hand before publishing"
+            echo "**No guest was booted** (no /dev/kvm): test x86-64 by hand." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.kvm.outputs.kvm == 'yes'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.PREFIX }}hostside-x86_64
+          path: dist
+      - name: install from the download, and a command in a sandbox
+        if: steps.kvm.outputs.kvm == 'yes'
+        run: |
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz -C unpacked --strip-components=1
+          sudo ./unpacked/scripts/install.sh --starter --verbose
+          box=$(hostside new)
+          hostside run "$box" -- uname -a
+          hostside rm "$box"
+      - name: the services' log, when it failed
+        if: failure()
+        run: sudo journalctl -u hostside-runner -u hostsided --no-pager | tail -n 100
+
+  checksums:
+    if: github.repository == 'storkme/hostside' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    needs: smoke
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ env.PREFIX }}hostside-*
+          merge-multiple: true
+          path: dist
+      - run: cd dist && sha256sum -- *.tar.gz | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PREFIX }}release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 1 || 7 }}
+
+  attest:
+    if: github.repository == 'storkme/hostside' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+  # The one job that may write to the repository. It runs no code of the tree's.
+  draft:
+    if: github.repository == 'storkme/hostside' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [attest, smoke]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: a draft release, which a person publishes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUEST: ${{ needs.smoke.outputs.guest }}
+        run: |
+          if [ "$GUEST" = booted ]; then
+            tested="x86-64: a guest was booted from this download in CI."
+          else
+            tested="x86-64: NO guest was booted in CI; test it by hand before publishing."
+          fi
+          tested="$tested arm64: test it by hand on a real machine before publishing."
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$GITHUB_REF_NAME" --notes "$tested Changes: CHANGELOG.md in each download. Check a download with SHA256SUMS, or: gh attestation verify FILE -R $GITHUB_REPOSITORY" \
+            dist/*

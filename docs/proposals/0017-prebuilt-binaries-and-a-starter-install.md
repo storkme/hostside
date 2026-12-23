@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Status** | **Accepted by the owner**, 2026-12-22. Stage 1 of §9 (`--starter`) has the go to be built; the later stages have not started. Nothing is released yet. The target is 0.4.0 (2026-12-22) |
+| **Status** | **Accepted by the owner**, 2026-12-22. Stages 1 to 3 of §9 are built and are in main once their pull requests (#320, #324, #325) are merged. Nothing is released yet. The target is 0.4.0 (2026-12-22) |
 | **Owner** | the repository owner |
 | **Author** | Claude (a Claude Code session), 2026-12-22, at the owner's ask |
 | **Builds on** | [docs/install.md](../install.md), [docs/quickstart.md](../quickstart.md), [docs/config-cookbook.md](../config-cookbook.md) (setup 8, a trusted client), `scripts/install.sh`, `image/build.sh`, `image/fetch-kernel.sh` |
@@ -50,7 +50,7 @@ The obvious tarball holds everything. It is also the one that makes the project 
 
 | | **A (chosen): our code only** | **B: everything** |
 |---|---|---|
-| Tarball holds | our programs, the five static guest helpers, `deploy/`, `examples/`, scripts, `image/Dockerfile`, licences | A, plus the guest image, the kernel, Firecracker |
+| Tarball holds | our programs, the six static guest helpers, `deploy/`, `examples/`, scripts, `image/Dockerfile`, licences | A, plus the guest image, the kernel, Firecracker |
 | The installer | downloads the kernel and Firecracker from upstream (as `image/fetch-kernel.sh` does, SHA-256 pinned for all three as of PR #309; before it, for the kernel alone), builds the image with Docker | copies files |
 | Host needs | Docker with buildx (Ubuntu: `docker.io` and `docker-buildx`); network to Ubuntu, Rust, Node, npm registry, GitHub, S3 | nothing more than hostside needs to run |
 | Download | tens of MB, then the image's packages | about 350 to 400 MB (estimate) |
@@ -71,7 +71,7 @@ hostside-0.4.0-x86_64/
   VERSION                 version and commit
   scripts/install.sh      and image/fetch-kernel.sh, image/build.sh beside it
   target/release/         the seven host programs
-  image/                  Dockerfile, the five static helpers, build.sh
+  image/                  Dockerfile, the six static helpers, build.sh
   deploy/  examples/
   LICENSE-APACHE  LICENSE-MIT  THIRD-PARTY-LICENSES
 ```

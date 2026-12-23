@@ -268,10 +268,16 @@ A release download is a tarball per architecture that holds hostside's own
 programs, scripts and deploy files, and none of the kernel, Firecracker or the
 guest image. No release carries one yet; 0.4.0 is meant to be the first. It
 needs no Rust and no git. It does need KVM and systemd as above, Docker with
-buildx (running; Ubuntu: `sudo apt-get install docker.io docker-buildx`), `curl`, and network to fetch from GitHub, Amazon S3 and the
-places `image/Dockerfile` downloads from. After unpacking it:
+buildx (running; Ubuntu: `sudo apt-get install docker.io docker-buildx`), `curl`, and
+network to fetch from GitHub, Amazon S3 and the places `image/Dockerfile` downloads from.
+Check the file, unpack it, and run the installer:
 
 ```sh
+arch=$(uname -m)   # x86_64 or aarch64: take that file
+sha256sum -c --ignore-missing SHA256SUMS
+# optional: which workflow and commit built it
+gh attestation verify hostside-*-"$arch".tar.gz -R storkme/hostside
+tar -xzf hostside-*-"$arch".tar.gz && cd hostside-*-"$arch"/
 sudo ./scripts/install.sh --starter      # or without --starter
 ```
 

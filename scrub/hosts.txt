@@ -48,6 +48,8 @@ z.ai                   # docs/agents.md: the model provider the page's runs used
 chatgpt.com            # docs/agents.md: the example profile for Codex, OpenAI's public API host
 ab.chatgpt.com         # docs/agents.md: the example profile for Codex, a public OpenAI host
 auth.openai.com        # docs/agents.md: the example profile for Codex, OpenAI's public sign-in host
+musl.libc.org  # musl's release tarball, for its COPYRIGHT file (scripts/package_release.sh)
+deb.debian.org  # Debian's copy of musl's release tarball (scripts/package_release.sh)
 docs.github.com        # docs/proposals/0017: GitHub's public pages on runners, releases and attestations
 www.gnu.org            # docs/proposals/0017: the GPL-2.0 text, public
 ubuntu.com             # docs/proposals/0017: Canonical's public IP policy

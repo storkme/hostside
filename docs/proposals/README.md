@@ -13,6 +13,10 @@ is accepted (2026-12-17) and was built in three stages on 2026-12-18:
 own HTTP routes and APIs, Git over a project's own GitHub App key, and a
 tool of one's own on a socket.
 
+[0017, Prebuilt binaries and a starter install](0017-prebuilt-binaries-and-a-starter-install.md)
+is accepted (2026-12-22); its first stage, `install.sh --starter`, comes
+before any download.
+
 Proposals 0001 and 0002 are not published here. Later documents cite some of
 their ids, so the definitions are carried below, condensed. Stable ids, and
 the rule that they are never renumbered, are described in [docs/README.md](../README.md).

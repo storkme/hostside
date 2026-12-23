@@ -57,6 +57,7 @@
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
 <li><a href="./remote.html">From another machine</a></li>
 <li><a href="./moving.html">Move a workspace</a></li>
+<li><a href="./mac.html">From a Mac</a></li>
 </ul>
 </div>
 <div class="nav-sec">
@@ -197,7 +198,7 @@ per-client table and map forms are refused at load with <code>client x: profiles
 <p><strong>scope.</strong> (1) A grant's <code>scope</code>: opaque to the broker, judged by the gateway by the capability's kind (<code>repos</code> and <code>branch_prefix</code> for the GitHub kinds; for <code>backend</code>, handed to the tool as it is, in <code>Capability-Scope</code>; an <code>http_api</code> takes none, and a key in one is <code>bad_scope</code>). Written as a table on the grant, or as the name of one of the client's <code>[clients.&lt;name&gt;.scopes.&lt;scope&gt;]</code> tables (a named scope, 2026-12-06), which the broker puts in its place when the config is loaded; a name that is not one of the client's is refused, and one no grant uses draws a warning. (2) The gateway's refusal word <code>scope</code> (403): a call outside its grant. (3) A <code>broker_quota</code> refusal's <code>scope</code>: <code>client</code> or <code>group</code>, whose cap was reached.</p>
 <p><strong>menu.</strong> The gateway's capabilities: hostside-gateway.toml's <code>[capabilities."&lt;name&gt;"]</code> and those of its <code>conf_dir</code> fragments, each with a <code>ceiling</code> (written, or its kind's default for every key left out). A capability not on it does not exist. The broker does not know the menu: its <code>/v1/status</code> lists the client's grant names alone.</p>
       <nav class="pager" aria-label="Adjacent pages">
-        <a class="prev" href="./moving.html"><span>Previous</span><strong>← Move a workspace</strong></a>
+        <a class="prev" href="./mac.html"><span>Previous</span><strong>← From a Mac</strong></a>
         <a class="next" href="./runner.html"><span>Next</span><strong>The runner →</strong></a>
       </nav>
       <footer class="doc-foot">

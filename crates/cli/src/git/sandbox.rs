@@ -67,7 +67,8 @@ impl Error {
     /// The line for it, as a person reads it.
     pub fn line(&self) -> String {
         match self {
-            Error::Broker(e) | Error::Unanswered(e) => e.to_string(),
+            Error::Broker(e) => e.to_string(),
+            Error::Unanswered(e) => e.one_line(),
             Error::Other(s) => s.clone(),
         }
     }

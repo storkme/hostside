@@ -1,0 +1,66 @@
+# The `hostside` client on a Mac: lint, its tests, and a build that runs. In the public
+# repository only, where GitHub's standard arm64 macOS runners are free; in any other the job
+# is skipped. It is not test.yml's: that runs on Linux, and scripts/ci_local.sh compares
+# itself with it. No secret, and read access alone.
+#
+# The client and its tests, not the workspace: the runner, the agent, the proxy and the
+# gateways are Linux programs. The tests run the real broker on the fake runner of
+# crates/broker/tests/common, both of which build on a Mac. What is not run here is marked
+# `cfg(target_os = "linux")` in crates/cli: the sandbox's own `hostside-pty`, and tests that
+# read /proc. No guest is booted.
+name: macos
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/cli/**'
+      - 'crates/broker/**'
+      - 'crates/proto/**'
+      - 'crates/frame/**'
+      - 'crates/agent/**'
+      - 'crates/build_stamp.rs'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/macos.yml'
+  pull_request:
+    paths:
+      - 'crates/cli/**'
+      - 'crates/broker/**'
+      - 'crates/proto/**'
+      - 'crates/frame/**'
+      - 'crates/agent/**'
+      - 'crates/build_stamp.rs'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/macos.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    if: github.repository == 'storkme/hostside'
+    # The oldest macOS the client is meant for, not `macos-latest`: arm64, 3 CPUs, 7 GB.
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # $TMPDIR on a Mac is long, and a socket's path is at most 103 bytes there.
+      - run: mkdir "$HOME/t" && echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
+      - run: cargo clippy -p hostside --locked --all-targets -- -D warnings
+      # A Mac gives a process 256 open files, and the tests run side by side in one.
+      - run: ulimit -n 4096 && cargo test -p hostside --locked --profile ci
+      - run: cargo build -p hostside --bin hostside --release --locked
+      # Apple silicon runs no unsigned program: the linker's own (ad hoc) signature must be whole.
+      - run: codesign --verify --verbose target/release/hostside && target/release/hostside --version

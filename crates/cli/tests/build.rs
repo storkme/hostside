@@ -92,7 +92,8 @@ static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A recipe directory: `recipe.toml` as given, an executable `setup.sh`, and `files`.
 fn recipe(toml: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("build-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    // Its real path: a recipe directory is not reached through a link, and a Mac's has one.
+    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("build-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("recipe.toml"), toml).unwrap();
@@ -793,9 +794,10 @@ async fn a_connection_that_cannot_be_made_is_exit_1() {
 }
 
 /// A short directory under /tmp: a socket path is limited to about 100 bytes, and
-/// `std::env::temp_dir()` may follow a long `$TMPDIR`.
+/// `std::env::temp_dir()` may follow a long `$TMPDIR`. Its real path, as the client says it
+/// (`/tmp` is a link on a Mac).
 fn short_dir(tag: &str) -> PathBuf {
-    let dir = PathBuf::from("/tmp").join(format!("hs-cli-{tag}-{}", std::process::id()));
+    let dir = std::fs::canonicalize("/tmp").unwrap().join(format!("hs-cli-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -812,7 +814,7 @@ async fn a_stale_socket_names_the_tunnel_and_the_broker() {
     assert_eq!(o.code, 1, "{o:?}");
     let lines: Vec<&str> = o.stderr.lines().collect();
     assert_eq!(lines.first().copied().unwrap_or_default(), format!("hostside: cannot connect to the broker at {}: {} (pass --sock PATH or set HOSTSIDE_SOCK)", sock.display(), std::io::Error::from_raw_os_error(libc::ECONNREFUSED)), "{o:?}");
-    assert_eq!(lines.get(1).copied().unwrap_or_default(), "  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running", "{o:?}");
+    assert_eq!(lines.get(1).copied().unwrap_or_default(), "  nothing is listening on this socket: if it is forwarded, over SSH or from a virtual machine, the forward is not running (start it again); on the host itself, check that hostsided is running", "{o:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -858,7 +860,7 @@ async fn a_regular_file_at_the_socket_path_keeps_the_one_line() {
 async fn the_socket_is_looked_for_after_the_recipe() {
     let run = |args: Vec<String>| async move {
         let mut cmd = hostside_cmd();
-        cmd.args(&args).env_remove("HOSTSIDE_SOCK").env("USER", "").env("LOGNAME", "").env_remove("SUDO_USER");
+        cmd.args(&args).env_remove("HOSTSIDE_SOCK").env("USER", "").env("LOGNAME", "").env("HOME", "/nonexistent").env_remove("SUDO_USER");
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let o = cmd.spawn().unwrap().wait_with_output().await.unwrap();
         Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
@@ -1702,6 +1704,7 @@ async fn the_finish_line_names_each_profile_of_a_list() {
 
 // ------------------------------------------------------------------ the shell review (N1 to N10)
 
+#[cfg(target_os = "linux")]
 fn sparse_recipe(gib: u64) -> PathBuf {
     let d = recipe(SIMPLE, &[]);
     std::fs::File::create(d.join("big")).unwrap().set_len(gib << 30).unwrap();
@@ -1734,7 +1737,6 @@ async fn spawn_reading(d: &Path) -> tokio::process::Child {
     c
 }
 
-#[cfg(target_os = "linux")]
 async fn ended_within(c: tokio::process::Child, secs: u64) -> (Option<i32>, Value, String) {
     let o = tokio::time::timeout(Duration::from_secs(secs), c.wait_with_output()).await.expect("the build ended within the time").unwrap();
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -2514,14 +2516,16 @@ async fn dry_run_resolves_include_and_asks_the_broker_nothing() {
     assert_eq!(json_of(&o), json!({"recipe": digest, "included": ["deps/Cargo.toml"]}), "{o:?}");
     let o = hs(nowhere, &["--json", "environment", "build", "x", path(&recipe(SIMPLE, &[])), "--dry-run"]).await;
     assert_eq!(json_of(&o)["included"], json!([]), "{o:?}");
-    // Names that are not UTF-8 are listed by their bytes, so two of them stay two (HS-196).
-    let odd = recipe(SIMPLE, &[]);
-    for name in [&b"a\xfe.lock"[..], b"a\xff.lock"] {
-        std::fs::write(odd.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name)), "x").unwrap();
+    // Names that are not UTF-8 are listed by their bytes, so two of them stay two (HS-196). A Mac refuses to make one.
+    if !cfg!(target_os = "macos") {
+        let odd = recipe(SIMPLE, &[]);
+        for name in [&b"a\xfe.lock"[..], b"a\xff.lock"] {
+            std::fs::write(odd.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name)), "x").unwrap();
+        }
+        let all = recipe(&toml.replace("Cargo.toml", "*.lock"), &[]);
+        let o = hs(nowhere, &["environment", "build", "x", path(&all), "--source", path(&odd), "--dry-run"]).await;
+        assert_eq!(o.stdout.lines().skip(1).collect::<Vec<_>>(), ["deps/a\\xFE.lock", "deps/a\\xFF.lock"], "{o:?}");
     }
-    let all = recipe(&toml.replace("Cargo.toml", "*.lock"), &[]);
-    let o = hs(nowhere, &["environment", "build", "x", path(&all), "--source", path(&odd), "--dry-run"]).await;
-    assert_eq!(o.stdout.lines().skip(1).collect::<Vec<_>>(), ["deps/a\\xFE.lock", "deps/a\\xFF.lock"], "{o:?}");
     // The refusals of a build, the same, with the same exit.
     let o = hs(nowhere, &["environment", "build", "x", path(&d), "--source", path(&src.join("none")), "--dry-run"]).await;
     assert_eq!(o.code, 2, "{o:?}");
@@ -2581,7 +2585,6 @@ async fn up_builds_a_recipe_without_include() {
 
 /// A signal while `up`'s create is out ends it with 130, says a sandbox may have been made, deletes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(target_os = "linux")]
 async fn a_signal_during_ups_create_ends_it_with_130() {
     let h = with_environments(2).await;
     // The build reads the environment once; `up`'s own create reads it again first, and that is held.
@@ -3348,7 +3351,6 @@ async fn a_failure_on_a_pipe_says_the_output_once() {
     assert!(o.stderr.contains("hostside: its log:        hostside resume "), "{o:?}");
 }
 
-#[cfg(target_os = "linux")]
 /// A new pseudo-terminal for the build's stderr (HS-221): the master, read for what was drawn,
 /// and the slave, given to the child. The three tests that draw on a terminal share it, so the
 /// tree holds these three `unsafe` sites once.
@@ -3370,7 +3372,6 @@ fn pty() -> (std::fs::File, std::fs::File) {
 /// HS-221: on a terminal, the script's output does not pass through: the status is drawn in
 /// place, erased and redrawn, and a failure brings it down and says the last 20 lines of what
 /// the script printed, escaped, then the failure's lines. Run with stderr on a pty.
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_on_a_terminal_draws_the_status_and_says_the_tail() {
     use std::io::Read as _;
@@ -3433,7 +3434,6 @@ async fn a_failure_on_a_terminal_draws_the_status_and_says_the_tail() {
 /// HS-221: a failure after the script ended well — the save refused — brings the status down
 /// too: the script's output is said (the tail), then the refusal's lines, and no status is
 /// drawn after them. Run with stderr on a pty.
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_save_on_a_terminal_says_the_tail_then_the_refusal_and_no_status_after() {
     use std::io::Read as _;
@@ -3489,7 +3489,6 @@ async fn a_refused_save_on_a_terminal_says_the_tail_then_the_refusal_and_no_stat
 /// HS-221: an interrupt on a terminal: the status comes down before the interrupt's first
 /// line, and is not drawn again, and the script's output is not said. Run with stderr on a
 /// pty.
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_on_a_terminal_leaves_no_status_after_its_first_line() {
     use std::io::Read as _;

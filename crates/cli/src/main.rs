@@ -31,7 +31,7 @@ use std::path::PathBuf;
 pub(crate) const EXIT_REFUSED: i32 = 1;
 
 /// Where the broker is: --sock, else $HOSTSIDE_SOCK, else the conventional
-/// path for this user if it is there. Resolved once for the command, links resolved (item 11):
+/// path for this user if it is there (on a Mac, the one in the home directory). Resolved once for the command, links resolved (item 11):
 /// every connection and every approval's host is this one path, so a link changed in between
 /// changes neither.
 fn socket(g: &Global) -> Result<PathBuf, String> {
@@ -51,8 +51,57 @@ fn resolve_socket(g: &Global) -> Result<PathBuf, String> {
     if let Some(s) = std::env::var_os("HOSTSIDE_SOCK").filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(s));
     }
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        return home_socket(home.as_deref().map(std::path::Path::new), rustix::process::geteuid().as_raw());
+    }
     let user = std::env::var("USER").ok().filter(|u| !u.is_empty()).or_else(login_name);
     pick_socket(user.as_deref(), |p| p.exists())
+}
+
+/// A Mac's conventional socket, `~/.hostside/api.sock`: a forward's, from a host or a virtual
+/// machine. There is one when anything has that name, a dead forward's socket and a link to a
+/// socket that is gone included: connecting then says what is wrong with it. Whoever answers on
+/// it is believed, so the directory, the entry and what a link leads to must be `uid`'s own, and
+/// the directory's mode must keep others from writing in it. These say early and clearly what is wrong; what a path
+/// check cannot see (a link changed since, an ACL) the check of the listener does ([`client`]).
+fn home_socket(home: Option<&std::path::Path>, uid: u32) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(home) = home else {
+        return Err("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK (HOME is not set)".into());
+    };
+    let dir = home.join(".hostside");
+    let sock = dir.join("api.sock");
+    let entry = match std::fs::symlink_metadata(&sock) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("no broker socket: pass --sock PATH or set HOSTSIDE_SOCK ({} is not there)", sock.display()));
+        }
+        Err(e) => return Err(format!("cannot look at {}: {e} (pass --sock PATH or set HOSTSIDE_SOCK)", sock.display())),
+    };
+    let parent = std::fs::metadata(&dir).map_err(|e| format!("cannot look at {}: {e}", dir.display()))?;
+    let target = match std::fs::metadata(&sock) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, // a link to nothing
+        Err(e) => return Err(format!("cannot look at what {} leads to: {e} (pass --sock PATH or set HOSTSIDE_SOCK)", sock.display())),
+    };
+    for (what, owner) in [(&dir, Some(parent.uid())), (&sock, Some(entry.uid())), (&sock, target.map(|m| m.uid()))] {
+        if let Some(owner) = owner.filter(|o| *o != uid) {
+            return Err(format!("{} belongs to another user (uid {owner}): not used; pass --sock PATH or set HOSTSIDE_SOCK to use a socket all the same", what.display()));
+        }
+    }
+    // In a directory others may write, the socket could be another's by the time it is connected to.
+    if parent.permissions().mode() & 0o022 != 0 {
+        return Err(format!("others may write in {0}: not used; chmod 700 {0}, or pass --sock PATH or set HOSTSIDE_SOCK", dir.display()));
+    }
+    Ok(sock)
+}
+
+/// The client for the command's socket. On a Mac's conventional one, the listener must be the user's own or root's.
+fn client(g: &Global) -> Result<Client, String> {
+    let c = Client::new(socket(g)?);
+    let named = g.sock.is_some() || std::env::var_os("HOSTSIDE_SOCK").is_some_and(|s| !s.is_empty());
+    Ok(if cfg!(target_os = "macos") && !named { c.only_listener(rustix::process::geteuid().as_raw()) } else { c })
 }
 
 /// The host a build's approval is for (item 11): the one socket path the build connects to.
@@ -890,7 +939,7 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
     let again = async move {
         let _ = second_rx.wait_for(|n| *n >= 2).await;
     };
-    let result = build::build(|| socket(g).map(Client::new), &req, &mut say, stop, again).await;
+    let result = build::build(|| client(g), &req, &mut say, stop, again).await;
     listener.abort();
     // The status comes down, whatever the end was; the end's own lines go where it was (HS-221).
     let status_was_up = say.end();
@@ -946,7 +995,7 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool, compact: bool) -> Res
         }
     };
     let req = Request { name: &p.name, dir: &p.dir, refspec: p.refspec.as_deref(), history: p.history, force: p.force };
-    let c = Client::new(&socket(g).map_err(Error::other)?);
+    let c = client(g).map_err(Error::other)?;
     // Pinned: the push polls them by `&mut` between its steps.
     let stop = Box::pin(async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
@@ -985,7 +1034,7 @@ async fn git_fetch(g: &Global, f: &GitFetch, json_out: bool) -> Result<i32, Erro
         }
     }
     let req = Request { name: &f.name, dir: &f.dir, refspec: f.refspec.as_deref(), force: f.force, uncommitted: f.uncommitted };
-    let c = Client::new(&socket(g).map_err(Error::other)?);
+    let c = client(g).map_err(Error::other)?;
     // Pinned: the fetch polls them by `&mut` between its steps.
     let stop = Box::pin(async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
@@ -1051,8 +1100,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     if let Cmd::GitPush(p) = &cmd {
         return git_push(g, p, g.json, false).await;
     }
-    let sock = socket(g).map_err(Error::other)?;
-    let c = Client::new(&sock);
+    let c = client(g).map_err(Error::other)?;
     let json_out = g.json;
     // A call whose answer is printed: as it came with --json, else as `human` writes it.
     macro_rules! show {
@@ -2119,7 +2167,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         Err(code) => return Ok(code),
     }
     // 4. The sandbox.
-    let c = Client::new(&socket(g).map_err(Error::other)?);
+    let c = client(g).map_err(Error::other)?;
     let n = New {
         task: task.map(String::from).or_else(|| branch.as_deref().and_then(task_of_branch)),
         wait_ms,
@@ -2614,6 +2662,49 @@ mod tests {
         let e = pick_socket(Some("al"), |p: &Path| p.starts_with("/run/sandbox-broker")).unwrap_err();
         assert!(e.ends_with("(/run/hostside/al/api.sock is not there)"), "{e}");
         assert!(pick_socket(None, |_| true).is_err());
+    }
+
+    /// A Mac's `~/.hostside/api.sock`: taken when anything has the name, a dead forward's socket
+    /// and a dangling link too, and refused when it is another user's.
+    #[test]
+    fn a_macs_socket_is_the_one_in_the_home_directory() {
+        let home = std::env::temp_dir().join(format!("hs-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (dir, me) = (home.join(".hostside"), rustix::process::geteuid().as_raw());
+        let sock = dir.join("api.sock");
+        let none = home_socket(Some(&home), me).unwrap_err();
+        assert!(none.starts_with("no broker socket: ") && none.contains(".hostside/api.sock is not there"), "{none}");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(0o755);
+        assert_eq!(home_socket(Some(&home), me).unwrap_err(), none);
+        // A listener that is gone leaves its file: still the one.
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert_eq!(home_socket(Some(&home), me), Ok(sock.clone()));
+        for m in [0o775, 0o757] {
+            mode(m);
+            assert!(home_socket(Some(&home), me).unwrap_err().contains("others may write in"));
+        }
+        mode(0o700);
+        let other = home_socket(Some(&home), me + 1).unwrap_err();
+        assert!(other.contains("belongs to another user") && other.contains(".hostside"), "{other}");
+        std::fs::remove_file(&sock).unwrap();
+        std::os::unix::fs::symlink(home.join("gone.sock"), &sock).unwrap();
+        assert_eq!(home_socket(Some(&home), me), Ok(sock.clone()));
+        // A link that cannot be followed is not taken for one to nothing.
+        std::fs::remove_file(&sock).unwrap();
+        std::os::unix::fs::symlink(&sock, &sock).unwrap();
+        let e = home_socket(Some(&home), me).unwrap_err();
+        assert!(e.starts_with("cannot look at what "), "{e}");
+        // A link of ours to a file of root's: what answers there would not be ours.
+        if me != 0 {
+            std::fs::remove_file(&sock).unwrap();
+            std::os::unix::fs::symlink("/", &sock).unwrap();
+            let e = home_socket(Some(&home), me).unwrap_err();
+            assert!(e.contains("api.sock belongs to another user (uid 0)"), "{e}");
+        }
+        assert!(home_socket(None, me).unwrap_err().contains("HOME is not set"));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

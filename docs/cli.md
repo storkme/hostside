@@ -28,7 +28,11 @@ listener*). `hostside` takes the first of:
 
 1. `--sock PATH`;
 2. `$HOSTSIDE_SOCK`;
-3. `/run/hostside/$USER/api.sock`, if it exists.
+3. `/run/hostside/$USER/api.sock`, if it exists. On a Mac it is
+   `~/.hostside/api.sock` instead, the place for a forwarded socket or a link
+   to one ([mac.md](mac.md)). It is refused when it, its directory or what the link
+   leads to belongs to another user, when the directory's mode lets others write in it, and when
+   the program listening on it runs as another user (root apart).
 
 With none of them it says which to set, and exits 1 (an attached `run`, `logs` and
 `shell` exit 255 for it, as for any failure of theirs; `environment build`

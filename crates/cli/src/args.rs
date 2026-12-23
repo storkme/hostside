@@ -15,6 +15,13 @@ use std::ffi::OsString;
 /// command, positional or flag, and (in the long form alone) what comes after.
 const TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{all-args}{after-help}";
 
+/// `--sock`'s line, with the default of this program's platform.
+const SOCK_HELP: &str = if cfg!(target_os = "macos") {
+    "the broker's socket, $HOSTSIDE_SOCK or ~/.hostside/api.sock"
+} else {
+    "the broker's socket, $HOSTSIDE_SOCK or /run/hostside/$USER/api.sock"
+};
+
 /// The options every command takes, before or after the command word.
 #[derive(Args, Debug, Default, PartialEq)]
 pub struct Global {
@@ -23,9 +30,9 @@ pub struct Global {
         value_name = "PATH",
         global = true,
         display_order = 90,
-        help = "the broker's socket, $HOSTSIDE_SOCK or /run/hostside/$USER/api.sock",
+        help = SOCK_HELP,
         long_help = "Where the broker listens for you. The first of these is used: this, \
-                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (if it exists). With \
+                     $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (on a Mac, ~/.hostside/api.sock instead) if it exists. With \
                      none, hostside says which to set and exits 1 (an attached run, logs and \
                      shell: 255, as for any failure of theirs)."
     )]
@@ -73,7 +80,7 @@ fn version_text() -> &'static str {
                   \n\
                   The socket is the identity: whoever may connect to it is you, and there is \
                   no token. The first of these is used: --sock PATH, $HOSTSIDE_SOCK, \
-                  /run/hostside/$USER/api.sock (if it exists). With none, hostside says \
+                  /run/hostside/$USER/api.sock (on a Mac, ~/.hostside/api.sock instead) if it exists. With none, hostside says \
                   which to set and exits 1 (an attached run, logs and shell: 255, as for any \
                   failure of theirs).\n\
                   \n\

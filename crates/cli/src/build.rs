@@ -293,7 +293,7 @@ impl Bad {
     /// The line for it: the refusal as every command prints it, or what was not answered.
     fn line(&self, unanswered: &str) -> String {
         match self {
-            Bad::Refused(e) | Bad::NotSent(e) => e.to_string(),
+            Bad::Refused(e) | Bad::NotSent(e) => e.one_line(),
             Bad::NoAnswer(_) => format!("the broker did not answer {unanswered}"),
         }
     }
@@ -1211,7 +1211,7 @@ fn env_path(name: &str) -> String {
 fn short(e: &Error) -> String {
     match e {
         Error::Broker { code, message, .. } => format!("{code}: {message}"),
-        other => other.to_string(),
+        other => other.one_line(),
     }
 }
 
@@ -1324,6 +1324,15 @@ async fn stop_call(c: Client, b: &str) -> (BoxState, Option<Value>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The build says each thing on one line: a dead forward's error, which has two, is joined.
+    #[test]
+    fn a_dead_forward_is_said_on_one_line() {
+        let e = || Error::Connect { sock: "/s".into(), err: std::io::ErrorKind::ConnectionRefused.into(), stale: true };
+        for l in [Bad::of(e()).line("x"), short(&e())] {
+            assert!(!l.contains('\n') && l.contains("HOSTSIDE_SOCK); nothing is listening on this socket"), "{l}");
+        }
+    }
 
     #[test]
     fn done_line_escapes_the_brokers_name() {

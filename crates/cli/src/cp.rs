@@ -234,6 +234,16 @@ fn create_temp(dir: &Path, fname: &str) -> Result<(PathBuf, fs::File), String> {
     Err(format!("{}: {e}", tmp.display()))
 }
 
+/// The file's bytes on the disk before its rename. `sync_all` on macOS asks the drive itself
+/// (`F_FULLFSYNC`), which a file system that cannot (a network share) refuses, each with an
+/// error of its own: there, a plain `fsync` is what the system has.
+pub fn sync_file(f: &fs::File) -> std::io::Result<()> {
+    match f.sync_all() {
+        Err(e) if cfg!(target_os = "macos") && matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)) => Ok(rustix::fs::fsync(f)?),
+        r => r,
+    }
+}
+
 pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Result<Option<String>, Error> {
     if remote.is_empty() || remote.ends_with('/') {
         return Err(Error::other("a copy out is of one file: name it (BOX:PATH, not a directory)"));
@@ -268,7 +278,7 @@ pub async fn download(c: &Client, name: &str, remote: &str, local: &str) -> Resu
                 bytes += data.len() as u64;
             }
         }
-        f.sync_all().map_err(|e| Error::other(format!("{}: {e}", tmp.display())))?;
+        sync_file(&f).map_err(|e| Error::other(format!("{}: {e}", tmp.display())))?;
         fs::rename(&tmp, &target).map_err(|e| Error::other(format!("{}: {e}", target.display())))?;
         Ok(bytes)
     }

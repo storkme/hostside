@@ -25,7 +25,8 @@ rust-web/
 ```
 
 Everything under the directory goes up as one upload to `/work/.recipe` in
-the build's sandbox: hidden files included (there is no ignore file), the
+the build's sandbox: hidden files included (there is no ignore file, so a `.DS_Store` that Finder
+left on a Mac counts, in the digest too), the
 nine permission bits kept (the upload drops setuid, setgid and sticky),
 owned by the sandbox user, as [cli.md](cli.md)'s `cp` sends a directory.
 The script reads it there. After a successful script it is removed, so none

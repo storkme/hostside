@@ -300,7 +300,7 @@ impl<'a> St<'a> {
             SError::Unanswered(err) => {
                 // A fetch changes nothing in the sandbox's repository, so a call not answered is
                 // 1, never 4: what may be left is a temporary directory of hostside's.
-                self.refuse(format!("the broker did not answer {what} ({err}); nothing in the sandbox's repository was changed, and a temporary directory of hostside's may be left under {}", self.sb.tmp_dir().display()))
+                self.refuse(format!("the broker did not answer {what} ({}); nothing in the sandbox's repository was changed, and a temporary directory of hostside's may be left under {}", err.one_line(), self.sb.tmp_dir().display()))
             }
             SError::Other(s) => self.fail(s),
         }

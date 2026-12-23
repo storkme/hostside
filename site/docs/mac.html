@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From a Mac · hostside</title>
+<meta name="description" content="Sandboxes run on a Linux host. hostside, the command-line client, also builds on macOS, so a Mac can be where the work starts: up, run, shell, cp and git">
+<link rel="canonical" href="https://hostside.dev/docs/mac.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="From a Mac · hostside">
+<meta property="og:description" content="Sandboxes run on a Linux host. hostside, the command-line client, also builds on macOS, so a Mac can be where the work starts: up, run, shell, cp and git">
+<meta property="og:url" content="https://hostside.dev/docs/mac.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./agents.html">Run a coding agent</a></li>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
+<li><a href="./moving.html">Move a workspace</a></li>
+<li><a href="./mac.html" aria-current="page">From a Mac</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+<li><a href="./status.html">What is proven</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./capabilities-file.html">Your own capabilities</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="from-a-mac">From a Mac</h1>
+<p><em>Sandboxes run on a Linux host. <code>hostside</code>, the command-line client, also
+builds on macOS, so a Mac can be where the work starts: <code>up</code>, <code>run</code>,
+<code>shell</code>, <code>cp</code> and <code>git fetch</code> there, the sandbox on the host.</em></p>
+<p>You need a host with hostside installed (<a href="install.html">install.md</a>) and an SSH
+login on it as the client's user. The host may be x86-64 or arm64, whatever
+the Mac is.</p>
+<h2 id="install-the-client">Install the client</h2>
+<p>From source, for now: there is no Mac download. It takes Rust
+(<a href="https://rustup.rs">rustup.rs</a>) and Apple's command line tools
+(<code>xcode-select --install</code>), which bring <code>git</code> too.</p>
+<pre tabindex="0"><code class="language-sh">cargo install --locked --git https://github.com/storkme/hostside --tag vX.Y.Z hostside --bin hostside
+hostside --version
+</code></pre>
+<p><code>vX.Y.Z</code> is a <a href="https://github.com/storkme/hostside/releases">release</a> <strong>later
+than 0.4.0</strong>. The client of 0.4.0 and before refuses every key file and approval
+on a Mac. The host's version may be older than the client's: 0.3.0 has been used.</p>
+<h2 id="connect">Connect</h2>
+<p>The host's socket, forwarded to <code>~/.hostside/api.sock</code>:</p>
+<pre tabindex="0"><code class="language-sh">mkdir -p -m <span class="hl-number">700</span> ~/.hostside
+ssh -N <span class="hl-punct">\</span>
+    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 <span class="hl-punct">\</span>
+    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes <span class="hl-punct">\</span>
+    -L ~/.hostside/api.sock:/run/hostside/proj/api.sock proj@box.example.com
+</code></pre>
+<p>It stays in the foreground. In another terminal:</p>
+<pre tabindex="0"><code class="language-sh">hostside status
+</code></pre>
+<p><code>hostside</code> on a Mac looks at <code>~/.hostside/api.sock</code> when neither <code>--sock</code> nor
+<code>$HOSTSIDE_SOCK</code> names a socket. The entry may be a link to a socket elsewhere. It is refused
+when it, its directory or what the link leads to belongs to another user,
+when the directory's mode lets others write in it, and when the program listening on it
+runs as another user (root apart).
+<a href="remote.html">remote.md</a> says what each ssh option is for, and who you are on
+the host: the client is the user you log in as there, whatever your name on
+the Mac.</p>
+<h2 id="work-close-the-lid-fetch">Work, close the lid, fetch</h2>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside up<span class="hl-punct">)</span>
+<span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --detach -- claude -p <span class="hl-string">"Fix the failing test and commit it."</span> --dangerously-skip-permissions<span class="hl-punct">)</span>
+</code></pre>
+<p>The agent needs its recipe first: <a href="agents.html">agents.md</a>. It now runs on the
+host, and the Mac may sleep or change network. When you are back:</p>
+<pre tabindex="0"><code class="language-sh">hostside logs <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span>
+hostside git fetch <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
+<p>If a command says that nothing is listening on the socket, the forward has
+ended: start it again. What a dropped link ends and what it does not is in
+<a href="remote.html">remote.md</a>, <em>When the link drops, or the laptop sleeps</em>. The
+sandbox stops at the end of its session, so ask for one as long as the work.</p>
+<h2 id="what-differs-on-a-mac">What differs on a Mac</h2>
+<ul>
+<li><strong>A socket's path is short.</strong> macOS takes at most 103 bytes, so a socket
+deep in a directory tree cannot be connected to. <code>~/.hostside/api.sock</code> fits.</li>
+<li><strong><code>.DS_Store</code>.</strong> A recipe's directory is read whole, hidden files included.
+Finder leaves a <code>.DS_Store</code> in a directory it has shown, which changes the
+environment's digest, so a build is run again. Delete it from
+<code>.hostside/env</code>; ignoring it in git does not keep it out.</li>
+<li><strong>A workspace does not move between architectures.</strong> <code>hostside export</code> from
+an arm64 host does not import on an x86-64 one. Bring commits with git, and
+let <code>hostside up</code> build the environment again there.</li>
+</ul>
+<h2 id="what-was-run-and-what-was-not">What was run, and what was not</h2>
+<ul>
+<li><strong>On Linux, through an SSH server on the machine's own loopback:</strong> every
+step above but the install, with the socket named by <code>$HOSTSIDE_SOCK</code> and a
+script that commits as the agent.</li>
+<li><strong>On a Mac</strong> (macOS 27.3, Apple silicon): the client builds from source, and its
+own tests pass, against a broker started by the tests. No command has been run
+from a Mac against a real host.</li>
+</ul>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./moving.html"><span>Previous</span><strong>← Move a workspace</strong></a>
+        <a class="next" href="./config-map.html"><span>Next</span><strong>Config map →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/mac.md">docs/mac.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#install-the-client">Install the client</a></li>
+<li class="toc-2"><a href="#connect">Connect</a></li>
+<li class="toc-2"><a href="#work-close-the-lid-fetch">Work, close the lid, fetch</a></li>
+<li class="toc-2"><a href="#what-differs-on-a-mac">What differs on a Mac</a></li>
+<li class="toc-2"><a href="#what-was-run-and-what-was-not">What was run, and what was not</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

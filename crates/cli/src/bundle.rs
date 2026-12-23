@@ -1173,7 +1173,7 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
                 digest, report.sha256
             )));
         }
-        part_file.sync_all().map_err(|e| Error::other(format!("{}: {e}", escaped_path(&part))))?;
+        hostside_client::cp::sync_file(&part_file).map_err(|e| Error::other(format!("{}: {e}", escaped_path(&part))))?;
         Ok(Some((report, received, digest)))
     }
     .await;
@@ -1292,6 +1292,13 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
     Ok(0)
 }
 
+/// Whether a rename that must not replace failed because the file system has no such rename.
+/// macOS says ENOTSUP (exFAT, a network share) where Linux says EINVAL.
+fn no_replace_unsupported(e: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(e, Errno::NOSYS | Errno::INVAL) || (cfg!(target_os = "macos") && e == Errno::NOTSUP)
+}
+
 /// Atomically rename `part` to `dest`, refusing to clobber `dest` when `!force`.
 fn rename_bundle(part: &Path, dest: &Path, force: bool) -> Result<(), Error> {
     if !force {
@@ -1310,7 +1317,7 @@ fn rename_bundle(part: &Path, dest: &Path, force: bool) -> Result<(), Error> {
                 )));
             }
             // Fall back on filesystems that do not support RENAME_NOREPLACE.
-            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
+            Err(e) if no_replace_unsupported(e) => {
                 if fs::symlink_metadata(dest).is_ok() {
                     return Err(Error::other(format!(
                         "{}: already exists (pass --force to replace)",

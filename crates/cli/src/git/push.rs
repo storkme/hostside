@@ -297,7 +297,7 @@ impl<'a> St<'a> {
                     format!("the broker did not answer {what}: what the sandbox holds is not known; {}", self.look())
                 } else {
                     f.outcome = Outcome::Refused;
-                    format!("the broker did not answer {what} ({err})")
+                    format!("the broker did not answer {what} ({})", err.one_line())
                 };
                 self.p.say(&line);
                 f.lines.push(line);

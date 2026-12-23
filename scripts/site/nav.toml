@@ -67,6 +67,11 @@ title = "Guides"
   title = "Move a workspace"
   source = "docs/moving.md"
 
+  [[sections.pages]]
+  slug = "mac"
+  title = "From a Mac"
+  source = "docs/mac.md"
+
 [[sections]]
 title = "Operate"
 

@@ -35,6 +35,12 @@ impl Error {
         Error::Other(s.into())
     }
 
+    /// The error's text where one line is wanted: a second, indented line (a dead forward's) is
+    /// joined to the first.
+    pub fn one_line(&self) -> String {
+        self.to_string().replace("\n  ", "; ")
+    }
+
     /// The broker's code, when it refused.
     pub fn code(&self) -> Option<&str> {
         match self {
@@ -139,7 +145,7 @@ impl fmt::Display for Error {
                 )?;
                 if *stale {
                     // Decided where the error was built (`Client::connect`): Display does not touch the filesystem.
-                    write!(f, "\n  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running")?;
+                    write!(f, "\n  nothing is listening on this socket: if it is forwarded, over SSH or from a virtual machine, the forward is not running (start it again); on the host itself, check that hostsided is running")?;
                 }
                 Ok(())
             }
@@ -238,23 +244,57 @@ pub fn sb(name: &str, rest: &str) -> String {
     format!("/v1/sandboxes/{}{rest}", pct(name, false))
 }
 
+/// The connection was made and ended with no answer. Through an SSH forward that is all there is to
+/// see when sshd could not reach the socket on the host (another user's, or not there), or when
+/// the link was lost: ssh takes the local connection first and closes it after.
+fn no_answer(e: &hyper::Error) -> Error {
+    Error::other(format!(
+        "the broker did not answer: {e}\n  if this socket is forwarded over SSH, the link may have been lost, or the host refused the socket: log in there as the client's own user, and check the path of its socket"
+    ))
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub sock: PathBuf,
+    /// See [`Client::only_listener`].
+    listener: Option<u32>,
 }
 
 impl Client {
     pub fn new(sock: impl AsRef<Path>) -> Client {
-        Client { sock: sock.as_ref().to_path_buf() }
+        Client { sock: sock.as_ref().to_path_buf(), listener: None }
+    }
+
+    /// Only a listener that runs as `uid`, or as root, is spoken to: asked of the connection itself, before a
+    /// byte is sent, so it holds however the path came to lead there.
+    pub fn only_listener(self, uid: u32) -> Client {
+        Client { listener: Some(uid), ..self }
     }
 
     async fn connect(&self) -> Result<UnixStream, Error> {
+        let s = self.reach().await?;
+        if let Some(uid) = self.listener {
+            let refused = |why| Error::Connect { sock: self.sock.clone(), err: std::io::Error::other(why), stale: false };
+            let peer = s.peer_cred().map_err(|e| refused(format!("who listens there cannot be told: {e}")))?.uid();
+            if peer != uid && peer != 0 {
+                return Err(refused(format!("another user (uid {peer}) is listening there: not used")));
+            }
+        }
+        Ok(s)
+    }
+
+    async fn reach(&self) -> Result<UnixStream, Error> {
         UnixStream::connect(&self.sock).await.map_err(|err| {
             // A socket file that refuses is one whose listener is gone: an ssh tunnel that
             // has ended, or a broker that is not running (HS-133). A missing path, a regular
             // file, a permission denial do not get the hint.
-            let stale = err.kind() == std::io::ErrorKind::ConnectionRefused
-                && std::fs::metadata(&self.sock).is_ok_and(|m| m.file_type().is_socket());
+            // A link whose socket is gone gets it too: a forward that removes its socket as it
+            // ends leaves a link to it dangling.
+            let stale = match err.kind() {
+                std::io::ErrorKind::ConnectionRefused => std::fs::metadata(&self.sock).is_ok_and(|m| m.file_type().is_socket()),
+                std::io::ErrorKind::NotFound => std::fs::symlink_metadata(&self.sock).is_ok_and(|m| m.file_type().is_symlink()),
+                _ => false,
+            };
             Error::Connect { sock: self.sock.clone(), err, stale }
         })
     }
@@ -291,7 +331,7 @@ impl Client {
         };
         let req = req.body(Full::new(body)).map_err(|e| Error::other(format!("a request: {e}")))?;
         before_send()?;
-        tx.send_request(req).await.map_err(|e| Error::other(format!("the broker did not answer: {e}")))
+        tx.send_request(req).await.map_err(|e| no_answer(&e))
     }
 
     /// A call whose answer is read whole: its bytes on a 2xx, else the refusal.
@@ -359,7 +399,7 @@ impl Client {
             .header("upgrade", "hostside-stream")
             .body(Full::new(Bytes::new()))
             .map_err(|e| Error::other(format!("a request: {e}")))?;
-        let resp = tx.send_request(req).await.map_err(|e| Error::other(format!("the broker did not answer: {e}")))?;
+        let resp = tx.send_request(req).await.map_err(|e| no_answer(&e))?;
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = resp.status().as_u16();
             let bytes = read_all(resp.into_body()).await?;
@@ -490,9 +530,27 @@ mod tests {
         let refused = || std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
         let first = format!("cannot connect to the broker at /run/user/1000/bob.sock: {} (pass --sock PATH or set HOSTSIDE_SOCK)", refused());
         let e = Error::Connect { sock: "/run/user/1000//bob.sock".into(), err: refused(), stale: true };
-        assert_eq!(e.to_string(), format!("{first}\n  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running"));
+        assert_eq!(e.to_string(), format!("{first}\n  nothing is listening on this socket: if it is forwarded, over SSH or from a virtual machine, the forward is not running (start it again); on the host itself, check that hostsided is running"));
         let e = Error::Connect { sock: "/run/user/1000//bob.sock".into(), err: refused(), stale: false };
         assert_eq!(e.to_string(), first);
+    }
+
+    /// A socket that takes the connection and closes it, as an SSH forward does whose far end is
+    /// refused: the second line says what to look at.
+    #[tokio::test]
+    async fn a_connection_closed_with_no_answer_names_the_forward() {
+        let sock = std::env::temp_dir().join(format!("hs-no-answer-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move { while let Ok((s, _)) = l.accept().await { drop(s); } });
+        let c = Client::new(&sock);
+        for e in [c.send(Method::GET, "/v1/status", None).await.unwrap_err(), c.stream("b", "").await.unwrap_err()] {
+            let e = e.to_string();
+            let (first, second) = e.split_once("\n  ").expect(&e);
+            assert!(first.starts_with("the broker did not answer: "), "{e}");
+            assert!(second.contains("forwarded over SSH") && second.contains("the client's own user"), "{e}");
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]
@@ -667,7 +725,12 @@ mod stream_upgrade_test {
         let path = dir.join("api.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let client = super::Client::new(&path);
+        let (tell, first) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
+            if rustix::process::geteuid().as_raw() != 0 {
+                let (mut refused, _) = listener.accept().await.unwrap();
+                let _ = tell.send(refused.read(&mut [0; 16]).await);
+            }
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             let mut buf = [0; 1024];
@@ -679,6 +742,15 @@ mod stream_upgrade_test {
             socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: hostside-stream\r\n\r\n").await.unwrap();
             String::from_utf8(request).unwrap()
         });
+        // A listener of another user's is refused before a byte is sent: the next connection's request is the
+        // first the server reads.
+        let me = rustix::process::geteuid().as_raw();
+        if me != 0 {
+            let e = client.clone().only_listener(me + 1).stream("example", "port=80").await.unwrap_err().to_string();
+            assert!(e.contains(&format!("another user (uid {me}) is listening there: not used")), "{e}");
+            assert!(matches!(first.await.unwrap(), Ok(0)), "nothing was sent");
+        }
+        let client = client.only_listener(me);
         let _ = client.stream("example", "port=80").await.unwrap();
         let request = server.await.unwrap().to_ascii_lowercase();
         assert!(request.contains("\r\nupgrade: hostside-stream\r\n"), "{request}");

@@ -537,6 +537,7 @@ fn walk(root: &fs::File, shown: &str, problems: &mut Vec<(usize, String)>, seqs:
                     }
                 };
                 let mtime = st.st_mtime.max(0) as u64;
+                #[allow(clippy::unnecessary_cast)] // the type differs by platform (macOS: u16)
                 let mode = (st.st_mode & 0o777) as u16;
                 match st.st_mode & libc::S_IFMT {
                     libc::S_IFLNK => {
@@ -1422,7 +1423,7 @@ mod tests {
         // nothing a terminal acts on: the escaping at `read_listing_from` turns the hostile
         // bytes into their written forms. Without it, the raw bytes reach the line and this
         // fails.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!(
             "sbx-recipe-esc-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
@@ -1432,14 +1433,7 @@ mod tests {
         std::fs::write(dir.join("recipe.toml"), RECIPE).unwrap();
         std::fs::write(dir.join("setup.sh"), SETUP).unwrap();
         let hostile = "pipe\x1b]0;p\u{9b}\u{202e}\u{200b}".to_string();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            dir.join(&hostile),
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o644),
-            0,
-        )
-        .unwrap();
+        fifo(&dir.join(&hostile), 0o644);
         let Err(lines) = read(&dir, "esc") else { panic!("a recipe with a FIFO in it is refused") };
         let _ = std::fs::remove_dir_all(&dir);
         assert!(lines.iter().any(|l| l.contains("\\x1B]0;p") && l.contains("\\u{9b}") && l.contains("\\u{202e}") && l.contains("\\u{200b}")), "the hostile name is reported, escaped: {lines:?}");
@@ -1536,10 +1530,20 @@ mod tests {
 
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A fresh scratch directory under TMPDIR, with umask 0 for the modes the test sets.
+    /// Whether the file system takes a name that is not UTF-8: a Mac's (APFS) refuses to make one.
+    const ANY_BYTES_IN_NAMES: bool = !cfg!(target_os = "macos");
+
+    fn fifo(path: &Path, mode: libc::mode_t) {
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a string ended by a NUL that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), mode) }, 0);
+    }
+
+    /// A fresh scratch directory under TMPDIR, with umask 0 for the modes the test sets. By its
+    /// real path: a recipe directory is not reached through a link, and a Mac's TMPDIR has one.
     fn scratch() -> std::path::PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
-        let p = std::env::temp_dir().join(format!("recipe-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let p = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("recipe-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
@@ -1637,8 +1641,7 @@ mod tests {
         assert!(one(&|d| symlink("nowhere", d.join("dangling")).unwrap()).is_empty());
         // A fifo.
         let fifo = |d: &Path| {
-            let c = std::ffi::CString::new(d.join("pipe").as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+            fifo(&d.join("pipe"), 0o644);
         };
         assert_eq!(one(&fifo), ["rust-web/pipe: not a file, a directory or a symlink"]);
         // A dangling link inside is hashed, as a link.
@@ -1986,8 +1989,7 @@ mod tests {
         let r = read_with(&d, "x", &|path| {
             if path.ends_with("setup.sh") {
                 fs::remove_file(&p).unwrap();
-                let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
-                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o755) }, 0);
+                fifo(&p, 0o755);
             }
         });
         assert_eq!(r.map(|_| ()).unwrap_err(), [format!("{}/setup.sh: changed while it was read; build again", d.display())]);
@@ -2111,12 +2113,13 @@ mod tests {
         assert_eq!(got, ["DIR: Permission denied (os error 13)"]);
     }
 
-    /// K6: a tree 1,500 deep is read on a small stack.
+    /// K6: a deep tree is read on a small stack.
     #[test]
     fn a_deep_tree_does_not_use_the_call_stack() {
         let d = scratch();
         let mut deep = d.clone();
-        for _ in 0..1500 {
+        // As deep as a path given whole may be on a Mac (1,024 bytes).
+        for _ in 0..if cfg!(target_os = "macos") { 400 } else { 1500 } {
             deep.push("a");
         }
         fs::create_dir_all(&deep).unwrap();
@@ -2149,7 +2152,9 @@ mod tests {
         put(&d, "sticky-file", 0o1644, "t");
         mkdir(&d, "sticky-dir", 0o1777);
         let odd = std::ffi::OsStr::from_bytes(b"odd-\xff-name");
-        fs::write(d.join(odd), "o").unwrap();
+        if ANY_BYTES_IN_NAMES {
+            fs::write(d.join(odd), "o").unwrap();
+        }
         mkdir(&d, "a", 0o755);
         symlink("..", d.join("a/loop")).unwrap();
         let sock = std::os::unix::net::UnixListener::bind(d.join("sock"));
@@ -2169,7 +2174,9 @@ mod tests {
         assert_eq!(get(b"setgid").mode, 0o755, "the setgid bit is not one of the nine");
         assert_eq!(get(b"sticky-file").mode, 0o644);
         assert_eq!(get(b"sticky-dir").mode, 0o777);
-        assert_eq!(get(b"odd-\xff-name").kind, b'f');
+        if ANY_BYTES_IN_NAMES {
+            assert_eq!(get(b"odd-\xff-name").kind, b'f');
+        }
         assert_eq!(get(b"a/loop").content, b"..");
         // The loop is stored as a link and not followed: its digest is the same twice.
         assert_eq!(read(&d, "x").unwrap().1.digest, packed.digest);
@@ -2533,8 +2540,7 @@ mod tests {
         let d = scratch();
         v1(&d, 0o644, 0o755, "../setup.sh");
         put(&d, "a/unreadable", 0o000, "x");
-        let c = std::ffi::CString::new(d.join("z").as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        fifo(&d.join("z"), 0o644);
         assert_eq!(lines_of(&d), ["DIR/a/unreadable: Permission denied (os error 13)", "DIR/z: not a file, a directory or a symlink"]);
         let d = scratch();
         v1(&d, 0o644, 0o755, "../setup.sh");
@@ -2700,12 +2706,13 @@ mod tests {
         put(&d, "n\nl", 0o644, "newline\n");
         put(&d, "t\tb", 0o644, "tab\n");
         put(&d, "b\\s", 0o644, "backslash\n");
-        let high = OsStr::from_bytes(b"\xffhigh");
+        let high_name: &[u8] = if ANY_BYTES_IN_NAMES { b"\xffhigh" } else { b"\xf0\x9f\x98\x80high" };
+        let high = OsStr::from_bytes(high_name);
         fs::write(d.join(high), "hi\n").unwrap();
         fs::set_permissions(d.join(high), fs::Permissions::from_mode(0o600)).unwrap();
         let (_, packed) = read(&d, "x").unwrap();
         let paths: Vec<&[u8]> = packed.entries.iter().map(|e| e.path.as_slice()).collect();
-        assert_eq!(paths, [&b"b\\s"[..], b"n\nl", b"recipe.toml", b"setup.sh", b"t\tb", b"z", b"\xffhigh"]);
+        assert_eq!(paths, [&b"b\\s"[..], b"n\nl", b"recipe.toml", b"setup.sh", b"t\tb", b"z", high_name]);
         // The page's framing: kind, mode (u16), path length (u64), path, content length (u64), content.
         let mut h = Sha256::new();
         for (path, mode, content) in [
@@ -2715,7 +2722,7 @@ mod tests {
             (b"setup.sh", 0o755, SETUP.as_bytes()),
             (b"t\tb", 0o644, b"tab\n"),
             (b"z", 0o644, b"zed\n"),
-            (b"\xffhigh", 0o600, b"hi\n"),
+            (high_name, 0o600, b"hi\n"),
         ] {
             h.update(b"f");
             h.update(mode.to_be_bytes());
@@ -2781,6 +2788,9 @@ mod tests {
     fn slashes_and_non_utf8_names_in_lines_and_in_the_archive() {
         assert_eq!(display("/", Path::new("recipe.toml")), "/recipe.toml");
         assert_eq!(display("/x", Path::new("recipe.toml")), "/x/recipe.toml");
+        if !ANY_BYTES_IN_NAMES {
+            return;
+        }
         let d = scratch();
         v1(&d, 0o644, 0o755, "../setup.sh");
         let odd = OsStr::from_bytes(b"odd-\xff-name");
@@ -2811,8 +2821,7 @@ mod tests {
         }
         let d = big_toml((1 << 20) + 1);
         put(&d, "a/unreadable", 0o000, "x");
-        let c = std::ffi::CString::new(d.join("z").as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        fifo(&d.join("z"), 0o644);
         assert_eq!(
             lines_of(&d),
             [
@@ -2938,6 +2947,9 @@ mod tests {
     /// replacement character.
     #[test]
     fn a_name_that_is_not_utf8_is_said_with_its_bytes() {
+        if !ANY_BYTES_IN_NAMES {
+            return;
+        }
         let s = source_dir();
         assert!(git_ok(&s, &["init", "-q"]));
         let raw = OsStr::from_bytes(b"bad\xff.toml");
@@ -2988,11 +3000,13 @@ mod tests {
         assert!(git_ok(&s, &["add", "nested"])); // A gitlink, not its contents.
         let r = include_recipe("[\"**/*.txt\"]");
         assert_eq!(read_from(&r, Some(&s)).unwrap().1.included, ["deps/tracked.txt", "deps/untracked.txt"]);
-        let raw = OsStr::from_bytes(b"raw-\xff.txt");
-        fs::write(s.join(raw), "raw\n").unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(&s).arg("add").arg(raw).status().unwrap().success());
-        let packed = read_from(&r, Some(&s)).unwrap().1;
-        assert!(packed.entries.iter().any(|e| e.path == b"deps/raw-\xff.txt"));
+        if ANY_BYTES_IN_NAMES {
+            let raw = OsStr::from_bytes(b"raw-\xff.txt");
+            fs::write(s.join(raw), "raw\n").unwrap();
+            assert!(std::process::Command::new("git").arg("-C").arg(&s).arg("add").arg(raw).status().unwrap().success());
+            let packed = read_from(&r, Some(&s)).unwrap().1;
+            assert!(packed.entries.iter().any(|e| e.path == b"deps/raw-\xff.txt"));
+        }
         put(&s, "crates/a/new.txt", 0o644, "subdirectory\n");
         assert!(git_ok(&s, &["add", "crates/a/new.txt"]));
         let r = include_recipe("[\"*.txt\"]");
@@ -3377,6 +3391,11 @@ mod tests {
         // By `include`, from a source holding the same: no pattern reaches them.
         let s = source_dir();
         put(&s, ".GIT/config", 0o644, "x");
+        // Where case is ignored (a Mac's usual disk) that is a `.git`, and the source a broken checkout,
+        // refused whole. The names below it are still tried.
+        if cfg!(target_os = "macos") && fs::symlink_metadata(s.join(".git")).is_ok() {
+            fs::remove_dir_all(s.join(".GIT")).unwrap();
+        }
         put(&s, "crates/a/.Git/HEAD", 0o644, "x");
         put(&s, "crates/b/.git", 0o644, "gitdir: /elsewhere\n");
         for pattern in [".GIT/config", "crates/a/.Git/HEAD", "crates/b/.git", "**/HEAD", "**/config"] {

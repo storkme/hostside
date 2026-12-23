@@ -1356,12 +1356,14 @@ async fn the_socket_rule_and_usage() {
         .arg("ls")
         .env_remove("HOSTSIDE_SOCK")
         .env("USER", "hostside-test-nobody")
+        .env("HOME", own_dirs())
         .output()
         .await
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
+    let path = if cfg!(target_os = "macos") { "/.hostside/api.sock" } else { "/run/hostside/hostside-test-nobody/api.sock" };
     assert_eq!(o.status.code(), Some(1), "{err}");
-    assert!(err.contains("--sock") && err.contains("HOSTSIDE_SOCK") && err.contains("/run/hostside/hostside-test-nobody/api.sock"), "{err}");
+    assert!(err.contains("--sock") && err.contains("HOSTSIDE_SOCK") && err.contains(path), "{err}");
     // A socket nobody listens on.
     let o = hs(&h.dir.join("nobody.sock"), &["ls"]).await;
     assert!(o.code == 1 && o.stderr.contains("cannot connect"), "{o:?}");

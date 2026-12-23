@@ -18,6 +18,8 @@ ssh -N \
     -L "$XDG_RUNTIME_DIR/hostside.sock:/run/hostside/proj/api.sock" proj@box.example.com
 ```
 
+A Mac has no `$XDG_RUNTIME_DIR`: [mac.md](mac.md).
+
 It stays in the foreground. In another terminal:
 
 ```sh
@@ -84,7 +86,7 @@ case it found:
 
 ```
 hostside: cannot connect to the broker at /run/user/1000/hostside.sock: Connection refused (os error 111) (pass --sock PATH or set HOSTSIDE_SOCK)
-  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running
+  nothing is listening on this socket: if it is forwarded, over SSH or from a virtual machine, the forward is not running (start it again); on the host itself, check that hostsided is running
 ```
 
 A forward started by hand is restarted by nothing, and ours have ended
@@ -123,6 +125,44 @@ dies, systemd starts another after `RestartSec`, and that one replaces the
 socket file. When the link goes silent, ssh exits after its three unanswered
 asks (90 s with the options above) and is started again the same way.
 
+## When the link drops, or the laptop sleeps
+
+A command `hostside run` started belongs to the sandbox, not to the
+connection. When the link goes, the command goes on; what ends is your view
+of it.
+
+| what was running | what you see | in the sandbox | afterwards |
+|---|---|---|---|
+| `run` | `the output stream ended without an exit line`, exit 255 | the command goes on | `hostside logs BOX` prints its output from the start, and follows it |
+| `run --detach` | nothing: it had returned | the command goes on | `hostside logs BOX ID` |
+| `shell` | `the session ended without the shell's exit status`, exit 255 | the shell is hung up, and what runs in it ends | start again; or use `tmux`, below |
+| `up`, while `setup.sh` runs | `the build failed`, exit 1, and the name of the sandbox it built in | the script goes on, and nothing saves the result | `hostside rm` that sandbox, and `hostside up` again |
+| `git push` | exit 1, or 4 once the upload or the update has begun | after exit 4, not known: `hostside run BOX -- git -C /work/sandbox log -1` shows its `HEAD` | push again |
+
+So give an agent its task with `run --detach`, and fetch its commits when you
+are back:
+
+```sh
+id=$(hostside run "$box" --detach -- claude -p "Fix the failing test and commit it." --dangerously-skip-permissions)
+hostside logs "$box" "$id"
+hostside git fetch "$box"
+```
+
+For an interactive agent, install `tmux` in the environment's `setup.sh` (the
+base image has none) and start the agent in it. After a drop,
+`hostside shell` and `tmux attach` bring it back, still running. An agent
+that only waits for you is not use, so the idle stop can end it (10 minutes
+in the example config; [cli.md](cli.md), *new*).
+
+The sandbox stops at the end of its session, whoever is connected, and the
+agent stops with it. Ask for a session as long as the work: `timeout` in the
+recipe's `[sandbox]`, or `hostside extend`. `hostside status` shows the
+longest you may ask for.
+
+A link that has gone silent is noticed only by ssh's asks. Until ssh gives up,
+90 s with the options above, a command you start waits. For a laptop that
+moves between networks, `ServerAliveInterval=10` makes that 30 s.
+
 ## A TLS front
 
 We have not run this; it is here for what it would have to do. The broker
@@ -153,7 +193,11 @@ takes a socket path and nothing else.
   and the unit had the forward working again after `RestartSec`. With the
   server's side of the session frozen and `ServerAliveInterval=5`, ssh gave
   up after 15 s and was started again.
+- **The drops above**, on one machine through its loopback, with the ssh
+  process killed in the middle of each: `run`, `run --detach` with a fetch
+  after it, `shell` with and without `tmux`, `up` and `git push`. The agent
+  was a script that commits.
 - **Not run:** the unit file above from disk (`systemd-analyze verify`
   passes it, and the same options ran as a transient unit); a Mac as the
-  other machine (`hostside` compiles for macOS and has not been run there);
+  other machine (the client's own tests pass there: [mac.md](mac.md));
   the TLS front.

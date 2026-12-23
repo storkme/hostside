@@ -57,6 +57,7 @@
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
 <li><a href="./remote.html" aria-current="page">From another machine</a></li>
 <li><a href="./moving.html">Move a workspace</a></li>
+<li><a href="./mac.html">From a Mac</a></li>
 </ul>
 </div>
 <div class="nav-sec">
@@ -109,6 +110,7 @@ only way in is an SSH login as the client's user.</em></p>
     -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes <span class="hl-punct">\</span>
     -L <span class="hl-string">"</span><span class="hl-var">$XDG_RUNTIME_DIR</span><span class="hl-string">/hostside.sock:/run/hostside/proj/api.sock"</span> proj@box.example.com
 </code></pre>
+<p>A Mac has no <code>$XDG_RUNTIME_DIR</code>: <a href="mac.html">mac.md</a>.</p>
 <p>It stays in the foreground. In another terminal:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$XDG_RUNTIME_DIR</span>/hostside.sock
 hostside status
@@ -157,7 +159,7 @@ a desktop to a cloud box in the same country, <code>hostside status</code> took
 there, nothing listens on it, and every command fails. <code>hostside</code> says which
 case it found:</p>
 <pre tabindex="0"><code>hostside: cannot connect to the broker at /run/user/1000/hostside.sock: Connection refused (os error 111) (pass --sock PATH or set HOSTSIDE_SOCK)
-  nothing is listening on this socket: if it is forwarded over SSH, the tunnel may have ended (start it again); on the host itself, check that hostsided is running
+  nothing is listening on this socket: if it is forwarded, over SSH or from a virtual machine, the forward is not running (start it again); on the host itself, check that hostsided is running
 </code></pre>
 <p>A forward started by hand is restarted by nothing, and ours have ended
 unnoticed: three in one day of use, the cause not found. Run it under
@@ -188,6 +190,29 @@ host's key must already be in <code>known_hosts</code>: log in once by hand firs
 dies, systemd starts another after <code>RestartSec</code>, and that one replaces the
 socket file. When the link goes silent, ssh exits after its three unanswered
 asks (90 s with the options above) and is started again the same way.</p>
+<h2 id="when-the-link-drops-or-the-laptop-sleeps">When the link drops, or the laptop sleeps</h2>
+<p>A command <code>hostside run</code> started belongs to the sandbox, not to the
+connection. When the link goes, the command goes on; what ends is your view
+of it.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>what was running</th><th>what you see</th><th>in the sandbox</th><th>afterwards</th></tr></thead><tbody><tr><td><code>run</code></td><td><code>the output stream ended without an exit line</code>, exit 255</td><td>the command goes on</td><td><code>hostside logs BOX</code> prints its output from the start, and follows it</td></tr><tr><td><code>run --detach</code></td><td>nothing: it had returned</td><td>the command goes on</td><td><code>hostside logs BOX ID</code></td></tr><tr><td><code>shell</code></td><td><code>the session ended without the shell's exit status</code>, exit 255</td><td>the shell is hung up, and what runs in it ends</td><td>start again; or use <code>tmux</code>, below</td></tr><tr><td><code>up</code>, while <code>setup.sh</code> runs</td><td><code>the build failed</code>, exit 1, and the name of the sandbox it built in</td><td>the script goes on, and nothing saves the result</td><td><code>hostside rm</code> that sandbox, and <code>hostside up</code> again</td></tr><tr><td><code>git push</code></td><td>exit 1, or 4 once the upload or the update has begun</td><td>after exit 4, not known: <code>hostside run BOX -- git -C /work/sandbox log -1</code> shows its <code>HEAD</code></td><td>push again</td></tr></tbody></table></div>
+<p>So give an agent its task with <code>run --detach</code>, and fetch its commits when you
+are back:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --detach -- claude -p <span class="hl-string">"Fix the failing test and commit it."</span> --dangerously-skip-permissions<span class="hl-punct">)</span>
+hostside logs <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span>
+hostside git fetch <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
+<p>For an interactive agent, install <code>tmux</code> in the environment's <code>setup.sh</code> (the
+base image has none) and start the agent in it. After a drop,
+<code>hostside shell</code> and <code>tmux attach</code> bring it back, still running. An agent
+that only waits for you is not use, so the idle stop can end it (10 minutes
+in the example config; <a href="cli.html">cli.md</a>, <em>new</em>).</p>
+<p>The sandbox stops at the end of its session, whoever is connected, and the
+agent stops with it. Ask for a session as long as the work: <code>timeout</code> in the
+recipe's <code>[sandbox]</code>, or <code>hostside extend</code>. <code>hostside status</code> shows the
+longest you may ask for.</p>
+<p>A link that has gone silent is noticed only by ssh's asks. Until ssh gives up,
+90 s with the options above, a command you start waits. For a laptop that
+moves between networks, <code>ServerAliveInterval=10</code> makes that 30 s.</p>
 <h2 id="a-tls-front">A TLS front</h2>
 <p>We have not run this; it is here for what it would have to do. The broker
 speaks HTTP/1.1 on the socket, so a reverse proxy that terminates TLS could
@@ -217,9 +242,13 @@ killed, the socket file stayed, <code>hostside</code> printed <code>Connection r
 and the unit had the forward working again after <code>RestartSec</code>. With the
 server's side of the session frozen and <code>ServerAliveInterval=5</code>, ssh gave
 up after 15 s and was started again.</li>
+<li><strong>The drops above</strong>, on one machine through its loopback, with the ssh
+process killed in the middle of each: <code>run</code>, <code>run --detach</code> with a fetch
+after it, <code>shell</code> with and without <code>tmux</code>, <code>up</code> and <code>git push</code>. The agent
+was a script that commits.</li>
 <li><strong>Not run:</strong> the unit file above from disk (<code>systemd-analyze verify</code>
 passes it, and the same options ran as a transient unit); a Mac as the
-other machine (<code>hostside</code> compiles for macOS and has not been run there);
+other machine (the client's own tests pass there: <a href="mac.html">mac.md</a>);
 the TLS front.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
@@ -238,6 +267,7 @@ the TLS front.</li>
 <li class="toc-2"><a href="#who-you-are-on-the-host">Who you are on the host</a></li>
 <li class="toc-2"><a href="#what-works-through-it">What works through it</a></li>
 <li class="toc-2"><a href="#keeping-it-up">Keeping it up</a></li>
+<li class="toc-2"><a href="#when-the-link-drops-or-the-laptop-sleeps">When the link drops, or the laptop sleeps</a></li>
 <li class="toc-2"><a href="#a-tls-front">A TLS front</a></li>
 <li class="toc-2"><a href="#what-was-run-and-what-was-not">What was run, and what was not</a></li>
 </ul>

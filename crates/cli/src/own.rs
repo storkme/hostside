@@ -313,16 +313,14 @@ fn expand(path: &str) -> Result<PathBuf, String> {
         Ok(path.into())
     }
 }
-fn uid() -> Result<u32, String> {
-    fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .map_err(|_| "cannot determine the caller's ownership".into())
+fn uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 fn check_file(f: &File, path: &Path, mask: u32, allow_open: bool) -> Result<(), String> {
     let m = f
         .metadata()
         .map_err(|_| format!("cannot inspect {}", escaped_path(path)))?;
-    if !m.is_file() || m.uid() != uid()? {
+    if !m.is_file() || m.uid() != uid() {
         return Err(format!(
             "{} must be a regular file owned by the caller; fix its ownership and run chmod 600 {}",
             escaped_path(path),
@@ -570,7 +568,7 @@ fn trust_file(path: &Path) -> Result<File, String> {
         .map_err(|_| format!("cannot create {}", escaped_path(dir)))?;
     let metadata =
         fs::metadata(dir).map_err(|_| format!("cannot inspect {}", escaped_path(dir)))?;
-    if !metadata.is_dir() || metadata.uid() != uid()? || metadata.mode() & 0o022 != 0 {
+    if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o022 != 0 {
         return Err(format!(
             "{} must be a directory owned by the caller and not writable by group or others",
             escaped_path(dir)
@@ -1092,7 +1090,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
         .map_err(|_| format!("cannot write {}", escaped_path(&tmp)))?;
-    let wrote = f.write_all(bytes).and_then(|()| f.sync_all());
+    let wrote = f.write_all(bytes).and_then(|()| hostside_client::cp::sync_file(&f));
     drop(f);
     if wrote.is_err() || fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
@@ -1644,13 +1642,14 @@ mod tests {
             run_command("sleep", &args, Duration::from_secs(1)),
             Err("helper sleep timed out after 1s".into())
         );
-        let pid: u32 = fs::read_to_string(&pid_file)
+        let pid: i32 = fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
+        let process = rustix::process::Pid::from_raw(pid).unwrap();
         let gone = (0..200).any(|_| {
-            if !Path::new("/proc").join(pid.to_string()).exists() {
+            if rustix::process::test_kill_process(process).is_err() {
                 true
             } else {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1980,7 +1979,7 @@ allow_prefixes = ["/x\ny"]
         let helper = Own::parse(Path::new("caps"), file("helper='test'").as_bytes()).unwrap();
         *helper.helpers.borrow_mut() = Some(
             toml::from_str(&format!(
-                "[helpers.test]\ncommand=['printf', '{}']\n",
+                "[helpers.test]\ncommand=['printf', '--', '{}']\n",
                 pem.replace('\n', "\\n")
             ))
             .unwrap(),

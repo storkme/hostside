@@ -455,6 +455,9 @@ fn find(name: &str) -> Option<Io> {
     TABLE.iter().find(|(n, _)| *n == name).map(|(_, io)| *io)
 }
 
+/// The conventional socket on this program's platform.
+const DEFAULT_SOCK: &str = if cfg!(target_os = "macos") { "~/.hostside/api.sock" } else { "/run/hostside/$USER/api.sock" };
+
 /// The document: the tree as built, with the table.
 pub fn document(cmd: &mut Command) -> Value {
     cmd.build();
@@ -466,8 +469,8 @@ pub fn document(cmd: &mut Command) -> Value {
         &mut top,
         "socket",
         json!({
-            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", "/run/hostside/$USER/api.sock, if it exists"],
-            "default_path": "/run/hostside/$USER/api.sock",
+            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", format!("{DEFAULT_SOCK}, if it exists")],
+            "default_path": DEFAULT_SOCK,
             "with_none": "one line on stderr saying which to set, exit 1 (an attached run, logs and shell: 255, as for any failure of theirs)",
         }),
     );

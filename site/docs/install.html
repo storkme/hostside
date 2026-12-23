@@ -145,7 +145,7 @@ checkout's <code>target/release/</code>, <code>image/out/</code> and the kernel 
 cache, so they are on the host: built there, or copied over from a machine
 that built them.</p>
 <p><strong>Get the code, and build:</strong></p>
-<pre tabindex="0"><code class="language-sh">git clone https://github.com/storkme/hostside.git
+<pre tabindex="0"><code class="language-sh">git clone --branch v0.4.0 https://github.com/storkme/hostside.git   <span class="hl-comment"># the release; without --branch, main as it is today</span>
 cd hostside
 rustup target add <span class="hl-string">"$(uname -m)-unknown-linux-musl"</span>   <span class="hl-comment"># in the checkout: it adds to the Rust the checkout pins</span>
 image/fetch-kernel.sh            <span class="hl-comment"># the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)</span>
@@ -416,7 +416,11 @@ first, and start no sandbox between the install and the restart: the image is
 already the new one and the runner still the old one. A unit is replaced as <code>deploy/</code> has it, so an edit
 made in <code>/etc/systemd/system/&lt;unit&gt;.service</code> is lost at the next install:
 change one by a drop-in, <code>sudo systemctl edit &lt;unit&gt;</code>, which the script
-never touches. Rolling back is the earlier build, installed the same way.</p>
+never touches. Rolling back is the earlier build, installed the same way, its guest image
+included: a runner of 0.3 does not boot the image of 0.4.0. Before going back
+to 0.3.0 or earlier, <code>hostside stop</code> the sandboxes you keep too, and start none
+until the restart is done: the install puts the old unit back first, and under
+it the restart cuts the guests off as before.</p>
 <p><strong>The summary of such a run.</strong> The script knows it by what is there before
 it starts: a unit, a binary, the kernel or the image, a snippet, or a
 config file. It then ends with this summary instead of the first

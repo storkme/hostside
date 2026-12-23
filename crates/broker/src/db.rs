@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     network          TEXT,            -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
     own              TEXT,            -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
     describe         TEXT,            -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
-    boot_asked_ms    INTEGER          -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; NULL otherwise
+    boot_asked_ms    INTEGER,         -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; NULL otherwise
     base             TEXT             -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
@@ -1691,6 +1691,24 @@ INSERT INTO sandboxes (name, agent, session_id, profile, persistent, vcpus, crea
 VALUES ('sw-assistant-1', 'assistant', 'sbx_1', 'deps-npm', 1, 2, 10, 20, 'running', 10, 99000, 'snap_1');
 INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_1', 30);
 ";
+
+    /// SQLite takes several words as one column's type, so a comma missing from `SCHEMA` is
+    /// no error: the next column and the comment between them become part of the type.
+    #[test]
+    fn a_new_database_has_every_column_with_a_plain_type() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let columns: Vec<(String, String, String)> = conn
+            .prepare("SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (table, column, kind) in &columns {
+            assert!(matches!(kind.as_str(), "INTEGER" | "TEXT" | "REAL" | "BLOB"), "{table}.{column}: {kind:?}");
+        }
+    }
 
     #[test]
     fn a_database_from_before_a_column_gains_it_at_open() {

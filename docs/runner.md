@@ -1365,7 +1365,8 @@ get the signal when the runner does, so nothing is saved. A runner from before
 this exits without halting under either unit. `scripts/install.sh` puts the new
 unit in place and reloads systemd before the restart, but the runner that the
 restart stops is still the old one: before an upgrade from 0.3.0 or earlier,
-`hostside stop` the sandboxes whose workspaces you keep.
+`hostside stop` the sandboxes whose workspaces you keep. Do the same before going
+back to 0.3.0 or earlier: the install puts the old unit back first.
 
 **A runner that starts**, with capabilities on, takes its range of
 capability uids before any of this (above: a second runner over an

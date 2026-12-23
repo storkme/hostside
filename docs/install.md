@@ -59,7 +59,7 @@ that built them.
 **Get the code, and build:**
 
 ```sh
-git clone https://github.com/storkme/hostside.git
+git clone --branch v0.4.0 https://github.com/storkme/hostside.git   # the release; without --branch, main as it is today
 cd hostside
 rustup target add "$(uname -m)-unknown-linux-musl"   # in the checkout: it adds to the Rust the checkout pins
 image/fetch-kernel.sh            # the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)
@@ -422,7 +422,11 @@ first, and start no sandbox between the install and the restart: the image is
 already the new one and the runner still the old one. A unit is replaced as `deploy/` has it, so an edit
 made in `/etc/systemd/system/<unit>.service` is lost at the next install:
 change one by a drop-in, `sudo systemctl edit <unit>`, which the script
-never touches. Rolling back is the earlier build, installed the same way.
+never touches. Rolling back is the earlier build, installed the same way, its guest image
+included: a runner of 0.3 does not boot the image of 0.4.0. Before going back
+to 0.3.0 or earlier, `hostside stop` the sandboxes you keep too, and start none
+until the restart is done: the install puts the old unit back first, and under
+it the restart cuts the guests off as before.
 
 **The summary of such a run.** The script knows it by what is there before
 it starts: a unit, a binary, the kernel or the image, a snippet, or a

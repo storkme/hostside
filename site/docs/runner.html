@@ -1328,7 +1328,8 @@ get the signal when the runner does, so nothing is saved. A runner from before
 this exits without halting under either unit. <code>scripts/install.sh</code> puts the new
 unit in place and reloads systemd before the restart, but the runner that the
 restart stops is still the old one: before an upgrade from 0.3.0 or earlier,
-<code>hostside stop</code> the sandboxes whose workspaces you keep.</p>
+<code>hostside stop</code> the sandboxes whose workspaces you keep. Do the same before going
+back to 0.3.0 or earlier: the install puts the old unit back first.</p>
 <p><strong>A runner that starts</strong>, with capabilities on, takes its range of
 capability uids before any of this (above: a second runner over an
 overlapping range never gets here). It finds what the last one left: a record whose disk

@@ -103,19 +103,26 @@ jobs:
               /d/target/release/$p --version
             done'
 
-  # A guest is booted from the x86-64 download: unpacked on a clean runner, --starter, one
+  # A guest is booted from the x86-64 download: unpacked on a clean runner of each Ubuntu, --starter, one
   # command in a sandbox. arm64's hosted runners are not asked: that download is booted by
   # hand on a real machine before a person publishes the draft, as the draft's notes say.
-  # A runner with no /dev/kvm cannot boot one: the job then says `not-run`, which the notes
+  # A runner with no /dev/kvm cannot boot one: the job then says so (`not-run`), which the notes
   # carry, and x86-64 is by hand too. Every other failure fails the job.
   smoke:
     if: github.repository == 'storkme/hostside' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
     needs: load
-    runs-on: ubuntu-22.04
+    # Both: the units meet a different systemd on each (249 and 255).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions: {}
     outputs:
-      guest: ${{ steps.kvm.outputs.kvm == 'yes' && 'booted' || 'not-run' }}
+      # Set by a leg that booted nothing, empty otherwise: an empty value of one leg does not
+      # replace the other's.
+      not-run: ${{ steps.kvm.outputs.kvm != 'yes' && 'yes' || '' }}
     steps:
       - id: kvm
         run: |
@@ -137,12 +144,32 @@ jobs:
           mkdir unpacked
           tar -xzf dist/*.tar.gz -C unpacked --strip-components=1
           sudo ./unpacked/scripts/install.sh --starter --verbose
+          # A create that fails takes its console with it: copy consoles aside while they exist.
+          mkdir consoles
+          sudo sh -c 'while :; do for f in /var/lib/hostside-runner/vms/*/console.log; do [ -f "$f" ] && { d=${f%/console.log}; cp "$f" "consoles/${d##*/}.log" 2>/dev/null; }; done; sleep 0.01; done' >/dev/null 2>&1 &
           box=$(hostside new)
           hostside run "$box" -- uname -a
           hostside rm "$box"
-      - name: the services' log, when it failed
+      - name: the host, the services' log and any sandbox's console, when it failed
         if: failure()
-        run: sudo journalctl -u hostside-runner -u hostsided --no-pager | tail -n 100
+        run: |
+          uname -r
+          lscpu | grep -E '^(Architecture|Vendor ID|Model name|Hypervisor vendor|Virtualization)' || true
+          ls -l /dev/kvm /dev/net/tun || true
+          systemctl --version | head -n 1
+          systemctl show -p DevicePolicy -p DeviceAllow hostside-runner || true
+          g=$(systemctl show -p ControlGroup --value hostside-runner || true)
+          for d in /sys/fs/cgroup "/sys/fs/cgroup${g%/*}" "/sys/fs/cgroup$g"; do
+            echo "$d: controllers=$(cat "$d/cgroup.controllers" 2>/dev/null) subtree=$(cat "$d/cgroup.subtree_control" 2>/dev/null)"
+          done
+          # From here to the token's return no line is read as a workflow command.
+          t=$(openssl rand -hex 16); echo "::stop-commands::$t"
+          sudo journalctl -u hostside-runner -u hostsided --no-pager | tail -n 100 || true
+          # The consoles are guest content (the jailer's and Firecracker's own words are in them
+          # too). Printed here because these sandboxes are this job's own, on a runner thrown
+          # away after it, and hold nothing.
+          for f in consoles/*.log; do [ -f "$f" ] && { echo "== $f"; sudo tail -n 60 "$f" | cat -v; }; done; true
+          echo; echo "::$t::"
 
   checksums:
     if: github.repository == 'storkme/hostside' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
@@ -197,12 +224,12 @@ jobs:
       - name: a draft release, which a person publishes
         env:
           GH_TOKEN: ${{ github.token }}
-          GUEST: ${{ needs.smoke.outputs.guest }}
+          NOT_RUN: ${{ needs.smoke.outputs.not-run }}
         run: |
-          if [ "$GUEST" = booted ]; then
-            tested="x86-64: a guest was booted from this download in CI."
+          if [ -z "$NOT_RUN" ]; then
+            tested="x86-64: a guest was booted from this download in CI, on Ubuntu 22.04 and 24.04."
           else
-            tested="x86-64: NO guest was booted in CI; test it by hand before publishing."
+            tested="x86-64: NO guest was booted on at least one of Ubuntu 22.04 and 24.04 in CI; test it by hand before publishing."
           fi
           tested="$tested arm64: test it by hand on a real machine before publishing."
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \

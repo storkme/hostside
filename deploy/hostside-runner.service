@@ -77,6 +77,9 @@ AmbientCapabilities=
 # /dev/urandom and /dev/userfaultfd inside the jail, and a device filter that cuts one of
 # those mknods is a runner that boots nothing (it would also need the m right, not rw alone).
 # Left for a live trial, with the syscalls.
+# No ProtectClock either: it adds a DeviceAllow= of its own, which on systemd 249 (Ubuntu 22.04)
+# closes the device filter, and every boot then fails at the jailer's mknod. The runner has no
+# CAP_SYS_TIME (above), so it could not set the clock anyway.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/hostside-runner /run/hostside-runner -/run/hostside-gateway
 ProtectHome=true
@@ -88,7 +91,6 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectControlGroups=no
-ProtectClock=true
 ProtectHostname=true
 # Other uids' processes (every guest's and every proxy's) are invisible in the runner's /proc:
 # root without CAP_SYS_PTRACE sees only its own. The runner needs none of theirs: it signals its

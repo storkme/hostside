@@ -5115,6 +5115,17 @@ fn the_unit_signals_the_runner_alone_and_waits_longer_than_its_bound() {
     assert!(wait >= hostside_runner::runtime::STOP_BOUND.as_secs() + 10, "{wait}");
 }
 
+/// The jailer makes `/dev/kvm` and `/dev/net/tun` in each guest's jail, so the unit must
+/// leave the device filter open. `ProtectClock=` closes it on systemd 249, by a
+/// `DeviceAllow=` of its own.
+#[test]
+fn the_unit_closes_no_device_to_the_jailer() {
+    let unit = include_str!("../../../deploy/hostside-runner.service");
+    for key in ["DevicePolicy=", "DeviceAllow=", "PrivateDevices=", "ProtectClock="] {
+        assert!(!unit.lines().any(|l| l.starts_with(key)), "{key} in the unit");
+    }
+}
+
 fn cap_body(id: Option<&str>) -> String {
     let head = match id {
         Some(id) => format!(r#""id":"{id}","disk":{{"new_mib":32}},"#),

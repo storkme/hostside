@@ -419,7 +419,10 @@ checkout nested in another is its own. Git is asked too, with none of
 your <code>GIT_*</code> variables (<code>GIT_DIR</code> and <code>GIT_WORK_TREE</code> are not obeyed), and
 must take that same directory for the top of its work tree; when it does
 not (a <code>.git</code> file naming an enclosing repository, <code>core.worktree</code>, a bare
-repository) it is refused: <code>hostside: /path is not in a git checkout of its own: the nearest directory with a .git is /path, and git does not take it for the top of its work tree (…)</code>. Not in a checkout is <code>hostside: /path is not in a git checkout; hostside up is run inside one</code>; no <code>recipe.toml</code>
+repository) it is refused: <code>hostside: /path is not in a git checkout of its own: the nearest directory with a .git is /path, and git does not take it for the top of its work tree (…)</code>. A checkout of which a part belongs to
+another user (the directory, its <code>.git</code>, or the git directory a <code>.git</code> file
+names), which git refuses to read, is said so:
+<code>hostside: /path is in a git checkout that belongs, in whole or in part, to another user, and git will not read it (git: detected dubious ownership in repository at '/path'); run hostside as the user who owns /path, its .git and the git directory it uses, or in a copy of your own with its git directory inside it; if you trust whoever owns those, you can instead name the directory in git's safe.directory setting</code>. Not in a checkout is <code>hostside: /path is not in a git checkout; hostside up is run inside one</code>; no <code>recipe.toml</code>
 there is <code>hostside: no .hostside/env/recipe.toml in /path/to/top; the smallest has setup = "setup.sh" and profile = "..." (name = "..." when the directory's name is not one): hostside environment build --eli5 explains them</code>. The recipe directory is the checkout's own: it is read through
 directories opened without following a link, and <code>.hostside</code>,
 <code>.hostside/env</code>, <code>recipe.toml</code> or <code>.hostside/capabilities.toml</code> that is a

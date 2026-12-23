@@ -109,8 +109,9 @@ Ubuntu 24.04 VM: install, <code>--check</code>, enable, a sandbox, an upgrade,
 <p><strong>What you need.</strong> To build, README's <em>Requirements</em>: Docker with buildx
 (Ubuntu: <code>docker.io</code> and <code>docker-buildx</code>, both; or Docker's own packages); rustup (the
 checkout pins its Rust in <code>rust-toolchain.toml</code>)
-with the musl target (<code>rustup target add "$(uname -m)-unknown-linux-musl"</code>);
-<code>curl</code>, <code>sha256sum</code>, <code>sed</code>, <code>grep</code>, <code>tar</code>, <code>strip</code>, <code>taskset</code>, <code>git</code>; network
+with the musl target, added inside the checkout (below); a C compiler and
+<code>strip</code> (Ubuntu: <code>build-essential</code> brings both);
+<code>curl</code>, <code>sha256sum</code>, <code>sed</code>, <code>grep</code>, <code>tar</code>, <code>taskset</code>, <code>git</code>; network
 to <code>s3.amazonaws.com</code>, <code>github.com</code> and the image's docker build; about
 9 GB in all. To run: Linux on x86-64 or arm64 with KVM (<code>/dev/kvm</code>) and cgroups v2,
 booted with systemd, <code>setpriv</code> for <code>--check</code>, and root. A guest's vsock
@@ -146,6 +147,7 @@ that built them.</p>
 <p><strong>Get the code, and build:</strong></p>
 <pre tabindex="0"><code class="language-sh">git clone https://github.com/storkme/hostside.git
 cd hostside
+rustup target add <span class="hl-string">"$(uname -m)-unknown-linux-musl"</span>   <span class="hl-comment"># in the checkout: it adds to the Rust the checkout pins</span>
 image/fetch-kernel.sh            <span class="hl-comment"># the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)</span>
 image/build.sh                   <span class="hl-comment"># image/out/sandbox-base.ext4 (builds the guest's agent too; needs git)</span>
 cargo build --release --locked   <span class="hl-comment"># the whole workspace, never with -p</span>

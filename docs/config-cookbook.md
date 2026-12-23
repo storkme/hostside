@@ -110,7 +110,7 @@ disks_max_bytes = 113816633344     # (4 x 24576 + 10240) MiB
 
 `hostside-runner.service`: `MemoryMax=` must hold `mem_budget_mib` plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (`MemoryMax=9G` is 9216).
 
-A client that saves the result as an environment (`hostside environment build`, [recipes.md](recipes.md)) needs two more lines, because without them it may hold none:
+A client that saves the result as an environment (`hostside environment build`, [recipes.md](recipes.md)) needs two more lines, and a `max_persistent` above 0, which deploy/'s clients have (a client written from nothing needs that line too), because without them it may hold none:
 ```toml
 persistent_allowed = true
 environments_max = 2
@@ -310,6 +310,43 @@ d /run/hostside/chatbot-a  2750 hostside chatbot -
 ```
 
 **Check it:** the broker's check lists each client's long calls, memory, disk, workspaces and runner.
+
+### Two people on one server
+
+One client and one budget each, so that neither one's sandboxes count against the other's caps. Here the two Linux users are `dev-a` and `dev-b`, and each runs `hostside` as themselves, with no options:
+
+`config.toml`:
+```toml
+[budgets.dev-a]
+max_running = 2
+max_vcpus = 2
+cpu_ms_day = 3600000                # 1 h of CPU a UTC day
+
+[budgets.dev-b]
+max_running = 2
+max_vcpus = 2
+cpu_ms_day = 3600000
+
+[clients.dev-a]
+budget = "dev-a"
+listen = { path = "/run/hostside/dev-a/api.sock", uid = "dev-a" }
+mem_mib_max = 1024
+disk_mib_max = 4096
+
+[clients.dev-b]
+budget = "dev-b"
+listen = { path = "/run/hostside/dev-b/api.sock", uid = "dev-b" }
+mem_mib_max = 1024
+disk_mib_max = 4096
+```
+
+`/etc/tmpfiles.d/hostside-clients.conf` (the group is each user's own):
+```
+d /run/hostside/dev-a  2750 hostside dev-a -
+d /run/hostside/dev-b  2750 hostside dev-b -
+```
+
+Each sees and can act on its own sandboxes alone: the socket is the identity, and only its user can connect to it. A budget is a cap and not a reservation: the runner's `slots` and `mem_budget_mib` are shared, so size them for both `max_running` together (four guests of 1024 MiB take 4864 MiB, counting 192 MiB for each on top; `mem_budget_mib` is 3584 when the file leaves it out), or one person can be refused while under their own cap. As written neither keeps a sandbox after it stops; add `persistent_allowed`, `max_persistent` and `environments_max` to a client that should.
 
 ## 7. The operator's control socket
 

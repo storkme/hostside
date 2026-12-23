@@ -17,8 +17,9 @@ Ubuntu 24.04 VM: install, `--check`, enable, a sandbox, an upgrade,
 **What you need.** To build, README's *Requirements*: Docker with buildx
 (Ubuntu: `docker.io` and `docker-buildx`, both; or Docker's own packages); rustup (the
 checkout pins its Rust in `rust-toolchain.toml`)
-with the musl target (`rustup target add "$(uname -m)-unknown-linux-musl"`);
-`curl`, `sha256sum`, `sed`, `grep`, `tar`, `strip`, `taskset`, `git`; network
+with the musl target, added inside the checkout (below); a C compiler and
+`strip` (Ubuntu: `build-essential` brings both);
+`curl`, `sha256sum`, `sed`, `grep`, `tar`, `taskset`, `git`; network
 to `s3.amazonaws.com`, `github.com` and the image's docker build; about
 9 GB in all. To run: Linux on x86-64 or arm64 with KVM (`/dev/kvm`) and cgroups v2,
 booted with systemd, `setpriv` for `--check`, and root. A guest's vsock
@@ -60,6 +61,7 @@ that built them.
 ```sh
 git clone https://github.com/storkme/hostside.git
 cd hostside
+rustup target add "$(uname -m)-unknown-linux-musl"   # in the checkout: it adds to the Rust the checkout pins
 image/fetch-kernel.sh            # the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)
 image/build.sh                   # image/out/sandbox-base.ext4 (builds the guest's agent too; needs git)
 cargo build --release --locked   # the whole workspace, never with -p

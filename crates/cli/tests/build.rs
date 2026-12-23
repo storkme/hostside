@@ -2322,6 +2322,29 @@ async fn a_gitfile_naming_the_enclosing_repository_reads_nothing_of_it() {
     assert!(o.stderr.contains("is not in a git checkout of its own"), "{o:?}");
 }
 
+/// A repository of another user's, which git refuses to read, is said to be that, with git's
+/// reason, and not "not a checkout of its own". The refusal is a stand-in `git` on PATH: making
+/// a real one needs a second user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_says_that_the_checkout_is_another_users() {
+    let Some(dir) = checkout("theirs", None) else { return };
+    let real = std::fs::canonicalize(&dir).unwrap();
+    let bin = dir.parent().unwrap().join(format!("theirs-bin-{}", std::process::id()));
+    std::fs::create_dir_all(&bin).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, format!("#!/bin/sh\necho \"fatal: detected dubious ownership in repository at '{}'\" >&2\necho 'To add an exception for this directory, call:' >&2\nexit 128\n", real.display())).unwrap();
+    std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path_var = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let o = hs_in_env(Path::new("/nonexistent/api.sock"), &dir, &["up"], &[("PATH", Path::new(&path_var))]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    let said = format!(
+        "is in a git checkout that belongs, in whole or in part, to another user, and git will not read it (git: detected dubious ownership in repository at '{r}'); run hostside as the user who owns {r}, its .git and the git directory it uses, or in a copy of your own",
+        r = real.display()
+    );
+    assert!(o.stderr.contains(&said), "{o:?}");
+    assert!(!o.stderr.contains("not in a git checkout") && !o.stderr.contains("--global"), "{o:?}");
+}
+
 /// Item 10: `up` finds its checkout from where it runs, the nearest directory with a `.git`: a
 /// checkout nested in another is its own, and the caller's `GIT_DIR` and `GIT_WORK_TREE` are not
 /// obeyed (another checkout's recipe is never taken for this one's).

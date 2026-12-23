@@ -122,6 +122,8 @@ pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
     let top = nearest_marker(&real, &shown)?.ok_or_else(|| format!("{shown} is not in a git checkout"))?;
     let mut git = std::process::Command::new("git");
     git.arg("-C").arg(&real).args(["rev-parse", "--show-toplevel"]).stdin(std::process::Stdio::null());
+    // Its messages untranslated: one of them is looked for.
+    git.env("LC_ALL", "C");
     for (k, _) in std::env::vars_os() {
         if k.as_bytes().starts_with(b"GIT_") {
             git.env_remove(&k);
@@ -132,6 +134,17 @@ pub fn checkout_top(dir: &Path) -> Result<std::path::PathBuf, String> {
     // feed, and its first line alone is another path. An empty answer is none.
     let answer = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
     let said = (!answer.is_empty()).then(|| std::path::PathBuf::from(OsStr::from_bytes(answer)));
+    // Git's refusal of another user's repository is said as what it is, in git's words.
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(why) = stderr.lines().find(|l| l.contains("detected dubious ownership")) {
+            return Err(format!(
+                "{shown} is in a git checkout that belongs, in whole or in part, to another user, and git will not read it (git: {}); run hostside as the user who owns {top}, its .git and the git directory it uses, or in a copy of your own with its git directory inside it; if you trust whoever owns those, you can instead name the directory in git's safe.directory setting",
+                crate::display::escape_display(why.strip_prefix("fatal: ").unwrap_or(why)),
+                top = escaped_path(&top),
+            ));
+        }
+    }
     match said.filter(|_| out.status.success()).and_then(|t| fs::canonicalize(t).ok()) {
         Some(t) if t == top => Ok(top),
         _ => Err(format!(

@@ -175,7 +175,7 @@ retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111
 <span class="hl-key">disks_max_bytes</span> <span class="hl-punct">=</span> <span class="hl-number">113816633344</span>     <span class="hl-comment"># (4 x 24576 + 10240) MiB</span>
 </code></pre>
 <p><code>hostside-runner.service</code>: <code>MemoryMax=</code> must hold <code>mem_budget_mib</code> plus the runner's own; deploy/ leaves the runner 512 MiB, which makes 9152 MiB here (<code>MemoryMax=9G</code> is 9216).</p>
-<p>A client that saves the result as an environment (<code>hostside environment build</code>, <a href="recipes.html">recipes.md</a>) needs two more lines, because without them it may hold none:</p>
+<p>A client that saves the result as an environment (<code>hostside environment build</code>, <a href="recipes.html">recipes.md</a>) needs two more lines, and a <code>max_persistent</code> above 0, which deploy/'s clients have (a client written from nothing needs that line too), because without them it may hold none:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">persistent_allowed</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
 <span class="hl-key">environments_max</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
 </code></pre>
@@ -332,6 +332,36 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 <pre tabindex="0"><code>d /run/hostside/chatbot-a  2750 hostside chatbot -
 </code></pre>
 <p><strong>Check it:</strong> the broker's check lists each client's long calls, memory, disk, workspaces and runner.</p>
+<h3 id="two-people-on-one-server">Two people on one server</h3>
+<p>One client and one budget each, so that neither one's sandboxes count against the other's caps. Here the two Linux users are <code>dev-a</code> and <code>dev-b</code>, and each runs <code>hostside</code> as themselves, with no options:</p>
+<p><code>config.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[budgets.dev-a]</span>
+<span class="hl-key">max_running</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">max_vcpus</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">cpu_ms_day</span> <span class="hl-punct">=</span> <span class="hl-number">3600000</span>                <span class="hl-comment"># 1 h of CPU a UTC day</span>
+
+<span class="hl-section">[budgets.dev-b]</span>
+<span class="hl-key">max_running</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">max_vcpus</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
+<span class="hl-key">cpu_ms_day</span> <span class="hl-punct">=</span> <span class="hl-number">3600000</span>
+
+<span class="hl-section">[clients.dev-a]</span>
+<span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"dev-a"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/dev-a/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"dev-a"</span> <span class="hl-punct">}</span>
+<span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">1024</span>
+<span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>
+
+<span class="hl-section">[clients.dev-b]</span>
+<span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"dev-b"</span>
+<span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/dev-b/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"dev-b"</span> <span class="hl-punct">}</span>
+<span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">1024</span>
+<span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">4096</span>
+</code></pre>
+<p><code>/etc/tmpfiles.d/hostside-clients.conf</code> (the group is each user's own):</p>
+<pre tabindex="0"><code>d /run/hostside/dev-a  2750 hostside dev-a -
+d /run/hostside/dev-b  2750 hostside dev-b -
+</code></pre>
+<p>Each sees and can act on its own sandboxes alone: the socket is the identity, and only its user can connect to it. A budget is a cap and not a reservation: the runner's <code>slots</code> and <code>mem_budget_mib</code> are shared, so size them for both <code>max_running</code> together (four guests of 1024 MiB take 4864 MiB, counting 192 MiB for each on top; <code>mem_budget_mib</code> is 3584 when the file leaves it out), or one person can be refused while under their own cap. As written neither keeps a sandbox after it stops; add <code>persistent_allowed</code>, <code>max_persistent</code> and <code>environments_max</code> to a client that should.</p>
 <h2 id="7-the-operators-control-socket">7. The operator's control socket</h2>
 <p>The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, releases it, or lifts a client's protection of one, over a socket no client can reach.</p>
 <p><code>config.toml</code>:</p>
@@ -387,6 +417,7 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 <li class="toc-2"><a href="#4-a-model-cli-in-the-sandbox-its-key-on-the-host">4. A model CLI in the sandbox, its key on the host</a></li>
 <li class="toc-2"><a href="#5-an-mcp-server-or-a-home-made-tool-as-a-capability">5. An MCP server, or a home-made tool, as a capability</a></li>
 <li class="toc-2"><a href="#6-a-second-client-with-different-limits">6. A second client with different limits</a></li>
+<li class="toc-3"><a href="#two-people-on-one-server">Two people on one server</a></li>
 <li class="toc-2"><a href="#7-the-operators-control-socket">7. The operator's control socket</a></li>
 <li class="toc-2"><a href="#8-a-trusted-client-your-own-tool-on-your-own-machine">8. A trusted client: your own tool on your own machine</a></li>
 </ul>

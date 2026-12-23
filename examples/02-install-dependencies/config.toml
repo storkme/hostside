@@ -8,12 +8,15 @@ socket = "/run/hostside-runner/api.sock"
 [profiles.deps-npm]
 allow = ["registry.npmjs.org"]
 
+[profiles.deps-py]
+allow = ["pypi.org", "files.pythonhosted.org"]
+
 [clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 widen = "own-profiles"
-profiles = ["deps-npm"]
+profiles = ["deps-npm", "deps-py"]
 
 # Opt-in profiles, commented out. Some installs fetch more than a registry
 # serves. Each host added is one more place a sandbox can send to, and most of

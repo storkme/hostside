@@ -80,10 +80,13 @@ A create boots a guest in about
   work too (`docker-ce` with `docker-buildx-plugin`).
 - Rust 1.100.1, through rustup: `rust-toolchain.toml` pins it, and rustup
   installs it at the first `cargo` in the checkout. Add the
-  musl target of your architecture for `hostside-agent`
+  musl target of your architecture for `hostside-agent`, from inside the
+  checkout, so that it goes to that toolchain and not your default one
   (`rustup target add "$(uname -m)-unknown-linux-musl"`). CI, a release and the
   guest image all build with that one version; the workspace uses edition
   2021.
+- A C compiler and `strip` (on Ubuntu, `build-essential`): some crates compile
+  C, and Rust links with it.
 - `image/fetch-kernel.sh` downloads Firecracker's CI kernel 6.18.62 (28 MB)
   from `s3.amazonaws.com`, checked against a SHA-256 pinned in the script,
   and Firecracker v1.18.0 from its GitHub release, checked against

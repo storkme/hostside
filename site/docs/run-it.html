@@ -109,10 +109,13 @@ BuildKit builder, which the image's Dockerfile needs. Docker's own packages
 work too (<code>docker-ce</code> with <code>docker-buildx-plugin</code>).</li>
 <li>Rust 1.100.1, through rustup: <code>rust-toolchain.toml</code> pins it, and rustup
 installs it at the first <code>cargo</code> in the checkout. Add the
-musl target of your architecture for <code>hostside-agent</code>
+musl target of your architecture for <code>hostside-agent</code>, from inside the
+checkout, so that it goes to that toolchain and not your default one
 (<code>rustup target add "$(uname -m)-unknown-linux-musl"</code>). CI, a release and the
 guest image all build with that one version; the workspace uses edition
 2021.</li>
+<li>A C compiler and <code>strip</code> (on Ubuntu, <code>build-essential</code>): some crates compile
+C, and Rust links with it.</li>
 <li><code>image/fetch-kernel.sh</code> downloads Firecracker's CI kernel 6.18.62 (28 MB)
 from <code>s3.amazonaws.com</code>, checked against a SHA-256 pinned in the script,
 and Firecracker v1.18.0 from its GitHub release, checked against

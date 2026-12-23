@@ -99,7 +99,7 @@
 <a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a>, complete: every key they leave out has a default.
 A test loads each of them through the program that reads it, and holds this
 page to the files.</em></p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>22</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>8</td><td>182</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>79</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>99</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>setup</th><th>files</th><th>lines</th><th>new idea</th></tr></thead><tbody><tr><td>1. <a href="#1-run-commands">Run commands</a></td><td>3</td><td>22</td><td>a client, a sandbox, no network</td></tr><tr><td>2. <a href="#2-install-dependencies">Install dependencies</a></td><td>8</td><td>185</td><td>a network profile, opened for a while</td></tr><tr><td>3. <a href="#3-open-a-pull-request">Open a pull request</a></td><td>4</td><td>79</td><td>the capability gateway, and grants</td></tr><tr><td>4. <a href="#4-a-model-cli-inside">A model CLI inside</a></td><td>4</td><td>99</td><td>a second upstream, and a bundle</td></tr></tbody></table></div>
 <p><em>Files and lines count every file of the setup's directory under
 <a href="https://github.com/storkme/hostside/blob/main/examples/">examples/</a> (setup 2 includes its two recipes), and every line
 in them, comments and blank lines too.</em></p>
@@ -149,8 +149,9 @@ hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><spa
 <p>It installs, writes <code>/etc/hostside/config.toml</code>, <code>/etc/hostside/runner.toml</code>
 (sized to the machine) and your line of <code>hostside-clients.conf</code>, and starts
 the broker and the runner. A sandbox has no network unless you name a host
-(<code>hostside new --allow api.example.com</code>). Your client is <code>trusted</code>, so do not
-hand its socket to an agent that takes instructions from strangers. There is
+(<code>hostside new --allow api.example.com</code>). Your client is <code>trusted</code>, so it
+may keep sandboxes and hold environments already; do not hand its socket to
+an agent that takes instructions from strangers. There is
 no gateway, so no capabilities. It refuses where a config is already there:
 <a href="install.html">install.md</a>, <em><code>--starter</code></em>, says when and what it writes.</p>
 <p>The setups below are the config by hand.</p>
@@ -236,6 +237,19 @@ explanatory first line. <code>run</code>
 streams the command's output as it comes and exits with the
 command's own status. <code>cp</code> takes a file or a directory in and brings a file
 out; one side is <code>BOX:PATH</code>. <code>rm</code> deletes the sandbox and its workspace.</p>
+<p><strong>This client's sandboxes are not kept.</strong> A plain client's sandbox is
+deleted when it stops, whether by <code>hostside stop</code>, by an idle stop or at the
+end of its session, and there is nothing to resume. It can hold no
+environment either, so <code>hostside environment build</code> and <code>hostside up</code> are
+refused. To allow both, add these to <code>[clients.assistant]</code> and restart the
+broker:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">persistent_allowed</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
+<span class="hl-key">max_persistent</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>      <span class="hl-comment"># kept sandboxes at once; a build uses one while it runs</span>
+<span class="hl-key">environments_max</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>    <span class="hl-comment"># environments at once</span>
+</code></pre>
+<p><a href="config-cookbook.html">config-cookbook.md</a>, setups 2 and 6, show these among
+deploy/'s settings. A <code>trusted</code> client, such as the one <code>--starter</code> writes,
+may do both already.</p>
 <p>If the client is a tool you run as yourself, a trusted client is shorter than
 the lines above: <a href="config-cookbook.html">config-cookbook.md</a>, setup 8.</p>
 <h2 id="2-install-dependencies">2. Install dependencies</h2>
@@ -245,12 +259,15 @@ closes it again.</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-section">[profiles.deps-npm]</span>
 <span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"registry.npmjs.org"</span><span class="hl-punct">]</span>
 
+<span class="hl-section">[profiles.deps-py]</span>
+<span class="hl-key">allow</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"pypi.org"</span><span class="hl-punct">,</span> <span class="hl-string">"files.pythonhosted.org"</span><span class="hl-punct">]</span>
+
 <span class="hl-section">[clients.assistant]</span>
 <span class="hl-key">budget</span> <span class="hl-punct">=</span> <span class="hl-string">"default"</span>
 <span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside/assistant/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"assistant"</span> <span class="hl-punct">}</span>
 <span class="hl-key">timeout_default_ms</span> <span class="hl-punct">=</span> <span class="hl-number">300000</span>   <span class="hl-comment"># 5 min: a create without --timeout; at most timeout_max_ms</span>
 <span class="hl-key">widen</span> <span class="hl-punct">=</span> <span class="hl-string">"own-profiles"</span>
-<span class="hl-key">profiles</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"deps-npm"</span><span class="hl-punct">]</span>
+<span class="hl-key">profiles</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"deps-npm"</span><span class="hl-punct">,</span> <span class="hl-string">"deps-py"</span><span class="hl-punct">]</span>
 </code></pre>
 <ul>
 <li><code>[profiles.&lt;name&gt;]</code>: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other. It also reads each connection's first TLS record and holds its server name to the name asked for (the runner's <code>tls_name_check</code>, <code>enforce</code> by default), so for a name served from an edge shared with other sites the list is that name and not the whole edge.</li>
@@ -269,6 +286,53 @@ create a sandbox and move it onto the profile:</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task deps<span class="hl-punct">)</span>
 sudo -u assistant hostside profile <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> deps-npm
 </code></pre>
+<h3 id="a-python-projects-tests">A Python project's tests</h3>
+<p><code>deps-py</code> is the same thing for Python: PyPI's two hosts. A virtual
+environment in the workspace belongs to the sandbox's user, so nothing here
+needs <code>--sudo</code>. With the project in <code>my-project/</code>, where <code>assistant</code> can read
+it:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --task tests --timeout 15m<span class="hl-punct">)</span>
+sudo -u assistant hostside cp my-project <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">:/work/sandbox/my-project"</span>
+sudo -u assistant hostside profile <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> deps-py
+sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'cd /work/sandbox/my-project &amp;&amp; python3 -m venv .venv &amp;&amp; .venv/bin/pip install -e ".[test]"'</span>
+sudo -u assistant hostside profile <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> deny-all
+sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'cd /work/sandbox/my-project &amp;&amp; .venv/bin/python -m pytest'</span>
+sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
+<p><code>".[test]"</code> is the project and its <code>test</code> extra; for a project that lists its
+dependencies in a file, install <code>-r requirements.txt pytest</code> instead. Without
+the virtual environment <code>pip</code> installs under the user's <code>~/.local</code>, whose
+<code>bin</code> is not on <code>PATH</code>.</p>
+<h3 id="the-dependencies-kept-for-the-next-sandbox">The dependencies, kept for the next sandbox</h3>
+<p>So that the next sandbox installs nothing, put the dependencies in an
+<a href="recipes.html">environment</a>. This needs the three lines of
+<a href="#1-run-commands">setup 1</a> that let the client keep sandboxes and hold
+environments. A recipe is a directory, here <code>py-deps/</code>, with two files;
+<code>setup.sh</code> runs as root and must be executable.</p>
+<p><code>py-deps/recipe.toml</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">setup</span> <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deps-py"</span>       <span class="hl-comment"># open while setup.sh runs</span>
+
+<span class="hl-section">[sandbox]</span>
+<span class="hl-key">profile</span> <span class="hl-punct">=</span> <span class="hl-string">"deny-all"</span>      <span class="hl-comment"># what a sandbox made from it gets</span>
+</code></pre>
+<p><code>py-deps/setup.sh</code>:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-comment">#!/bin/sh</span>
+set -eu
+python3 -m venv /opt/venv
+/opt/venv/bin/pip install pytest itsdangerous    <span class="hl-comment"># your project's dependencies</span>
+</code></pre>
+<pre tabindex="0"><code class="language-sh">chmod +x py-deps/setup.sh
+sudo -u assistant hostside environment build py-deps ./py-deps
+<span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>sudo -u assistant hostside new --environment py-deps<span class="hl-punct">)</span>
+sudo -u assistant hostside cp my-project <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">:/work/sandbox/my-project"</span>
+sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'cd /work/sandbox/my-project &amp;&amp; PYTHONPATH=src /opt/venv/bin/python -m pytest'</span>
+sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
+<p><code>/opt/venv</code> is root's: the tests run from it as the sandbox's user, and
+adding a package to it later takes <code>hostside run --sudo</code> with <code>deps-py</code> open.
+<code>PYTHONPATH=src</code> is for a project that keeps its code under <code>src/</code>; the
+environment holds the dependencies and not the project itself.</p>
 <h2 id="3-open-a-pull-request">3. Open a pull request</h2>
 <p>The sandbox clones one repository, pushes branches under <code>bot/</code> and opens
 pull requests from them. The credential is a GitHub App's key, held by a
@@ -434,6 +498,8 @@ specification</a>.</p>
 <li class="toc-2"><a href="#the-short-way-starter">The short way: --starter</a></li>
 <li class="toc-2"><a href="#1-run-commands">1. Run commands</a></li>
 <li class="toc-2"><a href="#2-install-dependencies">2. Install dependencies</a></li>
+<li class="toc-3"><a href="#a-python-projects-tests">A Python project's tests</a></li>
+<li class="toc-3"><a href="#the-dependencies-kept-for-the-next-sandbox">The dependencies, kept for the next sandbox</a></li>
 <li class="toc-2"><a href="#3-open-a-pull-request">3. Open a pull request</a></li>
 <li class="toc-2"><a href="#4-a-model-cli-inside">4. A model CLI inside</a></li>
 <li class="toc-2"><a href="#the-raw-api">The raw API</a></li>

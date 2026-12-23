@@ -410,7 +410,15 @@ order, each step the command of that name, by the same code:
    not (a `.git` file naming an enclosing repository, `core.worktree`, a bare
    repository) it is refused: `hostside: /path is not in a git checkout of its
    own: the nearest directory with a .git is /path, and git does not take it
-   for the top of its work tree (…)`. Not in a checkout is `hostside: /path is
+   for the top of its work tree (…)`. A checkout of which a part belongs to
+   another user (the directory, its `.git`, or the git directory a `.git` file
+   names), which git refuses to read, is said so:
+   `hostside: /path is in a git checkout that belongs, in whole or in part, to
+   another user, and git will not read it (git: detected dubious ownership in
+   repository at '/path'); run hostside as the user who owns /path, its .git and
+   the git directory it uses, or in a copy of your own with its git directory inside
+   it; if you trust whoever owns those, you can instead name the directory in
+   git's safe.directory setting`. Not in a checkout is `hostside: /path is
    not in a git checkout; hostside up is run inside one`; no `recipe.toml`
    there is `hostside: no .hostside/env/recipe.toml in /path/to/top; the
    smallest has setup = "setup.sh" and profile = "..." (name = "..." when the

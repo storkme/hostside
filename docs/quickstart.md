@@ -8,7 +8,7 @@ page to the files.*
 | setup | files | lines | new idea |
 |---|---|---|---|
 | 1. [Run commands](#1-run-commands) | 3 | 22 | a client, a sandbox, no network |
-| 2. [Install dependencies](#2-install-dependencies) | 8 | 182 | a network profile, opened for a while |
+| 2. [Install dependencies](#2-install-dependencies) | 8 | 185 | a network profile, opened for a while |
 | 3. [Open a pull request](#3-open-a-pull-request) | 4 | 79 | the capability gateway, and grants |
 | 4. [A model CLI inside](#4-a-model-cli-inside) | 4 | 99 | a second upstream, and a bundle |
 
@@ -69,8 +69,9 @@ hostside rm "$box"
 It installs, writes `/etc/hostside/config.toml`, `/etc/hostside/runner.toml`
 (sized to the machine) and your line of `hostside-clients.conf`, and starts
 the broker and the runner. A sandbox has no network unless you name a host
-(`hostside new --allow api.example.com`). Your client is `trusted`, so do not
-hand its socket to an agent that takes instructions from strangers. There is
+(`hostside new --allow api.example.com`). Your client is `trusted`, so it
+may keep sandboxes and hold environments already; do not hand its socket to
+an agent that takes instructions from strangers. There is
 no gateway, so no capabilities. It refuses where a config is already there:
 [install.md](install.md), *`--starter`*, says when and what it writes.
 
@@ -172,6 +173,23 @@ streams the command's output as it comes and exits with the
 command's own status. `cp` takes a file or a directory in and brings a file
 out; one side is `BOX:PATH`. `rm` deletes the sandbox and its workspace.
 
+**This client's sandboxes are not kept.** A plain client's sandbox is
+deleted when it stops, whether by `hostside stop`, by an idle stop or at the
+end of its session, and there is nothing to resume. It can hold no
+environment either, so `hostside environment build` and `hostside up` are
+refused. To allow both, add these to `[clients.assistant]` and restart the
+broker:
+
+```toml
+persistent_allowed = true
+max_persistent = 2      # kept sandboxes at once; a build uses one while it runs
+environments_max = 2    # environments at once
+```
+
+[config-cookbook.md](config-cookbook.md), setups 2 and 6, show these among
+deploy/'s settings. A `trusted` client, such as the one `--starter` writes,
+may do both already.
+
 If the client is a tool you run as yourself, a trusted client is shorter than
 the lines above: [config-cookbook.md](config-cookbook.md), setup 8.
 
@@ -185,12 +203,15 @@ closes it again.
 [profiles.deps-npm]
 allow = ["registry.npmjs.org"]
 
+[profiles.deps-py]
+allow = ["pypi.org", "files.pythonhosted.org"]
+
 [clients.assistant]
 budget = "default"
 listen = { path = "/run/hostside/assistant/api.sock", uid = "assistant" }
 timeout_default_ms = 300000   # 5 min: a create without --timeout; at most timeout_max_ms
 widen = "own-profiles"
-profiles = ["deps-npm"]
+profiles = ["deps-npm", "deps-py"]
 ```
 
 - `[profiles.<name>]`: a named list of hosts, defined once at the top of the file. The proxy on the host lets the guest reach these and refuses every other. It also reads each connection's first TLS record and holds its server name to the name asked for (the runner's `tls_name_check`, `enforce` by default), so for a name served from an edge shared with other sites the list is that name and not the whole edge.
@@ -213,6 +234,67 @@ create a sandbox and move it onto the profile:
 box=$(sudo -u assistant hostside new --task deps)
 sudo -u assistant hostside profile "$box" deps-npm
 ```
+
+### A Python project's tests
+
+`deps-py` is the same thing for Python: PyPI's two hosts. A virtual
+environment in the workspace belongs to the sandbox's user, so nothing here
+needs `--sudo`. With the project in `my-project/`, where `assistant` can read
+it:
+
+```sh
+box=$(sudo -u assistant hostside new --task tests --timeout 15m)
+sudo -u assistant hostside cp my-project "$box:/work/sandbox/my-project"
+sudo -u assistant hostside profile "$box" deps-py
+sudo -u assistant hostside run "$box" -- sh -c 'cd /work/sandbox/my-project && python3 -m venv .venv && .venv/bin/pip install -e ".[test]"'
+sudo -u assistant hostside profile "$box" deny-all
+sudo -u assistant hostside run "$box" -- sh -c 'cd /work/sandbox/my-project && .venv/bin/python -m pytest'
+sudo -u assistant hostside rm "$box"
+```
+
+`".[test]"` is the project and its `test` extra; for a project that lists its
+dependencies in a file, install `-r requirements.txt pytest` instead. Without
+the virtual environment `pip` installs under the user's `~/.local`, whose
+`bin` is not on `PATH`.
+
+### The dependencies, kept for the next sandbox
+
+So that the next sandbox installs nothing, put the dependencies in an
+[environment](recipes.md). This needs the three lines of
+[setup 1](#1-run-commands) that let the client keep sandboxes and hold
+environments. A recipe is a directory, here `py-deps/`, with two files;
+`setup.sh` runs as root and must be executable.
+
+`py-deps/recipe.toml`:
+```toml
+setup = "setup.sh"
+profile = "deps-py"       # open while setup.sh runs
+
+[sandbox]
+profile = "deny-all"      # what a sandbox made from it gets
+```
+
+`py-deps/setup.sh`:
+```sh
+#!/bin/sh
+set -eu
+python3 -m venv /opt/venv
+/opt/venv/bin/pip install pytest itsdangerous    # your project's dependencies
+```
+
+```sh
+chmod +x py-deps/setup.sh
+sudo -u assistant hostside environment build py-deps ./py-deps
+box=$(sudo -u assistant hostside new --environment py-deps)
+sudo -u assistant hostside cp my-project "$box:/work/sandbox/my-project"
+sudo -u assistant hostside run "$box" -- sh -c 'cd /work/sandbox/my-project && PYTHONPATH=src /opt/venv/bin/python -m pytest'
+sudo -u assistant hostside rm "$box"
+```
+
+`/opt/venv` is root's: the tests run from it as the sandbox's user, and
+adding a package to it later takes `hostside run --sudo` with `deps-py` open.
+`PYTHONPATH=src` is for a project that keeps its code under `src/`; the
+environment holds the dependencies and not the project itself.
 
 ## 3. Open a pull request
 

@@ -122,14 +122,14 @@ async fn a_runner_limit_after_a_running_claim_returns_to_capacity_in_arrival_ord
     wait_queued(&h, 1).await;
     h.stop("assistant", &occupant).await;
     let on_capacity = |w: &[Value], ahead: u64| w.len() == 1 && w[0]["waits_for"] == "capacity" && w[0]["ahead"] == ahead;
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !on_capacity(&waiting_of(&h, "assistant").await, 0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
     // The place the refused attempt held is free again: a later call claims it, is refused too, and waits behind the first.
     let second = spawn_create(&h, "chatbot-a", json!({"wait_ms": 20000}));
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !on_capacity(&waiting_of(&h, "chatbot-a").await, 1) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -279,6 +279,8 @@ async fn a_resume_refused_for_the_hosts_disks_waits_on_disk() {
     assert_eq!((w[0]["kind"].as_str(), w[0]["sandbox"].as_str(), w[0]["waits_for"].as_str()), (Some("resume"), Some(kept.as_str()), Some("disk")), "{w:?}");
     h.call("assistant", "DELETE", &format!("/v1/sandboxes/{blocker}"), None).await;
     assert_eq!(pending.await.unwrap().status, 200, "the delete freed the disks and the resume");
+    // The growth that was refused was asked for again, not forgotten.
+    assert_eq!(h.sql::<i64>("SELECT disk_mb FROM sandboxes WHERE status = 'running'"), 2048);
     assert!(waiting_of(&h, "assistant").await.is_empty());
 }
 

@@ -895,45 +895,98 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
     let own_part = rules::take_own(ctx.app.client(&ctx.client), &mut m)?;
     meta.bytes_in = bytes;
     let payload = serde_json::to_vec(&Value::Object(m)).map_err(|_| BrokerError::internal())?;
-    let arrived = tokio::time::Instant::now();
-    let arrived_wall = std::time::SystemTime::now();
-    let deadline = wait_ms.map(|ms| arrived + Duration::from_millis(ms));
-    let arrival = ctx.app.waiting.arrival();
-    let mut place: Option<crate::waiting::QueuePlace<'_>> = None;
-    let mut _slot = None;
-    let mut newly_queued = false;
+    let runner = ctx.app.cfg.runner(&ctx.client);
+    let mut room = RoomWait::new(ctx, wait_ms, crate::waiting::Kind::Create, runner);
     loop {
-        if let Some(p) = &place {
-            p.entry.stage.store(0, Ordering::SeqCst);
-            meta.queue_entry = Some(p.entry.clone());
-        }
+        room.attempt_begins(meta);
         let body = Body::from(payload.clone());
-        let result = create_attempt(ctx, meta, body, arrival, wait_ms.is_some(), own_part.as_ref()).await;
+        let result = create_attempt(ctx, meta, body, room.arrival, wait_ms.is_some(), own_part.as_ref()).await;
+        // What the client sent, not the size of the attempt's copy of it.
         meta.bytes_in = bytes;
         let Err(e) = result else {
             return result;
         };
-        let Some((cap, scope)) = e.cap else {
+        room.wait(meta, e).await?;
+    }
+}
+
+/// A create's or a resume's wait for room, over all of its attempts. The call makes an attempt
+/// and hands a refusal to [`wait`](Self::wait), which says whether to try again.
+struct RoomWait<'a> {
+    ctx: &'a Ctx,
+    kind: crate::waiting::Kind,
+    /// The runner whose room the call needs.
+    runner: &'a str,
+    arrived: tokio::time::Instant,
+    arrived_wall: std::time::SystemTime,
+    /// None for a call that sent no `wait_ms`: it never waits.
+    deadline: Option<tokio::time::Instant>,
+    /// The call's place in the order of every queue.
+    arrival: u64,
+    /// Both from the call's first wait until its end, over the attempts between: see `Drop`.
+    place: Option<crate::waiting::QueuePlace<'a>>,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for RoomWait<'_> {
+    /// The long-call slot goes back before the queue is left: who sees the call gone from its
+    /// queue finds its slot free.
+    fn drop(&mut self) {
+        self.slot = None;
+        self.place = None;
+    }
+}
+
+impl<'a> RoomWait<'a> {
+    fn new(ctx: &'a Ctx, wait_ms: Option<u64>, kind: crate::waiting::Kind, runner: &'a str) -> Self {
+        let arrived = tokio::time::Instant::now();
+        RoomWait {
+            ctx,
+            kind,
+            runner,
+            arrived,
+            arrived_wall: std::time::SystemTime::now(),
+            deadline: wait_ms.map(|ms| arrived + Duration::from_millis(ms)),
+            arrival: ctx.app.waiting.arrival(),
+            place: None,
+            slot: None,
+        }
+    }
+
+    /// Before each attempt: a call already in a queue counts as waiting there again, until the
+    /// attempt gets further (`Meta::admit`).
+    fn attempt_begins(&self, meta: &mut Meta) {
+        if let Some(p) = &self.place {
+            p.entry.stage.store(0, Ordering::SeqCst);
+            meta.queue_entry = Some(p.entry.clone());
+        }
+    }
+
+    /// After an attempt that was refused with `e`. A refusal for room, of a call that sent
+    /// `wait_ms`, waits in that room's queue: `Ok` when the call is to try again, and an error
+    /// when its time is up or its client has hung up. Any other refusal comes straight back.
+    /// The caller holds no lock over this.
+    async fn wait(&mut self, meta: &Meta, e: BrokerError) -> Result<(), BrokerError> {
+        let app = &self.ctx.app;
+        let (Some((cap, scope)), Some(deadline)) = (e.cap, self.deadline) else {
             return Err(e);
         };
-        if !matches!(cap, crate::error::cap::RUNNING | crate::error::cap::CAPACITY) || wait_ms.is_none() {
-            return Err(e);
-        }
-        let key = if cap == crate::error::cap::RUNNING {
-            crate::waiting::WaitFor::Running(ctx.app.cfg.budget_name(&ctx.client).to_string())
-        } else {
-            crate::waiting::WaitFor::Capacity(ctx.app.cfg.runner(&ctx.client).to_string())
+        let key = match cap {
+            crate::error::cap::RUNNING => crate::waiting::WaitFor::Running(app.cfg.budget_name(&self.ctx.client).to_string()),
+            crate::error::cap::CAPACITY => crate::waiting::WaitFor::Capacity(self.runner.to_string()),
+            _ => return Err(e),
         };
         if meta.gone.load(Ordering::SeqCst) {
             return Err(BrokerError::client_gone());
         }
-        if tokio::time::Instant::now() >= deadline.expect("wait_ms supplied") {
-            return Err(waiting_refusal(cap, scope, arrived.elapsed(), true));
+        if tokio::time::Instant::now() >= deadline {
+            return Err(waited_out(cap, scope, self.arrived.elapsed()));
         }
-        if _slot.is_none() {
-            _slot = Some(ctx.app.long_call(&ctx.client)?);
+        if self.slot.is_none() {
+            self.slot = Some(app.long_call(&self.ctx.client)?);
         }
-        if let Some(p) = place.as_mut() {
+        let mut newly_queued = false;
+        if let Some(p) = self.place.as_mut() {
             if p.entry.waits_for != key {
                 p.move_to(key.clone(), e.waits_disk);
                 newly_queued = true;
@@ -942,41 +995,41 @@ async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Response, Brok
             }
         } else {
             #[cfg(feature = "test-hooks")]
-            ctx.app.wait_join_gate().await;
-            let entry = ctx.app.waiting.join(
-                arrival,
-                &ctx.client,
-                crate::waiting::Kind::Create,
+            app.wait_join_gate().await;
+            let entry = app.waiting.join(
+                self.arrival,
+                &self.ctx.client,
+                self.kind.clone(),
                 key.clone(),
-                arrived,
-                arrived_wall,
-                deadline.expect("wait_ms supplied"),
+                self.arrived,
+                self.arrived_wall,
+                deadline,
                 e.waits_disk,
             );
-            place = Some(crate::waiting::QueuePlace::new(&ctx.app.waiting, entry));
+            self.place = Some(crate::waiting::QueuePlace::new(&app.waiting, entry));
             newly_queued = true;
         }
-        let place_ref = place.as_ref().expect("queue place");
-        if tokio::time::Instant::now() >= place_ref.entry.wait_until {
-            return Err(waiting_refusal(cap, scope, arrived.elapsed(), true));
+        let entry = &self.place.as_ref().expect("queue place").entry;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(waited_out(cap, scope, self.arrived.elapsed()));
         }
         // The call is in its queue before it checks whether it may try again.
         // A wake delivered during this check is retained by Notify's permit.
-        if std::mem::take(&mut newly_queued) && ctx.app.waiting.is_head(&key, arrival) {
-            continue;
+        if newly_queued && app.waiting.is_head(&key, self.arrival) {
+            return Ok(());
         }
-        let mut wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
+        let mut wake = wait_for_room(entry, app.wait_recheck_interval(), meta.hangup.clone()).await;
         // A call that is not first and wakes on its timer waits again without an attempt: an attempt
         // takes the client's locks and writes before the queue check, and a call behind takes none.
-        while matches!(wake, RoomWake::Recheck) && !ctx.app.waiting.is_head(&key, arrival) {
+        while matches!(wake, RoomWake::Recheck) && !app.waiting.is_head(&key, self.arrival) {
             #[cfg(feature = "test-hooks")]
-            ctx.app.waiting.count_not_first_timer_wake();
-            wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
+            app.waiting.count_not_first_timer_wake();
+            wake = wait_for_room(entry, app.wait_recheck_interval(), meta.hangup.clone()).await;
         }
         match wake {
-            RoomWake::Deadline => return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)),
-            RoomWake::Gone => return Err(BrokerError::client_gone()),
-            RoomWake::Notified | RoomWake::Recheck => continue,
+            RoomWake::Deadline => Err(waited_out(cap, scope, self.arrived.elapsed())),
+            RoomWake::Gone => Err(BrokerError::client_gone()),
+            RoomWake::Notified | RoomWake::Recheck => Ok(()),
         }
     }
 }
@@ -991,18 +1044,13 @@ fn parse_wait_ms(m: &Map<String, Value>) -> Result<Option<u64>, BrokerError> {
     }
 }
 
-fn waiting_refusal(cap: &'static str, scope: Option<&'static str>, elapsed: Duration, timed_out: bool) -> BrokerError {
+/// The refusal of a call whose `wait_ms` ran out before there was room.
+fn waited_out(cap: &'static str, scope: Option<&'static str>, elapsed: Duration) -> BrokerError {
     let rounded = (elapsed.as_secs_f64()).round() as u64;
-    let msg = if timed_out {
-        if cap == crate::error::cap::RUNNING {
-            format!("waited {rounded} s and this budget still has no running place free")
-        } else {
-            format!("waited {rounded} s and this host still has no room")
-        }
-    } else if cap == crate::error::cap::RUNNING {
-        "other calls are waiting for one of this budget's running places; send wait_ms to wait with them".to_string()
+    let msg = if cap == crate::error::cap::RUNNING {
+        format!("waited {rounded} s and this budget still has no running place free")
     } else {
-        "other calls are waiting for room on this host; send wait_ms to wait with them".to_string()
+        format!("waited {rounded} s and this host still has no room")
     };
     BrokerError::quota_cap(msg, cap, scope)
 }
@@ -1017,8 +1065,7 @@ enum RoomWake {
 /// Waits until the call's queue wakes it, its deadline passes, or the client hangs up. The slow
 /// timer wakes it too (`RoomWake::Recheck`), first or not: a wake-up can be lost, and a call behind
 /// may have become first without one. Whether a timer wake leads to an attempt is the caller's
-/// decision: a call that is still not first waits again without one (the loops in `create` and
-/// `resume_wait`).
+/// decision: a call that is still not first waits again without one (`RoomWait::wait`).
 async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, hangup: watch::Receiver<()>) -> RoomWake {
     let wake = entry.wake.notified();
     tokio::pin!(wake);
@@ -1377,7 +1424,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
                 None => (None, false, false, plan.disk_mb),
             },
         };
-        app.check_caps(&db, &ctx.client, plan.vcpus, plan.persistent, arrival)?;
+        app.check_caps(&db, &ctx.client, plan.persistent, arrival)?;
         let n = db.next_id()?;
         let vm_id = format!("v-{}-{n}", db.tag());
         let s = db.next_id()?;
@@ -3349,96 +3396,35 @@ async fn command_get(
 async fn resume_wait(
     ctx: &Ctx,
     meta: &mut Meta,
-    initial: Row,
+    mut row: Row,
     mut m: Map<String, Value>,
     wait_ms: Option<u64>,
     own_part: Option<&runner::OwnBody>,
 ) -> Result<Response, BrokerError> {
-    let arrived = tokio::time::Instant::now();
-    let arrived_wall = std::time::SystemTime::now();
-    let deadline = wait_ms.map(|ms| arrived + Duration::from_millis(ms));
-    let arrival = ctx.app.waiting.arrival();
-    let mut place: Option<crate::waiting::QueuePlace<'_>> = None;
-    let mut _slot = None;
-    let mut newly_queued = false;
-    let mut grew_disk: Option<i64> = None;
-    let mut row = initial;
+    // A sandbox stays on the runner that has its disk, and keeps its name.
+    let runner = row.runner.clone().unwrap_or_else(|| ctx.app.cfg.runner(&ctx.client).to_string());
+    let kind = crate::waiting::Kind::Resume(row.name.clone());
+    // Kept from one attempt to the next: the audit row names the size, whichever attempt grew it.
+    let mut grew_disk = None;
+    let mut room = RoomWait::new(ctx, wait_ms, kind, &runner);
     loop {
-        if let Some(p) = &place {
-            p.entry.stage.store(0, Ordering::SeqCst);
-            meta.queue_entry = Some(p.entry.clone());
-        }
+        room.attempt_begins(meta);
         let result = {
             let (_held, fresh) = locked(ctx, &row).await?;
             row = fresh;
-            resume_attempt(ctx, meta, row.clone(), m.clone(), arrival, wait_ms.is_some(), &mut grew_disk, own_part).await
+            resume_attempt(ctx, meta, row.clone(), m.clone(), room.arrival, wait_ms.is_some(), &mut grew_disk, own_part).await
         };
-        let Err(e) = result else { return result };
-        let Some((cap, scope)) = e.cap else { return Err(e) };
-        if !matches!(cap, crate::error::cap::RUNNING | crate::error::cap::CAPACITY) || wait_ms.is_none() {
-            return Err(e);
-        }
-        if cap == crate::error::cap::CAPACITY && grew_disk.is_some() {
+        // The sandbox's turn is given up: other calls on it go ahead while this one waits.
+        let Err(e) = result else {
+            return result;
+        };
+        if grew_disk.is_some() {
             // Growth is durable even when start has no room. The next attempt
             // must skip the same disk request instead of trying to grow twice.
-            if let Some(k) = if m.contains_key("disk_mib") { Some("disk_mib") } else if m.contains_key("disk_mb") { Some("disk_mb") } else { None } {
-                if let Some(wanted) = m.get(k).and_then(Value::as_i64) {
-                    let _ = wanted;
-                    m.remove(k);
-                }
-            }
+            m.remove("disk_mib");
+            m.remove("disk_mb");
         }
-        let key = if cap == crate::error::cap::RUNNING {
-            crate::waiting::WaitFor::Running(ctx.app.cfg.budget_name(&ctx.client).to_string())
-        } else {
-            crate::waiting::WaitFor::Capacity(row.runner.clone().unwrap_or_else(|| ctx.app.cfg.runner(&ctx.client).to_string()))
-        };
-        if meta.gone.load(Ordering::SeqCst) {
-            return Err(BrokerError::client_gone());
-        }
-        if tokio::time::Instant::now() >= deadline.expect("wait_ms supplied") {
-            return Err(waiting_refusal(cap, scope, arrived.elapsed(), true));
-        }
-        if _slot.is_none() {
-            _slot = Some(ctx.app.long_call(&ctx.client)?);
-        }
-        if let Some(p) = place.as_mut() {
-            if p.entry.waits_for != key {
-                p.move_to(key.clone(), e.waits_disk);
-                newly_queued = true;
-            } else {
-                p.entry.waits_disk.store(e.waits_disk, Ordering::SeqCst);
-            }
-        } else {
-            #[cfg(feature = "test-hooks")]
-            ctx.app.wait_join_gate().await;
-            let entry = ctx.app.waiting.join(
-                arrival,
-                &ctx.client,
-                crate::waiting::Kind::Resume(row.name.clone()),
-                key.clone(), arrived, arrived_wall, deadline.expect("wait_ms supplied"), e.waits_disk,
-            );
-            place = Some(crate::waiting::QueuePlace::new(&ctx.app.waiting, entry));
-            newly_queued = true;
-        }
-        let place_ref = place.as_ref().expect("queue place");
-        if tokio::time::Instant::now() >= place_ref.entry.wait_until { return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)); }
-        if std::mem::take(&mut newly_queued) && ctx.app.waiting.is_head(&key, arrival) {
-            continue;
-        }
-        let mut wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
-        // A call that is not first and wakes on its timer waits again without an attempt: an attempt
-        // takes the client's locks and writes before the queue check, and a call behind takes none.
-        while matches!(wake, RoomWake::Recheck) && !ctx.app.waiting.is_head(&key, arrival) {
-            #[cfg(feature = "test-hooks")]
-            ctx.app.waiting.count_not_first_timer_wake();
-            wake = wait_for_room(&place_ref.entry, ctx.app.wait_recheck_interval(), meta.hangup.clone()).await;
-        }
-        match wake {
-            RoomWake::Deadline => return Err(waiting_refusal(cap, scope, arrived.elapsed(), true)),
-            RoomWake::Gone => return Err(BrokerError::client_gone()),
-            RoomWake::Notified | RoomWake::Recheck => continue,
-        }
+        room.wait(meta, e).await?;
     }
 }
 

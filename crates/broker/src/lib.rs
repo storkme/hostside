@@ -900,26 +900,11 @@ impl App {
         &self,
         db: &Db,
         client: &str,
-        _vcpus: i64,
         new_persistent: bool,
         arrival: u64,
     ) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
-        let running_waiting = b.max_running.is_some()
-            && self.queue_blocks(waiting::WaitFor::Running(name.to_string()), arrival);
-        let (running, _) = db.active(Some(&self.cfg.budget_clients(client)))?;
-        if let Some(max) = b.max_running.filter(|m| running >= *m) {
-            if running_waiting {
-                return Err(self.waiting_room_error(cap::RUNNING));
-            }
-            return Err(BrokerError::quota_cap(
-                format!("cap group {name} has {running} running sandboxes; the cap is {max}"),
-                cap::RUNNING,
-                Some(scope::GROUP),
-            ));
-        }
-        self.check_cpu(db, client)?;
+        let running_waiting = self.check_running(db, client, arrival)?;
         // `None`: a trusted client with no count (SPEC.md, *Trusted clients*).
         if let Some(max) = self.client(client).max_persistent().filter(|_| new_persistent) {
             if db.persistent_count(client)? >= max {
@@ -940,13 +925,7 @@ impl App {
                 ));
             }
         }
-        if running_waiting {
-            return Err(self.waiting_room_error(cap::RUNNING));
-        }
-        if self.queue_blocks(waiting::WaitFor::Capacity(self.cfg.runner(client).to_string()), arrival) {
-            return Err(self.waiting_room_error(cap::CAPACITY));
-        }
-        Ok(())
+        self.check_queues(running_waiting, self.cfg.runner(client), arrival)
     }
 
     /// Whether `client` may protect one more sandbox: its `protected_max`.
@@ -997,6 +976,14 @@ impl App {
     /// Caps for a resume: the running count and the CPU budgets (a resume
     /// adds no workspace).
     pub(crate) fn check_resume_caps(&self, db: &Db, client: &str, runner: &str, arrival: u64) -> Result<(), BrokerError> {
+        let running_waiting = self.check_running(db, client, arrival)?;
+        self.check_queues(running_waiting, runner, arrival)
+    }
+
+    /// The part of a create's and a resume's caps judged first: the budget's running count and
+    /// its CPU. The answer is whether a call that came before this one waits for a running place,
+    /// for [`check_queues`](Self::check_queues): a cap the call is over is told before that.
+    fn check_running(&self, db: &Db, client: &str, arrival: u64) -> Result<bool, BrokerError> {
         use error::{cap, scope};
         let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
         let running_waiting = b.max_running.is_some()
@@ -1013,6 +1000,12 @@ impl App {
             ));
         }
         self.check_cpu(db, client)?;
+        Ok(running_waiting)
+    }
+
+    /// The part judged last: no call goes ahead of one that already waits for the same room.
+    fn check_queues(&self, running_waiting: bool, runner: &str, arrival: u64) -> Result<(), BrokerError> {
+        use error::cap;
         if running_waiting {
             return Err(self.waiting_room_error(cap::RUNNING));
         }

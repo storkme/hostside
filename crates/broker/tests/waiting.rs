@@ -1102,7 +1102,74 @@ async fn resume_disk_growth_is_not_repeated_after_capacity_refusal() {
     assert_eq!(resume.await.unwrap().status, 200);
     let grows_after = h.reqs().iter().filter(|r| r.method == "POST" && r.path.ends_with(&format!("/vms/{vm}/disk"))).count();
     assert_eq!(grows_after, 1);
+    // The audit row of the attempt that booted it names the size an earlier one grew it to.
+    let details: String = h.sql("SELECT details FROM audit WHERE kind = 'resume'");
+    assert_eq!(serde_json::from_str::<Value>(&details).unwrap()["disk_mb"], 3072, "{details}");
     assert_eq!(h.app.waiting_calls(), 0);
+}
+
+/// A resume waits for room on the runner its sandbox is on, not the one its client's creates go
+/// to: a create on the other runner is not held up by it, and room freed on its own wakes it.
+#[tokio::test]
+async fn a_resume_waits_for_room_on_the_runner_its_sandbox_is_on() {
+    let (second, sock2) = start_fake().await;
+    let sock2 = sock2.to_str().unwrap().to_string();
+    let h = start_with(move |s| {
+        s.replace("\n[limits]\n", &format!("\n[runners.second]\nsocket = \"{sock2}\"\n\n[limits]\n"))
+            .replace("[clients.assistant]\nbudget = \"assistant\"\n", "[clients.assistant]\nbudget = \"assistant\"\nrunner = \"host1\"\n")
+    })
+    .await;
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    let target = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &target).await;
+    let occupant = h.create("assistant", json!({})).await;
+    for name in [&target, &occupant] {
+        let vm = h.vm_id(name);
+        let moved = h.fake.lock().unwrap().vms.remove(&vm).unwrap();
+        second.lock().unwrap().vms.insert(vm, moved);
+        h.sql_exec("UPDATE sandboxes SET runner = 'second' WHERE name = ?1", [name]);
+    }
+    second.lock().unwrap().limits.slots = 1;
+    let resume = spawn_resume(&h, "assistant", target, json!({"wait_ms": 20000}));
+    wait_queued(&h, 1).await;
+    let elsewhere = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
+    assert_eq!(elsewhere.status, 201, "{}", String::from_utf8_lossy(&elsewhere.body));
+    assert_eq!(h.app.waiting_calls(), 1);
+    h.stop("assistant", &occupant).await;
+    assert_eq!(resume.await.unwrap().status, 200);
+    assert_eq!(h.app.waiting_calls(), 0);
+}
+
+/// The event row of a call that waited has the size of the body its client sent, however many
+/// attempts it took.
+#[tokio::test]
+async fn a_waited_calls_event_has_the_bytes_its_client_sent() {
+    let h = start_with(one_running).await;
+    h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+    let target = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &target).await;
+    for (op, path) in [("create", "/v1/sandboxes".to_string()), ("resume", format!("/v1/sandboxes/{target}/resume"))] {
+        let blocker = h.create("assistant", json!({})).await;
+        let body = format!("{{ \"wait_ms\":   20000 {}}}", " ".repeat(100)).into_bytes();
+        let (socket, sent) = (h.sock("assistant"), body.len() as i64);
+        let pending = tokio::spawn(async move {
+            let io = tokio::net::UnixStream::connect(socket).await.unwrap();
+            let mut req = Req::new("POST", &path);
+            req.body = body;
+            send(io, &req).await.unwrap()
+        });
+        wait_queued(&h, 1).await;
+        h.stop("assistant", &blocker).await;
+        let r = pending.await.unwrap();
+        assert!(r.status < 300, "{}", String::from_utf8_lossy(&r.body));
+        let last = format!("SELECT bytes_in FROM events WHERE op = '{op}' ORDER BY rowid DESC LIMIT 1");
+        h.until("the call's event", |h| h.sql::<i64>(&format!("SELECT count(*) FROM events WHERE op = '{op}' AND bytes_in > 100")) == 1).await;
+        assert_eq!(h.sql::<i64>(&last), sent, "{op}");
+        if op == "create" {
+            let made = r.json()["name"].as_str().unwrap().to_string();
+            h.stop("assistant", &made).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1276,6 +1343,55 @@ async fn queue_is_empty_after_every_exit() {
     slot_holder.abort();
     tokio::time::timeout(Duration::from_secs(2), async { while h.app.waiting_calls() != 0 { tokio::task::yield_now().await; } }).await.unwrap();
     assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0"));
+}
+
+/// A call that waited keeps its long-call slot over the attempt that serves it, and gives it back
+/// with its answer, or, when its client hangs up in the middle of that attempt, at its end.
+#[tokio::test]
+async fn a_served_waiter_holds_its_slot_until_its_attempt_ends() {
+    for hang_up in [false, true] {
+        let h = start_with(one_running).await;
+        h.app.set_wait_recheck_interval(Duration::from_secs(3600));
+        let target = h.create("assistant", json!({"persistent": true})).await;
+        h.stop("assistant", &target).await;
+        for op in ["create", "resume"] {
+            let blocker = h.create("assistant", json!({})).await;
+            let body = json!({"wait_ms": 20000});
+            let pending = match op {
+                "create" => spawn_create(&h, "assistant", body),
+                _ => spawn_resume(&h, "assistant", target.clone(), body),
+            };
+            wait_queued(&h, 1).await;
+            let hold = Hold::new(if op == "create" { "POST /v1/vms " } else { "/start" });
+            h.fake.lock().unwrap().holds.push(hold.clone());
+            h.stop("assistant", &blocker).await;
+            hold.reached.notified().await;
+            assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 1\n"), "{op}: held over the boot");
+            if hang_up {
+                pending.abort();
+                let _ = pending.await;
+                assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 1\n"), "{op}: the attempt goes on");
+                hold.open.notify_one();
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while !h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n") {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+            } else {
+                hold.open.notify_one();
+                assert!(pending.await.unwrap().status < 300, "{op}");
+                assert!(h.metrics().await.contains("hostside_long_calls{client=\"assistant\"} 0\n"), "{op}: back with the answer");
+            }
+            assert_eq!(h.app.waiting_calls(), 0);
+            // Make room for the next round: a create whose client hung up is deleted by the broker.
+            h.until("no create in flight", |h| h.sql::<i64>("SELECT count(*) FROM sandboxes WHERE status = 'starting'") == 0).await;
+            let names: Vec<String> = h.call("assistant", "GET", "/v1/sandboxes", None).await.json()["sandboxes"].as_array().unwrap().iter()
+                .filter(|s| s["status"] == "running").map(|s| s["name"].as_str().unwrap().to_string()).collect();
+            for name in names {
+                h.stop("assistant", &name).await;
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -539,6 +539,8 @@ pub struct Fake {
     pub image: Option<String>,
     /// What the health says its architecture is; None leaves the field out.
     pub arch: Option<String>,
+    /// What the health says its image was built without; None leaves the field out.
+    pub image_without: Option<Value>,
     /// Set: the seal path answers 404 `not_found`, as a runner older than the seal does.
     pub no_seal: bool,
     /// Set: the next seal marks the guest sealed, then answers 500 `internal` (a lost answer).
@@ -671,6 +673,7 @@ impl Default for Fake {
             console_break: false,
             image: None,
             arch: None,
+            image_without: None,
             no_seal: false,
             seal_fails_after_marking: false,
             seal_error: None,
@@ -1300,6 +1303,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             // HS-257: left out, as an older runner does, when the knob is unset.
             if let Some(arch) = &g.arch {
                 body["arch"] = json!(arch);
+            }
+            if let Some(without) = &g.image_without {
+                body["image_without"] = without.clone();
             }
             // HS-111: whether the runner keeps connection records; left out as an older runner does.
             if let Some(audit) = g.connection_audit {

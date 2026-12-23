@@ -267,6 +267,10 @@ pub struct Health {
     /// `stale`. Absent from an older runner, null when it has none to report.
     #[serde(default)]
     pub image: Option<String>,
+    /// What that image was built without (`["rust"]`, or `[]`). Absent from an older runner, null
+    /// when it cannot tell.
+    #[serde(default)]
+    pub image_without: Option<Vec<String>>,
     /// The runner keeps connection records (HS-111): a create or a start may ask
     /// `audit_connections` of it. Absent from an older runner.
     #[serde(default)]

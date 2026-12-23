@@ -259,7 +259,8 @@ are talking to (<code>host  hostside 0.3.0 (7d36640)</code>; the commit is left 
 that broker's build has none, and a broker from before the line sends neither
 and prints no <code>host</code> line). Then what your sandboxes run on, <code>arch</code> (<code>x86_64</code> or
 <code>aarch64</code>) and <code>base image</code> (the first 12 hex of the hash of the image the host
-boots now), each left out when the broker does not know it. Then your client's profiles, grants and grant sets, caps and usage
+boots now, with <code> (without rust)</code> after it when that image was built without
+its Rust toolchain), each left out when the broker does not know it. Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (<code>deny-all</code>, <code>allow-all</code> and a profile configured with a <code>mode</code> only alone:

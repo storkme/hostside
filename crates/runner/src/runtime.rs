@@ -138,6 +138,8 @@ pub struct Health {
     pub kvm: bool,
     /// The hash of the image file now (docs/runner.md, *The image*), null when it cannot be hashed.
     pub image: Option<String>,
+    /// What that file was built without, `["rust"]` or `[]`; null when it cannot be told.
+    pub image_without: Option<Vec<&'static str>>,
     /// The runner keeps connection records (HS-111): a create or start may ask for
     /// `audit_connections`, and `GET /v1/vms/{id}/connections` answers them. Whether a boot's
     /// proxy keeps them is the guest object's `audit_connections` alone.
@@ -584,6 +586,7 @@ impl Runtime {
             mem_available_bytes: mem,
             kvm: crate::linux::kvm_present(),
             image,
+            image_without: self.image.without(),
             connection_audit: true,
         }
     }

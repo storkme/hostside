@@ -57,6 +57,27 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(out)
 }
 
+/// What the image was built without, by its ext4 label (`image/build.sh --without rust` writes
+/// `without-rust`): `["rust"]`, or nothing for any other ext4 file, as an image from before the
+/// label holds everything. None for a file that is not ext4, cannot be read, or whose label
+/// names something this runner does not know.
+pub fn built_without(path: &Path) -> Option<Vec<&'static str>> {
+    use std::os::unix::fs::FileExt;
+    // The superblock is at 1024: its magic at 56, its label's 16 bytes at 120.
+    let mut sb = [0u8; 136];
+    std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut sb, 1024)).ok()?;
+    if sb[56..58] != [0x53, 0xef] {
+        return None;
+    }
+    let label = &sb[120..136];
+    let label = &label[..label.iter().position(|b| *b == 0).unwrap_or(16)];
+    match label.strip_prefix(b"without-") {
+        None => Some(vec![]),
+        Some(b"rust") => Some(vec!["rust"]),
+        Some(_) => None,
+    }
+}
+
 #[derive(Default)]
 struct Kept {
     /// The identity the hash was made at.
@@ -130,6 +151,11 @@ impl ImageHash {
     pub async fn current(&self) -> Option<String> {
         let path = self.path.clone();
         self.of(&path).await
+    }
+
+    /// What the file at the configured path now was built without ([`built_without`]).
+    pub fn without(&self) -> Option<Vec<&'static str>> {
+        built_without(&self.path)
     }
 
     /// The hash of the file `linked` names (a jail's link of the image): the one kept when the

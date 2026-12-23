@@ -898,6 +898,7 @@ the key has neither key and every key below, as before.
   "commit": "7d36640",
   "arch": "x86_64",
   "base": "<64 hex>",
+  "base_without": [],
   "client": "assistant",
   "cap_group": "assistant",
   "budget": "assistant",
@@ -976,6 +977,10 @@ the key has neither key and every key below, as before.
   reading of the runner's health (*Stale*) and always there, `null` when the broker has none (the
   sweep is off, or has not read it yet), and `arch` is also `null` for a runner from before it, or
   one that names another word. A broker from before these keys sends neither.
+- `base_without` is what that image was built without: `["rust"]` for one built with
+  `image/build.sh --without rust`, which has no Rust toolchain, and `[]` for one that has
+  everything. It is read as `base` is and always there, `null` when the broker has no reading, and
+  for a runner that is older than the key or cannot tell (docs/runner.md, *The image*).
 - `profile_networks` has one entry for each name in `profiles` (always, for every client:
   `deny-all` is always there, so it is never empty), saying what the operator's config says of
   that profile: `{"allow": [hosts]}` for a profile with an allow list (the hosts, lowercased and

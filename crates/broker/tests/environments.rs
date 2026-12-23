@@ -2403,3 +2403,28 @@ async fn a_lost_boots_image_is_recorded_when_it_is_settled() {
     h.sweep(0).await;
     assert_eq!(h.call("assistant", "GET", &sb(&name, ""), None).await.json()["base"], IMG_B);
 }
+
+/// `/v1/status` says what the image was built without, as the sweep last read it: null before a
+/// reading, from a runner that cannot tell, and from one older than the field.
+#[tokio::test]
+async fn base_without_is_the_runners_last_reading() {
+    let h = start_with(envs(2)).await;
+    let said = async || {
+        let st = h.call("assistant", "GET", "/v1/status", None).await.json();
+        assert!(st.as_object().unwrap().contains_key("base_without"), "always there: {st}");
+        st["base_without"].clone()
+    };
+    h.fake.lock().unwrap().image_without = Some(json!(["rust"]));
+    assert_eq!(said().await, Value::Null, "no reading yet");
+    for (sent, want) in [
+        (Some(json!(["rust"])), json!(["rust"])),
+        (Some(json!([])), json!([])),
+        (Some(Value::Null), Value::Null),
+        (Some(json!(["rust"])), json!(["rust"])),
+        (None, Value::Null),
+    ] {
+        h.fake.lock().unwrap().image_without = sent.clone();
+        h.sweep(0).await;
+        assert_eq!(said().await, want, "{sent:?}");
+    }
+}

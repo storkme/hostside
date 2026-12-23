@@ -5080,9 +5080,10 @@ async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         "version": crate::build_stamp::VERSION,
         "commit": crate::build_stamp::commit(),
         // What its sandboxes run on (HS-257), as the sweep last read the runner's health: the
-        // architecture and the image's hash, null without a reading.
+        // architecture, the image's hash and what it was built without, null without a reading.
         "arch": app.runner_arch(app.cfg.runner(client)),
         "base": app.runner_image(app.cfg.runner(client)),
+        "base_without": app.runner_without(app.cfg.runner(client)),
         "client": client,
         // The stable key keeps its name; a client with no budget has none.
         // `budget` is the config's word (2026-12-06), beside it, the same value.

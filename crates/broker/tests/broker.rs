@@ -2560,6 +2560,7 @@ async fn status_has_the_stable_keys() {
             "allow_all_profiles",
             "arch",
             "base",
+            "base_without",
             "budget",
             "cap_group",
             "caps",

@@ -878,6 +878,7 @@ the key has neither key and every key below, as before.</p>
   <span class="hl-key">"commit"</span><span class="hl-punct">:</span> <span class="hl-string">"7d36640"</span><span class="hl-punct">,</span>
   <span class="hl-key">"arch"</span><span class="hl-punct">:</span> <span class="hl-string">"x86_64"</span><span class="hl-punct">,</span>
   <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"base_without"</span><span class="hl-punct">:</span> <span class="hl-punct">[</span><span class="hl-punct">]</span><span class="hl-punct">,</span>
   <span class="hl-key">"client"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"cap_group"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
   <span class="hl-key">"budget"</span><span class="hl-punct">:</span> <span class="hl-string">"assistant"</span><span class="hl-punct">,</span>
@@ -956,6 +957,10 @@ runner boots now, which an environment's <code>stale</code> is judged by. Both a
 reading of the runner's health (<em>Stale</em>) and always there, <code>null</code> when the broker has none (the
 sweep is off, or has not read it yet), and <code>arch</code> is also <code>null</code> for a runner from before it, or
 one that names another word. A broker from before these keys sends neither.</li>
+<li><code>base_without</code> is what that image was built without: <code>["rust"]</code> for one built with
+<code>image/build.sh --without rust</code>, which has no Rust toolchain, and <code>[]</code> for one that has
+everything. It is read as <code>base</code> is and always there, <code>null</code> when the broker has no reading, and
+for a runner that is older than the key or cannot tell (docs/runner.md, <em>The image</em>).</li>
 <li><code>profile_networks</code> has one entry for each name in <code>profiles</code> (always, for every client:
 <code>deny-all</code> is always there, so it is never empty), saying what the operator's config says of
 that profile: <code>{"allow": [hosts]}</code> for a profile with an allow list (the hosts, lowercased and

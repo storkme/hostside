@@ -76,6 +76,7 @@ async fn list(
             // answers replaces it, with none when it names none; one that does not leaves it.
             app.set_runner_image(name, h.image.clone());
             app.set_runner_arch(name, h.arch.clone());
+            app.set_runner_without(name, h.image_without.clone());
             app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
         }
         runner_health(app, name, health.as_ref(), listed.as_ref().ok().map(Vec::as_slice));
@@ -1239,6 +1240,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 Ok(h) => {
                     app.set_runner_image(name, h.image.clone());
                     app.set_runner_arch(name, h.arch.clone());
+                    app.set_runner_without(name, h.image_without.clone());
                     app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
                     free = bytes(h.state_free_bytes);
                     disks = bytes(h.disks_bytes);
@@ -1316,6 +1318,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                     // Every health the sweep reads is its reading of the runner's image too.
                     app.set_runner_image(name, h.image.clone());
                     app.set_runner_arch(name, h.arch.clone());
+                    app.set_runner_without(name, h.image_without.clone());
                     app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
                     free = bytes(h.state_free_bytes);
                     disks = bytes(h.disks_bytes);

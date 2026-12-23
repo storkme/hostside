@@ -3828,6 +3828,35 @@ async fn health_carries_the_image_hash() {
     server.abort();
 }
 
+/// `image_without` is the ext4 label of the file that is there now, read again at each health.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_says_what_the_image_was_built_without() {
+    let (dir, _rt, _fake, server, sock, image) = setup_image("health-without", b"not a filesystem");
+    let h = health(&sock);
+    assert!(h.as_object().unwrap().contains_key("image_without") && h["image_without"].is_null(), "{h}");
+    let sixteen = "sixteen-bytes-ab";
+    let none = serde_json::json!([]);
+    for (label, want) in [
+        ("without-rust", serde_json::json!(["rust"])),
+        ("", none.clone()),
+        ("mine", none.clone()),
+        (sixteen, none),
+        ("without-node", serde_json::Value::Null),
+        ("without-", serde_json::Value::Null),
+    ] {
+        let mut file = vec![0u8; 4096];
+        file[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        file[1144..1144 + label.len()].copy_from_slice(label.as_bytes());
+        // What follows the label's 16 bytes is not of it.
+        file[1160..1164].copy_from_slice(b"rust");
+        let new = dir.path().join("image.new");
+        std::fs::write(&new, &file).unwrap();
+        std::fs::rename(&new, &image).unwrap();
+        assert_eq!(health(&sock)["image_without"], want, "label {label:?}");
+    }
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn health_rehashes_a_replaced_image() {
     let (dir, rt, fake, server, sock, image) = setup_image("health-rehash", b"the first image");

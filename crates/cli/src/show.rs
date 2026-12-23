@@ -678,7 +678,12 @@ pub fn status(v: &Value) -> String {
         add("arch", hostside_client::display::escape_display(arch));
     }
     if let Some(base) = v.get("base").and_then(Value::as_str) {
-        add("base image", hostside_client::display::escape_display(&base.chars().take(12).collect::<String>()));
+        let mut line = base.chars().take(12).collect::<String>();
+        let without: Vec<&str> = v.get("base_without").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        if !without.is_empty() {
+            line += &format!(" (without {})", without.join(", "));
+        }
+        add("base image", hostside_client::display::escape_display(&line));
     }
     add("client", client_of(v).into());
     add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
@@ -1287,6 +1292,15 @@ mod tests {
         let known = st(json!("aarch64"), json!(base));
         assert!(known.starts_with("host              hostside 0.4.0\narch              aarch64\nbase image        e3b0c44298fc\nclient"), "{known}");
         assert!(st(Value::Null, Value::Null).starts_with("host              hostside 0.4.0\nclient"));
+        for (without, line) in [
+            (json!(["rust"]), "base image        e3b0c44298fc (without rust)\n"),
+            (json!(["rust", "node"]), "base image        e3b0c44298fc (without rust, node)\n"),
+            (json!([]), "base image        e3b0c44298fc\n"),
+            (Value::Null, "base image        e3b0c44298fc\n"),
+        ] {
+            let said = status(&json!({"version": "0.4.0", "base": base, "base_without": without, "client": "dev", "profiles": [], "usage": {}, "caps": {}}));
+            assert!(said.contains(line), "{without}: {said}");
+        }
         let env = |arch: Value| environment(&json!({"name": "e", "build": 1, "base": base, "arch": arch, "sandbox": {}}));
         assert!(env(json!("x86_64")).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["arch", "x86_64"]));
         assert!(env(Value::Null).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["arch", "-"]));

@@ -686,6 +686,7 @@
         "allow_all_profiles": [],
         "arch": null,
         "base": null,
+        "base_without": null,
         "budget": "bot",
         "cap_group": "bot",
         "caps": {

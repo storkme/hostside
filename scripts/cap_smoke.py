@@ -6413,12 +6413,19 @@ def smoke_environments_stale(sock_path, runner_image, image_sha256, wait_secs):
         ):
             return
 
+        # What the image was built without is its ext4 label's to say; the new file below gets the other label.
+        label = subprocess.run(["e2label", runner_image], check=True, capture_output=True, text=True).stdout.strip()
+        without, relabel, then = (["rust"], "", []) if label == "without-rust" else ([], "without-rust", ["rust"])
+        check(f"before: the status says what the image was built without, by its label {label!r}", status.get("base_without") == without, f"base_without={status.get('base_without')}")
+
         # A new file in the old one's place: a new inode, size and mtime, so a new identity; the bytes after the filesystem's end are not
         # read by the guest. The original is kept as a hard link beside it and put back in the end, so what the runner holds afterwards is
         # the file the proof printed. Written beside it (the same filesystem) and renamed over it.
         os.link(runner_image, orig)
         linked = True
         subprocess.run(["cp", "--sparse=always", runner_image, tmp], check=True)
+        os.chmod(tmp, 0o644)
+        subprocess.run(["e2label", tmp, relabel], check=True)
         with open(tmp, "ab") as f:
             f.write(b"\0" * 4096 + b"replaced by the proof\n")
         os.chmod(tmp, 0o444)
@@ -6441,6 +6448,9 @@ def smoke_environments_stale(sock_path, runner_image, image_sha256, wait_secs):
             isinstance(got, dict) and got.get("stale") is True and got.get("base") == old.get("base"),
             f"{got}",
         )
+
+        st, status = call(sock_path, "GET", "/v1/status")
+        check(f"and the status says what the new file was built without, by its label {relabel!r}", st == 200 and status.get("base_without") == then, f"HTTP {st} base_without={status.get('base_without')}")
 
         # A create from the stale environment: its copy boots on the new image, with the old overlay.
         st, bsb = call(sock_path, "POST", "/v1/sandboxes", {"source": {"environment": OLD}}, timeout=300)

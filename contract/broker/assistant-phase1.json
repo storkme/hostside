@@ -224,6 +224,7 @@
         "allow_all_profiles": [],
         "arch": null,
         "base": null,
+        "base_without": null,
         "budget": "assistant",
         "cap_group": "assistant",
         "caps": {
@@ -394,6 +395,7 @@
         "allow_all_profiles": [],
         "arch": null,
         "base": null,
+        "base_without": null,
         "budget": "assistant",
         "cap_group": "assistant",
         "caps": {

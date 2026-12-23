@@ -153,6 +153,8 @@ pub struct App {
     images: Mutex<HashMap<String, Option<String>>>,
     /// The architecture each runner's health named (HS-257), kept as `images` is.
     arches: Mutex<HashMap<String, Option<String>>>,
+    /// What each runner's image was built without, as its health said; kept as `images` is.
+    withouts: Mutex<HashMap<String, Option<Vec<String>>>>,
     /// Whether each runner's health said it keeps connection records (`connection_audit`,
     /// HS-111) at the sweep's last read of it: absent until then, and false for a runner from
     /// before the field. A create or a start sends `audit_connections` only to one that said
@@ -457,6 +459,16 @@ impl App {
     pub(crate) fn set_runner_arch(&self, runner: &str, arch: Option<String>) {
         let arch = arch.filter(|a| matches!(a.as_str(), "x86_64" | "aarch64"));
         self.arches.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), arch);
+    }
+
+    /// What the runner's image was built without at the sweep's last read of its health: None
+    /// for no reading, and for a runner that does not say.
+    pub(crate) fn runner_without(&self, runner: &str) -> Option<Vec<String>> {
+        self.withouts.lock().unwrap_or_else(|e| e.into_inner()).get(runner).cloned().flatten()
+    }
+
+    pub(crate) fn set_runner_without(&self, runner: &str, without: Option<Vec<String>>) {
+        self.withouts.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), without);
     }
 
     /// Whether the runner's health said it keeps connection records (HS-111), at the sweep's
@@ -2379,6 +2391,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         env_locks: Default::default(),
         images: Default::default(),
         arches: Default::default(),
+        withouts: Default::default(),
         audits: Default::default(),
         counts_seen: Default::default(),
         #[cfg(feature = "test-hooks")]
@@ -2689,6 +2702,7 @@ mod tests {
             env_locks: Default::default(),
             images: Default::default(),
             arches: Default::default(),
+            withouts: Default::default(),
             audits: Default::default(),
             counts_seen: Default::default(),
             #[cfg(feature = "test-hooks")]

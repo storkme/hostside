@@ -6,6 +6,7 @@
 
 #[path = "../src/frame.rs"]
 mod frame;
+mod retry;
 
 use frame::{exit_status, frame as encode_frame, parse_ready, winch, Frames, DATA, EXIT};
 use std::fs::Permissions;
@@ -79,7 +80,7 @@ fn the_helper_runs_a_shell() {
     let mut sent = false;
     let mut chunk = [0u8; 4096];
     while status.is_none() {
-        let n = s.read(&mut chunk).unwrap();
+        let n = retry::read(&mut s, &mut chunk).unwrap();
         assert!(n > 0, "the helper closed without a status: {text:?}");
         for (k, p) in frames.push(&chunk[..n]).unwrap() {
             match k {
@@ -125,7 +126,7 @@ fn a_shell_that_lets_go_of_its_terminal() {
     let mut text = String::new();
     let mut chunk = [0u8; 4096];
     while !text.contains("letting-go") {
-        let n = s.read(&mut chunk).unwrap();
+        let n = retry::read(&mut s, &mut chunk).unwrap();
         assert!(n > 0, "the helper closed early: {text:?}");
         for (k, p) in frames.push(&chunk[..n]).unwrap() {
             if k == DATA {
@@ -187,7 +188,7 @@ fn sigterm_during_session_hangs_up_shell() {
     let mut text = String::new();
     let mut chunk = [0u8; 4096];
     while !text.contains("ready-shell") {
-        let n = s.read(&mut chunk).unwrap();
+        let n = retry::read(&mut s, &mut chunk).unwrap();
         assert!(n > 0, "the helper closed early: {text:?}");
         for (k, p) in frames.push(&chunk[..n]).unwrap() {
             if k == DATA {
@@ -242,7 +243,7 @@ fn missing_command_exits_127_on_pty() {
     let mut status = None;
     let mut chunk = [0u8; 4096];
     while status.is_none() {
-        let n = s.read(&mut chunk).unwrap();
+        let n = retry::read(&mut s, &mut chunk).unwrap();
         assert!(n > 0, "the helper closed without a status: {text:?}");
         for (k, p) in frames.push(&chunk[..n]).unwrap() {
             match k {
@@ -364,7 +365,7 @@ fn child_inherits_empty_signal_mask() {
     let mut status = None;
     let mut chunk = [0u8; 4096];
     while status.is_none() {
-        let n = s.read(&mut chunk).unwrap();
+        let n = retry::read(&mut s, &mut chunk).unwrap();
         assert!(n > 0, "the helper closed without a status: {text:?}");
         for (k, p) in frames.push(&chunk[..n]).unwrap() {
             match k {

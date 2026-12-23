@@ -20,6 +20,9 @@ use hostside_runner::proxy::{Policy, ProxyProcess, ProxySpec};
 use hostside_runner::runtime::Runtime;
 use tokio::net::UnixStream;
 
+#[path = "../../cli/tests/retry/mod.rs"]
+mod retry;
+
 fn setup(name: &str, limits: Limits, slots: Option<u16>) -> (tempfile::TempDir, Arc<Runtime>, Arc<FakeLauncher>, tokio::task::JoinHandle<()>, PathBuf) {
     setup_with(name, limits, slots, |_| {})
 }
@@ -669,8 +672,11 @@ async fn another_uid_is_closed_before_a_byte_is_read() {
         Err(e) => panic!("{e}"),
     }
     let mut buf = [0u8; 16];
-    let n = s.read(&mut buf).unwrap_or(0);
-    assert_eq!(n, 0, "closed before a byte was read");
+    match retry::read(&mut s, &mut buf) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        answer => panic!("not closed before a byte was read: {answer:?}"),
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while refused.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

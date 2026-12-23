@@ -848,7 +848,7 @@ fn files_put(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: FilesPut) {
             match std::io::Read::read(stream, &mut b) {
                 Ok(0) => return,
                 Ok(_) => {}
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
                     let g = f.lock().unwrap_or_else(|e| e.into_inner());
                     // A guest that ended takes its connections with it.
                     if !g.vms.get(vm).is_some_and(|v| v.running()) {

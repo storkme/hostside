@@ -437,6 +437,9 @@ fn run_program(f: FakeRef, vm: String, at: At) {
             stderr.iter().map(|b| (ty::STDERR, b.clone())).chain(stdout.iter().map(|b| (ty::STDOUT, b.clone()))).collect()
         }
         Program::Slow { lines, .. } => (0..*lines).map(|i| (ty::STDOUT, format!("{i}\n").into_bytes())).collect(),
+        Program::Outlived { stdout, .. } if stdout.len() > DATA_MAX => {
+            stdout.chunks(DATA_MAX).map(|b| (ty::STDOUT, b.to_vec())).collect()
+        }
         Program::Sleep { stdout, .. } | Program::Held { stdout, .. } | Program::Outlived { stdout, .. } => {
             vec![(ty::STDOUT, stdout.clone())]
         }

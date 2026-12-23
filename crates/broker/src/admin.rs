@@ -694,7 +694,7 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
             } else {
                 None
             };
-            cmds.push(format!("    {}  running {age}  {}  {}", clean(&cid), kind.as_deref().unwrap_or("attached"), argv.unwrap_or_else(|| "(no audit row)".into())));
+            cmds.push(format!("    {}  running {age}  {}  {}", clean(&cid), if kind.as_deref() == Some("detached") { "detached" } else { "attached" }, argv.unwrap_or_else(|| "(no audit row)".into())));
         }
         let opt = |v: &Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
         lines.push((

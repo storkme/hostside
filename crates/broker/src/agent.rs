@@ -20,6 +20,9 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::error::{cap, BrokerError};
@@ -323,10 +326,59 @@ impl Agent {
         self.expect_json_prompt(want).await
     }
 
+    /// The connection of a started plain exec, in two: this end reads on, and the [`PlainKill`]
+    /// writes the one thing the broker still has to say on it. The connection closes, and the
+    /// command ends, when both are gone.
+    pub fn split_kill(self) -> (Agent, PlainKill) {
+        let (r, w) = tokio::io::split(self.io);
+        let io = Box::new(tokio::io::join(r, NoWrites));
+        (Agent { io, ..self }, PlainKill(Arc::new(tokio::sync::Mutex::new(w))))
+    }
+
     /// Close the connection: for a plain exec, this ends the command; for a
     /// detached one, nothing. Dropping the upgraded connection closes it.
     pub fn close(self) {
         drop(self);
+    }
+}
+
+/// Signals a plain exec on its own connection, the only place the agent takes one for it.
+/// Apart from the reader, so that a client that does not read its stream does not hold a kill.
+#[derive(Clone)]
+pub struct PlainKill(Arc<tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn AgentIo>>>>);
+
+/// The same, without keeping the connection open.
+pub struct WeakPlainKill(std::sync::Weak<tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn AgentIo>>>>);
+
+impl PlainKill {
+    pub async fn send(&self, signal: &str) -> Result<(), AgentError> {
+        let body = proto::body(&proto::Signal { signal: signal.into() });
+        within(ANSWER_TIMEOUT, "a kill", async { write_frame(&mut *self.0.lock().await, ty::KILL, &body).await }).await
+    }
+
+    pub fn downgrade(&self) -> WeakPlainKill {
+        WeakPlainKill(Arc::downgrade(&self.0))
+    }
+}
+
+impl WeakPlainKill {
+    pub fn upgrade(&self) -> Option<PlainKill> {
+        self.0.upgrade().map(PlainKill)
+    }
+}
+
+/// The write side of an [`Agent`] whose writes are its [`PlainKill`]'s: a send on it fails.
+struct NoWrites;
+
+impl tokio::io::AsyncWrite for NoWrites {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 

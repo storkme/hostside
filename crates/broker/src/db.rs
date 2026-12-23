@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS commands (
     started_ms INTEGER, ended_ms INTEGER, exit_code INTEGER, signal TEXT,
     capped INTEGER, log_full INTEGER, oom INTEGER,
     timeout_at INTEGER,               -- unix ms the broker kills it at
-    kind TEXT,                        -- attached | detached
+    kind TEXT,                        -- attached | detached | plain (attached, as a plain exec)
     timed_out INTEGER                 -- 1: it still ran, as the table had it, when its timeout_at passed
 );
 CREATE INDEX IF NOT EXISTS sandboxes_session ON sandboxes(session_id);
@@ -587,6 +587,32 @@ pub struct NewEnv {
     pub tainted: bool,
 }
 
+/// How a command ended, as the table keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandEnd {
+    /// The agent said its exit: the code (128 + n for a signal), the signal's name.
+    Exited { code: Option<i64>, signal: Option<String>, capped: bool, log_full: bool, oom: bool },
+    /// The agent could not spawn it: `finished`, with a null code.
+    NotSpawned,
+    /// Its end was not heard: the guest went, or did not say it when it was due.
+    Lost,
+}
+
+impl CommandEnd {
+    pub fn code(&self) -> Option<i64> {
+        match self {
+            CommandEnd::Exited { code, .. } => *code,
+            CommandEnd::NotSpawned | CommandEnd::Lost => None,
+        }
+    }
+
+    /// Whether the agent cut its log at the agent's own cap.
+    pub fn capped(&self) -> bool {
+        matches!(self, CommandEnd::Exited { capped: true, .. })
+    }
+}
+
+
 /// A command as the table keeps it: the broker's record, which outlives the
 /// agent's pruning.
 #[derive(Debug, Clone)]
@@ -985,24 +1011,24 @@ impl Db {
 
     /// Record a running command's end. Returns whether this call did it (a
     /// watcher and a stream may both see one exit).
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish_command(
-        &self,
-        id: &str,
-        ended_ms: i64,
-        exit_code: Option<i64>,
-        signal: Option<&str>,
-        capped: bool,
-        log_full: bool,
-        oom: bool,
-        lost: bool,
-    ) -> rusqlite::Result<bool> {
+    pub fn finish_command(&self, id: &str, ended_ms: i64, end: &CommandEnd) -> rusqlite::Result<bool> {
+        let status = if matches!(end, CommandEnd::Lost) { "lost" } else { "finished" };
+        let (exit_code, signal, capped, log_full, oom) = match end {
+            CommandEnd::Exited { code, signal, capped, log_full, oom } => (*code, signal.as_deref(), *capped, *log_full, *oom),
+            CommandEnd::NotSpawned | CommandEnd::Lost => (None, None, false, false, false),
+        };
         let n = self.conn.execute(
             "UPDATE commands SET status = ?1, ended_ms = ?2, exit_code = ?3, signal = ?4, capped = ?5,
              log_full = ?6, oom = ?7 WHERE id = ?8 AND status = 'running'",
-            params![if lost { "lost" } else { "finished" }, ended_ms, exit_code, signal, capped, log_full, oom, id],
+            params![status, ended_ms, exit_code, signal, capped, log_full, oom, id],
         )?;
         Ok(n == 1)
+    }
+
+    /// This command runs as a plain exec after all: the agent, full, would not keep it.
+    pub fn mark_plain(&self, id: &str, sandbox: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE commands SET kind = 'plain' WHERE id = ?1 AND sandbox = ?2", params![id, sandbox])?;
+        Ok(())
     }
 
     /// The mark of a command that reached its `timeout_ms` (`timed_out`): written on a row
@@ -1962,12 +1988,12 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(db.mark_timed_out("c-4", 1).unwrap());
         assert!(db.command_on("c-4", 1).unwrap().unwrap().timed_out);
         assert!(db
-            .finish_command("c-2", 9, Some(0), None, false, false, true, false)
+            .finish_command("c-2", 9, &CommandEnd::Exited { code: Some(0), signal: None, capped: false, log_full: false, oom: true })
             .unwrap());
         assert!(!db.mark_timed_out("c-2", 1).unwrap(), "one that ended before its timeout is never marked");
         assert!(!db.command_on("c-2", 1).unwrap().unwrap().timed_out);
         assert!(
-            !db.finish_command("c-2", 10, Some(1), None, false, false, false, false)
+            !db.finish_command("c-2", 10, &CommandEnd::Lost)
                 .unwrap(),
             "once"
         );

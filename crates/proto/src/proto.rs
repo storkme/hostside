@@ -212,7 +212,7 @@ pub struct CmdList {
 // ------------------------------------------------------------------ the host's requests
 
 /// `exec`. With `id` and `detach`, the command is the agent's to keep.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Exec {
     pub argv: Vec<String>,
     #[serde(default)]

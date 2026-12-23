@@ -4139,7 +4139,12 @@ recorded as it is; so is one another hand writes meanwhile. An agent that
 was asked and did not say it, or that took the kill and would not be asked,
 has the command `lost` and its watcher released, so a guest cannot keep a
 killed command's row `running` and its watcher's place taken. Any other
-signal a command may ignore, and nothing follows from it. A kill that could
+signal a command may ignore, and nothing follows from it. **A plain exec** (a
+workspace that is not `rw`, or an attached command started while eight
+detached ones run) has no id at the agent: its kill goes on the connection its
+stream holds, and its end is heard there alone, so a SIGKILL's end not heard
+within 10 s (the guest says nothing, or the client does not read its stream)
+is `lost`. A kill that could
 not be sent (the guest would not open) leaves the row `running`: its true
 end is still to come, by the watcher or the session's end. **A broker that
 starts**
@@ -4251,7 +4256,8 @@ notice is its own business.
 - `commands`: the broker's record of every command (`c-<n>`) of a sandbox,
   which outlives the agent's pruning: its session, `status`, `exit_code`,
   `signal`, `capped`, `log_full`, `oom`, its start and end, `timeout_at`,
-  `kind` (`attached` or `detached`, as `/v1` asked) and `timed_out` (it
+  `kind` (`detached`, `attached`, or `plain`: attached, and run as a plain
+  exec; `hostsided ps` says `attached` for both) and `timed_out` (it
   was still `running` when its `timeout_at` passed). A command from
   before step 3 is `lost`.
 - `events`: time, client, op, sandbox, HTTP status, exit code, bytes in and

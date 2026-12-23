@@ -888,6 +888,8 @@ impl Fake {
                 exit: self.cmd_exit,
             },
             Some("yes") => Program::Never,
+            // More than a client's socket holds, then nothing until it is killed.
+            Some("flood") => Program::Outlived { stdout: vec![b'x'; 8 << 20], exit: 0 },
             _ if self.slow_ms > 0 => Program::Slow { every_ms: self.slow_ms, lines: 2, exit: 0 },
             _ => {
                 let stdout = if self.stdout_bytes > 0 {

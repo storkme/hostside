@@ -4,7 +4,7 @@
 use crate::agent::{Agent, AgentError};
 use crate::audit::kind;
 use crate::config::Profile;
-use crate::db::{CmdRow, Row, LIVE, VISIBLE};
+use crate::db::{CmdRow, CommandEnd, Row, LIVE, VISIBLE};
 use crate::error::{cap, BrokerError};
 use crate::narrow;
 use crate::sandbox_limits;
@@ -858,9 +858,10 @@ async fn exec_plain(
         Ok(Ok(payload)) => {
             if let Some(e) = proto::parse::<proto::Exit>(&payload) {
                 // As every command's end is read: a signal's exit is 128 + n.
-                let (code, signal, ..) = crate::exit_fields(&e);
-                out.code = code;
-                out.signal = signal;
+                if let CommandEnd::Exited { code, signal, .. } = crate::command_end(&e) {
+                    out.code = code;
+                    out.signal = signal;
+                }
                 out.spawn_failed = e.error.as_deref() == Some("spawn");
             }
         }
@@ -2434,6 +2435,11 @@ async fn sandbox_op(
             };
             let name = crate::signal_name(signal).map(str::to_string).unwrap_or_else(|| signal.to_string());
             let cid = cmd.unwrap_or_default();
+            app.start_settled(row.id, &cid).await.map_err(|e| on_guest(app, e, &row, "a kill"))?;
+            if app.db().command_on(&cid, row.id)?.is_some_and(|c| c.kind == "plain") {
+                let r = meta.timings.timed("exec", app.kill_plain(&row, &cid, &name)).await;
+                return r.map(|()| StatusCode::NO_CONTENT.into_response()).map_err(|e| on_guest(app, e, &row, "a kill"));
+            }
             let r = meta.timings.timed("exec", async {
                 let opened = crate::agent::within(crate::agent::ANSWER_TIMEOUT, "a kill", async {
                     let mut ag = open_agent_raw(app, &row).await?;
@@ -2443,7 +2449,7 @@ async fn sandbox_op(
                 }).await;
                 if signal == 9 {
                     // A failed open or send still leaves the command's end due.
-                    app.kill_sent(&row, &cid);
+                    app.kill_sent(&row, &cid, false);
                 }
                 match opened {
                     Ok(mut ag) => ag.expect_json_prompt::<proto::Ok>(ty::OK).await,
@@ -2996,13 +3002,22 @@ async fn command(
     // Detached, nothing is held: the broker's watcher takes no slot.
     let slot = if plan.detach { None } else { Some(app.long_call(&ctx.client)?) };
     let cwd = plan.cwd.clone().unwrap_or_else(|| row.cwd.clone().unwrap_or_else(|| rules::SANDBOX_CWD.into()));
-    let cid = {
+    // How it runs, which is how it is waited on and killed: a plain exec has no id the agent
+    // knows. (A detach at the bound is refused below.)
+    let kind = match (plan.detach, rw && !at_bound) {
+        (true, _) => "detached",
+        (false, true) => "attached",
+        (false, false) => "plain",
+    };
+    let (cid, _starting) = {
         let mut db = app.db();
         let cid = format!("c-{}", db.next_cmd_id()?);
+        // Before anyone can read the row; until this call has its answer.
+        let starting = app.start_begins(row.id, &cid);
         let started_ms = crate::now_ms();
         let timeout_at = plan.timeout_ms.map(|t| started_ms + t as i64);
-        db.insert_command(&cid, row.id, &sid, now(), started_ms, timeout_at, if plan.detach { "detached" } else { "attached" })?;
-        cid
+        db.insert_command(&cid, row.id, &sid, now(), started_ms, timeout_at, kind)?;
+        (cid, starting)
     };
     // Its audit row, written once the guest's agent is open and before the
     // exec is sent: the broker's own checks have passed by then (a
@@ -3065,6 +3080,18 @@ async fn command(
     // A command being started changes something: never raced with a hang-up
     // (the stream is dropped with the client; the watcher keeps the record).
     let sent = std::sync::atomic::AtomicBool::new(false);
+    let attempt = |exec: proto::Exec| {
+        let (write_row, sent) = (&write_row, &sent);
+        async move {
+            let mut ag = open_agent_raw(app, row).await?;
+            // From here the agent may have spawned it, whatever comes back.
+            write_row();
+            sent.store(true, Ordering::SeqCst);
+            ag.send_json(ty::EXEC, &exec).await?;
+            let started = ag.expect_within(crate::agent::ANSWER_TIMEOUT, ty::STARTED, |_, _| Ok(())).await?;
+            Ok::<_, AgentError>((ag, started))
+        }
+    };
     let mut started = if at_bound {
         // A detach is recorded and answered as the agent's own refusal is. An attached
         // command's row waits, as ever, for the agent to be open (its plain exec, below).
@@ -3073,16 +3100,7 @@ async fn command(
         }
         Err(AgentError::Refused { code: proto::code::TOO_MANY.into(), message: String::new() })
     } else {
-        meta.timings.timed("exec", async {
-            let mut ag = open_agent_raw(app, row).await?;
-            // From here the agent may have spawned it, whatever comes back.
-            write_row();
-            sent.store(true, Ordering::SeqCst);
-            ag.send_json(ty::EXEC, &exec).await?;
-            let started = ag.expect_within(crate::agent::ANSWER_TIMEOUT, ty::STARTED, |_, _| Ok(())).await?;
-            Ok::<_, AgentError>((ag, started))
-        })
-        .await
+        meta.timings.timed("exec", attempt(exec.clone())).await
     };
     // Eight detached commands run in the guest already: an attached command
     // still runs, as a plain exec (its connection is its life, so a client
@@ -3095,15 +3113,12 @@ async fn command(
         exec.detach = false;
         watch = None;
         sent.store(false, Ordering::SeqCst);
-        started = meta.timings.timed("exec", async {
-            let mut ag = open_agent_raw(app, row).await?;
-            write_row();
-            sent.store(true, Ordering::SeqCst);
-            ag.send_json(ty::EXEC, &exec).await?;
-            let started = ag.expect_within(crate::agent::ANSWER_TIMEOUT, ty::STARTED, |_, _| Ok(())).await?;
-            Ok::<_, AgentError>((ag, started))
-        })
-        .await;
+        if kind != "plain" {
+            if let Err(e) = app.db().mark_plain(&cid, row.id) {
+                error!(error = %e, cmd = %cid, "a plain command was not recorded as one");
+            }
+        }
+        started = meta.timings.timed("exec", attempt(exec.clone())).await;
     }
     meta.audited = written.load(Ordering::SeqCst);
     let ag = match started {
@@ -3111,7 +3126,7 @@ async fn command(
         // The agent could not spawn the command: the command's exit (a null
         // code, `finished`), not a refusal.
         Err(AgentError::Refused { code, .. }) if code == proto::code::SPAWN => {
-            app.end_command(&cid, None, None, false, false, false, false);
+            app.end_command(&cid, &CommandEnd::NotSpawned);
             let line = exit_line(None, None, Some(0));
             if plan.detach {
                 app.notice(&ctx.client, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null, "timed_out": false}));
@@ -3146,7 +3161,7 @@ async fn command(
             if kept {
                 if let Ok(Some(cmd)) = app.db().command_on(&cid, row.id) {
                     if let Some(at) = cmd.timeout_at {
-                        app.arm_timeout(&cid, row.id, at);
+                        app.arm_timeout(&cid, row.id, at, false);
                     }
                 }
                 if let Some(w) = watch.take() {
@@ -3175,13 +3190,12 @@ async fn command(
             return Err(err);
         }
     };
-    // The agent took the command: it is watched, and its timeout is armed
-    // (a plain exec's is its stream's, below).
+    // The agent took the command: its timeout is armed, and one the agent keeps is watched.
     let cmd = app.db().command_on(&cid, row.id)?.ok_or_else(BrokerError::internal)?;
+    if let Some(at) = cmd.timeout_at {
+        app.arm_timeout(&cid, row.id, at, !exec.detach);
+    }
     if exec.detach {
-        if let Some(at) = cmd.timeout_at {
-            app.arm_timeout(&cid, row.id, at);
-        }
         if let Some(w) = watch.take() {
             app.spawn_watcher(ctx.client.to_string(), row.clone(), cid.clone(), plan.detach, w);
         }
@@ -3193,11 +3207,7 @@ async fn command(
             return Ok(with_command_id(Json(json!({"id": cid, "status": "running"})).into_response(), &cid));
         }
     }
-    let deadline = (!exec.detach)
-        .then_some(cmd.timeout_at)
-        .flatten()
-        .map(|at| Instant::now() + Duration::from_millis((at - crate::now_ms()).max(0) as u64));
-    Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), deadline, Kind::Cmd { plain: !exec.detach }, None), &cid))
+    Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), Kind::Cmd { plain: !exec.detach }, None), &cid))
 }
 
 /// Every successful `POST …/commands` answer names the command it started in
@@ -3270,33 +3280,39 @@ async fn command_get(
     // (it only reads; the command runs on).
     let _slot = app.long_call(&ctx.client)?;
     app.begin_use(row.id);
-    // A guest whose workspace keeps no log ran it as a plain exec, which the
-    // agent cannot be asked about: its stream records the end, and the table
-    // is watched for it.
-    let plain = row.work.as_deref() != Some("rw");
     let (app2, row2, cid2) = (app.clone(), row.clone(), cid.clone());
     let waited = async move {
-        if plain {
-            let until = secs.map(|s| Instant::now() + Duration::from_secs(s));
-            loop {
-                let ended = app2.db().command_on(&cid2, row2.id).ok().flatten().is_none_or(|c| c.status != "running");
-                if ended || until.is_some_and(|u| Instant::now() >= u) {
-                    return Ok(None);
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+        let began = Instant::now();
+        // The table alone, for the rest of the time: the end written there releases this wait
+        // (`while_running`, below).
+        let on_the_table = || async move {
+            match secs {
+                None => std::future::pending::<()>().await,
+                Some(s) => tokio::time::sleep(Duration::from_secs(s).saturating_sub(began.elapsed())).await,
             }
+            Ok(None)
+        };
+        // The agent cannot be asked about a plain exec: its stream records its end.
+        if c.kind == "plain" {
+            return on_the_table().await;
         }
         let mut ag = open_agent_raw(&app2, &row2).await?;
         ag.send_json(ty::WAIT, &proto::Wait { id: cid2.clone() }).await?;
         // Only the command's `exit` ends the wait (SEC-BOUND-01): any other frame is a guest
         // speaking out of turn, and the wait fails rather than reading on past its time.
         let exit = ag.expect(ty::EXIT, |_, _| Err(AgentError::Bad("a frame on a wait that is not its exit")));
-        match secs {
+        let r = match secs {
             None => exit.await.map(Some),
             Some(s) => match tokio::time::timeout(Duration::from_secs(s), exit).await {
                 Ok(r) => r.map(Some),
                 Err(_) => Ok(None),
             },
+        };
+        match r {
+            // Not yet (its start is under way, or goes on as a plain exec), or no more (the
+            // guest ended under it): its watcher or its stream says which, never this wait.
+            Err(AgentError::Refused { code, .. }) if code == proto::code::NO_SUCH_COMMAND => on_the_table().await,
+            r => r,
         }
     };
     // For as long as the command's row says `running` (`while_running`, SEC-BOUND-01): its end
@@ -3316,18 +3332,12 @@ async fn command_get(
     match r {
         Ok(Some(payload)) => {
             if let Some(e) = proto::parse::<proto::Exit>(&payload) {
-                let (code, signal, capped, log_full, oom, lost) = crate::exit_fields(&e);
-                if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+                if app.end_command(&cid, &crate::command_end(&e)) {
                     app.touch(row.id);
                 }
             }
         }
         Ok(None) => {}
-        // The agent has no such command though it runs in the table: the
-        // guest ended under it.
-        Err(AgentError::Refused { code, .. }) if code == proto::code::NO_SUCH_COMMAND => {
-            app.end_command(&cid, None, None, false, false, false, true);
-        }
         // The guest went meanwhile (a stop, a deadline): the table says what
         // is known, and the stop or the sweep says the rest.
         Err(AgentError::Gone) => {}
@@ -4138,7 +4148,7 @@ async fn logs(
     // attach have come (`size` less where they start), with `{"running": true}`; one that has
     // ended is read as always, and ends with its exit line.
     let snapshot = (!follow && attached.running).then(|| attached.size.saturating_sub(attached.offset));
-    Ok(lines(ctx, row, &cid, ag, 0, slot, None, Kind::Logs { follow }, snapshot))
+    Ok(lines(ctx, row, &cid, ag, 0, slot, Kind::Logs { follow }, snapshot))
 }
 
 /// `GET …/console`, `?tail_bytes=N` (SPEC.md, *The console*): the sandbox's serial console
@@ -4367,10 +4377,8 @@ struct Finish {
     bytes_in: u64,
     sent: u64,
     exit: Option<i64>,
-    /// A plain exec's command (a guest whose workspace keeps no log): its
-    /// connection is its life, so a stream that ends before its exit (the
-    /// client hung up) leaves it ended, `lost`.
-    plain_cmd: Option<String>,
+    /// A plain exec's command: its connection, which this stream holds, is its life.
+    plain: Option<crate::PlainExec>,
     /// File transfer audit is finalized on completion or client disconnect.
     file_audit: Option<(String, bool)>,
     _slot: tokio::sync::OwnedSemaphorePermit,
@@ -4395,7 +4403,7 @@ impl Finish {
             bytes_in,
             sent: 0,
             exit: None,
-            plain_cmd: None,
+            plain: None,
             file_audit: None,
             _slot: slot,
         }
@@ -4404,9 +4412,8 @@ impl Finish {
 
 impl Drop for Finish {
     fn drop(&mut self) {
-        if let Some(c) = &self.plain_cmd {
-            self.app.end_command(c, None, None, false, false, false, true);
-        }
+        // A stream that ends before its plain command does (the client hung up) ends it.
+        drop(self.plain.take());
         if let Some((path, complete)) = &self.file_audit {
             let mut details = serde_json::Map::new();
             crate::audit::put(&mut details, "path", path);
@@ -4585,10 +4592,6 @@ struct Lines {
     cap: u64,
     started: Instant,
     fin: Finish,
-    /// When a plain command's `timeout_ms` is up (a detached command is
-    /// killed by the broker's own timer).
-    deadline: Option<Instant>,
-    kill_sent: bool,
     /// Idle deadline for draining output after a command finishes or following the daemon log.
     end_read_deadline: Option<tokio::time::Instant>,
     kind: Kind,
@@ -4687,15 +4690,17 @@ impl Lines {
     /// The agent's next frame. A detached-backed command's is read for as long as its row says
     /// `running` (`App::while_running`): `None` once it does not, its end written by another
     /// hand (the watcher's `lost` after a SIGKILL, a stop), so a stream never hangs on a guest
-    /// that will not speak past its command's end (SEC-BOUND-01). A plain exec has no watcher:
-    /// its connection is its life.
+    /// that will not speak past its command's end (SEC-BOUND-01). A plain exec's row ends by
+    /// another hand only as `lost` (a stop, its owner's SIGKILL or its
+    /// timeout's): what its connection still has is drained, for `KILL_END_WAIT` in all, and
+    /// the stream's end closes it.
     async fn recv(&mut self) -> Option<Result<Option<(u8, Vec<u8>)>, AgentError>> {
         let is_logs = matches!(self.kind, Kind::Logs { .. });
         let follow = matches!(self.kind, Kind::Logs { follow: true });
         // Only a follow of the daemon log is the client's own open-ended call on a service
         // that may stay quiet for hours: no idle deadline, as before (the client ends it).
         // A `follow=false` read of it is a snapshot like any other.
-        if self.plain() || (follow && self.cid == proto::DAEMON_ID) {
+        if follow && self.cid == proto::DAEMON_ID {
             return Some(self.agent.recv().await);
         }
         if self.end_read_deadline.is_none() {
@@ -4716,7 +4721,7 @@ impl Lines {
                 } else {
                     row.is_some_and(|c| c.status == "finished")
                 };
-                if !finished {
+                if !finished && !self.plain() {
                     return None;
                 }
             }
@@ -4730,6 +4735,7 @@ impl Lines {
         match tokio::time::timeout_at(deadline, self.agent.recv()).await {
             Ok(frame) => {
                 if !self.stream_capped
+                    && !self.plain()
                     && !self.pending_cap
                     && matches!(&frame, Ok(Some((ty::STDOUT | ty::STDERR, payload))) if !payload.is_empty())
                 {
@@ -4739,14 +4745,6 @@ impl Lines {
             }
             Err(_) => Some(Err(AgentError::TimedOut(why))),
         }
-    }
-
-    /// A plain exec that did not say its `exit` within `KILL_END_WAIT` of its SIGKILL: the
-    /// command is lost, its row ended here, and the stream ends with that said.
-    async fn abort_lost(&mut self) {
-        warn!(sandbox = %self.sandbox, cmd = %self.cid, "a command did not end within KILL_END_WAIT of its SIGKILL; it is lost");
-        self.app.end_command(&self.cid, None, None, false, false, false, true);
-        self.fail(BrokerError::upstream("the command did not end after its SIGKILL; it is lost"));
     }
 
     /// A detached-backed command whose row ended while this stream read it: the table's exit
@@ -4772,30 +4770,6 @@ impl Lines {
         }
     }
 
-    /// A plain exec is killed on its own connection (`kill`); a detached
-    /// command by `cmd_kill`, the first frame of a connection of its own (the
-    /// one this stream reads looks for nothing).
-    async fn kill_now(&mut self, signal: &str) {
-        if self.plain() {
-            let _ = self.agent.send_json(ty::KILL, &proto::Signal { signal: signal.into() }).await;
-            return;
-        }
-        let k = proto::CmdKill { id: self.cid.clone(), signal: signal.into() };
-        let app = self.app.clone();
-        let r = async {
-            let row = app.row(self.fin.row_id).map_err(|_| AgentError::Gone)?;
-            let mut a = open_agent_raw(&app, &row).await?;
-            a.roundtrip::<_, proto::Ok>(ty::CMD_KILL, &k, ty::OK).await
-        }
-        .await;
-        if let Err(e) = r {
-            // The shape of the failure alone (SEC-LOG-01): never the guest's own words.
-            let (category, code, status) = e.shape();
-            warn!(sandbox = %self.sandbox, cmd = %self.cid, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
-                  "could not kill the command");
-        }
-    }
-
     /// Count an agent log cut once for a command stream, unless its own cap already did.
     fn agent_capped(&self, capped: bool) {
         if capped && !self.stream_capped && matches!(self.kind, Kind::Cmd { .. }) {
@@ -4808,14 +4782,20 @@ impl Lines {
     async fn exited(&mut self, payload: &[u8]) {
         self.flush_carry();
         let e = proto::parse::<proto::Exit>(payload).unwrap_or_default();
-        let (code, signal, capped, log_full, oom, lost) = crate::exit_fields(&e);
+        let end = crate::command_end(&e);
+        let (code, capped) = (end.code(), end.capped());
         // The daemon is no row of the table: its end is the guest's word, said as it is.
         if self.cid == proto::DAEMON_ID {
             self.fin.exit = code;
             return self.last(json!({"exit_code": code, "duration_ms": null, "timed_out": false}));
         }
-        if self.app.end_command(&self.cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+        if self.app.end_command(&self.cid, &end) {
             self.app.touch(self.fin.row_id);
+        } else if matches!(self.kind, Kind::Cmd { .. })
+            && self.app.db().command_on(&self.cid, self.fin.row_id).ok().flatten().is_some_and(|c| c.status == "lost")
+        {
+            // Said too late: the record has it lost, and the stream says what the record does.
+            return self.ended_elsewhere().await;
         }
         if self.pending_cap {
             self.pending_cap = false;
@@ -4848,7 +4828,7 @@ impl Lines {
             if self.done { return; }
         }
         if self.plain() {
-            self.app.end_command(&self.cid, None, None, false, false, false, true);
+            self.app.end_command(&self.cid, &CommandEnd::Lost);
             return self.fail(BrokerError::upstream("the sandbox's guest closed the connection before the command ended"));
         }
         let c = self.app.db().command_on(&self.cid, self.fin.row_id).ok().flatten();
@@ -4876,7 +4856,6 @@ fn lines(
     agent: Agent,
     bytes_in: u64,
     slot: tokio::sync::OwnedSemaphorePermit,
-    deadline: Option<Instant>,
     kind: Kind,
     snapshot: Option<u64>,
 ) -> Response {
@@ -4885,9 +4864,13 @@ fn lines(
         Kind::Logs { .. } => "logs",
     };
     let mut fin = Finish::new(ctx, op, row, bytes_in, slot);
-    if matches!(kind, Kind::Cmd { plain: true }) {
-        fin.plain_cmd = Some(cid.to_string());
-    }
+    let agent = if matches!(kind, Kind::Cmd { plain: true }) {
+        let (agent, kill) = agent.split_kill();
+        fin.plain = Some(crate::PlainExec::new(&ctx.app, row.id, cid, kill));
+        agent
+    } else {
+        agent
+    };
     let st = Lines {
         agent,
         app: ctx.app.clone(),
@@ -4902,8 +4885,6 @@ fn lines(
         cap: ctx.app.cfg.limits.stream_byte_cap,
         started: Instant::now(),
         fin,
-        deadline,
-        kill_sent: false,
         end_read_deadline: None,
         kind,
         snapshot_left: snapshot,
@@ -4923,54 +4904,30 @@ fn lines(
                 st.capped();
                 continue;
             }
-            let deadline = st.deadline;
-            let sleep = async {
-                match deadline {
-                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
-                    None => std::future::pending().await,
+            match st.recv().await {
+                None => st.ended_elsewhere().await,
+                Some(Ok(Some((ty::STDOUT, p)))) => st.output("stdout", &p),
+                Some(Ok(Some((ty::STDERR, p)))) => st.output("stderr", &p),
+                Some(Ok(Some((ty::EXIT, p)))) => st.exited(&p).await,
+                Some(Ok(Some((ty::ERROR, p)))) => {
+                    // An `error` frame whose body does not read is a frame the protocol
+                    // does not have, the guest speaking it: the same answer a bad frame
+                    // the broker reads itself takes (`Agent::expect`'s), not the
+                    // broker's own fault.
+                    let e = agent::error_of(&p)
+                        .map(|e| agent::map_word(&e.code, e.message, "a command's stream"))
+                        .unwrap_or_else(|| {
+                            agent::map_refusal(AgentError::Bad("an error that does not read"), "a command's stream")
+                        });
+                    st.fail(e);
                 }
-            };
-            tokio::select! {
-                _ = sleep, if st.deadline.is_some() => {
-                    if st.kill_sent {
-                        st.abort_lost().await;
-                        continue;
-                    }
-                    st.kill_sent = true;
-                    info!(sandbox = %st.sandbox, cmd = %st.cid, "a command reached its timeout_ms; killing it");
-                    // Marked before the kill goes, as the broker's own timer does
-                    // (`App::arm_timeout`).
-                    st.app.mark_timed_out(&st.cid, st.fin.row_id);
-                    st.kill_now("SIGKILL").await;
-                    // The kill went, so the end is due now: a second deadline of `KILL_END_WAIT`
-                    // (SEC-BOUND-01), past which a guest that has not said `exit` has the command lost.
-                    st.deadline = Some(Instant::now() + crate::agent::waits(crate::KILL_END_WAIT));
-                }
-                frame = st.recv() => match frame {
-                    None => st.ended_elsewhere().await,
-                    Some(Ok(Some((ty::STDOUT, p)))) => st.output("stdout", &p),
-                    Some(Ok(Some((ty::STDERR, p)))) => st.output("stderr", &p),
-                    Some(Ok(Some((ty::EXIT, p)))) => st.exited(&p).await,
-                    Some(Ok(Some((ty::ERROR, p)))) => {
-                        // An `error` frame whose body does not read is a frame the protocol
-                        // does not have, the guest speaking it: the same answer a bad frame
-                        // the broker reads itself takes (`Agent::expect`'s), not the
-                        // broker's own fault.
-                        let e = agent::error_of(&p)
-                            .map(|e| agent::map_word(&e.code, e.message, "a command's stream"))
-                            .unwrap_or_else(|| {
-                                agent::map_refusal(AgentError::Bad("an error that does not read"), "a command's stream")
-                            });
-                        st.fail(e);
-                    }
-                    Some(Ok(Some(_))) => {}
-                    // A frame cut in two is the guest going mid-write: the same end a clean
-                    // close takes (the carry flushed, a plain command lost, a detached one's
-                    // table the last word). A whole-but-wrong frame is the guest speaking:
-                    // the arm below.
-                    Some(Ok(None)) | Some(Err(AgentError::Gone)) => st.gone().await,
-                    Some(Err(e)) => st.fail(agent::map_refusal(e, "a command's stream")),
-                },
+                Some(Ok(Some(_))) => {}
+                // A frame cut in two is the guest going mid-write: the same end a clean
+                // close takes (the carry flushed, a plain command lost, a detached one's
+                // table the last word). A whole-but-wrong frame is the guest speaking:
+                // the arm below.
+                Some(Ok(None)) | Some(Err(AgentError::Gone)) => st.gone().await,
+                Some(Err(e)) => st.fail(agent::map_refusal(e, "a command's stream")),
             }
         }
     });

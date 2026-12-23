@@ -28,7 +28,7 @@ mod tar_entries;
 mod waiting;
 
 use crate::config::{ClientCfg, Config};
-use crate::db::{CmdRow, Db, Row, VISIBLE};
+use crate::db::{CmdRow, CommandEnd, Db, Row, VISIBLE};
 use crate::audit::outcome;
 use crate::error::BrokerError;
 use axum::routing::get;
@@ -112,13 +112,18 @@ pub struct App {
     long: HashMap<String, Arc<tokio::sync::Semaphore>>,
     /// The watchers alive, per sandbox (`watch_slot`).
     watchers: Mutex<HashMap<i64, usize>>,
-    /// Woken when a command's row leaves `running` (`end_command`, a stop): its watcher looks
+    /// Woken when a command's start is settled, and when its row leaves `running` (`end_command`, a stop): its watcher looks
     /// again and goes.
     cmd_ended: Notify,
     grant_due: Notify,
     /// The commands whose end is being asked for after a SIGKILL (`kill_sent`), by sandbox
     /// and id: one asking each.
     ends_due: Mutex<HashSet<(i64, String)>>,
+    /// Where a running plain exec takes a signal: its own connection, held by its stream
+    /// ([`PlainExec`]), by sandbox and command id.
+    plain_kills: Mutex<HashMap<(i64, String), agent::WeakPlainKill>>,
+    /// The commands whose start is under way, by sandbox and id ([`StartUnderWay`]).
+    starting: Mutex<HashSet<(i64, String)>>,
     /// Rows whose revoke the start owes its runner again (HS-208), each until it is applied: the
     /// sweep retries what is left.
     revoke_owed: Mutex<HashSet<i64>>,
@@ -196,6 +201,45 @@ pub fn random_hex(n: usize) -> String {
             .unwrap_or([0u8; 16]);
     }
     hex(&sha256(&raw))[..n].to_string()
+}
+
+/// A command's start, from its row until how it runs is settled (`App::start_settled`).
+pub(crate) struct StartUnderWay {
+    app: Arc<App>,
+    key: (i64, String),
+}
+
+impl Drop for StartUnderWay {
+    fn drop(&mut self) {
+        self.app.starting.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.app.cmd_ended.notify_waiters();
+    }
+}
+
+/// A plain exec while its stream lives: its place in `App::plain_kills`, and its end if the
+/// stream goes first (the connection was its life, so it is `lost`). It holds the writing
+/// half open for the kills.
+pub(crate) struct PlainExec {
+    app: Arc<App>,
+    sandbox: i64,
+    cid: String,
+    _kill: agent::PlainKill,
+}
+
+impl PlainExec {
+    pub(crate) fn new(app: &Arc<App>, sandbox: i64, cid: &str, kill: agent::PlainKill) -> PlainExec {
+        let weak = kill.downgrade();
+        app.plain_kills.lock().unwrap_or_else(|e| e.into_inner()).insert((sandbox, cid.to_string()), weak);
+        PlainExec { app: Arc::clone(app), sandbox, cid: cid.to_string(), _kill: kill }
+    }
+}
+
+impl Drop for PlainExec {
+    fn drop(&mut self) {
+        let key = (self.sandbox, self.cid.clone());
+        self.app.plain_kills.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        self.app.end_command(&self.cid, &CommandEnd::Lost);
+    }
 }
 
 /// What a session's end counts once its rows are committed: the metrics are not rolled
@@ -1656,7 +1700,7 @@ impl App {
                 if at <= now_ms() {
                     self.mark_timed_out(&cmd.id, row.id);
                 }
-                self.arm_timeout(&cmd.id, row.id, at);
+                self.arm_timeout(&cmd.id, row.id, at, false);
             }
             // What the last broker watched is watched again, whatever their number.
             let slot = self.watch_slot(row.id, true).expect("a forced slot");
@@ -1667,19 +1711,9 @@ impl App {
     /// Record a running command's end (a watcher, a stream or a stop): once.
     /// `code` is the exit code (128 + n for a signal), `lost` the end of a
     /// command the guest died under.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn end_command(
-        &self,
-        id: &str,
-        code: Option<i64>,
-        signal: Option<&str>,
-        capped: bool,
-        log_full: bool,
-        oom: bool,
-        lost: bool,
-    ) -> bool {
+    pub(crate) fn end_command(&self, id: &str, end: &CommandEnd) -> bool {
         let db = self.db();
-        match db.finish_command(id, now_ms(), code, signal, capped, log_full, oom, lost) {
+        match db.finish_command(id, now_ms(), end) {
             Ok(done) => {
                 if done {
                     self.command_ended(&db, id);
@@ -1707,9 +1741,9 @@ impl App {
         }
     }
 
-    /// Kill a command at its `timeout_at` (a detached agent command, so
-    /// `cmd_kill`), if it still runs then. The row is marked `timed_out` before the kill goes.
-    pub(crate) fn arm_timeout(self: &Arc<Self>, id: &str, sandbox: i64, at: i64) {
+    /// Kill a command at its `timeout_at` (by `cmd_kill`, or a plain exec on its own
+    /// connection), if it still runs then. The row is marked `timed_out` before the kill goes.
+    pub(crate) fn arm_timeout(self: &Arc<Self>, id: &str, sandbox: i64, at: i64, plain: bool) {
         let id = id.to_string();
         let app = Arc::clone(self);
         tokio::spawn(async move {
@@ -1734,18 +1768,22 @@ impl App {
             // before the guest is opened for the kill, whatever becomes of the kill.
             app.mark_timed_out(&id, sandbox);
             info!(sandbox = %row.name, cmd = %id, "a command reached its timeout_ms; killing it");
-            let opened = agent::within(agent::ANSWER_TIMEOUT, "a timeout's kill", async {
-                let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
-                let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
-                let k = hostside_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
-                a.send_json(hostside_proto::proto::ty::CMD_KILL, &k).await?;
-                Ok(a)
-            }).await;
-            // The command's end is due even if opening or sending the kill failed.
-            app.kill_sent(&row, &id);
-            let r = match opened {
-                Ok(mut a) => a.expect_json_prompt::<hostside_proto::proto::Ok>(hostside_proto::proto::ty::OK).await,
-                Err(e) => Err(e),
+            let r = if plain {
+                app.kill_plain(&row, &id, "SIGKILL").await
+            } else {
+                let opened = agent::within(agent::ANSWER_TIMEOUT, "a timeout's kill", async {
+                    let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
+                    let mut a = agent::Agent::open(runner, row.vm_id.as_deref().ok_or(agent::AgentError::Gone)?).await?;
+                    let k = hostside_proto::proto::CmdKill { id: id.clone(), signal: "SIGKILL".into() };
+                    a.send_json(hostside_proto::proto::ty::CMD_KILL, &k).await?;
+                    Ok(a)
+                }).await;
+                // The command's end is due even if opening or sending the kill failed.
+                app.kill_sent(&row, &id, false);
+                match opened {
+                    Ok(mut a) => a.expect_json_prompt::<hostside_proto::proto::Ok>(hostside_proto::proto::ty::OK).await.map(|_| ()),
+                    Err(e) => Err(e),
+                }
             };
             if let Err(e) = &r {
                 let (category, code, status) = e.shape();
@@ -1764,7 +1802,7 @@ impl App {
     /// another hand writes in that time. An agent that was asked and did not say the end in
     /// that time, or that took the kill and would not be asked, has the row say `lost`; the
     /// watcher goes with it (`while_running`). One asking a command at a time.
-    pub(crate) fn kill_sent(self: &Arc<Self>, row: &Row, cid: &str) {
+    pub(crate) fn kill_sent(self: &Arc<Self>, row: &Row, cid: &str, plain: bool) {
         let key = (row.id, cid.to_string());
         if !self.ends_due.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             return;
@@ -1783,6 +1821,10 @@ impl App {
                         a.send_json(ty::WAIT, &proto::Wait { id: cid.clone() }).await?;
                         a.expect(ty::EXIT, |_, _| Err(agent::AgentError::Bad("a frame on a wait that is not its exit"))).await
                     };
+                    // A plain exec's end is said on its own stream alone: nobody to ask.
+                    if plain {
+                        return std::future::pending().await;
+                    }
                     match asked.await {
                         Ok(payload) => payload,
                         // Another watcher may still hear the exit before the deadline.
@@ -1794,20 +1836,64 @@ impl App {
             let end = match app.while_running(&cid, row.id, said).await {
                 // Written by another hand meanwhile.
                 None => None,
-                Some(Some(payload)) => Some(proto::parse::<proto::Exit>(&payload).map_or((None, None, false, false, false, true), |e| exit_fields(&e))),
+                Some(Some(payload)) => Some(proto::parse::<proto::Exit>(&payload).map_or(CommandEnd::Lost, |e| command_end(&e))),
                 Some(None) => {
                     warn!(sandbox = %row.name, cmd = %cid, "a command's end was not said after a SIGKILL sent to its agent: it is lost");
-                    Some((None, None, false, false, false, true))
+                    Some(CommandEnd::Lost)
                 }
             };
-            if let Some((code, signal, capped, log_full, oom, lost)) = end {
-                if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+            if let Some(end) = end {
+                if app.end_command(&cid, &end) {
                     app.touch(row.id);
-                    info!(sandbox = %row.name, cmd = %cid, exit_code = ?code, signal = ?signal, lost, oom, "a command ended");
+                    info!(sandbox = %row.name, cmd = %cid, ?end, "a command ended");
                 }
             }
             app.ends_due.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         });
+    }
+
+    /// The command's start is under way until what is returned is dropped.
+    pub(crate) fn start_begins(self: &Arc<Self>, sandbox: i64, cid: &str) -> StartUnderWay {
+        let key = (sandbox, cid.to_string());
+        self.starting.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        StartUnderWay { app: Arc::clone(self), key }
+    }
+
+    /// Waits until the command's start is not under way: from then on the row says how it runs,
+    /// and what takes its signals (the agent, or its own connection) is there, so a kill is
+    /// neither sent to one that does not have it yet nor to the wrong one.
+    pub(crate) async fn start_settled(&self, sandbox: i64, cid: &str) -> Result<(), agent::AgentError> {
+        let key = (sandbox, cid.to_string());
+        agent::within(agent::ANSWER_TIMEOUT, "a command's start", async {
+            loop {
+                let settled = self.cmd_ended.notified();
+                tokio::pin!(settled);
+                settled.as_mut().enable();
+                if !self.starting.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                    return Ok(());
+                }
+                settled.await;
+            }
+        })
+        .await
+    }
+
+    /// Signals a plain exec on its own connection; one whose connection has gone leaves
+    /// nothing to kill.
+    pub(crate) async fn kill_plain(self: &Arc<Self>, row: &Row, cid: &str, signal: &str) -> Result<(), agent::AgentError> {
+        self.start_settled(row.id, cid).await?;
+        let key = (row.id, cid.to_string());
+        let kill = self.plain_kills.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|k| k.upgrade());
+        let Some(kill) = kill else { return Ok(()) };
+        if signal == "SIGKILL" {
+            self.kill_sent(row, cid, true);
+        }
+        // Given up with the row: a guest that does not take the frame must not have its
+        // connection held open here after the command's stream has gone.
+        match self.while_running(cid, row.id, async move { kill.send(signal).await }).await {
+            None | Some(Err(agent::AgentError::Gone)) => Ok(()),
+            Some(r) => r,
+        }
     }
 
     /// `fut`, for as long as the command's row says `running`: `None` once it does not (its
@@ -1879,12 +1965,11 @@ impl App {
         let app = Arc::clone(self);
         tokio::spawn(async move {
             use hostside_proto::proto::{self, code, ty};
-            let lost = (None, None, false, false, false, true);
             let mut retry = WATCH_RETRY;
             // `None`: the row left `running` by another hand, and says how.
             let end = loop {
                 if row.status != "running" || row.vm_id.is_none() {
-                    break Some(lost);
+                    break Some(CommandEnd::Lost);
                 }
                 let wait = async {
                     let runner = app.runner_of(&row).map_err(|_| agent::AgentError::Gone)?;
@@ -1896,24 +1981,24 @@ impl App {
                 let Some(r) = app.while_running(&cid, row.id, wait).await else { break None };
                 match r {
                     Ok(payload) => match proto::parse::<proto::Exit>(&payload) {
-                        Some(e) => break Some(exit_fields(&e)),
-                        None => break Some(lost),
+                        Some(e) => break Some(command_end(&e)),
+                        None => break Some(CommandEnd::Lost),
                     },
                     // The agent does not have it: the guest ended under it.
-                    Err(agent::AgentError::Refused { code: c, .. }) if c == code::NO_SUCH_COMMAND => break Some(lost),
+                    Err(agent::AgentError::Refused { code: c, .. }) if c == code::NO_SUCH_COMMAND => break Some(CommandEnd::Lost),
                     // No wait will ever be answered by this guest: asked again, the answer
                     // would be the same every time. The command's end is not to be heard.
                     Err(agent::AgentError::Protocol { .. }) => {
                         warn!(sandbox = %row.name, cmd = %cid, "the agent is of another protocol version: the command is lost");
-                        break Some(lost);
+                        break Some(CommandEnd::Lost);
                     }
                     Err(agent::AgentError::Refused { code: c, .. }) if c == code::UNKNOWN_FRAME => {
                         warn!(sandbox = %row.name, cmd = %cid, "the agent does not know the wait frame: the command is lost");
-                        break Some(lost);
+                        break Some(CommandEnd::Lost);
                     }
                     Err(e) => {
                         if !app.still_runs(&row).await {
-                            break Some(lost);
+                            break Some(CommandEnd::Lost);
                         }
                         let (category, code, status) = e.shape();
                         warn!(sandbox = %row.name, cmd = %cid, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
@@ -1926,10 +2011,10 @@ impl App {
                     }
                 }
             };
-            if let Some((code, signal, capped, log_full, oom, lost)) = end {
-                if app.end_command(&cid, code, signal.as_deref(), capped, log_full, oom, lost) {
+            if let Some(end) = end {
+                if app.end_command(&cid, &end) {
                     app.touch(row.id);
-                    info!(sandbox = %row.name, cmd = %cid, exit_code = ?code, signal = ?signal, lost, oom, "a command ended");
+                    info!(sandbox = %row.name, cmd = %cid, ?end, "a command ended");
                 }
             }
             // The end is in the table: the place is free before anyone is told of it.
@@ -2049,24 +2134,20 @@ impl App {
     }
 }
 
-/// What an `exit` frame says, as the table keeps it: the code (128 + n for a
-/// signal), the signal's name, and the flags.
-pub(crate) fn exit_fields(e: &hostside_proto::proto::Exit) -> (Option<i64>, Option<String>, bool, bool, bool, bool) {
-    let lost = e.lost == Some(true);
+/// What an `exit` frame says, as the table keeps it.
+pub(crate) fn command_end(e: &hostside_proto::proto::Exit) -> CommandEnd {
+    if e.lost == Some(true) {
+        return CommandEnd::Lost;
+    }
     let signal = e.signal.clone().filter(|s| agent_signal(s));
-    let code = match (e.code(), signal.as_deref()) {
-        (Some(c), _) => Some(c),
-        (None, Some(s)) => signal_num(s).map(|n| 128 + n),
-        (None, None) => None,
-    };
-    (
+    let code = e.code().or_else(|| signal.as_deref().and_then(signal_num).map(|n| 128 + n));
+    CommandEnd::Exited {
         code,
         signal,
-        e.capped == Some(true),
-        e.log_full == Some(true),
-        e.oom == Some(true),
-        lost,
-    )
+        capped: e.capped == Some(true),
+        log_full: e.log_full == Some(true),
+        oom: e.oom == Some(true),
+    }
 }
 
 /// Whether a signal an `exit` names is one the broker keeps: a name it has a number for, or the
@@ -2374,6 +2455,8 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         cmd_ended: Notify::new(),
         grant_due: Notify::new(),
         ends_due: Mutex::new(HashSet::new()),
+        plain_kills: Default::default(),
+        starting: Default::default(),
         revoke_owed: Mutex::new(HashSet::new()),
         creating: Mutex::new(HashSet::new()),
         uploads_active: Mutex::new(HashMap::new()),
@@ -2545,19 +2628,25 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::App;
+    use crate::db::CommandEnd;
 
     #[test]
     fn a_signal_the_table_has_no_name_for_is_not_kept() {
         use hostside_proto::proto::Exit;
         let e = Exit { signal: Some("SIGKILL".into()), ..Default::default() };
-        assert_eq!(super::exit_fields(&e).0, Some(137));
-        assert_eq!(super::exit_fields(&e).1.as_deref(), Some("SIGKILL"));
+        let end = |e: &Exit| match super::command_end(e) {
+            CommandEnd::Exited { code, signal, .. } => (code, signal),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(end(&e), (Some(137), Some("SIGKILL".to_string())));
         // What a well-behaved agent says of a signal it has no name for is kept.
         let e = Exit { signal: Some("SIGUNKNOWN".into()), ..Default::default() };
-        assert_eq!(super::exit_fields(&e).1.as_deref(), Some("SIGUNKNOWN"));
+        assert_eq!(end(&e).1.as_deref(), Some("SIGUNKNOWN"));
         let e = Exit { signal: Some(format!("SIG\u{1b}[2J{}", "X".repeat(100_000))), ..Default::default() };
-        let (code, signal, ..) = super::exit_fields(&e);
-        assert_eq!((code, signal), (None, None));
+        assert_eq!(end(&e), (None, None));
+        // A lost command's end is that alone, whatever else its exit says.
+        let e = Exit { lost: Some(true), exit_code: Some(0), ..Default::default() };
+        assert_eq!(super::command_end(&e), CommandEnd::Lost);
     }
 
     #[test]
@@ -2683,6 +2772,8 @@ mod tests {
             cmd_ended: Notify::new(),
             grant_due: Notify::new(),
             ends_due: Mutex::new(HashSet::new()),
+            plain_kills: Default::default(),
+            starting: Default::default(),
             revoke_owed: Mutex::new(HashSet::new()),
             creating: Mutex::new(HashSet::new()),
             uploads_active: Mutex::new(HashMap::new()),

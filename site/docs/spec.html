@@ -3757,7 +3757,12 @@ recorded as it is; so is one another hand writes meanwhile. An agent that
 was asked and did not say it, or that took the kill and would not be asked,
 has the command <code>lost</code> and its watcher released, so a guest cannot keep a
 killed command's row <code>running</code> and its watcher's place taken. Any other
-signal a command may ignore, and nothing follows from it. A kill that could
+signal a command may ignore, and nothing follows from it. <strong>A plain exec</strong> (a
+workspace that is not <code>rw</code>, or an attached command started while eight
+detached ones run) has no id at the agent: its kill goes on the connection its
+stream holds, and its end is heard there alone, so a SIGKILL's end not heard
+within 10 s (the guest says nothing, or the client does not read its stream)
+is <code>lost</code>. A kill that could
 not be sent (the guest would not open) leaves the row <code>running</code>: its true
 end is still to come, by the watcher or the session's end. <strong>A broker that
 starts</strong>
@@ -3864,7 +3869,8 @@ database when the broker opens it.</li>
 <li><code>commands</code>: the broker's record of every command (<code>c-&lt;n&gt;</code>) of a sandbox,
 which outlives the agent's pruning: its session, <code>status</code>, <code>exit_code</code>,
 <code>signal</code>, <code>capped</code>, <code>log_full</code>, <code>oom</code>, its start and end, <code>timeout_at</code>,
-<code>kind</code> (<code>attached</code> or <code>detached</code>, as <code>/v1</code> asked) and <code>timed_out</code> (it
+<code>kind</code> (<code>detached</code>, <code>attached</code>, or <code>plain</code>: attached, and run as a plain
+exec; <code>hostsided ps</code> says <code>attached</code> for both) and <code>timed_out</code> (it
 was still <code>running</code> when its <code>timeout_at</code> passed). A command from
 before step 3 is <code>lost</code>.</li>
 <li><code>events</code>: time, client, op, sandbox, HTTP status, exit code, bytes in and

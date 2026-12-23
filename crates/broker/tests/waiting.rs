@@ -282,7 +282,7 @@ async fn an_expired_capacity_attempt_refused_by_the_runner_wakes_the_budget_wait
     h.fake.lock().unwrap().limits.slots = 1;
     let occupant = h.create("chatbot-b", json!({})).await;
     h.fake.lock().unwrap().limits.slots = 0;
-    let first = spawn_create(&h, "assistant", json!({"wait_ms": 500}));
+    let first = spawn_create(&h, "assistant", json!({"wait_ms": 4000})); // a stalled machine must still see it queued
     wait_queued(&h, 1).await;
 
     let hold = Hold::new("POST /v1/vms {");
@@ -296,8 +296,7 @@ async fn an_expired_capacity_attempt_refused_by_the_runner_wakes_the_budget_wait
     hold.reached.notified().await;
     let second = spawn_create(&h, "chatbot-a", json!({"wait_ms": 10000}));
     wait_queued(&h, 2).await;
-    // The first deadline has passed while its runner call remains under way,
-    // with more than a tenfold scheduler margin.
+    // The first deadline (4 s) passes while its runner call remains under way.
     tokio::time::sleep(Duration::from_secs(6)).await;
     hold.open.notify_one();
     assert_eq!(first.await.unwrap().code(), "broker_quota");
@@ -849,7 +848,7 @@ async fn an_attempt_started_before_deadline_finishes_after_it() {
     h.fake.lock().unwrap().limits.slots = 1;
     let occupant = h.create("chatbot-b", json!({})).await;
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-    let pending = spawn_create(&h, "assistant", json!({"wait_ms": 500}));
+    let pending = spawn_create(&h, "assistant", json!({"wait_ms": 4000})); // a stalled machine must still see it queued
     wait_queued(&h, 1).await;
     h.fake.lock().unwrap().hold_create = Some(gate.clone());
     // Free runner room: the notified head enters an attempt which the fake holds.
@@ -859,8 +858,8 @@ async fn an_attempt_started_before_deadline_finishes_after_it() {
             tokio::task::yield_now().await;
         }
     }).await.unwrap();
-    // The attempt was admitted before its deadline; keep it held for more
-    // than ten deadline intervals before answering it.
+    // The attempt was admitted before its deadline; keep it held until
+    // well past that deadline (4 s) before answering it.
     tokio::time::sleep(Duration::from_secs(6)).await;
     gate.notify_one();
     assert_eq!(pending.await.unwrap().status, 201);

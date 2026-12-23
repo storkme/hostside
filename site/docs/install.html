@@ -300,6 +300,28 @@ the summary. Everything else goes to a log, <code>/var/log/hostside-install.</co
 characters, which only root reads; the run prints its name, and shows its last lines if it
 stops early. <code>--verbose</code> shows everything on the terminal and writes no log. The logs stay on
 the host, <code>--uninstall --purge</code> included; delete them when you like.</p>
+<h3 id="from-a-release-download">From a release download</h3>
+<p>A release download is a tarball per architecture that holds hostside's own
+programs, scripts and deploy files, and none of the kernel, Firecracker or the
+guest image. No release carries one yet; 0.4.0 is meant to be the first. It
+needs no Rust and no git. It does need KVM and systemd as above, Docker with
+buildx (running; Ubuntu: <code>sudo apt-get install docker.io docker-buildx</code>), <code>curl</code>, and network to fetch from GitHub, Amazon S3 and the
+places <code>image/Dockerfile</code> downloads from. After unpacking it:</p>
+<pre tabindex="0"><code class="language-sh">sudo ./scripts/install.sh --starter      <span class="hl-comment"># or without --starter</span>
+</code></pre>
+<p>The script sees the <code>VERSION</code> file at the top. After every check, and before it
+changes anything of the host's install, it fetches the pinned kernel and
+Firecracker into your cache (<code>~/.cache/hostside</code>, or <code>--cache</code>), checked
+against SHA-256s pinned in <code>image/fetch-kernel.sh</code>, and builds the guest image
+with <code>image/build.sh</code>, which takes several minutes. A failure there installs
+nothing; run it again. What the cache already holds is checked and not fetched
+again, a built image is not built again, and <code>--dry-run</code> does neither. With <code>--starter</code> the free disk is
+measured again after the build. Docker keeps the image <code>sandbox-base:local</code>
+and its layers: <code>docker image rm sandbox-base:local</code> removes the image, and
+the cache is yours to delete. The unpacked directory is what uninstalls:
+<code>sudo ./scripts/install.sh --uninstall</code>.</p>
+<p>The fetch and the build print one line each, with dots while they run; their output goes to
+a log under <code>/var/log</code>, as with <code>--starter</code> above, and <code>--verbose</code> shows it instead.</p>
 <h2 id="2-what-the-script-does">2. What the script does</h2>
 <p>As root, from the checkout. Every file is root's. The project's own files
 (the binaries, the kernel, the image, the units, the sysusers snippet, the
@@ -514,6 +536,7 @@ touched.</p>
 <ul>
 <li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
 <li class="toc-3"><a href="#starter">--starter</a></li>
+<li class="toc-3"><a href="#from-a-release-download">From a release download</a></li>
 <li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
 <li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>
 <li class="toc-3"><a href="#upgrading-from-sandbox-broker">Upgrading from sandbox-broker</a></li>

@@ -262,6 +262,34 @@ characters, which only root reads; the run prints its name, and shows its last l
 stops early. `--verbose` shows everything on the terminal and writes no log. The logs stay on
 the host, `--uninstall --purge` included; delete them when you like.
 
+### From a release download
+
+A release download is a tarball per architecture that holds hostside's own
+programs, scripts and deploy files, and none of the kernel, Firecracker or the
+guest image. No release carries one yet; 0.4.0 is meant to be the first. It
+needs no Rust and no git. It does need KVM and systemd as above, Docker with
+buildx (running; Ubuntu: `sudo apt-get install docker.io docker-buildx`), `curl`, and network to fetch from GitHub, Amazon S3 and the
+places `image/Dockerfile` downloads from. After unpacking it:
+
+```sh
+sudo ./scripts/install.sh --starter      # or without --starter
+```
+
+The script sees the `VERSION` file at the top. After every check, and before it
+changes anything of the host's install, it fetches the pinned kernel and
+Firecracker into your cache (`~/.cache/hostside`, or `--cache`), checked
+against SHA-256s pinned in `image/fetch-kernel.sh`, and builds the guest image
+with `image/build.sh`, which takes several minutes. A failure there installs
+nothing; run it again. What the cache already holds is checked and not fetched
+again, a built image is not built again, and `--dry-run` does neither. With `--starter` the free disk is
+measured again after the build. Docker keeps the image `sandbox-base:local`
+and its layers: `docker image rm sandbox-base:local` removes the image, and
+the cache is yours to delete. The unpacked directory is what uninstalls:
+`sudo ./scripts/install.sh --uninstall`.
+
+The fetch and the build print one line each, with dots while they run; their output goes to
+a log under `/var/log`, as with `--starter` above, and `--verbose` shows it instead.
+
 ## 2. What the script does
 
 As root, from the checkout. Every file is root's. The project's own files

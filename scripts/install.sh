@@ -45,6 +45,15 @@ IMAGE_NAME="sandbox-base.ext4"
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+# A release download has a VERSION file at its top, "<version> <commit>". It holds the project's
+# programs and none of the kernel, Firecracker or the guest image: an install from it fetches and
+# builds those, after every check and before the first change to the host (run_install).
+RELEASE_VERSION=""
+RELEASE_COMMIT=""
+if [ -f "${REPO_ROOT}/VERSION" ]; then
+    read -r RELEASE_VERSION RELEASE_COMMIT < "${REPO_ROOT}/VERSION" || true
+fi
+
 MODE="install"
 MODE_SET=0
 ROOT=""
@@ -93,7 +102,7 @@ trap cleanup EXIT
 # --starter says one line a step, with dots as a sign of life, and sends everything else to
 # a log: quiet_start ... step ... quiet_end. Not under --verbose or --dry-run.
 quiet_start() {
-    if [ "$VERBOSE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$QUIET" -eq 1 ] || [ "$VERBOSE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
         return 0
     fi
     if [ -z "$LOG" ]; then
@@ -128,6 +137,11 @@ step() {
         done
     ) &
     TICK=$!
+}
+
+# announce TEXT: a line that is said either way; in a quiet run it is a step.
+announce() {
+    if [ "$QUIET" -eq 1 ]; then step "$1"; else printf '%s\n' "$1"; fi
 }
 
 # Back to the terminal, with the warnings and errors of the quiet part.
@@ -191,6 +205,8 @@ Options:
                rest in a log under /var/log (whose name the run prints).
                With --uninstall: list every file, directory, unit, user and group
                that was already absent, instead of one line with their count.
+               With an install from a release download: show the fetch and the
+               image build, as with --starter.
                Exit 2 with the other modes.
   --root DIR   Operate on DIR as if it were / (prefixes paths, passes --root
                to systemd-sysusers/systemd-tmpfiles and --prefix to
@@ -354,8 +370,9 @@ if [ "$STARTER" -eq 1 ]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
 fi
-if [ "$VERBOSE" -eq 1 ] && [ "$MODE" != "uninstall" ] && [ "$STARTER" -ne 1 ]; then
-    printf 'error: --verbose requires --uninstall or --starter\n' >&2
+if [ "$VERBOSE" -eq 1 ] && [ "$MODE" != "uninstall" ] && [ "$STARTER" -ne 1 ] \
+    && { [ "$MODE" != "install" ] || [ -z "$RELEASE_VERSION" ]; }; then
+    printf 'error: --verbose requires --uninstall or --starter (or an install from a release download)\n' >&2
     usage >&2
     exit 2
 fi
@@ -1762,6 +1779,12 @@ starter_preflight() {
 
     STARTER_MEM_MIB=$(($(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\) kB$/\1/p' /proc/meminfo) / 1024))
     STARTER_CPUS=$(nproc)
+    starter_size_problems
+}
+
+# The sizing's refusals, from the free disk as it is now. Asked by the preflight, and again after
+# a release download's image is built, which takes several GiB.
+starter_size_problems() {
     # The filesystem the runner's state will be on: of the nearest directory that exists.
     local at=/var/lib/hostside-runner
     while [ ! -d "$at" ]; do
@@ -1990,7 +2013,7 @@ run_starter() {
 starter_wait_ready() {
     command -v curl >/dev/null 2>&1 || return 0
     local waiting='Waiting for hostside-runner to answer: it first reads the whole guest image, as at every start.'
-    if [ "$QUIET" -eq 1 ]; then step "$waiting"; else printf '%s\n' "$waiting"; fi
+    announce "$waiting"
     local until_secs=$((SECONDS + STARTER_READY_SECS)) left
     # Neither a question nor a pause runs past the bound.
     while left=$((until_secs - SECONDS)) && [ "$left" -gt 0 ]; do
@@ -2008,7 +2031,9 @@ STARTER_LEFT="The configs are written and stay: fix the cause, then 'sudo ./scri
 
 starter_summary() {
     local version="" sized
-    if [ -f "${REPO_ROOT}/Cargo.toml" ]; then
+    if [ -n "$RELEASE_VERSION" ]; then
+        version=" ${RELEASE_VERSION}"
+    elif [ -f "${REPO_ROOT}/Cargo.toml" ]; then
         version=$(sed -n 's/^version = "\(.*\)"$/ \1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)
     fi
     sized=$(starter_sizing "$STARTER_MEM_MIB" "$STARTER_CPUS" "$STARTER_FREE_BYTES")
@@ -2024,6 +2049,94 @@ Written (yours; never replaced):
 Try:    box=\$(hostside new) && hostside run "\$box" -- uname -a
 Remove: sudo ./scripts/install.sh --uninstall --purge   (deletes these files and every workspace)
 EOF
+}
+
+# What a release download still lacks of the three things an install copies.
+release_needs_fetch() {
+    local d="${CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}"
+    [ ! -f "${CACHE}/kernel/${KERNEL_NAME}" ] || [ ! -x "${d}/jailer-${FC_VERSION}-${FC_ARCH}" ] \
+        || [ ! -x "${d}/firecracker-${FC_VERSION}-${FC_ARCH}" ]
+}
+
+# One line for each reason the fetch or the build could not be done. Changes nothing.
+release_problems() {
+    local f need
+    for f in build.sh fetch-kernel.sh Dockerfile .dockerignore hostside-agent git-remote-cap \
+        hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
+        if [ ! -f "${REPO_ROOT}/image/${f}" ]; then
+            printf 'the download is incomplete: %s is not there; unpack it again\n' "${REPO_ROOT}/image/${f}"
+        fi
+    done
+    if release_needs_fetch; then
+        for need in curl tar; do
+            command -v "$need" >/dev/null 2>&1 || printf 'missing required command: %s (to fetch the kernel and Firecracker)\n' "$need"
+        done
+    fi
+    if [ ! -f "${REPO_ROOT}/image/out/${IMAGE_NAME}" ]; then
+        if ! command -v docker >/dev/null 2>&1; then
+            printf "docker with buildx is needed to build the guest image (Ubuntu: sudo apt-get install docker.io docker-buildx)\n"
+        elif ! docker buildx version >/dev/null 2>&1; then
+            printf "docker's buildx is needed to build the guest image (Ubuntu: sudo apt-get install docker-buildx)\n"
+        elif ! docker info >/dev/null 2>&1; then
+            printf 'docker is not running, or this user may not ask it: the guest image cannot be built (try: sudo systemctl start docker)\n'
+        fi
+    fi
+}
+
+# The kernel and Firecracker, from their publishers, as the user who ran sudo (into that user's
+# cache), then the guest image, with docker. Nothing of the host's install is touched here.
+release_prepare() {
+    local image="${REPO_ROOT}/image/out/${IMAGE_NAME}" home="${HOME:-/root}" uid="" gid=""
+    local -a as=()
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ "$(id -u)" -eq 0 ]; then
+        uid=$(id -u "$SUDO_USER")
+        gid=$(id -g "$SUDO_USER")
+        home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+        as=(setpriv --reuid "$uid" --regid "$gid" --init-groups)
+    fi
+    # Run every time: it checks what the cache holds against the pinned SHA-256s, and fetches
+    # only what is missing or does not match.
+    announce "The kernel and Firecracker, checked or fetched in ${CACHE}."
+    if ! run_cmd "${as[@]}" env HOME="$home" HOSTSIDE_CACHE_DIR="$CACHE" bash "${REPO_ROOT}/image/fetch-kernel.sh"; then
+        printf 'error: the fetch failed; nothing of hostside was installed or changed. Run this again.\n' >&2
+        return 1
+    fi
+    if [ ! -f "$image" ]; then
+        announce 'Building the guest image with docker (several minutes).'
+        if ! run_cmd bash "${REPO_ROOT}/image/build.sh"; then
+            printf 'error: the image build failed; nothing of hostside was installed or changed. Run this again.\n' >&2
+            return 1
+        fi
+        # The unpacked download stays its user's, to remove without sudo.
+        if [ -n "$uid" ] && [ "$DRY_RUN" -eq 0 ]; then
+            chown -h "${uid}:${gid}" "${REPO_ROOT}/image/out" "$image"
+        fi
+    fi
+}
+
+# The release's fetch and build, then what they may have changed is asked again.
+release_ready() {
+    local installed="" sized_problems
+    if [ -z "$ROOT" ] && [ -x /opt/hostside/hostsided ]; then
+        installed=$(/opt/hostside/hostsided --version 2>/dev/null || true)
+        installed=${installed#hostsided }
+    fi
+    printf 'Installing hostside %s (%s)%s.\n' "$RELEASE_VERSION" "$RELEASE_COMMIT" \
+        "${installed:+, replacing ${installed}}"
+    quiet_start
+    release_prepare || return 1
+    if [ "$STARTER" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+        sized_problems=$(mktemp)
+        TMP_FILES+=("$sized_problems")
+        starter_size_problems > "$sized_problems"
+        if [ -s "$sized_problems" ]; then
+            sed 's/^/error: /' "$sized_problems" >&2
+            printf 'error: with the image built, --starter no longer fits; nothing of hostside was installed or changed.\n' >&2
+            return 1
+        fi
+    fi
+    # --starter stays quiet to its summary; a plain install says the rest as it always has.
+    [ "$STARTER" -eq 1 ] || quiet_end
 }
 
 run_install() {
@@ -2086,13 +2199,19 @@ run_install() {
     local bin
     for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside-check hostside; do
         if [ ! -f "${target_release}/${bin}" ]; then
-            problems+=("missing ${target_release}/${bin} (build with: cargo build --release --locked)")
+            if [ -n "$RELEASE_VERSION" ]; then
+                problems+=("the download is incomplete: ${target_release}/${bin} is not there; unpack it again")
+            else
+                problems+=("missing ${target_release}/${bin} (build with: cargo build --release --locked)")
+            fi
         elif [ ! -x "${target_release}/${bin}" ]; then
             problems+=("not executable: ${target_release}/${bin} (rebuild with: cargo build --release --locked)")
         fi
     done
 
     local fc_bin
+    # From a release download these three are made after the checks (release_prepare).
+    if [ -z "$RELEASE_VERSION" ]; then
     for fc_bin in "jailer-${FC_VERSION}-${FC_ARCH}" "firecracker-${FC_VERSION}-${FC_ARCH}"; do
         if [ ! -f "${fc_dir}/${fc_bin}" ]; then
             problems+=("missing ${fc_dir}/${fc_bin} (fetch with: image/fetch-kernel.sh; or pass --cache DIR)")
@@ -2106,6 +2225,18 @@ run_install() {
     fi
     if [ ! -f "$image_src" ]; then
         problems+=("missing ${image_src} (build with: image/build.sh)")
+    fi
+    else
+        local rp
+        while IFS= read -r rp; do
+            if [ -n "$rp" ]; then
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    printf '[dry-run] warning: a real run would refuse: %s\n' "$rp" >&2
+                else
+                    problems+=("$rp")
+                fi
+            fi
+        done <<<"$(release_problems)"
     fi
 
     local deploy_file
@@ -2140,10 +2271,6 @@ run_install() {
         return 1
     fi
 
-    if [ -n "$ROOT" ] && [ ! -d "$ROOT" ]; then
-        run_cmd install -d -o 0 -g 0 -m 0755 "$ROOT"
-    fi
-
     # compat(HS-36): a host with the old names is moved with --migrate, and refused without it.
     legacy_scan
     if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
@@ -2159,9 +2286,20 @@ run_install() {
             done
             exit 2
         fi
+        if [ -n "$RELEASE_VERSION" ]; then
+            release_ready || return 1
+        fi
         migrate_apply
     elif [ "$MIGRATE" -eq 1 ]; then
         printf 'note: --migrate: no install under the old names was found; this is an ordinary install\n'
+    fi
+    if [ -n "$RELEASE_VERSION" ] && [ "${#LEGACY_FOUND[@]}" -eq 0 ]; then
+        release_ready || return 1
+    fi
+    # After the fetch and the build: a run that stops there has made nothing. (A root that is
+    # not there yet holds no old install for --migrate to have moved.)
+    if [ -n "$ROOT" ] && [ ! -d "$ROOT" ]; then
+        run_cmd install -d -o 0 -g 0 -m 0755 "$ROOT"
     fi
 
     # What was there before this run writes anything: it decides between a first

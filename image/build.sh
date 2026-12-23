@@ -26,6 +26,10 @@
 #                      not that commit): a letter or a digit, then at most 63
 #                      of A-Z a-z 0-9 . _ + -; anything else is refused
 #
+# In a release download (a VERSION file, "<version> <commit>", at the top) step a is done:
+# the five binaries are beside this script, stripped, built with that commit as their stamp.
+# Nothing then needs cargo, strip or git.
+#
 # c and d run as root in a container of the image itself, which has tar and
 # e2fsprogs, with the export stream as its stdin. The files must keep their
 # owners (root's setuid sudo, shadow), which only root can untar, and
@@ -102,6 +106,11 @@ mkdir -p "$agent_dir/out"
 #    The stamp is a word (the runner keeps it only as one: a letter or a digit,
 #    then at most 63 of [A-Za-z0-9._+-]), and `+dirty` marks any tree that is
 #    not the commit: staged, unstaged or untracked (ignored files aside).
+release=0
+if [ -f VERSION ]; then
+    release=1
+    read -r _ HOSTSIDE_AGENT_BUILD < VERSION || true
+fi
 if [ -z "${HOSTSIDE_AGENT_BUILD:-}" ]; then
     HOSTSIDE_AGENT_BUILD=$(git rev-parse --short HEAD)
     [ -z "$(git status --porcelain)" ] || HOSTSIDE_AGENT_BUILD="$HOSTSIDE_AGENT_BUILD+dirty"
@@ -133,17 +142,26 @@ build_agent() {
 locked_build_agent() {
     ( flock 9; build_agent ) 9>>"$HOSTSIDE_CARGO_LOCK"
 }
-if [ -n "${HOSTSIDE_CARGO_LOCK:-}" ]; then
-    step agent locked_build_agent
+if [ "$release" -eq 1 ]; then
+    for f in "$agent" "$git_remote_cap" "$hostside_bundle" "$cap_relay" "$cap_mcp" "$hostside_pty"; do
+        if [ ! -f "$f" ]; then
+            echo "image/build.sh: the download is incomplete: $f is not there; unpack it again" >&2
+            exit 1
+        fi
+    done
 else
-    step agent build_agent
+    if [ -n "${HOSTSIDE_CARGO_LOCK:-}" ]; then
+        step agent locked_build_agent
+    else
+        step agent build_agent
+    fi
+    strip "$agent"
+    strip "$git_remote_cap"
+    strip "$hostside_bundle"
+    strip "$cap_relay"
+    strip "$cap_mcp"
+    strip "$hostside_pty"
 fi
-strip "$agent"
-strip "$git_remote_cap"
-strip "$hostside_bundle"
-strip "$cap_relay"
-strip "$cap_mcp"
-strip "$hostside_pty"
 echo "   agent build $HOSTSIDE_AGENT_BUILD"
 
 # b. The image.
@@ -153,7 +171,8 @@ step docker-build docker build -t "$tag" "$agent_dir"
 # give the file to the invoking user.
 cid=$(docker create "$tag")
 trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-rm -f "$out"
+# Made beside its name and moved there when whole: install.sh takes a file there as the image.
+rm -f "$out" "$out.part"
 inner=$(cat <<'EOF'
 set -eu
 t0=$(date +%s)
@@ -182,10 +201,11 @@ EOF
 )
 export_ext4() {
     docker export "$cid" | docker run --rm -i --network none \
-        -e OUT=/out/sandbox-base.ext4 -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e OUT=/out/sandbox-base.ext4.part -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
         -v "$PWD/$agent_dir/out:/out" --entrypoint sh "$tag" -c "$inner"
 }
 step export-ext4 export_ext4
+mv -f "$out.part" "$out"
 docker rm "$cid" >/dev/null
 trap - EXIT
 

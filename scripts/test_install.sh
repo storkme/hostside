@@ -2,7 +2,7 @@
 # Test scripts/install.sh against temporary --root directories and (inside a
 # throwaway container) against live / using fake built files created in a
 # temporary checkout copy (no cargo build, kernel fetch or guest image build
-# needed). 18 sections.
+# needed). 19 sections.
 #
 # A --dry-run must print the lists the real run prints right after it (Kept (not empty)
 # included), every path a --root run's summary names must be under the root while every
@@ -3222,6 +3222,182 @@ starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-nonl.out" 2>&1 \
 grep -Fxq '# no newline here' "$CLIENTS" || fail "the comment was joined to the client line"
 grep -Fxq "d /run/hostside/starterdev  2750 hostside $(id -g starterdev) -" "$CLIENTS" || fail "no client line of its own"
 purge_all
+# The image's RUN lines run under pipefail: `| head` there ends a long writer with SIGPIPE, and
+# the build with it, now and then (seen on a fresh machine).
+if grep -Eq '\|[[:space:]]*head([[:space:]]|$)' "${SRC_REPO}/image/Dockerfile"; then
+    fail "image/Dockerfile pipes into head under pipefail"
+fi
+
+# Every file the image's Dockerfile copies in must be one a download carries: a release
+# builds the image from the helpers it ships.
+for f in $(sed -n 's/^COPY --chmod=0755 \([^ ]*\) .*/\1/p' "${SRC_REPO}/image/Dockerfile"); do
+    for script in scripts/install.sh image/build.sh scripts/package_release.sh; do
+        [ -f "${SRC_REPO}/${script}" ] || continue  # package_release.sh comes with the workflow
+        grep -Fq -- "$f" "${SRC_REPO}/${script}" || fail "${script} does not know the image's ${f}"
+    done
+done
+
+# 18. From a release download (a VERSION file): the kernel, Firecracker and the image are
+# fetched and built after every check and before anything of the host is changed.
+echo "== 18. an install from a release download"
+REL="${TMP_DIR}/release"
+cp -a "$FAKE_REPO" "$REL"
+rm -rf "${REL:?}/image"
+mkdir -p "${REL}/image"
+printf '9.9.9 abc1234\n' > "${REL}/VERSION"
+for f in Dockerfile .dockerignore hostside-agent git-remote-cap hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
+    printf 'x\n' > "${REL}/image/${f}"
+done
+RELCACHE="${TMP_DIR}/relcache"
+REL_LOG="${TMP_DIR}/release-calls.log"
+REL_BIN="${TMP_DIR}/release-bin"
+mkdir -p "$REL_BIN"
+: > "$REL_LOG"
+chmod 0666 "$REL_LOG"
+chmod -R a+rX "$REL" "$REL_BIN"
+cat > "${REL_BIN}/docker" <<EOF
+#!/bin/sh
+case "\$1" in
+    buildx) [ ! -e ${STARTER_FAIL}/buildx ] ;;
+    info) [ ! -e ${STARTER_FAIL}/dockerd ] ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "${REL}/image/fetch-kernel.sh" <<EOF
+#!/bin/sh
+printf 'fetch uid=%s cache=%s\n' "\$(id -u)" "\$HOSTSIDE_CACHE_DIR" >> ${REL_LOG}
+[ ! -e ${STARTER_FAIL}/fetch ] || exit 1
+d=\$HOSTSIDE_CACHE_DIR/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}
+mkdir -p "\$d" "\$HOSTSIDE_CACHE_DIR/kernel"
+echo kernel > "\$HOSTSIDE_CACHE_DIR/kernel/${KERNEL_NAME}"
+for p in jailer firecracker; do
+    echo \$p > "\$d/\$p-${FC_VERSION}-${FC_ARCH}"
+    chmod 0755 "\$d/\$p-${FC_VERSION}-${FC_ARCH}"
+done
+EOF
+cat > "${REL}/image/build.sh" <<EOF
+#!/bin/sh
+printf 'build uid=%s\n' "\$(id -u)" >> ${REL_LOG}
+echo 'noise from the build'
+[ ! -e ${STARTER_FAIL}/build ] || exit 1
+[ ! -e ${STARTER_FAIL}/shrink ] || echo $((7 * GIB)) > ${TMP_DIR}/freebytes
+mkdir -p "${REL}/image/out"
+echo image > "${REL}/image/out/${IMAGE_NAME}"
+EOF
+chmod 0755 "${REL_BIN}/docker" "${REL}/image/fetch-kernel.sh" "${REL}/image/build.sh"
+rel_reset() {
+    rm -rf "${RELCACHE:?}" "${REL:?}/image/out" "${TMP_DIR:?}/relroot"
+    mkdir -p "$RELCACHE"
+    chown starterdev "$RELCACHE"
+    : > "$REL_LOG"
+}
+rel_stage() {
+    env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+        "${REL}/scripts/install.sh" --root "${TMP_DIR}/relroot" --cache "$RELCACHE" "$@" 2>&1
+}
+# rel_refused LABEL PATTERN: refused or failed, saying PATTERN, with nothing installed.
+rel_refused() {
+    local label="$1" pattern="$2" out
+    if out=$(rel_stage); then fail "${label}: the install succeeded"; fi
+    grep -Fq -- "$pattern" <<< "$out" || fail "${label}: did not say '${pattern}': ${out}"
+    assert_absent "${TMP_DIR}/relroot/opt"
+    assert_absent "${TMP_DIR}/relroot/etc"
+}
+rel_reset
+out=$(rel_stage --dry-run) || fail "a release's --dry-run failed: ${out}"
+grep -Fq 'fetch-kernel.sh' <<< "$out" || fail "the dry run does not say it would fetch: ${out}"
+grep -Fq 'image/build.sh' <<< "$out" || fail "the dry run does not say it would build"
+[ ! -s "$REL_LOG" ] || fail "a dry run fetched or built"
+assert_absent "${TMP_DIR}/relroot"
+for marker in buildx dockerd; do
+    : > "${STARTER_FAIL:?}/${marker}"
+    rel_refused "no ${marker}" 'guest image'
+    [ ! -s "$REL_LOG" ] || fail "no ${marker}: fetched or built before refusing"
+    rm -f "${STARTER_FAIL:?}/${marker}"
+done
+mv "${REL}/image/hostside-pty" "${TMP_DIR}/pty.aside"
+rel_refused "an incomplete download" 'the download is incomplete'
+[ ! -s "$REL_LOG" ] || fail "an incomplete download: fetched or built"
+mv "${TMP_DIR}/pty.aside" "${REL}/image/hostside-pty"
+for marker in fetch build; do
+    rel_reset
+    : > "${STARTER_FAIL:?}/${marker}"
+    rel_refused "a failed ${marker}" 'nothing of hostside was installed or changed'
+    assert_absent "${TMP_DIR}/relroot"
+    rm -f "${STARTER_FAIL:?}/${marker}"
+done
+rel_reset
+out=$(rel_stage) || fail "an install from a release failed: ${out}"
+grep -Fq 'Installing hostside 9.9.9 (abc1234).' <<< "$out" || fail "no version line: ${out}"
+grep -q '^Building the guest image' <<< "$out" || fail "no line for the build: ${out}"
+if grep -Fq 'noise from the build' <<< "$out"; then fail "the build's output was not kept to the log: ${out}"; fi
+logged=$(sed -n 's/^Full output: \([^ ]*\) .*/\1/p' <<< "$out")
+grep -Fxq 'noise from the build' "$logged" || fail "the build's output is not in the log ${logged}"
+diff -u - "$REL_LOG" >&2 <<EOF || fail "the fetch is the user's, into --cache, and the build root's"
+fetch uid=$(id -u starterdev) cache=${RELCACHE}
+build uid=0
+EOF
+assert_entry f "${TMP_DIR}/relroot/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
+[ "$(stat -c %u "${REL}/image/out/${IMAGE_NAME}")" = "$(id -u starterdev)" ] || fail "the built image is not the user's"
+: > "$REL_LOG"
+out=$(rel_stage) || fail "a second run from a release failed: ${out}"
+diff -u - "$REL_LOG" >&2 <<EOF || fail "a second run checks the cache and builds nothing"
+fetch uid=$(id -u starterdev) cache=${RELCACHE}
+EOF
+rel_reset
+out=$(rel_stage --verbose) || fail "an install from a release with --verbose failed: ${out}"
+grep -Fxq 'noise from the build' <<< "$out" || fail "--verbose does not show the build: ${out}"
+if grep -q '^Full output: ' <<< "$out"; then fail "--verbose made a log"; fi
+# --starter: what the build took is measured before anything is installed.
+rel_reset
+: > "${STARTER_FAIL:?}/shrink"
+if out=$(env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+    "${REL}/scripts/install.sh" --starter --cache "$RELCACHE" --skip-host-preflight 2>&1); then
+    fail "--starter went on with too little disk left after the build"
+fi
+grep -Fq 'with the image built, --starter no longer fits' <<< "$out" || fail "after the build: ${out}"
+assert_absent /etc/hostside
+assert_absent /opt/hostside
+rm -f "${STARTER_FAIL:?}/shrink"
+printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
+out=$(env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+    "${REL}/scripts/install.sh" --starter --cache "$RELCACHE" --skip-host-preflight 2>&1) \
+    || fail "--starter from a release failed: ${out}"
+grep -Fq 'Installed hostside 9.9.9 and started it for user starterdev.' <<< "$out" || fail "the summary's version: ${out}"
+purge_all
+# The real image/build.sh in a download needs no cargo, strip or git, and leaves no half image.
+cp "${SRC_REPO}/image/build.sh" "${REL}/image/build.sh"
+for tool in cargo strip git taskset; do
+    printf '#!/bin/sh\necho "%s was run" >> %s\nexit 1\n' "$tool" "$REL_LOG" > "${REL_BIN}/${tool}"
+    chmod 0755 "${REL_BIN}/${tool}"
+done
+cat > "${REL_BIN}/docker" <<EOF
+#!/bin/sh
+case "\$1" in
+    create) echo cid ;;
+    run)
+        case "\$*" in
+            *OUT=/out/sandbox-base.ext4.part*)
+                cat >/dev/null
+                echo half > ${REL}/image/out/sandbox-base.ext4.part
+                [ ! -e ${STARTER_FAIL}/export ] || exit 1 ;;
+            *--user\ sandbox*) printf 'run stamp=%s\n' "\$HOSTSIDE_AGENT_BUILD" >> ${REL_LOG} ;;
+        esac ;;
+esac
+exit 0
+EOF
+rel_reset
+: > "${STARTER_FAIL:?}/export"
+if out=$(PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" 2>&1); then fail "build.sh succeeded with a failed export"; fi
+assert_absent "${REL}/image/out/${IMAGE_NAME}"
+rm -f "${STARTER_FAIL:?}/export"
+: > "$REL_LOG"
+out=$(PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" 2>&1) || fail "build.sh in a download failed: ${out}"
+assert_entry f "${REL}/image/out/${IMAGE_NAME}" "0:0" "644"
+assert_absent "${REL}/image/out/${IMAGE_NAME}.part"
+diff -u - "$REL_LOG" >&2 <<'EOF' || fail "build.sh in a download ran a build tool, or stamped the wrong commit"
+run stamp=abc1234
+EOF
 userdel --remove starterdev 2>/dev/null || true
 
 printf 'PASS: all install.sh checks passed\n'

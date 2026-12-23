@@ -199,6 +199,27 @@ made again. (A user who owns <code>/work</code> could
 put a symlink where an upload is staged.)
 The outcome is <code>work: rw | ro | none</code> and is in every <code>ready</code> and <code>pong</code>.</li>
 </ul></li>
+<li><strong>An import</strong> (<code>crates/agent/src/bundle_apply.rs</code>), when a workspace is
+mounted, before the root overlay mounts (changing an overlay's upper
+directory while mounted is undefined). With no <code>/work/.sb/import</code> it is
+one failed <code>openat</code> and nothing else (so a read-only workspace with no
+import boots as before). Otherwise every path is reached through directory
+descriptors with <code>O_NOFOLLOW</code>, crossing no mount, and a cut at any point
+resumes on the next boot:
+<ul>
+<li><code>import/</code> with no <code>.applied</code> marker is removed;</li>
+<li>with <code>.applied</code>: first <code>root/work</code> is emptied; if <code>import/root</code> is
+present, <code>root/upper</code> is moved to <code>import/old-upper</code> (or removed when
+that already exists) and <code>import/root</code> becomes <code>root/upper</code>; then each
+entry in <code>import/work</code> replaces whatever sits at that name in <code>/work</code>
+(<code>.sb</code> among them is an error);</li>
+<li>once neither remains: the filesystem is synced, the receipt
+<code>.sb/imported</code> (holding what <code>.applied</code> holds) is written under
+<code>imported.tmp</code>, synced and renamed into place, <code>.sb</code> is synced, and
+<code>.applied</code> then the rest of <code>import/</code> are removed.
+Any error — or an import present on a read-only workspace — ends the
+guest, so it never runs on a half-applied root.</li>
+</ul></li>
 <li><strong>A writable root by overlayfs</strong>: lowerdir <code>/</code> (the
 read-only base), upperdir and workdir on the workspace under
 <code>/work/.sb/root/{upper,work}</code> when it is <code>rw</code>, or on a 64 MiB tmpfs when
@@ -226,7 +247,7 @@ is not a wall: every process in the guest can use the guest's grants
 its stdin on <code>/dev/null</code> and its stdout and stderr kept in a log on the
 workspace (<em>The boot daemon</em>, below); it is not restarted if it exits.</li>
 </ol>
-<p>A fault in 1 to 6 ends the guest (as above), which the runner sees as the
+<p>A fault in 1 to 7 ends the guest (as above), which the runner sees as the
 VM's exit. The agent's exit is the kernel's panic (<code>panic=1</code>): a guest
 cannot outlive its agent.</p>
 <p><strong>Measured</strong> (a development machine, nested, 1 vCPU, 1 GiB; the proofs of

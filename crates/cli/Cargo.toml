@@ -43,6 +43,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "std",
 # (crates/broker/tests/common, included by path), so it needs what that harness uses.
 [dev-dependencies]
 hostsided = { path = "../broker", features = ["test-hooks"] }
+hostside-agent = { path = "../agent" }
 hostside-proto.workspace = true
 serde.workspace = true
 axum.workspace = true

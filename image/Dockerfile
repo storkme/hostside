@@ -349,6 +349,7 @@ RUN set -eu; \
 # into the context. Last, so that a new agent is one layer.
 COPY --chmod=0755 hostside-agent /usr/local/bin/hostside-agent
 COPY --chmod=0755 git-remote-cap /usr/local/bin/git-remote-cap
+COPY --chmod=0755 hostside-bundle /usr/local/bin/hostside-bundle
 COPY --chmod=0755 hostside-gateway-relay /usr/local/bin/hostside-gateway-relay
 COPY --chmod=0755 hostside-cap-mcp /usr/local/bin/hostside-cap-mcp
 COPY --chmod=0755 hostside-pty /usr/local/bin/hostside-pty

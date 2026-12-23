@@ -90,6 +90,9 @@ pub fn boot() -> ! {
     }
     let (work, _fresh) = workspace(&cfg.work_dev, cfg.new_workspace);
     log!("workspace: {}", work.as_str());
+    if work != Work::None {
+        apply_import(work);
+    }
 
     // 4. The writable root.
     let (upper, workdir) = match work {
@@ -340,6 +343,30 @@ fn agent_dirs() {
     // that one is 0755 like the base's (under .sb, which is the agent's alone).
     for d in ["/.sb/root/upper", "/.sb/root/work"] {
         mkdir(&format!("{WS_MOUNT}{d}"), 0o755);
+    }
+}
+
+/// Apply a staged bundle import on `/mnt/ws` before the root overlay mounts.
+/// On a read-only workspace with no `.sb` (or no `.sb/import`), boot goes on
+/// unchanged; an import that cannot be applied ends the guest.
+fn apply_import(work: Work) {
+    use hostside_agent::bundle_apply::{apply, Applied};
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let work_fd = match openat(CWD, WS_MOUNT, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(e) => fail(format!("opening the workspace for import: {}", std::io::Error::from(e))),
+    };
+    let sb_fd = match openat(&work_fd, c".sb", flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) if work == Work::Ro => return,
+        Err(e) => fail(format!("opening .sb for import: {}", std::io::Error::from(e))),
+    };
+    match apply(&sb_fd, &work_fd) {
+        Ok(Applied::Nothing) => {}
+        Ok(Applied::Removed) => log!("import: unmarked import removed"),
+        Ok(Applied::Done) => log!("import: applied"),
+        Err(e) => fail(format!("applying the import: {e}")),
     }
 }
 

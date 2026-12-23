@@ -218,21 +218,10 @@ pub struct OwnArgs {
     pub hold: Vec<String>,
 }
 
+/// The sandbox-creation options shared by `new` and `import`: network, keeping, sizes,
+/// session timeout, wait, and capability grants.
 #[derive(Args, Debug, Default, PartialEq)]
-pub struct NewOpts {
-    #[command(flatten)]
-    own: OwnArgs,
-    #[arg(
-        long,
-        value_name = "TEXT",
-        value_parser = task,
-        help = "a label of yours: 1 to 64 of a-z, 0-9 and -",
-        long_help = "A label of yours, shown by ls and show. Nothing turns on it. 1 to 64 characters, each a \
-                     lowercase letter, a digit or a hyphen (the broker's rule: ^[a-z0-9-]{1,64}$), as review \
-                     or e2e-run-2. Anything else is a usage error here, before anything is sent."
-    )]
-    task: Option<String>,
-
+pub struct CreateOpts {
     #[arg(
         long = "profile",
         value_name = "NAME",
@@ -267,16 +256,6 @@ pub struct NewOpts {
                      after its last stop. `hostside resume BOX` boots it again."
     )]
     keep: Option<Option<u64>>,
-
-    #[arg(
-        long = "no-keep",
-        conflicts_with = "keep",
-        help = "not kept, whatever an environment's default says",
-        long_help = "Not a persistent sandbox: sends \"persistent\": false, so a sandbox made \
-                     from an environment whose default keeps is not kept, and has no expiry for \
-                     a workspace. Not with --keep."
-    )]
-    no_keep: bool,
 
     #[arg(
         long,
@@ -329,6 +308,35 @@ pub struct NewOpts {
 
     #[command(flatten)]
     grants: GrantArgs,
+}
+
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct NewOpts {
+    #[command(flatten)]
+    own: OwnArgs,
+    #[arg(
+        long,
+        value_name = "TEXT",
+        value_parser = task,
+        help = "a label of yours: 1 to 64 of a-z, 0-9 and -",
+        long_help = "A label of yours, shown by ls and show. Nothing turns on it. 1 to 64 characters, each a \
+                     lowercase letter, a digit or a hyphen (the broker's rule: ^[a-z0-9-]{1,64}$), as review \
+                     or e2e-run-2. Anything else is a usage error here, before anything is sent."
+    )]
+    task: Option<String>,
+
+    #[command(flatten)]
+    create: CreateOpts,
+
+    #[arg(
+        long = "no-keep",
+        conflicts_with = "keep",
+        help = "not kept, whatever an environment's default says",
+        long_help = "Not a persistent sandbox: sends \"persistent\": false, so a sandbox made \
+                     from an environment whose default keeps is not kept, and has no expiry for \
+                     a workspace. Not with --keep."
+    )]
+    no_keep: bool,
 
     #[arg(
         long,
@@ -1172,6 +1180,98 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Export a stopped kept sandbox to a local bundle file",
+        long_about = "Packs a stopped kept sandbox's workspace and root overlay changes into a \
+                      portable bundle FILE (mode 0600, written via FILE.part and renamed once \
+                      verified). The sandbox must be kept, stopped, not protected and not held; \
+                      the CLI resumes it to stream the bundle from the guest's hostside-bundle \
+                      helper and stops it again at the end. Default caches (cargo, npm, pip, \
+                      apt, Rust target dirs) are left out unless --with-caches is given; \
+                      --exclude PATH leaves out additional paths. Fails if the stream exceeds \
+                      the sandbox's disk size plus a tenth unless --max-size raises the cap.\n\
+                      \n\
+                      hostside stop sw-dev-4\n\
+                      hostside export sw-dev-4 dev.hsb\n\
+                      hostside export sw-dev-4 dev.hsb --with-caches --label why=\"before the trip\" --force",
+        after_long_help = "Exit status: 0 written; 1 the broker refused, could not be reached, \
+                          the sandbox or host could not be exported, or the transfer failed; \
+                          2 a usage error; 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (partial \
+                          file removed and sandbox stopped)."
+    )]
+    Export {
+        #[arg(value_name = "BOX", help = "the stopped kept sandbox to export")]
+        name: String,
+        #[arg(value_name = "FILE", help = "local bundle file to write (refused if it exists unless --force)")]
+        file: std::path::PathBuf,
+        #[arg(
+            long = "with-caches",
+            help = "include default caches (cargo, npm, pip, apt, Rust target dirs)",
+            long_help = "Include the default package and build caches that export normally leaves \
+                         out (cargo registry, npm _cacache, pip, apt, and Rust target directories \
+                         under /work/sandbox). Agent records under /work/.sb are still left out."
+        )]
+        with_caches: bool,
+        #[arg(
+            long = "exclude",
+            value_name = "PATH",
+            value_parser = exclude_path,
+            help = "additional absolute guest path to leave out; repeat for more",
+            long_help = "An absolute plain guest path (no `.`, `..` or patterns) to exclude from \
+                         the bundle, along with everything beneath it. Repeat for more. `/`, \
+                         `/work` and paths under `/work/.sb` are refused; a path that does not \
+                         exist in the guest fails the export."
+        )]
+        exclude: Vec<String>,
+        #[arg(
+            long = "label",
+            value_name = "NAME=VALUE",
+            value_parser = label_pair,
+            help = "a user label recorded in the manifest; repeat for more",
+            long_help = "A user-defined NAME=VALUE label stored in the bundle's manifest. Labels \
+                         are displayed at import and decide nothing. Repeat for more."
+        )]
+        labels: Vec<(String, String)>,
+        #[arg(
+            long,
+            help = "replace FILE if it already exists",
+            long_help = "Replace FILE if it already exists (atomically, after the new bundle is \
+                         written and verified). Without --force, an existing FILE is refused \
+                         before anything starts."
+        )]
+        force: bool,
+        #[arg(
+            long = "max-size",
+            value_name = "SIZE",
+            value_parser = positive_size,
+            help = "maximum bundle bytes to accept (default: disk size plus a tenth)",
+            long_help = "Stop the export if the guest sends more than SIZE bytes (e.g. 2G, \
+                         512MiB; bare number is bytes). Default is the sandbox's disk size plus \
+                         a tenth."
+        )]
+        max_size: Option<u64>,
+    },
+
+    #[command(
+        about = "Import a bundle file into a new stopped kept sandbox",
+        long_about = "Reads FILE's manifest, checks its format and architecture against \
+                      this host (another base image is warned about, and the import goes on), creates a new kept sandbox (task `import`), streams \
+                      the bundle into the guest's hostside-bundle helper, boots once so the \
+                      agent applies the workspace and root overlay, verifies `/work/.sb/imported`, \
+                      and stops the sandbox. Profiles, grants and sizes come from the command \
+                      line (never from the bundle's recorded `used` list); `--disk` defaults to \
+                      the bundle's recorded disk size. Any failure or Ctrl-C after creation \
+                      deletes the new sandbox.\n\
+                      \n\
+                      hostside import dev.hsb --profile deps-npm\n\
+                      hostside import dev.hsb --disk 16G --keep 7d",
+        after_long_help = "Exit status: 0 imported (the new sandbox is stopped and kept); 1 the \
+                          bundle, host or broker refused, could not be reached, or the import \
+                          failed (the new sandbox is deleted); 2 a usage error; 130 interrupted \
+                          by Ctrl-C, SIGTERM or SIGHUP (the new sandbox is deleted)."
+    )]
+    Import(Box<ImportArgs>),
+
+    #[command(
         about = "Delete the sandbox and its workspace",
         long_about = "Deletes the sandbox, stopping it first if it runs, with its workspace; \
                       a kept sandbox's workspace goes too. Nothing is printed.\n\
@@ -1845,7 +1945,66 @@ impl EnvSaveOpts {
     }
 }
 
-#[derive(Debug, PartialEq)]
+/// `import`'s arguments, as clap reads them.
+#[derive(Args, Debug, Default, PartialEq)]
+pub struct ImportArgs {
+    #[arg(value_name = "FILE", help = "local bundle file to import")]
+    pub file: std::path::PathBuf,
+
+    #[command(flatten)]
+    pub create: CreateOpts,
+}
+
+/// `export`, parsed and checked.
+#[derive(Debug, Default, PartialEq)]
+pub struct ExportOpts {
+    pub name: String,
+    pub file: std::path::PathBuf,
+    pub with_caches: bool,
+    pub exclude: Vec<String>,
+    pub labels: Vec<(String, String)>,
+    pub force: bool,
+    pub max_size: Option<u64>,
+}
+
+/// `import`, parsed and checked.
+#[derive(Debug, Default, PartialEq)]
+pub struct ImportOpts {
+    pub file: std::path::PathBuf,
+    pub profiles: Vec<String>,
+    pub allow: Vec<String>,
+    pub keep: Option<u64>,
+    pub vcpus: Option<u64>,
+    pub mem_mib: Option<u64>,
+    pub disk_mib: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub wait_ms: Option<u64>,
+    pub grants: Option<GrantSel>,
+    pub for_ms: Option<u64>,
+}
+
+impl ImportArgs {
+    fn into_import(self) -> ImportOpts {
+        let ImportArgs { file, create } = self;
+        let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants } = create;
+        let for_ms = grants.for_ms;
+        ImportOpts {
+            file,
+            profiles,
+            allow,
+            keep: keep_of(keep),
+            vcpus,
+            mem_mib,
+            disk_mib,
+            timeout_ms,
+            wait_ms,
+            grants: grants.select(),
+            for_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum GrantSel {
     Grants(Vec<String>),
     Set(String),
@@ -1964,6 +2123,8 @@ pub enum Cmd {
     Protect { name: String },
     Unprotect { name: String },
     Stop { name: String },
+    Export(ExportOpts),
+    Import(ImportOpts),
     Rm { name: String },
     EnvironmentSave(EnvSave),
     EnvironmentLs,
@@ -2027,6 +2188,58 @@ fn mib(s: &str) -> Result<u64, String> {
 /// A size in bytes (`logs --tail`), as [`parse_size`] reads it.
 fn size(s: &str) -> Result<u64, String> {
     parse_size(s, 1)
+}
+
+/// A positive size in bytes (`export --max-size`).
+fn positive_size(s: &str) -> Result<u64, String> {
+    parse_size(s, 1).and_then(|n| {
+        if n > 0 {
+            Ok(n)
+        } else {
+            Err("a size must be more than zero".into())
+        }
+    })
+}
+
+/// `export --label NAME=VALUE`: non-empty NAME without control chars, VALUE anything after first `=`.
+fn label_pair(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() && !k.bytes().any(|b| b < 0x20 || b == 0x7f) => {
+            Ok((k.to_string(), v.to_string()))
+        }
+        _ => Err("write it as NAME=VALUE".into()),
+    }
+}
+
+/// `export --exclude PATH`: absolute plain guest path (no `.`, `..`, empty component or NUL),
+/// and not `/`, `/work`, or under `/work/.sb` (matching `bundle_pack::parse_exclude`).
+fn exclude_path(s: &str) -> Result<String, String> {
+    let raw = s.as_bytes();
+    if raw.is_empty() || raw[0] != b'/' {
+        return Err("an excluded path must be absolute (start with /)".into());
+    }
+    if raw.contains(&0) || raw.len() > 4096 {
+        return Err("an excluded path is invalid or too long".into());
+    }
+    if raw == b"/" {
+        return Err("excluded path / is not allowed".into());
+    }
+    let mut parts = Vec::new();
+    for seg in raw[1..].split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." || seg.len() > 255 {
+            return Err("an excluded path must be in plain form (no empty, '.' or '..' segments)".into());
+        }
+        parts.push(seg);
+    }
+    if parts[0] == b"work" {
+        if parts.len() == 1 {
+            return Err("excluded path /work is not allowed".into());
+        }
+        if parts[1] == b".sb" {
+            return Err("excluded path under /work/.sb is not allowed".into());
+        }
+    }
+    Ok(s.to_string())
 }
 
 /// `git push --history N`: 0 to 10000 (SCOPE.md), as the push checks it too.
@@ -2311,6 +2524,8 @@ impl Commands {
             Commands::Protect { name } => vec![box_of(&["protect"], name)],
             Commands::Unprotect { name } => vec![box_of(&["unprotect"], name)],
             Commands::Stop { name } => vec![box_of(&["stop"], name)],
+            Commands::Export { name, .. } => vec![box_of(&["export"], name)],
+            Commands::Import(_) => Vec::new(),
             Commands::Rm { name } => vec![box_of(&["rm"], name)],
             Commands::Environment { cmd: EnvCommands::Save(save) } => vec![box_of(&["environment", "save"], &save.sandbox)],
             Commands::Environment { .. } => Vec::new(),
@@ -2385,6 +2600,10 @@ impl Commands {
             Commands::Protect { name } => Cmd::Protect { name },
             Commands::Unprotect { name } => Cmd::Unprotect { name },
             Commands::Stop { name } => Cmd::Stop { name },
+            Commands::Export { name, file, with_caches, exclude, labels, force, max_size } => {
+                Cmd::Export(ExportOpts { name, file, with_caches, exclude, labels, force, max_size })
+            }
+            Commands::Import(i) => Cmd::Import(i.into_import()),
             Commands::Rm { name } => Cmd::Rm { name },
             Commands::Environment { cmd } => match cmd {
                 EnvCommands::Save(save) => Cmd::EnvironmentSave(save.into_save()),
@@ -2437,8 +2656,8 @@ impl NewOpts {
     /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { own, task, profiles, allow, keep, no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants, env, git, rev, depth, from, environment } =
-            self;
+        let NewOpts { own, task, create, no_keep, env, git, rev, depth, from, environment } = self;
+        let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants } = create;
         let for_ms = grants.for_ms;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
@@ -2475,7 +2694,7 @@ const ALIASES: &[&str] = &["start", "env"];
 
 const COMMANDS: &[&str] = &[
     "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "stop",
-    "rm", "environment", "git", "forward", "shell", "schema", "completions", "help", "capabilities",
+    "export", "import", "rm", "environment", "git", "forward", "shell", "schema", "completions", "help", "capabilities",
 ];
 
 /// `argv` (the program's name first) with `--eli5` where it prints the help meant: one before
@@ -3531,5 +3750,55 @@ mod tests {
         assert_eq!(signal("SIGKILL"), Some(9));
         assert_eq!(signal("0"), None);
         assert_eq!(signal("BOGUS"), None);
+    }
+
+    #[test]
+    fn export_and_import_parse() {
+        use std::path::PathBuf;
+        assert_eq!(
+            cmd("export sw-dev-4 dev.hsb --with-caches --exclude /work/big --label why=trip --force --max-size 2G"),
+            Cmd::Export(ExportOpts {
+                name: "sw-dev-4".into(),
+                file: PathBuf::from("dev.hsb"),
+                with_caches: true,
+                exclude: vec!["/work/big".into()],
+                labels: vec![("why".into(), "trip".into())],
+                force: true,
+                max_size: Some(2 << 30),
+            })
+        );
+        // Invalid exclude paths and zero max-size are usage errors.
+        for bad in ["relative", "/", "/work", "/work/.sb", "/work/.sb/x", "/work/../etc", "/work//a"] {
+            assert_eq!(p(&format!("export sw-dev-4 out.hsb --exclude {bad}")).unwrap_err().exit_code(), 2, "{bad}");
+        }
+        assert_eq!(p("export sw-dev-4 out.hsb --max-size 0").unwrap_err().exit_code(), 2);
+        assert_eq!(p("export sw-dev-4 out.hsb --label noequals").unwrap_err().exit_code(), 2);
+        assert_eq!(p("export bad/name out.hsb").unwrap_err().exit_code(), 2);
+
+        assert_eq!(
+            cmd("import dev.hsb --profile deps-npm --allow api.example.com --grant gh.read --for 5m --vcpus 2 --mem 1G --disk 8G --timeout 30m --keep 2d --wait 10m"),
+            Cmd::Import(ImportOpts {
+                file: PathBuf::from("dev.hsb"),
+                profiles: vec!["deps-npm".into()],
+                allow: vec!["api.example.com".into()],
+                keep: Some(172_800_000),
+                vcpus: Some(2),
+                mem_mib: Some(1024),
+                disk_mib: Some(8192),
+                timeout_ms: Some(1_800_000),
+                wait_ms: Some(600_000),
+                grants: Some(GrantSel::Grants(vec!["gh.read".into()])),
+                for_ms: Some(300_000),
+            })
+        );
+        // --label, --no-keep, --env, --task are NOT on import.
+        for bad_flag in ["--label a=b", "--no-keep", "--env A=1", "--task foo", "--hold x", "--trust abc", "--other-base"] {
+            assert_eq!(p(&format!("import dev.hsb {bad_flag}")).unwrap_err().exit_code(), 2, "{bad_flag}");
+        }
+        // Help and --eli5 work for both.
+        assert!(!help("export -h").contains("Exit status"));
+        assert!(help("export --eli5").contains("Exit status:"));
+        assert!(!help("import -h").contains("Exit status"));
+        assert!(help("import --eli5").contains("Exit status:"));
     }
 }

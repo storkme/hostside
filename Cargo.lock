@@ -451,6 +451,7 @@ dependencies = [
  "clap_complete",
  "flate2",
  "futures-util",
+ "hostside-agent",
  "hostside-frame",
  "hostside-proto",
  "hostsided",
@@ -486,6 +487,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
 ]
 

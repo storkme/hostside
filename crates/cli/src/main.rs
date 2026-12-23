@@ -4,6 +4,7 @@
 //! (SPEC.md), on the caller's own Unix socket. docs/cli.md says how to use it.
 
 mod args;
+mod bundle;
 mod forward;
 mod own;
 mod progress;
@@ -1101,6 +1102,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             show!(Method::PUT, sb(&name, "/protected"), Some(&json!({"protected": false})), show::changed)
         }
         Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
+        Cmd::Export(opts) => bundle::run_export(&c, &opts, json_out).await,
+        Cmd::Import(opts) => bundle::run_import(&c, &opts, json_out).await,
         Cmd::Rm { name } => {
             c.call(Method::DELETE, &sb(&name, ""), None).await?;
             if !json_out {
@@ -1459,6 +1462,7 @@ fn for_without_name(cmd: &Cmd) -> bool {
         Cmd::Grants { sel, for_ms, .. } => for_ms.is_some() && !matches!(sel, GrantSel::Grants(_)),
         Cmd::GrantsEdit { add, for_ms, .. } => for_ms.is_some() && add.is_empty(),
         Cmd::New(n) => n.for_ms.is_some() && !matches!(n.grants, Some(GrantSel::Grants(_))),
+        Cmd::Import(i) => i.for_ms.is_some() && !matches!(i.grants, Some(GrantSel::Grants(_))),
         Cmd::Resume { grants, for_ms, .. } => for_ms.is_some() && !matches!(grants, Some(GrantSel::Grants(_))),
         Cmd::Up { grant, for_ms, .. } => for_ms.is_some() && grant.is_empty(),
         _ => false,
@@ -2672,6 +2676,9 @@ mod limit_tests {
         let new = |grants, for_ms| Cmd::New(New { grants, for_ms, ..New::default() });
         assert!(for_without_name(&new(None, Some(1))));
         assert!(!for_without_name(&new(Some(GrantSel::Grants(vec!["a".into()])), Some(1))));
+        let import = |grants, for_ms| Cmd::Import(args::ImportOpts { grants, for_ms, ..Default::default() });
+        assert!(for_without_name(&import(None, Some(1))));
+        assert!(!for_without_name(&import(Some(GrantSel::Grants(vec!["a".into()])), Some(1))));
         let resume = |grants, for_ms| Cmd::Resume { name: "b".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants, for_ms, own: Default::default() };
         assert!(for_without_name(&resume(None, Some(1))));
         assert!(!for_without_name(&resume(Some(GrantSel::Grants(vec!["a".into()])), Some(1))));

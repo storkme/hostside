@@ -2,6 +2,7 @@
 /out/
 /hostside-agent
 /git-remote-cap
+/hostside-bundle
 /hostside-gateway-relay
 /hostside-cap-mcp
 /hostside-pty

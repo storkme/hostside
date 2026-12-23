@@ -162,14 +162,33 @@ As PID 1, with no systemd, in order (each step timed on the console):
      made again. (A user who owns `/work` could
      put a symlink where an upload is staged.)
    The outcome is `work: rw | ro | none` and is in every `ready` and `pong`.
-4. **A writable root by overlayfs**: lowerdir `/` (the
+4. **An import** (`crates/agent/src/bundle_apply.rs`), when a workspace is
+   mounted, before the root overlay mounts (changing an overlay's upper
+   directory while mounted is undefined). With no `/work/.sb/import` it is
+   one failed `openat` and nothing else (so a read-only workspace with no
+   import boots as before). Otherwise every path is reached through directory
+   descriptors with `O_NOFOLLOW`, crossing no mount, and a cut at any point
+   resumes on the next boot:
+   - `import/` with no `.applied` marker is removed;
+   - with `.applied`: first `root/work` is emptied; if `import/root` is
+     present, `root/upper` is moved to `import/old-upper` (or removed when
+     that already exists) and `import/root` becomes `root/upper`; then each
+     entry in `import/work` replaces whatever sits at that name in `/work`
+     (`.sb` among them is an error);
+   - once neither remains: the filesystem is synced, the receipt
+     `.sb/imported` (holding what `.applied` holds) is written under
+     `imported.tmp`, synced and renamed into place, `.sb` is synced, and
+     `.applied` then the rest of `import/` are removed.
+   Any error — or an import present on a read-only workspace — ends the
+   guest, so it never runs on a half-applied root.
+5. **A writable root by overlayfs**: lowerdir `/` (the
    read-only base), upperdir and workdir on the workspace under
    `/work/.sb/root/{upper,work}` when it is `rw`, or on a 64 MiB tmpfs when
    it is `ro` or `none` (then what a command installs lasts the guest, not
    the workspace). The upper directory is **0755**, because the overlay's
    root takes its mode from it. Then `pivot_root`, and the old root is
    detached.
-5. In the new root: `/proc`, `/sys`, `/dev` (devtmpfs, with the links a
+6. In the new root: `/proc`, `/sys`, `/dev` (devtmpfs, with the links a
    shell expects made in it: `/dev/fd`, `/dev/stdin`, `/dev/stdout`,
    `/dev/stderr`), `/dev/pts`,
    `/dev/shm`, `/dev/mqueue`, `/run` (tmpfs, 64 MiB); `/tmp` stays on the
@@ -180,7 +199,7 @@ As PID 1, with no systemd, in order (each step timed on the console):
    the kernel's `(none)`). No cgroupfs is mounted. When `sb.bundle` is set,
    its device is mounted read-only at `/opt/bundle`, first as ext4 and then
    as squashfs if ext4 fails.
-6. The bridge, the capability listener, the reaper, the optional boot daemon,
+7. The bridge, the capability listener, the reaper, the optional boot daemon,
    then the listener; the accept loop for the life of the guest. The
    capability listener is `/run/hostside/cap.sock`, mode 0600, owned by uid 1000,
    and relays framed tunnels to host CID `sb.cid`, vsock port 1081. The mode
@@ -189,7 +208,7 @@ As PID 1, with no systemd, in order (each step timed on the console):
    its stdin on `/dev/null` and its stdout and stderr kept in a log on the
    workspace (*The boot daemon*, below); it is not restarted if it exits.
 
-A fault in 1 to 6 ends the guest (as above), which the runner sees as the
+A fault in 1 to 7 ends the guest (as above), which the runner sees as the
 VM's exit. The agent's exit is the kernel's panic (`panic=1`): a guest
 cannot outlive its agent.
 

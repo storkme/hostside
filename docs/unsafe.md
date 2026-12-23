@@ -15,7 +15,8 @@ is whatever `scripts/unsafe-budget` holds, which is lowered as work lands: it wa
 375 on 2026-12-17, and raised to 378 on 2026-12-20 for one test helper: three
 tests of the build's status (HS-221) need a real pseudo-terminal for stderr, and
 `crates/cli/tests/build.rs`'s `pty()` opens one (`openpty`, then each descriptor
-wrapped once).*
+wrapped once); 364 on 2026-12-23, when a workspace's export and import came in
+with one site of their own.*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

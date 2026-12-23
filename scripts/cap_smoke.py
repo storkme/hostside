@@ -178,6 +178,11 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           attach, exit 0, `{"running": true}` with --json, --tail, the command still running after it) and of one that has ended
           (its exit status); `resume --timeout` (the new session's length on the runner's deadline, kept for the next resume,
           refused for a running sandbox); `notices` listing a command's done notice without acking it, and `notices ack`.
+  Phase 18 (--trusted-client-sock with --hostside-bin; proposal 0018): `hostside export` and `hostside import` on real guests, the
+          helper and the boot step as root: a workspace with foreign owners, a file capability, an ACL, `trusted.` and `user.` xattrs,
+          hard links, a sparse file, a name that is not UTF-8, system files removed and a directory replaced, moved to a new sandbox and
+          compared file by file; the caches left out; a running sandbox, a file that exists, a file cut short and a file with one
+          byte changed refused, each with nothing left behind; a bundle from another base image taken, with a warning.
   Phase 9 (--env-client-sock and --runner-image, the last thing the smoke test does): the image
           file replaced under the running runner (a new file, so a new identity): an environment
           built before it shows stale true once the sweep has read the runner's health again
@@ -7214,6 +7219,148 @@ def find_key(doc, key):
     return None
 
 
+# What Phase 18 puts in a workspace, as root: one of each thing a plain copy would lose.
+MOVE_MAKE = r"""
+import os, shutil, struct
+P = '/work/sandbox/p'; os.makedirs(P); os.chdir(P)
+open('f', 'w').write('hello'); os.link('f', 'hard'); os.symlink('f', 'soft'); os.mkfifo('fifo')
+s = open('sparse', 'wb'); s.truncate(3 << 30); s.seek(2 << 30); s.write(b'x' * 5000); s.close()
+none = 2**32 - 1
+acl = lambda who: struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *e) for e in [(1, 7, none), (2, 5, 33), (4, 5, none), (16, 5, none), (32, who, none)])
+os.setxattr('f', 'system.posix_acl_access', acl(4)); os.setxattr('f', 'user.note', b'a\n\0=b'); os.setxattr('f', 'trusted.note', b'root')
+os.mkdir('dacl'); open('dacl/before', 'w').close(); os.setxattr('dacl', 'system.posix_acl_default', acl(5))
+os.mkdir('ro'); open('ro/x', 'w').write('1'); os.chmod('ro', 0o500)
+open(b'bad\xff\nname', 'w').write('n')
+for r, ds, fs in os.walk('.'):
+    for n in ds + fs: os.lchown(os.path.join(r, n), 1000, 1000)
+open('/work/other', 'w').write('o'); os.chown('/work/other', 4321, 65534); os.utime('/work/other', (1, 1))
+os.makedirs('/work/.cargo/registry'); open('/work/.cargo/registry/cached', 'wb').write(os.urandom(100000))
+os.remove('/etc/legal'); shutil.rmtree('/etc/skel'); os.mkdir('/etc/skel'); open('/etc/skel/new', 'w').write('only')
+shutil.copy('/bin/true', '/usr/local/bin/capped'); os.setxattr('/usr/local/bin/capped', 'security.capability', struct.pack('<IIIII', 0x02000001, 1 << 10, 0, 0, 0))
+shutil.copy('/bin/true', '/usr/local/bin/suid'); os.chmod('/usr/local/bin/suid', 0o4755)
+"""
+
+# Every file of a guest but its own machinery and the caches: type and mode, owner, content, xattrs, links, mtime.
+# Not /work's own mtime: every entry moved into it sets that, as any file made there does.
+MOVE_LIST = r"""
+import hashlib, os, stat
+skip = {'/proc', '/sys', '/dev', '/run', '/tmp', '/work/.sb', '/opt/bundle', '/work/lost+found', '/lost+found', '/var/cache/apt', '/var/lib/apt/lists'}
+all_, n = hashlib.sha256(), 0
+for r, ds, fs in os.walk('/'):
+    ds[:] = sorted(d for d in ds if os.path.join(r, d) not in skip)
+    for name in sorted(ds + fs):
+        p = os.path.join(r, name)
+        if p.startswith('/work/.cargo/registry/'): continue
+        s = os.lstat(p); c = ''
+        if stat.S_ISREG(s.st_mode):
+            h = hashlib.sha256()
+            with open(p, 'rb') as f:
+                while b := f.read(1 << 20): h.update(b)
+            c = h.hexdigest()
+        elif stat.S_ISLNK(s.st_mode): c = os.readlink(p)
+        x = sorted((k, os.getxattr(p, k, follow_symlinks=False)) for k in os.listxattr(p, follow_symlinks=False) if not k.startswith('trusted.overlay'))
+        line = repr((os.fsencode(p), s.st_mode, s.st_uid, s.st_gid, c, x, s.st_nlink if stat.S_ISREG(s.st_mode) else 0, 0 if p == '/work' else int(s.st_mtime)))
+        all_.update(line.encode()); n += 1
+print(n, all_.hexdigest())
+"""
+
+
+def smoke_export_import(sock_path, hostside_bin):
+    """Phase 18 (proposal 0018): a workspace moved by `hostside export` and `hostside import`, on real guests."""
+    print(f"\n=== Phase 18: a workspace exported and imported ({sock_path}) ===", flush=True)
+    import hashlib
+    mine, tmp = [], tempfile.mkdtemp(prefix="hostside-move-")
+
+    def hs(*args, timeout=240):
+        p = subprocess.run([hostside_bin, "--sock", sock_path] + list(args), capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+
+    def boxes():
+        st, d = call(sock_path, "GET", "/v1/sandboxes")
+        return sorted(b["name"] for b in d["sandboxes"]) if st == 200 else None
+
+    def status(name):
+        return call(sock_path, "GET", f"/v1/sandboxes/{name}")[1].get("status")
+
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "mover", "vcpus": 1, "timeout_ms": 600000, "persistent": True}, timeout=240)
+        if not check("create a persistent sandbox to move", st == 201 and sb.get("base"), f"HTTP {st} {sb}"):
+            return
+        src = sb["name"]
+        mine.append(src)
+        rc, _, err = hs("run", src, "--", "sudo", "python3", "-c", MOVE_MAKE)
+        check("one of each thing a plain copy loses is made in it", rc == 0, err[-300:])
+        file = os.path.join(tmp, "w.hsb")
+        rc, _, err = hs("export", src, file)
+        # Catches: an export of a workspace that is changing, which could tear a file.
+        check("export refuses a running sandbox, and writes nothing", rc == 1 and "is running" in err and os.listdir(tmp) == [], f"rc={rc} {err[-200:]}")
+        rc, before, err = hs("run", src, "--", "sudo", "python3", "-c", MOVE_LIST)
+        check("its files are listed", rc == 0 and before.strip(), err[-300:])
+        hs("stop", src)
+
+        rc, out, err = hs("--json", "export", src, file)
+        said = json.loads(out) if rc == 0 else {}
+        check("export writes the file, 0600, its caches left out and its sandbox stopped again",
+              rc == 0 and os.stat(file).st_mode & 0o777 == 0o600 and os.stat(file).st_size == said.get("bytes")
+              and [e["path"] for e in said.get("left_out", [])] == ["/work/.cargo/registry"] and status(src) == "stopped"
+              and os.listdir(tmp) == ["w.hsb"], f"rc={rc} {out[-300:]} {err[-300:]}")
+        if rc != 0:
+            return
+        rc, _, err = hs("export", src, file)
+        check("export refuses a file that exists", rc == 1 and "already exists" in err, f"rc={rc} {err[-200:]}")
+
+        had = boxes()
+        rc, out, err = hs("--json", "import", file)
+        new = sorted(set(boxes()) - set(had))
+        mine += new
+        check("import makes one stopped sandbox", rc == 0 and len(new) == 1 and status(new[0]) == "stopped", f"rc={rc} new={new} {err[-300:]}")
+        if rc == 0 and len(new) == 1:
+            hs("resume", new[0])
+            rc, after, err = hs("run", new[0], "--", "sudo", "python3", "-c", MOVE_LIST)
+            # Catches: an owner, mode, xattr, whiteout, hard link, hole or date lost on the way.
+            check("every file of it is as it was: type, mode, owner, content, xattrs, links, date", rc == 0 and after == before, f"before={before.strip()} after={after.strip()} {err[-200:]}")
+            rc, out, _ = hs("run", new[0], "--", "sudo", "sh", "-c", "ls -A /work/.cargo/registry | wc -l; stat -c %b /work/sandbox/p/sparse; ls /work/.sb")
+            got = out.split()
+            check("the cache is empty, the sparse file still sparse, and the staged import gone",
+                  rc == 0 and got[0] == "0" and int(got[1]) < 1000 and "imported" in got[2:] and "import" not in got[2:], out)
+
+        whole = open(file, "rb").read()
+        tar = gzip.decompress(whole)
+        base = sb["base"].encode()
+        flipped = bytearray(tar)
+        flipped[tar.index(b"hello")] ^= 1
+        # The same bundle as another host would have made it: another image, another release, and a digest that fits.
+        end = tar.rindex(b"end.json")
+        moved = re.sub(rb'("os":"[^"]*)[0-9]"', rb'\1X"', tar[:end], count=1).replace(base, b"0" * 64, 1)
+        other = os.path.join(tmp, "other.hsb")
+        with open(other, "wb") as f:
+            f.write(gzip.compress(moved + tar[end:].replace(hashlib.sha256(tar[:end]).hexdigest().encode(), hashlib.sha256(moved).hexdigest().encode(), 1), 1))
+        had = boxes()
+        rc, _, err = hs("import", other)
+        new = sorted(set(boxes()) - set(had))
+        mine += new
+        # Catches: another base image refused, or passed over in silence.
+        check("import from another base image and release warns of both, and goes on",
+              rc == 0 and "base image (" in err and "importing anyway" in err and "the bundle comes from" in err
+              and len(new) == 1 and status(new[0]) == "stopped", f"rc={rc} new={new} {err[-400:]}")
+        # Catches: a short or altered file taken as whole.
+        for what, data, want in [("cut short", whole[:len(whole) // 2], ""), ("with one byte changed", gzip.compress(bytes(flipped)), "digest")]:
+            bad = os.path.join(tmp, "bad.hsb")
+            with open(bad, "wb") as f:
+                f.write(data)
+            had = boxes()
+            rc, _, err = hs("import", bad)
+            left = boxes()
+            mine += sorted(set(left) - set(had))
+            check(f"import refuses a file {what}, and no sandbox is left", rc == 1 and want in err and left == had, f"rc={rc} {err[-300:]}")
+    finally:
+        for name in mine:
+            call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+        for f in os.listdir(tmp):
+            os.unlink(os.path.join(tmp, f))
+        os.rmdir(tmp)
+
+
 def smoke_cli_shapes(sock_path, hostside_bin):
     """Phase 16 (HS-169): `timed_out` always on an ended command, `logs --no-follow`, `resume --timeout`, `notices`: on a real guest, with the
     real CLI. The client's one kept place is this sandbox's (Phase 1c has deleted its own). Each check says what it would catch."""
@@ -7502,6 +7649,8 @@ def main():
                 [("broker log", args.broker_log), ("runner log", args.runner_log), ("gateway log", args.hostside_gateway_log)])
     if args.hostside_bin:
         smoke_cli_shapes(args.sock, args.hostside_bin)
+        if args.trusted_client_sock:
+            smoke_export_import(args.trusted_client_sock, args.hostside_bin)
     if args.env_client_sock:
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)

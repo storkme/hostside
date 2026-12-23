@@ -4,7 +4,7 @@
 # (docs/proposals/0003, sections 4 and 11; docs/engine.md is the spec):
 #
 #   a. the agent and the guest helpers, static (musl), stripped: image/hostside-agent,
-#      image/git-remote-cap, image/hostside-gateway-relay, image/hostside-cap-mcp, image/hostside-pty
+#      image/git-remote-cap, image/hostside-bundle, image/hostside-gateway-relay, image/hostside-cap-mcp, image/hostside-pty
 #   b. docker build -t sandbox-base:local image/
 #   c. docker export of a created container, untarred as root
 #   d. mke2fs -d: a sparse 4 GiB ext4 file, then e2fsck -fn
@@ -15,10 +15,10 @@
 #
 # From the environment, each optional:
 #   HOSTSIDE_IMAGE_TAG       the docker tag (default sandbox-base:local)
-#   CARGO_TARGET_DIR   cargo's own variable: where the five binaries are built
+#   CARGO_TARGET_DIR   cargo's own variable: where the six binaries are built
 #                      and taken from (default target/)
 #   HOSTSIDE_CARGO_LOCK      a file to hold an exclusive flock on while cargo runs
-#                      and its five binaries are copied out, and no longer: for
+#                      and its six binaries are copied out, and no longer: for
 #                      a machine where several checkouts share one target
 #                      directory, and so run one cargo at a time
 #   HOSTSIDE_AGENT_BUILD     the stamp the agent is built with, its `ready.build`
@@ -51,6 +51,7 @@ tag=${HOSTSIDE_IMAGE_TAG:-sandbox-base:local}   # a worker in its own worktree s
 agent_dir=image
 agent=$agent_dir/hostside-agent
 git_remote_cap=$agent_dir/git-remote-cap
+hostside_bundle=$agent_dir/hostside-bundle
 cap_relay=$agent_dir/hostside-gateway-relay
 cap_mcp=$agent_dir/hostside-cap-mcp
 hostside_pty=$agent_dir/hostside-pty
@@ -66,6 +67,7 @@ case "$(uname -m)" in
 esac
 agent_target=$target_dir/$musl_target/release/hostside-agent
 git_remote_cap_target=$target_dir/$musl_target/release/git-remote-cap
+hostside_bundle_target=$target_dir/$musl_target/release/hostside-bundle
 cap_relay_target=$target_dir/$musl_target/release/hostside-gateway-relay
 cap_mcp_target=$target_dir/$musl_target/release/hostside-cap-mcp
 hostside_pty_target=$target_dir/$musl_target/release/hostside-pty
@@ -100,7 +102,7 @@ if ! printf '%s' "$HOSTSIDE_AGENT_BUILD" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]
     echo "HOSTSIDE_AGENT_BUILD is not a word of at most 64 of [A-Za-z0-9._+-]: '$HOSTSIDE_AGENT_BUILD'" >&2
     exit 1
 fi
-# The five binaries are copied out under the same lock as the build, where a
+# The six binaries are copied out under the same lock as the build, where a
 # lock is asked for: in a shared target directory another checkout's build
 # would otherwise be free to replace them in between.
 build_agent() {
@@ -114,6 +116,7 @@ build_agent() {
     taskset -c 0-3 cargo build --release --locked -p hostside --bin hostside-pty --target "$musl_target" -j 4
     cp "$agent_target" "$agent"
     cp "$git_remote_cap_target" "$git_remote_cap"
+    cp "$hostside_bundle_target" "$hostside_bundle"
     cp "$cap_relay_target" "$cap_relay"
     cp "$cap_mcp_target" "$cap_mcp"
     cp "$hostside_pty_target" "$hostside_pty"
@@ -128,6 +131,7 @@ else
 fi
 strip "$agent"
 strip "$git_remote_cap"
+strip "$hostside_bundle"
 strip "$cap_relay"
 strip "$cap_mcp"
 strip "$hostside_pty"
@@ -199,7 +203,7 @@ docker run --rm --user sandbox --network none \
     test -d /work; test -x /usr/local/bin/hostside-agent; test -x /usr/local/bin/sb-agent; test -x /usr/local/bin/sb-cap-relay; test -x /usr/local/bin/git-remote-cap
     test -x /usr/local/bin/hostside-gateway-relay; hostside-gateway-relay --help | grep -q "^usage: hostside-gateway-relay"
     test -x /usr/local/bin/hostside-cap-mcp; hostside-cap-mcp --help | grep -q "^usage: hostside-cap-mcp"
-    test -x /usr/local/bin/hostside-pty; hostside-pty --help | grep -q "^usage: hostside-pty"
+    hostside-bundle --help | grep -q "^usage: hostside-bundle"; test -x /usr/local/bin/hostside-pty; hostside-pty --help | grep -q "^usage: hostside-pty"
     pip config list | grep -q "break-system-packages=.true."
     rustc --version; cargo --version; rustup --version 2>/dev/null | head -1
     # rustfmt and clippy run for this user too (rustup has their shims on PATH either way).
@@ -264,6 +268,7 @@ docker run --rm --user sandbox --network none \
 '
 printf 'hostside-agent:       %s bytes, build %s\n' "$(stat -c %s "$agent")" "$HOSTSIDE_AGENT_BUILD"
 printf 'git-remote-cap: %s bytes\n' "$(stat -c %s "$git_remote_cap")"
+printf 'hostside-bundle: %s bytes\n' "$(stat -c %s "$hostside_bundle")"
 printf 'hostside-gateway-relay:   %s bytes\n' "$(stat -c %s "$cap_relay")"
 printf 'hostside-cap-mcp:       %s bytes\n' "$(stat -c %s "$cap_mcp")"
 printf 'hostside-pty:   %s bytes\n' "$(stat -c %s "$hostside_pty")"

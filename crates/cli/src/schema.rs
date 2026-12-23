@@ -55,7 +55,7 @@ const EVERY_END: &[(End, &str)] = &[
     (Code(4), "environment build and up: not known whether a sandbox or the environment was made; git push: a call was sent and not answered, once anything may have changed"),
     (Code(EXIT_TIMED_OUT), "run or logs: the command reached its timeout and was killed"),
     (Code(EXIT_NOT_STARTED), "run or logs: the command could not be started (no exit code); shell: the sandbox's image has no /usr/local/bin/hostside-pty"),
-    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT; environment build, up, git push and git fetch: Ctrl-C, SIGTERM or SIGHUP"),
+    (Code(EXIT_INTERRUPTED), "run: interrupted by Ctrl-C (the command was sent SIGTERM); shell: ended by SIGINT; environment build, up, export, import, git push and git fetch: Ctrl-C, SIGTERM or SIGHUP"),
     (Code(128 + libc::SIGHUP), "shell: ended by SIGHUP, or the local terminal's input ended"),
     (Code(128 + libc::SIGQUIT), "shell: ended by SIGQUIT"),
     (Code(128 + libc::SIGTERM), "shell: ended by SIGTERM"),
@@ -71,6 +71,9 @@ const EVERY_END: &[(End, &str)] = &[
 /// is. Where the broker decides (`run --cwd`, `--timeout`), there is no entry: null.
 const DEFAULTS: &[(&str, &str, &str)] = &[
     ("new", "keep", "1d when no keep flag, no environment keeping default, the client may keep, and --env is absent; otherwise not applied"),
+    ("export", "max_size", "the sandbox's disk size plus a tenth"),
+    ("import", "keep", "1d when omitted (an imported sandbox is always kept); bare --keep takes the broker's longest expiry"),
+    ("import", "disk_mib", "the bundle's recorded disk_mib"),
     ("kill", "signal", "TERM"),
     ("forward", "listen_tcp", "127.0.0.1, and TARGET's port, when TARGET is a port"),
     ("extend", "ms", "the client's extend cap, as /v1/status names it"),
@@ -276,6 +279,32 @@ const TABLE: &[(&str, Io)] = &[
             human: "one line: `BOX stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`, then `; workspace kept` or `; not kept: the host will delete it`",
             json: "the sandbox's JSON as the broker answered it, with `usage`",
             ends: ORDINARY,
+        },
+    ),
+    (
+        "export",
+        Io {
+            human: "summary lines: sandbox size and file count (plus caches/paths left out), largest directories, and `wrote FILE, SIZE. It holds this sandbox's files and agent logs: keep it private.` (progress on stderr when it is a terminal)",
+            json: "one JSON object: file, sandbox, bytes, sha256, entries, unpacked_bytes, sockets, changed, left_out, largest, manifest",
+            ends: &[
+                DONE,
+                (Code(EXIT_REFUSED), "refused (existing file without --force, unwritable directory, broker older than 0.4.0, sandbox not kept/stopped or protected/held, null base, size limit, checksum/size mismatch, helper error, or broker refusal)"),
+                USAGE,
+                (Code(EXIT_INTERRUPTED), "Ctrl-C, SIGTERM or SIGHUP (partial file removed and sandbox stopped)"),
+            ],
+        },
+    ),
+    (
+        "import",
+        Io {
+            human: "summary lines: `BOX: imported from OLD (exported DATE, hostside VER, ARCH)`, optional labels, optional notes on grants/profiles/hosts or `/opt/bundle` the original used, and `stopped; start it with: hostside resume BOX` (progress on stderr when it is a terminal)",
+            json: "one JSON object: sandbox (the stopped sandbox as the broker answered it), manifest, entries, unpacked_bytes, missing_grants, missing_profiles, missing_allow, missing_bundle_disk",
+            ends: &[
+                DONE,
+                (Code(EXIT_REFUSED), "refused (bad bundle/manifest, unsupported format, arch or base mismatch, broker older than 0.4.0, helper error, marker mismatch, or broker refusal; any created sandbox is deleted)"),
+                USAGE,
+                (Code(EXIT_INTERRUPTED), "Ctrl-C, SIGTERM or SIGHUP (any created sandbox is deleted)"),
+            ],
         },
     ),
     ("rm", Io { human: "nothing on stdout; on stderr, `deleted BOX`", json: "nothing (a 204 has no body)", ends: ORDINARY }),

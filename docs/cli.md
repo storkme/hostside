@@ -128,7 +128,7 @@ that socket, answered.
 | 127 | `run` or `logs`: the command could not be started (no exit code); `shell`: the image has no `/usr/local/bin/hostside-pty` |
 | 3, 4 | `environment build` and `up`: a command of the build ended without success (3), or what a create or the save did is not known (4); *environment build*, below; `up` also has `git push`'s, below. `git push` and `git fetch`: git failed, locally or in the sandbox, with the end of its output (3); `git push`: a call was sent and not answered once anything may have changed (the upload, the update), so what the sandbox holds is not known (4), and the line says how to look, `hostside run BOX git -C /work/sandbox log -1`; `git fetch` never exits 4; *git push*, below |
 | 129, 131, 143 | `shell`: hostside itself was ended by SIGHUP (or the local terminal's input ended), SIGQUIT or SIGTERM, before the session opened or during it; the shell there was hung up |
-| 130 | `run`: interrupted by Ctrl-C (the command was sent SIGTERM); `shell`: ended by SIGINT, as above; `environment build` and `up`: Ctrl-C, SIGTERM or SIGHUP; `git push` and `git fetch`: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once) |
+| 130 | `run`: interrupted by Ctrl-C (the command was sent SIGTERM); `shell`: ended by SIGINT, as above; `environment build` and `up`: Ctrl-C, SIGTERM or SIGHUP; `export` and `import`: Ctrl-C, SIGTERM or SIGHUP (partial file removed and sandbox stopped, or new sandbox deleted); `git push` and `git fetch`: Ctrl-C, SIGTERM or SIGHUP, stopped between two of their steps (a second ends at once) |
 | 255 | an attached `run`, `logs` and `shell`: hostside, the broker or the stream failed (as ssh does): no socket, a refusal before the stream, an error line on the stream, a stream that broke; `shell` also when it disconnected (`~.`) |
 
 Durations are `90` (seconds), `500ms`, `30s`, `10m`, `2h`, `1h30m`, `2d`.
@@ -768,6 +768,30 @@ hostside stop sw-dev-1 && hostside protect sw-dev-1
 hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
 ```
+
+**`export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]`** and **`import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]`**: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (`.hsb`, gzip-compressed PAX tar, mode `0600`), carrying uncommitted work, coding-agent logs and installed packages.
+
+```console
+$ hostside stop sw-dev-4
+$ hostside export sw-dev-4 dev.hsb
+sw-dev-4: 1.6 GiB in 42,552 files; left out 610 MiB (/work/.cargo/registry, ...)
+largest: /work/sandbox 700 MiB, /work/.cache/ms-playwright 400 MiB
+wrote dev.hsb, 575 MiB. It holds this sandbox's files and agent logs: keep it private.
+```
+
+then, against the other host:
+
+```console
+$ hostside import dev.hsb --profile deps-npm
+sw-dev-1: imported from sw-dev-4 (exported 2026-12-22, hostside 0.4.0, x86_64)
+it was used with the grant gh.read, which this sandbox does not have
+stopped; start it with: hostside resume sw-dev-1
+```
+
+- **Export** requires a stopped, kept, unprotected, unheld sandbox whose broker reports non-null `arch` and `base` (0.4.0+) and whose own last-boot `base` is recorded (otherwise it refuses: `it has not run since the host was upgraded; run it once, stop it, and export again`). An existing `FILE` is refused before anything starts unless `--force` is given, and `FILE`'s directory must be writable. The CLI resumes the sandbox (without sending client-own capabilities or changing its stored timeout), runs `/usr/local/bin/hostside-bundle pack` as root over a `/stream` socket under `/run/bundle-<random>/s`, writes `FILE.part` (`0600`, `O_EXCL`; an old `0600` regular `.part` of yours is replaced), hashes as it writes, verifies the byte count and SHA-256 against the helper's summary line, syncs, renames `FILE.part` to `FILE`, syncs the directory, and stops the sandbox. Default caches (cargo, npm, pip, apt and Rust `target` directories under `/work/sandbox`) are left out unless `--with-caches` is passed; `--exclude PATH` (plain absolute guest path, repeated; `/`, `/work` and `/work/.sb` are refused) leaves out additional paths; `--label NAME=VALUE` (repeated) records user labels in the manifest; `--max-size SIZE` overrides the default transfer cap of the sandbox's disk size plus a tenth. Any failure or Ctrl-C removes `FILE.part` and stops the sandbox again (leaving an existing `FILE` untouched).
+- **Import** decodes the bundle's gzip start and first tar header locally (bounded to 1 MiB for `manifest.json`), checks `format` (1), and `arch` (exact match, no override), and creates a new kept sandbox (`task` `import`) with the network, grant, size, timeout, keeping and wait options as `new` takes them (`--disk` defaults to the bundle's recorded `disk_mib`, `--keep` defaults to `1d` when omitted; no `--env`, no `--label`, no `--no-keep`, and no client-own `own` capabilities). The CLI streams the exact file size into `/usr/local/bin/hostside-bundle unpack` as root (failing if the file's size changes, and keeping its half of the stream open until the helper finishes), stops the sandbox, resumes it so the guest agent applies `/work/.sb/import` before mounting the root overlay, reads `/work/.sb/imported` as root to confirm it matches the manifest, checks `/opt/bundle` if the source had one mounted, and stops the sandbox. Any failure or Ctrl-C after creation deletes the new sandbox and says so (naming the sandbox if deletion fails).
+- **Another base image** is a warning on stderr, naming both, and the import goes on: each host builds its own image, so two hosts usually differ, on the same release too. What that means in practice: if packages were installed with `apt`, the bundle brings the old host's list of installed packages, so `apt` and `dpkg` may call a package of this image missing, or name an older version; installing and upgrading still work. When the two guests also run different systems or releases (`ubuntu 22.04` and `ubuntu 24.04`), a second warning says so: that move has not been tried, and what was installed or built there may not work. With `--json` the two images are in the summary as `manifest.recorded.base` and `sandbox.base`.
+- **Long transfers and progress**: while an export or import streams, whenever under five minutes remain on the session, `hostside` asks `extend` for ten minutes (falling back to one minute if refused; if both are refused or gain no time, the transfer goes on and names the limit if it fails). Progress is drawn on stderr only when stderr is a terminal and `--json` is not set. `--json` prints one JSON summary object on stdout (`file`, `sandbox`, `bytes`, `sha256`, `entries`, `unpacked_bytes`, `sockets`, `changed`, `left_out`, `largest`, `manifest` for `export`; `sandbox`, `manifest`, `entries`, `unpacked_bytes`, `missing_grants`, `missing_profiles`, `missing_allow`, `missing_bundle_disk` for `import`). Exit 0 done; 1 refused or failed; 2 usage error; 130 interrupted by Ctrl-C, SIGTERM or SIGHUP.
 
 **`environment save NAME BOX [OPTIONS]`**, **`environment ls`**,
 **`environment show NAME`**, **`environment rm NAME`**: your environments, a

@@ -35,8 +35,11 @@ LimitNOFILE=65536
 # and every proxy is in the subtree, so the service's end is theirs (H-7: a guest does not
 # outlive its runner); their disks are not.
 Delegate=yes
-KillMode=control-group
-TimeoutStopSec=15
+# A stop signals the runner alone (mixed): it halts every guest, so that each writes its disk
+# out, and exits. Whatever is left of the subtree is SIGKILLed then. The runner gives its guests
+# 30 s together; TimeoutStopSec is over that, and SIGKILLs everything if the runner itself hangs.
+KillMode=mixed
+TimeoutStopSec=45
 
 # Below the host's other units: the runner's guests come last.
 # MemoryMax bounds the whole subtree: every guest's Firecracker (mem_mib + vmm_overhead_mib),

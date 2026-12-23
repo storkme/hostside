@@ -324,8 +324,11 @@ the two operator tmpfiles files, the state directories and their
 contents, the users and the uids they were given. Nothing is restarted:
 a running service keeps its old binary until <code>sudo systemctl restart</code>
 names it, a stopped one starts at the same command, and a restart of
-<code>hostside-runner</code> ends every guest (<code>KillMode=control-group</code>); run <code>--check</code>
-first. A unit is replaced as <code>deploy/</code> has it, so an edit
+<code>hostside-runner</code> ends every guest: it halts each first, so that a kept
+workspace holds what was written, but a runner of 0.3.0 or earlier does not, so
+before upgrading from one, <code>hostside stop</code> the sandboxes you keep. Run <code>--check</code>
+first, and start no sandbox between the install and the restart: the image is
+already the new one and the runner still the old one. A unit is replaced as <code>deploy/</code> has it, so an edit
 made in <code>/etc/systemd/system/&lt;unit&gt;.service</code> is lost at the next install:
 change one by a drop-in, <code>sudo systemctl edit &lt;unit&gt;</code>, which the script
 never touches. Rolling back is the earlier build, installed the same way.</p>
@@ -389,9 +392,9 @@ sudo scripts/install.sh --migrate
 <pre tabindex="0"><code class="language-sh">sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 </code></pre>
 <p><code>--uninstall</code> stops and disables <code>hostsided</code>, <code>hostside-gateway</code>, then
-<code>hostside-runner</code>: stopping <code>hostside-runner</code> ends every guest, since its unit kills
-the whole control group (<code>KillMode=control-group</code>), the guests' proxies
-with it. It then removes the ten binaries,
+<code>hostside-runner</code>: stopping <code>hostside-runner</code> ends every guest. It halts them, and
+the unit leaves nothing of its control group running (<code>KillMode=mixed</code>), the
+guests' proxies among it. It then removes the ten binaries,
 the <code>/opt</code> directories once empty, the three units,
 <code>/etc/tmpfiles.d/hostside.conf</code>,
 <code>/etc/tmpfiles.d/hostside-gateway.conf</code>, the sysusers snippet and the empty

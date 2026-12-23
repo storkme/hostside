@@ -847,6 +847,12 @@ pub struct FakeBehaviours {
     pub exit_without_status: bool,
     /// `halt` does nothing: the grace and SIGKILL are what ends the guest.
     pub ignore_halt: bool,
+    /// `revoke_cap_front` fails.
+    pub revoke_fails: bool,
+    /// How long `set_policy` takes.
+    pub policy_takes: Duration,
+    /// As `ignore_halt`, for the one guest of this id.
+    pub ignore_halt_of: Option<String>,
     /// SIGKILL does nothing either: an uninterruptible process; the slot must stay taken.
     pub ignore_kill: bool,
     /// `hostside-gateway-front` survives SIGKILL at finish, quarantining the slot (`H-11`).
@@ -909,6 +915,8 @@ pub struct FakeState {
     pub cleared: Mutex<Vec<String>>,
     /// `revoke_cap_front` calls received.
     pub cap_revokes: AtomicU64,
+    /// How many of them had come when each halt was asked for.
+    pub revokes_at_halt: Mutex<Vec<u64>>,
     /// Connections the fake vsocks took, and the `CONNECT` lines that came on them.
     pub vsock_connections: AtomicU64,
     pub vsock_connect_lines: AtomicU64,
@@ -945,6 +953,7 @@ impl FakeLauncher {
                 finishes: AtomicU64::new(0),
                 cleared: Mutex::new(Vec::new()),
                 cap_revokes: AtomicU64::new(0),
+                revokes_at_halt: Mutex::new(Vec::new()),
                 vsock_connections: AtomicU64::new(0),
                 vsock_connect_lines: AtomicU64::new(0),
                 boots: Mutex::new(Vec::new()),
@@ -1031,9 +1040,10 @@ pub struct FakeGuest {
 impl GuestHandle for FakeGuest {
     fn halt(&self, _ack: Duration) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
+            self.state.revokes_at_halt.lock().unwrap().push(self.state.cap_revokes.load(Ordering::SeqCst));
             self.state.halts.fetch_add(1, Ordering::SeqCst);
             let b = self.state.behaviours.lock().unwrap().clone();
-            if b.ignore_halt {
+            if b.ignore_halt || b.ignore_halt_of.as_deref() == Some(self.id.as_str()) {
                 return Ok(());
             }
             let tx = self.exit_tx.clone();
@@ -1062,12 +1072,19 @@ impl GuestHandle for FakeGuest {
     }
 
     fn set_policy(&self, _policy: &Policy) -> BoxFut<'_, Result<(), String>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            let takes = self.state.behaviours.lock().unwrap().policy_takes;
+            tokio::time::sleep(takes).await;
+            Ok(())
+        })
     }
 
     fn revoke_cap_front(&self) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
             self.state.cap_revokes.fetch_add(1, Ordering::SeqCst);
+            if self.state.behaviours.lock().unwrap().revoke_fails {
+                return Err("the front does not revoke (fake)".into());
+            }
             Ok(())
         })
     }

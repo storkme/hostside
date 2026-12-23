@@ -6,11 +6,12 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hostside_runner::api;
 use hostside_runner::config::Config;
 use hostside_runner::launcher::{Launcher, RealLauncher};
-use hostside_runner::runtime::Runtime;
+use hostside_runner::runtime::{Runtime, STOP_BOUND};
 
 
 fn main() {
@@ -105,6 +106,9 @@ fn main() {
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hostside-runner").build().expect("the tokio runtime");
     runtime.block_on(serve(cfg));
+    // Not waited for without end: a blocking task still at work would hold the exit past the
+    // unit's stop timeout.
+    runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
 fn usage(msg: &str) -> ! {
@@ -153,13 +157,37 @@ async fn serve(cfg: Config) {
     if !hostside_runner::linux::kvm_present() {
         tracing::warn!("/dev/kvm is not a character device: no sandbox can start until it is (see docs/install.md section 1)");
     }
+    // Caught from here only: a SIGTERM while the runner is still starting (the image's hash,
+    // the reconciliation) ends it at once, by the signal's default.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM can be caught");
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).expect("SIGINT can be caught");
     let server = axum::serve(listener, router);
-    tokio::select! {
-        r = server => tracing::error!("the API server ended: {r:?}"),
-        _ = term.recv() => tracing::info!("SIGTERM: stopping (the guests end with the runner's cgroup)"),
-        _ = int.recv() => tracing::info!("SIGINT: stopping"),
+    // The server, and its listening socket with it, goes with this `select`: a new call is
+    // refused at the connect, as when the runner is down.
+    let signalled = tokio::select! {
+        r = server => {
+            tracing::error!("the API server ended: {r:?}");
+            false
+        }
+        _ = term.recv() => {
+            tracing::info!("SIGTERM: stopping, the running guests are ended first");
+            true
+        }
+        _ = int.recv() => {
+            tracing::info!("SIGINT: stopping, the running guests are ended first");
+            true
+        }
+    };
+    if signalled {
+        tokio::select! {
+            left = rt.stop_all(STOP_BOUND) => {
+                if !left.is_empty() {
+                    tracing::warn!(guests = ?left, bound_secs = STOP_BOUND.as_secs(), "guests not ended in time: they end with the runner");
+                }
+            }
+            _ = term.recv() => tracing::warn!("a second signal: exiting with guests still ending"),
+            _ = int.recv() => tracing::warn!("a second signal: exiting with guests still ending"),
+        }
     }
     tracing::info!(refused = refused.load(Ordering::Relaxed), "hostside-runner stops");
 }

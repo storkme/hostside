@@ -661,8 +661,10 @@ build each guest's jail, and drops every guest to a uid of its own. The unit
   kernel over netlink: found missing deploying on the first host). The devices stay as the host has them: a device filter
   would have to allow the `mknod` of four nodes the jailer makes, and is left
   for a trial on the host with the syscall filter.
-- `Delegate=yes` for its cgroup subtree, `KillMode=control-group` (guests and
-  proxies do not outlive their runner: the unit's end is theirs), `CPUWeight=40`
+- `Delegate=yes` for its cgroup subtree, `KillMode=mixed` and
+  `TimeoutStopSec=45` (a stop signals the runner alone, which halts its guests:
+  *A runner that stops*; whatever is left of the subtree is SIGKILLed once it has
+  exited, so guests and proxies do not outlive their runner), `CPUWeight=40`
   and `MemoryMax=6G` in the example (below the bot's and the other services'
   units). `MemoryMax` bounds the whole subtree:
   every guest's Firecracker (`mem_mib + vmm_overhead_mib`), every proxy
@@ -694,8 +696,8 @@ proxy. The signal is armed *after* the uid changes (the kernel clears it when
 the credentials change), so it holds for the proxies and ends them with the
 runner (shown in the proof: 50 ms after the runner's SIGKILL). For the guests
 it cannot hold: the jailer's own `setuid` clears it on the way to Firecracker.
-What ends a guest whose runner died is its cgroup: systemd's
-`KillMode=control-group`, and where that is not there (a runner killed
+What ends a guest whose runner died is its cgroup: systemd's SIGKILL of the
+unit's subtree, and where that is not there (a runner killed
 outright, the proof's docker), the next runner's start kills whatever still
 runs in the stale cgroups (`cgroup.kill`) before it removes them.
 
@@ -903,8 +905,8 @@ that begins just as they finish and is waited for through its whole 123 s,
 is 183 s, and 5 s more a slot for the counts' reconnect. A read past the
 broker's own 180 s is `internal` too.
 Otherwise they are its record's `last_end.usage` (`live: false`; empty
-before its first end). An end that a runner's restart made (`runner_restart`)
-read nothing, one whose proxy never gave its counters (or that took up an end
+before its first end). An end that a runner's start recorded (`runner_restart`
+of a runner that was killed) read nothing, one whose proxy never gave its counters (or that took up an end
 which had taken them, *An end that stops half-way*) read no names, and the
 end of a capability-enabled guest whose slot's `clear` was never
 acknowledged read no caps (with no grants too: the gateway counts a guest's
@@ -940,9 +942,9 @@ records, however it ended.
 A running guest's are not read while it runs, as no other stopped-guest-only
 call is (`conflict`); a read changes nothing and logs nothing of them. The
 file's content is the record's and the route's alone: never the log, never
-a guest object, never `counters`. A runner's restart under a session ends it
-as `runner_restart` with its proxy gone: its file says `lost`, if the session
-kept records. `not_found` for an id with no guest.
+a guest object, never `counters`. A runner killed under a session: the next
+start ends it as `runner_restart` with its proxy gone, its file says `lost`, if
+the session kept records. `not_found` for an id with no guest.
 
 **What a delete keeps.** A delete with `?keep_until_ms=<unix ms>` in the
 future moves the guest's `console.log` and `console.cut` into
@@ -1310,6 +1312,54 @@ end), `runner_restart`. A task per running guest watches the process, the
 clock and the deadline, so a guest that ends on its own is `crash` even if
 nobody asks.
 
+**A runner that stops** (SIGTERM or SIGINT: a restart of the service, an
+upgrade, a host's shutdown) halts its guests before it exits, so that what each
+has written is on its disk; a guest that is killed instead loses what it had not
+yet written out, some 30 s of writes. It closes its listening socket, so that a
+new call finds no runner, and a create or a start on a connection already open
+is refused (`internal`, `the runner is stopping`) unless its boot has begun. Then every running guest is ended as any other end (*Ending a
+guest*), all at once and each under its turn, so that a call under way on a
+guest finishes first (a boot among them, without its wait for the image's
+hash). `last_end.reason` is `runner_restart`, with the session's counts and CPU
+read as at any end; `killed` where the grace ran out. If the gateway does not
+answer the clear in time, the front is revoked all the same before the halt, the
+session's counts are lost, and the clear is sent again; a front that will not
+revoke is killed, and if it will not go either, the guest is killed with no halt. A call to the capability
+gateway that would hold a halt up (the slot's clear before it, and a change of
+grants or keys under way on the guest), and a change of names waiting on the
+guest's proxy, is waited for 5 s of the stop at most; a
+change given up on, or still waiting for its guest's turn, is `internal`, `the
+runner is stopping`.
+
+The runner waits 30 s at most for all of them, then exits, and a guest not
+ended by then ends with it: the next start records it as `runner_restart`, as
+below. Where the 30 s comes from, at the defaults, for a guest that ignores its
+halt: 2 s to reach its agent, `halt_ack_secs` (2 s) for the answer,
+`halt_grace_secs` (10 s), and 5 s for the SIGKILL, 19 s; before that, up to 5 s
+for a gateway that does not answer the clear; after it, the end's last steps
+(the proxy's and the front's shutdown, the console, the guest's cgroup), which
+take under a second when those processes answer. The 30 s is not the sum of
+every step's own limit: a proxy or a front that hangs at its shutdown can take
+an end past it, after the guest has halted or been killed. The unit's
+`TimeoutStopSec`, 45 s, is over the 30 s and the runner's own exit (2 s), and
+SIGKILLs everything only if the runner itself hangs.
+
+A longer `halt_grace_secs` changes neither number: it holds for every other end,
+and in the runner's stop a guest has, of it, what is left of the 30 s (about
+20 s when nothing else is slow). One that needs more is cut off, as at a kill.
+Raising it past that for the stop too would need both numbers raised.
+
+A runner that is still starting (hashing the image, reconciling) exits at once
+on either signal. A second SIGTERM or SIGINT during a stop exits at once. A
+runner that is SIGKILLed, or a host that loses power, halts nothing.
+
+Under a unit from before this (`KillMode=control-group`), guests and proxies
+get the signal when the runner does, so nothing is saved. A runner from before
+this exits without halting under either unit. `scripts/install.sh` puts the new
+unit in place and reloads systemd before the restart, but the runner that the
+restart stops is still the old one: before an upgrade from 0.3.0 or earlier,
+`hostside stop` the sandboxes whose workspaces you keep.
+
 **A runner that starts**, with capabilities on, takes its range of
 capability uids before any of this (above: a second runner over an
 overlapping range never gets here). It finds what the last one left: a record whose disk
@@ -1333,7 +1383,7 @@ guest's record where it does not (under the unit's `ProtectProc=invisible`
 it does not); where neither says, **every** slot is kept taken (fail
 closed), with an error in the log. Guests
 and proxies do not outlive their runner in a systemd start
-(`KillMode=control-group`); after a runner killed outright the proxies end
+(`KillMode=mixed`); after a runner killed outright the proxies end
 with it and the guests with the next runner's start; disks do.
 
 ### The API
@@ -1376,7 +1426,7 @@ before the guest's turn is free: until the jailer has joined `guests/<id>`
 ties the process to the guest, and the `delete` that clears the guest by its
 cgroups would not see it. A runner that stops ends such a jailer with
 itself (the parent-death signal holds until the jailer's `setuid`, and the
-unit's `KillMode=control-group`).
+unit kills what is left of its subtree).
 
 Errors are `{"error":{"code","message"}}`, with a closed `code`:
 `bad_request` (400; a deadline already past adds `"reason": "deadline_in_the_past"`: on a boot, including a start that waited for the guest's turn, and on `POST /v1/vms/:id/deadline`), `not_found` (404), `exists` (409), `conflict` (409: the
@@ -1539,7 +1589,7 @@ proxy that was taken over writes nothing else into the record; `caps`, the per-c
 likewise for the broker's private audit (ADR-0009), in the answer and the
 record (root's `meta.json`, until the guest's next end or its delete) and
 nowhere else. An end the runner did not see the proxy's last counters of
-(`runner_restart`) has no bytes and no names, and says `counts_lost: true`
+(the `runner_restart` of a runner that was killed) has no bytes and no names, and says `counts_lost: true`
 (left out when false), so its empty names are never read as a session that
 asked for none; so does an end whose proxy never gave its counters (killed,
 ended or deaf before its first counters answer: a read's or the

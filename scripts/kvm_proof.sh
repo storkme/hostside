@@ -1993,10 +1993,55 @@ SHEOF
     # hashes the read-only host file. Before the live check boots from it, it must be the file the log printed.
     check_copy /var/lib/hostside-runner/images/sandbox-base.ext4 sandbox-base.ext4
 
+    prove_runner_stop
+
     if [ -n "${HOSTSIDE_LIVE_CHECK:-}" ]; then
         run_live_check
     fi
     proof_files_checked
+}
+
+# HS-256: a runner that is stopped halts its guests first, so what a guest has written is on its
+# disk. A file written in a kept sandbox, with no sync, then SIGTERM to the runner at once: the
+# guest's own writeback would not have come for some 30 s. What the unit does after the runner
+# has exited, SIGKILL of the rest of its subtree (KillMode=mixed), is done by hand here; the
+# unit itself, and systemd's part, are not under proof.
+prove_runner_stop() {
+    local sock=/run/hostside/nocap/api.sock cli=/opt/hostside/hostside box want got
+    box=$("$cli" --sock "$sock" new --keep)
+    want=$("$cli" --sock "$sock" run "$box" sh -c 'head -c 1048576 /dev/urandom > /work/halt-proof && sha256sum < /work/halt-proof')
+    kill -TERM "$RUNNER_PID"
+    wait "$RUNNER_PID" || { echo "FAIL the runner did not exit cleanly on SIGTERM"; exit 1; }
+    echo 1 > /sys/fs/cgroup/runner/cgroup.kill
+    while [ -n "$(find /sys/fs/cgroup/runner -name cgroup.procs -exec cat {} +)" ]; do sleep 0.05; done
+    # A new cgroup for the new runner, as systemd makes one: the old one has its controllers enabled, and takes no process.
+    find /sys/fs/cgroup/runner -depth -type d -exec rmdir {} \;
+    mkdir /sys/fs/cgroup/runner
+    # The old socket's file stays behind: gone first, so that wait_ready waits for the new runner's.
+    rm -f /run/hostside-runner/api.sock
+    # A SIGTERM to a runner that is still starting (it hashes the image before it serves) ends it at once.
+    (echo $BASHPID > /sys/fs/cgroup/runner/cgroup.procs; exec env RUST_LOG=info /opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml) >> /tmp/runner.log 2>&1 &
+    RUNNER_PID=$!
+    sleep 0.3
+    local t0=$SECONDS
+    kill -TERM "$RUNNER_PID"
+    wait "$RUNNER_PID" || true
+    [ $((SECONDS - t0)) -le 5 ] || { echo "FAIL a runner that was starting took $((SECONDS - t0)) s to exit on SIGTERM"; exit 1; }
+    echo "ok a runner that is starting exits at once on SIGTERM"
+    find /sys/fs/cgroup/runner -depth -type d -exec rmdir {} \;
+    mkdir /sys/fs/cgroup/runner
+    rm -f /run/hostside-runner/api.sock
+    (echo $BASHPID > /sys/fs/cgroup/runner/cgroup.procs; exec env RUST_LOG=info /opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml) >> /tmp/runner.log 2>&1 &
+    RUNNER_PID=$!
+    wait_ready hostside-runner "$RUNNER_PID" 50 /run/hostside-runner/api.sock
+    "$cli" --sock "$sock" resume "$box" > /dev/null
+    got=$("$cli" --sock "$sock" run "$box" sh -c 'sha256sum < /work/halt-proof') || got="unreadable"
+    if [ "$got" != "$want" ]; then
+        echo "FAIL a file written just before the runner's stop is not intact after a resume: wrote $want, read $got"
+        exit 1
+    fi
+    "$cli" --sock "$sock" rm "$box" > /dev/null
+    echo "ok a file written just before the runner's SIGTERM is intact after the resume"
 }
 
 # HOSTSIDE_HOLD: the stack is up; say how to use it, and wait for the stop.

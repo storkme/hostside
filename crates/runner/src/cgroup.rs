@@ -189,7 +189,7 @@ impl Cgroups {
     /// At a start: every guest's, proxy's, and cap_front's cgroup that the last runner left goes. Whatever
     /// still runs in one is killed through it first (`cgroup.kill`): a guest's parent-death
     /// signal does not survive the jailer's own `setuid`, so a runner killed outright (where
-    /// no `KillMode=control-group` is there to end its cgroup) leaves its guests running, and
+    /// no systemd unit is there to end its cgroup) leaves its guests running, and
     /// this is what ends them. Returns how many cgroups went, and for every one that would not
     /// empty, its guest's id and the pids still in it (a process that survived SIGKILL holds
     /// its slot's uid: the caller keeps that slot taken).

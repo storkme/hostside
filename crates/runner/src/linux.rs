@@ -392,7 +392,7 @@ impl ProxyDrop {
 /// signal (SIGKILL), which holds only until the jailer's own `setuid` clears
 /// it (a jailer that hangs before that still ends with its runner), and the
 /// same check that the parent is still there. Guests are ended by their
-/// cgroup: `KillMode=control-group`, or the next runner's start.
+/// cgroup: the unit's end (`KillMode=mixed`, once the runner has exited), or the next runner's start.
 pub struct JailerDrop {
     pub parent_pid: libc::pid_t,
 }

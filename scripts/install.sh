@@ -2040,7 +2040,7 @@ run_uninstall() {
     fi
 
     # Stop/disable order: broker, cap, then runner (stopping hostside-runner ends
-    # every guest because hostside-runner.service uses KillMode=control-group).
+    # every guest: the runner halts them first, and the unit leaves no process of its cgroup).
     local units=(
         hostsided.service
         hostside-gateway.service

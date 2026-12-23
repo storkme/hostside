@@ -28,6 +28,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// How long a SIGKILL is given to end a process.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+/// The longest the runner's own stop waits for its guests' ends (`stop_all`), all of them
+/// together: they run in parallel. It is under the unit's `TimeoutStopSec`
+/// (deploy/hostside-runner.service), and far over an end whose guest ignores its halt at the
+/// default `halt_grace_secs`. A guest not ended by then ends with the runner, as at a kill.
+pub const STOP_BOUND: Duration = Duration::from_secs(30);
+/// What a create or a start is told while the runner stops.
+const STOPPING: &str = "the runner is stopping";
 
 /// The longest an end takes, past its halt's ack and grace: what a network read that finds a
 /// session ending waits for before it gives up (HS-59). Each part is a step's own limit, in
@@ -110,6 +117,8 @@ pub enum Trigger {
     Deadline,
     /// The process ended on its own.
     Crash,
+    /// The runner itself is stopping (`stop_all`).
+    Shutdown,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -151,6 +160,8 @@ pub struct Runtime {
     kept: Mutex<()>,
     /// The image's hash and the identity it was made at (`image.rs`).
     pub image: crate::image::ImageHash,
+    /// True once the runner's own stop has begun (`stop_all`): nothing boots after it.
+    stopping: watch::Sender<bool>,
 }
 
 /// The slots (uids and CIDs) and the memory budget their holders have taken: one lock, so a
@@ -383,11 +394,58 @@ impl Runtime {
             reserved: std::sync::Mutex::new(0),
             kept: Mutex::new(()),
             image: crate::image::ImageHash::new(image_path),
+            stopping: watch::Sender::new(false),
         })
     }
 
     pub fn state_dir(&self) -> &Path {
         &self.cfg.state_dir
+    }
+
+    // ---------------------------------------------------------------- the runner's own stop
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// The runner's stop (docs/runner.md, *A runner that stops*): from here no create or start
+    /// boots anything, and every running guest is ended through `end`, each under its turn, all
+    /// at once, so that a guest that hangs delays no other's halt. A call that holds a guest's
+    /// turn (a boot, a stop, a delete) is let finish first. Waits `bound` at most, and answers
+    /// the ids of the guests not ended by then.
+    pub async fn stop_all(self: &Arc<Self>, bound: Duration) -> Vec<String> {
+        self.stopping.send_replace(true);
+        // Read after the mark: a create claims its id under the map's lock and judges the mark
+        // there, so it is either in this list or refused.
+        let mut ends = tokio::task::JoinSet::new();
+        for guest in self.guests() {
+            let rt = self.clone();
+            ends.spawn(async move {
+                let _turn = guest.turn.lock().await;
+                if guest.live().is_some() || guest.ending().is_some() {
+                    rt.end(&guest, Trigger::Shutdown).await;
+                }
+            });
+        }
+        let _ = tokio::time::timeout(bound, async { while ends.join_next().await.is_some() {} }).await;
+        ends.detach_all();
+        let mut left: Vec<String> = self.guests().iter().filter(|g| g.live().is_some() || g.ending().is_some()).map(|g| g.id.clone()).collect();
+        left.sort();
+        left
+    }
+
+    /// `call` to the gateway, as an end waits for it: to its answer, or, once the runner is
+    /// stopping (before the call or while it waits), 5 s more. `None` is no answer in that
+    /// time. So a gateway that hangs does not hold a guest's halt past the stop's bound.
+    async fn while_not_stopping_for_long<T>(&self, call: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut stopping = self.stopping.subscribe();
+        tokio::select! {
+            answer = call => Some(answer),
+            _ = async {
+                let _ = stopping.wait_for(|s| *s).await;
+                tokio::time::sleep(crate::cap::REG_REPLY_TIMEOUT).await;
+            } => None,
+        }
     }
 
     // ---------------------------------------------------------------- the map and the slots
@@ -835,13 +893,21 @@ impl Runtime {
         // next boot). A launcher that could not say what it linked, or a file that cannot be
         // hashed, leaves it null: never a guess from the configured path.
         let image = match &booted_image {
-            Some(linked) => match tokio::time::timeout_at(deadline, self.image.of_linked(linked)).await {
-                Ok(hash) => hash,
-                Err(_) => {
-                    tracing::warn!(id = %guest.id, "the image's hash was not done by the guest's deadline: its image is null");
-                    None
+            Some(linked) => {
+                // Not waited for once the runner is stopping: this call holds the guest's turn,
+                // which the stop needs to halt it.
+                let mut stopping = self.stopping.subscribe();
+                tokio::select! {
+                    hash = tokio::time::timeout_at(deadline, self.image.of_linked(linked)) => match hash {
+                        Ok(hash) => hash,
+                        Err(_) => {
+                            tracing::warn!(id = %guest.id, "the image's hash was not done by the guest's deadline: its image is null");
+                            None
+                        }
+                    },
+                    _ = stopping.wait_for(|s| *s) => None,
                 }
-            },
+            }
             None => {
                 tracing::warn!(id = %guest.id, "the launcher could not read the image its jail linked: the guest's image is null");
                 None
@@ -978,7 +1044,9 @@ impl Runtime {
             let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
             let refused = {
                 let map = self.guests.read().unwrap();
-                if map.contains_key(&req.id) {
+                if self.is_stopping() {
+                    Some(ApiError::internal(STOPPING))
+                } else if map.contains_key(&req.id) {
                     Some(ApiError::exists("a guest of this id is already there"))
                 } else if self.slot_kept_by(&req.id) {
                     // A slot kept under this id, with no guest of it in the map, is an earlier
@@ -1001,6 +1069,11 @@ impl Runtime {
                 return Err(ApiError::internal("a console kept of an earlier guest of this id could not be removed"));
             }
             let mut map = self.guests.write().unwrap();
+            if self.is_stopping() {
+                drop(map);
+                self.unreserve(size);
+                return Err(ApiError::internal(STOPPING));
+            }
             if map.contains_key(&req.id) {
                 drop(map);
                 self.unreserve(size);
@@ -1079,6 +1152,12 @@ impl Runtime {
                 return Err(Self::registration_failed(e, &grants, sent_own));
             }
         }
+        // The last look before the boot, after the waits for the disk and the gateway. A slot
+        // registered is not cleared here: the runner's exit ends the connection that holds it.
+        if self.is_stopping() {
+            undo(self, Some(slot), true);
+            return Err(ApiError::internal(STOPPING));
+        }
         let booted = self
             .boot(
                 &guest,
@@ -1135,6 +1214,11 @@ impl Runtime {
         let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
         let deadline = Self::deadline_at(req.deadline_ms)?;
         let _turn = self.turn_of(&guest).await?;
+        // Under the turn: the stop takes this turn after marking, so a start that reads no mark
+        // here has booted before the stop looks at the guest.
+        if self.is_stopping() {
+            return Err(ApiError::internal(STOPPING));
+        }
         match guest.state() {
             State::Stopped => {}
             State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
@@ -1195,6 +1279,16 @@ impl Runtime {
                 self.free_slot(slot.n, id);
                 return Err(Self::registration_failed(e, &grants, sent_own));
             }
+        }
+        // As a create's last look: the gateway may have taken a while.
+        if self.is_stopping() {
+            guest.update(|m| {
+                m.state = State::Stopped;
+                m.slot = None;
+            });
+            guest.persist();
+            self.free_slot(slot.n, id);
+            return Err(ApiError::internal(STOPPING));
         }
         let booted = self
             .boot(
@@ -1275,14 +1369,28 @@ impl Runtime {
         // so a stopping or revoked guest cannot spend grants during the shutdown window.
         let (caps, clear_acked) = if live.cap_enabled {
             match &self.cap_registry {
-                Some(reg) => reg.clear_status(live.slot.n).await,
+                Some(reg) => self.while_not_stopping_for_long(reg.clear_status(live.slot.n)).await.unwrap_or_else(|| (BTreeMap::new(), false)),
                 None => (BTreeMap::new(), true),
             }
         } else {
             (BTreeMap::new(), true)
         };
+        // Set where the guest's capabilities could not be cut: it is killed with no halt.
+        let mut no_halt = false;
         if live.cap_enabled {
-            let _ = live.handle.revoke_cap_front().await;
+            let revoked = live.handle.revoke_cap_front().await;
+            // A clear given up on in the runner's stop leaves the gateway maybe still honouring
+            // the slot: then the front is the one cut, and one that will not revoke is killed.
+            // Where the front will not go either, the guest is killed: it is not given a halt's
+            // grace with capabilities it may still spend.
+            if let (Err(e), false, true) = (&revoked, clear_acked, self.is_stopping()) {
+                tracing::error!(id = %id, error = %e, "hostside-gateway-front did not revoke and the slot is not cleared: killed");
+                let front_gone = match &self.cg {
+                    Some(cg) => cg.kill_cap_front(&id).await,
+                    None => false,
+                };
+                no_halt = !front_gone;
+            }
         }
         let already_exited = live.handle.exit_now().exited();
         // An end that takes up one that stopped half-way keeps that one's reason: the process
@@ -1290,7 +1398,11 @@ impl Runtime {
         // now (a delete, the deadline) is not what ended the session.
         let mut reason = match (begun, trigger) {
             (Some(reason), _) => reason,
+            // A process gone while the runner stops went with the stop: under a unit that
+            // signals the whole control group, it has the signal when the runner does.
+            (None, _) if already_exited && self.is_stopping() => REASON_RESTART,
             (None, _) if already_exited => REASON_CRASH,
+            (None, Trigger::Shutdown) => REASON_RESTART,
             (None, Trigger::Stop | Trigger::Delete) => REASON_HALT,
             (None, Trigger::Deadline) => REASON_DEADLINE,
             (None, Trigger::Crash) => REASON_CRASH,
@@ -1298,11 +1410,17 @@ impl Runtime {
         guest.ending_for(reason);
         let mut slot_stays = false;
         if !already_exited {
-            if let Err(e) = live.handle.halt(lim.halt_ack()).await {
-                tracing::warn!(id = %id, error = %e, "halt was not acked");
+            if !no_halt {
+                if let Err(e) = live.handle.halt(lim.halt_ack()).await {
+                    tracing::warn!(id = %id, error = %e, "halt was not acked");
+                }
             }
-            if !live.handle.wait_exit(lim.halt_grace()).await.exited() {
-                tracing::warn!(id = %id, "the grace ran out: SIGKILL");
+            if no_halt || !live.handle.wait_exit(lim.halt_grace()).await.exited() {
+                if no_halt {
+                    tracing::warn!(id = %id, "hostside-gateway-front is not gone: SIGKILL with no halt");
+                } else {
+                    tracing::warn!(id = %id, "the grace ran out: SIGKILL");
+                }
                 let _ = live.handle.kill();
                 reason = REASON_KILLED;
                 guest.ending_for(reason);
@@ -1350,7 +1468,14 @@ impl Runtime {
         // connection, or found it ended, and the gateway drops a connection's slots, counters and all.
         if live.cap_enabled && !clear_acked {
             if let Some(reg) = &self.cap_registry {
-                let _ = reg.clear(live.slot.n).await;
+                // In a task of its own, so that it is sent however long the wait here is. In
+                // the runner's stop there is none: nothing boots into this slot again, and
+                // the connection's end, at the runner's exit, drops it in any case.
+                let (reg, n) = (reg.clone(), live.slot.n);
+                let sent = tokio::spawn(async move { reg.clear(n).await });
+                if !self.is_stopping() {
+                    let _ = self.while_not_stopping_for_long(sent).await;
+                }
             }
         }
         // An end taken up from one that had written this session's end into the record and
@@ -1789,8 +1914,16 @@ impl Runtime {
         let guest = self.get(id)?;
         Self::check_names(&policy)?;
         let _turn = self.turn_of(&guest).await?;
+        if self.is_stopping() {
+            return Err(ApiError::internal(STOPPING));
+        }
         let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
-        live.handle.set_policy(&policy).await.map_err(|e| ApiError::internal(format!("the proxy: {e}")))?;
+        // As a grants change: not waited for past the runner's stop, whose halt ends every
+        // process of the guest whatever policy the proxy holds by then.
+        self.while_not_stopping_for_long(live.handle.set_policy(&policy))
+            .await
+            .ok_or_else(|| ApiError::internal(STOPPING))?
+            .map_err(|e| ApiError::internal(format!("the proxy: {e}")))?;
         tracing::info!(id, names = policy.names.len(), any_name = policy.any_name, "the policy swapped");
         Ok(guest.view())
     }
@@ -1819,6 +1952,10 @@ impl Runtime {
         }
         let guest = self.get(id)?;
         let _turn = self.turn_of(&guest).await?;
+        // A change queued for the turn does not go ahead of the stop's halt.
+        if self.is_stopping() {
+            return Err(ApiError::internal(STOPPING));
+        }
         let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
         if !live.cap_enabled {
             return Err(ApiError::conflict("capabilities are not enabled on this guest"));
@@ -1835,9 +1972,13 @@ impl Runtime {
             .slot
             .cap_uid
             .ok_or_else(|| ApiError::internal("cap_uid missing"))?;
-        let generation = reg
-            .set(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Change(own_grants.clone()) })
+        // This call holds the guest's turn, which the stop's halt waits for. Given up on, the
+        // change may still reach the gateway, before the end's `clear`: they go in order.
+        let change = reg.set(live.slot.n, cap_uid, principal, grants.clone(), if revoke { OwnArg::Revoke } else { OwnArg::Change(own_grants.clone()) });
+        let generation = self
+            .while_not_stopping_for_long(change)
             .await
+            .ok_or_else(|| ApiError::internal(STOPPING))?
             .map_err(|e| {
                 tracing::error!(id, slot = live.slot.n, error = %e, "capability registration failed");
                 Self::grant_change_failed(e, &grants)
@@ -1862,6 +2003,10 @@ impl Runtime {
     pub async fn set_own_keys(&self, id: &str, part: OwnPart) -> Result<GuestView, ApiError> {
         let guest = self.get(id)?;
         let _turn = self.turn_of(&guest).await?;
+        // A change queued for the turn does not go ahead of the stop's halt.
+        if self.is_stopping() {
+            return Err(ApiError::internal(STOPPING));
+        }
         let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
         if !live.cap_enabled {
             return Err(ApiError::no_own());
@@ -1870,7 +2015,9 @@ impl Runtime {
         let principal = live.principal.clone().ok_or_else(|| ApiError::internal("guest principal missing"))?;
         let uid = live.slot.cap_uid.ok_or_else(|| ApiError::internal("cap_uid missing"))?;
         let grants = live.grants.lock().unwrap().clone();
-        reg.set(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(part)).await.map_err(|e| {
+        // As a grants change: not waited for past the runner's stop.
+        let change = reg.set(live.slot.n, uid, principal, grants.clone(), OwnArg::Keys(part));
+        self.while_not_stopping_for_long(change).await.ok_or_else(|| ApiError::internal(STOPPING))?.map_err(|e| {
             if matches!(&e, SetError::Other(s) if s == "the guest has no own capabilities") {
                 ApiError::no_own()
             } else {

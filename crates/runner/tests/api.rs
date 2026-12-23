@@ -1920,6 +1920,8 @@ struct StandInCapState {
     /// This many `set`s are read and never answered, and the connection closes on each: a
     /// connection dropped mid-set.
     drop_sets: usize,
+    /// How long each `set`'s answer is held back.
+    set_delay: Duration,
 }
 
 fn spawn_standin_cap_server(
@@ -2032,6 +2034,8 @@ fn spawn_standin_cap_server(
                     if reply.is_null() {
                         continue; // withheld: no answer
                     }
+                    let delay = if op == "set" { st.lock().unwrap().set_delay } else { Duration::ZERO };
+                    tokio::time::sleep(delay).await;
                     let mut out = serde_json::to_vec(&reply).unwrap();
                     out.push(b'\n');
                     if w.write_all(&out).await.is_err() {
@@ -4954,5 +4958,372 @@ async fn a_refused_own_part_is_answered_with_where_and_word_only_in_the_gateway_
     assert_no_trace(&everything_under(dir.path()), "k3", "the state directory");
     let _ = stop.send(true);
     task.await.unwrap();
+    server.abort();
+}
+
+// ---------------------------------------------------------------- the runner's own stop
+
+fn stop_start_body() -> String {
+    format!(r#"{{"vcpus":1,"mem_mib":1024,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000)
+}
+
+fn assert_stopping(status: u16, body: &[u8]) {
+    let v = json(body);
+    assert_eq!((status, v["error"]["code"].as_str(), v["error"]["message"].as_str()), (500, Some("internal"), Some("the runner is stopping")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runner_that_stops_halts_every_guest_at_once_and_boots_nothing_after() {
+    let (dir, rt, fake, server, sock) = setup("stop-all", Limits::default(), Some(4));
+    fake.set(|b| b.halt_takes = Duration::from_secs(1));
+    for id in ["v-1", "v-2", "v-3"] {
+        let (status, v) = create(&sock, id, now_ms() + 60_000);
+        assert_eq!(status, 201, "{v}");
+    }
+    fake.burn(7_000);
+    let t0 = Instant::now();
+    assert_eq!(rt.stop_all(Duration::from_secs(20)).await, Vec::<String>::new());
+    assert!(t0.elapsed() < Duration::from_millis(2500), "three halts of a second each, in parallel: {:?}", t0.elapsed());
+    assert_eq!(fake.state.halts.load(Ordering::SeqCst), 3);
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(rt.slots_held(), vec![None; 4]);
+    for id in ["v-1", "v-2", "v-3"] {
+        let v = get(&sock, id);
+        assert_eq!((v["state"].as_str(), v["last_end"]["reason"].as_str()), (Some("stopped"), Some("runner_restart")), "{v}");
+        // A whole end: the counts and the CPU were read.
+        assert_eq!(v["last_end"]["usage"]["cpu_usec"], 7_000, "{v}");
+        assert!(v["last_end"]["usage"].get("counts_lost").is_none_or(|c| c == false), "{v}");
+        assert!(dir.path().join(format!("state/vms/{id}/work.ext4")).exists());
+    }
+    // Nothing boots from here: a create leaves nothing, a start leaves the guest stopped.
+    let boots = fake.state.boots.lock().unwrap().len();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&create_body("v-4", now_ms() + 60_000)), &[]);
+    assert_stopping(status, &body);
+    assert!(!dir.path().join("state/vms/v-4").exists());
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&stop_start_body()), &[]);
+    assert_stopping(status, &body);
+    assert_eq!(get(&sock, "v-1")["state"], "stopped");
+    assert_eq!(fake.state.boots.lock().unwrap().len(), boots);
+    assert_eq!(rt.slots_held(), vec![None; 4]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_ignores_its_halt_delays_no_other_guest_s_end() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 3;
+    let (_dir, rt, fake, server, sock) = setup("stop-hang", limits, Some(3));
+    for id in ["v-1", "v-2", "v-3"] {
+        assert_eq!(create(&sock, id, now_ms() + 60_000).0, 201);
+    }
+    // The first by id: ends taken one after another would most likely meet it early.
+    fake.set(|b| b.ignore_halt_of = Some("v-1".into()));
+    let stop = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.stop_all(Duration::from_secs(20)).await })
+    };
+    for id in ["v-2", "v-3"] {
+        wait_state(&sock, id, "stopped", Duration::from_secs(2)).await;
+    }
+    assert_eq!(get(&sock, "v-1")["state"], "stopping");
+    assert_eq!(stop.await.unwrap(), Vec::<String>::new());
+    // As at any end whose grace runs out.
+    assert_eq!(get(&sock, "v-1")["last_end"]["reason"], "killed");
+    assert_eq!(get(&sock, "v-2")["last_end"]["reason"], "runner_restart");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runner_s_stop_holds_its_bound_whatever_the_grace_is() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 600;
+    let (_dir, rt, fake, server, sock) = setup("stop-bound", limits, None);
+    for id in ["v-1", "v-2"] {
+        assert_eq!(create(&sock, id, now_ms() + 60_000).0, 201);
+    }
+    fake.set(|b| b.ignore_halt_of = Some("v-1".into()));
+    let t0 = Instant::now();
+    assert_eq!(rt.stop_all(Duration::from_secs(1)).await, vec!["v-1".to_string()]);
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    assert_eq!(get(&sock, "v-2")["state"], "stopped");
+    server.abort();
+}
+
+/// A create and a start under way when the stop comes: each is let finish its boot, and the
+/// session it made is then ended, under the guest's turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boot_under_way_when_the_runner_stops_is_ended_after_it() {
+    let (_dir, rt, fake, server, sock) = setup("stop-boot", Limits::default(), Some(3));
+    assert_eq!(create(&sock, "kept", now_ms() + 60_000).0, 201);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/kept/stop", None, &[]);
+    assert_eq!(status, 200);
+    fake.set(|b| b.boot_delay = Duration::from_millis(800));
+    let created = {
+        let sock = sock.clone();
+        std::thread::spawn(move || create(&sock, "new", now_ms() + 60_000))
+    };
+    let started = {
+        let sock = sock.clone();
+        std::thread::spawn(move || http(&sock, "POST", "/v1/vms/kept/start", Some(&stop_start_body()), &[]).0)
+    };
+    let t0 = Instant::now();
+    while fake.state.boots.lock().unwrap().len() < 3 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the two boots did not begin");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rt.stop_all(Duration::from_secs(20)).await, Vec::<String>::new());
+    assert_eq!(created.join().unwrap().0, 201);
+    assert_eq!(started.join().unwrap(), 200);
+    for id in ["new", "kept"] {
+        let v = get(&sock, id);
+        assert_eq!((v["state"].as_str(), v["last_end"]["reason"].as_str()), (Some("stopped"), Some("runner_restart")), "{v}");
+    }
+    assert_eq!(fake.alive(), 0);
+    assert_eq!(rt.slots_held(), vec![None; 3]);
+    server.abort();
+}
+
+/// The unit's side of the stop, as far as its file shows it: the runner alone is signalled
+/// (with `control-group` every guest dies as the runner gets its signal), and is given longer
+/// than `STOP_BOUND`.
+#[test]
+fn the_unit_signals_the_runner_alone_and_waits_longer_than_its_bound() {
+    let unit = include_str!("../../../deploy/hostside-runner.service");
+    let value = |key: &str| unit.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_else(|| panic!("no {key} in the unit"));
+    assert_eq!(value("KillMode="), "mixed");
+    let wait: u64 = value("TimeoutStopSec=").parse().unwrap();
+    assert!(wait >= hostside_runner::runtime::STOP_BOUND.as_secs() + 10, "{wait}");
+}
+
+fn cap_body(id: Option<&str>) -> String {
+    let head = match id {
+        Some(id) => format!(r#""id":"{id}","disk":{{"new_mib":32}},"#),
+        None => String::new(),
+    };
+    format!(
+        r#"{{{head}"vcpus":1,"mem_mib":256,"deadline_ms":{},"cap_enabled":true,"own_grants":[],"principal":{{"client":"a","sandbox":"s","session":"1"}},"grants":{{"git.push":{{}}}}}}"#,
+        now_ms() + 60_000
+    )
+}
+
+/// The gateway that stops answering: the halts do not queue behind its clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_that_hangs_at_the_clear_delays_no_guest_s_halt_for_long() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (_dir, rt, fake, server, sock) = setup_with_cap("stop-gateway", limits, 4, reg_sock, cap_dir.path().join("front.sock"));
+    for id in ["v-1", "v-2", "v-3", "v-4"] {
+        assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap_body(Some(id))), &[]).0, 201);
+    }
+    st.lock().unwrap().withhold_clears = 100;
+    let t0 = Instant::now();
+    let stopping = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.stop_all(Duration::from_secs(25)).await })
+    };
+    while fake.state.halts.load(Ordering::SeqCst) < 4 {
+        assert!(t0.elapsed() < Duration::from_secs(9), "the halts wait on the gateway: {} of 4", fake.state.halts.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(stopping.await.unwrap(), Vec::<String>::new());
+    let _ = stop.send(true);
+    task.abort();
+    server.abort();
+}
+
+/// A create and a start that are still waiting for the gateway's registration when the stop
+/// comes boot nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_under_way_when_the_runner_stops_is_not_followed_by_a_boot() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (dir, rt, fake, server, sock) = setup_with_cap("stop-register", limits, 4, reg_sock, cap_dir.path().join("front.sock"));
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap_body(Some("kept"))), &[]).0, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/kept/stop", None, &[]).0, 200);
+    st.lock().unwrap().set_delay = Duration::from_millis(700);
+    let call = |path: &'static str, body: String| {
+        let sock = sock.clone();
+        std::thread::spawn(move || http(&sock, "POST", path, Some(&body), &[]))
+    };
+    let created = call("/v1/vms", cap_body(Some("new")));
+    let started = call("/v1/vms/kept/start", cap_body(None));
+    let t0 = Instant::now();
+    // Both have taken their slot (and so are past their first look at the mark).
+    while rt.slots_free() != 2 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the two calls did not take their slots");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rt.stop_all(Duration::from_secs(20)).await, Vec::<String>::new());
+    for answer in [created.join().unwrap(), started.join().unwrap()] {
+        assert_stopping(answer.0, &answer.2);
+    }
+    assert_eq!(fake.state.boots.lock().unwrap().len(), 1, "the first create's alone");
+    assert!(!dir.path().join("state/vms/new").exists());
+    assert_eq!(get(&sock, "kept")["state"], "stopped");
+    assert_eq!(rt.slots_free(), 4);
+    let _ = stop.send(true);
+    task.abort();
+    server.abort();
+}
+
+/// A grants change that waits out a slow reconnect holds its guest's turn: the stop does not
+/// wait for the whole of it, and that guest is halted like the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grants_change_stuck_on_the_gateway_does_not_keep_its_guest_from_its_halt() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (_dir, rt, fake, server, sock) = setup_with_cap("stop-grants", limits, 4, reg_sock.clone(), cap_dir.path().join("front.sock"));
+    for id in ["v-1", "v-2", "v-3", "v-4"] {
+        assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap_body(Some(id))), &[]).0, 201);
+    }
+    // The gateway comes back slow: the registry's reconnect takes four sets of 3 s each.
+    let _ = stop.send(true);
+    task.await.unwrap();
+    {
+        let mut s = st.lock().unwrap();
+        s.slots.clear();
+        s.ops.clear();
+        s.set_delay = Duration::from_secs(3);
+    }
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let t0 = Instant::now();
+    while st.lock().unwrap().ops.is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "no reconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let change = {
+        let sock = sock.clone();
+        std::thread::spawn(move || http(&sock, "PUT", "/v1/vms/v-4/grants", Some(r#"{"own_grants":[],"grants":{}}"#), &[]))
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = Instant::now();
+    let stopping = {
+        let rt = rt.clone();
+        tokio::spawn(async move { rt.stop_all(Duration::from_secs(25)).await })
+    };
+    while fake.state.halts.load(Ordering::SeqCst) < 4 {
+        assert!(t0.elapsed() < Duration::from_secs(13), "a halt waits on the grants change: {} of 4", fake.state.halts.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(stopping.await.unwrap(), Vec::<String>::new());
+    let answer = change.join().unwrap();
+    assert_stopping(answer.0, &answer.2);
+    let _ = stop.send(true);
+    task.abort();
+    server.abort();
+}
+
+/// The stop gives up on a clear the gateway does not answer, and fails closed (F-5(b)): the
+/// guest's front is revoked before its halt, its counts are said lost, and the clear is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_given_up_on_in_the_stop_still_cuts_the_guest_s_capabilities_before_its_halt() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (_dir, rt, fake, server, sock) = setup_with_cap("stop-closed", limits, 2, reg_sock, cap_dir.path().join("front.sock"));
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap_body(Some("v-1"))), &[]).0, 201);
+    st.lock().unwrap().withhold_clears = 1;
+    st.lock().unwrap().ops.clear();
+    assert_eq!(rt.stop_all(Duration::from_secs(25)).await, Vec::<String>::new());
+    assert_eq!(*fake.state.revokes_at_halt.lock().unwrap(), vec![1], "revoked before the halt");
+    let v = get(&sock, "v-1");
+    assert_eq!(v["last_end"]["usage"]["counts_lost"], true, "{v}");
+    let t0 = Instant::now();
+    loop {
+        let (clears, held) = {
+            let s = st.lock().unwrap();
+            (s.ops.iter().filter(|op| *op == "clear").count(), s.slots.contains_key(&0))
+        };
+        if clears >= 2 && !held {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(12), "no second clear: {:?}", st.lock().unwrap().ops);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = stop.send(true);
+    task.abort();
+    server.abort();
+}
+
+/// F-5(b)'s last resort: the clear given up on and a front that neither revokes nor can be
+/// killed (no cgroup here): the guest is killed, with no halt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_whose_capabilities_cannot_be_cut_in_the_stop_is_killed() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (_dir, rt, fake, server, sock) = setup_with_cap("stop-kill", limits, 2, reg_sock, cap_dir.path().join("front.sock"));
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap_body(Some("v-1"))), &[]).0, 201);
+    st.lock().unwrap().withhold_clears = 1;
+    fake.set(|b| b.revoke_fails = true);
+    assert_eq!(rt.stop_all(Duration::from_secs(25)).await, Vec::<String>::new());
+    assert_eq!(fake.state.halts.load(Ordering::SeqCst), 0, "no halt is given");
+    assert_eq!(fake.alive(), 0);
+    let v = get(&sock, "v-1");
+    assert_eq!((v["state"].as_str(), v["last_end"]["reason"].as_str()), (Some("stopped"), Some("killed")), "{v}");
+
+    let _ = stop.send(true);
+    task.abort();
+    server.abort();
+}
+
+/// As above, for a guest that survives SIGKILL too: no halt, and its slot stays taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unkillable_guest_whose_capabilities_cannot_be_cut_gets_no_halt() {
+    let cap_dir = tempfile::tempdir().unwrap();
+    let reg_sock = cap_dir.path().join("register.sock");
+    let st = Arc::new(std::sync::Mutex::new(StandInCapState::default()));
+    let (stop, task) = spawn_standin_cap_server(&reg_sock, Arc::clone(&st));
+    let mut limits = Limits::default();
+    limits.mem_budget_mib = 1 << 20;
+    let (_dir, rt, fake, server, sock) = setup_with_cap("stop-unkillable", limits, 2, reg_sock, cap_dir.path().join("front.sock"));
+    assert_eq!(http(&sock, "POST", "/v1/vms", Some(&cap_body(Some("v-1"))), &[]).0, 201);
+    st.lock().unwrap().withhold_clears = 1;
+    fake.set(|b| {
+        b.revoke_fails = true;
+        b.ignore_kill = true;
+    });
+    assert_eq!(rt.stop_all(Duration::from_secs(25)).await, Vec::<String>::new());
+    assert_eq!(fake.state.halts.load(Ordering::SeqCst), 0, "no halt is given");
+    assert_eq!(rt.slots_held()[0].as_deref(), Some("v-1"));
+    let _ = stop.send(true);
+    task.abort();
+    server.abort();
+}
+
+/// A policy change waiting on its proxy holds the guest's turn: the stop does not wait it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_change_waiting_on_its_proxy_does_not_keep_its_guest_from_its_halt() {
+    let (_dir, rt, fake, server, sock) = setup("stop-policy", Limits::default(), None);
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 201);
+    fake.set(|b| b.policy_takes = Duration::from_secs(30));
+    let change = {
+        let sock = sock.clone();
+        std::thread::spawn(move || http(&sock, "PUT", "/v1/vms/v-1/names", Some(r#"{"names":[],"any_name":false}"#), &[]))
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = Instant::now();
+    assert_eq!(rt.stop_all(Duration::from_secs(20)).await, Vec::<String>::new());
+    assert!(t0.elapsed() < Duration::from_secs(9), "{:?}", t0.elapsed());
+    let answer = change.join().unwrap();
+    assert_stopping(answer.0, &answer.2);
     server.abort();
 }

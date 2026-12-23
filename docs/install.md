@@ -303,8 +303,11 @@ the two operator tmpfiles files, the state directories and their
 contents, the users and the uids they were given. Nothing is restarted:
 a running service keeps its old binary until `sudo systemctl restart`
 names it, a stopped one starts at the same command, and a restart of
-`hostside-runner` ends every guest (`KillMode=control-group`); run `--check`
-first. A unit is replaced as `deploy/` has it, so an edit
+`hostside-runner` ends every guest: it halts each first, so that a kept
+workspace holds what was written, but a runner of 0.3.0 or earlier does not, so
+before upgrading from one, `hostside stop` the sandboxes you keep. Run `--check`
+first, and start no sandbox between the install and the restart: the image is
+already the new one and the runner still the old one. A unit is replaced as `deploy/` has it, so an edit
 made in `/etc/systemd/system/<unit>.service` is lost at the next install:
 change one by a drop-in, `sudo systemctl edit <unit>`, which the script
 never touches. Rolling back is the earlier build, installed the same way.
@@ -386,9 +389,9 @@ sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [
 ```
 
 `--uninstall` stops and disables `hostsided`, `hostside-gateway`, then
-`hostside-runner`: stopping `hostside-runner` ends every guest, since its unit kills
-the whole control group (`KillMode=control-group`), the guests' proxies
-with it. It then removes the ten binaries,
+`hostside-runner`: stopping `hostside-runner` ends every guest. It halts them, and
+the unit leaves nothing of its control group running (`KillMode=mixed`), the
+guests' proxies among it. It then removes the ten binaries,
 the `/opt` directories once empty, the three units,
 `/etc/tmpfiles.d/hostside.conf`,
 `/etc/tmpfiles.d/hostside-gateway.conf`, the sysusers snippet and the empty

@@ -3671,7 +3671,8 @@ error.
   nothing either, its end recorded by no ledger entry at all (*Metrics*;
   how an operator sees it). A session whose end names a figure is charged
   that figure, even where its network counts were lost with it (a
-  `runner_restart` end names the last figure the runner sampled, if there was one).
+  `runner_restart` end of a runner that was killed names the last figure it sampled,
+  if there was one).
 - **Caps are checked at create, resume and cmd** against the ledger. When a
   cap is reached, those calls are refused with `broker_quota`.
   - The runner reports usage only when a session ends, so the ledger holds
@@ -4849,7 +4850,7 @@ word wins: a stop that finds the guest ended by its deadline is a
 |---|---|
 | `timeout` | the runner's deadline (`deadline`) |
 | `crash` | the guest crashed, or a halt ran out of grace and it was killed (`crash`, `killed`) |
-| `host_restart` | the runner restarted under it (`runner_restart`) |
+| `host_restart` | the runner was stopped or restarted under it (`runner_restart`); a runner that is stopped halts the guest first |
 | `halt` | the guest halted on its own, and the sweep saw it (its notice says `sweep`) |
 | `stop` | the client's own stop |
 | `delete` | a delete of a running sandbox: the client's, or the sweep's of an unused persistent one |

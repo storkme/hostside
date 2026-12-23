@@ -5,6 +5,7 @@
 
 mod args;
 mod bundle;
+mod dial;
 mod forward;
 mod own;
 mod progress;
@@ -38,6 +39,10 @@ fn socket(g: &Global) -> Result<PathBuf, String> {
     g.resolved_sock
         .get_or_init(|| {
             let p = resolve_socket(g)?;
+            // A broker on another host (ssh.rs): its address is the one name for it.
+            if let Some(a) = p.to_str().and_then(hostside_client::ssh::Address::parse) {
+                return a.map(|a| PathBuf::from(a.to_string()));
+            }
             Ok(std::fs::canonicalize(&p).unwrap_or(p))
         })
         .clone()
@@ -236,6 +241,10 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool, end:
             _ = int.recv() => None,
         };
         if let Some(code) = ended {
+            if let (true, Some(id)) = (end.broke, &cmd_id) {
+                let id = hostside_frame::escape_terminal(id);
+                eprintln!("  the command may still run, only its output stopped coming: hostside logs {name} {id}");
+            }
             return Ok(code);
         }
     } else {
@@ -642,6 +651,8 @@ async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool
 #[derive(Default)]
 struct RunEnd {
     failed: bool,
+    /// The stream broke off before the command's end.
+    broke: bool,
     stderr_open: bool,
     /// The command's exit code, when it ended with one and did not time out.
     code: Option<i64>,
@@ -698,6 +709,7 @@ async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out
     })
     .await;
     run_end.failed = matches!(end, ndjson::End::Exit { code: Some(c), timed_out: false, .. } if c != 0);
+    run_end.broke = matches!(end, ndjson::End::Broke(_));
     run_end.code = match end {
         ndjson::End::Exit { code, timed_out: false, .. } => code,
         _ => None,
@@ -2270,6 +2282,14 @@ impl<T: Write> Write for Quiet<T> {
 
 fn main() {
     let argv: Vec<OsString> = std::env::args_os().collect();
+    // The far end of an ssh:// address, run by another hostside: no part of the command line people read.
+    if argv.len() == 2 && argv[1] == "dial-stdio" {
+        let code = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(dial::run(client(&Global::default()))),
+            Err(_) => 1,
+        };
+        std::process::exit(code);
+    }
     // A `--eli5` before the command word, or `help CMD`, made into what clap prints as meant.
     let argv = args::normalise(&argv);
     let mut tree = args::command();
@@ -2335,6 +2355,8 @@ fn main() {
             }
         }
     };
+    // What still holds a connection ends here, and with it any ssh of ours (ssh.rs).
+    rt.shutdown_background();
     // Not a return: a thread still reading stdin (the shell's) must not hold the exit.
     let _ = std::io::stdout().flush();
     std::process::exit(code);

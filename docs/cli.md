@@ -43,8 +43,13 @@ looks for it at its step 2, after the recipe). Against a held stack
 export HOSTSIDE_SOCK=$HOSTSIDE_HOLD_DIR/dev/api.sock
 ```
 
-From another machine, `$HOSTSIDE_SOCK` names a socket forwarded over SSH
-([remote.md](remote.md)). A forward that has ended leaves its socket file
+In the release after 0.4.0, both also take `ssh://[user@]host[:port]`, that user's own socket on another
+host: each connection is one `ssh` with your own config, keys and `known_hosts`,
+which runs `hostside` there, so it must be on the `PATH` ([remote.md](remote.md)).
+The address is in that form or refused (exit as for no socket), before any ssh is
+started; and what ssh asks, it asks on the terminal.
+
+A socket forwarded over SSH is a path like any other. A forward that has ended leaves its socket file
 behind, so when the file is there and nothing listens on it, the
 `cannot connect to the broker` message has a second line that says so and
 names the two likely causes: the tunnel has ended, or `hostsided` is not

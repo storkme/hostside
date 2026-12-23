@@ -130,8 +130,12 @@ looks for it at its step 2, after the recipe). Against a held stack
 (<code>HOSTSIDE_HOLD=1 scripts/kvm_proof.sh</code>, <a href="index.html">README.md</a>, <em>Try it</em>):</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span>/dev/api.sock
 </code></pre>
-<p>From another machine, <code>$HOSTSIDE_SOCK</code> names a socket forwarded over SSH
-(<a href="remote.html">remote.md</a>). A forward that has ended leaves its socket file
+<p>In the release after 0.4.0, both also take <code>ssh://[user@]host[:port]</code>, that user's own socket on another
+host: each connection is one <code>ssh</code> with your own config, keys and <code>known_hosts</code>,
+which runs <code>hostside</code> there, so it must be on the <code>PATH</code> (<a href="remote.html">remote.md</a>).
+The address is in that form or refused (exit as for no socket), before any ssh is
+started; and what ssh asks, it asks on the terminal.</p>
+<p>A socket forwarded over SSH is a path like any other. A forward that has ended leaves its socket file
 behind, so when the file is there and nothing listens on it, the
 <code>cannot connect to the broker</code> message has a second line that says so and
 names the two likely causes: the tunnel has ended, or <code>hostsided</code> is not

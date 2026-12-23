@@ -41,9 +41,13 @@ The first sandbox is still on the first host, unchanged. The two are separate
 from here on: nothing keeps them in step. Remove the old one when you are sure
 of the new one (`hostside rm sw-dev-4`), and the file with it.
 
-If you reach the other host by a forwarded socket ([remote.md](remote.md)), there
-is nothing to copy: `hostside` reads and writes the file on the machine you run
-it on.
+If you reach the other host by an `ssh://` address (in the release after 0.4.0) or a forwarded socket
+([remote.md](remote.md)), there is nothing to copy: `hostside` reads and writes
+the file on the machine you run it on.
+
+```sh
+hostside --sock ssh://proj@box.example.com import dev.hsb --profile deps-npm
+```
 
 ## What goes, and what does not
 
@@ -84,6 +88,18 @@ An export or import that fails or is interrupted cleans up after itself: a
 half-written file or a half-made sandbox is removed. If the new sandbox could not
 be deleted, the message names it. The sandbox you exported from is left as it
 was. Run the command again.
+
+If the host cannot be reached at that moment, as when an SSH link drops and stays
+down, `hostside` cannot clean up there. It says so, with the command to run later,
+and the sandbox runs on until the idle stop or the end of its session:
+
+- **after an export**, the sandbox you exported from. It is then stopped, as it was
+  before. To stop it now, `hostside stop` it.
+- **after an import cut during the copy**, the new sandbox. Its project directory is
+  empty: nothing of the bundle is put in place until all of it has arrived. Remove it with
+  `hostside rm` and import again. Unless you gave `--keep`, it is deleted a day after it stops.
+
+The half-written file on your machine is removed either way.
 
 ## What has been checked
 

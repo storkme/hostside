@@ -729,7 +729,7 @@ fn is_socket_not_ready(e: &Error) -> bool {
 }
 
 enum ConnectOutcome {
-    Connected(tokio::net::UnixStream, bytes::Bytes, Option<HelperResult>),
+    Connected(hostside_client::ssh::Conn, bytes::Bytes, Option<HelperResult>),
     Interrupted,
 }
 
@@ -1090,7 +1090,7 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
             }
         };
         // Keep the write half open until the helper command finishes (proposal 0018, §3).
-        let (mut rd, _wr) = stream.into_split();
+        let (mut rd, _wr) = tokio::io::split(stream);
         let mut hasher = Sha256::new();
         let mut received: u64 = 0;
 
@@ -1190,7 +1190,7 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
             match stop_after_export_abort(c, &opts.name, &signals).await {
                 Ok(()) => say(&format!("hostside: interrupted; removed partial file and stopped {shown_box}")),
                 Err(e) => say(&format!(
-                    "hostside: interrupted; removed partial file, but could not stop {shown_box}: {e}"
+                    "hostside: interrupted; removed partial file, but could not stop {shown_box}: {e} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"
                 )),
             }
             return Ok(EXIT_INTERRUPTED);
@@ -1199,7 +1199,7 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
             part_guard.remove_now();
             let err = attach_extend_limit(e, &limit_hit);
             if let Err(stop_err) = stop_after_export_abort(c, &opts.name, &signals).await {
-                say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err}"));
+                say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
             }
             return Err(err);
         }
@@ -1209,7 +1209,7 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
     if let Err(e) = rename_bundle(&part, &opts.file, opts.force) {
         part_guard.remove_now();
         if let Err(stop_err) = stop_after_export_abort(c, &opts.name, &signals).await {
-            say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err}"));
+            say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
         }
         return Err(e);
     }
@@ -1220,7 +1220,7 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
 
     // 6. Stop the sandbox (a failure after rename is a warning, since the file is whole).
     if let Err(e) = c.call(Method::POST, &sb(&opts.name, "/stop"), None).await {
-        say(&format!("hostside: warning: could not stop {shown_box} after export: {e}"));
+        say(&format!("hostside: warning: could not stop {shown_box} after export: {e} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
     }
 
     // Populate left_out on manifest for --json output.
@@ -1509,7 +1509,7 @@ async fn import_into_created(
                 return Ok(None);
             }
         };
-        let (_rd, mut wr) = stream.into_split();
+        let (_rd, mut wr) = tokio::io::split(stream);
 
         file.seek(SeekFrom::Start(0))
             .map_err(|e| Error::other(format!("{}: {e}", escaped_path(&opts.file))))?;

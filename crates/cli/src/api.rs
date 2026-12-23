@@ -1,6 +1,6 @@
 //! HTTP/1.1 to the broker on the client's Unix socket: one connection a call,
-//! as the broker's own clients do. The socket is the identity; nothing else
-//! is sent to prove who calls.
+//! as the broker's own clients do (over ssh, calls in a row share one). The
+//! socket is the identity; nothing else is sent to prove who calls.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -8,9 +8,12 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
+use crate::ssh::{self, Conn};
 use std::fmt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
 /// The most of a broker's answer that is read into memory (its JSON, an error).
@@ -135,6 +138,9 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Connect { sock, err, .. } if sock.to_str().is_some_and(|s| s.starts_with("ssh://")) => {
+                write!(f, "cannot reach the broker at {}: {err}", sock.display())
+            }
             Error::Connect { sock, err, stale } => {
                 // The printed path has its doubled separators collapsed: one built from
                 // `$XDG_RUNTIME_DIR` and a name often carries one, and a person reads this.
@@ -244,34 +250,46 @@ pub fn sb(name: &str, rest: &str) -> String {
     format!("/v1/sandboxes/{}{rest}", pct(name, false))
 }
 
-/// The connection was made and ended with no answer. Through an SSH forward that is all there is to
-/// see when sshd could not reach the socket on the host (another user's, or not there), or when
-/// the link was lost: ssh takes the local connection first and closes it after.
-fn no_answer(e: &hyper::Error) -> Error {
-    Error::other(format!(
-        "the broker did not answer: {e}\n  if this socket is forwarded over SSH, the link may have been lost, or the host refused the socket: log in there as the client's own user, and check the path of its socket"
-    ))
-}
-
 #[derive(Clone)]
 pub struct Client {
+    /// The socket's path, or the `ssh://` address.
     pub sock: PathBuf,
     /// See [`Client::only_listener`].
     listener: Option<u32>,
+    ssh: Option<Arc<ssh::Host>>,
+    /// Over ssh, the connection the last answer came on: see [`Client::idle`].
+    idle: Arc<Mutex<Option<(Sender, Instant)>>>,
 }
+
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+/// How long a connection may have been idle and still take the next request. Short: a link lost since then is
+/// seen by a new connection in seconds (it logs in again), and by a request on the old one only when ssh gives up.
+const IDLE_MAX: Duration = Duration::from_secs(5);
 
 impl Client {
     pub fn new(sock: impl AsRef<Path>) -> Client {
-        Client { sock: sock.as_ref().to_path_buf(), listener: None }
+        let sock = sock.as_ref().to_path_buf();
+        let ssh = sock.to_str().and_then(ssh::Address::parse).and_then(Result::ok).map(|a| Arc::new(ssh::Host::new(a)));
+        Client { sock, listener: None, ssh, idle: Default::default() }
     }
 
     /// Only a listener that runs as `uid`, or as root, is spoken to: asked of the connection itself, before a
-    /// byte is sent, so it holds however the path came to lead there.
+    /// byte is sent, so it holds however the path came to lead there. Of a socket on this machine.
     pub fn only_listener(self, uid: u32) -> Client {
         Client { listener: Some(uid), ..self }
     }
 
-    async fn connect(&self) -> Result<UnixStream, Error> {
+    async fn connect(&self) -> Result<Conn, Error> {
+        match &self.ssh {
+            // Nothing was sent, as when a socket does not take the connection.
+            Some(h) => h.connect().await.map_err(|why| Error::Connect { sock: self.sock.clone(), err: std::io::Error::other(why), stale: false }),
+            None => self.local().await.map(Conn::Unix),
+        }
+    }
+
+    /// A connection to the socket on this machine, its listener checked.
+    pub async fn local(&self) -> Result<UnixStream, Error> {
         let s = self.reach().await?;
         if let Some(uid) = self.listener {
             let refused = |why| Error::Connect { sock: self.sock.clone(), err: std::io::Error::other(why), stale: false };
@@ -299,6 +317,18 @@ impl Client {
         })
     }
 
+    /// The connection was made and ended with no answer. Through an SSH forward that is all there is
+    /// to see when sshd could not reach the socket on the host (another user's, or not there), or when
+    /// the link was lost: ssh takes the local connection first and closes it after.
+    fn no_answer(&self, e: &hyper::Error) -> Error {
+        Error::other(match self.ssh {
+            Some(_) => format!("the broker did not answer: {e}\n  the ssh connection to {} may have been lost", self.sock.display()),
+            None => format!(
+                "the broker did not answer: {e}\n  if this socket is forwarded over SSH, the link may have been lost, or the host refused the socket: log in there as the client's own user, and check the path of its socket"
+            ),
+        })
+    }
+
     /// One request; the answer whatever its status, its body unread.
     pub async fn send(
         &self,
@@ -314,13 +344,12 @@ impl Client {
         &self, method: Method, path: &str, body: Option<(Bytes, &'static str)>, before_send: F,
     ) -> Result<Response<Incoming>, Error>
     where F: FnOnce() -> Result<(), Error> {
-        let io = TokioIo::new(self.connect().await?);
-        let (mut tx, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
-            .await
-            .map_err(|e| Error::other(format!("the broker's socket: {e}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let idle = self.idle().await;
+        let reused = idle.is_some();
+        let mut tx = match idle {
+            Some(tx) => tx,
+            None => self.sender().await?,
+        };
         let mut req = Request::builder().method(method).uri(path).header("host", "broker");
         let body = match body {
             Some((b, ctype)) => {
@@ -331,7 +360,45 @@ impl Client {
         };
         let req = req.body(Full::new(body)).map_err(|e| Error::other(format!("a request: {e}")))?;
         before_send()?;
-        tx.send_request(req).await.map_err(|e| no_answer(&e))
+        let resp = match tx.try_send_request(req).await {
+            Ok(resp) => resp,
+            // The request comes back only when none of it was sent: the old connection had just closed.
+            Err(mut e) => match e.take_message() {
+                Some(req) if reused => {
+                    tx = self.sender().await?;
+                    tx.send_request(req).await.map_err(|e| self.no_answer(&e))?
+                }
+                _ => return Err(self.no_answer(e.error())),
+            },
+        };
+        // Dropped on this machine's socket: the connection ends with this answer.
+        if let (Some(_), Ok(mut idle)) = (&self.ssh, self.idle.lock()) {
+            *idle = Some((tx, Instant::now()));
+        }
+        Ok(resp)
+    }
+
+    async fn sender(&self) -> Result<Sender, Error> {
+        let io = TokioIo::new(self.connect().await?);
+        let (tx, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
+            .await
+            .map_err(|e| Error::other(format!("the broker's socket: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(tx)
+    }
+
+    /// The last answer's connection, if it can take another request. Each new one over ssh is three round trips
+    /// before its answer, most of a second to a host on another continent.
+    async fn idle(&self) -> Option<Sender> {
+        let (mut tx, since) = self.idle.lock().ok()?.take()?;
+        if since.elapsed() > IDLE_MAX {
+            return None;
+        }
+        // Ready once the last answer was read to its end. One still being read, or dropped halfway, is left to end.
+        tokio::time::timeout(Duration::from_millis(100), tx.ready()).await.ok()?.ok()?;
+        Some(tx)
     }
 
     /// A call whose answer is read whole: its bytes on a 2xx, else the refusal.
@@ -385,7 +452,7 @@ impl Client {
     /// `POST /v1/sandboxes/<name>/stream?<query>` switched to a raw byte
     /// stream (SPEC.md, *Stream*): the socket, and any of the stream's bytes
     /// that came in with the broker's 101.
-    pub async fn stream(&self, name: &str, query: &str) -> Result<(UnixStream, Bytes), Error> {
+    pub async fn stream(&self, name: &str, query: &str) -> Result<(Conn, Bytes), Error> {
         let io = TokioIo::new(self.connect().await?);
         let (mut tx, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
             .await
@@ -399,7 +466,7 @@ impl Client {
             .header("upgrade", "hostside-stream")
             .body(Full::new(Bytes::new()))
             .map_err(|e| Error::other(format!("a request: {e}")))?;
-        let resp = tx.send_request(req).await.map_err(|e| no_answer(&e))?;
+        let resp = tx.send_request(req).await.map_err(|e| self.no_answer(&e))?;
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = resp.status().as_u16();
             let bytes = read_all(resp.into_body()).await?;

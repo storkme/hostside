@@ -259,14 +259,14 @@ async fn session(c: &Client, o: &Run) -> Result<i32, Error> {
             };
         }
     };
-    let (mut rd, mut wr) = stream.into_split();
+    let (mut rd, mut wr) = tokio::io::split(stream);
 
     // The writer: frames in order, on a task of its own, so a guest that stops
     // reading never stops this side from reading what the guest says.
     let (ftx, mut frx) = mpsc::channel::<Vec<u8>>(64);
     let writer = tokio::spawn(async move {
         while let Some(f) = frx.recv().await {
-            if wr.write_all(&f).await.is_err() {
+            if wr.write_all(&f).await.is_err() || wr.flush().await.is_err() {
                 return;
             }
         }

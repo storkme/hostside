@@ -112,26 +112,24 @@ hostside --version
 </code></pre>
 <p><code>vX.Y.Z</code> is a <a href="https://github.com/storkme/hostside/releases">release</a> <strong>later
 than 0.4.0</strong>. The client of 0.4.0 and before refuses every key file and approval
-on a Mac. The host's version may be older than the client's: 0.3.0 has been used.</p>
+on a Mac. Through a forwarded
+socket the host may be older: 0.3.0 has been used.</p>
 <h2 id="connect">Connect</h2>
-<p>The host's socket, forwarded to <code>~/.hostside/api.sock</code>:</p>
-<pre tabindex="0"><code class="language-sh">mkdir -p -m <span class="hl-number">700</span> ~/.hostside
-ssh -N <span class="hl-punct">\</span>
-    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 <span class="hl-punct">\</span>
-    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes <span class="hl-punct">\</span>
-    -L ~/.hostside/api.sock:/run/hostside/proj/api.sock proj@box.example.com
+<p><strong><code>ssh://</code> is in the release after 0.4.0</strong>, and both machines need it. With 0.4.0 on
+the host, use a <a href="remote.html#with-a-forward-instead">forward</a>.</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span>ssh://proj@box.example.com
+hostside status
 </code></pre>
-<p>It stays in the foreground. In another terminal:</p>
-<pre tabindex="0"><code class="language-sh">hostside status
-</code></pre>
-<p><code>hostside</code> on a Mac looks at <code>~/.hostside/api.sock</code> when neither <code>--sock</code> nor
-<code>$HOSTSIDE_SOCK</code> names a socket. The entry may be a link to a socket elsewhere. It is refused
+<p><code>proj</code> is the client's user on the host, whatever your name on the Mac. This uses
+your own ssh config, keys and <code>known_hosts</code>, and the host needs <code>hostside</code> on its
+<code>PATH</code>. <a href="remote.html">remote.md</a> says how it works, and what to do for a host
+whose <code>hostside</code> is too old for it.</p>
+<p>With neither <code>--sock</code> nor <code>$HOSTSIDE_SOCK</code>, <code>hostside</code> on a Mac looks at
+<code>~/.hostside/api.sock</code>: the place for a socket forwarded from a host or from a
+virtual machine on the Mac. The entry may be a link to a socket elsewhere. It is refused
 when it, its directory or what the link leads to belongs to another user,
 when the directory's mode lets others write in it, and when the program listening on it
-runs as another user (root apart).
-<a href="remote.html">remote.md</a> says what each ssh option is for, and who you are on
-the host: the client is the user you log in as there, whatever your name on
-the Mac.</p>
+runs as another user (root apart).</p>
 <h2 id="work-close-the-lid-fetch">Work, close the lid, fetch</h2>
 <pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside up<span class="hl-punct">)</span>
 <span class="hl-var">id</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> --detach -- claude -p <span class="hl-string">"Fix the failing test and commit it."</span> --dangerously-skip-permissions<span class="hl-punct">)</span>
@@ -141,8 +139,7 @@ host, and the Mac may sleep or change network. When you are back:</p>
 <pre tabindex="0"><code class="language-sh">hostside logs <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> <span class="hl-string">"</span><span class="hl-var">$id</span><span class="hl-string">"</span>
 hostside git fetch <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
 </code></pre>
-<p>If a command says that nothing is listening on the socket, the forward has
-ended: start it again. What a dropped link ends and what it does not is in
+<p>What a dropped link ends and what it does not is in
 <a href="remote.html">remote.md</a>, <em>When the link drops, or the laptop sleeps</em>. The
 sandbox stops at the end of its session, so ask for one as long as the work.</p>
 <h2 id="what-differs-on-a-mac">What differs on a Mac</h2>
@@ -160,11 +157,12 @@ let <code>hostside up</code> build the environment again there.</li>
 <h2 id="what-was-run-and-what-was-not">What was run, and what was not</h2>
 <ul>
 <li><strong>On Linux, through an SSH server on the machine's own loopback:</strong> every
-step above but the install, with the socket named by <code>$HOSTSIDE_SOCK</code> and a
+step above but the install, through a forwarded socket and with a
 script that commits as the agent.</li>
-<li><strong>On a Mac</strong> (macOS 27.3, Apple silicon): the client builds from source, and its
-own tests pass, against a broker started by the tests. No command has been run
-from a Mac against a real host.</li>
+<li><strong>On a Mac</strong> (macOS 27.3, Apple silicon), the client built from source: its own
+tests; and against a Linux virtual machine on that Mac, by <code>ssh://</code> address and
+through a socket forwarded to <code>~/.hostside/api.sock</code>: <code>new</code>, <code>run</code>, <code>shell</code>, <code>cp</code>, <code>git push</code> and <code>git fetch</code>, <code>up</code>, <code>stop</code>, <code>resume</code>, <code>export</code>, <code>import</code>, <code>forward</code> and <code>rm</code>.</li>
+<li><strong>Not run:</strong> from a Mac to a host on another machine.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./moving.html"><span>Previous</span><strong>← Move a workspace</strong></a>

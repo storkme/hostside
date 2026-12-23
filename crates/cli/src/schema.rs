@@ -471,6 +471,7 @@ pub fn document(cmd: &mut Command) -> Value {
         json!({
             "rule": ["--sock PATH", "$HOSTSIDE_SOCK", format!("{DEFAULT_SOCK}, if it exists")],
             "default_path": DEFAULT_SOCK,
+            "address": "PATH is a Unix socket's path, or ssh://[user@]host[:port]: that user's own socket on another host, through `ssh`, with hostside on the PATH there",
             "with_none": "one line on stderr saying which to set, exit 1 (an attached run, logs and shell: 255, as for any failure of theirs)",
         }),
     );

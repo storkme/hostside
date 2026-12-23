@@ -31,7 +31,9 @@ pub struct Global {
         global = true,
         display_order = 90,
         help = SOCK_HELP,
-        long_help = "Where the broker listens for you. The first of these is used: this, \
+        long_help = "Where the broker listens for you: a socket's path, or ssh://[user@]host[:port] \
+                     for the one of that user on another host, reached with your own ssh, its \
+                     config and keys; hostside must be on the PATH there. The first of these is used: this, \
                      $HOSTSIDE_SOCK, /run/hostside/$USER/api.sock (on a Mac, ~/.hostside/api.sock instead) if it exists. With \
                      none, hostside says which to set and exits 1 (an attached run, logs and \
                      shell: 255, as for any failure of theirs)."

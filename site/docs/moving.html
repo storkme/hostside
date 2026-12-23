@@ -123,9 +123,11 @@ hostside shell sw-dev-1
 <p>The first sandbox is still on the first host, unchanged. The two are separate
 from here on: nothing keeps them in step. Remove the old one when you are sure
 of the new one (<code>hostside rm sw-dev-4</code>), and the file with it.</p>
-<p>If you reach the other host by a forwarded socket (<a href="remote.html">remote.md</a>), there
-is nothing to copy: <code>hostside</code> reads and writes the file on the machine you run
-it on.</p>
+<p>If you reach the other host by an <code>ssh://</code> address (in the release after 0.4.0) or a forwarded socket
+(<a href="remote.html">remote.md</a>), there is nothing to copy: <code>hostside</code> reads and writes
+the file on the machine you run it on.</p>
+<pre tabindex="0"><code class="language-sh">hostside --sock ssh://proj@box.example.com import dev.hsb --profile deps-npm
+</code></pre>
 <h2 id="what-goes-and-what-does-not">What goes, and what does not</h2>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>goes</td><td>all of <code>/work</code>: the project, its git state, uncommitted and untracked files, the agent's logs and settings</td></tr><tr><td>goes</td><td>what was changed outside <code>/work</code>: packages installed with <code>apt</code>, files in <code>/etc</code> or <code>/home</code></td></tr><tr><td>left out by default</td><td>caches: cargo, npm, pip and apt, and Rust's <code>target</code> directories under <code>/work/sandbox</code>. <code>--with-caches</code> takes them too</td></tr><tr><td>left out when you say so</td><td><code>--exclude PATH</code>, as often as you like</td></tr><tr><td>does not go</td><td>the sandbox's name and hostside's records of its commands: the new host gives a name of its own, and <code>hostside logs</code> there does not have the output of commands run before the move. A coding agent's own logs are files, and go</td></tr><tr><td>does not go</td><td>running processes and memory: the sandbox is stopped, so start servers again after the move</td></tr><tr><td>does not go</td><td>grants, network profiles and allowed hosts. The import has only what you give it, and says which ones the old sandbox used and this one lacks</td></tr></tbody></table></div>
 <h2 id="keep-the-file-private">Keep the file private</h2>
@@ -148,6 +150,17 @@ host, from a recipe if you have one (<a href="recipes.html">recipes.md</a>).</p>
 half-written file or a half-made sandbox is removed. If the new sandbox could not
 be deleted, the message names it. The sandbox you exported from is left as it
 was. Run the command again.</p>
+<p>If the host cannot be reached at that moment, as when an SSH link drops and stays
+down, <code>hostside</code> cannot clean up there. It says so, with the command to run later,
+and the sandbox runs on until the idle stop or the end of its session:</p>
+<ul>
+<li><strong>after an export</strong>, the sandbox you exported from. It is then stopped, as it was
+before. To stop it now, <code>hostside stop</code> it.</li>
+<li><strong>after an import cut during the copy</strong>, the new sandbox. Its project directory is
+empty: nothing of the bundle is put in place until all of it has arrived. Remove it with
+<code>hostside rm</code> and import again. Unless you gave <code>--keep</code>, it is deleted a day after it stops.</li>
+</ul>
+<p>The half-written file on your machine is removed either way.</p>
 <h2 id="what-has-been-checked">What has been checked</h2>
 <p>A workspace with an <code>apt</code> package and a git repository with uncommitted work went
 from one x86-64 host to another and back, each with a guest image of its own. No

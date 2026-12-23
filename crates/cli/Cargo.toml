@@ -23,7 +23,7 @@ path = "src/bin/hostside_pty.rs"
 
 # Every crate here is one the workspace already builds (Cargo.lock has them all).
 [dependencies]
-tokio = { workspace = true, features = ["rt", "net", "io-util", "io-std", "time", "signal", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "io-std", "time", "signal", "macros", "sync", "process"] }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true

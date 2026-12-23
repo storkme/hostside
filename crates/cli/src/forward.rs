@@ -10,6 +10,7 @@
 use crate::api::{pct, Client, Error};
 use crate::args::{Listen, Target};
 use bytes::Bytes;
+use hostside_client::ssh::Conn;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,20 +51,22 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut r: R, mut w: W) -
             return Ok(());
         }
         w.write_all(&buf[..n]).await?;
+        w.flush().await?;
     }
 }
 
 /// Both ways at once. An error on either way ends both: the halves are
 /// dropped here, and with them both sockets.
-pub async fn relay<LR, LW>(lr: LR, mut lw: LW, remote: tokio::net::UnixStream, ahead: Bytes) -> std::io::Result<()>
+pub async fn relay<LR, LW>(lr: LR, mut lw: LW, remote: Conn, ahead: Bytes) -> std::io::Result<()>
 where
     LR: AsyncRead + Unpin,
     LW: AsyncWrite + Unpin,
 {
     if !ahead.is_empty() {
         lw.write_all(&ahead).await?;
+        lw.flush().await?;
     }
-    let (rr, rw) = remote.into_split();
+    let (rr, rw) = tokio::io::split(remote);
     tokio::try_join!(pump(lr, rw), pump(rr, lw))?;
     Ok(())
 }
@@ -267,7 +270,7 @@ mod tests {
         let (local_client, local_server) = tokio::net::UnixStream::pair().unwrap();
         let (remote_relay, mut remote_far) = tokio::net::UnixStream::pair().unwrap();
         let (lr, lw) = local_server.into_split();
-        let t = tokio::spawn(relay(lr, lw, remote_relay, Bytes::from_static(b"early:")));
+        let t = tokio::spawn(relay(lr, lw, Conn::Unix(remote_relay), Bytes::from_static(b"early:")));
         let (mut cr, mut cw) = local_client.into_split();
         cw.write_all(b"ping").await.unwrap();
         cw.shutdown().await.unwrap(); // the client ends its half

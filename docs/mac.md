@@ -21,34 +21,30 @@ hostside --version
 
 `vX.Y.Z` is a [release](https://github.com/storkme/hostside/releases) **later
 than 0.4.0**. The client of 0.4.0 and before refuses every key file and approval
-on a Mac. The host's version may be older than the client's: 0.3.0 has been used.
+on a Mac. Through a forwarded
+socket the host may be older: 0.3.0 has been used.
 
 ## Connect
 
-The host's socket, forwarded to `~/.hostside/api.sock`:
+**`ssh://` is in the release after 0.4.0**, and both machines need it. With 0.4.0 on
+the host, use a [forward](remote.md#with-a-forward-instead).
 
 ```sh
-mkdir -p -m 700 ~/.hostside
-ssh -N \
-    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
-    -L ~/.hostside/api.sock:/run/hostside/proj/api.sock proj@box.example.com
-```
-
-It stays in the foreground. In another terminal:
-
-```sh
+export HOSTSIDE_SOCK=ssh://proj@box.example.com
 hostside status
 ```
 
-`hostside` on a Mac looks at `~/.hostside/api.sock` when neither `--sock` nor
-`$HOSTSIDE_SOCK` names a socket. The entry may be a link to a socket elsewhere. It is refused
+`proj` is the client's user on the host, whatever your name on the Mac. This uses
+your own ssh config, keys and `known_hosts`, and the host needs `hostside` on its
+`PATH`. [remote.md](remote.md) says how it works, and what to do for a host
+whose `hostside` is too old for it.
+
+With neither `--sock` nor `$HOSTSIDE_SOCK`, `hostside` on a Mac looks at
+`~/.hostside/api.sock`: the place for a socket forwarded from a host or from a
+virtual machine on the Mac. The entry may be a link to a socket elsewhere. It is refused
 when it, its directory or what the link leads to belongs to another user,
 when the directory's mode lets others write in it, and when the program listening on it
 runs as another user (root apart).
-[remote.md](remote.md) says what each ssh option is for, and who you are on
-the host: the client is the user you log in as there, whatever your name on
-the Mac.
 
 ## Work, close the lid, fetch
 
@@ -65,8 +61,7 @@ hostside logs "$box" "$id"
 hostside git fetch "$box"
 ```
 
-If a command says that nothing is listening on the socket, the forward has
-ended: start it again. What a dropped link ends and what it does not is in
+What a dropped link ends and what it does not is in
 [remote.md](remote.md), *When the link drops, or the laptop sleeps*. The
 sandbox stops at the end of its session, so ask for one as long as the work.
 
@@ -85,8 +80,10 @@ sandbox stops at the end of its session, so ask for one as long as the work.
 ## What was run, and what was not
 
 - **On Linux, through an SSH server on the machine's own loopback:** every
-  step above but the install, with the socket named by `$HOSTSIDE_SOCK` and a
+  step above but the install, through a forwarded socket and with a
   script that commits as the agent.
-- **On a Mac** (macOS 27.3, Apple silicon): the client builds from source, and its
-  own tests pass, against a broker started by the tests. No command has been run
-  from a Mac against a real host.
+- **On a Mac** (macOS 27.3, Apple silicon), the client built from source: its own
+  tests; and against a Linux virtual machine on that Mac, by `ssh://` address and
+  through a socket forwarded to `~/.hostside/api.sock`: `new`, `run`, `shell`, `cp`, `git
+  push` and `git fetch`, `up`, `stop`, `resume`, `export`, `import`, `forward` and `rm`.
+- **Not run:** from a Mac to a host on another machine.

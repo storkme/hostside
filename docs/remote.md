@@ -1,58 +1,65 @@
 # Using a host from another machine
 
-*The broker listens on Unix sockets and nowhere else, and a client's socket
-is its identity ([README.md](../README.md), *Identity is the listener*). To
-use a host from another machine, forward the client's socket over SSH. No
-port of hostside's is opened, the host's config does not change, and the
-only way in is an SSH login as the client's user.*
+*Name the host as `ssh://user@host` and every command goes there over your own
+SSH. The broker listens on Unix sockets and nowhere else, and a client's
+socket is its identity ([README.md](../README.md), *Identity is the
+listener*): no port of hostside's is opened, the host's config does not
+change, and the only way in is an SSH login as the client's user.*
 
-## The forward
+## The address
 
-On the other machine, with `hostside` installed there ([cli.md](cli.md),
-*Install*):
+**In the release after 0.4.0**, on both machines. With 0.4.0, use a
+[forward](#with-a-forward-instead). It takes the address for a path, and says `cannot
+connect to the broker at ssh:/proj@box.example.com: No such file or directory`.
 
-```sh
-ssh -N \
-    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
-    -L "$XDG_RUNTIME_DIR/hostside.sock:/run/hostside/proj/api.sock" proj@box.example.com
-```
-
-A Mac has no `$XDG_RUNTIME_DIR`: [mac.md](mac.md).
-
-It stays in the foreground. In another terminal:
+With `hostside` installed on both machines ([cli.md](cli.md), *Install*):
 
 ```sh
-export HOSTSIDE_SOCK=$XDG_RUNTIME_DIR/hostside.sock
+export HOSTSIDE_SOCK=ssh://proj@box.example.com
 hostside status
 ```
 
-`proj` is the Linux user the client's socket is for, and
-`/run/hostside/proj/api.sock` is that client's `listen` path in the broker's
-config. What each option is for:
+The form is `ssh://[user@]host[:port]`, in `$HOSTSIDE_SOCK` or `--sock`.
+`proj` is the Linux user the client's socket is for. There is no path in it:
+the `hostside` on the host finds that user's own socket, as it does when you
+are logged in there.
 
-| option | why |
-|---|---|
-| `ServerAliveInterval=30`, `ServerAliveCountMax=3` | ssh asks the host every 30 s whether it is there, and exits after three unanswered asks. Without them a link that has gone silent keeps a forward that carries nothing. |
-| `ExitOnForwardFailure=yes` | ssh exits if it cannot make the local socket, where it would otherwise stay up without one. |
-| `StreamLocalBindUnlink=yes` | ssh removes a socket file an earlier ssh left at that path before it makes its own. |
+Each connection is an `ssh` that runs `hostside` on the host and joins it to
+the socket. It is the `ssh` on your `PATH`, with your own config, keys and
+`known_hosts`: a `Host` alias works as the host, so does a `ProxyJump`, and a
+host key ssh does not accept is refused here too. If ssh needs a passphrase or
+a password it asks on your terminal.
 
-ssh makes the local socket with mode 0600. Leave it so, and keep it in a
-directory of your own: whoever can connect to that file is the client.
+What the host needs:
 
-The host needs nothing new: an SSH login for the client's user, and an sshd
-that allows socket forwarding (`AllowStreamLocalForwarding`, which is on
-unless it was turned off). Whatever that sshd accepts as a login for the
-client's user is a way in as the client: a key, and a password too where the
-host allows them. If keys are meant to be the only way, turn password logins
-off there (`PasswordAuthentication no`).
+- `hostside` on the `PATH` that a command run over ssh gets:
+  `ssh proj@box.example.com hostside --version` must print it. It must know
+  `ssh://` addresses too.
+- Shell startup files that print nothing for such a command.
+
+**One login is shared.** The first command logs in, and leaves that ssh in the
+background for a minute after its last use, so the commands after it do not log
+in again. Its socket is in a directory only you can enter,
+`$XDG_RUNTIME_DIR/hostside-ssh` or `~/.hostside/ssh`. If your ssh config sets a
+`ControlPath` for the host, that one is used, and your `ControlPersist` says
+how long it stays. Where neither can be used each connection logs in, and a key
+with a passphrase then needs an agent.
+
+When something fails, the message says on which side: ssh could not log in, there
+is no `hostside` on the host's `PATH`, the one there is too old, or that user has
+no socket there.
+A login that has not finished in 150 s, your typing included, is given up.
 
 ## Who you are on the host
 
 The broker lets only the client's configured uid connect, and it reads that
 uid from the connection. Through a forward, the connection is made on the
 host by sshd, as the user you logged in as. So log in as the client's user:
-a login as anyone else is refused at the socket.
+a login as anyone else is refused at the socket. By address it is the same: the
+`hostside` that connects there runs as that user. Whatever the host's sshd
+accepts as a login for the client's user is a way in as the client: a key, and a
+password too where the host allows them. If keys are meant to be the only way,
+turn password logins off there (`PasswordAuthentication no`).
 
 Everyone who can log in as that user is the same client. hostside does not
 tell them apart: they see the same sandboxes and environments, spend the
@@ -65,20 +72,55 @@ build included.
 ## What works through it
 
 Everything `hostside` does is a request on that one socket, the shell's and
-the forward's byte streams among them. These have been run through a forward:
+the forward's byte streams among them. These have been run both ways, by address
+and through a forward:
 `status`, `new`, `ls`, `run`, `shell`, `cp` in both directions, `forward`,
-`stop`, `resume`, `grants`, `network`, `git push`, `git fetch` and
-`environment build`.
+`stop`, `resume`, `git push` and `git fetch`; and through a forward
+`grants`, `network` and `environment build`.
 
 - `hostside forward` listens on the machine `hostside` runs on. A service in
   a sandbox on the host appears on your own loopback.
-- A program of your own that speaks the API ([SPEC.md](../SPEC.md)) takes
-  the same socket path.
+- A program of your own that speaks the API ([SPEC.md](../SPEC.md)) needs a
+  socket's path: give it a forward (below).
 - A call costs the SSH connection's round trip on top of its own time. From
   a desktop to a cloud box in the same country, `hostside status` took
   0.15 s.
 
-## Keeping it up
+## With a forward instead
+
+For a host whose `hostside` does not know `ssh://` addresses, or a program that
+needs a socket's path, forward the client's socket:
+
+```sh
+ssh -N \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
+    -L "$XDG_RUNTIME_DIR/hostside.sock:/run/hostside/proj/api.sock" proj@box.example.com
+```
+
+A Mac has no `$XDG_RUNTIME_DIR`: use `~/.hostside/api.sock`, in a directory of
+mode 0700. It stays in the foreground. In another terminal:
+
+```sh
+export HOSTSIDE_SOCK=$XDG_RUNTIME_DIR/hostside.sock
+hostside status
+```
+
+`/run/hostside/proj/api.sock` is that client's `listen` path in the broker's
+config. What each option is for:
+
+| option | why |
+|---|---|
+| `ServerAliveInterval=30`, `ServerAliveCountMax=3` | ssh asks the host every 30 s whether it is there, and exits after three unanswered asks. Without them a link that has gone silent keeps a forward that carries nothing. |
+| `ExitOnForwardFailure=yes` | ssh exits if it cannot make the local socket, where it would otherwise stay up without one. |
+| `StreamLocalBindUnlink=yes` | ssh removes a socket file an earlier ssh left at that path before it makes its own. |
+
+ssh makes the local socket with mode 0600. Leave it so, and keep it in a
+directory of your own: whoever can connect to that file is the client. The
+host's sshd must allow socket forwarding (`AllowStreamLocalForwarding`, which is
+on unless it was turned off).
+
+### Keeping it up
 
 A forward that has ended leaves its socket file behind. The path is still
 there, nothing listens on it, and every command fails. `hostside` says which
@@ -133,10 +175,12 @@ of it.
 
 | what was running | what you see | in the sandbox | afterwards |
 |---|---|---|---|
-| `run` | `the output stream ended without an exit line`, exit 255 | the command goes on | `hostside logs BOX` prints its output from the start, and follows it |
+| `run` | `the output stream ended without an exit line`, exit 255, and the line below for its output | the command goes on | `hostside logs BOX ID` prints its output from the start, and follows it |
 | `run --detach` | nothing: it had returned | the command goes on | `hostside logs BOX ID` |
 | `shell` | `the session ended without the shell's exit status`, exit 255 | the shell is hung up, and what runs in it ends | start again; or use `tmux`, below |
 | `up`, while `setup.sh` runs | `the build failed`, exit 1, and the name of the sandbox it built in | the script goes on, and nothing saves the result | `hostside rm` that sandbox, and `hostside up` again |
+| `export` | exit 1, and the half-written file is removed | if the host can still be reached, the sandbox is stopped again; if not, it runs until the idle stop or the end of its session, and the message says so | run it again ([moving.md](moving.md)) |
+| `import` | exit 1 | if the host can still be reached, the new sandbox is deleted; if not, it stays, empty, and the message names it | `hostside rm` the one it names, and import again |
 | `git push` | exit 1, or 4 once the upload or the update has begun | after exit 4, not known: `hostside run BOX -- git -C /work/sandbox log -1` shows its `HEAD` | push again |
 
 So give an agent its task with `run --detach`, and fetch its commits when you
@@ -159,16 +203,18 @@ agent stops with it. Ask for a session as long as the work: `timeout` in the
 recipe's `[sandbox]`, or `hostside extend`. `hostside status` shows the
 longest you may ask for.
 
-A link that has gone silent is noticed only by ssh's asks. Until ssh gives up,
-90 s with the options above, a command you start waits. For a laptop that
-moves between networks, `ServerAliveInterval=10` makes that 30 s.
+A link that has gone silent is noticed only by ssh's asks. By address, a
+command you start gives the shared login 10 s, then says so and logs in again, and one
+that was running is told after 30 s (your own `ServerAliveInterval` is kept if
+you set one). Through a forward, a command you start waits until ssh gives up,
+90 s with the options above; `ServerAliveInterval=10` makes that 30 s.
 
 ## A TLS front
 
 We have not run this; it is here for what it would have to do. The broker
 speaks HTTP/1.1 on the socket, so a reverse proxy that terminates TLS could
 stand in front of it for programs that speak the API. `hostside` itself
-takes a socket path and nothing else.
+takes a socket path or an `ssh://` address and nothing else.
 
 - **It must run as the client's uid.** The broker sees the proxy as the
   caller, and refuses any other uid.
@@ -182,7 +228,24 @@ takes a socket path and nothing else.
 
 ## What was run, and what was not
 
-- **A cloud box** (nested virtualization), used from a desktop for a day
+- **By address**, on one machine through SSH servers on its loopback: `status`,
+  `new`, `ls`, `run`, `cp` both ways, `shell`, `forward`, `up`, `stop`, `resume`,
+  `rm`, `git push` and `git fetch`; 60 MB in and 15 MB out, compared by checksum;
+  20 commands at once over a login that takes 10 sessions; a shell left quiet for
+  100 s; a key with a passphrase; the shared ssh killed under a `run`, and its
+  server frozen. The first command took 0.2 s and later ones 0.03 s, where the
+  socket itself took 0.015 s. `export` and `import` of a 350 MB workspace, every
+  file's checksum the same; and each cut half way, with the host still there and
+  with it gone.
+- **By address, over a real network**, to a host 290 ms away and behind a jump host
+  (`ProxyJump`): the same commands, and 60 MB out and in at 4 MB/s, the checksum the
+  same. The first command took 6 s, most of it the two logins, and later ones 1 s;
+  `run` took 1.4 s, `git fetch` 3.6 s, `up` of an environment already built 7 s, and a
+  shell's prompt 2.6 s. A typed key came back in 0.3 s. Then with the link broken: cut
+  under a `run` and under a shell, each told at once; silent for 60 s, each told after 39 s;
+  silent for 20 s, and the shell went on; and a new command on a silent link, which
+  logged in again and took 16 s.
+- **A cloud box**, through a forward (nested virtualization), used from a desktop for a day
   through hand-started forwards, by two keys into one user: `status`, `new`,
   `ls`, `run`, `resume`, `grants`, `network`, `git push`, `git fetch` and
   `environment build`.
@@ -199,5 +262,5 @@ takes a socket path and nothing else.
   was a script that commits.
 - **Not run:** the unit file above from disk (`systemd-analyze verify`
   passes it, and the same options ran as a transient unit); a Mac as the
-  other machine (the client's own tests pass there: [mac.md](mac.md));
+  other machine with the host elsewhere ([mac.md](mac.md) has what ran on one);
   the TLS front.

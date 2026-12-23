@@ -30,6 +30,7 @@ the code does. Where a spec and the code disagree, that is a finding.
 | [quickstart.md](quickstart.md) | **the config, from nothing**: four setups, each one idea more than the last, as complete files in [examples/](../examples/) that a test loads |
 | [agents.md](agents.md) | **a coding agent in a sandbox**: Claude Code, opencode, pi, Codex and agy, each with the install, the settings and the command that were run |
 | [remote.md](remote.md) | **from another machine**: a client's socket forwarded over SSH, who you are on the host, keeping the forward up, and what a TLS front would have to do |
+| [moving.md](moving.md) | **a workspace to another host**: export, copy, import; what goes and what does not, and what differs between two hosts |
 | [config-cookbook.md](config-cookbook.md) | **eight common setups**: the lines each needs (seven as additions to the files of deploy/, one that stands alone), and how to check them |
 | [decisions/](decisions/) | **why**: one record per choice, and what was rejected |
 | [README.md](../README.md) | what it is, the requirements, building, testing and trying it |

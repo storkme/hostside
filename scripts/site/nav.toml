@@ -62,6 +62,11 @@ title = "Guides"
   title = "From another machine"
   source = "docs/remote.md"
 
+  [[sections.pages]]
+  slug = "moving"
+  title = "Move a workspace"
+  source = "docs/moving.md"
+
 [[sections]]
 title = "Operate"
 

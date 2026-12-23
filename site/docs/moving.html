@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Move a workspace · hostside</title>
+<meta name="description" content="hostside export writes a kept sandbox&#x27;s workspace to one file, and hostside import makes a new sandbox from that file on another host. It is for carrying">
+<link rel="canonical" href="https://hostside.dev/docs/moving.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Move a workspace · hostside">
+<meta property="og:description" content="hostside export writes a kept sandbox&#x27;s workspace to one file, and hostside import makes a new sandbox from that file on another host. It is for carrying">
+<meta property="og:url" content="https://hostside.dev/docs/moving.html">
+<meta property="og:image" content="https://hostside.dev/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The hostside wordmark, split by a red wall. Host side: Holds the keys. Makes the rules. Sandbox side: MicroVMs run the code. And hold nothing.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./docs.css">
+<script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="topbar">
+  <a class="wm" href="../index.html"><b>host</b><i>side</i></a>
+  <a class="crumb" href="./index.html">Docs</a>
+  <a class="out" href="https://github.com/storkme/hostside">GitHub</a>
+</header>
+<div class="nav-bar">
+  <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="site-nav">Contents</button>
+</div>
+<div class="shell">
+  <nav class="sidebar" id="site-nav" aria-label="Documentation">
+<div class="nav-sec">
+<h2>Start</h2>
+<ul>
+<li><a href="./index.html">Overview</a></li>
+<li><a href="./install.html">Install</a></li>
+<li><a href="./quickstart.html">Quickstart</a></li>
+<li><a href="./run-it.html">Run it</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Concepts</h2>
+<ul>
+<li><a href="./channels.html">Ways out</a></li>
+<li><a href="./capabilities.html">Capabilities</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Guides</h2>
+<ul>
+<li><a href="./agents.html">Run a coding agent</a></li>
+<li><a href="./walkthroughs.html">Walkthroughs</a></li>
+<li><a href="./config-cookbook.html">Config cookbook</a></li>
+<li><a href="./remote.html">From another machine</a></li>
+<li><a href="./moving.html" aria-current="page">Move a workspace</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Operate</h2>
+<ul>
+<li><a href="./config-map.html">Config map</a></li>
+<li><a href="./runner.html">The runner</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Security</h2>
+<ul>
+<li><a href="./security.html">Security model</a></li>
+<li><a href="./status.html">What is proven</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Reference</h2>
+<ul>
+<li><a href="./spec.html">API specification</a></li>
+<li><a href="./cli.html">Command-line client</a></li>
+<li><a href="./recipes.html">Recipes</a></li>
+<li><a href="./capabilities-file.html">Your own capabilities</a></li>
+<li><a href="./cap.html">The capability gateway</a></li>
+<li><a href="./changes.html">Changes</a></li>
+</ul>
+</div>
+<div class="nav-sec">
+<h2>Internals</h2>
+<ul>
+<li><a href="./engine.html">Engine</a></li>
+<li><a href="./layout.html">Layout</a></li>
+</ul>
+</div>
+  </nav>
+  <main class="content" id="content">
+    <article class="doc">
+<aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
+<h1 id="moving-a-workspace-to-another-host">Moving a workspace to another host</h1>
+<p><em><code>hostside export</code> writes a kept sandbox's workspace to one file, and
+<code>hostside import</code> makes a new sandbox from that file on another host. It is for
+carrying your own work between your own hosts: the project with its uncommitted
+changes, the coding agent's logs, and the packages you installed. Both hosts
+need hostside 0.4.0 or later and the same CPU architecture. The exact rules are
+in <a href="cli.html">cli.md</a>.</em></p>
+<h2 id="the-move">The move</h2>
+<p>On the first host, stop the sandbox and export it:</p>
+<pre tabindex="0"><code class="language-sh">hostside stop sw-dev-4
+hostside <span class="hl-keyword">export</span> sw-dev-4 dev.hsb
+</code></pre>
+<p>The last line says how big the file is. Copy it to the other host as you would
+any private file:</p>
+<pre tabindex="0"><code class="language-sh">scp dev.hsb box.example.com:
+</code></pre>
+<p>On the other host, import it, giving the network and the capabilities it should
+have there:</p>
+<pre tabindex="0"><code class="language-sh">hostside import dev.hsb --profile deps-npm
+</code></pre>
+<p>It prints the new sandbox's name and leaves it stopped. Start it, and carry on:</p>
+<pre tabindex="0"><code class="language-sh">hostside resume sw-dev-1
+hostside shell sw-dev-1
+</code></pre>
+<p>The first sandbox is still on the first host, unchanged. The two are separate
+from here on: nothing keeps them in step. Remove the old one when you are sure
+of the new one (<code>hostside rm sw-dev-4</code>), and the file with it.</p>
+<p>If you reach the other host by a forwarded socket (<a href="remote.html">remote.md</a>), there
+is nothing to copy: <code>hostside</code> reads and writes the file on the machine you run
+it on.</p>
+<h2 id="what-goes-and-what-does-not">What goes, and what does not</h2>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>goes</td><td>all of <code>/work</code>: the project, its git state, uncommitted and untracked files, the agent's logs and settings</td></tr><tr><td>goes</td><td>what was changed outside <code>/work</code>: packages installed with <code>apt</code>, files in <code>/etc</code> or <code>/home</code></td></tr><tr><td>left out by default</td><td>caches: cargo, npm, pip and apt, and Rust's <code>target</code> directories under <code>/work/sandbox</code>. <code>--with-caches</code> takes them too</td></tr><tr><td>left out when you say so</td><td><code>--exclude PATH</code>, as often as you like</td></tr><tr><td>does not go</td><td>the sandbox's name and hostside's records of its commands: the new host gives a name of its own, and <code>hostside logs</code> there does not have the output of commands run before the move. A coding agent's own logs are files, and go</td></tr><tr><td>does not go</td><td>running processes and memory: the sandbox is stopped, so start servers again after the move</td></tr><tr><td>does not go</td><td>grants, network profiles and allowed hosts. The import has only what you give it, and says which ones the old sandbox used and this one lacks</td></tr></tbody></table></div>
+<h2 id="keep-the-file-private">Keep the file private</h2>
+<p>It holds everything in the workspace. If you logged in to something inside the
+sandbox, or put a key in a file there, that is in it too, and so are the agent's
+conversations. <code>hostside</code> writes it readable by you alone, and does not encrypt
+it. Do not use it to hand a workspace to someone else.</p>
+<h2 id="two-hosts-are-rarely-the-same">Two hosts are rarely the same</h2>
+<p><strong>Another guest image</strong> is a warning, and the import goes on. Each host builds
+its own image, so expect it. If you installed packages with <code>apt</code>, the list of
+installed packages comes from the old host: <code>apt</code> may call a package of the new
+image missing or name an older version. Installing and upgrading still work.</p>
+<p><strong>Another Ubuntu release in the image</strong> gets a second warning. That move has not
+been tried.</p>
+<p><strong>Another architecture</strong> is refused: programs built for x86-64 do not run on
+arm64. Push the project with git and build the environment again on the other
+host, from a recipe if you have one (<a href="recipes.html">recipes.md</a>).</p>
+<h2 id="if-it-stops-half-way">If it stops half way</h2>
+<p>An export or import that fails or is interrupted cleans up after itself: a
+half-written file or a half-made sandbox is removed. If the new sandbox could not
+be deleted, the message names it. The sandbox you exported from is left as it
+was. Run the command again.</p>
+<h2 id="what-has-been-checked">What has been checked</h2>
+<p>A workspace with an <code>apt</code> package and a git repository with uncommitted work went
+from one x86-64 host to another and back, each with a guest image of its own. No
+file of the workspace was lost or changed either way: contents, owners, modes,
+links and times were compared. On one host, a coding agent stopped half way through a task
+resumed after the move, on another image, and finished it.</p>
+      <nav class="pager" aria-label="Adjacent pages">
+        <a class="prev" href="./remote.html"><span>Previous</span><strong>← From another machine</strong></a>
+        <a class="next" href="./config-map.html"><span>Next</span><strong>Config map →</strong></a>
+      </nav>
+      <footer class="doc-foot">
+        Source: <a href="https://github.com/storkme/hostside/blob/main/docs/moving.md">docs/moving.md</a>
+      </footer>
+    </article>
+  </main>
+  <aside class="toc" aria-label="On this page">
+<h2>On this page</h2>
+<ul>
+<li class="toc-2"><a href="#the-move">The move</a></li>
+<li class="toc-2"><a href="#what-goes-and-what-does-not">What goes, and what does not</a></li>
+<li class="toc-2"><a href="#keep-the-file-private">Keep the file private</a></li>
+<li class="toc-2"><a href="#two-hosts-are-rarely-the-same">Two hosts are rarely the same</a></li>
+<li class="toc-2"><a href="#if-it-stops-half-way">If it stops half way</a></li>
+<li class="toc-2"><a href="#what-has-been-checked">What has been checked</a></li>
+</ul>
+</aside>
+</div>
+<script>
+(function () {
+  var btn = document.querySelector(".nav-toggle");
+  var nav = document.getElementById("site-nav");
+  if (btn && nav) {
+    btn.addEventListener("click", function () {
+      var open = nav.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && nav.classList.contains("open")) {
+        nav.classList.remove("open");
+        btn.setAttribute("aria-expanded", "false");
+        btn.focus();
+      }
+    });
+  }
+  var tocLinks = [].slice.call(document.querySelectorAll(".toc a[href^='#']"));
+  if (!tocLinks.length) return;
+  var targets = tocLinks.map(function (a) {
+    return { link: a, el: document.getElementById(a.getAttribute("href").slice(1)) };
+  }).filter(function (t) { return t.el; });
+  if (!targets.length) return;
+  function mark(active) {
+    targets.forEach(function (t) {
+      var on = t === active;
+      t.link.classList.toggle("active", on);
+      if (on) t.link.setAttribute("aria-current", "location");
+      else t.link.removeAttribute("aria-current");
+    });
+  }
+  function pick() {
+    var top = 96;
+    var cur = targets[0];
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].el.getBoundingClientRect().top <= top) cur = targets[i];
+      else break;
+    }
+    mark(cur);
+  }
+  var ticking = false;
+  addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; pick(); });
+  }, { passive: true });
+  pick();
+})();
+</script>
+</body>
+</html>

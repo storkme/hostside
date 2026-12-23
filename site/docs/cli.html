@@ -56,6 +56,7 @@
 <li><a href="./walkthroughs.html">Walkthroughs</a></li>
 <li><a href="./config-cookbook.html">Config cookbook</a></li>
 <li><a href="./remote.html">From another machine</a></li>
+<li><a href="./moving.html">Move a workspace</a></li>
 </ul>
 </div>
 <div class="nav-sec">
@@ -719,7 +720,7 @@ the one line <code>changed</code> prints, with <code>protected</code> at its end
 hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
 </code></pre>
-<p><strong><code>export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]</code></strong> and <strong><code>import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]</code></strong>: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (<code>.hsb</code>, gzip-compressed PAX tar, mode <code>0600</code>), carrying uncommitted work, coding-agent logs and installed packages.</p>
+<p><strong><code>export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]</code></strong> and <strong><code>import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]</code></strong>: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (<code>.hsb</code>, gzip-compressed PAX tar, mode <code>0600</code>), carrying uncommitted work, coding-agent logs and installed packages. <a href="moving.html">moving.md</a> is the walk through it.</p>
 <pre tabindex="0"><code class="language-console"><span class="hl-punct">$</span> hostside stop sw-dev-4
 <span class="hl-punct">$</span> hostside <span class="hl-keyword">export</span> sw-dev-4 dev.hsb
 sw-dev-4: 1.6 GiB <span class="hl-keyword">in</span> 42,552 files<span class="hl-punct">;</span> left out <span class="hl-number">610</span> MiB <span class="hl-punct">(</span>/work/.cargo/registry, ...<span class="hl-punct">)</span>

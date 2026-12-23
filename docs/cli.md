@@ -776,7 +776,7 @@ hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
 ```
 
-**`export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]`** and **`import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]`**: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (`.hsb`, gzip-compressed PAX tar, mode `0600`), carrying uncommitted work, coding-agent logs and installed packages.
+**`export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]`** and **`import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]`**: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (`.hsb`, gzip-compressed PAX tar, mode `0600`), carrying uncommitted work, coding-agent logs and installed packages. [moving.md](moving.md) is the walk through it.
 
 ```console
 $ hostside stop sw-dev-4

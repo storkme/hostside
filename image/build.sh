@@ -47,6 +47,15 @@ unset _v _n
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# The Dockerfile needs BuildKit, which Ubuntu's `docker.io` lacks without `docker-buildx`: asked
+# first, not found out minutes in, at the first `COPY --chmod`.
+if ! docker buildx version >/dev/null 2>&1; then
+    echo "image/build.sh: docker with buildx is needed, and \`docker buildx version\` fails." >&2
+    echo "  Ubuntu's packages: sudo apt-get install docker.io docker-buildx" >&2
+    echo "  Docker's own packages: docker-ce with docker-buildx-plugin" >&2
+    exit 1
+fi
+
 tag=${HOSTSIDE_IMAGE_TAG:-sandbox-base:local}   # a worker in its own worktree sets its own
 agent_dir=image
 agent=$agent_dir/hostside-agent

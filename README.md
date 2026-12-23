@@ -292,6 +292,10 @@ in the background, is not listening yet when the next line runs. `kill
 $broker` stops it. Keep socket paths short: unix socket paths are capped at
 108 bytes.
 
+For one person on one machine, `sudo scripts/install.sh --starter` from a
+built checkout installs, writes a small config for your user and starts the
+services ([docs/quickstart.md](docs/quickstart.md), *The short way*).
+
 [deploy/](deploy/) has example configs, the systemd units and the tmpfiles.d
 snippets: `scripts/install.sh` installs the units and the snippets
 ([docs/install.md](docs/install.md)); copy and edit the configs, and see

@@ -53,6 +53,29 @@ before the units start. A gateway file with a `conf_dir` is not checked at all
 there unless its fragments come too: `--gateway-conf-dir DIR` reads them from a
 copy on that machine.
 
+## The short way: `--starter`
+
+For one person on one machine, the installer can write a config itself. From
+a built checkout ([install.md](install.md) §1), run with `sudo` from your own
+user:
+
+```sh
+sudo scripts/install.sh --starter
+box=$(hostside new)
+hostside run "$box" -- uname -a
+hostside rm "$box"
+```
+
+It installs, writes `/etc/hostside/config.toml`, `/etc/hostside/runner.toml`
+(sized to the machine) and your line of `hostside-clients.conf`, and starts
+the broker and the runner. A sandbox has no network unless you name a host
+(`hostside new --allow api.example.com`). Your client is `trusted`, so do not
+hand its socket to an agent that takes instructions from strangers. There is
+no gateway, so no capabilities. It refuses where a config is already there:
+[install.md](install.md), *`--starter`*, says when and what it writes.
+
+The setups below are the config by hand.
+
 ## 1. Run commands
 
 One client, `assistant`: in the config, one client. It gets sandboxes with

@@ -137,6 +137,23 @@ on its last line that it was partial: run it again on the host, as root,
 before the units start. A gateway file with a <code>conf_dir</code> is not checked at all
 there unless its fragments come too: <code>--gateway-conf-dir DIR</code> reads them from a
 copy on that machine.</p>
+<h2 id="the-short-way-starter">The short way: <code>--starter</code></h2>
+<p>For one person on one machine, the installer can write a config itself. From
+a built checkout (<a href="install.html">install.md</a> §1), run with <code>sudo</code> from your own
+user:</p>
+<pre tabindex="0"><code class="language-sh">sudo scripts/install.sh --starter
+<span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new<span class="hl-punct">)</span>
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- uname -a
+hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
+</code></pre>
+<p>It installs, writes <code>/etc/hostside/config.toml</code>, <code>/etc/hostside/runner.toml</code>
+(sized to the machine) and your line of <code>hostside-clients.conf</code>, and starts
+the broker and the runner. A sandbox has no network unless you name a host
+(<code>hostside new --allow api.example.com</code>). Your client is <code>trusted</code>, so do not
+hand its socket to an agent that takes instructions from strangers. There is
+no gateway, so no capabilities. It refuses where a config is already there:
+<a href="install.html">install.md</a>, <em><code>--starter</code></em>, says when and what it writes.</p>
+<p>The setups below are the config by hand.</p>
 <h2 id="1-run-commands">1. Run commands</h2>
 <p>One client, <code>assistant</code>: in the config, one client. It gets sandboxes with
 no network and no capability. Two programs: the broker, which the client
@@ -414,6 +431,7 @@ specification</a>.</p>
   <aside class="toc" aria-label="On this page">
 <h2>On this page</h2>
 <ul>
+<li class="toc-2"><a href="#the-short-way-starter">The short way: --starter</a></li>
 <li class="toc-2"><a href="#1-run-commands">1. Run commands</a></li>
 <li class="toc-2"><a href="#2-install-dependencies">2. Install dependencies</a></li>
 <li class="toc-2"><a href="#3-open-a-pull-request">3. Open a pull request</a></li>

@@ -4,6 +4,7 @@
 #
 # Usage:
 #   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-preflight]
+#   sudo scripts/install.sh --starter [--cache DIR] [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --check [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 #
@@ -12,7 +13,8 @@
 # files (binaries, kernel, image, units, sysusers and project tmpfiles snippets),
 # while never overwriting config files, keys, databases, state directories,
 # /etc/tmpfiles.d/hostside-clients.conf or /etc/tmpfiles.d/hostside-gateway-callers.conf,
-# and never enabling or starting services. An install on the live / whose broker config is
+# and never enabling or starting services (--starter is the exception: an install, then a
+# small config for the user who ran sudo, and the units started). An install on the live / whose broker config is
 # there ends with hostside-check over the three configs, whose findings it does not fail on.
 # A checksum record at
 # /usr/local/lib/hostside/hostside.sha256 marks which /usr/local/bin/hostside the
@@ -53,26 +55,125 @@ PURGE=0
 ASSUME_YES=0
 VERBOSE=0
 MIGRATE=0
+STARTER=0
+STARTER_PHASE=""
 TMP_FILES=()
+QUIET=0  # 1 while the output goes to LOG (quiet_start)
+LOG=""
+LOG_FROM=0
+TICK=""
 
 cleanup() {
     local f
+    # A second signal (a terminal's, or one to the whole process group) must not cut this short.
+    [ -z "${STARTER_PHASE:-}" ] || trap '' HUP INT TERM
+    # No more dots among what follows.
+    tick_stop
+    # --starter, stopped by a failure or a signal: before the temporary files go, as the
+    # ones it published are told by them.
+    case "${STARTER_PHASE:-}" in
+        publishing) starter_undo ;;
+        # The phase is cleared by a run that ends well, so whatever ends it here did not:
+        # on a signal bash may come here with a status of 0.
+        published) printf '%s\n' "$STARTER_LEFT" >&2 ;;
+    esac
     if [ "${#TMP_FILES[@]}" -gt 0 ]; then
         for f in "${TMP_FILES[@]}"; do
             rm -f "$f"
         done
     fi
+    # Last, so that what was said above is in the log: a run that ends here still quiet did
+    # not end well, whatever status bash has for it.
+    if [ "$QUIET" -eq 1 ]; then
+        quiet_failed
+    fi
 }
 trap cleanup EXIT
+
+# --starter says one line a step, with dots as a sign of life, and sends everything else to
+# a log: quiet_start ... step ... quiet_end. Not under --verbose or --dry-run.
+quiet_start() {
+    if [ "$VERBOSE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
+        return 0
+    fi
+    if [ -z "$LOG" ]; then
+        # mktemp: a name nobody can guess, made anew, root's alone (0600). Where it cannot
+        # be made, the output stays on the terminal.
+        LOG=$(mktemp /var/log/hostside-install.XXXXXXXXXX 2>/dev/null) || { LOG=""; return 0; }
+        printf 'Full output: %s (root only; --verbose shows it here).\n' "$LOG"
+    fi
+    LOG_FROM=$(wc -l < "$LOG")
+    exec 3>&1 4>&2 >>"$LOG" 2>&1
+    QUIET=1
+}
+
+tick_stop() {
+    [ -n "$TICK" ] || return 0
+    kill "$TICK" 2>/dev/null || true
+    wait "$TICK" 2>/dev/null || true
+    TICK=""
+    printf '\n' >&3
+}
+
+# step TEXT: the line a quiet run shows for what comes next; nothing otherwise.
+step() {
+    [ "$QUIET" -eq 1 ] || return 0
+    tick_stop
+    printf '%s ' "$1" >&3
+    printf '\n== %s\n' "$1"
+    (
+        while kill -0 "$$" 2>/dev/null; do
+            sleep 3 >/dev/null 2>&1 3>&- 4>&-
+            printf '.' >&3
+        done
+    ) &
+    TICK=$!
+}
+
+# Back to the terminal, with the warnings and errors of the quiet part.
+quiet_end() {
+    [ "$QUIET" -eq 1 ] || return 0
+    tick_stop
+    exec 1>&3 2>&4 3>&- 4>&-
+    QUIET=0
+    tail -n "+$((LOG_FROM + 1))" "$LOG" | quiet_findings
+}
+
+# The warnings and errors among stdin's lines, each once.
+quiet_findings() {
+    grep -E '^(warning:|error:|note: hostside-runner)' | awk '!seen[$0]++' || true
+}
+
+quiet_failed() {
+    tick_stop
+    exec 1>&3 2>&4 3>&- 4>&-
+    QUIET=0
+    # All of them, wherever they are: one among the last lines is then said twice.
+    tail -n "+$((LOG_FROM + 1))" "$LOG" | quiet_findings >&2
+    printf '\nThe run stopped. The last lines of its output:\n' >&2
+    # Without a failed docker build's listing of the Dockerfile, and with the command it says
+    # again left out (between the quotes of 'process "..." did not complete', and the middle
+    # of its ' > [step] RUN ...' line): either would push the cause out of these. Nothing
+    # else is cut.
+    { grep -vE '^[[:space:]]*[0-9]+ \|' "$LOG" || true; } | tail -n 30 \
+        | sed -E 's/(process ").{100,}(" did not complete successfully)/\1[...]\2/' \
+        | awk '/^ > \[/ && length($0) > 200 { $0 = substr($0, 1, 120) " [...] " substr($0, length($0) - 69) } 1' >&2
+    printf 'The whole of it: %s\n' "$LOG" >&2
+}
 
 usage() {
     cat <<'EOF'
 Usage:
   scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-preflight]
+  scripts/install.sh --starter [--cache DIR] [--verbose] [--dry-run] [--skip-host-preflight]
   scripts/install.sh --check [--dry-run] [--skip-host-preflight]
   scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 
 Options:
+  --starter    Install, then write a small config for the user who ran sudo, sized to this
+               machine, and enable and start hostside-runner and hostsided (no gateway).
+               Refuses, before any change, where a config already is. That user's sandboxes
+               have no network unless the user names hosts: the client is `trusted`.
   --check      Run --check-config for hostside-runner (as root), hostside-gateway (as hostside-gateway,
                skipped when /etc/hostside-gateway/config.toml does not exist) and
                hostsided (as hostside), then hostside-check (as root): the three configs
@@ -86,9 +187,11 @@ Options:
                snippets make, an empty /etc/sysusers.d, and the hostside
                and hostside-gateway users and groups. Prompts for 'yes'.
   --yes        With --uninstall --purge: skip the confirmation prompt.
-  --verbose    With --uninstall only (exit 2 with the other modes): list every file,
-               directory, unit, user and group that was already absent, instead of
-               one line with their count.
+  --verbose    With --starter: show everything, instead of a line a step with the
+               rest in a log under /var/log (whose name the run prints).
+               With --uninstall: list every file, directory, unit, user and group
+               that was already absent, instead of one line with their count.
+               Exit 2 with the other modes.
   --root DIR   Operate on DIR as if it were / (prefixes paths, passes --root
                to systemd-sysusers/systemd-tmpfiles and --prefix to
                userdel/groupdel, skips systemctl).
@@ -152,6 +255,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --verbose)
             VERBOSE=1
+            shift
+            ;;
+        --starter)
+            STARTER=1
             shift
             ;;
         --migrate)
@@ -229,8 +336,26 @@ if [ "$MIGRATE" -eq 1 ] && [ "$MODE" != "install" ]; then
     usage >&2
     exit 2
 fi
-if [ "$VERBOSE" -eq 1 ] && [ "$MODE" != "uninstall" ]; then
-    printf 'error: --verbose requires --uninstall\n' >&2
+if [ "$STARTER" -eq 1 ] && { [ "$MODE" != "install" ] || [ -n "$ROOT" ] || [ "$MIGRATE" -eq 1 ]; }; then
+    printf 'error: --starter is an install on this host: it cannot be combined with --check, --uninstall, --migrate or --root\n' >&2
+    usage >&2
+    exit 2
+fi
+if [ "$STARTER" -eq 1 ]; then
+    # Read for --starter alone: every other mode runs from this file by itself.
+    if [ ! -f "${REPO_ROOT}/scripts/starter.sh" ]; then
+        printf 'error: --starter needs %s, which is not there\n' "${REPO_ROOT}/scripts/starter.sh" >&2
+        exit 1
+    fi
+    # shellcheck source=scripts/starter.sh
+    . "${REPO_ROOT}/scripts/starter.sh"
+    # A signal ends the run by an ordinary exit, so that cleanup says or takes back what it must.
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
+if [ "$VERBOSE" -eq 1 ] && [ "$MODE" != "uninstall" ] && [ "$STARTER" -ne 1 ]; then
+    printf 'error: --verbose requires --uninstall or --starter\n' >&2
     usage >&2
     exit 2
 fi
@@ -1585,6 +1710,322 @@ compat_snippet_refresh() {
 }
 # ---- end of compat(HS-36)
 
+# ---- --starter (docs/proposals/0017, section 5)
+
+STARTER_USER=""
+STARTER_GROUP=""
+STARTER_MEM_MIB=0
+STARTER_CPUS=0
+STARTER_FREE_BYTES=0
+STARTER_WAIT_SECS=30
+STARTER_READY_SECS=120
+
+# Prints one line for each reason --starter refuses, and sets the STARTER_ values. Changes
+# nothing. Called before anything is, beside run_install's own preflight.
+starter_preflight() {
+    local user="${SUDO_USER:-}" uid="" f
+    if [ -n "$user" ]; then
+        uid=$(id -u "$user" 2>/dev/null || true)
+    fi
+    if [ -z "$user" ] || [ "$user" = "root" ] || [ "$uid" = "0" ]; then
+        printf -- '--starter: run it with sudo from your own user (SUDO_USER is unset or root): there is no user to give the socket to\n'
+    elif [ -z "$uid" ]; then
+        printf -- '--starter: SUDO_USER names no user of this host: %s\n' "$user"
+    elif ! [[ "$user" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        printf -- '--starter: the user name %s cannot be a client name (letters, digits, _ and - only); write the config by hand (docs/quickstart.md)\n' "$user"
+    else
+        STARTER_USER="$user"
+        # The primary group, which the user is in already. By number: tmpfiles reads a name of
+        # digits as a gid, and a name may hold what its lines cannot.
+        STARTER_GROUP=$(id -g "$user")
+    fi
+    for f in /etc/hostside/config.toml /etc/hostside/runner.toml /etc/hostside-gateway/config.toml; do
+        if path_present "$f"; then
+            printf -- '--starter: %s is there, and --starter never edits a config: run install.sh without --starter\n' "$f"
+        fi
+    done
+    f=/etc/tmpfiles.d/hostside-clients.conf
+    if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+        printf -- '--starter: %s is not a regular file: run install.sh without --starter\n' "$f"
+    elif [ -f "$f" ] && grep -qvE '^[[:space:]]*(#|$)' "$f"; then
+        printf -- '--starter: %s already has a line of yours: run install.sh without --starter\n' "$f"
+    fi
+    if ! command -v setpriv >/dev/null 2>&1; then
+        printf -- '--starter: missing required command: setpriv\n'
+    fi
+    for f in /etc/hostside /etc/tmpfiles.d /etc/tmpfiles.d/hostside-clients.conf; do
+        if [ -e "$f" ] && { [ "$(stat -L -c %u "$f")" != 0 ] || ((8#$(stat -L -c %a "$f") & 8#022)); }; then
+            printf -- '--starter: %s must be owned by root and writable by no one else (it is uid %s, mode %s)\n' \
+                "$f" "$(stat -L -c %u "$f")" "$(stat -L -c %a "$f")"
+        fi
+    done
+
+    STARTER_MEM_MIB=$(($(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\) kB$/\1/p' /proc/meminfo) / 1024))
+    STARTER_CPUS=$(nproc)
+    # The filesystem the runner's state will be on: of the nearest directory that exists.
+    local at=/var/lib/hostside-runner
+    while [ ! -d "$at" ]; do
+        at=$(dirname "$at")
+    done
+    STARTER_FREE_BYTES=$(df -B1 --output=avail "$at" | tail -n 1 | tr -d ' ')
+    local sized="" rc=0
+    sized=$(starter_sizing "$STARTER_MEM_MIB" "$STARTER_CPUS" "$STARTER_FREE_BYTES") || rc=$?
+    case "$rc" in
+        0) starter_id_problems "$(starter_value slots "$sized")" ;;
+        1) printf -- '--starter: too little free disk for guests on the filesystem of %s: %s GiB free, and %s GiB for guests are needed beside the reserve and the images\n' \
+            "$at" "$((STARTER_FREE_BYTES / STARTER_GIB))" "$STARTER_DISKS_MIN_GIB" ;;
+        *) printf -- '--starter: too little memory: %s MiB, and at least %s MiB are needed\n' \
+            "$STARTER_MEM_MIB" "$((STARTER_MEM_BUDGET_MIN * 2))" ;;
+    esac
+}
+
+# The ids the guests, proxies and fronts of SLOTS slots will run as must be nobody's: whoever
+# holds one could signal those processes. getent is asked id by id, which a directory service
+# that does not list its users still answers.
+starter_id_problems() {
+    local slots="$1" base n id line file
+    for base in "$STARTER_VM_UID_BASE" "$STARTER_PROXY_UID_BASE" "$STARTER_CAP_UID_BASE"; do
+        for ((n = 0; n < slots; n++)); do
+            id=$((base + n))
+            if line=$(getent passwd "$id"); then
+                printf -- '--starter: uid %s, which a sandbox would run as, is the user %s\n' "$id" "${line%%:*}"
+            fi
+            if line=$(getent group "$id"); then
+                printf -- '--starter: gid %s, which a sandbox would run as, is the group %s\n' "$id" "${line%%:*}"
+            fi
+        done
+    done
+    for file in /etc/subuid /etc/subgid; do
+        while IFS= read -r line; do
+            printf -- '--starter: %s gives ids that sandboxes would run as (%s): write the config by hand with other uid bases\n' "$file" "$line"
+        done < <(starter_range_overlaps "$file" "$slots")
+    done
+}
+
+# What a --starter run has staged, and so what starter_undo may take back.
+STARTER_STAGED=""
+STARTER_CONFIG_STAGED=""
+STARTER_RUNNER_STAGED=""
+STARTER_CLIENTS_NEW=""
+STARTER_CLIENTS_OLD=""
+STARTER_RUN_DIR=""
+
+# starter_stage MODE GROUP DEST: stdin's text into a sibling of DEST (root's), whose name it
+# leaves in STARTER_STAGED.
+starter_stage() {
+    local mode="$1" group="$2" staged
+    STARTER_STAGED="${3:?}.starter.tmp.$$"
+    staged=$(mktemp)
+    TMP_FILES+=("$staged" "$STARTER_STAGED")
+    cat > "$staged"
+    rm -f "${STARTER_STAGED:?}"
+    install -o 0 -g "$group" -m "$mode" "$staged" "$STARTER_STAGED"
+}
+
+# starter_publish_config STAGED DEST: a second name for the staged file, which fails where
+# something is at DEST already: a config is never replaced.
+starter_publish_config() {
+    ln -T "$1" "$2"
+    printf 'Wrote %s.\n' "$2"
+}
+
+# starter_take_back STAGED DEST: removes DEST where it is the very file this run staged.
+starter_take_back() {
+    if [ -n "$1" ] && [ "$2" -ef "$1" ] && rm -f "${2:?}"; then
+        STARTER_REMOVED+=("$2")
+    fi
+}
+
+# Takes back what this run published, and nothing else.
+starter_undo() {
+    STARTER_PHASE=""
+    STARTER_REMOVED=()
+    local clients=/etc/tmpfiles.d/hostside-clients.conf
+    starter_take_back "$STARTER_CONFIG_STAGED" /etc/hostside/config.toml
+    starter_take_back "$STARTER_RUNNER_STAGED" /etc/hostside/runner.toml
+    if [ -n "$STARTER_CLIENTS_NEW" ] && [ "$clients" -ef "$STARTER_CLIENTS_NEW" ]; then
+        if [ -z "$STARTER_CLIENTS_OLD" ]; then
+            starter_take_back "$STARTER_CLIENTS_NEW" "$clients"
+        elif mv -fT "$STARTER_CLIENTS_OLD" "$clients"; then
+            STARTER_REMOVED+=("the line added to ${clients}")
+        fi
+    fi
+    if [ -n "$STARTER_RUN_DIR" ] && [ -d "$STARTER_RUN_DIR" ] && rmdir "$STARTER_RUN_DIR"; then
+        STARTER_REMOVED+=("$STARTER_RUN_DIR")
+    fi
+    printf 'error: --starter could not put its configs in place, and nothing was started.\n' >&2
+    if [ "${#STARTER_REMOVED[@]}" -gt 0 ]; then
+        printf 'Removed again, as this run had made it: %s\n' "${STARTER_REMOVED[@]}" >&2
+    fi
+    printf 'The programs, image and units stay installed. Fix the cause above and run --starter again.\n' >&2
+}
+
+# The three files: all staged beside their places first, then published, then applied. A
+# failure or a signal before the end takes back what was published (cleanup, starter_undo).
+starter_publish() {
+    local broker_text="$1" runner_text="$2" clients=/etc/tmpfiles.d/hostside-clients.conf
+    local run_dir="/run/hostside/${STARTER_USER}"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] write /etc/hostside/config.toml (root:hostside 0640):\n'
+        printf '%s\n' "$broker_text" | sed 's/^/    /'
+        printf '[dry-run] write /etc/hostside/runner.toml (root:root 0644):\n'
+        printf '%s\n' "$runner_text" | sed 's/^/    /'
+        # A dry run of a host with no install yet has no template to add the line to.
+        printf '[dry-run] write %s (root:root 0644), adding:\n' "$clients"
+        starter_client_line "$STARTER_USER" "$STARTER_GROUP" | sed 's/^/    /'
+        run_cmd systemd-tmpfiles --create "$clients"
+        return 0
+    fi
+
+    STARTER_PHASE=publishing
+    starter_stage 0640 hostside /etc/hostside/config.toml <<< "$broker_text"
+    STARTER_CONFIG_STAGED=$STARTER_STAGED
+    starter_stage 0644 root /etc/hostside/runner.toml <<< "$runner_text"
+    STARTER_RUNNER_STAGED=$STARTER_STAGED
+    if [ -f "$clients" ]; then
+        STARTER_CLIENTS_OLD="${clients}.old.tmp.$$"
+        TMP_FILES+=("$STARTER_CLIENTS_OLD")
+        cp -p "$clients" "$STARTER_CLIENTS_OLD"
+    fi
+    starter_stage 0644 root "$clients" < <(
+        if [ -f "$clients" ]; then
+            cat "$clients"
+            # A last line with no newline would take ours into itself.
+            if [ -n "$(tail -c 1 "$clients")" ]; then echo; fi
+        fi
+        starter_client_line "$STARTER_USER" "$STARTER_GROUP"
+    )
+    # A second name for the new file, by which starter_undo knows it once it is moved.
+    STARTER_CLIENTS_NEW="${clients}.new.tmp.$$"
+    TMP_FILES+=("$STARTER_CLIENTS_NEW")
+    ln -fT "$STARTER_STAGED" "$STARTER_CLIENTS_NEW"
+
+    starter_publish_config "$STARTER_CONFIG_STAGED" /etc/hostside/config.toml
+    starter_publish_config "$STARTER_RUNNER_STAGED" /etc/hostside/runner.toml
+    mv -fT "$STARTER_STAGED" "$clients"
+    printf 'Wrote %s.\n' "$clients"
+    if [ ! -e "$run_dir" ]; then
+        STARTER_RUN_DIR=$run_dir
+    fi
+    systemd-tmpfiles --create "$clients"
+    STARTER_PHASE=published
+}
+
+# The part of an install that --starter adds, after the files and directories are in place.
+run_starter() {
+    local broker_text runner_text staged rc=0
+    step 'Writing the config, and checking it.'
+    broker_text=$(starter_broker_config "$STARTER_USER")
+    runner_text=$(starter_runner_config "$KERNEL_NAME" "$IMAGE_NAME" "$STARTER_MEM_MIB" "$STARTER_CPUS" "$STARTER_FREE_BYTES")
+
+    # The two files are checked aside first: an error here leaves no config behind.
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] check the two config files aside with /opt/hostside/hostside-check\n'
+    else
+        staged=$(mktemp -d)
+        TMP_FILES+=("${staged}/config.toml" "${staged}/runner.toml")
+        printf '%s\n' "$broker_text" > "${staged}/config.toml"
+        printf '%s\n' "$runner_text" > "${staged}/runner.toml"
+        printf '== hostside-check: the files to be written\n'
+        /opt/hostside/hostside-check --broker "${staged}/config.toml" --runner "${staged}/runner.toml" || rc=$?
+        rm -f "${staged}/config.toml" "${staged}/runner.toml"
+        rmdir "$staged"
+        if [ "$rc" -ne 0 ]; then
+            printf 'error: hostside-check found an error, so no config was written and nothing was started.\n' >&2
+            return 1
+        fi
+    fi
+
+    starter_publish "$broker_text" "$runner_text"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] /opt/hostside/hostside-check\n'
+        printf '[dry-run] setpriv --reuid hostside --regid hostside --init-groups /opt/hostside/hostsided --check-config /etc/hostside/config.toml\n'
+    else
+        printf '== hostside-check: the configs against each other, as root\n'
+        # The broker's own check, as its user, sees what root's does not: a file or a
+        # directory that user may not read.
+        if ! /opt/hostside/hostside-check \
+            || ! setpriv --reuid hostside --regid hostside --init-groups /opt/hostside/hostsided --check-config /etc/hostside/config.toml; then
+            printf 'error: a check of the installed configs failed, so nothing was started.\n' >&2
+            return 1
+        fi
+    fi
+    step 'Starting hostside-runner and hostsided.'
+    if ! run_cmd systemctl enable --now hostside-runner hostsided; then
+        printf 'error: the units did not start (journalctl -u hostside-runner -u hostsided).\n' >&2
+        return 1
+    fi
+
+    # The runner's socket too: the broker's can be there before the runner is ready, or without it.
+    local socks=(/run/hostside-runner/api.sock "/run/hostside/${STARTER_USER}/api.sock") sock
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] wait up to %s s for %s\n' "$STARTER_WAIT_SECS" "${socks[*]}"
+        printf '[dry-run] wait up to %s s for hostside-runner to answer\n' "$STARTER_READY_SECS"
+        printf '\n[dry-run] nothing was done; a real run would end with this summary:\n'
+    else
+        local waited=0
+        for sock in "${socks[@]}"; do
+            while [ ! -S "$sock" ]; do
+                if [ "$waited" -ge "$STARTER_WAIT_SECS" ]; then
+                    printf 'error: %s did not appear in %s s (journalctl -u hostside-runner -u hostsided).\n' "$sock" "$STARTER_WAIT_SECS" >&2
+                    return 1
+                fi
+                sleep 1
+                waited=$((waited + 1))
+            done
+        done
+        starter_wait_ready
+    fi
+    STARTER_PHASE=""
+    quiet_end
+    starter_summary
+}
+
+# The runner binds its socket before it has hashed the guest image, and answers nothing until it
+# has: without this the first sandbox is what waits. Asked of the runner itself, as the one user
+# it answers ('hostside status' does not ask it of a client with no sandbox). A runner still
+# busy at the end is not an error: the install is done.
+starter_wait_ready() {
+    command -v curl >/dev/null 2>&1 || return 0
+    local waiting='Waiting for hostside-runner to answer: it first reads the whole guest image, as at every start.'
+    if [ "$QUIET" -eq 1 ]; then step "$waiting"; else printf '%s\n' "$waiting"; fi
+    local until_secs=$((SECONDS + STARTER_READY_SECS)) left
+    # Neither a question nor a pause runs past the bound.
+    while left=$((until_secs - SECONDS)) && [ "$left" -gt 0 ]; do
+        if setpriv --reuid hostside --regid hostside --init-groups \
+            curl -s -o /dev/null --max-time "$((left < 5 ? left : 5))" \
+            --unix-socket /run/hostside-runner/api.sock http://runner/v1/health; then
+            return 0
+        fi
+        if [ "$SECONDS" -lt "$until_secs" ]; then sleep 1; fi
+    done
+    printf 'note: hostside-runner has not answered in %s s; the first sandbox will wait for it (journalctl -u hostside-runner).\n' "$STARTER_READY_SECS"
+}
+
+STARTER_LEFT="The configs are written and stay: fix the cause, then 'sudo ./scripts/install.sh --check' and 'sudo systemctl enable --now hostside-runner hostsided', or remove everything with 'sudo ./scripts/install.sh --uninstall --purge'."
+
+starter_summary() {
+    local version="" sized
+    if [ -f "${REPO_ROOT}/Cargo.toml" ]; then
+        version=$(sed -n 's/^version = "\(.*\)"$/ \1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)
+    fi
+    sized=$(starter_sizing "$STARTER_MEM_MIB" "$STARTER_CPUS" "$STARTER_FREE_BYTES")
+    cat <<EOF
+
+Installed hostside${version} and started it for user ${STARTER_USER}.
+  sandboxes at once: $(starter_value slots "$sized") of 512 MiB     guest disks: $(starter_value disks_gib "$sized") GiB in all
+  network in a sandbox: none, unless you name a host: hostside new --allow api.example.com
+  ${STARTER_USER} may open any host and change a running sandbox: do not hand this
+  socket to an agent that takes instructions from strangers.
+Written (yours; never replaced):
+  /etc/hostside/config.toml  /etc/hostside/runner.toml  /etc/tmpfiles.d/hostside-clients.conf
+Try:    box=\$(hostside new) && hostside run "\$box" -- uname -a
+Remove: sudo ./scripts/install.sh --uninstall --purge   (deletes these files and every workspace)
+EOF
+}
+
 run_install() {
     local target_release="${REPO_ROOT}/target/release"
     local fc_dir="${CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}"
@@ -1679,6 +2120,17 @@ run_install() {
             problems+=("missing ${deploy_dir}/${deploy_file} (expected in repository checkout)")
         fi
     done
+
+    if [ "$STARTER" -eq 1 ]; then
+        # Through a file: a command substitution's subshell would lose what the preflight sets.
+        local sp found_file
+        found_file=$(mktemp)
+        TMP_FILES+=("$found_file")
+        starter_preflight > "$found_file"
+        while IFS= read -r sp; do
+            problems+=("$sp")
+        done < "$found_file"
+    fi
 
     if [ "${#problems[@]}" -gt 0 ]; then
         local p
@@ -1840,6 +2292,11 @@ run_install() {
     local units_changed=0
 
     # 1. Users (sysusers.d; project-owned snippet replaced on every run).
+    if [ "$STARTER" -eq 1 ]; then
+        quiet_start
+        step 'Installing the programs, the guest image and the units.'
+    fi
+
     ensure_dir 0755 root root /etc/sysusers.d
     install_upgrade 0644 "${deploy_dir}/hostside.sysusers.conf" /etc/sysusers.d/hostside.conf
     if [ -n "$ROOT" ]; then
@@ -1943,6 +2400,11 @@ run_install() {
     ensure_dir 0750 root hostside-gateway /etc/hostside-gateway
     ensure_dir 0750 root hostside-gateway /etc/hostside-gateway/conf.d
     ensure_dir 0700 hostside-gateway hostside-gateway /etc/hostside-gateway/keys
+
+    if [ "$STARTER" -eq 1 ]; then
+        run_starter
+        return
+    fi
 
     # 6. The three configs against each other (HS-8), on the live / when the broker's is there.
     run_hostside_check

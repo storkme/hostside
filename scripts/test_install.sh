@@ -2,7 +2,7 @@
 # Test scripts/install.sh against temporary --root directories and (inside a
 # throwaway container) against live / using fake built files created in a
 # temporary checkout copy (no cargo build, kernel fetch or guest image build
-# needed). 17 sections.
+# needed). 18 sections.
 #
 # A --dry-run must print the lists the real run prints right after it (Kept (not empty)
 # included), every path a --root run's summary names must be under the root while every
@@ -88,6 +88,7 @@ mkdir -p \
     "$EMPTY_CACHE"
 
 install -m 0755 "${SRC_REPO}/scripts/install.sh" "${FAKE_REPO}/scripts/install.sh"
+install -m 0644 "${SRC_REPO}/scripts/starter.sh" "${FAKE_REPO}/scripts/starter.sh"
 
 # A directory for PATH with every executable of the usual directories but cmp: an install
 # run with it must stop at the preflight, naming cmp.
@@ -350,7 +351,7 @@ fi
 # --verbose is --uninstall's alone: refused with exit 2 by an install
 # and by --check, taken by --uninstall (section 7 runs it).
 assert_refused "${FAKE_REPO}/scripts/install.sh" --verbose --root "$DRY_STAGE" --cache "$FAKE_CACHE"
-grep -Fq -- '--verbose requires --uninstall' <<< "$REFUSED_OUT" || fail "--verbose with an install was refused without saying why"
+grep -Fq -- '--verbose requires --uninstall or --starter' <<< "$REFUSED_OUT" || fail "--verbose with an install was refused without saying why"
 assert_refused "${FAKE_REPO}/scripts/install.sh" --check --verbose
 assert_refused "${FAKE_REPO}/scripts/install.sh" --check --dry-run --verbose
 
@@ -2710,5 +2711,517 @@ rm -rf "$F"
 "${FAKE_REPO}/scripts/install.sh" --root "$F" --cache "$FAKE_CACHE" > /dev/null 2>&1 || fail "a fresh install under --root failed"
 assert_absent "${F}/etc/tmpfiles.d/hostside-compat.conf"
 rm -rf "$L" "$F" "$COMPAT_OLD_SNIPPET"
+
+# 17. --starter (docs/proposals/0017, section 5): the sizing at three sizes, every refusal
+# (each leaving the host as it was), --dry-run beside the real run, the exact files and
+# modes, the failures after the first write, and --uninstall --purge leaving nothing. On the
+# live / with fake programs, or with a real hostside-check and hostsided when
+# HOSTSIDE_REAL_BIN names a directory that holds them (mounted into the container;
+# `cargo build -p hostside-check -p hostsided`, then -v that directory and -e the variable).
+printf '== 17. --starter\n'
+# shellcheck source=scripts/starter.sh
+. "${SRC_REPO}/scripts/starter.sh"
+GIB=1073741824
+
+expect_sizing() {
+    local label="$1" want="$2" got
+    shift 2
+    got=$(starter_sizing "$@" | tr '\n' ' ') || fail "${label}: sizing refused"
+    [ "$got" = "$want " ] || fail "${label}: sizing is '${got}', expected '${want} '"
+}
+expect_sizing "a small machine" \
+    "slots=2 vcpus_max=1 mem_budget_mib=1920 mem_mib_max=1696 disks_gib=11 reserve_gib=2 disk_mib_max=11264" 3900 1 $((15 * GIB))
+expect_sizing "a middle machine" \
+    "slots=5 vcpus_max=2 mem_budget_mib=3968 mem_mib_max=2048 disks_gib=25 reserve_gib=3" 7987 4 $((30 * GIB))
+expect_sizing "a large machine" \
+    "slots=8 vcpus_max=2 mem_budget_mib=5632 mem_mib_max=2048 disks_gib=100 reserve_gib=10" 65536 32 $((900 * GIB))
+expect_sizing "the least memory and disk" \
+    "slots=1 vcpus_max=2 mem_budget_mib=1024 mem_mib_max=800 disks_gib=4 reserve_gib=2 disk_mib_max=4096" 2048 2 $((8 * GIB))
+rc=0; starter_sizing 7987 4 $((8 * GIB - 1)) > /dev/null || rc=$?
+[ "$rc" -eq 1 ] || fail "under 4 GiB for guests: sizing returned ${rc}, expected 1"
+rc=0; starter_sizing 2047 4 $((30 * GIB)) > /dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "under 2 GiB of memory: sizing returned ${rc}, expected 2"
+
+printf 'a:800000:65536\nb:886432:65536\nc:965536:65536\n# d:900000:1\ne:919999:1\n' > "${TMP_DIR}/subids"
+got=$(starter_range_overlaps "${TMP_DIR}/subids" 5 | tr '\n' ' ')
+[ "$got" = "b:886432:65536 " ] || fail "subordinate ranges met: '${got}'"
+
+# A clean live /, whatever the sections before left.
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+    "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > "${TMP_DIR}/starter-clean.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-clean.out" >&2; fail "could not clear the live / for the starter section"; }
+for p in /etc/hostside /etc/hostside-gateway /etc/tmpfiles.d/hostside-clients.conf; do
+    assert_absent "$p"
+done
+
+write_fake_artifacts starter
+# Stubs for the two programs a starter runs. Each logs its call; a marker file makes it fail.
+STARTER_LOG="${TMP_DIR}/starter-calls.log"
+STARTER_FAIL="${TMP_DIR}/starter-fail"
+mkdir -p "$STARTER_FAIL"
+chmod 0755 "$TMP_DIR" "$STARTER_FAIL"
+: > "$STARTER_LOG"
+chmod 0666 "$STARTER_LOG"
+if [ -n "${HOSTSIDE_REAL_BIN:-}" ]; then
+    printf '   with the real hostside-check and hostsided of %s\n' "$HOSTSIDE_REAL_BIN"
+    install -m 0755 "${HOSTSIDE_REAL_BIN}/hostside-check" "${HOSTSIDE_REAL_BIN}/hostsided" "${FAKE_REPO}/target/release/"
+else
+    printf '   with stand-ins for hostside-check and hostsided (HOSTSIDE_REAL_BIN is not set)\n'
+    for bin in hostside-check hostsided; do
+        cat > "${FAKE_REPO}/target/release/${bin}" <<EOF
+#!/bin/sh
+printf '%s %s uid=%s\n' ${bin} "\$*" "\$(id -u)" >> ${STARTER_LOG}
+case "\$*" in
+    --broker*) [ ! -e ${STARTER_FAIL}/${bin}-aside ] ;;
+    *) [ ! -e ${STARTER_FAIL}/${bin} ] ;;
+esac
+EOF
+        chmod 0755 "${FAKE_REPO}/target/release/${bin}"
+    done
+fi
+
+# systemctl with `enable --now`, which makes the two sockets as the units would; and the
+# machine of the proposal's example: 4 CPUs, 7987 MiB, 30 GiB free.
+STARTER_BIN="${TMP_DIR}/starter-bin"
+mkdir -p "$STARTER_BIN"
+# curl: the question --starter puts to the runner. Fails while the marker holds a count above 0.
+cat > "${STARTER_BIN}/curl" <<EOF
+#!/bin/sh
+printf 'curl uid=%s %s\\n' "\$(id -u)" "\$*" >> ${STARTER_LOG}
+[ -e ${STARTER_FAIL}/not-ready ] || exit 0
+n=\$(cat ${STARTER_FAIL}/not-ready)
+[ "\$n" -gt 0 ] || exit 0
+echo \$((n - 1)) > ${STARTER_FAIL}/not-ready
+exit 7
+EOF
+chmod 0755 "${STARTER_BIN}/curl"
+cat > "${STARTER_BIN}/systemctl" <<EOF
+#!/bin/sh
+if [ "\$1" = enable ]; then
+    printf '%s\n' "\$*" >> ${STARTER_LOG}
+    [ ! -e ${STARTER_FAIL}/enable ] || exit 1
+    if [ -e ${STARTER_FAIL}/term ]; then
+        kill -TERM \$PPID
+        exit 0
+    fi
+    [ -e ${STARTER_FAIL}/no-socket ] && exit 0
+    for s in /run/hostside-runner/api.sock /run/hostside/starterdev/api.sock; do
+        mkdir -p "\${s%/*}"
+        rm -f "\$s"
+        perl -MSocket -e 'socket(S, PF_UNIX, SOCK_STREAM, 0) && bind(S, sockaddr_un(\$ARGV[0])) or die' "\$s"
+    done
+    exit 0
+fi
+exec ${STUB_BIN}/systemctl "\$@"
+EOF
+cat > "${STARTER_BIN}/sed" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+    if [ "\$a" = /proc/meminfo ]; then
+        cat ${TMP_DIR}/memkib
+        exit 0
+    fi
+done
+exec $(command -v sed) "\$@"
+EOF
+cat > "${STARTER_BIN}/df" <<EOF
+#!/bin/sh
+case "\$*" in
+    -B1*) printf 'Avail\n'; cat ${TMP_DIR}/freebytes ;;
+    *) exec $(command -v df) "\$@" ;;
+esac
+EOF
+printf '#!/bin/sh\necho 4\n' > "${STARTER_BIN}/nproc"
+# install, ln and systemd-tmpfiles, each failing on the one path its marker names.
+for tool in install ln systemd-tmpfiles; do
+    cat > "${STARTER_BIN}/${tool}" <<EOF
+#!/bin/sh
+if [ -e ${STARTER_FAIL}/${tool} ]; then
+    want=\$(cat ${STARTER_FAIL}/${tool})
+    for a in "\$@"; do
+        case "\$a" in *"\$want"*) echo "${tool}: made to fail on \$a" >&2; exit 1 ;; esac
+    done
+fi
+if [ ${tool} = ln ] && [ -e ${STARTER_FAIL}/theirs ]; then
+    echo '# theirs' > /etc/hostside/runner.toml
+fi
+exec $(command -v "$tool") "\$@"
+EOF
+done
+chmod 0755 "${STARTER_BIN}"/*
+printf '%s\n' $((7987 * 1024)) > "${TMP_DIR}/memkib"
+printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
+
+useradd --create-home starterdev
+# run_starter_case USER [args...]: install.sh --starter as sudo from USER would run it.
+starter_env() {
+    local user="$1"
+    shift
+    env SUDO_USER="$user" PATH="${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" "$@"
+}
+starter() {
+    local user="$1"
+    shift
+    starter_env "$user" "${FAKE_REPO}/scripts/install.sh" --starter ${STARTER_VERBOSE---verbose} --cache "$FAKE_CACHE" "$@"
+}
+host_snapshot() {
+    {
+        find /etc /opt /usr/local /var/lib /run -xdev \
+            \( -path '*hostside*' -o -name passwd -o -name group -o -name subuid -o -name subgid \) \
+            -printf '%u:%g %m %y %p %l\n' | LC_ALL=C sort
+        find /etc /opt /usr/local /var/lib -xdev -type f \
+            \( -path '*hostside*' -o -name passwd -o -name group -o -name subuid -o -name subgid \) \
+            -exec sha256sum {} + | LC_ALL=C sort
+    } > "$1"
+}
+# refused LABEL USER PATTERN [args...]: exit non-zero, PATTERN in the output, nothing changed;
+# the same under --dry-run.
+refused() {
+    local label="$1" user="$2" pattern="$3" out dry
+    shift 3
+    host_snapshot "${TMP_DIR}/before"
+    : > "$STARTER_LOG"
+    for dry in "" --dry-run; do
+        if out=$(starter "$user" --skip-host-preflight $dry "$@" 2>&1); then
+            fail "${label}${dry:+ (${dry})}: --starter was not refused"
+        fi
+        grep -Eq -- "$pattern" <<< "$out" || fail "${label}${dry:+ (${dry})}: refused without saying '${pattern}': ${out}"
+    done
+    host_snapshot "${TMP_DIR}/after"
+    diff -u "${TMP_DIR}/before" "${TMP_DIR}/after" >&2 || fail "${label}: a refused --starter changed the host"
+    [ ! -s "$STARTER_LOG" ] || fail "${label}: a refused --starter ran something: $(cat "$STARTER_LOG")"
+}
+
+refused "SUDO_USER empty" "" 'SUDO_USER is unset or root'
+refused "SUDO_USER root" root 'SUDO_USER is unset or root'
+refused "SUDO_USER of no user" nobody-here 'names no user'
+useradd --badname st.dot 2>/dev/null || useradd --force-badname st.dot 2>/dev/null \
+    || printf 'st.dot:x:1777:100::/home/st.dot:/bin/sh\n' >> /etc/passwd
+refused "a dot in the name" st.dot 'cannot be a client name'
+mkdir -p /etc/hostside /etc/hostside-gateway
+for f in /etc/hostside/config.toml /etc/hostside/runner.toml /etc/hostside-gateway/config.toml; do
+    printf '# mine\n' > "$f"
+    refused "$f is there" starterdev "${f} is there"
+    rm -f "$f"
+    ln -s /nonexistent "$f"
+    refused "$f is a dangling link" starterdev "${f} is there"
+    rm -f "$f"
+done
+rmdir /etc/hostside /etc/hostside-gateway
+CLIENTS=/etc/tmpfiles.d/hostside-clients.conf
+mkdir -p /etc/tmpfiles.d
+printf '# a comment\n\nd /run/hostside/mine  2750 hostside mine -\n' > "$CLIENTS"
+refused "a client line of the operator's" starterdev 'already has a line of yours'
+rm -f "$CLIENTS"
+ln -s /nonexistent "$CLIENTS"
+refused "the client file is a link" starterdev 'not a regular file'
+rm -f "$CLIENTS"
+printf '%s\n' $((2047 * 1024)) > "${TMP_DIR}/memkib"
+refused "too little memory" starterdev 'too little memory'
+printf '%s\n' $((7987 * 1024)) > "${TMP_DIR}/memkib"
+printf '%s\n' $((7 * GIB)) > "${TMP_DIR}/freebytes"
+refused "too little disk" starterdev 'too little free disk'
+printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
+useradd --uid 900004 --no-create-home occupant
+refused "a user on a guest's uid" starterdev 'uid 900004, which a sandbox would run as, is the user occupant'
+userdel occupant
+groupadd --gid 910000 occupants
+refused "a group on a proxy's gid" starterdev 'gid 910000, which a sandbox would run as, is the group occupants'
+groupdel occupants
+for f in /etc/subuid /etc/subgid; do
+    cp -a "$f" "${TMP_DIR}/subid.saved" 2>/dev/null || : > "${TMP_DIR}/subid.saved"
+    printf 'other:886432:65536\n' >> "$f"
+    refused "a range in $f" starterdev "${f} gives ids that sandboxes would run as"
+    cat "${TMP_DIR}/subid.saved" > "$f"
+done
+mkdir -p /etc/hostside
+for f in /etc/hostside /etc/tmpfiles.d; do
+    chmod g+w "$f"
+    refused "$f writable by its group" starterdev "${f} must be owned by root"
+    chmod g-w,o+w "$f"
+    refused "$f writable by all" starterdev "${f} must be owned by root"
+    chmod o-w "$f"
+    chown starterdev "$f"
+    refused "$f owned by a user" starterdev "${f} must be owned by root"
+    chown 0 "$f"
+done
+rmdir /etc/hostside
+printf '# a template\n' > "$CLIENTS"
+chmod 0666 "$CLIENTS"
+refused "a client file writable by all" starterdev "${CLIENTS} must be owned by root"
+chmod 0644 "$CLIENTS"
+chown starterdev "$CLIENTS"
+refused "a client file of a user's" starterdev "${CLIENTS} must be owned by root"
+rm -f "${CLIENTS:?}"
+# Without --starter the script needs no file beside it.
+mkdir -p "${TMP_DIR}/alone/scripts"
+cp "${FAKE_REPO}/scripts/install.sh" "${TMP_DIR}/alone/scripts/"
+"${TMP_DIR}/alone/scripts/install.sh" --help > /dev/null || fail "install.sh alone: --help failed"
+if out=$("${TMP_DIR}/alone/scripts/install.sh" --starter 2>&1); then fail "install.sh alone accepted --starter"; fi
+grep -Fq 'scripts/starter.sh, which is not there' <<< "$out" || fail "install.sh alone, --starter: ${out}"
+for args in --check --uninstall --migrate "--root ${TMP_DIR}/starter-root"; do
+    # shellcheck disable=SC2086
+    refused "--starter with ${args}" starterdev 'cannot be combined' $args
+done
+if [ ! -c /dev/kvm ]; then
+    if out=$(starter starterdev 2>&1); then
+        fail "--starter without /dev/kvm was not refused"
+    fi
+    grep -Fq 'no /dev/kvm' <<< "$out" || fail "--starter without /dev/kvm: ${out}"
+    assert_absent /etc/hostside
+fi
+
+# A dry run of a clean host changes nothing and runs nothing.
+host_snapshot "${TMP_DIR}/before"
+: > "$STARTER_LOG"
+starter starterdev --skip-host-preflight --dry-run > "${TMP_DIR}/starter-dry.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-dry.out" >&2; fail "--starter --dry-run failed"; }
+host_snapshot "${TMP_DIR}/after"
+diff -u "${TMP_DIR}/before" "${TMP_DIR}/after" >&2 || fail "--starter --dry-run changed the host"
+[ ! -s "$STARTER_LOG" ] || fail "--starter --dry-run ran something: $(cat "$STARTER_LOG")"
+
+# The run itself.
+starter starterdev --skip-host-preflight > "${TMP_DIR}/starter.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter.out" >&2; fail "--starter failed"; }
+cat > "${TMP_DIR}/want-config.toml" <<'EOF'
+# Written by install.sh --starter. Yours now: no later run changes it.
+db_path = "/var/lib/hostside/broker.db"
+
+[runners.main]
+socket = "/run/hostside-runner/api.sock"
+
+[clients.starterdev]
+listen = { uid = "starterdev" }
+trusted = true
+EOF
+cat > "${TMP_DIR}/want-runner.toml" <<EOF
+# Written by install.sh --starter, sized to this machine. Yours now.
+listen = { path = "/run/hostside-runner/api.sock", uid = "hostside" }
+state_dir = "/var/lib/hostside-runner"
+jailer = "/opt/hostside-runner/jailer"
+firecracker = "/opt/hostside-runner/firecracker"
+proxy = "/opt/hostside-runner/hostside-proxy"
+kernel = "/var/lib/hostside-runner/images/${KERNEL_NAME}"
+image = "/var/lib/hostside-runner/images/${IMAGE_NAME}"
+vm_uid_base = 900000
+proxy_uid_base = 910000
+slots = 5
+
+[limits]
+vcpus_max = 2
+mem_budget_mib = 3968
+mem_mib_max = 2048
+disks_max_bytes = 26843545600      # 25 GiB
+state_reserve_bytes = 3221225472   # 3 GiB
+EOF
+if [ -n "${HOSTSIDE_REAL_BIN:-}" ]; then
+    # The files aside, then the installed ones: no error and no warning, both times.
+    [ "$(grep -c '^hostside-check: no errors, no warnings' "${TMP_DIR}/starter.out")" -eq 2 ] \
+        || { cat "${TMP_DIR}/starter.out" >&2; fail "the real hostside-check found something in the starter's files"; }
+fi
+diff -u "${TMP_DIR}/want-config.toml" /etc/hostside/config.toml >&2 || fail "config.toml is not the expected text"
+diff -u "${TMP_DIR}/want-runner.toml" /etc/hostside/runner.toml >&2 || fail "runner.toml is not the expected text"
+[ "$(tail -n 1 "$CLIENTS")" = "d /run/hostside/starterdev  2750 hostside $(id -g starterdev) -" ] || fail "the client line is not the expected one"
+[ "$(grep -cvE '^[[:space:]]*(#|$)' "$CLIENTS")" -eq 1 ] || fail "${CLIENTS} holds more than the one line"
+BROKER_GID=$(getent group hostside | cut -d: -f3)
+assert_entry f /etc/hostside/config.toml "0:${BROKER_GID}" "640"
+assert_entry f /etc/hostside/runner.toml "0:0" "644"
+assert_entry f "$CLIENTS" "0:0" "644"
+assert_entry d /run/hostside/starterdev "$(getent passwd hostside | cut -d: -f3):$(id -g starterdev)" "2750"
+assert_absent /etc/hostside-gateway/config.toml
+grep -Fxq 'enable --now hostside-runner hostsided' "$STARTER_LOG" || fail "the two units were not enabled and started"
+if [ -z "${HOSTSIDE_REAL_BIN:-}" ]; then
+    BROKER_UID=$(getent passwd hostside | cut -d: -f3)
+    sed 's/--broker .*uid=/--broker ASIDE uid=/' "$STARTER_LOG" > "${TMP_DIR}/starter-calls"
+    diff -u - "${TMP_DIR}/starter-calls" >&2 <<EOF || fail "--starter's calls are not the expected ones, in order"
+hostside-check --broker ASIDE uid=0
+hostside-check  uid=0
+hostsided --check-config /etc/hostside/config.toml uid=${BROKER_UID}
+enable --now hostside-runner hostsided
+curl uid=${BROKER_UID} -s -o /dev/null --max-time 5 --unix-socket /run/hostside-runner/api.sock http://runner/v1/health
+EOF
+fi
+grep -Eq '^Installed hostside.* and started it for user starterdev\.$' "${TMP_DIR}/starter.out" || fail "no starter summary"
+grep -Fxq '  sandboxes at once: 5 of 512 MiB     guest disks: 25 GiB in all' "${TMP_DIR}/starter.out" || fail "the summary's sizes"
+if grep -Fq 'No config files were written' "${TMP_DIR}/starter.out"; then fail "--starter printed a plain install's summary"; fi
+sed -n '/^Installed hostside.*started it/,$p' "${TMP_DIR}/starter.out" > "${TMP_DIR}/summary.real"
+sed -n '/^Installed hostside.*started it/,$p' "${TMP_DIR}/starter-dry.out" > "${TMP_DIR}/summary.dry"
+diff -u "${TMP_DIR}/summary.dry" "${TMP_DIR}/summary.real" >&2 || fail "the dry run's summary differs from the run's"
+
+refused "a second run" starterdev '/etc/hostside/config.toml is there'
+
+purge_all() {
+    PATH="${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+        "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > "${TMP_DIR}/starter-purge.out" 2>&1 \
+        || { cat "${TMP_DIR}/starter-purge.out" >&2; fail "--uninstall --purge after --starter failed"; }
+    # systemd removes a unit's RuntimeDirectory= when it stops; the stub does not.
+    rm -rf /run/hostside-runner
+    local left
+    left=$(find /etc /opt /usr/local /var/lib /run -xdev -path '*hostside*' ! -path "${TMP_DIR}/*" -print)
+    [ -z "$left" ] || fail "--uninstall --purge left: ${left}"
+    assert_user_absent "" hostside
+    assert_group_absent "" hostside
+    assert_user_absent "" hostside-gateway
+    assert_group_absent "" hostside-gateway
+}
+purge_all
+
+# Without --verbose: a line a step and the summary, the rest in a log that is root's alone.
+rm -f /var/log/hostside-install.*
+STARTER_VERBOSE='' starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-quiet.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-quiet.out" >&2; fail "a quiet --starter failed"; }
+logs=(/var/log/hostside-install.*)
+[ "${#logs[@]}" -eq 1 ] && [ -f "${logs[0]}" ] || fail "a quiet --starter made no single log: ${logs[*]}"
+assert_entry f "${logs[0]}" "0:0" "600"
+grep -Fq "Full output: ${logs[0]}" "${TMP_DIR}/starter-quiet.out" || fail "a quiet --starter did not name its log"
+for line in 'Installing the programs' 'Writing the config' 'Starting hostside-runner' 'Waiting for hostside-runner' 'Installed hostside'; do
+    grep -q "^${line}" "${TMP_DIR}/starter-quiet.out" \
+        || { cat "${TMP_DIR}/starter-quiet.out" >&2; fail "a quiet --starter has no line '${line}'"; }
+done
+if grep -Eq '^(ok:|note:|Wrote |== |\[)|Created ' "${TMP_DIR}/starter-quiet.out"; then
+    cat "${TMP_DIR}/starter-quiet.out" >&2
+    fail "a quiet --starter printed what belongs in the log"
+fi
+[ "$(wc -l < "${TMP_DIR}/starter-quiet.out")" -le 25 ] || fail "a quiet --starter printed $(wc -l < "${TMP_DIR}/starter-quiet.out") lines"
+grep -Fxq 'Wrote /etc/hostside/config.toml.' "${logs[0]}" || fail "the log does not hold the run's output"
+purge_all
+# A failure shows the end of the log, and where the rest is.
+rm -f /var/log/hostside-install.*
+: > "${STARTER_FAIL:?}/enable"
+if out=$(STARTER_VERBOSE='' starter starterdev --skip-host-preflight 2>&1); then fail "a quiet --starter succeeded though enable fails"; fi
+rm -f "${STARTER_FAIL:?}/enable"
+logs=(/var/log/hostside-install.*)
+for want in 'the units did not start' 'The configs are written and stay' "The whole of it: ${logs[0]}"; do
+    grep -Fq -- "$want" <<< "$out" || fail "a failed quiet --starter did not say '${want}': ${out}"
+done
+purge_all
+# A warning too far back for the last lines is shown all the same.
+rm -f /var/log/hostside-install.*
+cat > "${STARTER_BIN}/systemctl.noisy" <<'EOF'
+#!/bin/sh
+[ "$1" = enable ] || exit 0
+echo 'warning: said early'
+seq 1 60
+echo 'the cause of it'
+i=0; while [ "$i" -lt 40 ]; do i=$((i + 1)); echo "  $i | a line of the Dockerfile"; done
+printf 'ERROR: process "long%0500d" did not complete successfully: exit code: 7\n' 0
+printf 'ERROR: diagnostic%0500d end of it\n' 0
+printf 'diagnostic%0500d end of it\n' 0
+exit 1
+EOF
+mv "${STARTER_BIN}/systemctl" "${STARTER_BIN}/systemctl.kept"
+mv "${STARTER_BIN}/systemctl.noisy" "${STARTER_BIN}/systemctl"
+chmod 0755 "${STARTER_BIN}/systemctl"
+if out=$(STARTER_VERBOSE='' starter starterdev --skip-host-preflight 2>&1); then fail "a noisy failing enable succeeded"; fi
+mv "${STARTER_BIN}/systemctl.kept" "${STARTER_BIN}/systemctl"
+grep -Fxq 'warning: said early' <<< "$out" || fail "an early warning was left in the log: ${out}"
+grep -Fxq 'the cause of it' <<< "$out" || fail "a Dockerfile listing pushed the cause out: ${out}"
+grep -Fxq 'ERROR: process "[...]" did not complete successfully: exit code: 7' <<< "$out" || fail "docker's command was not left out: ${out}"
+grep -Eq '^ERROR: diagnostic0{500} end of it$' <<< "$out" || fail "another long line was cut: ${out}"
+purge_all
+
+# Failures after the install: what each leaves, and what it says.
+starter_fails() {
+    local marker="$1" pattern="$2" out
+    : > "${STARTER_FAIL}/${marker}"
+    : > "$STARTER_LOG"
+    if out=$(starter starterdev --skip-host-preflight 2>&1); then
+        fail "--starter succeeded though ${marker} fails"
+    fi
+    grep -Fq -- "$pattern" <<< "$out" || fail "${marker}: did not say '${pattern}': ${out}"
+    grep -Fq 'The configs are written and stay' <<< "$out" || fail "${marker}: no way on: ${out}"
+    rm -f "${STARTER_FAIL}/${marker}"
+}
+if [ -z "${HOSTSIDE_REAL_BIN:-}" ]; then
+    : > "${STARTER_FAIL:?}/hostside-check-aside"
+    : > "$STARTER_LOG"
+    if out=$(starter starterdev --skip-host-preflight 2>&1); then fail "a failed check aside: succeeded"; fi
+    grep -Fq 'no config was written' <<< "$out" || fail "a failed check aside: ${out}"
+    rm -f "${STARTER_FAIL:?}/hostside-check-aside"
+    assert_absent /etc/hostside/config.toml
+    assert_absent /etc/hostside/runner.toml
+    if grep -qvE '^[[:space:]]*(#|$)' "$CLIENTS"; then fail "a failed check aside added a client line"; fi
+    if grep -q '^enable' "$STARTER_LOG"; then fail "started after a failed check"; fi
+    starter_fails hostsided 'a check of the installed configs failed'
+    [ -f /etc/hostside/config.toml ] || fail "a failed check of the installed files removed them"
+    if grep -q '^enable' "$STARTER_LOG"; then fail "started after a failed check of the installed files"; fi
+    purge_all
+fi
+# A write, a publish or the tmpfiles run that fails: what this run made is removed, and a
+# second --starter works.
+fails_and_leaves_nothing() {
+    local label="$1" tool="$2" want="$3" out
+    printf '%s' "$want" > "${STARTER_FAIL:?}/${tool:?}"
+    : > "$STARTER_LOG"
+    if out=$(starter starterdev --skip-host-preflight 2>&1); then
+        fail "${label}: --starter succeeded"
+    fi
+    rm -f "${STARTER_FAIL:?}/${tool:?}"
+    grep -Fq 'could not put its configs in place, and nothing was started' <<< "$out" || fail "${label}: ${out}"
+    grep -Fq 'run --starter again' <<< "$out" || fail "${label}: no way on: ${out}"
+    assert_absent /etc/hostside/config.toml
+    assert_absent /etc/hostside/runner.toml
+    assert_absent /run/hostside/starterdev
+    if grep -qvE '^[[:space:]]*(#|$)' "$CLIENTS"; then fail "${label}: the client line stayed"; fi
+    assert_entry f "$CLIENTS" "0:0" "644"
+    [ -z "$(find /etc/hostside /etc/tmpfiles.d -name '*.tmp.*')" ] || fail "${label}: temporary files stayed"
+    if grep -q '^enable' "$STARTER_LOG"; then fail "${label}: started"; fi
+    starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-again.out" 2>&1 \
+        || { cat "${TMP_DIR}/starter-again.out" >&2; fail "${label}: the second --starter failed"; }
+    purge_all
+}
+fails_and_leaves_nothing "writing runner.toml fails" install runner.toml.starter.tmp
+fails_and_leaves_nothing "writing the client file fails" install hostside-clients.conf.starter.tmp
+fails_and_leaves_nothing "publishing runner.toml fails" ln /etc/hostside/runner.toml
+fails_and_leaves_nothing "systemd-tmpfiles fails" systemd-tmpfiles hostside-clients.conf
+# A file that arrives at a config's place is left as it is, and the run's own are removed.
+: > "${STARTER_FAIL:?}/theirs"
+if out=$(starter starterdev --skip-host-preflight 2>&1); then fail "--starter replaced a config that arrived"; fi
+rm -f "${STARTER_FAIL:?}/theirs"
+[ "$(cat /etc/hostside/runner.toml)" = "# theirs" ] || fail "the config that arrived was changed: ${out}"
+assert_absent /etc/hostside/config.toml
+purge_all
+starter_fails enable 'the units did not start'
+purge_all
+starter_fails no-socket 'did not appear in 30 s'
+purge_all
+# Ended by a signal once the configs are written (the stub sends it to the script): it
+# still says what is left.
+: > "${STARTER_FAIL:?}/term"
+if out=$(starter starterdev --skip-host-preflight 2>&1); then
+    fail "--starter ended by SIGTERM exited 0"
+fi
+rm -f "${STARTER_FAIL:?}/term"
+grep -Fq 'The configs are written and stay' <<< "$out" || fail "SIGTERM after publishing: no way on: ${out}"
+purge_all
+# The runner not answering yet is waited for, and asked as the hostside user; one that never
+# answers is said, and the install still ends well.
+echo 2 > "${STARTER_FAIL:?}/not-ready"
+chmod 0666 "${STARTER_FAIL:?}/not-ready"
+: > "$STARTER_LOG"
+starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-ready.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-ready.out" >&2; fail "--starter with a runner slow to answer failed"; }
+[ "$(grep -c "^curl uid=$(id -u hostside) .*/v1/health" "$STARTER_LOG")" -eq 3 ] \
+    || { cat "$STARTER_LOG" >&2; fail "the runner was not asked until it answered"; }
+grep -Fq 'Waiting for hostside-runner to answer' "${TMP_DIR}/starter-ready.out" || fail "did not say what it waits for"
+if grep -Fq 'has not answered' "${TMP_DIR}/starter-ready.out"; then fail "said it gave up"; fi
+purge_all
+echo 1000 > "${STARTER_FAIL:?}/not-ready"
+sed -i 's/^STARTER_READY_SECS=120$/STARTER_READY_SECS=2/' "${FAKE_REPO}/scripts/install.sh"
+starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-ready.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-ready.out" >&2; fail "--starter with a silent runner failed"; }
+grep -Fq 'has not answered in 2 s' "${TMP_DIR}/starter-ready.out" || fail "a silent runner was not said"
+sed -i 's/^STARTER_READY_SECS=2$/STARTER_READY_SECS=120/' "${FAKE_REPO}/scripts/install.sh"
+rm -f "${STARTER_FAIL:?}/not-ready"
+purge_all
+# A client file of comments whose last line has no newline: the line added is its own.
+mkdir -p /etc/tmpfiles.d
+printf '# no newline here' > "$CLIENTS"
+starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-nonl.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-nonl.out" >&2; fail "--starter over a client file with no last newline failed"; }
+grep -Fxq '# no newline here' "$CLIENTS" || fail "the comment was joined to the client line"
+grep -Fxq "d /run/hostside/starterdev  2750 hostside $(id -g starterdev) -" "$CLIENTS" || fail "no client line of its own"
+purge_all
+userdel --remove starterdev 2>/dev/null || true
 
 printf 'PASS: all install.sh checks passed\n'

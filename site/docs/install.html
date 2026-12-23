@@ -258,6 +258,48 @@ ends with it when the broker's config is there: its output, then a line to
 fix what it found before the units start, for the install itself does not
 fail on it. All pass before anything starts. A first call, as the client
 user, is <a href="quickstart.html">quickstart.md</a> §1's.</p>
+<h3 id="starter"><code>--starter</code></h3>
+<p><code>sudo scripts/install.sh --starter</code> is that install, then a small config for
+the user who ran <code>sudo</code>, and the units started. It takes <code>--cache</code>,
+<code>--dry-run</code> (which prints the files it would write and changes nothing) and
+<code>--skip-host-preflight</code>.</p>
+<p><strong>It refuses, before it changes anything,</strong> when:</p>
+<ul>
+<li><code>SUDO_USER</code> is unset or root, names no user, or is a name that cannot be a
+client's (letters, digits, <code>_</code> and <code>-</code> only);</li>
+<li><code>/etc/hostside/config.toml</code>, <code>/etc/hostside/runner.toml</code> or
+<code>/etc/hostside-gateway/config.toml</code> is there, or <code>hostside-clients.conf</code>
+has a line that is not a comment or is not a regular file;</li>
+<li>the guests' disks would have under 4 GiB, or the machine has under 2 GiB of
+memory;</li>
+<li>a user or group of the host, or a range in <code>/etc/subuid</code> or <code>/etc/subgid</code>,
+is on an id a sandbox would run as (from 900000, 910000 and 920000);</li>
+<li><code>/etc/hostside</code>, <code>/etc/tmpfiles.d</code> or <code>hostside-clients.conf</code> is there and
+is not root's, or is writable by its group or others;</li>
+<li><code>setpriv</code> is missing, or anything a plain install refuses;</li>
+<li><code>--check</code>, <code>--uninstall</code>, <code>--migrate</code> or <code>--root</code> is given too.</li>
+</ul>
+<p>So a second run refuses; a re-run or an upgrade is plain <code>install.sh</code>.</p>
+<p><strong>What it writes.</strong> <code>config.toml</code> (root:hostside 0640): the broker's database,
+the runner's socket, and one client with your user's name, <code>trusted</code>
+(<a href="config-cookbook.html">config-cookbook.md</a>, setup 8). <code>runner.toml</code> (root:root
+0644): the installed paths and these limits. One line in
+<code>/etc/tmpfiles.d/hostside-clients.conf</code> for your socket's directory, in your
+primary group (by its number). They are yours afterwards: no run changes them.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>value</th><th>rule</th></tr></thead><tbody><tr><td><code>mem_budget_mib</code></td><td>half of the memory, rounded down to 128, at most 5632</td></tr><tr><td><code>mem_mib_max</code></td><td>2048, or <code>mem_budget_mib - 224</code> if less</td></tr><tr><td><code>slots</code></td><td><code>mem_budget_mib / 704</code>, 1 to 12</td></tr><tr><td><code>vcpus_max</code></td><td>2, or 1 on a one-CPU machine</td></tr><tr><td><code>state_reserve_bytes</code></td><td>an eighth of the free space on the state filesystem, 2 to 10 GiB, whole GiB</td></tr><tr><td><code>disks_max_bytes</code></td><td>the free space less the reserve and 2 GiB, whole GiB, at most 100 GiB</td></tr><tr><td><code>disk_mib_max</code></td><td>only when <code>disks_max_bytes</code> is under 16 GiB: the same size</td></tr></tbody></table></div>
+<p>The two files are checked aside with <code>hostside-check</code> before they are written.
+Then <code>hostside-check</code> and the broker's <code>--check-config</code> run on the installed
+files, <code>hostside-runner</code> and <code>hostsided</code> are enabled and started, and the
+script waits up to 30 s for both sockets, then up to 120 s for the runner to
+answer: it reads the whole guest image before it does, at every start. The three files are written beside
+their places first and no config is ever replaced. If writing or placing one,
+or <code>systemd-tmpfiles</code>, fails, what this run made is removed and <code>--starter</code>
+can be run again; a failure after that leaves the files, and says how to go on. To remove everything, <code>--uninstall --purge</code> (§4): it deletes the configs and every workspace.</p>
+<p>It prints a line for each step, with dots while the step runs, the warnings and errors, and
+the summary. Everything else goes to a log, <code>/var/log/hostside-install.</code> and ten random
+characters, which only root reads; the run prints its name, and shows its last lines if it
+stops early. <code>--verbose</code> shows everything on the terminal and writes no log. The logs stay on
+the host, <code>--uninstall --purge</code> included; delete them when you like.</p>
 <h2 id="2-what-the-script-does">2. What the script does</h2>
 <p>As root, from the checkout. Every file is root's. The project's own files
 (the binaries, the kernel, the image, the units, the sysusers snippet, the
@@ -471,6 +513,7 @@ touched.</p>
 <h2>On this page</h2>
 <ul>
 <li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
+<li class="toc-3"><a href="#starter">--starter</a></li>
 <li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
 <li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>
 <li class="toc-3"><a href="#upgrading-from-sandbox-broker">Upgrading from sandbox-broker</a></li>

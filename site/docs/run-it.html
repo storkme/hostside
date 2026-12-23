@@ -279,6 +279,9 @@ kill <span class="hl-var">$broker</span>
 <p>The loop asks until the socket answers, for at most 30 s: the broker, started
 in the background, is not listening yet when the next line runs. <code>kill $broker</code> stops it. Keep socket paths short: unix socket paths are capped at
 108 bytes.</p>
+<p>For one person on one machine, <code>sudo scripts/install.sh --starter</code> from a
+built checkout installs, writes a small config for your user and starts the
+services (<a href="quickstart.html">docs/quickstart.md</a>, <em>The short way</em>).</p>
 <p><a href="https://github.com/storkme/hostside/blob/main/deploy/">deploy/</a> has example configs, the systemd units and the tmpfiles.d
 snippets: <code>scripts/install.sh</code> installs the units and the snippets
 (<a href="install.html">docs/install.md</a>); copy and edit the configs, and see

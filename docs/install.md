@@ -204,6 +204,64 @@ fix what it found before the units start, for the install itself does not
 fail on it. All pass before anything starts. A first call, as the client
 user, is [quickstart.md](quickstart.md) §1's.
 
+### `--starter`
+
+`sudo scripts/install.sh --starter` is that install, then a small config for
+the user who ran `sudo`, and the units started. It takes `--cache`,
+`--dry-run` (which prints the files it would write and changes nothing) and
+`--skip-host-preflight`.
+
+**It refuses, before it changes anything,** when:
+
+- `SUDO_USER` is unset or root, names no user, or is a name that cannot be a
+  client's (letters, digits, `_` and `-` only);
+- `/etc/hostside/config.toml`, `/etc/hostside/runner.toml` or
+  `/etc/hostside-gateway/config.toml` is there, or `hostside-clients.conf`
+  has a line that is not a comment or is not a regular file;
+- the guests' disks would have under 4 GiB, or the machine has under 2 GiB of
+  memory;
+- a user or group of the host, or a range in `/etc/subuid` or `/etc/subgid`,
+  is on an id a sandbox would run as (from 900000, 910000 and 920000);
+- `/etc/hostside`, `/etc/tmpfiles.d` or `hostside-clients.conf` is there and
+  is not root's, or is writable by its group or others;
+- `setpriv` is missing, or anything a plain install refuses;
+- `--check`, `--uninstall`, `--migrate` or `--root` is given too.
+
+So a second run refuses; a re-run or an upgrade is plain `install.sh`.
+
+**What it writes.** `config.toml` (root:hostside 0640): the broker's database,
+the runner's socket, and one client with your user's name, `trusted`
+([config-cookbook.md](config-cookbook.md), setup 8). `runner.toml` (root:root
+0644): the installed paths and these limits. One line in
+`/etc/tmpfiles.d/hostside-clients.conf` for your socket's directory, in your
+primary group (by its number). They are yours afterwards: no run changes them.
+
+| value | rule |
+|---|---|
+| `mem_budget_mib` | half of the memory, rounded down to 128, at most 5632 |
+| `mem_mib_max` | 2048, or `mem_budget_mib - 224` if less |
+| `slots` | `mem_budget_mib / 704`, 1 to 12 |
+| `vcpus_max` | 2, or 1 on a one-CPU machine |
+| `state_reserve_bytes` | an eighth of the free space on the state filesystem, 2 to 10 GiB, whole GiB |
+| `disks_max_bytes` | the free space less the reserve and 2 GiB, whole GiB, at most 100 GiB |
+| `disk_mib_max` | only when `disks_max_bytes` is under 16 GiB: the same size |
+
+The two files are checked aside with `hostside-check` before they are written.
+Then `hostside-check` and the broker's `--check-config` run on the installed
+files, `hostside-runner` and `hostsided` are enabled and started, and the
+script waits up to 30 s for both sockets, then up to 120 s for the runner to
+answer: it reads the whole guest image before it does, at every start. The three files are written beside
+their places first and no config is ever replaced. If writing or placing one,
+or `systemd-tmpfiles`, fails, what this run made is removed and `--starter`
+can be run again; a failure after that leaves the files, and says how to go on. To remove everything, `--uninstall
+--purge` (§4): it deletes the configs and every workspace.
+
+It prints a line for each step, with dots while the step runs, the warnings and errors, and
+the summary. Everything else goes to a log, `/var/log/hostside-install.` and ten random
+characters, which only root reads; the run prints its name, and shows its last lines if it
+stops early. `--verbose` shows everything on the terminal and writes no log. The logs stay on
+the host, `--uninstall --purge` included; delete them when you like.
+
 ## 2. What the script does
 
 As root, from the checkout. Every file is root's. The project's own files

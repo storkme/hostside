@@ -153,18 +153,10 @@ pub struct App {
     wait_join_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     /// Each client's environments lock (`env_lock`).
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
-    /// The image each runner's health named at the sweep's last read of it (`runner_image`):
-    /// absent until the first read, `None` for a runner that reports none.
-    images: Mutex<HashMap<String, Option<String>>>,
-    /// The architecture each runner's health named (HS-257), kept as `images` is.
-    arches: Mutex<HashMap<String, Option<String>>>,
-    /// What each runner's image was built without, as its health said; kept as `images` is.
-    withouts: Mutex<HashMap<String, Option<Vec<String>>>>,
-    /// Whether each runner's health said it keeps connection records (`connection_audit`,
-    /// HS-111) at the sweep's last read of it: absent until then, and false for a runner from
-    /// before the field. A create or a start sends `audit_connections` only to one that said
-    /// so (`runner_audit`).
-    audits: Mutex<HashMap<String, bool>>,
+    /// Each runner's health at the sweep's last read of it that answered (`note_health`):
+    /// absent until the first. Read through `runner_image`, `runner_arch`, `runner_without`
+    /// and `runner_audit`.
+    healths: Mutex<HashMap<String, runner::Health>>,
     /// The sweep's memory of each running session's network counts, by session id: the total
     /// it saw at its last look before an idle stop (`sweep::looks`, HS-140). In memory alone,
     /// pruned to the sessions the table has running.
@@ -483,47 +475,41 @@ impl App {
         locks.entry(client.to_string()).or_default().clone()
     }
 
+    /// The sweep's reading of a runner's health: the whole of it replaces the last, so a field
+    /// this one leaves out has no reading. A health that does not answer is not noted, and the
+    /// last one stays.
+    pub(crate) fn note_health(&self, runner: &str, health: &runner::Health) {
+        self.healths.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), health.clone());
+    }
+
+    /// What `read` finds in the runner's last health: None before the first.
+    fn last_health<T>(&self, runner: &str, read: impl FnOnce(&runner::Health) -> Option<T>) -> Option<T> {
+        self.healths.lock().unwrap_or_else(|e| e.into_inner()).get(runner).and_then(read)
+    }
+
     /// The broker's reading of a runner's image: `None` when it has none (the sweep has not
     /// read the runner's health since the broker started, or the runner reports none).
     pub(crate) fn runner_image(&self, runner: &str) -> Option<String> {
-        self.images.lock().unwrap_or_else(|e| e.into_inner()).get(runner).cloned().flatten()
-    }
-
-    /// The sweep's reading of a runner's health: its image, or none, replaces the last.
-    pub(crate) fn set_runner_image(&self, runner: &str, image: Option<String>) {
-        self.images.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), image);
+        self.last_health(runner, |h| h.image.clone())
     }
 
     /// The runner's architecture at the sweep's last read of it: `x86_64`, `aarch64`, or None
     /// for no reading, a runner that sends none, and any other word.
     pub(crate) fn runner_arch(&self, runner: &str) -> Option<String> {
-        self.arches.lock().unwrap_or_else(|e| e.into_inner()).get(runner).cloned().flatten()
-    }
-
-    pub(crate) fn set_runner_arch(&self, runner: &str, arch: Option<String>) {
-        let arch = arch.filter(|a| matches!(a.as_str(), "x86_64" | "aarch64"));
-        self.arches.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), arch);
+        self.last_health(runner, |h| h.arch.clone()).filter(|a| matches!(a.as_str(), "x86_64" | "aarch64"))
     }
 
     /// What the runner's image was built without at the sweep's last read of its health: None
     /// for no reading, and for a runner that does not say.
     pub(crate) fn runner_without(&self, runner: &str) -> Option<Vec<String>> {
-        self.withouts.lock().unwrap_or_else(|e| e.into_inner()).get(runner).cloned().flatten()
-    }
-
-    pub(crate) fn set_runner_without(&self, runner: &str, without: Option<Vec<String>>) {
-        self.withouts.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), without);
+        self.last_health(runner, |h| h.image_without.clone())
     }
 
     /// Whether the runner's health said it keeps connection records (HS-111), at the sweep's
     /// last read of it: false before the first read, and for a runner from before the field.
+    /// A create or a start sends `audit_connections` only to one that said so.
     pub(crate) fn runner_audit(&self, runner: &str) -> bool {
-        self.audits.lock().unwrap_or_else(|e| e.into_inner()).get(runner).copied().unwrap_or(false)
-    }
-
-    /// The sweep's reading of a runner's health (`connection_audit`): an answer replaces it.
-    pub(crate) fn set_runner_audit(&self, runner: &str, audit: bool) {
-        self.audits.lock().unwrap_or_else(|e| e.into_inner()).insert(runner.to_string(), audit);
+        self.last_health(runner, |h| h.connection_audit).unwrap_or(false)
     }
 
     /// Whether the operator asked that a client's sessions keep their connection records
@@ -2499,10 +2485,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         #[cfg(feature = "test-hooks")]
         wait_join_gate: Default::default(),
         env_locks: Default::default(),
-        images: Default::default(),
-        arches: Default::default(),
-        withouts: Default::default(),
-        audits: Default::default(),
+        healths: Default::default(),
         counts_seen: Default::default(),
         #[cfg(feature = "test-hooks")]
         env_reclaim_gate: Default::default(),
@@ -2818,10 +2801,7 @@ mod tests {
             #[cfg(feature = "test-hooks")]
             wait_join_gate: Default::default(),
             env_locks: Default::default(),
-            images: Default::default(),
-            arches: Default::default(),
-            withouts: Default::default(),
-            audits: Default::default(),
+            healths: Default::default(),
             counts_seen: Default::default(),
             #[cfg(feature = "test-hooks")]
             env_reclaim_gate: Default::default(),

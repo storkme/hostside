@@ -72,12 +72,9 @@ async fn list(
         let health = health.and_then(Result::ok);
         if let Some(h) = &health {
             healths.insert(name.clone(), h.clone());
-            // The broker's reading of the runner's image (SPEC.md, *Stale*): a health that
-            // answers replaces it, with none when it names none; one that does not leaves it.
-            app.set_runner_image(name, h.image.clone());
-            app.set_runner_arch(name, h.arch.clone());
-            app.set_runner_without(name, h.image_without.clone());
-            app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
+            // The broker's reading of the runner's image (SPEC.md, *Stale*) and the rest: a health
+            // that answers replaces it, with none when it names none; one that does not leaves it.
+            app.note_health(name, h);
         }
         runner_health(app, name, health.as_ref(), listed.as_ref().ok().map(Vec::as_slice));
         match listed {
@@ -1218,10 +1215,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
             // reading after them, or, with none, not at all this pass.
             match app.runners_map()[name].health().await {
                 Ok(h) => {
-                    app.set_runner_image(name, h.image.clone());
-                    app.set_runner_arch(name, h.arch.clone());
-                    app.set_runner_without(name, h.image_without.clone());
-                    app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
+                    app.note_health(name, &h);
                     free = bytes(h.state_free_bytes);
                     disks = bytes(h.disks_bytes);
                 }
@@ -1295,11 +1289,8 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
             // The next candidate is judged on the space really freed.
             match app.runners_map()[name].health().await {
                 Ok(h) => {
-                    // Every health the sweep reads is its reading of the runner's image too.
-                    app.set_runner_image(name, h.image.clone());
-                    app.set_runner_arch(name, h.arch.clone());
-                    app.set_runner_without(name, h.image_without.clone());
-                    app.set_runner_audit(name, h.connection_audit.unwrap_or(false));
+                    // Every health the sweep reads is the broker's reading of the runner too.
+                    app.note_health(name, &h);
                     free = bytes(h.state_free_bytes);
                     disks = bytes(h.disks_bytes);
                 }

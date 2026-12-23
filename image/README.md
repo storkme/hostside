@@ -105,6 +105,30 @@ An image installed on a host is therefore named in that host's journal at
 every create, and an image older than the host's binaries is refused at the
 boot by the protocol's version (docs/engine.md, *The version*).
 
+## Without Rust
+
+```
+image/build.sh --without rust
+```
+
+leaves the Rust toolchain out, about 640 MB of the 1.6 GB, for a host whose
+sandboxes never build Rust. Everything else is as above. The file says so itself: its
+ext4 label is `without-rust` (`e2label image/out/sandbox-base.ext4`; a full
+image has none), and `scripts/install.sh` reads it, so an upgrade from a
+release download builds the same kind again
+([docs/install.md](../docs/install.md), *Without Rust*).
+
+A sandbox that needs Rust after all can install it into the places a full
+image has it, under a profile that reaches `static.rust-lang.org`; it then
+lasts with that workspace, or with the environment made from it. With
+`rustup-init` for the guest's architecture downloaded and checked:
+
+```sh
+sudo CARGO_HOME=/usr/local/cargo ./rustup-init -y --no-modify-path --profile minimal
+```
+
+`PATH` and `RUSTUP_HOME` already name those places in every command.
+
 ## How big it is
 
 With the numbers of the last x86-64 build (`build.sh` prints them):

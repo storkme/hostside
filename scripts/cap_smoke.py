@@ -1982,6 +1982,7 @@ CAP_URL = f"cap::github/{ORG}/{REPO}"
 # How git-remote-cap says a refusal: the gateway's Capability-Refusal word, in the guest's stderr.
 REFUSED = "refused by the capability gateway: "
 GUEST_GIT = "cd /work && export GIT_TERMINAL_PROMPT=0 && "
+IMAGE_WITHOUT = ""  # --image-without
 PNPM_VERSION = "12.25.1"  # image/Dockerfile's PNPM_VERSION: the two are bumped together
 # The three builds with a native part the image is meant to carry with no network, each as small
 # as it gets: a Node addon (binding.gyp and one .cpp, no dependency), which `npm install` and then
@@ -2222,32 +2223,40 @@ def smoke_credential_kinds(cap_sock_path, control_sock_path, mock, gw_log, gw_me
             f"exit={code} got={got} err={err!r}",
         )
 
-        # rustfmt and clippy are the image's own, of its pinned toolchain: a guest at deny-all
-        # could not add them (rustup's shims are there either way, and say "is not installed for
-        # the toolchain" with no component behind them). So rustfmt is made to format a file.
-        code, out, err = g(
-            "echo uid=$(id -u); f=$(cargo fmt --version); echo fmt_rc=$?; echo fmt=$f; c=$(cargo clippy --version); echo clippy_rc=$?; echo clippy=$c; "
-            "d=$(mktemp -d); printf 'fn main(){println!(\"x\");}\n' > $d/m.rs; "
-            "rustfmt --check $d/m.rs >/dev/null 2>&1; echo unformatted_rc=$?; rustfmt $d/m.rs; echo format_rc=$?; "
-            "rustfmt --check $d/m.rs; echo formatted_rc=$?; echo lines=$(wc -l < $d/m.rs); rm -rf $d"
-        )
-        got = fields(out)
-        check(
-            "guest at deny-all: as the sandbox user, `cargo fmt --version` and `cargo clippy --version` exit 0 as rustfmt and clippy, "
-            "and rustfmt formats: `rustfmt --check` exits 1 on a one-line `fn main`, `rustfmt` rewrites it as three lines, and `--check` then exits 0",
-            sb.get("profile") == "deny-all"
-            and code == 0
-            and got.get("uid") == "1000"
-            and got.get("fmt_rc") == "0"
-            and got.get("fmt", "").startswith("rustfmt ")
-            and got.get("clippy_rc") == "0"
-            and got.get("clippy", "").startswith("clippy ")
-            and got.get("unformatted_rc") == "1"
-            and got.get("format_rc") == "0"
-            and got.get("formatted_rc") == "0"
-            and got.get("lines") == "3",
-            f"profile={sb.get('profile')!r} exit={code} got={got} err={err!r}",
-        )
+        if IMAGE_WITHOUT == "rust":
+            code, out, err = g("for t in rustc cargo rustup rustfmt; do command -v $t; done; ls -d /usr/local/rustup /usr/local/cargo 2>/dev/null; echo end")
+            check(
+                "guest: the image was built without Rust, and none is there: no rustc, cargo, rustup or rustfmt on PATH, no /usr/local/rustup or /usr/local/cargo",
+                code == 0 and out.strip() == "end",
+                f"exit={code} out={out!r} err={err!r}",
+            )
+        else:
+            # rustfmt and clippy are the image's own, of its pinned toolchain: a guest at deny-all
+            # could not add them (rustup's shims are there either way, and say "is not installed for
+            # the toolchain" with no component behind them). So rustfmt is made to format a file.
+            code, out, err = g(
+                "echo uid=$(id -u); f=$(cargo fmt --version); echo fmt_rc=$?; echo fmt=$f; c=$(cargo clippy --version); echo clippy_rc=$?; echo clippy=$c; "
+                "d=$(mktemp -d); printf 'fn main(){println!(\"x\");}\n' > $d/m.rs; "
+                "rustfmt --check $d/m.rs >/dev/null 2>&1; echo unformatted_rc=$?; rustfmt $d/m.rs; echo format_rc=$?; "
+                "rustfmt --check $d/m.rs; echo formatted_rc=$?; echo lines=$(wc -l < $d/m.rs); rm -rf $d"
+            )
+            got = fields(out)
+            check(
+                "guest at deny-all: as the sandbox user, `cargo fmt --version` and `cargo clippy --version` exit 0 as rustfmt and clippy, "
+                "and rustfmt formats: `rustfmt --check` exits 1 on a one-line `fn main`, `rustfmt` rewrites it as three lines, and `--check` then exits 0",
+                sb.get("profile") == "deny-all"
+                and code == 0
+                and got.get("uid") == "1000"
+                and got.get("fmt_rc") == "0"
+                and got.get("fmt", "").startswith("rustfmt ")
+                and got.get("clippy_rc") == "0"
+                and got.get("clippy", "").startswith("clippy ")
+                and got.get("unformatted_rc") == "1"
+                and got.get("format_rc") == "0"
+                and got.get("formatted_rc") == "0"
+                and got.get("lines") == "3",
+                f"profile={sb.get('profile')!r} exit={code} got={got} err={err!r}",
+            )
 
         # What a build with a native part asks for (make, g++, cmake, pkg-config), and jq and rg: the
         # image's own, since a guest at deny-all cannot apt them in. So they are used, not only found:
@@ -7559,6 +7568,7 @@ def main():
     ap.add_argument("--disk-proof-runner-sock", help="Phase 1h runner Unix socket")
     ap.add_argument("--hostside-bin", help="The hostside command-line client, for Phase 10")
     ap.add_argument("--image-sha256", help="With --env-client-sock: the SHA-256 of the guest image file the proof printed before it started (an environment's base must equal it)")
+    ap.add_argument("--image-without", choices=["", "rust"], default="", help="What the guest image was built without, by its ext4 label (image/build.sh --without)")
     ap.add_argument("--runner-image", help="With --env-client-sock: the image file the runner boots from, which Phase 9 replaces (so it runs last)")
     ap.add_argument("--env-stale-wait-secs", type=int, default=330, help="Phase 9: how long to wait for the sweep to read the runner's health again (the default interval is 120 s)")
     ap.add_argument("--hostside-gateway-log", help="The capability gateway's log file")
@@ -7568,6 +7578,8 @@ def main():
     ap.add_argument("--broker-log", help="The broker's log file: Phase 1b checks the console reached none of it")
     ap.add_argument("--runner-log", help="The runner's log file: Phase 1b checks the console reached none of it")
     args = ap.parse_args()
+    global IMAGE_WITHOUT
+    IMAGE_WITHOUT = args.image_without
     if args.build_client_sock and not (args.hostside_bin and args.image_sha256):
         print("ERROR: --build-client-sock also needs --hostside-bin and --image-sha256", file=sys.stderr)
         sys.exit(2)

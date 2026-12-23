@@ -298,6 +298,24 @@ the cache is yours to delete. The unpacked directory is what uninstalls:
 The fetch and the build print one line each, with dots while they run; their output goes to
 a log under `/var/log`, as with `--starter` above, and `--verbose` shows it instead.
 
+### Without Rust
+
+The guest image holds a Rust toolchain, about 640 MB of its 1.6 GB. If your
+sandboxes never build Rust, leave it out:
+
+```sh
+sudo ./scripts/install.sh --without rust      # from a release download; --starter takes it too
+image/build.sh --without rust                 # in a checkout, before the install
+```
+
+An upgrade from a later download keeps the choice without being told, and
+`--with rust` undoes it. In a checkout the script installs the image that is
+in `image/out/`; with `--without rust` or `--with rust` it refuses one of the
+other kind. When the new image and the installed one differ in this, the
+script says so: a kept sandbox starts on the new image next time, so one that
+used the image's Rust no longer finds it. How a single sandbox gets Rust back:
+[image/README.md](../image/README.md), *Without Rust*.
+
 ## 2. What the script does
 
 As root, from the checkout. Every file is root's. The project's own files

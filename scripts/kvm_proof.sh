@@ -1930,6 +1930,9 @@ SHEOF
     wait_ready hostsided "$BROKER_PID" 50 /run/hostside/trustcap/api.sock
     wait_ready hostsided "$BROKER_PID" 50 /run/hostside/ownclient/api.sock
     claude_arg=()
+    # What the image was built without (image/build.sh --without), by its own ext4 label.
+    image_without=$(e2label /host/image/sandbox-base.ext4)
+    image_without=${image_without#without-}
     proof_long_arg=()
     [ "${HOSTSIDE_PROOF_LONG_CALL:-}" != 1 ] || proof_long_arg=(--long-call)
     if [ -e /host/claude ]; then
@@ -1957,6 +1960,7 @@ SHEOF
         --hostside-bin /opt/hostside/hostside \
         --image-sha256 "$(proof_printed sandbox-base.ext4)" \
         --runner-image /var/lib/hostside-runner/images/sandbox-base.ext4 \
+        --image-without "$image_without" \
         --hostside-gateway-restart /tmp/hostside-gateway-start.sh \
         --broker-restart /tmp/broker-restart.sh \
         --mock-url "http://127.0.0.1:$MOCK_PORT" \

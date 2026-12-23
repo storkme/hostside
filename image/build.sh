@@ -10,6 +10,11 @@
 #   d. mke2fs -d: a sparse 4 GiB ext4 file, then e2fsck -fn
 #   e. the sizes, the counts and the wall time of each step
 #
+#   image/build.sh [--without rust]
+#
+# --without rust leaves the Rust toolchain out (about 640 MB). The file says so itself, in its
+# ext4 label (`without-rust`; a full image has none), which scripts/install.sh reads.
+#
 # Idempotent: a second run takes what cargo and docker have cached. Cargo
 # keeps to four cores. Docker stays at its defaults.
 #
@@ -38,6 +43,24 @@
 # invoking user.
 
 set -euo pipefail
+
+usage="usage: image/build.sh [--without rust]"
+without=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --without)
+            if [ "${2:-}" != rust ]; then
+                echo "image/build.sh: --without takes one word, rust" >&2
+                echo "$usage" >&2
+                exit 2
+            fi
+            without=rust
+            shift 2
+            ;;
+        -h | --help) echo "$usage"; exit 0 ;;
+        *) echo "image/build.sh: unknown argument: $1" >&2; echo "$usage" >&2; exit 2 ;;
+    esac
+done
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -155,7 +178,7 @@ fi
 echo "   agent build $HOSTSIDE_AGENT_BUILD"
 
 # b. The image.
-step docker-build docker build -t "$tag" "$agent_dir"
+step docker-build docker build --build-arg "WITHOUT=$without" -t "$tag" "$agent_dir"
 
 # c and d. The container's script: untar, make the filesystem, check it, and
 # give the file to the invoking user.
@@ -175,7 +198,7 @@ tar -x --numeric-owner -C /rootfs
 printf '127.0.0.1 localhost\n127.0.1.1 sandbox\n::1 localhost ip6-localhost ip6-loopback\n' > /rootfs/etc/hosts
 chmod 0644 /rootfs/etc/hosts
 t1=$(date +%s)
-mke2fs -d /rootfs -t ext4 -F -b 4096 "$OUT" 4G
+mke2fs -L "$LABEL" -d /rootfs -t ext4 -F -b 4096 "$OUT" 4G
 t2=$(date +%s)
 e2fsck -fn "$OUT"
 # The built filesystem itself (not a `docker run` of the image, which docker gives its own
@@ -191,7 +214,7 @@ EOF
 )
 export_ext4() {
     docker export "$cid" | docker run --rm -i --network none \
-        -e OUT=/out/sandbox-base.ext4.part -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e OUT=/out/sandbox-base.ext4.part -e LABEL="${without:+without-$without}" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
         -v "$PWD/$agent_dir/out:/out" --entrypoint sh "$tag" -c "$inner"
 }
 step export-ext4 export_ext4
@@ -210,7 +233,7 @@ trap - EXIT
 docker run --rm --user sandbox --network none \
     -e RUSTUP_HOME=/usr/local/rustup -e CARGO_HOME=/work/.cargo \
     -e https_proxy=http://127.0.0.1:1080 -e HTTPS_PROXY=http://127.0.0.1:1080 \
-    -e HOSTSIDE_AGENT_BUILD \
+    -e HOSTSIDE_AGENT_BUILD -e WITHOUT="$without" \
     "$tag" sh -c '
     set -eu
     test "$(id -u)" = 1000; test "$(id -g)" = 1000; test "$HOME" = /home/sandbox
@@ -218,15 +241,21 @@ docker run --rm --user sandbox --network none \
     sudo env | grep -q "^https_proxy=http://127.0.0.1:1080$"
     sudo env | grep -q "^RUSTUP_HOME=/usr/local/rustup$"
     sudo env | grep -q "^HOME=/root$"
-    sudo which rustup | grep -q "^/usr/local/cargo/bin/rustup$"
     test -d /work; test -x /usr/local/bin/hostside-agent; test -x /usr/local/bin/git-remote-cap
     test -x /usr/local/bin/hostside-gateway-relay; hostside-gateway-relay --help | grep -q "^usage: hostside-gateway-relay"
     test -x /usr/local/bin/hostside-cap-mcp; hostside-cap-mcp --help | grep -q "^usage: hostside-cap-mcp"
     hostside-bundle --help | grep -q "^usage: hostside-bundle"; test -x /usr/local/bin/hostside-pty; hostside-pty --help | grep -q "^usage: hostside-pty"
     pip config list | grep -q "break-system-packages=.true."
-    rustc --version; cargo --version; rustup --version 2>/dev/null | head -1
-    # rustfmt and clippy run for this user too (rustup has their shims on PATH either way).
-    cargo fmt --version; cargo clippy --version
+    if [ "$WITHOUT" = rust ]; then
+        for gone in rustc cargo rustup; do ! command -v "$gone" || exit 1; done
+        test ! -e /usr/local/rustup; test ! -e /usr/local/cargo
+        echo "without Rust"
+    else
+        sudo which rustup | grep -q "^/usr/local/cargo/bin/rustup$"
+        rustc --version; cargo --version; rustup --version 2>/dev/null | head -1
+        # rustfmt and clippy run for this user too (rustup has their shims on PATH either way).
+        cargo fmt --version; cargo clippy --version
+    fi
     node --version; npm --version
     # The native-build tools and the two small ones, for this user: make builds a C++ program
     # with g++ and it runs; cmake configures and builds a C project of one file and it runs;

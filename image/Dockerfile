@@ -117,11 +117,19 @@ RUN set -eu; \
 # is of rustc's own build: the commit and the date in its version are
 # rustc's, so there is no second number to bump. --no-modify-path: PATH is
 # set above, once, for every user.
+#
+# WITHOUT=rust (`image/build.sh --without rust`) leaves all of it out: about
+# 640 MB, for a host whose sandboxes never build Rust. PATH, RUSTUP_HOME and
+# sudo's rule stay as they are, so a rustup installed later into those places
+# (image/README.md, *Without Rust*) is found.
+ARG WITHOUT=
 ARG RUST_VERSION=1.100.1
 ARG RUSTUP_VERSION=1.29.0
 ARG RUSTUP_SHA256=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
 ARG RUSTUP_SHA256_AARCH64=9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792
 RUN set -eu; \
+    if [ "$WITHOUT" = rust ]; then echo "without Rust"; exit 0; fi; \
+    test -z "$WITHOUT"; \
     case "$(uname -m)" in \
         x86_64) triple=x86_64-unknown-linux-gnu ;; \
         aarch64) triple=aarch64-unknown-linux-gnu; RUSTUP_SHA256=$RUSTUP_SHA256_AARCH64 ;; \

@@ -3,8 +3,10 @@
 # from a built checkout onto a systemd Linux host.
 #
 # Usage:
-#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--dry-run] [--skip-host-preflight]
-#   sudo scripts/install.sh --starter [--cache DIR] [--dry-run] [--skip-host-preflight]
+#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--without rust | --with rust]
+#                           [--dry-run] [--skip-host-preflight]
+#   sudo scripts/install.sh --starter [--cache DIR] [--without rust | --with rust] [--verbose]
+#                           [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --check [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 #
@@ -66,6 +68,7 @@ ASSUME_YES=0
 VERBOSE=0
 STARTER=0
 STARTER_PHASE=""
+WANT_RUST=""  # yes (--with rust), no (--without rust), or not asked
 TMP_FILES=()
 QUIET=0  # 1 while the output goes to LOG (quiet_start)
 LOG=""
@@ -155,7 +158,7 @@ quiet_end() {
 
 # The warnings and errors among stdin's lines, each once.
 quiet_findings() {
-    grep -E '^(warning:|error:|note: hostside-runner)' | awk '!seen[$0]++' || true
+    grep -E '^(warning:|error:|note: hostside-runner|note: the new guest image)' | awk '!seen[$0]++' || true
 }
 
 quiet_failed() {
@@ -178,8 +181,10 @@ quiet_failed() {
 usage() {
     cat <<'EOF'
 Usage:
-  scripts/install.sh [--root DIR] [--cache DIR] [--dry-run] [--skip-host-preflight]
-  scripts/install.sh --starter [--cache DIR] [--verbose] [--dry-run] [--skip-host-preflight]
+  scripts/install.sh [--root DIR] [--cache DIR] [--without rust | --with rust]
+                       [--dry-run] [--skip-host-preflight]
+  scripts/install.sh --starter [--cache DIR] [--without rust | --with rust] [--verbose]
+                       [--dry-run] [--skip-host-preflight]
   scripts/install.sh --check [--dry-run] [--skip-host-preflight]
   scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
 
@@ -214,6 +219,11 @@ Options:
   --cache DIR  Override the kernel/Firecracker cache directory (default:
                $XDG_CACHE_HOME/hostside or ~/.cache/hostside for
                SUDO_USER when run under sudo).
+  --without rust
+               A guest image without the Rust toolchain, about 640 MB smaller. A release
+               download builds it so, and an upgrade from a later one keeps the choice; in
+               a checkout image/build.sh --without rust builds it, and this refuses another.
+  --with rust  A guest image with Rust, where the installed one is without.
   --dry-run    Print each action without making changes. Needs neither root
                nor systemd (a real run's checks of them are skipped), so it can
                preview on a host that has neither.
@@ -270,6 +280,20 @@ while [ "$#" -gt 0 ]; do
         --starter)
             STARTER=1
             shift
+            ;;
+        --with | --without)
+            if [ "${2:-}" != rust ]; then
+                printf 'error: %s takes one word, rust\n' "$1" >&2
+                usage >&2
+                exit 2
+            fi
+            if [ -n "$WANT_RUST" ]; then
+                printf 'error: --with rust and --without rust: give one, once\n' >&2
+                usage >&2
+                exit 2
+            fi
+            if [ "$1" = --with ]; then WANT_RUST=yes; else WANT_RUST=no; fi
+            shift 2
             ;;
         --dry-run)
             DRY_RUN=1
@@ -334,6 +358,11 @@ if [ "$PURGE" -eq 1 ] && [ "$MODE" != "uninstall" ]; then
 fi
 if [ "$ASSUME_YES" -eq 1 ] && { [ "$MODE" != "uninstall" ] || [ "$PURGE" -ne 1 ]; }; then
     printf 'error: --yes requires --uninstall --purge\n' >&2
+    usage >&2
+    exit 2
+fi
+if [ -n "$WANT_RUST" ] && [ "$MODE" != "install" ]; then
+    printf 'error: --with and --without belong to an install, not to --%s\n' "$MODE" >&2
     usage >&2
     exit 2
 fi
@@ -1894,6 +1923,20 @@ Remove: sudo ./scripts/install.sh --uninstall --purge   (deletes these files and
 EOF
 }
 
+# Whether a guest image has Rust: yes or no, by its ext4 label (image/build.sh), the 16 bytes at
+# 1144. An image from before the label is a full one.
+image_rust() {
+    local label
+    label=$(dd if="$1" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0')
+    if [ "$label" = without-rust ]; then echo no; else echo yes; fi
+}
+
+# The guest image is to be built: there is none, or the one there is not the one asked for.
+release_needs_build() {
+    local image="${REPO_ROOT}/image/out/${IMAGE_NAME}"
+    [ ! -f "$image" ] || { [ -n "$WANT_RUST" ] && [ "$(image_rust "$image")" != "$WANT_RUST" ]; }
+}
+
 # What a release download still lacks of the three things an install copies.
 release_needs_fetch() {
     local d="${CACHE}/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}"
@@ -1915,7 +1958,7 @@ release_problems() {
             command -v "$need" >/dev/null 2>&1 || printf 'missing required command: %s (to fetch the kernel and Firecracker)\n' "$need"
         done
     fi
-    if [ ! -f "${REPO_ROOT}/image/out/${IMAGE_NAME}" ]; then
+    if release_needs_build; then
         if ! command -v docker >/dev/null 2>&1; then
             printf "docker with buildx is needed to build the guest image (Ubuntu: sudo apt-get install docker.io docker-buildx)\n"
         elif ! docker buildx version >/dev/null 2>&1; then
@@ -1929,6 +1972,8 @@ release_problems() {
 # The kernel and Firecracker, from their publishers, as the user who ran sudo (into that user's
 # cache), then the guest image, with docker. Nothing of the host's install is touched here.
 release_prepare() {
+    local installed="${ROOT}/var/lib/hostside-runner/images/${IMAGE_NAME}" rust="${WANT_RUST:-yes}" why=""
+    local -a build=(bash "${REPO_ROOT}/image/build.sh")
     local image="${REPO_ROOT}/image/out/${IMAGE_NAME}" home="${HOME:-/root}" uid="" gid=""
     local -a as=()
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ "$(id -u)" -eq 0 ]; then
@@ -1944,9 +1989,19 @@ release_prepare() {
         printf 'error: the fetch failed; nothing of hostside was installed or changed. Run this again.\n' >&2
         return 1
     fi
-    if [ ! -f "$image" ]; then
-        announce 'Building the guest image with docker (several minutes).'
-        if ! run_cmd bash "${REPO_ROOT}/image/build.sh"; then
+    if release_needs_build; then
+        # Not asked: as the installed one is, so an upgrade does not bring Rust back.
+        if [ -z "$WANT_RUST" ] && [ -f "$installed" ]; then
+            rust=$(image_rust "$installed")
+            [ "$rust" = yes ] || why=", as the installed one is (--with rust puts it back)"
+        fi
+        if [ "$rust" = no ]; then
+            build+=(--without rust)
+            announce "Building the guest image without Rust${why}, with docker (several minutes)."
+        else
+            announce 'Building the guest image with docker (several minutes).'
+        fi
+        if ! run_cmd "${build[@]}"; then
             printf 'error: the image build failed; nothing of hostside was installed or changed. Run this again.\n' >&2
             return 1
         fi
@@ -2068,6 +2123,10 @@ run_install() {
     fi
     if [ ! -f "$image_src" ]; then
         problems+=("missing ${image_src} (build with: image/build.sh)")
+    elif [ "$WANT_RUST" = no ] && [ "$(image_rust "$image_src")" = yes ]; then
+        problems+=("${image_src} has Rust, and --without rust was asked (build with: image/build.sh --without rust)")
+    elif [ "$WANT_RUST" = yes ] && [ "$(image_rust "$image_src")" = no ]; then
+        problems+=("${image_src} is without Rust, and --with rust was asked (build with: image/build.sh)")
     fi
     else
         local rp
@@ -2320,6 +2379,15 @@ run_install() {
     fi
     ensure_dir 0755 root root /var/lib/hostside-runner/images
     install_upgrade_sparse 0444 "$kernel_src" "/var/lib/hostside-runner/images/${KERNEL_NAME}"
+    # Kept sandboxes boot the new image at their next start, so a change of what it holds is said.
+    local image_dst="${ROOT}/var/lib/hostside-runner/images/${IMAGE_NAME}"
+    if [ -f "$image_dst" ] && [ -f "$image_src" ] && [ "$(image_rust "$image_dst")" != "$(image_rust "$image_src")" ]; then
+        if [ "$(image_rust "$image_src")" = no ]; then
+            printf 'note: the new guest image is without Rust, and the installed one has it: kept sandboxes lose it at their next start.\n'
+        else
+            printf 'note: the new guest image has Rust, and the installed one is without it.\n'
+        fi
+    fi
     install_upgrade_sparse 0444 "$image_src" "/var/lib/hostside-runner/images/${IMAGE_NAME}"
 
     # 4. Systemd units and tmpfiles snippets (project-owned files replaced on every run;

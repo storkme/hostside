@@ -3246,12 +3246,15 @@ done
 EOF
 cat > "${REL}/image/build.sh" <<EOF
 #!/bin/sh
-printf 'build uid=%s\n' "\$(id -u)" >> ${REL_LOG}
+printf 'build uid=%s%s\n' "\$(id -u)" "\${*:+ \$*}" >> ${REL_LOG}
 echo 'noise from the build'
 [ ! -e ${STARTER_FAIL}/build ] || exit 1
 [ ! -e ${STARTER_FAIL}/shrink ] || echo $((7 * GIB)) > ${TMP_DIR}/freebytes
 mkdir -p "${REL}/image/out"
 echo image > "${REL}/image/out/${IMAGE_NAME}"
+truncate -s 4096 "${REL}/image/out/${IMAGE_NAME}"
+[ "\$*" != "--without rust" ] \
+    || printf without-rust | dd of="${REL}/image/out/${IMAGE_NAME}" bs=1 seek=1144 conv=notrunc 2>/dev/null
 EOF
 chmod 0755 "${REL_BIN}/docker" "${REL}/image/fetch-kernel.sh" "${REL}/image/build.sh"
 rel_reset() {
@@ -3313,6 +3316,48 @@ out=$(rel_stage) || fail "a second run from a release failed: ${out}"
 diff -u - "$REL_LOG" >&2 <<EOF || fail "a second run checks the cache and builds nothing"
 fetch uid=$(id -u starterdev) cache=${RELCACHE}
 EOF
+# The guest image without Rust: asked for, kept by an upgrade that does not say, and undone.
+rel_built() {  # LABEL EXPECTED-LOG
+    local built
+    built=$(sed '/^fetch /d' "$REL_LOG")  # the cache is checked at every run
+    [ "$built" = "$2" ] || fail "$1: the builds were '${built}', expected '$2'"
+    : > "$REL_LOG"
+}
+rel_img="${TMP_DIR}/relroot/var/lib/hostside-runner/images/${IMAGE_NAME}"
+: > "$REL_LOG"
+out=$(rel_stage --dry-run --without rust) || fail "--dry-run --without rust failed: ${out}"
+grep -Fq 'image/build.sh --without rust' <<< "$out" || fail "the dry run does not name the build: ${out}"
+rel_built "a dry run" ""
+out=$(rel_stage --without rust) || fail "--without rust over an image with Rust failed: ${out}"
+rel_built "--without rust" "build uid=0 --without rust"
+grep -Fq 'kept sandboxes lose it at their next start' <<< "$out" || fail "the change is not said: ${out}"
+cmp -s "$rel_img" "${REL}/image/out/${IMAGE_NAME}" || fail "the image without Rust was not installed"
+grep -aq without-rust "$rel_img" || fail "the installed image does not say it is without Rust"
+out=$(rel_stage --without rust) || fail "--without rust again failed: ${out}"
+rel_built "--without rust again" ""
+if grep -Fq 'note: the new guest image' <<< "$out"; then fail "a change was said where there was none: ${out}"; fi
+rm -rf "${REL:?}/image/out"
+out=$(rel_stage) || fail "an upgrade from a new download failed: ${out}"
+rel_built "an upgrade that does not say" "build uid=0 --without rust"
+grep -Fq 'without Rust, as the installed one is (--with rust puts it back)' <<< "$out" || fail "the kept choice is not said: ${out}"
+out=$(rel_stage --with rust) || fail "--with rust failed: ${out}"
+rel_built "--with rust" "build uid=0"
+grep -Fq 'the new guest image has Rust' <<< "$out" || fail "Rust's return is not said: ${out}"
+rm -rf "${REL:?}/image/out"
+out=$(rel_stage) || fail "an upgrade of an image with Rust failed: ${out}"
+rel_built "an upgrade of an image with Rust" "build uid=0"
+# A checkout builds nothing: an image that is not the one asked for is refused.
+if out=$("${FAKE_REPO}/scripts/install.sh" --root "${TMP_DIR}/norust" --cache "$FAKE_CACHE" --without rust 2>&1); then
+    fail "a checkout installed an image with Rust under --without rust"
+fi
+grep -Fq 'build with: image/build.sh --without rust' <<< "$out" || fail "a checkout's refusal: ${out}"
+assert_absent "${TMP_DIR}/norust"
+for args in "--without" "--without node" "--with rust --without rust" "--check --without rust" "--uninstall --with rust"; do
+    rc=0
+    # shellcheck disable=SC2086
+    "${REL}/scripts/install.sh" $args >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || fail "install.sh ${args}: exit ${rc}, expected 2"
+done
 rel_reset
 out=$(rel_stage --verbose) || fail "an install from a release with --verbose failed: ${out}"
 grep -Fxq 'noise from the build' <<< "$out" || fail "--verbose does not show the build: ${out}"
@@ -3352,10 +3397,16 @@ assert_absent /etc/hostside
 assert_absent /opt/hostside
 rm -f "${STARTER_FAIL:?}/shrink"
 printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
+# An image kept from an earlier install, without Rust: that the new one differs is said, quiet or not.
+install -d -m 0700 /var/lib/hostside-runner
+install -d -m 0755 /var/lib/hostside-runner/images
+truncate -s 4096 "/var/lib/hostside-runner/images/${IMAGE_NAME}"
+printf without-rust | dd of="/var/lib/hostside-runner/images/${IMAGE_NAME}" bs=1 seek=1144 conv=notrunc 2>/dev/null
 out=$(env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
     "${REL}/scripts/install.sh" --starter --cache "$RELCACHE" --skip-host-preflight 2>&1) \
     || fail "--starter from a release failed: ${out}"
 grep -Fq 'Installed hostside 9.9.9 and started it for user starterdev.' <<< "$out" || fail "the summary's version: ${out}"
+grep -Fq 'note: the new guest image has Rust' <<< "$out" || fail "--starter hid the image's change: ${out}"
 purge_all
 # The real image/build.sh in a download needs no cargo, strip or git, and leaves no half image.
 cp "${SRC_REPO}/image/build.sh" "${REL}/image/build.sh"
@@ -3366,10 +3417,12 @@ done
 cat > "${REL_BIN}/docker" <<EOF
 #!/bin/sh
 case "\$1" in
+    build) printf 'docker %s\n' "\$*" > ${TMP_DIR}/docker-build.args ;;
     create) echo cid ;;
     run)
         case "\$*" in
             *OUT=/out/sandbox-base.ext4.part*)
+                printf '%s\n' "\$*" | grep -o 'LABEL=[^ ]*' > ${TMP_DIR}/docker-label.args
                 cat >/dev/null
                 echo half > ${REL}/image/out/sandbox-base.ext4.part
                 [ ! -e ${STARTER_FAIL}/export ] || exit 1 ;;
@@ -3390,6 +3443,13 @@ assert_absent "${REL}/image/out/${IMAGE_NAME}.part"
 diff -u - "$REL_LOG" >&2 <<'EOF' || fail "build.sh in a download ran a build tool, or stamped the wrong commit"
 run stamp=abc1234
 EOF
+grep -Fq -- '--build-arg WITHOUT= ' "${TMP_DIR}/docker-build.args" || fail "a full build passed a WITHOUT"
+grep -Fxq 'LABEL=' "${TMP_DIR}/docker-label.args" || fail "a full image got a label"
+out=$(PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" --without rust 2>&1) || fail "build.sh --without rust failed: ${out}"
+grep -Fq -- '--build-arg WITHOUT=rust ' "${TMP_DIR}/docker-build.args" || fail "WITHOUT=rust did not reach docker build"
+grep -Fxq 'LABEL=without-rust' "${TMP_DIR}/docker-label.args" || fail "the image without Rust got no label"
+rc=0; PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" --without node >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "build.sh --without node: exit ${rc}, expected 2"
 userdel --remove starterdev 2>/dev/null || true
 
 printf 'PASS: all install.sh checks passed\n'

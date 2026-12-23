@@ -330,6 +330,19 @@ the cache is yours to delete. The unpacked directory is what uninstalls:
 <code>sudo ./scripts/install.sh --uninstall</code>.</p>
 <p>The fetch and the build print one line each, with dots while they run; their output goes to
 a log under <code>/var/log</code>, as with <code>--starter</code> above, and <code>--verbose</code> shows it instead.</p>
+<h3 id="without-rust">Without Rust</h3>
+<p>The guest image holds a Rust toolchain, about 640 MB of its 1.6 GB. If your
+sandboxes never build Rust, leave it out:</p>
+<pre tabindex="0"><code class="language-sh">sudo ./scripts/install.sh --without rust      <span class="hl-comment"># from a release download; --starter takes it too</span>
+image/build.sh --without rust                 <span class="hl-comment"># in a checkout, before the install</span>
+</code></pre>
+<p>An upgrade from a later download keeps the choice without being told, and
+<code>--with rust</code> undoes it. In a checkout the script installs the image that is
+in <code>image/out/</code>; with <code>--without rust</code> or <code>--with rust</code> it refuses one of the
+other kind. When the new image and the installed one differ in this, the
+script says so: a kept sandbox starts on the new image next time, so one that
+used the image's Rust no longer finds it. How a single sandbox gets Rust back:
+<a href="https://github.com/storkme/hostside/blob/main/image/README.md">image/README.md</a>, <em>Without Rust</em>.</p>
 <h2 id="2-what-the-script-does">2. What the script does</h2>
 <p>As root, from the checkout. Every file is root's. The project's own files
 (the binaries, the kernel, the image, the units, the sysusers snippet, the
@@ -591,6 +604,7 @@ touched.</p>
 <li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
 <li class="toc-3"><a href="#starter">--starter</a></li>
 <li class="toc-3"><a href="#from-a-release-download">From a release download</a></li>
+<li class="toc-3"><a href="#without-rust">Without Rust</a></li>
 <li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
 <li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>
 <li class="toc-3"><a href="#the-names-of-before-03">The names of before 0.3</a></li>

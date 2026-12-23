@@ -1,6 +1,7 @@
 //! The config's renames of 2026-12-06, end to end, and the `/v1` sizes under
 //! both their names. The old key names are still taken, `--check-config` and
-//! the start say each once, and a key under both names is refused.
+//! the start say each once, and a key under both names is refused. The names
+//! from before `clients` are refused.
 
 mod common;
 use common::*;
@@ -160,62 +161,29 @@ fn check_config_says_each_old_key_name_once_with_the_file() {
     );
 }
 
-/// compat(HS-86): `[agents.<name>]` and `[control] share_agent_uid` are still read, and said once each;
-/// the old and the new name together are refused.
-#[test]
-fn check_config_says_the_old_table_of_the_clients_and_the_old_share_key() {
+/// `[agents.<name>]` and `[control] share_agent_uid` are not read: the check and the start
+/// stop with a line per name that gives the file, the old name and the new one. Catches an
+/// old config loading (or starting) with nothing said, and the line lost on the way out.
+#[tokio::test]
+async fn the_names_from_before_clients_stop_the_check_and_the_start() {
     let c = Cfg::new("oldclients", "");
-    let uid = 1000;
     let control = format!(
-        "\n[control]\nlisten = {{ kind = \"unix\", path = \"{}/control.sock\", uid = {uid} }}\nshare_client_uid = true\n",
+        "\n[control]\nlisten = {{ path = \"{}/control.sock\", uid = 1000 }}\nshare_client_uid = true\n",
         c.dir.display()
     );
-    let base = format!("{}{control}", c.base());
-    let old = base.replace("[clients.", "[agents.").replace("share_client_uid", "share_agent_uid");
-    assert_ne!(old, base);
+    let old = format!("{}{control}", c.base()).replace("[clients.", "[agents.").replace("share_client_uid", "share_agent_uid");
     std::fs::write(&c.path, &old).unwrap();
-    let (code, out, err) = check(&c.path);
-    assert_eq!(code, Some(0), "{err}");
     let p = c.shown();
-    assert_eq!(
-        err.lines().take(2).collect::<Vec<_>>(),
-        [warning(&p, "agents", "clients"), warning(&p, "share_agent_uid", "share_client_uid")],
-        "{err}"
-    );
-    // The third line is the start's own note about the shared uid, not a name.
-    assert_eq!(err.lines().count(), 3, "{err}");
-    assert!(out.contains("config OK") && out.contains("client(s)") && !out.contains("agent"), "{out}");
-    // Old and new together: one line that names both.
-    let both = format!("{}\n[clients.extra]\nlisten = {{ path = \"{}/extra.sock\", uid = {uid} }}\n", old.trim_end_matches('\n'), c.dir.display());
-    std::fs::write(&c.path, both).unwrap();
+    let want = [
+        format!("hostsided: {p}: `agents` is now `clients`, and the old name is not read: rename it"),
+        format!("hostsided: {p}: control: `share_agent_uid` is now `share_client_uid`, and the old name is not read: rename it"),
+    ];
     let (code, out, err) = check(&c.path);
-    assert_eq!(code, Some(1));
-    assert!(out.is_empty(), "{out}");
-    assert!(err.contains(&format!("{p}: `agents` is now `clients`, and the config gives both: keep `clients` alone")), "{err}");
-}
-
-/// compat(HS-36): an old path or user name in the config is said, once each, and the config is still valid.
-#[test]
-fn check_config_says_an_old_path_and_an_old_user_name() {
-    let c = Cfg::new("oldpaths", "");
-    let base = c.base();
-    std::fs::write(&c.path, &base).unwrap();
-    let (code, _, err) = check(&c.path);
-    assert_eq!((code, err.as_str()), (Some(0), ""));
-    let runner_sock = c.dir.join("runner.sock");
-    let old = base.replace(runner_sock.to_str().unwrap(), "/run/sb-runner/api.sock");
-    assert_ne!(old, base);
-    std::fs::write(&c.path, &old).unwrap();
-    let (code, out, err) = check(&c.path);
-    assert_eq!(code, Some(0), "{err}");
-    assert_eq!(
-        err,
-        format!(
-            "hostsided: WARNING: {}: `runners.host1.socket` is /run/sb-runner/api.sock: the name is now /run/hostside-runner/api.sock; the old one is read through 0.3.x and removed in 0.4.0\n",
-            c.shown()
-        )
-    );
-    assert!(out.contains("config OK"), "{out}");
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert_eq!(err.lines().collect::<Vec<_>>(), want, "{err}");
+    let (seen, mut child) = start_broker(&c.path, |_| false, 30).await;
+    assert_eq!(seen, want);
+    assert_eq!(child.wait().await.unwrap().code(), Some(1));
 }
 
 #[test]

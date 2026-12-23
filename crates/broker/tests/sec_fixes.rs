@@ -317,7 +317,7 @@ async fn the_capability_gateways_port_is_refused_as_a_stream_target() {
         let path = sb(&name, &format!("/stream?port={port}"));
         let mut req = Req::new("POST", &path);
         req.headers.push(("connection", "upgrade".into()));
-        req.headers.push(("upgrade", "sb-stream".into()));
+        req.headers.push(("upgrade", "hostside-stream".into()));
         let r = h.send("assistant", &req).await;
         assert_eq!((r.status, r.code().as_str()), (403, "broker_refused"), "port {port}: {}", String::from_utf8_lossy(&r.body));
     }

@@ -114,8 +114,7 @@ request (<em>The console</em>, <em>The network counts</em>; ADR-0010).</p>
 may move, budgets, cleanup, and telling clients about their sandboxes.</p>
 <p>A <strong>client</strong> is one identity the broker is configured with: a Unix socket of
 its own, and the caps, profiles and grants that go with it
-(<code>[clients.&lt;name&gt;]</code>). Until December 2026 it was called an <em>agent</em>, and the
-config's <code>[agents.&lt;name&gt;]</code> is still read through 0.3.x and removed in 0.4.0. <em>Agent</em> now means the
+(<code>[clients.&lt;name&gt;]</code>). <em>Agent</em> means the
 program in the guest (<code>hostside-agent</code>, PID 1 of every guest) and, in a few
 sentences, the AI agent that a client's tooling runs.</p>
 <p>Each agent owns: what runs, what goes in, how output is wrapped before its
@@ -267,7 +266,9 @@ for <code>_mib</code>): an old name is still taken, and <code>--check-config</co
 start logs one line per old name (<code>&lt;file&gt;: </code>old<code>is now</code>new<code>; the old name is accepted for now</code>) — <code>--check-config</code>'s on stderr, a warning
 behind the program's name (<code>hostsided: WARNING: &lt;file&gt;: …</code>), as
 <code>hostside-gateway</code>'s, so stdout stays the report — and a key given under both names
-is refused, naming both.</p></li>
+is refused, naming both. <code>[agents.&lt;name&gt;]</code> and <code>[control] share_agent_uid</code>
+are not read: a config that has one is refused, with the file, that name and
+the new one (<code>[clients.&lt;name&gt;]</code>, <code>share_client_uid</code>).</p></li>
 <li><p><strong>Nothing a response names is ever dialled.</strong> The broker builds every path
 from its own table (<code>v-&lt;tag&gt;-&lt;n&gt;</code>, the runner's name); every answer is
 parsed, never forwarded; a git source travels to the guest as an argv,
@@ -1977,7 +1978,7 @@ the gateway refuses a runner's <code>set</code> without <code>own_grants</code>
 (<code>crates/cap-gateway/tests/own.rs</code>).</p>
 <h2 id="stream">Stream</h2>
 <p><code>POST /v1/sandboxes/{name}/stream</code> requires an HTTP/1.1 upgrade with
-<code>Upgrade: hostside-stream</code> (<code>sb-stream</code>, its old name, is accepted through 0.3.x and removed in 0.4.0, and the 101 answers with the token the request sent), no request body, and exactly one query target:
+<code>Upgrade: hostside-stream</code>, no request body, and exactly one query target:
 <code>unix=/run/...</code> or <code>/work/...</code>, or <code>port=1..65535</code>. The broker refuses <code>/run/hostside</code>,
 <code>/work/.sb</code>, port 1080, port 2500 and port 18787 (the guest's capability relay), and the agent refuses invalid or reserved
 targets. It routes through the guest agent to the target; it does not reach
@@ -3260,9 +3261,7 @@ per offending client even when several profile entries are present, and
 other client keys do not mask it. Any table value at
 <code>clients.&lt;name&gt;.profiles</code>, including <code>{}</code> and <code>[clients.&lt;name&gt;.profiles]</code>,
 gets the refusal. A value that is neither a table nor an array (for example,
-a string) gets the normal TOML type error. The same rule applies under the
-accepted legacy <code>[agents.&lt;name&gt;]</code> spelling, and the error still says
-<code>client &lt;name&gt;:</code>. The exact error is <code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name). There is no alias or fallback for the old forms.</p>
+a string) gets the normal TOML type error. The exact error is <code>client x: profiles is a list of names; define each profile once under [profiles.&lt;name&gt;] at the top of the file</code> (x is the client's name). There is no alias or fallback for the old forms.</p>
 <p>No unused top-level profile is an error; it produces no <code>--check-config</code>
 warning and no startup log. The <code>/v1</code> API, CLI, <code>allow_all_profiles</code>,
 environments, recipes, and audit rows are unchanged. <code>tighten-only</code> and

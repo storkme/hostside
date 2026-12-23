@@ -22,7 +22,7 @@ fn sb(name: &str, rest: &str) -> String {
 fn upgrade_req(path: &str) -> Req<'_> {
     let mut r = Req::new("POST", path);
     r.headers.push(("connection", "upgrade".into()));
-    r.headers.push(("upgrade", "sb-stream".into()));
+    r.headers.push(("upgrade", "hostside-stream".into()));
     r
 }
 
@@ -52,7 +52,7 @@ impl ClosedPort {
 }
 
 async fn open_stream(h: &H, client: &str, path: &str) -> UnixStream {
-    open_stream_as(h, client, path, "sb-stream").await
+    open_stream_as(h, client, path, "hostside-stream").await
 }
 
 async fn open_stream_as(h: &H, client: &str, path: &str, token: &str) -> UnixStream {
@@ -279,8 +279,6 @@ async fn h13_refusals_return_403_broker_refused() {
     for query in [
         "unix=/run/hostside/cap.sock",
         "unix=/run/hostside",
-        "unix=/run/sb/cap.sock",
-        "unix=/run/sb",
         "unix=/work/.sb/x",
         "unix=/work/.sb",
         "unix=/etc/passwd",
@@ -761,24 +759,19 @@ async fn a_guest_that_stops_reading_a_stream_does_not_keep_its_slot() {
     h.fake.lock().unwrap().deaf_tunnel = false;
 }
 
-/// compat(HS-36): both names of the stream token upgrade, and the 101 answers with the one sent.
+/// The token of before the rename upgrades nothing: the answer is the 400 of a request
+/// that asked for no stream, and the guest is not asked. Catches the old name being taken.
 #[tokio::test]
-async fn both_stream_tokens_upgrade_and_are_answered_alike() {
+async fn the_old_stream_token_is_refused() {
     let h = start().await;
-    let name = h.create("assistant", json!({"persistent": true})).await;
-    for token in ["hostside-stream", "sb-stream"] {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let srv = std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            c.write_all(b"hi").unwrap();
-        });
-        let mut s = open_stream_as(&h, "assistant", &sb(&name, &format!("/stream?port={port}")), token).await;
-        let mut got = Vec::new();
-        let _ = s.read_to_end(&mut got).await;
-        assert_eq!(got, b"hi", "{token}");
-        srv.join().unwrap();
-    }
+    let name = h.create("assistant", json!({})).await;
+    let path = sb(&name, "/stream?port=8080");
+    let mut req = Req::new("POST", &path);
+    req.headers.push(("connection", "upgrade".into()));
+    req.headers.push(("upgrade", "sb-stream".into()));
+    let r = h.send("assistant", &req).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"), "{}", String::from_utf8_lossy(&r.body));
+    assert!(h.frames_to("connect").is_empty(), "the agent was not asked");
 }
 
 #[tokio::test]

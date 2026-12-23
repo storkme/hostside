@@ -466,7 +466,7 @@ pub fn document(cmd: &mut Command) -> Value {
         &mut top,
         "socket",
         json!({
-            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", "/run/hostside/$USER/api.sock, if it exists", "/run/sandbox-broker/$USER/api.sock, if it exists (compat(HS-36): the old path, with a warning; read through 0.3.x and removed in 0.4.0)"],
+            "rule": ["--sock PATH", "$HOSTSIDE_SOCK", "/run/hostside/$USER/api.sock, if it exists"],
             "default_path": "/run/hostside/$USER/api.sock",
             "with_none": "one line on stderr saying which to set, exit 1 (an attached run, logs and shell: 255, as for any failure of theirs)",
         }),

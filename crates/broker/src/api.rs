@@ -2464,31 +2464,16 @@ async fn sandbox_op(
     }
 }
 
-/// The stream token the request upgrades to: `hostside-stream`, or `sb-stream` (its old name;
-/// compat(HS-36): drop the old with the compat release), when the request upgrades at all.
-fn wanted_stream_token(headers: &HeaderMap) -> Option<&'static str> {
-    let has_upgrade = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
-    let has = |want: &str| {
+/// Whether the request upgrades to the stream's token, `hostside-stream`.
+fn wants_stream(headers: &HeaderMap) -> bool {
+    let has = |name: header::HeaderName, want: &str| {
         headers
-            .get_all(header::UPGRADE)
+            .get_all(name)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(want)))
     };
-    if !has_upgrade {
-        return None;
-    }
-    if has("hostside-stream") {
-        Some("hostside-stream")
-    } else if has("sb-stream") {
-        Some("sb-stream")
-    } else {
-        None
-    }
+    has(header::CONNECTION, "upgrade") && has(header::UPGRADE, "hostside-stream")
 }
 
 fn parse_stream_target(q: &Query) -> Result<proto::Connect, BrokerError> {
@@ -2518,8 +2503,6 @@ fn parse_stream_target(q: &Query) -> Result<proto::Connect, BrokerError> {
             }
             if path == "/run/hostside"
                 || path.starts_with("/run/hostside/")
-                || path == "/run/sb" // compat(HS-36): the old name of /run/hostside
-                || path.starts_with("/run/sb/")
                 || path == "/work/.sb"
                 || path.starts_with("/work/.sb/")
             {
@@ -2551,11 +2534,11 @@ async fn stream(
     body: Body,
     on_upgrade: Option<OnUpgrade>,
 ) -> Result<Response, BrokerError> {
-    let Some(token) = wanted_stream_token(headers) else {
+    if !wants_stream(headers) {
         return Err(BrokerError::bad(
-            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is accepted through 0.3.x and removed in 0.4.0)",
+            "stream needs `Connection: upgrade` and `Upgrade: hostside-stream`",
         ));
-    };
+    }
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return Err(BrokerError::bad("stream does not accept a request body"));
     }
@@ -2625,7 +2608,7 @@ async fn stream(
     resp.headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     resp.headers_mut()
-        .insert(header::UPGRADE, HeaderValue::from_static(token)); // the token the client sent
+        .insert(header::UPGRADE, HeaderValue::from_static("hostside-stream"));
     resp.extensions_mut().insert(Streamed);
     Ok(resp)
 }

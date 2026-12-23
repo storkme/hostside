@@ -64,11 +64,7 @@ pub struct Config {
     /// Network profiles, defined once for every client that may name them.
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileCfg>,
-    /// The configured identities, by name. `[agents.<name>]` is the table's old
-    /// name (HS-86: an agent is a client, and the guest's program keeps the
-    /// name `agent`).
-    // compat(HS-86): the old table name, read until 0.4.0.
-    #[serde(alias = "agents")]
+    /// The configured identities, by name.
     pub clients: BTreeMap<String, ClientCfg>,
     /// The old key names the file used, each once. Nothing of the config's
     /// own: what `--check-config` and the start say.
@@ -676,8 +672,7 @@ pub struct Control {
     /// anything on that uid could stop, revoke, release and unprotect every client's
     /// sandboxes. On, for a machine where every listener is one uid (a
     /// desktop, a test), the start says so in its log.
-    // compat(HS-86): `share_agent_uid` is the old name, read until 0.4.0.
-    #[serde(default, alias = "share_agent_uid")]
+    #[serde(default)]
     pub share_client_uid: bool,
 }
 
@@ -982,7 +977,7 @@ impl Config {
     }
 }
 
-/// A key or table renamed (2026-12-06, and 2026-12-12 for HS-86): `old` is still taken (a serde `alias` on the
+/// A key or table renamed (2026-12-06): `old` is still taken (a serde `alias` on the
 /// field), and said; `old` and `new` together are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OldName {
@@ -991,15 +986,8 @@ pub struct OldName {
 }
 
 impl OldName {
-    /// The top-level tables: `[cap_groups.<name>]` is now `[budgets.<name>]`,
-    /// and (2026-12-12, HS-86) `[agents.<name>]` is now `[clients.<name>]`.
-    pub const TABLES: [OldName; 2] = [
-        OldName { old: "cap_groups", new: "budgets" },
-        OldName { old: "agents", new: "clients" },
-    ];
-
-    /// The keys of `[control]` that were renamed (2026-12-12, HS-86).
-    pub const CONTROL: [OldName; 1] = [OldName { old: "share_agent_uid", new: "share_client_uid" }];
+    /// The top-level tables: `[cap_groups.<name>]` is now `[budgets.<name>]`.
+    pub const TABLES: [OldName; 1] = [OldName { old: "cap_groups", new: "budgets" }];
 
     /// The keys of `[clients.<name>]` that were renamed.
     pub const CLIENT: [OldName; 6] = [
@@ -1041,33 +1029,29 @@ fn old_names_in(root: &toml::Table) -> (Vec<OldName>, Vec<String>) {
             }
         }
     }
-    // The keys of a client are looked for under either name of its table.
-    for table in ["clients", "agents"] {
-        if let Some(toml::Value::Table(clients)) = root.get(table) {
-            for (name, value) in clients {
-                // A client that is not a table is the parse's to refuse.
-                let toml::Value::Table(client) = value else { continue };
-                if matches!(client.get("profiles"), Some(toml::Value::Table(_))) {
-                    problems.push(format!(
-                        "client {name}: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file"
-                    ));
-                }
-                for n in OldName::CLIENT {
-                    match (client.contains_key(n.old), client.contains_key(n.new)) {
-                        (true, true) => problems.push(both(&format!("client {name}: "), &n)),
-                        (true, false) => found.push(n),
-                        _ => {}
-                    }
-                }
-            }
-        }
+    // The names that are no longer read, said by name: the parse would only call them unknown.
+    let gone = |at: &str, old: &str, new: &str| format!("{at}`{old}` is now `{new}`, and the old name is not read: rename it");
+    if root.contains_key("agents") {
+        problems.push(gone("", "agents", "clients"));
     }
-    if let Some(toml::Value::Table(control)) = root.get("control") {
-        for n in OldName::CONTROL {
-            match (control.contains_key(n.old), control.contains_key(n.new)) {
-                (true, true) => problems.push(both("control: ", &n)),
-                (true, false) => found.push(n),
-                _ => {}
+    if root.get("control").and_then(toml::Value::as_table).is_some_and(|c| c.contains_key("share_agent_uid")) {
+        problems.push(gone("control: ", "share_agent_uid", "share_client_uid"));
+    }
+    if let Some(toml::Value::Table(clients)) = root.get("clients") {
+        for (name, value) in clients {
+            // A client that is not a table is the parse's to refuse.
+            let toml::Value::Table(client) = value else { continue };
+            if matches!(client.get("profiles"), Some(toml::Value::Table(_))) {
+                problems.push(format!(
+                    "client {name}: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file"
+                ));
+            }
+            for n in OldName::CLIENT {
+                match (client.contains_key(n.old), client.contains_key(n.new)) {
+                    (true, true) => problems.push(both(&format!("client {name}: "), &n)),
+                    (true, false) => found.push(n),
+                    _ => {}
+                }
             }
         }
     }
@@ -1437,6 +1421,34 @@ pub fn problem_lines(path: &str, problems: &[String]) -> String {
         .map(|p| format!("{path}: {p}"))
         .collect::<Vec<_>>()
         .join("\nhostsided: ")
+}
+
+/// Where the config is when no flag says.
+pub const DEFAULT_PATH: &str = "/etc/hostside/config.toml";
+/// Where it was before the rename to hostside: not read, only looked for.
+const OLD_DEFAULT_PATH: &str = "/etc/sandbox-broker/config.toml";
+
+/// What to add to the error for a config that is not there, when `path` is the default
+/// and a file is still at the old one: without it an operator who has not moved the file
+/// is told only that there is none.
+pub fn old_default_note(path: &str) -> String {
+    old_default_note_with(path, |p| std::path::Path::new(p).exists())
+}
+
+fn old_default_note_with(path: &str, exists: impl Fn(&str) -> bool) -> String {
+    if path == DEFAULT_PATH && exists(OLD_DEFAULT_PATH) {
+        format!(" ({OLD_DEFAULT_PATH} is there, and is not read: move it to {DEFAULT_PATH})")
+    } else {
+        String::new()
+    }
+}
+
+/// The file's text, or the line that says why not.
+pub fn read_text(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        let note = if e.kind() == std::io::ErrorKind::NotFound { old_default_note(path) } else { String::new() };
+        format!("{path}: {e}{note}")
+    })
 }
 
 impl Config {
@@ -2127,54 +2139,32 @@ mod tests {
         assert!(Config::parse(BASE).unwrap().old_names.is_empty());
     }
 
-    /// HS-86: the table of the clients was `[agents.<name>]`, and `[control]`'s
-    /// `share_client_uid` was `share_agent_uid`.
-    const OLD_CLIENTS: &str = "[agents.assistant]";
-
+    /// The clients' table and `[control]`'s key were `agents` and `share_agent_uid`.
+    /// Each stops the load with a line that names both names, never read and never only
+    /// "unknown field". Catches the alias coming back, and the line being lost.
     #[test]
-    fn the_old_table_name_of_the_clients_is_taken_and_said() {
-        let old = BASE.replacen("[clients.assistant]", OLD_CLIENTS, 1);
-        let (o, n) = (Config::parse(&old).unwrap(), Config::parse(BASE).unwrap());
-        assert!(alike(&o, &n), "[agents.assistant] and [clients.assistant] differ");
-        assert_eq!(o.old_names, [OldName::TABLES[1]]);
-        assert_eq!(
-            o.old_name_lines("/etc/hostside/config.toml"),
-            ["/etc/hostside/config.toml: `agents` is now `clients`; the old name is accepted for now"]
-        );
-        // A key renamed earlier is found under either table name, and its problems say "client".
-        let old_key = old.replace("listen =", "cap_group = \"g\"\nlisten =").replacen("[runners.host1]", "[budgets.g]\n[runners.host1]", 1);
-        let cfg = Config::parse(&old_key).unwrap();
-        assert_eq!(cfg.old_names, [OldName::TABLES[1], OldName { old: "cap_group", new: "budget" }]);
-        let bad = old.replace("listen =", "budget = \"nope\"\nlisten =");
-        let problems = Config::parse_all(&bad).unwrap_err();
-        assert!(problems.iter().any(|p| p.starts_with("client assistant: no budget")), "{problems:?}");
-        let twice = old.replace("listen =", "cap_group = \"g\"\nbudget = \"g\"\nlisten =");
-        let problems = Config::parse_all(&twice).unwrap_err();
-        assert!(problems.iter().any(|p| p.starts_with("client assistant: `cap_group` is now `budget`") && p.contains("gives both")), "{problems:?}");
-    }
-
-    #[test]
-    fn the_old_and_the_new_table_of_the_clients_together_are_refused() {
-        let both = format!("{BASE}\n[agents.other]\nlisten = {{ kind = \"unix\", path = \"/tmp/x/other.sock\", uid = 1 }}\n");
-        let problems = Config::parse_all(&both).unwrap_err();
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("`agents` is now `clients`") && problems[0].contains("gives both"), "{problems:?}");
-    }
-
-    #[test]
-    fn share_agent_uid_is_taken_and_said_and_both_names_together_are_refused() {
+    fn the_names_from_before_clients_are_refused_by_name() {
+        const TABLE: &str = "`agents` is now `clients`, and the old name is not read: rename it";
+        const KEY: &str = "control: `share_agent_uid` is now `share_client_uid`, and the old name is not read: rename it";
+        let old = BASE.replacen("[clients.assistant]", "[agents.assistant]", 1);
+        assert_eq!(Config::parse_all(&old).unwrap_err(), [TABLE]);
+        let both = format!("{BASE}\n[agents.other]\nlisten = {{ path = \"/tmp/x/other.sock\", uid = 1 }}\n");
+        assert_eq!(Config::parse_all(&both).unwrap_err(), [TABLE]);
         let ctl = |key: &str| format!("{BASE}\n[control]\nlisten = {{ path = \"/tmp/x/control.sock\", uid = 2 }}\n{key}\n");
-        let (o, n) = (Config::parse(&ctl("share_agent_uid = true")).unwrap(), Config::parse(&ctl("share_client_uid = true")).unwrap());
-        assert!(o.control.as_ref().unwrap().share_client_uid && n.control.as_ref().unwrap().share_client_uid);
-        assert_eq!(o.old_names, [OldName::CONTROL[0]]);
-        assert!(n.old_names.is_empty());
-        assert_eq!(
-            o.old_name_lines("/c.toml"),
-            ["/c.toml: `share_agent_uid` is now `share_client_uid`; the old name is accepted for now"]
-        );
-        let problems = Config::parse_all(&ctl("share_agent_uid = true\nshare_client_uid = true")).unwrap_err();
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("`share_agent_uid` is now `share_client_uid`") && problems[0].contains("gives both"), "{problems:?}");
+        for key in ["share_agent_uid = true", "share_agent_uid = false\nshare_client_uid = true"] {
+            assert_eq!(Config::parse_all(&ctl(key)).unwrap_err(), [KEY], "{key}");
+        }
+        assert!(Config::parse(&ctl("share_client_uid = true")).unwrap().control.unwrap().share_client_uid);
+    }
+
+    /// The note is for the default path with a file left at the old one, and no other case:
+    /// catches an operator told only "not there", and the note on a path of their own.
+    #[test]
+    fn a_config_left_at_the_old_default_path_is_said() {
+        let note = old_default_note_with(DEFAULT_PATH, |p| p == OLD_DEFAULT_PATH);
+        assert!(note.contains(OLD_DEFAULT_PATH) && note.contains("is not read") && note.contains(DEFAULT_PATH), "{note}");
+        assert_eq!(old_default_note_with(DEFAULT_PATH, |_| false), "");
+        assert_eq!(old_default_note_with("/tmp/x/config.toml", |_| true), "");
     }
 
     #[test]
@@ -2919,8 +2909,6 @@ mod tests {
             };
             assert_eq!(Config::parse_all(&text).unwrap_err(), [OLD], "{old}");
         }
-        let agents = BASE.replacen("[clients.assistant]", "[agents.assistant]\nprofiles = {}", 1);
-        assert_eq!(Config::parse_all(&agents).unwrap_err(), [OLD]);
 
         let shared = BASE.replacen("[runners.host1]", "[profiles.p]\nallow = [\"a.example\"]\n[runners.host1]", 1).replacen("[clients.assistant]", "[clients.assistant]\nprofiles = [\"p\"]", 1);
         let cfg = Config::parse(&shared).unwrap();
@@ -3311,18 +3299,13 @@ mod tests {
                 lines("limits = { per_day = nan, per_minute = inf, concurrent = 5 }"),
                 ["per_day = nan: a limit is a whole number".to_string(), "per_minute = inf: a limit is a whole number".to_string()]
             );
-            // Wherever the limits are written: a sub-table of the grant, and under the old
-            // name of the clients (alone, as it must be).
-            for sub in [
-                with("[clients.assistant.grants.\"chat.completions\".limits]\nper_day = -inf\n"),
-                with("[clients.assistant.grants.\"chat.completions\".limits]\nper_day = -inf\n").replace("[clients.assistant", "[agents.assistant"),
-            ] {
-                assert_eq!(
-                    Config::parse_all(&sub).unwrap_err(),
-                    ["client assistant: grant \"chat.completions\" limits: per_day = -inf: a limit is a whole number".to_string()],
-                    "{sub}"
-                );
-            }
+            // Wherever the limits are written: a sub-table of the grant too.
+            let sub = with("[clients.assistant.grants.\"chat.completions\".limits]\nper_day = -inf\n");
+            assert_eq!(
+                Config::parse_all(&sub).unwrap_err(),
+                ["client assistant: grant \"chat.completions\" limits: per_day = -inf: a limit is a whole number".to_string()],
+                "{sub}"
+            );
             // A table that passes has a JSON form with every value it wrote, so no `null`
             // reaches the runner; and the table as written is kept as written.
             let g = &Config::parse(&with("limits = { per_day = 5, concurrent = 1 }")).unwrap().clients["assistant"].grants["chat.completions"];
@@ -3331,7 +3314,7 @@ mod tests {
         }
 
         #[test]
-        fn each_client_and_grant_is_named_and_the_old_table_name_too() {
+        fn each_client_and_grant_is_named() {
             let two = two_clients(
                 "[clients.a.grants.\"x.y\"]\nlimits = { per_day = \"1\" }\n\
                  [clients.a.grants.\"x.z\"]\nlimits = { good = 1 }\n\
@@ -3346,13 +3329,6 @@ mod tests {
                     "client a: grant \"x.z\" limits: unknown key \"good\": the gateway takes per_day, per_minute, concurrent, body_max_bytes, response_max_bytes alone".to_string(),
                     "client b: grant \"x.y\" limits: concurrent = 1.5: a limit is a whole number".to_string(),
                 ]
-            );
-            // The old table name of the clients, alone: the same line, saying "client".
-            let old = with("limits = { bogus = 1 }").replace("[clients.assistant", "[agents.assistant");
-            assert!(old.contains("[agents.assistant.grants.\"chat.completions\"]"), "{old}");
-            assert_eq!(
-                Config::parse_all(&old).unwrap_err(),
-                ["client assistant: grant \"chat.completions\" limits: unknown key \"bogus\": the gateway takes per_day, per_minute, concurrent, body_max_bytes, response_max_bytes alone".to_string()]
             );
             // A grant that takes a named scope: the scope resolves, and the limits are still read.
             let named = with_client("scopes.repo = { repos = [\"o/r\"] }", "scope = \"repo\"\nlimits = { bogus = 1 }");

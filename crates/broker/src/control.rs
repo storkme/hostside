@@ -809,10 +809,7 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
         return Err(USAGE.into());
     };
     let mut socket = None;
-    let (mut config, old_default) = crate::compat_hs36::default_config();
-    if let Some(w) = old_default {
-        eprintln!("hostsided: WARNING: {w}");
-    }
+    let mut config = crate::config::DEFAULT_PATH.to_string();
     let mut json = false;
     let mut pos: Vec<&str> = Vec::new();
     let mut it = rest.iter();
@@ -828,7 +825,7 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
     let path = match socket {
         Some(p) => p,
         None => {
-            let text = std::fs::read_to_string(&config).map_err(|e| format!("{config}: {e}"))?;
+            let text = crate::config::read_text(&config)?;
             let cfg = Config::parse_all(&text)
                 .map_err(|p| crate::config::problem_lines(&config, &p))?;
             cfg.control
@@ -1034,8 +1031,7 @@ fn ls_table(v: &Value) -> String {
         .iter()
         .map(|r| {
             vec![
-                // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
-                clean(if r.get("client").is_some() { &r["client"] } else { &r["agent"] }),
+                clean(&r["client"]),
                 clean(&r["name"]),
                 clean(&r["status"]),
                 crate::admin::clean(&{
@@ -1087,15 +1083,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_fleet_table_shows_the_client_under_either_key_and_the_new_one_wins() {
-        let who = |row: Value| {
-            let t = ls_table(&json!({"sandboxes": [row]}));
-            t.lines().nth(1).unwrap().split_whitespace().next().unwrap().to_string()
-        };
-        // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
-        assert_eq!(who(json!({"agent": "old", "name": "sw-old-1"})), "old");
-        assert_eq!(who(json!({"client": "new", "name": "sw-new-1"})), "new");
-        assert_eq!(who(json!({"client": "new", "agent": "old", "name": "sw-new-1"})), "new");
+    fn the_fleet_table_shows_each_rows_client() {
+        let t = ls_table(&json!({"sandboxes": [{"client": "a", "name": "sw-a-1"}]}));
+        assert_eq!(t.lines().nth(1).unwrap().split_whitespace().next(), Some("a"), "{t}");
     }
 
     #[test]

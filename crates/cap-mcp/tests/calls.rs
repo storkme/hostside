@@ -355,16 +355,15 @@ fn the_socket_is_found_as_the_other_guest_programs_find_it() {
     let f = fake(|_| answer(200, &[], b"{}")); // a socket at a path of its own: the "default"
     let default = f.sock.clone();
     let s = |x: &str| Some(x.to_string());
-    // The variable wins, then the old name, each only when not empty; the default only when it is a socket.
-    assert_eq!(resolve_sock(s("/a"), s("/b"), &default), Some(PathBuf::from("/a")));
-    assert_eq!(resolve_sock(None, s("/b"), &default), Some(PathBuf::from("/b")));
-    assert_eq!(resolve_sock(s(""), s(""), &default), Some(default.clone()));
-    assert_eq!(resolve_sock(None, None, &default), Some(default.clone()));
+    // The variable wins when it is not empty; the default only when it is a socket.
+    assert_eq!(resolve_sock(s("/a"), &default), Some(PathBuf::from("/a")));
+    assert_eq!(resolve_sock(s(""), &default), Some(default.clone()));
+    assert_eq!(resolve_sock(None, &default), Some(default.clone()));
     // A set variable is used even when nothing is there (the connect then fails, as for the siblings).
-    assert_eq!(resolve_sock(s("/nonexistent"), None, &default), Some(PathBuf::from("/nonexistent")));
+    assert_eq!(resolve_sock(s("/nonexistent"), &default), Some(PathBuf::from("/nonexistent")));
     // No variable and a default that is missing, or is a file and no socket: no socket.
-    assert_eq!(resolve_sock(None, None, Path::new("/nonexistent/cap.sock")), None);
-    assert_eq!(resolve_sock(s(""), None, Path::new("/etc/hostname")), None);
+    assert_eq!(resolve_sock(None, Path::new("/nonexistent/cap.sock")), None);
+    assert_eq!(resolve_sock(s(""), Path::new("/etc/hostname")), None);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! 3. **The workspace**: `e2fsck -p` on the disk the command line names,
 //!    then `e2fsck -p -y` if errors were left, then the mount at `/work`.
 //!    A blank disk is formatted (its journal left unwritten only when the
-//!    command line says `sb.new_workspace`: the runner made the disk in this
+//!    command line says `hostside.new_workspace`: the runner made the disk in this
 //!    create, so it is zeros); a damaged one is never reformatted, and is
 //!    mounted read-only if it mounts at all. The check is the guest's, on
 //!    the guest's own kernel: the host never parses a disk (the review's

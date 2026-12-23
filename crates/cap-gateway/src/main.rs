@@ -36,12 +36,6 @@ fn load(path: &str) -> Result<Config, i32> {
         }
         1
     })?;
-    // compat(HS-36): an old path or user name in the config: said, and still taken.
-    if let Ok(text) = std::fs::read_to_string(path) {
-        for line in hostside_gateway::compat_hs36::old_names_in(path, &text) {
-            eprintln!("hostside-gateway: WARNING: {line}");
-        }
-    }
     Ok(cfg)
 }
 

@@ -326,7 +326,6 @@ def raw_stream_upgrade(sock_path, name, query):
         f"POST /v1/sandboxes/{name}/stream?{query} HTTP/1.1\r\n"
         f"Host: broker\r\n"
         f"Connection: upgrade\r\n"
-        # compat(HS-36): receivers still accept sb-stream until the compatibility removal
         f"Upgrade: hostside-stream\r\n"
         f"Content-Length: 0\r\n\r\n"
     ).encode("ascii")
@@ -4070,7 +4069,7 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
             f"exit={code} out={out!r} err={err!r} want listen {want}",
         )
         # By the program a process runs, not by its comm, which the kernel cuts to 15 bytes
-        # ("hostside-gatewa"); the old name, sb-cap-relay, is a link to the same file.
+        # ("hostside-gatewa").
         alive = 'for d in /proc/[0-9]*; do [ "$(readlink $d/exe 2>/dev/null)" = /usr/local/bin/hostside-gateway-relay ] && echo y; done | head -n 1'
         code, out, err = g(f"echo alive=$({alive}); sleep 1; echo still=$({alive})")
         check("the relay outlives the command that started it", fields(out).get("alive") == "y" and fields(out).get("still") == "y", f"out={out!r} err={err!r}")

@@ -591,7 +591,7 @@ async fn open_relays_without_reading() {
     let (status, _) = create(&sock, "relay", now_ms() + 60_000);
     assert_eq!(status, 201);
     let mut s = UnixStream::connect(&sock).await.unwrap();
-    s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: sb-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: hostside-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -603,7 +603,7 @@ async fn open_relays_without_reading() {
     }
     let head = String::from_utf8(head).unwrap();
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-    assert!(head.to_ascii_lowercase().contains("upgrade: sb-agent"), "{head}"); // the token the broker sent, compat(HS-36)
+    assert!(head.to_ascii_lowercase().contains("upgrade: hostside-agent"), "{head}");
     let mut got = Vec::new();
     let mut sent = false;
     let t0 = Instant::now();
@@ -620,12 +620,12 @@ async fn open_relays_without_reading() {
     assert_eq!(got, [b"\x00\x00\x00\x1e\x01{".to_vec(), b"the broker's own bytes\n".to_vec()].concat());
     // a stopped guest: conflict
     http(&sock, "POST", "/v1/vms/relay/stop", None, &[]);
-    let (status, _, body) = http(&sock, "POST", "/v1/vms/relay/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "sb-agent")]);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/relay/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "hostside-agent")]);
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (409, "conflict"));
     // With the broker's exact headers (no `close`): the refusal still comes, as the broker reads it.
     let mut s = UnixStream::connect(&sock).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: sb-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: hostside-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
@@ -1353,7 +1353,7 @@ async fn open_refuses_a_planted_socket_unwritten_and_ends_the_guest() {
     assert_eq!(status, 201);
     let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     fake.set(|b| b.agent_peer_pid = Some(guest.id()));
-    let (status, _, body) = http(&sock, "POST", "/v1/vms/p/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "sb-agent")]);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/p/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "hostside-agent")]);
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (500, "internal"), "{}", String::from_utf8_lossy(&body));
     let v = wait_state(&sock, "p", "stopped", Duration::from_secs(10)).await;
     assert_eq!(v["last_end"]["reason"], "crash", "{v}");
@@ -3115,30 +3115,15 @@ async fn a_survivor_s_disk_is_neither_copied_nor_grown() {
     server.abort();
 }
 
-/// compat(HS-36): `open` takes both names of its upgrade token and answers with the one sent.
+/// The token of before the rename upgrades nothing: a broker that old is told what to
+/// send, and the guest's socket is not opened. Catches the old name being taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn open_takes_the_new_upgrade_token_too() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (dir, _rt, fake, _server, sock) = setup("opennew", Limits::default(), None);
-    fake_agent_socket(&fake, "relay", dir.path(), |s: UnixStream| {
-        tokio::spawn(async move {
-            let _keep = s;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-    });
+async fn open_refuses_the_old_upgrade_token() {
+    let (_dir, _rt, _fake, _server, sock) = setup("openold", Limits::default(), None);
     let (status, _) = create(&sock, "relay", now_ms() + 60_000);
     assert_eq!(status, 201);
-    let mut s = UnixStream::connect(&sock).await.unwrap();
-    s.write_all(b"POST /v1/vms/relay/open HTTP/1.1\r\nHost: runner\r\nConnection: upgrade\r\nUpgrade: hostside-agent\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        s.read_exact(&mut byte).await.unwrap();
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8(head).unwrap();
-    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-    assert!(head.to_ascii_lowercase().contains("upgrade: hostside-agent"), "{head}");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/relay/open", None, &[("Connection", "close, upgrade"), ("Upgrade", "sb-agent")]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"));
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

@@ -134,8 +134,8 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let args = match parse_args(&argv, // compat(HS-36): `SB_CAP_SOCK` is the old name, read second and silently.
-        std::env::var("HOSTSIDE_CAP_SOCK").ok().filter(|s| !s.is_empty()).or_else(|| std::env::var("SB_CAP_SOCK").ok())) {
+    let args = match parse_args(&argv,
+        std::env::var("HOSTSIDE_CAP_SOCK").ok().filter(|s| !s.is_empty())) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("hostside-gateway-relay: {e}\n{USAGE}");

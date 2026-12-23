@@ -121,11 +121,9 @@ fn run() -> Result<(), String> {
         .or_else(|| args.get(1))
         .ok_or_else(|| "usage: git-remote-cap <remote> <url>".to_string())?;
     let remote = parse_github_url(raw_url)?;
-    // compat(HS-36): `SB_CAP_SOCK` is the old name of `HOSTSIDE_CAP_SOCK`, read second and silently (a guest has nowhere to warn).
     let sock_path = env::var("HOSTSIDE_CAP_SOCK")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| env::var("SB_CAP_SOCK").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_CAP_SOCK.to_string());
 

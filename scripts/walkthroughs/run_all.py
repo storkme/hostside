@@ -29,8 +29,7 @@ def page_blocks(text):
 
 def main():
     ap = argparse.ArgumentParser()
-    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
-    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")))
+    ap.add_argument("--dir", default=os.environ.get("HOSTSIDE_HOLD_DIR", ""))
     ap.add_argument("--sync-page", action="store_true")
     ap.add_argument("--only", default="", help="a substring of a walkthrough's file name")
     a = ap.parse_args()

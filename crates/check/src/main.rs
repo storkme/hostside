@@ -39,9 +39,6 @@ const USAGE: &str = "usage: hostside-check --version
 /// `--tmpfiles` prints.
 const DEFAULT_BROKER_USER: &str = "hostside";
 
-/// The gateway's config as its unit starts it (deploy/hostside-gateway.service): the gateway
-/// itself has no default path.
-const DEFAULT_GATEWAY: &str = "/etc/hostside-gateway/config.toml";
 /// The user the gateway runs as (deploy/hostside-gateway.service's `User=`): its config is
 /// judged by its uid, as the gateway's own check judges it.
 const DEFAULT_GATEWAY_USER: &str = "hostside-gateway";
@@ -245,10 +242,7 @@ fn run(args: Vec<String>) -> i32 {
                 usage(&format!("{} is not read with --tmpfiles", flag.word()));
             }
         }
-        let (broker, warn) = broker
-            .map(|p| (p, None))
-            .unwrap_or_else(hostsided::compat_hs36::default_config);
-        warned(warn);
+        let broker = broker.unwrap_or_else(|| hostsided::config::DEFAULT_PATH.to_string());
         let user = broker_user.unwrap_or_else(|| DEFAULT_BROKER_USER.to_string());
         return print_tmpfiles(&broker, &user);
     }
@@ -261,22 +255,16 @@ fn run(args: Vec<String>) -> i32 {
     if off_host && broker.is_none() && runner.is_none() && gateway.is_none() {
         usage("--off-host reads only the files it is given, and none is: give at least one of --broker, --runner and --gateway");
     }
-    // On the host, the default paths are the two programs' own, an old one included while only it
-    // is there (each says so); the gateway takes no default, and its unit's is this one
+    // On the host, the default paths are the two programs' own;
+    // the gateway takes no default, and its unit's is this one
     // (deploy/hostside-gateway.service). Off the host, a file whose flag is not given has no path:
     // it is not read, whatever is at the installed one.
     let (broker, runner, gateway) = if off_host {
         (broker, runner, gateway)
     } else {
-        let (broker, warn) = broker
-            .map(|p| (p, None))
-            .unwrap_or_else(hostsided::compat_hs36::default_config);
-        warned(warn);
-        let (runner, warn) = runner
-            .map(|p| (p, None))
-            .unwrap_or_else(hostside_runner::compat_hs36::default_config);
-        warned(warn);
-        let gateway = gateway.unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
+        let broker = broker.unwrap_or_else(|| hostsided::config::DEFAULT_PATH.to_string());
+        let runner = runner.unwrap_or_else(|| hostside_runner::config::DEFAULT_PATH.to_string());
+        let gateway = gateway.unwrap_or_else(|| hostside_gateway::config::DEFAULT_PATH.to_string());
         (Some(broker), Some(runner), Some(gateway))
     };
 
@@ -463,13 +451,6 @@ fn usage(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-/// What a program says of an old default path it took: on stderr, behind the name, as they do.
-fn warned(warn: Option<String>) {
-    if let Some(w) = warn {
-        eprintln!("hostside-check: WARNING: {w}");
-    }
-}
-
 /// What was printed, for the summary and the exit: errors, warnings, and the notes that said
 /// checks were skipped. With `--off-host`, `users` numbers the names that were not looked up, and
 /// `paths` and `subids` are what else was passed over, in the order it was met.
@@ -639,13 +620,22 @@ fn read_required(path: &str, reader: &str, unused: Option<&str>) -> String {
         Read::Text(text) => text,
         Read::Missing => {
             ended_before_fragments(unused);
-            unreadable(path, "not there")
+            unreadable(path, &format!("not there{}", old_default_note(path)))
         }
         Read::Unreadable(why) | Read::NotToml(why) => {
             ended_before_fragments(unused);
             unreadable(path, &why)
         }
     }
+}
+
+/// Each program's own words for a config left at its old default path, for whichever of the
+/// three `path` is; nothing for any other path.
+fn old_default_note(path: &str) -> String {
+    let mut note = hostsided::config::old_default_note(path);
+    note += &hostside_runner::config::old_default_note(Path::new(path));
+    note += &hostside_gateway::config::old_default_note(Path::new(path));
+    note
 }
 
 /// The note for a `--gateway-conf-dir` that a run ending early never used.
@@ -664,6 +654,12 @@ fn read_optional(path: &str, reader: &str, what: &'static str, checks: &str, unu
     match read(path, reader) {
         Read::Text(text) => Some(text),
         Read::Missing => {
+            // A file left at the old default is not an absent file: the program that reads
+            // this one would not start. Off the host, this machine's files say nothing.
+            let note = if report.users.is_none() { old_default_note(path) } else { String::new() };
+            if !note.is_empty() {
+                report.error(format!("{path}: not there{note}"));
+            }
             report.skipped_note(format!(
                 "{path}: not there: the checks that need {what} were skipped ({checks})"
             ));
@@ -733,7 +729,6 @@ fn own_check_broker(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
     for line in cfg
         .old_name_lines(path)
         .into_iter()
-        .chain(hostsided::compat_hs36::old_names_in(path, &text))
         .chain(match report.users {
             // A user that no client has is not said when a name and a number are both written
             // among the control socket's and the clients': the numbers could be the same user.
@@ -753,16 +748,18 @@ fn own_check_broker(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
 /// The runner's file, through its own `load_and_check`: the config with its capability defaults
 /// filled in, as its service takes it.
 fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Loaded<RunnerConfig> {
-    let Some(text) = read_optional(
+    if read_optional(
         path,
         RUNNER_READER,
         "the runner's file",
         RUNNER_CHECKS,
         unused,
         report,
-    ) else {
+    )
+    .is_none()
+    {
         return Loaded::Missing;
-    };
+    }
     // Off the host: a name is numbered (a number written is itself, as the runner takes it) and no
     // path is looked at.
     let loaded = match report.users {
@@ -788,9 +785,6 @@ fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
                 .iter()
                 .filter_map(|l| l.strip_prefix("warning: ").map(|w| format!("{path}: {w}")))
             {
-                report.warning(line);
-            }
-            for line in hostside_runner::compat_hs36::old_names_in(path, &text) {
                 report.warning(line);
             }
             Loaded::There(cfg)
@@ -909,9 +903,6 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
             }
             for name in cfg.pulls_without_head_key() {
                 report.warning(format!("{path}: capabilities.{name} opens pull requests without github_pull_head_key: a caller may open one from any branch"));
-            }
-            for line in hostside_gateway::compat_hs36::old_names_in(path, &text) {
-                report.warning(line);
             }
             Loaded::There(cfg)
         }

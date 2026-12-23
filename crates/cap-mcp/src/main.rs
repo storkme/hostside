@@ -27,8 +27,6 @@ fn main() -> ExitCode {
     }
     let sock = hostside_cap_mcp::resolve_sock(
         std::env::var("HOSTSIDE_CAP_SOCK").ok(),
-        // compat(HS-36): the old name, read second, as the two other guest programs do.
-        std::env::var("SB_CAP_SOCK").ok(),
         std::path::Path::new(hostside_cap_mcp::DEFAULT_SOCK),
     );
     let mut server = Server::new(sock, io::stderr());

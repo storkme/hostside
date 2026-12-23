@@ -87,8 +87,6 @@ fn valid_field(s: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
-    // compat(HS-86): `agent` is the old key, from a peer daemon not yet redeployed.
-    #[serde(alias = "agent")]
     pub client: String,
     pub sandbox: String,
     pub session: String,
@@ -710,14 +708,14 @@ mod tests {
     /// two processes names its own.
     const ONE_RUNNER: u64 = 1;
 
-    /// compat(HS-86): a runner not yet redeployed registers the principal with the old `agent` key.
+    /// The key was `agent` before the rename. A runner that old is refused, not read:
+    /// this catches the alias coming back.
     #[test]
-    fn a_principal_under_the_old_agent_key_is_read_and_both_keys_are_refused() {
+    fn a_principal_under_the_old_agent_key_is_refused() {
         let old = json!({"slot": 1, "uid": 920001, "principal": {"agent": "agent-a", "sandbox": "sw-agent-a-1", "session": "s-1"}});
         let new = json!({"slot": 1, "uid": 920001, "principal": {"client": "agent-a", "sandbox": "sw-agent-a-1", "session": "s-1"}});
-        assert_eq!(raw(old).principal, raw(new).principal);
-        let both = json!({"slot": 1, "uid": 920001, "principal": {"agent": "a", "client": "a", "sandbox": "s", "session": "1"}});
-        assert!(serde_json::from_value::<RawSlot>(both).is_err());
+        assert!(serde_json::from_value::<RawSlot>(old).is_err());
+        assert!(serde_json::from_value::<RawSlot>(new).is_ok());
     }
 
     fn trust_menu() -> Menu {

@@ -35,7 +35,6 @@ import sys
 import threading
 import urllib.parse
 
-# compat(HS-36): receivers still accept sb-stream until the compatibility removal
 CHUNK = 65536
 UPGRADE = ("POST /v1/sandboxes/{name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"
            "Connection: upgrade\r\nUpgrade: hostside-stream\r\nContent-Length: 0\r\n\r\n")

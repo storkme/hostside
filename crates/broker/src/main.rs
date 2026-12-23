@@ -62,27 +62,19 @@ async fn main() {
     let check = args.first().map(String::as_str) == Some("--check-config");
     let rest = if check { &args[1..] } else { &args[..] };
     let path = match rest {
-        [] => {
-            let (path, warn) = hostsided::compat_hs36::default_config();
-            if let Some(w) = warn {
-                eprintln!("hostsided: WARNING: {w}");
-            }
-            path
-        }
+        [] => hostsided::config::DEFAULT_PATH.to_string(),
         [flag, p] if flag == "--config" && !check => p.clone(),
         [p] if !p.starts_with('-') => p.clone(),
         _ => fail(USAGE),
     };
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+    let text = hostsided::config::read_text(&path).unwrap_or_else(|e| fail(&e));
     // Every problem, one per line, not the first alone.
     let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&hostsided::config::problem_lines(&path, &problems)));
     // An old key name (the renames of 2026-12-06) is taken, and said once:
     // here (a warning on stderr), and in the log at the start below. A named
     // scope no grant uses is a warning of `--check-config`'s alone: nothing is
     // wrong, and a start has no use for the line.
-    let mut old_names = cfg.old_name_lines(&path);
-    // compat(HS-36): an old path or user name in the config.
-    old_names.extend(hostsided::compat_hs36::old_names_in(&path, &text));
+    let old_names = cfg.old_name_lines(&path);
     if check {
         // Every listener's uid resolves as it would at start (a name that does
         // not would stop the start just the same), and the control socket is on

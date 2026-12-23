@@ -356,7 +356,6 @@ impl Client {
             .uri(format!("{}?{query}", sb(name, "/stream")))
             .header("host", "broker")
             .header("connection", "upgrade")
-            // compat(HS-36): receivers still accept "sb-stream" until the compatibility removal
             .header("upgrade", "hostside-stream")
             .body(Full::new(Bytes::new()))
             .map_err(|e| Error::other(format!("a request: {e}")))?;

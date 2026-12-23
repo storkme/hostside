@@ -484,8 +484,6 @@ pub fn valid_principal_field(s: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
-    // compat(HS-86): `agent` is the old key, from a peer daemon not yet redeployed.
-    #[serde(alias = "agent")]
     pub client: String,
     pub sandbox: String,
     pub session: String,
@@ -1633,15 +1631,12 @@ mod tests {
         assert!(serde_json::from_str::<Principal>(r#"{"client":"a","sandbox":"s","session":"1","extra":1}"#).is_err());
     }
 
-    /// compat(HS-86): a broker not yet redeployed names the principal's first field `agent`.
+    /// The key was `agent` before the rename. A broker that old is refused, not read:
+    /// this catches the alias coming back.
     #[test]
-    fn a_principal_under_the_old_agent_key_is_read_and_both_keys_are_refused() {
-        let old: Principal = serde_json::from_str(r#"{"agent":"agent-a","sandbox":"sw-agent-a-1","session":"s-1"}"#).unwrap();
-        let new: Principal = serde_json::from_str(r#"{"client":"agent-a","sandbox":"sw-agent-a-1","session":"s-1"}"#).unwrap();
-        assert_eq!(old, new);
-        assert_eq!(serde_json::to_value(&new).unwrap()["client"], "agent-a");
-        assert!(serde_json::to_value(&new).unwrap().get("agent").is_none());
-        assert!(serde_json::from_str::<Principal>(r#"{"agent":"a","client":"a","sandbox":"s","session":"1"}"#).is_err());
+    fn a_principal_under_the_old_agent_key_is_refused() {
+        assert!(serde_json::from_str::<Principal>(r#"{"agent":"agent-a","sandbox":"sw-agent-a-1","session":"s-1"}"#).is_err());
+        assert!(serde_json::from_str::<Principal>(r#"{"client":"agent-a","sandbox":"sw-agent-a-1","session":"s-1"}"#).is_ok());
     }
 
     use super::*;

@@ -126,7 +126,7 @@ pub fn session(f: FakeRef, vm: String, mut stream: UnixStream) {
             None => return,
         }
     };
-    let ready = Ready { v, agent: "sb-agent".into(), build: None, work, boot_ms };
+    let ready = Ready { v, agent: "hostside-agent".into(), build: None, work, boot_ms };
     if f.lock().unwrap_or_else(|e| e.into_inner()).silent_ready {
         // Held, saying nothing, until the broker gives up on it.
         let mut b = [0u8; 1];
@@ -1125,8 +1125,7 @@ fn connect(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::Connect) 
                 }
             }
             if !(path.starts_with("/run/") || path.starts_with("/work/"))
-                || path == "/run/hostside" || path.starts_with("/run/hostside/") || path == "/run/sb"
-                || path.starts_with("/run/sb/")
+                || path == "/run/hostside" || path.starts_with("/run/hostside/")
                 || path == "/work/.sb"
                 || path.starts_with("/work/.sb/")
             {

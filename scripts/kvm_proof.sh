@@ -328,16 +328,6 @@
 #   scripts/kvm_proof.sh
 set -euo pipefail
 
-# compat(HS-36): the SB_* names of these inputs are now HOSTSIDE_*; an old one set in the environment is taken, with a warning.
-for _v in $(compgen -v SB_ || true); do
-    _n=HOSTSIDE_${_v#SB_}
-    if [ -z "${!_n+x}" ]; then
-        export "$_n=${!_v}"
-        echo "warning: $_v is now $_n (the old name is read through 0.3.x and removed in 0.4.0)" >&2
-    fi
-done
-unset _v _n
-
 # HOSTSIDE_HOLD: the checks that the held stack's variables share, made on the host before Docker.
 # An https base URL (an upstream's `base`): a name, no credentials, query or fragment, plain segments.
 hold_check_base() {
@@ -2245,9 +2235,6 @@ fi
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside
-# compat(HS-36): the cache of the last release was named `sandbox-broker`; used while the new one is not there
-# (as image/fetch-kernel.sh and scripts/install.sh do).
-if [ ! -d "$CACHE" ] && [ -d "${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker" ]; then CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker; fi
 # The host's architecture picks the Firecracker build (and the kernel image/fetch-kernel.sh fetched).
 case "$(uname -m)" in
     x86_64) FC_ARCH=x86_64 ;;

@@ -36,13 +36,6 @@ impl Metrics {
     /// `mints`: those that succeeded and those that failed. `new_token_retries`:
     /// calls made again because a token minted a moment ago was refused.
     pub fn render(&self, active_slots: usize, inflight: u64, mints: (u64, u64), new_token_retries: u64) -> String {
-        let new = self.render_new(active_slots, inflight, mints, new_token_retries);
-        // compat(HS-36): the old `sb_cap_*` names, for dashboards that have not moved; remove in 0.4.0.
-        let twin = legacy_twin(&new, "hostside_gateway_", "sb_cap_");
-        new + &twin
-    }
-
-    fn render_new(&self, active_slots: usize, inflight: u64, mints: (u64, u64), new_token_retries: u64) -> String {
         let mut out = String::new();
         out.push_str("# TYPE hostside_gateway_requests_total counter\n");
         let mut refusals: BTreeMap<(&str, &str), u64> = BTreeMap::new();
@@ -115,36 +108,5 @@ mod tests {
         assert!(text.contains("hostside_gateway_register_connected 0"));
         assert!(text.contains("hostside_gateway_github_token_mints_total{outcome=\"ok\"} 3"));
         assert!(text.contains("# TYPE hostside_gateway_github_new_token_retries_total counter\nhostside_gateway_github_new_token_retries_total 4\n"));
-    }
-}
-
-/// compat(HS-36): every line of `text` that starts with `from` (a sample or a `# TYPE` line), again with `to`.
-fn legacy_twin(text: &str, from: &str, to: &str) -> String {
-    let mut out = String::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(from) {
-            out.push_str(&format!("{to}{rest}\n"));
-        } else if let Some(rest) = line.strip_prefix("# TYPE ").and_then(|r| r.strip_prefix(from)) {
-            out.push_str(&format!("# TYPE {to}{rest}\n"));
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod twin_tests {
-    #[test]
-    fn every_family_is_also_there_under_the_old_name() {
-        let m = super::Metrics::default();
-        m.count("a", "c", Some(crate::own::Supplier::Host), "granted");
-        let t = m.render(1, 2, (3, 4), 5);
-        for (new, old) in [
-            ("# TYPE hostside_gateway_requests_total counter", "# TYPE sb_cap_requests_total counter"),
-            ("hostside_gateway_active_slots 1", "sb_cap_active_slots 1"),
-            ("hostside_gateway_github_token_mints_total{outcome=\"failed\"} 4", "sb_cap_github_token_mints_total{outcome=\"failed\"} 4"),
-        ] {
-            assert_eq!(t.lines().filter(|l| *l == new).count(), 1, "{new}");
-            assert_eq!(t.lines().filter(|l| *l == old).count(), 1, "{old}");
-        }
     }
 }

@@ -18,16 +18,9 @@ use std::time::Duration;
 pub const AUDIT_USAGE: &str = "usage: hostsided audit [--config PATH] [--client A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
 pub const PS_USAGE: &str = "usage: hostsided ps [--config PATH]";
 
-/// `--config`, else the default (compat(HS-36): the old path when only that one is there, with a line on stderr).
+/// `--config`, else the default.
 fn config_arg(f: &std::collections::BTreeMap<String, String>) -> String {
-    if let Some(c) = f.get("--config") {
-        return c.clone();
-    }
-    let (path, warn) = crate::compat_hs36::default_config();
-    if let Some(w) = warn {
-        eprintln!("hostsided: WARNING: {w}");
-    }
-    path
+    f.get("--config").cloned().unwrap_or_else(|| crate::config::DEFAULT_PATH.to_string())
 }
 /// How long `ps` waits for a runner's list.
 const RUNNER_WAIT: Duration = Duration::from_secs(5);
@@ -35,7 +28,7 @@ const RUNNER_WAIT: Duration = Duration::from_secs(5);
 /// The config (for its `db_path`, its clients and runners), and the database
 /// opened read-only.
 fn open(config: &str) -> Result<(Config, Connection), String> {
-    let text = std::fs::read_to_string(config).map_err(|e| format!("{config}: {e}"))?;
+    let text = crate::config::read_text(config)?;
     let cfg = Config::parse_all(&text).map_err(|p| crate::config::problem_lines(config, &p))?;
     let conn = open_read_only(&cfg.db_path)?;
     Ok((cfg, conn))

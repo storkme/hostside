@@ -940,9 +940,7 @@ upstream = "tool"
 methods = ["GET"]
 allow_prefixes = ["/hang"]
 ceiling = {{ per_day = 100, concurrent = 8, body_max_bytes = 1, response_max_bytes = 4096 }}
-# Under the old name of the table, still read (docs/cap.md, *The menu*): this caller is served
-# as one under `[host_callers.agent-h]` is, and the binary logs the warning at its start.
-[agents.agent-h]
+[host_callers.agent-h]
 listen = {{ path = "{d}/agent-h.sock", uid = {u} }}
 grants = {{ "tool.echo" = {{}} }}
 "#,

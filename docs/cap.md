@@ -86,7 +86,7 @@ rule below at once and binds nothing.
 | `[upstreams.<name>]` | where calls go, and the one place a credential is named: *Upstreams*, below |
 | `[capabilities."<name>"]` | below |
 | `[own]` | a trusted client's own capabilities (*below*): `allow_private`, optional and off by default; `sockets`, optional absolute directory for own Unix upstreams; `ceiling`, optional table of host limits for own capabilities |
-| `[host_callers.<name>]` | a caller on the host: `listen = { path, uid }`, and `[host_callers.<name>.grants."<capability>"]`, each grant's `limits` a table of whole numbers as TOML writes them (`nan`, `inf`, a datetime, or an array in its place, refused by `--check-config` naming the key, since 2026-12-15). Named `[agents.<name>]` until 2026-12-06: the old name is still read, with one warning (`<file>: `agents` is now `host_callers`; the old name is accepted for now`, at the check and once in the log at the start); a config that gives both is refused, naming both |
+| `[host_callers.<name>]` | a caller on the host: `listen = { path, uid }`, and `[host_callers.<name>.grants."<capability>"]`, each grant's `limits` a table of whole numbers as TOML writes them (`nan`, `inf`, a datetime, or an array in its place, refused by `--check-config` naming the key, since 2026-12-15). `[agents.<name>]`, its name until 2026-12-06, is not read: a file with it is refused, `<file>: `agents` is now `host_callers`, and the old name is not read: rename it`, at the check and at the start |
 
 Every capability:
 
@@ -2195,9 +2195,9 @@ other method gets the JSON-RPC error *method not found*. The CLI's entry is thre
 
 (`mcp.json` for Claude Code; another CLI has its own file for the same entry.) The program finds
 the socket as `git-remote-cap` and `hostside-gateway-relay` do: `$HOSTSIDE_CAP_SOCK` if it is set
-and not empty, else the old `$SB_CAP_SOCK`, else `/run/hostside/cap.sock`; so a CLI that passes a
-server none of its environment still reaches a guest's socket. With no socket (neither variable
-names one and the default path is not a socket) or a sandbox with no grants, `initialize` still
+and not empty, else `/run/hostside/cap.sock`; so a CLI that passes a
+server none of its environment still reaches a guest's socket. With no socket (the variable
+names none and the default path is not a socket) or a sandbox with no grants, `initialize` still
 succeeds, `tools/list` is empty and the program says why once on standard error. The image does not register it in any CLI's configuration.
 
 **It adds no authority.** `tools/list` is `GET /_grants`, read at every list and every call (a grant
@@ -2321,8 +2321,7 @@ token minted less than five seconds ago was answered `401`, `403` or
 `404`; counted when the wait is over and the request goes out, so a call
 that ended during its wait is not counted).
 `hostside_gateway_sync_rejected_total` is gone (2026-12-18, **breaking** for
-a dashboard or an alert on it, as is its older name `sb_cap_sync_rejected_total`,
-which an installed build from before the renaming still emits): it counted
+a dashboard or an alert on it): it counted
 the slots and grants a `sync` left out, and `sync` is, and a `claim` judges
 nothing, so a counter in its place could only read zero. What tells an
 operator the same thing now is the runner's log line for a slot refused in

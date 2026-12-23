@@ -43,14 +43,12 @@ const INVALID_PARAMS: i64 = -32602;
 pub const DEFAULT_SOCK: &str = "/run/hostside/cap.sock";
 
 /// The socket by the rule of `git-remote-cap` and `hostside-gateway-relay`: `$HOSTSIDE_CAP_SOCK` if it
-/// is set and not empty, else the old name `$SB_CAP_SOCK` (compat(HS-36)) under the same condition,
-/// else the default path. `None` is "no socket": neither variable names one and the default path is
-/// not a socket.
-pub fn resolve_sock(hostside: Option<String>, old: Option<String>, default: &std::path::Path) -> Option<PathBuf> {
+/// is set and not empty, else the default path. `None` is "no socket": the variable names none and
+/// the default path is not a socket.
+pub fn resolve_sock(hostside: Option<String>, default: &std::path::Path) -> Option<PathBuf> {
     use std::os::unix::fs::FileTypeExt;
     hostside
         .filter(|s| !s.is_empty())
-        .or(old.filter(|s| !s.is_empty()))
         .map(PathBuf::from)
         .or_else(|| std::fs::symlink_metadata(default).ok().filter(|m| m.file_type().is_socket()).map(|_| default.to_path_buf()))
 }

@@ -305,7 +305,7 @@ mod tests {
     }
 
     fn ready_frame(work: &str) -> Vec<u8> {
-        let payload = format!(r#"{{"v":{VERSION},"agent":"sb-agent","work":"{work}","boot_ms":12}}"#);
+        let payload = format!(r#"{{"v":{VERSION},"agent":"hostside-agent","work":"{work}","boot_ms":12}}"#);
         framed(ty::READY, payload.as_bytes())
     }
 
@@ -400,14 +400,16 @@ mod tests {
         h.await.unwrap();
     }
 
-    /// compat(HS-36): a `ready` that says `"agent":"hostside-agent"` is accepted, as the old `sb-agent` is.
+    /// The runner reads no name in a `ready`: an image of the last release, whose agent
+    /// still gives the old one, boots. This catches a check of the name added here.
     #[tokio::test]
-    async fn a_ready_that_names_the_agent_by_its_new_name_is_accepted() {
-        let dir = tempfile::tempdir().unwrap();
-        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"hostside-agent","work":"rw","boot_ms":12}}"#))].concat()).await;
-        let ready = r.unwrap();
-        assert_eq!(ready.work, Some("rw"));
-        h.await.unwrap();
+    async fn a_ready_is_accepted_whatever_name_the_agent_gives() {
+        for name in ["hostside-agent", "sb-agent"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"{name}","work":"rw","boot_ms":12}}"#))].concat()).await;
+            assert_eq!(r.unwrap().work, Some("rw"));
+            h.await.unwrap();
+        }
     }
 
     /// An image whose agent speaks another protocol version (one older than the runner's
@@ -419,13 +421,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let older = VERSION - 1;
         let newer = VERSION + 1;
-        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{older},"agent":"sb-agent","work":"rw","boot_ms":12}}"#))].concat()).await;
+        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{older},"agent":"hostside-agent","work":"rw","boot_ms":12}}"#))].concat()).await;
         assert!(matches!(&r, Err(AgentError::Version { guest, host }) if *guest == u32::from(older) && *host == u32::from(VERSION)), "{r:?}");
         let said = r.unwrap_err().to_string();
         assert!(said.contains(&format!("protocol v{older}, the runner v{VERSION}")) && said.contains("image/build.sh"), "{said}");
         h.await.unwrap();
         // A version ahead of the runner's is another version all the same.
-        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{newer},"agent":"sb-agent","work":"rw","boot_ms":12}}"#))].concat()).await;
+        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{newer},"agent":"hostside-agent","work":"rw","boot_ms":12}}"#))].concat()).await;
         assert!(matches!(r, Err(AgentError::Version { guest, host }) if guest == u32::from(newer) && host == u32::from(VERSION)), "{r:?}");
         h.await.unwrap();
     }
@@ -435,13 +437,13 @@ mod tests {
     #[tokio::test]
     async fn the_build_is_kept_as_a_word_or_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"sb-agent","build":"a1b2c3d+dirty","work":"rw","boot_ms":12}}"#))].concat()).await;
+        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"hostside-agent","build":"a1b2c3d+dirty","work":"rw","boot_ms":12}}"#))].concat()).await;
         assert_eq!(r.unwrap().build.as_deref(), Some("a1b2c3d+dirty"));
         h.await.unwrap();
         let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_frame("rw")].concat()).await;
         assert_eq!(r.unwrap().build, None, "an agent built without a stamp");
         h.await.unwrap();
-        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"sb-agent","build":"built on a guest's\nsecond line","work":"rw","boot_ms":12}}"#))].concat()).await;
+        let (r, h) = probe(dir.path(), [b"OK 2500\n".to_vec(), ready_of(&format!(r#"{{"v":{VERSION},"agent":"hostside-agent","build":"built on a guest's\nsecond line","work":"rw","boot_ms":12}}"#))].concat()).await;
         assert_eq!(r.unwrap().build, None, "not a word");
         h.await.unwrap();
         assert_eq!(build_word(&"a".repeat(65)), None, "too long");

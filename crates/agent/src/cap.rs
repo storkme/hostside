@@ -2,14 +2,14 @@
 //!
 //! Binds `/run/hostside/cap.sock` (`0600`, owned by the sandbox user, inside `/run/hostside` `0755`
 //! root-owned) and relays each accepted connection as a framed byte tunnel (`tunnel::relay`) to
-//! host vsock `(sb.cid, sb.cap)` with **no SOCKS5 greeting** (`P-11`).
+//! host vsock `(hostside.cid, hostside.cap)` with **no SOCKS5 greeting** (`P-11`).
 //!
 //! The same guest also has `127.0.0.1:18787` (HS-165): the relay's own code (`relay.rs`, the code of
 //! `hostside-gateway-relay`) run in a thread with the relay's defaults, towards this socket. A port
 //! connection is a client of the socket like any other and counts against its limit.
 //!
 //! The socket's mode is tidiness, not a wall: any process in the guest can dial vsock
-//! `(sb.cid, sb.cap)` itself. Whatever runs in a guest holds that guest's grants (ADR-0004;
+//! `(hostside.cid, hostside.cap)` itself. Whatever runs in a guest holds that guest's grants (ADR-0004;
 //! proposal 0004's in-guest user split, H-14, was withdrawn on 2026-12-01).
 
 use std::io;
@@ -24,8 +24,6 @@ use crate::vsock::{Stream, VMADDR_CID_HOST};
 
 /// Directory holding the agent's capability socket.
 pub const CAP_DIR: &str = "/run/hostside";
-/// compat(HS-36): the old name of `CAP_DIR`, left as a symlink to it for the release; remove with the compat.
-pub const OLD_CAP_DIR: &str = "/run/sb";
 /// Guest Unix socket path for outbound capability calls.
 pub const CAP_SOCK: &str = "/run/hostside/cap.sock";
 /// Maximum concurrent capability connections held at once (matching `bridge::CONNECTIONS`).
@@ -56,8 +54,6 @@ impl Cap {
     /// starts the accept loop dialing `(cid, cap_port)` with no SOCKS5 greeting.
     pub fn start(cid: u32, cap_port: u32) -> io::Result<Cap> {
         crate::init::ensure_owned_dir(CAP_DIR, 0, 0, 0o755, CAP_DIR)?;
-        // compat(HS-36): `/run/hostside` still names the same directory, for programs that have its path.
-        let _ = std::os::unix::fs::symlink("hostside", OLD_CAP_DIR);
         let dial_cid = if cid == 0 { VMADDR_CID_HOST } else { cid };
         Self::start_on(Path::new(CAP_SOCK), CAP_PORT, SANDBOX_UID, SANDBOX_UID, Arc::new(move || Stream::connect(dial_cid, cap_port)))
     }

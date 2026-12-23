@@ -277,8 +277,7 @@ class Check:
 
 def main():
     ap = argparse.ArgumentParser()
-    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
-    ap.add_argument("--sock", default=os.path.join((os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), "dev/api.sock"))
+    ap.add_argument("--sock", default=os.path.join(os.environ.get("HOSTSIDE_HOLD_DIR", ""), "dev/api.sock"))
     a = ap.parse_args()
     if not os.path.exists(a.sock):
         print(f"the socket {a.sock} is not there: is the stack up (HOSTSIDE_HOLD=1 scripts/kvm_proof.sh)?", file=sys.stderr)

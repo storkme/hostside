@@ -241,8 +241,7 @@ def forward_checks(hs, box, work):
 
 def main():
     ap = argparse.ArgumentParser()
-    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
-    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the held stack's HOSTSIDE_HOLD_DIR")
+    ap.add_argument("--dir", default=os.environ.get("HOSTSIDE_HOLD_DIR", ""), help="the held stack's HOSTSIDE_HOLD_DIR")
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "hostside"))
     a = ap.parse_args()
     sock = os.path.join(a.dir, "dev", "api.sock")

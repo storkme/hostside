@@ -54,11 +54,9 @@ pub fn default_env(home: &str, bridge: Option<&str>, cap_sock: Option<&str>) -> 
     put("NPM_CONFIG_CACHE", "/work/.npm".into());
     put("PIP_CACHE_DIR", "/work/.cache/pip".into());
     put("HOSTSIDE_WORK", "/work".into());
-    put("SB_WORK", "/work".into()); // compat(HS-36): the old name, for programs not yet moved; remove with the compat
     if let Some(sock) = cap_sock {
         put("HOSTSIDE_CAP_SOCK", sock.into());
-        put("SB_CAP_SOCK", sock.into()); // compat(HS-36): same
-        // The same capabilities at a base URL, answering from boot (HS-165); no `SB_` twin.
+        // The same capabilities at a base URL, answering from boot (HS-165).
         put("HOSTSIDE_CAP_URL", crate::cap::CAP_URL.into());
     }
     // A clone or a commit never waits on a terminal there is not, and a
@@ -852,10 +850,9 @@ mod tests {
         assert_eq!(env["NPM_CONFIG_CACHE"], "/work/.npm");
         assert_eq!(env["PIP_CACHE_DIR"], "/work/.cache/pip");
         assert_eq!(env["HOSTSIDE_CAP_SOCK"], "/run/hostside/cap.sock");
-        assert_eq!(env["SB_CAP_SOCK"], "/run/hostside/cap.sock"); // compat(HS-36)
         assert_eq!(env["HOSTSIDE_CAP_URL"], "http://127.0.0.1:18787");
-        assert!(!env.contains_key("SB_CAP_URL")); // a new name: no compat twin
-        assert_eq!(env["SB_WORK"], "/work");
+        // No name from before the rename is set: a program that reads one finds nothing.
+        assert!(env.keys().all(|k| !k.starts_with("SB_")), "{env:?}");
         assert_eq!(env["https_proxy"], "http://127.0.0.1:1080");
         assert_eq!(env["ALL_PROXY"], "socks5h://127.0.0.1:1080");
         assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");

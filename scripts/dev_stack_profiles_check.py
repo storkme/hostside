@@ -68,8 +68,7 @@ def deps(c, asked):
 
 def main():
     ap = argparse.ArgumentParser()
-    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
-    ap.add_argument("--sock", default=os.path.join((os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), "dev/api.sock"))
+    ap.add_argument("--sock", default=os.path.join(os.environ.get("HOSTSIDE_HOLD_DIR", ""), "dev/api.sock"))
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--profiles", default="github")
     ap.add_argument("--deps", action="store_true", help="also prove each deps-* profile named in --profiles with the image's own tools (a few small real requests to the registries' hosts)")

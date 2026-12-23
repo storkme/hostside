@@ -545,7 +545,7 @@ class McpCheck(dsc.Check):
         """The sandbox in self.name goes: the guest's relay (this check's own process) is stopped first, found by
         its executable's path, best effort (a guest that is gone has none), then the sandbox is deleted. Not by
         name: the kernel keeps 15 bytes of it (hostside-gatewa), so `pkill -x hostside-gateway-relay` matches
-        nothing, and its sb-cap-relay link is the same file. It has 2 s to go: on SIGTERM it waits up to 1 s for its
+        nothing. It has 2 s to go: on SIGTERM it waits up to 1 s for its
         connections (STOP_WAIT, crates/agent/src/bin/hostside_gateway_relay.rs)."""
         if not self.name:
             return
@@ -836,8 +836,7 @@ class McpCheck(dsc.Check):
 
 def main():
     ap = argparse.ArgumentParser()
-    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
-    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the stack's HOSTSIDE_HOLD_DIR")
+    ap.add_argument("--dir", default=os.environ.get("HOSTSIDE_HOLD_DIR", ""), help="the stack's HOSTSIDE_HOLD_DIR")
     ap.add_argument("--gateway-uid", type=int, default=930000, help="the gateway's uid, as the stack's block says (930000)")
     ap.add_argument("--real-upstream", action="store_true", help="the host leg's upstream is a service, not the stand-in: run only what any MCP server must satisfy and what the gateway decides, no tools/call, no body printed")
     ap.add_argument("--no-code-host", action="store_true", help="make no call to the code host (the guests' git clone is skipped); automatic when the stack's code host is not the stand-in")

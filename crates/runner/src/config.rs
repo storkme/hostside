@@ -261,6 +261,26 @@ impl<'de> Deserialize<'de> for Uid {
     }
 }
 
+/// Where the config is when no flag says.
+pub const DEFAULT_PATH: &str = "/etc/hostside/runner.toml";
+/// Where it was before the rename to hostside: not read, only looked for.
+const OLD_DEFAULT_PATH: &str = "/etc/sandbox-broker/runner.toml";
+
+/// What to add to the error for a config that is not there, when `path` is the default
+/// and a file is still at the old one: without it an operator who has not moved the file
+/// is told only that there is none.
+pub fn old_default_note(path: &Path) -> String {
+    old_default_note_with(path, |p| p.exists())
+}
+
+fn old_default_note_with(path: &Path, exists: impl Fn(&Path) -> bool) -> String {
+    if path == Path::new(DEFAULT_PATH) && exists(Path::new(OLD_DEFAULT_PATH)) {
+        format!(" ({OLD_DEFAULT_PATH} is there, and is not read: move it to {DEFAULT_PATH})")
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -504,7 +524,10 @@ impl Config {
         runner_dir: &io::Result<PathBuf>,
         off: Option<&OffHost>,
     ) -> Result<(Config, Vec<String>), Vec<String>> {
-        let text = std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            let note = if e.kind() == io::ErrorKind::NotFound { old_default_note(path) } else { String::new() };
+            vec![format!("{}: {e}{note}", path.display())]
+        })?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
         let defaulted = cfg.fill_cap_defaults(runner_dir);
         let report = cfg.check_filled(&defaulted, runner_dir, off)?;
@@ -1016,6 +1039,17 @@ fn first_address(addr: std::net::IpAddr, len: u8) -> std::net::IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The note is for the default path with a file left at the old one, and no other case:
+    /// catches an operator told only "not there", and the note on a path of their own.
+    #[test]
+    fn a_config_left_at_the_old_default_path_is_said() {
+        let old = Path::new(OLD_DEFAULT_PATH);
+        let note = old_default_note_with(Path::new(DEFAULT_PATH), |p| p == old);
+        assert!(note.contains(OLD_DEFAULT_PATH) && note.contains("is not read") && note.contains(DEFAULT_PATH), "{note}");
+        assert_eq!(old_default_note_with(Path::new(DEFAULT_PATH), |_| false), "");
+        assert_eq!(old_default_note_with(Path::new("/tmp/x.toml"), |_| true), "");
+    }
 
     // Root's positive checks need trusted ancestors; /tmp is deliberately not trusted.
     fn test_dir() -> tempfile::TempDir {

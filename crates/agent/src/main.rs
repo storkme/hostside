@@ -29,15 +29,12 @@ mod vsock;
 /// short commit with `+dirty` when the tree was not clean); `None` when cargo built the
 /// agent without it, and then `ready` says nothing of one. Cargo rebuilds the agent when
 /// the variable changes.
-pub const BUILD: Option<&'static str> = match option_env!("HOSTSIDE_AGENT_BUILD") {
-    Some(b) => Some(b),
-    None => option_env!("SB_AGENT_BUILD"), // compat(HS-36): the old name of the stamp
-};
+pub const BUILD: Option<&'static str> = option_env!("HOSTSIDE_AGENT_BUILD");
 
 fn main() {
     if std::process::id() != 1 {
         let build = BUILD.map(|b| format!(" ({b})")).unwrap_or_default();
-        eprintln!("hostside-agent {}{build} is PID 1 of a sandbox image: the kernel starts it (init=/usr/local/bin/sb-agent). docs/engine.md", hostside_proto::proto::VERSION);
+        eprintln!("hostside-agent {}{build} is PID 1 of a sandbox image: the kernel starts it (init=/usr/local/bin/hostside-agent). docs/engine.md", hostside_proto::proto::VERSION);
         std::process::exit(2);
     }
     init::boot()

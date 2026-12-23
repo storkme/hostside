@@ -12,8 +12,9 @@
 # under setsid -w, or on a pseudo-terminal on purpose: with a controlling tty (docker
 # run -t) a prompt that should not come would hang there instead of failing.
 #
-# Run as root inside a throwaway Debian container with systemd installed:
-#   docker run --rm -v "$PWD:/src:ro" debian:stable bash -c \
+# Run as root inside a throwaway Debian container with systemd installed (SYS_PTRACE lets userdel
+# see other users' processes, as on a real host):
+#   docker run --rm --cap-add SYS_PTRACE -v "$PWD:/src:ro" debian:stable bash -c \
 #     'apt-get update -qq && apt-get install -y -qq systemd >/dev/null && bash /src/scripts/test_install.sh'
 set -euo pipefail
 
@@ -132,8 +133,7 @@ for f in \
     hostside-runner.service \
     hostside-gateway.service \
     hostside.tmpfiles.conf \
-    hostside-gateway.tmpfiles.conf \
-    hostside-compat.tmpfiles.conf; do
+    hostside-gateway.tmpfiles.conf; do
     install -m 0644 "${SRC_REPO}/deploy/${f}" "${FAKE_REPO}/deploy/${f}"
 done
 
@@ -2007,6 +2007,17 @@ assert_hostside_check_ran() {
 "${FAKE_REPO}/scripts/install.sh" --check --skip-host-preflight > "$CHECK_OUT"
 grep -Fxq "CHECK_BIN=/opt/hostside-runner/hostside-runner UID=0 GID=0 ARGS=--check-config /etc/hostside/runner.toml" "$CHECK_OUT" \
     || fail "--check did not invoke hostside-runner as root with runner.toml"
+
+# Catches: --check on a host that never moved saying only that programs are missing.
+mv /opt/hostside/hostsided "${TMP_DIR}/hostsided.away"
+printf '[Service]\nExecStart=/opt/sandbox-broker/sandbox-broker\n' > /etc/systemd/system/sandbox-broker.service
+if "${FAKE_REPO}/scripts/install.sh" --check --skip-host-preflight > "${TMP_DIR}/check-unmoved" 2>&1; then
+    fail "--check passed on a host that never moved"
+fi
+rm /etc/systemd/system/sandbox-broker.service
+mv "${TMP_DIR}/hostsided.away" /opt/hostside/hostsided
+grep -Fq 'install.sh --migrate' "${TMP_DIR}/check-unmoved" && grep -Fq 'missing executable: /opt/hostside/hostsided' "${TMP_DIR}/check-unmoved" \
+    || { cat "${TMP_DIR}/check-unmoved" >&2; fail "--check did not say both that the host never moved and what is missing"; }
 assert_hostside_check_ran "$CHECK_OUT" "--check"
 # It comes last: after the broker's own check.
 [ "$(grep -n 'CHECK_BIN=/opt/hostside/hostside-check' "$CHECK_OUT" | cut -d: -f1)" -gt "$(grep -n 'CHECK_BIN=/opt/hostside/hostsided' "$CHECK_OUT" | cut -d: -f1)" ] \
@@ -2326,7 +2337,9 @@ if grep -Fq 'Not found (already absent):' "$LIVE_PURGE2_OUT" || grep -Fq '/run/h
     fail "live second --purge listed the already absent items, or mentioned /run/hostside-runner"
 fi
 
-printf '== 16. compat(HS-36): a host with the old names is refused, then moved by --migrate (same uid, links, units), and removed by --uninstall --purge\n'
+# ---- 16 onwards: the names of before 0.3 (sandbox-broker, sb-runner, sb-cap).
+
+# A host that never moved: the old units, programs, users, configs and state.
 make_legacy_stage() {
     local s="$1"
     rm -rf "$s"
@@ -2340,377 +2353,333 @@ make_legacy_stage() {
     printf 'root:*:19000:0:99999:7:::\nsandbox-broker:!:19000:0:99999:7:::\nsb-cap:!:19000:0:99999:7:::\n' > "${s}/etc/shadow"
     printf 'root:*::\nsandbox-broker:!::\nsb-cap:!::\n' > "${s}/etc/gshadow"
     printf 'old-broker\n' > "${s}/opt/sandbox-broker/sandbox-broker"
+    local b u
     for b in sb-runner sb-proxy sb-cap-front jailer firecracker; do printf 'old-%s\n' "$b" > "${s}/opt/sb-runner/${b}"; done
     printf 'old-cap\n' > "${s}/opt/sb-cap/sb-cap"
     for u in sandbox-broker sb-runner sb-cap; do printf '[Service]\nExecStart=/bin/true\n' > "${s}/etc/systemd/system/${u}.service"; done
-    ln -s ../sandbox-broker.service "${s}/etc/systemd/system/multi-user.target.wants/sandbox-broker.service"
-    ln -s ../sb-cap.service "${s}/etc/systemd/system/multi-user.target.wants/sb-cap.service"
-    mkdir -p "${s}/etc/systemd/system/sb-runner.service.d"
-    printf '[Service]\nEnvironment=X=1\n' > "${s}/etc/systemd/system/sb-runner.service.d/o.conf"
     printf 'u sandbox-broker - "x"\n' > "${s}/etc/sysusers.d/sandbox-broker.conf"
     printf 'd /run/sandbox-broker 0755 sandbox-broker sandbox-broker -\n' > "${s}/etc/tmpfiles.d/sandbox-broker.conf"
-    printf 'd /run/sandbox-broker/agent1 2750 sandbox-broker sandbox-broker -\n' > "${s}/etc/tmpfiles.d/sandbox-broker-clients.conf"
     printf 'listen = "/run/sandbox-broker/agent1/api.sock"\n' > "${s}/etc/sandbox-broker/config.toml"
-    printf 'k\n' > "${s}/etc/sb-cap/keys/app.pem"
     printf 'db\n' > "${s}/var/lib/sandbox-broker/broker.db"
-    chown -R 990:990 "${s}/var/lib/sandbox-broker" 2>/dev/null || true
-    printf 'st\n' > "${s}/var/lib/sb-runner/state.sentinel"
 }
+
+# What `install.sh --migrate` of 0.3 left on a host: a current install, plus the links, the compat
+# snippet as shipped, and the old names as second names for the users and groups. Built by hand,
+# from the list 0.3 made, so that the script's own tables are not what the test trusts.
+MOVED_LINKS='etc/sandbox-broker:hostside etc/sb-cap:hostside-gateway
+var/lib/sandbox-broker:hostside var/lib/sb-runner:hostside-runner var/lib/sb-cap:hostside-gateway
+run/sandbox-broker:hostside run/sb-cap:hostside-gateway run/sb-runner:hostside-runner
+opt/sandbox-broker:hostside opt/sb-runner:hostside-runner opt/sb-cap:hostside-gateway
+opt/hostside/sandbox-broker:hostsided opt/hostside-runner/sb-runner:hostside-runner
+opt/hostside-runner/sb-proxy:hostside-proxy opt/hostside-runner/sb-cap-front:hostside-gateway-front
+opt/hostside-gateway/sb-cap:hostside-gateway
+etc/systemd/system/sandbox-broker.service:hostsided.service
+etc/systemd/system/sb-cap.service:hostside-gateway.service
+etc/systemd/system/sb-runner.service:hostside-runner.service'
+make_moved_stage() {
+    local s="$1" pair user new uid gid
+    rm -rf "$s"
+    "${FAKE_REPO}/scripts/install.sh" --root "$s" --cache "$FAKE_CACHE" > /dev/null || fail "the base install of a moved root failed"
+    mkdir -p "${s}/run/hostside" "${s}/run/hostside-gateway" "${s}/run/hostside-runner" "${s}/var/lib/hostside" "${s}/var/lib/hostside-gateway"
+    printf 'db\n' > "${s}/var/lib/hostside/broker.db"
+    for pair in $MOVED_LINKS; do
+        ln -s "${pair#*:}" "${s}/${pair%%:*}"
+    done
+    printf '# installed by install.sh --migrate\n\n# a comment of the shipped copy\nL+ /run/sandbox-broker - - - - hostside\nL+ /run/sb-cap         - - - - hostside-gateway\nL+ /run/sb-runner      - - - - hostside-runner\n' \
+        > "${s}/etc/tmpfiles.d/hostside-compat.conf"
+    for pair in sandbox-broker:hostside sb-cap:hostside-gateway; do
+        user=${pair%%:*}
+        new=${pair#*:}
+        uid=$(awk -F: -v n="$new" '$1 == n { print $3 }' "${s}/etc/passwd")
+        gid=$(awk -F: -v n="$new" '$1 == n { print $3 }' "${s}/etc/group")
+        groupadd --prefix "$s" -o -g "$gid" "$user"
+        useradd --prefix "$s" -o -u "$uid" -g "$gid" -M -N -d /nonexistent -s /usr/sbin/nologin "$user" 2>/dev/null
+    done
+}
+id_of() { awk -F: -v n="$2" '$1 == n { print $3 ":" $4; exit }' "$1"; }
+run_moved() { "${FAKE_REPO}/scripts/install.sh" --root "$1" --cache "$FAKE_CACHE" "${@:2}"; }
+
+printf '== 16. a host that never moved from the old names is refused before anything changes\n'
+# Catches: an install over an unmoved host, which would give it a second, empty broker beside its state.
 LEG="${TMP_DIR}/legacy"
 make_legacy_stage "$LEG"
-db_ino=$(stat -c %i "${LEG}/var/lib/sandbox-broker/broker.db")
-assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE"
-grep -Fq -- '--migrate' <<< "$REFUSED_OUT" || fail "the refusal did not name --migrate"
-assert_absent "${LEG}/opt/hostside"
-assert_absent "${LEG}/etc/hostside"
-assert_user_absent "$LEG" hostside
-assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --dry-run
-assert_refused "${FAKE_REPO}/scripts/install.sh" --uninstall --migrate --root "$LEG"
-# A foreign hostside user stops the move before it changes anything.
-cp -a "$LEG" "${LEG}-foreign"
-printf 'hostside:x:1500:1500::/home/h:/bin/sh\n' >> "${LEG}-foreign/etc/passwd"
-printf 'hostside:x:1500:\n' >> "${LEG}-foreign/etc/group"
-if "${FAKE_REPO}/scripts/install.sh" --root "${LEG}-foreign" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/foreign.out" 2>&1; then
-    fail "--migrate went past a foreign hostside user"
-fi
-grep -Fq 'is not' "${TMP_DIR}/foreign.out" || fail "the foreign-user refusal said nothing: $(cat "${TMP_DIR}/foreign.out")"
-assert_user_present "${LEG}-foreign" sandbox-broker
-[ -d "${LEG}-foreign/etc/sandbox-broker" ] && [ ! -L "${LEG}-foreign/etc/sandbox-broker" ] || fail "the refused migration moved a directory"
-rm -rf "${LEG}-foreign"
-
-MIG_DRY="${TMP_DIR}/mig-dry.out"
-MIG_REAL="${TMP_DIR}/mig-real.out"
-"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate --dry-run > "$MIG_DRY"
-assert_user_absent "$LEG" hostside
-[ -d "${LEG}/etc/sandbox-broker" ] && [ ! -L "${LEG}/etc/sandbox-broker" ] || fail "--migrate --dry-run moved something"
-"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate > "$MIG_REAL" || { cat "$MIG_REAL" >&2; fail "--migrate failed"; }
-assert_paths_prefixed "$MIG_REAL" "$LEG" "migration"
-# A --migrate --dry-run ends with what the real run ends with: the account of the move and the
-# migration's summary (not a first install's: the configs are moved, the units enabled again).
-diff <(sed -n '/^Moved from the old names/,$p' "$MIG_DRY") <(sed -n '/^Moved from the old names/,$p' "$MIG_REAL") \
-    || fail "the --migrate --dry-run's account and summary differ from the real run's"
-for bad in 'Write your configs' 'Installed anew' 'Installed over files left' 'None of the three units is enabled' 'The script enables, starts and restarts nothing'; do
-    if grep -Fq "$bad" "$MIG_DRY" || grep -Fq "$bad" "$MIG_REAL"; then fail "a migration printed a first-install line: $bad"; fi
+snapshot_stage "$LEG" "${TMP_DIR}/leg-before"
+for args in '' '--dry-run'; do
+    # shellcheck disable=SC2086
+    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" $args
+    grep -Fq 'last 0.3.x release' <<< "$REFUSED_OUT" && grep -Fq 'install.sh --migrate' <<< "$REFUSED_OUT" \
+        || fail "the refusal did not say how to move (${args:-real}): $REFUSED_OUT"
 done
-grep -Fq 'Enabled again: hostside-gateway, hostsided.' "$MIG_REAL" || fail "the migration's summary did not name the units it enabled again"
-# The dry run lists every link the real run makes: the seven old directories among them.
-DRY_LINKS=$(grep '^\[dry-run\] ln -s ' "$MIG_DRY" | sed "s|${LEG}||" | sort)
-for l in etc/sandbox-broker etc/sb-cap var/lib/sandbox-broker var/lib/sb-runner opt/sandbox-broker opt/sb-runner opt/sb-cap; do
-    grep -Fq " /${l}" <<< "$DRY_LINKS" || fail "the --migrate --dry-run printed no ln -s for /${l}"
+# Catches: --migrate still accepted and silently doing nothing.
+assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate
+grep -Fq 'unknown argument: --migrate' <<< "$REFUSED_OUT" || fail "--migrate was not refused as unknown: $REFUSED_OUT"
+snapshot_stage "$LEG" "${TMP_DIR}/leg-after"
+diff "${TMP_DIR}/leg-before" "${TMP_DIR}/leg-after" || fail "a refused run changed an unmoved host"
+# Catches: a sign of an unmoved host that only counts when another is there too.
+for sign in user unit state dir; do
+    L="${TMP_DIR}/sign-${sign}"
+    rm -rf "$L"
+    mkdir -p "${L}/etc/systemd/system" "${L}/var/lib"
+    case "$sign" in
+        user) printf 'sb-cap:x:991:991::/:/bin/sh\n' > "${L}/etc/passwd" ;;
+        unit) printf '[Service]\n' > "${L}/etc/systemd/system/sb-runner.service" ;;
+        state) printf 'user sandbox-broker\n' > "${L}/var/lib/hostside-migrate.state" ;;
+        dir) mkdir "${L}/var/lib/sandbox-broker" ;;
+    esac
+    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE"
+    grep -Fq 'install.sh --migrate' <<< "$REFUSED_OUT" || fail "an unmoved host (${sign} alone) was not refused as one: $REFUSED_OUT"
+    rm -rf "$L"
 done
-while read -r _ _ _ target path; do
-    [ "$(readlink "$path")" = "$target" ] || fail "the dry run's link ${path} -> ${target} is not what the real run made"
-done < <(grep '^\[dry-run\] ln -s ' "$MIG_DRY" | grep -v 'multi-user.target.wants')
-grep -q '^Moved from the old names' "$MIG_REAL" || fail "the migration said nothing of what it moved"
-# Same uid and gid under the new names; the old names stay as second names.
-[ "$(awk -F: '$1=="hostside"{print $3":"$4}' "${LEG}/etc/passwd")" = "990:990" ] || fail "hostside did not keep uid 990"
-[ "$(awk -F: '$1=="hostside-gateway"{print $3":"$4}' "${LEG}/etc/passwd")" = "991:991" ] || fail "hostside-gateway did not keep uid 991"
-[ "$(awk -F: '$1=="sandbox-broker"{print $3}' "${LEG}/etc/passwd")" = "990" ] || fail "no alias user sandbox-broker on uid 990"
-[ "$(awk -F: '$1=="sb-cap"{print $3}' "${LEG}/etc/passwd")" = "991" ] || fail "no alias user sb-cap on uid 991"
-# State moved, not copied: the same inode; the old paths are links.
-assert_content "${LEG}/var/lib/hostside/broker.db" "db"
-[ "$(stat -c %i "${LEG}/var/lib/hostside/broker.db")" = "$db_ino" ] || fail "the state was copied, not moved"
-for l in etc/sandbox-broker var/lib/sandbox-broker var/lib/sb-runner var/lib/sb-cap etc/sb-cap opt/sandbox-broker opt/sb-runner opt/sb-cap \
-    etc/systemd/system/sandbox-broker.service etc/systemd/system/sb-runner.service etc/systemd/system/sb-cap.service; do
-    [ -L "${LEG}/${l}" ] || fail "no link at the old path /${l}"
-done
-assert_content "${LEG}/etc/hostside/config.toml" 'listen = "/run/sandbox-broker/agent1/api.sock"'
-assert_content "${LEG}/etc/hostside-gateway/keys/app.pem" "k"
-assert_content "${LEG}/var/lib/hostside-runner/state.sentinel" "st"
-assert_entry f "${LEG}/opt/hostside/hostsided" "0:0" "755"
-[ -e "${LEG}/opt/sb-runner/sb-proxy" ] || fail "the old runner.toml path /opt/sb-runner/sb-proxy does not resolve"
-[ -e "${LEG}/opt/sandbox-broker/sandbox-broker" ] || fail "/opt/sandbox-broker/sandbox-broker does not resolve"
-assert_content "${LEG}/opt/sb-runner/sb-proxy" "v2-hostside-proxy"
-# Enabled stays enabled (the broker and the gateway were, the runner was not); drop-ins went along.
-[ -L "${LEG}/etc/systemd/system/multi-user.target.wants/hostsided.service" ] || fail "hostsided was enabled and is not"
-[ -L "${LEG}/etc/systemd/system/multi-user.target.wants/hostside-gateway.service" ] || fail "hostside-gateway was enabled and is not"
-[ ! -L "${LEG}/etc/systemd/system/multi-user.target.wants/hostside-runner.service" ] || fail "hostside-runner was not enabled and is now"
-grep -Fq "Environment=X=1" "${LEG}/etc/systemd/system/hostside-runner.service.d/o.conf" || fail "the runner drop-in did not move"
-assert_absent "${LEG}/etc/sysusers.d/sandbox-broker.conf"
-assert_absent "${LEG}/etc/tmpfiles.d/sandbox-broker.conf"
-assert_entry f "${LEG}/etc/tmpfiles.d/hostside-compat.conf" "0:0" "644"
-for want in 'L+ /run/sandbox-broker - - - - hostside' 'L+ /run/sb-cap         - - - - hostside-gateway' 'L+ /run/sb-runner      - - - - hostside-runner'; do
-    grep -Fxq "$want" "${LEG}/etc/tmpfiles.d/hostside-compat.conf" || fail "hostside-compat.conf lacks the line: $want"
-done
-[ "$(grep -c '^L+ ' "${LEG}/etc/tmpfiles.d/hostside-compat.conf")" = 3 ] || fail "hostside-compat.conf does not hold exactly three L lines"
-# The operator's own tmpfiles line is theirs and stays as written.
-assert_content "${LEG}/etc/tmpfiles.d/sandbox-broker-clients.conf" "d /run/sandbox-broker/agent1 2750 sandbox-broker sandbox-broker -"
-# Idempotent: a second --migrate is an ordinary re-install.
-"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/mig2.out" || { cat "${TMP_DIR}/mig2.out" >&2; fail "the second --migrate failed"; }
-[ "$(stat -c %i "${LEG}/var/lib/hostside/broker.db")" = "$db_ino" ] || fail "the second --migrate moved state again"
-"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --cache "$FAKE_CACHE" > /dev/null || fail "a plain install after the migration was refused"
-# --check passes on the migrated host.
-"${FAKE_REPO}/scripts/install.sh" --root "$LEG" --check > /dev/null 2>&1 || true
-# --uninstall --purge removes both name sets.
-"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$LEG" > "${TMP_DIR}/mig-purge.out" || { cat "${TMP_DIR}/mig-purge.out" >&2; fail "purge of a migrated root failed"; }
-for u in hostside hostside-gateway sandbox-broker sb-cap; do assert_user_absent "$LEG" "$u"; done
-for p in etc/hostside etc/sb-cap etc/sandbox-broker var/lib/hostside var/lib/sandbox-broker var/lib/sb-runner opt/hostside opt/sandbox-broker opt/sb-runner \
-    etc/systemd/system/sandbox-broker.service etc/systemd/system/hostsided.service etc/tmpfiles.d/hostside-compat.conf; do
-    assert_absent "${LEG}/${p}"
-done
-# A legacy root, never migrated, is uninstalled whole by --uninstall --purge.
-make_legacy_stage "$LEG"
-"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$LEG" > "${TMP_DIR}/leg-purge.out" || { cat "${TMP_DIR}/leg-purge.out" >&2; fail "purge of a legacy root failed"; }
+# Catches: an old or unmoved host that can no longer be cleaned up (deliberate: --uninstall keeps the old names).
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$LEG" > "${TMP_DIR}/leg-purge.out" || { cat "${TMP_DIR}/leg-purge.out" >&2; fail "purge of an unmoved root failed"; }
 for u in sandbox-broker sb-cap; do assert_user_absent "$LEG" "$u"; done
 for p in etc/sandbox-broker var/lib/sandbox-broker opt/sandbox-broker opt/sb-runner etc/systemd/system/sandbox-broker.service; do
     assert_absent "${LEG}/${p}"
 done
 rm -rf "$LEG"
 
-
-# 16c. HS-70: a host whose initramfs was built before the move has a directory at /run/sandbox-broker
-# when the compat snippet is applied (it is made at boot, before the root's tmpfiles run). The snippet's
-# `L+` lines must replace it, empty or not, and the link must reach hostside; an operator's `d` line
-# under the old path must land in /run/hostside. The boot's own step is simulated: the link the move made
-# is removed, a directory is put in its place, and the installed snippet is applied to that state.
-printf '== 16c. HS-70: the compat snippet links over a directory at an old path, empty or with contents, and an operator d line lands in hostside\n'
-for filler in empty full; do
-    L="${TMP_DIR}/compat-${filler}"
-    make_legacy_stage "$L"
-    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/compat-${filler}.out" 2>&1 \
-        || { cat "${TMP_DIR}/compat-${filler}.out" >&2; fail "--migrate failed for the HS-70 case (${filler})"; }
-    [ -L "${L}/run/sandbox-broker" ] || fail "--migrate made no link at /run/sandbox-broker (${filler})"
-    [ -d "${L}/run/hostside" ] || fail "--migrate left no /run/hostside (${filler})"
-    for l in sandbox-broker sb-cap sb-runner; do
-        rm -f "${L}/run/${l}"
-        mkdir "${L}/run/${l}"
-        if [ "$filler" = full ]; then : > "${L}/run/${l}/leftover"; fi
-    done
-    if [ "$filler" = full ]; then
-        mkdir "${L}/run/sandbox-broker/agent1"
-        : > "${L}/run/sandbox-broker/agent1/api.sock"
-    fi
-    printf 'd /run/sandbox-broker/agent2 2750 root root -\n' > "${L}/etc/tmpfiles.d/operator-agents.conf"
-    systemd-tmpfiles --root "$L" --create "${L}/etc/tmpfiles.d/operator-agents.conf" "${L}/etc/tmpfiles.d/hostside-compat.conf" \
-        || fail "systemd-tmpfiles failed on the compat snippet over a directory (${filler})"
-    [ -d "${L}/run/hostside/agent2" ] || fail "the operator's d line under the old path did not land in /run/hostside (${filler})"
-    [ ! -e "${L}/run/hostside/agent1/api.sock" ] || fail "a socket made under the old path survived the link (${filler})"
-    for pair in sandbox-broker:hostside sb-cap:hostside-gateway sb-runner:hostside-runner; do
-        l=${pair%%:*}
-        t=${pair#*:}
-        [ -L "${L}/run/${l}" ] && [ "$(readlink "${L}/run/${l}")" = "$t" ] \
-            || fail "the compat snippet did not replace a directory at /run/${l} with a link to ${t} (${filler})"
-    done
-    rm -rf "$L"
+printf '== 16a. --uninstall --purge of a moved host removes both sets of names\n'
+L="${TMP_DIR}/moved-purge"
+make_moved_stage "$L"
+"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$L" > "${TMP_DIR}/moved-purge.out" || { cat "${TMP_DIR}/moved-purge.out" >&2; fail "purge of a moved root failed"; }
+for u in hostside hostside-gateway sandbox-broker sb-cap; do assert_user_absent "$L" "$u"; assert_group_absent "$L" "$u"; done
+for p in etc/hostside etc/sb-cap etc/sandbox-broker var/lib/hostside var/lib/sandbox-broker var/lib/sb-runner run/sb-runner opt/hostside opt/sandbox-broker opt/sb-runner \
+    etc/systemd/system/sandbox-broker.service etc/systemd/system/hostsided.service etc/tmpfiles.d/hostside-compat.conf; do
+    assert_absent "${L}/${p}"
 done
-
-# 16a. HS-48: a --migrate that stops part way is finished by running it again. The test hook
-# HOSTSIDE_TEST_MIGRATE_FAIL_AT makes a real --migrate exit 1 at a named point.
-printf '== 16a. HS-48: --migrate stopped at each point, then run again, ends as a run that never stopped\n'
-for point in mid-stop after-stop after-groupmod after-usermod after-opt-rmdir; do
-    L="${TMP_DIR}/legacy-${point}"
-    make_legacy_stage "$L"
-    if HOSTSIDE_TEST_MIGRATE_FAIL_AT="$point" "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/fp-${point}.out" 2>&1; then
-        fail "--migrate did not stop at ${point}"
-    fi
-    grep -Fq "failing --migrate at ${point}" "${TMP_DIR}/fp-${point}.out" || fail "the hook did not fire at ${point}: $(cat "${TMP_DIR}/fp-${point}.out")"
-    [ -f "${L}/var/lib/hostside-migrate.state" ] || fail "no state file after a stop at ${point}"
-    grep -Fxq 'enabled hostsided.service' "${L}/var/lib/hostside-migrate.state" || fail "the state file lost what was enabled (${point})"
-    grep -Fxq 'enabled hostside-gateway.service' "${L}/var/lib/hostside-migrate.state" || fail "the state file lost the gateway's enable (${point})"
-    [ "$(grep -c '^enabled ' "${L}/var/lib/hostside-migrate.state")" = 2 ] || fail "the state file does not hold exactly two enabled units (${point})"
-    grep -Fxq 'user sandbox-broker' "${L}/var/lib/hostside-migrate.state" || fail "the state file lacks the user to rename (${point})"
-    grep -Fxq 'user sb-cap' "${L}/var/lib/hostside-migrate.state" || fail "the state file lacks the second user to rename (${point})"
-    [ "$(grep -c '^active ' "${L}/var/lib/hostside-migrate.state")" = 0 ] || fail "under --root nothing is running, yet the state file has an active line (${point})"
-    # Without --migrate the host is refused, not installed over.
-    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE"
-    grep -Fq -- '--migrate' <<< "$REFUSED_OUT" || fail "the refusal after a stop at ${point} did not name --migrate"
-    if [ "$point" = after-opt-rmdir ]; then
-        grep -Fq 'stopped part way' <<< "$REFUSED_OUT" || fail "the refusal of a left state file did not say a --migrate stopped: $REFUSED_OUT"
-        if grep -Fq 'has an install under the old names' <<< "$REFUSED_OUT"; then fail "the refusal of a left state file spoke of an old install"; fi
-    fi
-    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/fp2-${point}.out" 2>&1 || { cat "${TMP_DIR}/fp2-${point}.out" >&2; fail "the re-run after a stop at ${point} failed"; }
-    [ ! -e "${L}/var/lib/hostside-migrate.state" ] || fail "the state file is still there after the re-run (${point})"
-    [ "$(awk -F: '$1=="hostside"{print $3":"$4}' "${L}/etc/passwd")" = "990:990" ] || fail "${point}: hostside is not uid 990 gid 990"
-    [ "$(awk -F: '$1=="hostside-gateway"{print $3":"$4}' "${L}/etc/passwd")" = "991:991" ] || fail "${point}: hostside-gateway is not uid 991 gid 991"
-    [ "$(awk -F: '$1=="sandbox-broker"{print $3":"$4}' "${L}/etc/passwd")" = "990:990" ] || fail "${point}: no alias user sandbox-broker"
-    [ "$(awk -F: '$1=="sb-cap"{print $3":"$4}' "${L}/etc/passwd")" = "991:991" ] || fail "${point}: no alias user sb-cap"
-    [ "$(awk -F: '$1=="sandbox-broker"{print $3}' "${L}/etc/group")" = "990" ] || fail "${point}: no alias group sandbox-broker"
-    [ "$(awk -F: '$1=="hostside"{print $3}' "${L}/etc/group")" = "990" ] || fail "${point}: group hostside is not gid 990"
-    for l in etc/sandbox-broker etc/sb-cap var/lib/sandbox-broker var/lib/sb-runner var/lib/sb-cap opt/sandbox-broker opt/sb-runner opt/sb-cap \
-        opt/hostside/sandbox-broker opt/hostside-runner/sb-proxy opt/hostside-runner/sb-runner opt/hostside-gateway/sb-cap \
-        etc/systemd/system/sandbox-broker.service etc/systemd/system/sb-runner.service etc/systemd/system/sb-cap.service; do
-        [ -L "${L}/${l}" ] || fail "${point}: no link at the old path /${l}"
-    done
-    assert_entry f "${L}/etc/tmpfiles.d/hostside-compat.conf" "0:0" "644"
-    [ -L "${L}/etc/systemd/system/multi-user.target.wants/hostsided.service" ] || fail "${point}: hostsided was enabled and is not"
-    [ -L "${L}/etc/systemd/system/multi-user.target.wants/hostside-gateway.service" ] || fail "${point}: hostside-gateway was enabled and is not"
-    [ ! -L "${L}/etc/systemd/system/multi-user.target.wants/hostside-runner.service" ] || fail "${point}: hostside-runner was not enabled and is now"
-    grep -Fq 'finishing a move that stopped part way' "${TMP_DIR}/fp2-${point}.out" || fail "${point}: the re-run did not say it was finishing a move"
-    grep -Fq 'will enable: hostsided.service hostside-gateway.service' "${TMP_DIR}/fp2-${point}.out" || fail "${point}: the re-run did not say what it will enable"
-    grep -Fq 'Enabled again: hostside-gateway, hostsided.' "${TMP_DIR}/fp2-${point}.out" || fail "${point}: the summary does not name the units enabled again"
-    if grep -Fq 'Not enabled before, and left so: hostside-gateway' "${TMP_DIR}/fp2-${point}.out" || grep -Fq 'Not enabled before, and left so: hostsided' "${TMP_DIR}/fp2-${point}.out"; then
-        fail "${point}: the summary says an enabled unit was not enabled"
-    fi
-    assert_content "${L}/var/lib/hostside/broker.db" "db"
-    # A further --migrate is an ordinary re-install, as after a run that never stopped.
-    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/fp3-${point}.out" 2>&1 || fail "${point}: a third --migrate failed"
-    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > /dev/null || fail "${point}: a plain install after the finished move was refused"
-    [ -L "${L}/etc/systemd/system/multi-user.target.wants/hostsided.service" ] || fail "${point}: hostsided lost its enable on a later run"
-    # An --uninstall removes a leftover state file, so a later install is not taken for a move.
-    make_legacy_stage "$L"
-    HOSTSIDE_TEST_MIGRATE_FAIL_AT="$point" "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 && fail "second stop at ${point} did not stop"
-    "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$L" > /dev/null 2>&1 || fail "${point}: --uninstall --purge of a half-moved root failed"
-    [ ! -e "${L}/var/lib/hostside-migrate.state" ] || fail "${point}: --uninstall left the state file"
-    rm -rf "$L"
-done
-# A state file that names anything this move does not know is refused before a change; a stale .tmp is cleaned.
-L="${TMP_DIR}/legacy-badstate"
-make_legacy_stage "$L"
-HOSTSIDE_TEST_MIGRATE_FAIL_AT=after-stop "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 && fail "bad-state setup did not stop"
-printf 'enabled evil.service\n' >> "${L}/var/lib/hostside-migrate.state"
-if "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/badstate.out" 2>&1; then fail "--migrate acted on a state file naming evil.service"; fi
-grep -Fq 'hostside-migrate.state line' "${TMP_DIR}/badstate.out" || fail "the bad state file was not named: $(cat "${TMP_DIR}/badstate.out")"
-[ -d "${L}/etc/sandbox-broker" ] || [ -L "${L}/etc/sandbox-broker" ] || fail "a refused state file still changed the host"
-assert_user_absent "$L" hostside
-head -n -1 "${L}/var/lib/hostside-migrate.state" > "${L}/state.fixed" && mv "${L}/state.fixed" "${L}/var/lib/hostside-migrate.state"
-printf 'stale\n' > "${L}/var/lib/hostside-migrate.state.tmp"
-"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 || fail "the re-run with a stale .tmp failed"
-[ ! -e "${L}/var/lib/hostside-migrate.state.tmp" ] || fail "the stale .tmp stayed after the move"
-make_legacy_stage "$L"
-HOSTSIDE_TEST_MIGRATE_FAIL_AT=after-stop "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > /dev/null 2>&1 && fail "tmp setup did not stop"
-printf 'stale\n' > "${L}/var/lib/hostside-migrate.state.tmp"
-"${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes --root "$L" > /dev/null 2>&1 || fail "uninstall with a stale .tmp failed"
-[ ! -e "${L}/var/lib/hostside-migrate.state.tmp" ] || fail "--uninstall left the stale .tmp"
 rm -rf "$L"
 
-# 16b. The live /: units that were running are started and waited for; one that does not come up
-# is named, with its journal, and the run ends non-zero (stub systemctl and journalctl).
-printf '== 16b. --migrate on the live /: a unit that does not come up is reported (%s)\n' "$CONTAINER_REASON"
-MIGSTATE="${TMP_DIR}/migstate"
-mkdir -p "$MIGSTATE"
-cat <<'EOF' > "${STUB_BIN}/systemctl"
-#!/bin/sh
-cmd="${1:-}"
-case "$cmd" in
-    show) unit="${5:-}"; if [ -e "/etc/systemd/system/${unit}" ] || [ -L "/etc/systemd/system/${unit}" ]; then echo loaded; else echo not-found; fi ;;
-    is-enabled) unit="${2:-}"; if [ -L "/etc/systemd/system/multi-user.target.wants/${unit}" ]; then echo enabled; else echo disabled; exit 1; fi ;;
-    is-active)
-        unit="$3"
-        case "$unit" in
-            sandbox-broker.service|sb-runner.service|sb-cap.service) [ -e "${MIGSTATE}/old-active" ] ;;
-            *) [ -e "${MIGSTATE}/up-${unit}" ] ;;
-        esac ;;
-    start) printf 'start %s\n' "$2" >> "$SYSTEMCTL_LOG"; [ "$2" = hostside-runner.service ] && [ -e "${MIGSTATE}/runner-fails" ] || : > "${MIGSTATE}/up-$2" ;;
-    enable) unit="$2"; ln -sf "/etc/systemd/system/${unit}" "/etc/systemd/system/multi-user.target.wants/${unit}"; printf 'enable %s\n' "$unit" >> "$SYSTEMCTL_LOG" ;;
-    stop|disable) printf '%s %s\n' "$cmd" "$2" >> "$SYSTEMCTL_LOG"; [ "$cmd" = disable ] && rm -f "/etc/systemd/system/multi-user.target.wants/$2"; exit 0 ;;
-    daemon-reload) exit 0 ;;
-    *) echo "unexpected systemctl call: $*" >&2; exit 1 ;;
-esac
-EOF
-printf '#!/bin/sh\necho "journal-of $2: boom"\n' > "${STUB_BIN}/journalctl"
-chmod 0755 "${STUB_BIN}/systemctl" "${STUB_BIN}/journalctl"
-groupadd -g 880 sandbox-broker; useradd -r -u 880 -g 880 -d /var/lib/sandbox-broker -s /usr/sbin/nologin sandbox-broker
-groupadd -g 881 sb-cap; useradd -r -u 881 -g 881 -d /var/lib/sb-cap -s /usr/sbin/nologin sb-cap
-mkdir -p /opt/sandbox-broker /opt/sb-runner /opt/sb-cap /etc/sandbox-broker /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap /etc/systemd/system/multi-user.target.wants
-printf 'old\n' > /opt/sandbox-broker/sandbox-broker
-for u in sandbox-broker sb-runner sb-cap; do printf '[Service]\nExecStart=/bin/true\n' > "/etc/systemd/system/${u}.service"; done
-ln -s /etc/systemd/system/sandbox-broker.service /etc/systemd/system/multi-user.target.wants/sandbox-broker.service
-ln -s /etc/systemd/system/sb-runner.service /etc/systemd/system/multi-user.target.wants/sb-runner.service
-: > "${MIGSTATE}/old-active"
-: > "${MIGSTATE}/runner-fails"
-: > "$SYSTEMCTL_LOG"
-LIVEMIG_OUT="${TMP_DIR}/livemig.out"
-LIVEMIG_RC=0
-# HS-48: stop it once after the units are stopped (a hooked failure); the run below is then the re-run
-# that must enable and start the units from the state file alone (the stub's disable removed the links).
-if PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" HOSTSIDE_TEST_MIGRATE_FAIL_AT=after-stop \
-    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --skip-host-preflight > /dev/null 2>&1; then
-    fail "the hooked live --migrate did not stop"
-fi
-grep -Fxq 'enabled hostsided.service' /var/lib/hostside-migrate.state || fail "the live state file lacks the enabled broker"
-grep -Fxq 'active hostside-runner.service' /var/lib/hostside-migrate.state || fail "the live state file lacks the running runner"
-grep -Fxq 'active hostsided.service' /var/lib/hostside-migrate.state || fail "the live state file lacks the running broker"
-[ ! -L /etc/systemd/system/multi-user.target.wants/sandbox-broker.service ] || fail "the hooked live run did not disable the old broker"
-PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" HOSTSIDE_MIGRATE_WAIT=2 \
-    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --skip-host-preflight > "$LIVEMIG_OUT" 2> "${LIVEMIG_OUT}.err" || LIVEMIG_RC=$?
-[ "$LIVEMIG_RC" -ne 0 ] || fail "--migrate ended 0 with a unit that did not come up: $(cat "${LIVEMIG_OUT}.err")"
-grep -Fq 'hostside-runner.service was running before the move and is not running now' "${LIVEMIG_OUT}.err" || fail "the failed unit was not named: $(cat "${LIVEMIG_OUT}.err")"
-grep -Fq 'journal-of hostside-runner.service: boom' "${LIVEMIG_OUT}.err" || fail "the journal of the failed unit was not printed"
-grep -Fq 'sudo systemctl restart hostside-runner.service' "${LIVEMIG_OUT}.err" || fail "no way on was printed"
-if grep -Fq 'hostsided.service was running' "${LIVEMIG_OUT}.err"; then fail "a unit that came up was named as failed"; fi
-grep -Fxq 'start hostside-runner.service' "$SYSTEMCTL_LOG" || fail "the runner was not started"
-grep -Fxq 'start hostsided.service' "$SYSTEMCTL_LOG" || fail "the broker was not started"
-grep -Fxq 'enable hostsided.service' "$SYSTEMCTL_LOG" || fail "the re-run did not enable the broker from the state file"
-[ ! -e /var/lib/hostside-migrate.state ] || fail "the live state file stayed after the move"
-[ -d /etc/hostside ] && [ -L /etc/sandbox-broker ] || fail "the files were not moved on the live /"
-PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" MIGSTATE="$MIGSTATE" \
-    "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > /dev/null 2>&1 || fail "the live purge after the migration failed"
-rm -f "${STUB_BIN}/journalctl"
+printf '== 16ab. an upgrade of an ordinary 0.3.x install, never moved, says nothing of old names\n'
+# Catches: the refusal or the cleanup firing on the commonest host, one that only ever had the
+# hostside names: its shipped configs filled in, its units enabled, its users and state there.
+L="${TMP_DIR}/ordinary"
+"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > /dev/null || fail "the base install failed"
+cp "${SRC_REPO}/deploy/config.toml" "${SRC_REPO}/deploy/runner.toml" "${L}/etc/hostside/"
+cp "${SRC_REPO}/deploy/hostside-gateway.toml" "${L}/etc/hostside-gateway/config.toml"
+mkdir -p "${L}/etc/systemd/system/multi-user.target.wants" "${L}/run/hostside" "${L}/var/lib/hostside"
+for u in hostsided hostside-runner hostside-gateway; do ln -s "../${u}.service" "${L}/etc/systemd/system/multi-user.target.wants/${u}.service"; done
+printf 'db\n' > "${L}/var/lib/hostside/broker.db"
+cp "${L}/etc/passwd" "${TMP_DIR}/ordinary-passwd"
+cp "${L}/etc/group" "${TMP_DIR}/ordinary-group"
+for args in '--dry-run' ''; do
+    # shellcheck disable=SC2086
+    "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" $args > "${TMP_DIR}/ordinary.out" 2>&1 \
+        || { cat "${TMP_DIR}/ordinary.out" >&2; fail "an upgrade of an ordinary install failed (${args:-real})"; }
+    if grep -Eiq 'old name|^Removed|^Would remove|^Left alone|sandbox-broker|sb-cap|sb-runner|--migrate|compat' "${TMP_DIR}/ordinary.out"; then
+        fail "an upgrade of an ordinary install spoke of old names (${args:-real}): $(grep -Ei 'old name|remove|left alone|sandbox-broker|sb-|compat' "${TMP_DIR}/ordinary.out")"
+    fi
+done
+diff "${TMP_DIR}/ordinary-passwd" "${L}/etc/passwd" && diff "${TMP_DIR}/ordinary-group" "${L}/etc/group" || fail "the upgrade changed users or groups"
+rm -rf "$L"
 
-# 16d. HS-70: --migrate warns, at its end, when the running kernel's initramfs still carries the old
-# tmpfiles snippets; the warning names the image and the rebuild, and does not run it. A stub lsinitramfs
-# stands in for the tool (the container has none); without the tool, or without the image, nothing is printed.
-# The case needs a stand-in image at /boot: it is skipped, saying so, when /boot is not writable or the
-# host's image already exists (the test never overwrites or keeps a host's file).
-printf '== 16d. HS-70: the initramfs warning at the end of --migrate (stub lsinitramfs; %s)\n' "$CONTAINER_REASON"
-INITRD_IMG="/boot/initrd.img-$(uname -r)"
-hs70_initramfs_case() {
-    trap 'rm -f "$INITRD_IMG"; cleanup' EXIT
-    : > "$INITRD_IMG"
-    printf '#!/bin/sh\nprintf "etc/tmpfiles.d/sandbox-broker.conf\\nusr/bin/true\\n"\n' > "${STUB_BIN}/lsinitramfs"
-    chmod 0755 "${STUB_BIN}/lsinitramfs"
-    HS70_OUT="${TMP_DIR}/hs70-warn.out"
-    PATH="${STUB_BIN}:${PATH}" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --dry-run --skip-host-preflight > "$HS70_OUT" 2> "${HS70_OUT}.err" \
-        || { cat "${HS70_OUT}.err" >&2; fail "--migrate --dry-run on the live / failed"; }
-    grep -Fq 'still carries the old tmpfiles snippets' "${HS70_OUT}.err" || fail "--migrate printed no initramfs warning: $(cat "${HS70_OUT}.err")"
-    grep -Fq "(${INITRD_IMG})" "${HS70_OUT}.err" || fail "the initramfs warning does not name the image ${INITRD_IMG}: $(cat "${HS70_OUT}.err")"
-    grep -Fq 'sudo update-initramfs -u' "${HS70_OUT}.err" || fail "the initramfs warning names no rebuild command"
-    if grep -Fq 'sudo update-initramfs -u' "$HS70_OUT"; then fail "the rebuild command went to stdout"; fi
-    printf '#!/bin/sh\nprintf "etc/tmpfiles.d/hostside-compat.conf\\nusr/bin/true\\n"\n' > "${STUB_BIN}/lsinitramfs"
-    PATH="${STUB_BIN}:${PATH}" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --dry-run --skip-host-preflight > /dev/null 2> "${HS70_OUT}.clean.err" \
-        || fail "--migrate --dry-run with a clean initramfs failed"
-    if grep -Fq 'initramfs' "${HS70_OUT}.clean.err"; then fail "a clean initramfs was warned about"; fi
-    rm -f "${STUB_BIN}/lsinitramfs"
-    if command -v lsinitramfs >/dev/null 2>&1; then fail "lsinitramfs is on the container's PATH, so the no-tool case cannot be run"; fi
-    "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --migrate --dry-run --skip-host-preflight > /dev/null 2> "${HS70_OUT}.none.err" \
-        || fail "--migrate --dry-run without lsinitramfs failed"
-    if grep -Fq 'initramfs' "${HS70_OUT}.none.err"; then fail "a missing lsinitramfs was not skipped quietly"; fi
-    rm -f "$INITRD_IMG"
-    trap cleanup EXIT
-}
-if [ -e "$INITRD_IMG" ]; then
-    printf '   skipped: %s already exists on this host; the test does not overwrite or keep it\n' "$INITRD_IMG"
-elif [ ! -d /boot ] || [ ! -w /boot ]; then
-    printf '   skipped: /boot is not writable, so no stand-in image can be placed there\n'
-else
-    hs70_initramfs_case
-fi
-
-# 16e. HS-73: a plain install on a host migrated before HS-70 refreshes its compat snippet when the
-# snippet differs from deploy/'s copy (the old `L` lines), leaves an identical one alone (same inode and
-# mtime), and makes none where there is none. The old snippet is the pre-HS-70 one, put back by hand
-# over a migrated root, which has no legacy path left, so the plain install is the only writer.
-printf '== 16e. HS-73: a plain install refreshes an out-of-date compat snippet, leaves a current one, and makes none\n'
-COMPAT_REPO_COPY="${FAKE_REPO}/deploy/hostside-compat.tmpfiles.conf"
-COMPAT_OLD_SNIPPET="${TMP_DIR}/compat-old-snippet.conf"
-printf 'L /run/sandbox-broker - - - - hostside\nL /run/sb-cap - - - - hostside-gateway\nL /run/sb-runner - - - - hostside-runner\n' > "$COMPAT_OLD_SNIPPET"
-L="${TMP_DIR}/compat-refresh"
-make_legacy_stage "$L"
-"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --migrate > "${TMP_DIR}/compat-refresh-mig.out" 2>&1 \
-    || { cat "${TMP_DIR}/compat-refresh-mig.out" >&2; fail "--migrate failed for the HS-73 case"; }
-cmp -s "$COMPAT_REPO_COPY" "${L}/etc/tmpfiles.d/hostside-compat.conf" || fail "--migrate did not install the repo's compat snippet"
-# (1) An out-of-date snippet is refreshed to the repo's content, and the run says so.
-cp "$COMPAT_OLD_SNIPPET" "${L}/etc/tmpfiles.d/hostside-compat.conf"
-"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > "${TMP_DIR}/compat-refresh-old.out" 2>&1 \
-    || { cat "${TMP_DIR}/compat-refresh-old.out" >&2; fail "a plain install over an out-of-date compat snippet failed"; }
-cmp -s "$COMPAT_REPO_COPY" "${L}/etc/tmpfiles.d/hostside-compat.conf" || fail "a plain install did not refresh the out-of-date compat snippet"
-grep -Fq 'refreshed /etc/tmpfiles.d/hostside-compat.conf' "${TMP_DIR}/compat-refresh-old.out" || fail "the refresh printed no line"
-# (2) A current snippet is left alone: same inode (install_upgrade would replace the file), same mtime, no line.
-before=$(stat -c '%i %Y' "${L}/etc/tmpfiles.d/hostside-compat.conf")
-sleep 1
-"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > "${TMP_DIR}/compat-refresh-cur.out" 2>&1 \
-    || { cat "${TMP_DIR}/compat-refresh-cur.out" >&2; fail "a plain install over a current compat snippet failed"; }
-[ "$(stat -c '%i %Y' "${L}/etc/tmpfiles.d/hostside-compat.conf")" = "$before" ] || fail "a current compat snippet was rewritten"
-if grep -Fq 'refreshed /etc/tmpfiles.d/hostside-compat.conf' "${TMP_DIR}/compat-refresh-cur.out"; then fail "a current compat snippet was reported as refreshed"; fi
-# (3) No snippet: none is created by a plain install on a migrated root, nor on a fresh one.
-rm -f "${L}/etc/tmpfiles.d/hostside-compat.conf"
-"${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" > /dev/null 2>&1 || fail "a plain install with no compat snippet failed"
+printf '== 16b. an upgrade of a moved host removes what the move left, says each thing, and is idempotent\n'
+L="${TMP_DIR}/moved"
+make_moved_stage "$L"
+want_new="$(id_of "${L}/etc/passwd" hostside) $(id_of "${L}/etc/passwd" hostside-gateway) $(id_of "${L}/etc/group" hostside) $(id_of "${L}/etc/group" hostside-gateway)"
+db_ino=$(stat -c %i "${L}/var/lib/hostside/broker.db")
+snapshot_stage "$L" "${TMP_DIR}/moved-before"
+run_moved "$L" --dry-run > "${TMP_DIR}/moved-dry.out" || fail "the dry run of an upgrade of a moved host failed"
+snapshot_stage "$L" "${TMP_DIR}/moved-after"
+# Catches: a --dry-run that removes.
+diff "${TMP_DIR}/moved-before" "${TMP_DIR}/moved-after" || fail "a --dry-run changed a moved host"
+run_moved "$L" > "${TMP_DIR}/moved-real.out" 2> "${TMP_DIR}/moved-real.err" || { cat "${TMP_DIR}/moved-real.err" >&2; fail "the upgrade of a moved host failed"; }
+assert_paths_prefixed "${TMP_DIR}/moved-real.out" "$L" "upgrade of a moved host"
+# Catches: something removed without saying so, or said by the dry run and not done.
+diff <(sed -n 's/^Would remove /Removed /p' "${TMP_DIR}/moved-dry.out") <(grep '^Removed ' "${TMP_DIR}/moved-real.out") \
+    || fail "the dry run's list of removals differs from the real run's"
+for pair in $MOVED_LINKS; do
+    assert_absent "${L}/${pair%%:*}"
+    grep -Fq "Removed the link ${L}/${pair%%:*} -> ${pair#*:} " "${TMP_DIR}/moved-real.out" || fail "the removal of /${pair%%:*} was not said"
+done
 assert_absent "${L}/etc/tmpfiles.d/hostside-compat.conf"
-F="${TMP_DIR}/compat-fresh"
-rm -rf "$F"
-"${FAKE_REPO}/scripts/install.sh" --root "$F" --cache "$FAKE_CACHE" > /dev/null 2>&1 || fail "a fresh install under --root failed"
+for u in sandbox-broker sb-cap; do
+    assert_user_absent "$L" "$u"
+    assert_group_absent "$L" "$u"
+    grep -Fq "Removed the user name ${u}, " "${TMP_DIR}/moved-real.out" || fail "the removal of the user ${u} was not said"
+    grep -Fq "Removed the group name ${u}, " "${TMP_DIR}/moved-real.out" || fail "the removal of the group ${u} was not said"
+done
+# Catches: userdel or groupdel of a second name taking the new user, its group, or a file.
+[ "$(id_of "${L}/etc/passwd" hostside) $(id_of "${L}/etc/passwd" hostside-gateway) $(id_of "${L}/etc/group" hostside) $(id_of "${L}/etc/group" hostside-gateway)" = "$want_new" ] \
+    || fail "the new users or groups changed"
+[ "$(stat -c %i "${L}/var/lib/hostside/broker.db")" = "$db_ino" ] || fail "the state was touched"
+assert_content "${L}/opt/hostside/hostsided" "v2-hostsided"
+if grep -q '^Left alone' "${TMP_DIR}/moved-real.out"; then fail "something the move made was left: $(grep '^Left alone' "${TMP_DIR}/moved-real.out")"; fi
+# Catches: a second run that fails, or removes or reports something again.
+run_moved "$L" > "${TMP_DIR}/moved-again.out" || fail "a second upgrade failed"
+if grep -Eq '^(Removed|Left alone)' "${TMP_DIR}/moved-again.out"; then fail "a second upgrade reported old names again"; fi
+# Catches: the cleanup doing something on a host that never had the old names.
+F="${TMP_DIR}/fresh-old"
+run_moved "$F" > "${TMP_DIR}/fresh-old.out" || fail "a fresh install failed"
+if grep -Eq '^(Removed|Left alone|note: old names)' "${TMP_DIR}/fresh-old.out"; then fail "a fresh install reported old names"; fi
 assert_absent "${F}/etc/tmpfiles.d/hostside-compat.conf"
-rm -rf "$L" "$F" "$COMPAT_OLD_SNIPPET"
+rm -rf "$L" "$F"
+
+printf '== 16c. what is at an old name and is not what the move made is left alone, and named\n'
+L="${TMP_DIR}/not-ours"
+make_moved_stage "$L"
+# Catches: a link removed by its place alone, or a directory removed (a recursive remove).
+rm "${L}/etc/sandbox-broker" "${L}/opt/sb-runner" "${L}/run/sb-cap" "${L}/etc/systemd/system/sb-cap.service"
+ln -s /srv/mine "${L}/etc/sandbox-broker"
+mkdir "${L}/opt/sb-runner" "${L}/run/sb-cap"
+printf 'mine\n' > "${L}/opt/sb-runner/mine"
+ln -s /dev/null "${L}/etc/systemd/system/sb-cap.service"
+# Catches: a snippet the operator edited, removed as hostside's.
+printf 'd /srv/mine 0755 root root -\n' >> "${L}/etc/tmpfiles.d/hostside-compat.conf"
+# Catches: a user or group of the operator's that happens to have an old name.
+sed -i 's/^sandbox-broker:x:[0-9]*:[0-9]*:/sandbox-broker:x:1500:1500:/' "${L}/etc/passwd"
+sed -i 's/^sandbox-broker:x:[0-9]*:/sandbox-broker:x:1500:/' "${L}/etc/group"
+# Catches: a group removed while someone reaches the new group's files through it.
+sed -i 's/^\(sb-cap:x:[0-9]*:\).*/\1root/' "${L}/etc/group"
+run_moved "$L" > "${TMP_DIR}/not-ours.out" || { cat "${TMP_DIR}/not-ours.out" >&2; fail "an upgrade with the operator's own things at old names failed"; }
+[ "$(readlink "${L}/etc/sandbox-broker")" = /srv/mine ] || fail "the operator's link was touched"
+assert_content "${L}/opt/sb-runner/mine" "mine"
+[ -d "${L}/run/sb-cap" ] && [ ! -L "${L}/run/sb-cap" ] || fail "the operator's directory at /run/sb-cap was removed"
+[ "$(readlink "${L}/etc/systemd/system/sb-cap.service")" = /dev/null ] || fail "the mask of sb-cap.service was removed"
+[ -f "${L}/etc/tmpfiles.d/hostside-compat.conf" ] || fail "an edited snippet was removed"
+assert_user_present "$L" sandbox-broker
+assert_group_present "$L" sandbox-broker
+assert_group_present "$L" sb-cap
+assert_user_absent "$L" sb-cap
+for named in "${L}/etc/sandbox-broker " "${L}/opt/sb-runner " "${L}/run/sb-cap " "${L}/etc/systemd/system/sb-cap.service " \
+    "${L}/etc/tmpfiles.d/hostside-compat.conf " 'the user sandbox-broker ' 'the group sandbox-broker ' 'the group sb-cap has members (root)'; do
+    grep -F "Left alone, yours: " "${TMP_DIR}/not-ours.out" | grep -Fq "$named" || fail "left but not named: ${named}: $(grep '^Left' "${TMP_DIR}/not-ours.out")"
+done
+# Catches: a user whose own group is not the second name, taken with the group by userdel.
+make_moved_stage "$L"
+sed -i 's/^sb-cap:x:[0-9]*:/sb-cap:x:1600:/' "${L}/etc/group"
+sed -i 's/^\(sb-cap:x:[0-9]*\):[0-9]*:/\1:1600:/' "${L}/etc/passwd"
+run_moved "$L" > "${TMP_DIR}/own-group.out" || fail "an upgrade with an old user in its own group failed"
+assert_user_present "$L" sb-cap
+assert_group_present "$L" sb-cap
+# Catches: the first snippet (L lines, before L+) not recognised as shipped.
+make_moved_stage "$L"
+printf 'L /run/sandbox-broker - - - - hostside\nL /run/sb-cap - - - - hostside-gateway\nL /run/sb-runner - - - - hostside-runner\n' > "${L}/etc/tmpfiles.d/hostside-compat.conf"
+run_moved "$L" > /dev/null || fail "an upgrade with the first snippet failed"
+assert_absent "${L}/etc/tmpfiles.d/hostside-compat.conf"
+rm -rf "$L"
+
+printf '== 16d. an upgrade stopped part way through the cleanup is finished by the next run\n'
+# Catches: a step that assumes an earlier one has not happened yet (or has).
+L="${TMP_DIR}/partial"
+make_moved_stage "$L"
+rm "${L}/etc/sandbox-broker" "${L}/run/sb-runner" "${L}/etc/tmpfiles.d/hostside-compat.conf"
+userdel --prefix "$L" -f sandbox-broker 2>/dev/null || true
+groupadd --prefix "$L" -o -g "$(id_of "${L}/etc/group" hostside | cut -d: -f1)" sandbox-broker 2>/dev/null || true
+assert_group_present "$L" sandbox-broker
+# A groupdel that fails: said, and the install goes on.
+FAIL_BIN="${TMP_DIR}/fail-groupdel"
+mkdir -p "$FAIL_BIN"
+printf '#!/bin/sh\nexit 1\n' > "${FAIL_BIN}/groupdel"
+chmod 0755 "${FAIL_BIN}/groupdel"
+PATH="${FAIL_BIN}:${PATH}" run_moved "$L" > "${TMP_DIR}/partial.out" 2>&1 || { cat "${TMP_DIR}/partial.out" >&2; fail "an upgrade with a failing groupdel failed"; }
+grep -Fq 'Left alone, yours: the group sandbox-broker: groupdel failed.' "${TMP_DIR}/partial.out" || fail "a failed groupdel was not said"
+assert_group_present "$L" sandbox-broker
+run_moved "$L" > "${TMP_DIR}/partial2.out" || fail "the run after a partial cleanup failed"
+assert_group_absent "$L" sandbox-broker
+for pair in $MOVED_LINKS; do assert_absent "${L}/${pair%%:*}"; done
+rm -rf "$L" "$FAIL_BIN"
+
+printf '== 16e. a file of the operator\x27s that uses an old name stops the upgrade, by file and line, before any change\n'
+L="${TMP_DIR}/refs"
+BASE="${TMP_DIR}/refs-base"
+make_moved_stage "$BASE"
+# The broker is enabled, as on a host that runs it: what its drop-ins name is then in use.
+mkdir -p "${BASE}/etc/systemd/system/multi-user.target.wants"
+ln -s ../hostsided.service "${BASE}/etc/systemd/system/multi-user.target.wants/hostsided.service"
+fresh_refs() { rm -rf "$L"; cp -a "$BASE" "$L"; }
+# $1 the file (under the root), $2 its content, $3 the line that must be named: refused, and nothing changed.
+assert_ref() {
+    local file="$1" body="$2" line="$3"
+    fresh_refs
+    mkdir -p "$(dirname "${L}/${file}")"
+    printf '%b' "$body" > "${L}/${file}"
+    snapshot_stage "$L" "${TMP_DIR}/ref-before"
+    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE"
+    grep -Fq "  ${L}/${file}:${line}: " <<< "$REFUSED_OUT" || fail "${file} (${body}): line ${line} was not named: $REFUSED_OUT"
+    snapshot_stage "$L" "${TMP_DIR}/ref-after"
+    diff "${TMP_DIR}/ref-before" "${TMP_DIR}/ref-after" || fail "a refused run changed the host (${file})"
+    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE" --dry-run
+}
+# Each catches one kind of reference that would stop working with the old names gone.
+assert_ref etc/hostside/config.toml '# /run/sandbox-broker was here\nlisten = { path = "/run/sandbox-broker/a/api.sock" }\n' 2
+assert_ref etc/hostside/config.toml 'listen = { path = "/run/hostside/a/api.sock", uid = "sandbox-broker" }\n' 1
+assert_ref etc/hostside/runner.toml 'cap_service_uid = "sb-cap"\n' 1
+assert_ref etc/hostside/config.toml 'x = 1\n[agents.assistant]\n' 2
+assert_ref etc/hostside/config.toml '[control]\nshare_agent_uid = true\n' 2
+assert_ref etc/hostside/config.toml 'agents.a.budget = "x"\n' 1
+assert_ref etc/hostside-gateway/conf.d/a.toml 'socket = "/run/sb-cap/x.sock"\n' 1
+assert_ref etc/hostside/runner.toml 'proxy = "/opt/hostside-runner/sb-proxy"\n' 1
+assert_ref etc/tmpfiles.d/hostside-clients.conf 'd /run/sandbox-broker/a 2750 hostside a -\n' 1
+assert_ref etc/tmpfiles.d/sandbox-broker-clients.conf '# ok\nd /run/hostside/a 2750 sandbox-broker a -\n' 2
+assert_ref etc/tmpfiles.d/mine.conf 'd /srv/x 0750 root sb-cap -\n' 1
+assert_ref etc/systemd/system/mine.service '[Service]\nEnvironment=S=/var/lib/sb-runner/x\n' 2
+assert_ref etc/systemd/system/mine.service '[Service]\nUser=sandbox-broker\n' 2
+assert_ref etc/systemd/system/mine.service '[Service]\nSupplementaryGroups=adm sb-cap\n' 2
+assert_ref etc/systemd/system/mine.service '[Unit]\nRequires=sandbox-broker.service\n' 2
+assert_ref etc/systemd/system/mine.service '[Service]\nReadWritePaths=-/run/sb-cap /run/sandbox-broker\n' 2
+assert_ref etc/systemd/system/hostsided.service.d/o.conf '[Service]\nReadOnlyPaths=/etc/sandbox-broker\n' 2
+assert_ref etc/systemd/system/sandbox-broker.service.d/o.conf '[Service]\nEnvironment=X=1\n' 1
+# A disabled unit is noted only; the same one enabled is refused.
+assert_ref_enabled() {
+    fresh_refs
+    printf '[Service]\nUser=sandbox-broker\n[Install]\nWantedBy=multi-user.target\n' > "${L}/etc/systemd/system/mine.service"
+    mkdir -p "${L}/etc/systemd/system/multi-user.target.wants"
+    ln -s ../mine.service "${L}/etc/systemd/system/multi-user.target.wants/mine.service"
+    assert_refused "${FAKE_REPO}/scripts/install.sh" --root "$L" --cache "$FAKE_CACHE"
+    grep -Fq "${L}/etc/systemd/system/mine.service:2: " <<< "$REFUSED_OUT" || fail "an enabled unit's old user was not named: $REFUSED_OUT"
+}
+assert_ref_enabled
+# Catches: refusing what does no harm (optional paths, a unit that is off, comments, longer names).
+fresh_refs
+printf '[Service]\nInaccessiblePaths=-/run/sandbox-broker -/run/sb-cap\n' > "${L}/etc/systemd/system/hard.service"
+printf '[Service]\nUser=sandbox-broker\n[Install]\nWantedBy=multi-user.target\n' > "${L}/etc/systemd/system/off.service"
+printf '; /run/sb-cap\n# /etc/sb-cap\n[Service]\nUser=sb-capture\n' > "${L}/etc/systemd/system/comment.service"
+printf '# d /run/sb-cap 0755 sb-cap\nd /srv/etc/sb-cap 0755 root root -\nd /run/sandbox-brokerage 0755 root root -\n' > "${L}/etc/tmpfiles.d/mine.conf"
+printf 'x = "a#b" # was /run/sandbox-broker, uid = "sb-cap"\n# [agents.a]\n[t]\nagents = 2\n' > "${L}/etc/hostside/config.toml"
+run_moved "$L" > "${TMP_DIR}/harmless.out" 2> "${TMP_DIR}/harmless.err" || { cat "${TMP_DIR}/harmless.err" >&2; fail "harmless old names stopped the upgrade"; }
+grep -Fq "${L}/etc/systemd/system/hard.service:2: /run/sandbox-broker (optional" "${TMP_DIR}/harmless.err" || fail "an optional path was not noted: $(cat "${TMP_DIR}/harmless.err")"
+grep -Fq "${L}/etc/systemd/system/off.service:2: User=sandbox-broker (off.service is disabled" "${TMP_DIR}/harmless.err" || fail "a disabled unit was not noted"
+if grep -Eq 'comment\.service|mine\.conf|config\.toml' "${TMP_DIR}/harmless.err"; then fail "a comment or a longer name was reported: $(cat "${TMP_DIR}/harmless.err")"; fi
+rm -rf "$L" "$BASE"
+
+printf '== 16f. on the live /: second names go while a service runs as the uid, and --check reports the old names (%s)\n' "$CONTAINER_REASON"
+# Catches: userdel refusing a busy uid ("currently used by process"), which leaves the old user on
+# every running host. userdel only sees other users' processes with CAP_SYS_PTRACE (docker run
+# --cap-add SYS_PTRACE); without it this cannot tell, and says so.
+rm -f "${STUB_BIN}/journalctl"
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --skip-host-preflight > /dev/null || fail "the live base install failed"
+for pair in sandbox-broker:hostside sb-cap:hostside-gateway; do
+    groupadd -o -g "$(getent group "${pair#*:}" | cut -d: -f3)" "${pair%%:*}"
+    useradd -o -u "$(id -u "${pair#*:}")" -g "$(id -g "${pair#*:}")" -M -N -d /nonexistent -s /usr/sbin/nologin "${pair%%:*}" 2>/dev/null
+done
+LIVE_UID=$(id -u hostside)
+setpriv --reuid "$LIVE_UID" --regid "$(id -g hostside)" --clear-groups sleep 60 &
+BUSY=$!
+sleep 1
+if userdel sandbox-broker > /dev/null 2>&1; then
+    printf '   note: userdel does not see the process here (no CAP_SYS_PTRACE): the busy case is not tested\n'
+    useradd -o -u "$LIVE_UID" -g "$(id -g hostside)" -M -N -d /nonexistent -s /usr/sbin/nologin sandbox-broker 2>/dev/null
+fi
+printf 'd /run/sandbox-broker/a 2750 sandbox-broker sandbox-broker -\n' > /etc/tmpfiles.d/test-old-names.conf
+# Catches: --check passing a host that the upgrade would refuse, or changing it.
+CHECK_RC=0
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" "${FAKE_REPO}/scripts/install.sh" --check --skip-host-preflight > "${TMP_DIR}/check-old.out" 2>&1 || CHECK_RC=$?
+[ "$CHECK_RC" -ne 0 ] || fail "--check passed with an old name in a tmpfiles line"
+grep -Fq '/etc/tmpfiles.d/test-old-names.conf:1: ' "${TMP_DIR}/check-old.out" || fail "--check did not name the line: $(cat "${TMP_DIR}/check-old.out")"
+getent passwd sandbox-broker > /dev/null || fail "--check removed a user"
+rm -f /etc/tmpfiles.d/test-old-names.conf
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" "${FAKE_REPO}/scripts/install.sh" --cache "$FAKE_CACHE" --skip-host-preflight > "${TMP_DIR}/live-old.out" \
+    || fail "the live upgrade of a moved host failed"
+for u in sandbox-broker sb-cap; do
+    if getent passwd "$u" > /dev/null || getent group "$u" > /dev/null; then
+        fail "the second name ${u} stayed: $(grep '^Left' "${TMP_DIR}/live-old.out")"
+    fi
+done
+[ "$(id -u hostside)" = "$LIVE_UID" ] && getent group hostside > /dev/null || fail "the new user or group did not survive"
+kill -0 "$BUSY" || fail "the running process was ended"
+kill "$BUSY"
+wait "$BUSY" 2>/dev/null || true
+PATH="${STUB_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" "${FAKE_REPO}/scripts/install.sh" --uninstall --purge --yes > /dev/null 2>&1 || fail "the live purge failed"
 
 # 17. --starter (docs/proposals/0017, section 5): the sizing at three sizes, every refusal
 # (each leaving the host as it was), --dry-run beside the real run, the exact files and
@@ -2959,7 +2928,7 @@ cp "${FAKE_REPO}/scripts/install.sh" "${TMP_DIR}/alone/scripts/"
 "${TMP_DIR}/alone/scripts/install.sh" --help > /dev/null || fail "install.sh alone: --help failed"
 if out=$("${TMP_DIR}/alone/scripts/install.sh" --starter 2>&1); then fail "install.sh alone accepted --starter"; fi
 grep -Fq 'scripts/starter.sh, which is not there' <<< "$out" || fail "install.sh alone, --starter: ${out}"
-for args in --check --uninstall --migrate "--root ${TMP_DIR}/starter-root"; do
+for args in --check --uninstall "--root ${TMP_DIR}/starter-root"; do
     # shellcheck disable=SC2086
     refused "--starter with ${args}" starterdev 'cannot be combined' $args
 done
@@ -3348,6 +3317,29 @@ rel_reset
 out=$(rel_stage --verbose) || fail "an install from a release with --verbose failed: ${out}"
 grep -Fxq 'noise from the build' <<< "$out" || fail "--verbose does not show the build: ${out}"
 if grep -q '^Full output: ' <<< "$out"; then fail "--verbose made a log"; fi
+# Catches: a host that never moved from the old names getting a second install beside its own, or a
+# file with an old name found only after the fetch and the build.
+rel_reset
+make_legacy_stage "${TMP_DIR}/relroot"
+if out=$(rel_stage); then fail "a release installed over a host that never moved"; fi
+grep -Fq 'install.sh --migrate' <<< "$out" || fail "a release on an unmoved host: ${out}"
+assert_absent "${TMP_DIR}/relroot/opt/hostside"
+printf '[Service]\nExecStart=/opt/sandbox-broker/sandbox-broker\n' > /etc/systemd/system/sandbox-broker.service
+if out=$(env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+    "${REL}/scripts/install.sh" --starter --cache "$RELCACHE" --skip-host-preflight 2>&1); then
+    fail "--starter installed over a host that never moved"
+fi
+rm /etc/systemd/system/sandbox-broker.service
+grep -Fq 'install.sh --migrate' <<< "$out" || fail "--starter on an unmoved host: ${out}"
+assert_absent /opt/hostside
+rel_reset
+rel_stage > /dev/null || fail "an install from a release, to add an old name to, failed"
+printf 'd /run/sandbox-broker/x 0755 root root -\n' >> "${TMP_DIR}/relroot/etc/tmpfiles.d/hostside-clients.conf"
+rm -rf "${REL:?}/image/out"
+: > "$REL_LOG"
+if out=$(rel_stage); then fail "a release's upgrade went on over a file with an old name"; fi
+grep -Eq 'hostside-clients.conf:[0-9]+: /run/sandbox-broker' <<< "$out" || fail "a release's upgrade did not name the file: ${out}"
+[ ! -s "$REL_LOG" ] || fail "a release's upgrade fetched or built before it refused"
 # --starter: what the build took is measured before anything is installed.
 rel_reset
 : > "${STARTER_FAIL:?}/shrink"

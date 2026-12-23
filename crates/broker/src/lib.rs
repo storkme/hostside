@@ -9,7 +9,6 @@
 #[path = "../../build_stamp.rs"]
 pub mod build_stamp;
 pub mod admin;
-pub mod compat_hs36;
 pub mod agent;
 pub(crate) mod api;
 pub mod audit;

@@ -128,9 +128,9 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// The client's name: `client`, else the old key `agent` (compat(HS-86)); the new key wins.
+/// The client's name.
 fn client_of(v: &Value) -> &str {
-    v.get("client").and_then(Value::as_str).or_else(|| v.get("agent").and_then(Value::as_str)).unwrap_or("")
+    v.get("client").and_then(Value::as_str).unwrap_or("")
 }
 
 fn u(v: &Value, k: &str) -> Option<u64> {
@@ -680,7 +680,6 @@ pub fn status(v: &Value) -> String {
     if let Some(base) = v.get("base").and_then(Value::as_str) {
         add("base image", hostside_client::display::escape_display(&base.chars().take(12).collect::<String>()));
     }
-    // compat(HS-86): `agent` is the old key, from a broker not yet restarted on the new binary.
     add("client", client_of(v).into());
     add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
     // A trusted client's broker (SPEC.md, *Trusted clients*) says `trusted: true`, and leaves
@@ -895,11 +894,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_status_names_its_client_under_either_key_and_the_new_one_wins() {
-        let row = |v: Value| status(&v).lines().next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(row(serde_json::json!({"agent": "old"})), "client old");
-        assert_eq!(row(serde_json::json!({"client": "new"})), "client new");
-        assert_eq!(row(serde_json::json!({"client": "new", "agent": "old"})), "client new");
+    fn the_status_names_its_client() {
+        let t = status(&serde_json::json!({"client": "new"}));
+        assert_eq!(t.lines().next().unwrap().split_whitespace().collect::<Vec<_>>().join(" "), "client new");
     }
 
     #[test]

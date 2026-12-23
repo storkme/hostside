@@ -1846,7 +1846,7 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         .headers()
         .get("upgrade")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|u| u.eq_ignore_ascii_case("hostside-agent") || u.eq_ignore_ascii_case("sb-agent"))
+        .is_some_and(|u| u.eq_ignore_ascii_case("hostside-agent"))
         && req.headers().get("connection").and_then(|v| v.to_str().ok()).is_some_and(|c| c.to_ascii_lowercase().contains("upgrade"));
     if !upgrade {
         return error(StatusCode::BAD_REQUEST, "bad_request", "open is an upgrade: Connection: upgrade, Upgrade: hostside-agent");
@@ -1857,7 +1857,6 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         Some(false) => return error(StatusCode::CONFLICT, "conflict", "the guest is not running"),
         Some(true) => {}
     }
-    let token = if req.headers()["upgrade"].to_str().unwrap().eq_ignore_ascii_case("hostside-agent") { "hostside-agent" } else { "sb-agent" };
     let on = hyper::upgrade::on(&mut req);
     let (host, agent_side) = std::os::unix::net::UnixStream::pair().unwrap();
     host.set_nonblocking(true).unwrap();
@@ -1879,5 +1878,5 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         // The relay's end closes the agent's side.
         drop(host);
     });
-    (StatusCode::SWITCHING_PROTOCOLS, [("connection", "upgrade"), ("upgrade", token)]).into_response()
+    (StatusCode::SWITCHING_PROTOCOLS, [("connection", "upgrade"), ("upgrade", "hostside-agent")]).into_response()
 }

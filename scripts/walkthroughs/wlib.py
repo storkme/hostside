@@ -233,8 +233,7 @@ def open_stack():
     """The stack named by --dir (default $HOSTSIDE_HOLD_DIR), the first thing every walkthrough does."""
     import argparse
     ap = argparse.ArgumentParser()
-    # compat(HS-36): SB_HOLD_DIR is the old name of HOSTSIDE_HOLD_DIR; read second
-    ap.add_argument("--dir", default=(os.environ.get("HOSTSIDE_HOLD_DIR") or os.environ.get("SB_HOLD_DIR", "")), help="the stack's HOSTSIDE_HOLD_DIR")
+    ap.add_argument("--dir", default=os.environ.get("HOSTSIDE_HOLD_DIR", ""), help="the stack's HOSTSIDE_HOLD_DIR")
     ap.add_argument("--real-network", action="store_true", help="walkthrough 6 only: yes, make real requests to the public crate registry")
     a = ap.parse_args()
     stack = Stack(a.dir)

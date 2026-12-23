@@ -49,9 +49,7 @@ fn main() {
         }
         i += 1;
     }
-    // The default path is looked for only once the arguments are accepted.
-    let (default_path, old_default) = hostside_runner::compat_hs36::default_config();
-    let path = given.unwrap_or_else(|| PathBuf::from(default_path));
+    let path = given.unwrap_or_else(|| PathBuf::from(hostside_runner::config::DEFAULT_PATH));
     let (cfg, report) = match Config::load_and_check(&path) {
         Ok(x) => x,
         Err(problems) => {
@@ -61,23 +59,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // compat(HS-36): an old default path, an old path or user name in the config: said, and still taken.
-    let mut old_names: Vec<String> = old_default.into_iter().collect();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        old_names.extend(hostside_runner::compat_hs36::old_names_in(&path.display().to_string(), &text));
-    }
     if check {
         println!("hostside-runner: {} is valid", path.display());
         for line in report {
             println!("  {line}");
         }
-        for line in &old_names {
-            eprintln!("hostside-runner: WARNING: {line}");
-        }
         return;
-    }
-    for line in &old_names {
-        eprintln!("hostside-runner: WARNING: {line}");
     }
     if !hostside_runner::linux::is_root() {
         eprintln!("hostside-runner: the runner is root's work (the jailer, the jail's files, the proxy's uid): refusing to start as uid {}", unsafe { libc::getuid() });

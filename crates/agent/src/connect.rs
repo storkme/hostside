@@ -32,7 +32,7 @@ enum Target {
 
 struct Root<'a> {
     prefix: &'a str,
-    /// First path components under `prefix` that are the agent's own (`/run/hostside`; `/run/sb` is its old name, compat(HS-36)).
+    /// First path components under `prefix` that are the agent's own (`/run/hostside`, `/work/.sb`).
     reserved: &'a [&'a str],
     dir: &'a Path,
 }
@@ -43,7 +43,7 @@ pub fn handle(conn: &Arc<Conn>, reader: Stream, req: Connect, state: &State) {
     let target = match (req.unix.as_deref(), req.tcp_port) {
         (Some(path), None) => {
             let roots = [
-                Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: Path::new("/run") },
+                Root { prefix: "/run/", reserved: &["hostside"], dir: Path::new("/run") },
                 Root { prefix: "/work/", reserved: &[".sb"], dir: Path::new("/work") },
             ];
             connect_unix(path, &roots, true, CONNECT_TIMEOUT).map(Target::Unix)
@@ -358,7 +358,7 @@ mod tests {
         });
 
         let roots = [
-            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/run/", reserved: &["hostside"], dir: &run_dir },
             Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
         // Note: test listener runs in the same process, so pass reject_self_pid = false
@@ -427,15 +427,14 @@ mod tests {
         let dir = temp_dir("refuse");
         let run_dir = dir.join("run");
         let work_dir = dir.join("work");
-        std::fs::create_dir_all(run_dir.join("sb")).unwrap();
         std::fs::create_dir_all(run_dir.join("hostside")).unwrap();
         std::fs::create_dir_all(run_dir.join("bot")).unwrap();
         std::fs::create_dir_all(work_dir.join(".sb")).unwrap();
 
-        let cap_sock = run_dir.join("sb/cap.sock");
+        let cap_sock = run_dir.join("hostside/cap.sock");
         let _cap_listener = UnixListener::bind(&cap_sock).unwrap();
 
-        // Symlink inside /run/bot pointing to /run/sb/cap.sock.
+        // Symlink inside /run/bot pointing to /run/hostside/cap.sock.
         let link_sock = run_dir.join("bot/evil.sock");
         std::os::unix::fs::symlink(&cap_sock, &link_sock).unwrap();
 
@@ -450,20 +449,18 @@ mod tests {
         std::fs::write(work_dir.join("plain.txt"), b"hi").unwrap();
 
         let roots = [
-            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/run/", reserved: &["hostside"], dir: &run_dir },
             Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
 
         for bad in [
             "/run/hostside/cap.sock",
             "/run/hostside",
-            "/run/sb/cap.sock",
-            "/run/sb",
             "/work/.sb/x",
             "/work/.sb",
             "/etc/passwd",
             "/tmp/foo.sock",
-            "/run/bot/../sb/cap.sock",
+            "/run/bot/../hostside/cap.sock",
             "/run/../etc/passwd",
             "/run/bot/evil.sock",
             "/run/linkdir/s.sock",
@@ -515,7 +512,7 @@ mod tests {
         let _listener = UnixListener::bind(&sock_path).unwrap();
 
         let roots = [
-            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/run/", reserved: &["hostside"], dir: &run_dir },
             Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
         let err = connect_unix("/run/bot/self.sock", &roots, true, CONNECT_TIMEOUT).unwrap_err();
@@ -570,7 +567,7 @@ mod tests {
         assert!(!held.is_empty(), "fill loop held 0; last attempt: {last_fill}");
 
         let roots = [
-            Root { prefix: "/run/", reserved: &["hostside", "sb"], dir: &run_dir },
+            Root { prefix: "/run/", reserved: &["hostside"], dir: &run_dir },
             Root { prefix: "/work/", reserved: &[".sb"], dir: &work_dir },
         ];
         let started = Instant::now();

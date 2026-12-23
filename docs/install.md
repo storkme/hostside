@@ -227,7 +227,7 @@ the user who ran `sudo`, and the units started. It takes `--cache`,
 - `/etc/hostside`, `/etc/tmpfiles.d` or `hostside-clients.conf` is there and
   is not root's, or is writable by its group or others;
 - `setpriv` is missing, or anything a plain install refuses;
-- `--check`, `--uninstall`, `--migrate` or `--root` is given too.
+- `--check`, `--uninstall` or `--root` is given too.
 
 So a second run refuses; a re-run or an upgrade is plain `install.sh`.
 
@@ -463,18 +463,72 @@ daemon-reload was run (N of the 3 units changed)`; with `--root DIR` the
   them. (Without `systemctl` to ask, as on the live `/` of a host without
   systemd, where only a `--dry-run` runs, it prints both forms of each.)
 
-### Upgrading from sandbox-broker
+### The names of before 0.3
 
-The project was called sandbox-broker, with `sb-runner` and `sb-cap` for the runner and the gateway. A host installed under those names is refused by `scripts/install.sh` until you say `--migrate`; run it with `--dry-run` first to read every step.
+The project was called sandbox-broker, with `sb-runner` and `sb-cap` for
+the runner and the gateway. This release reads none of those names.
 
-```
-sudo scripts/install.sh --migrate --dry-run
-sudo scripts/install.sh --migrate
-```
+**Coming from before 0.3.** A host that never moved to the hostside names
+is refused before anything changes. What says so is an old unit, program or
+snippet that is a file and not a link (even beside its new one), an old user
+without its new one, an old `/etc` or `/var/lib` directory without its new
+one, or `/var/lib/hostside-migrate.state` from a move that did not finish.
+Install the last 0.3.x release, run its `scripts/install.sh --migrate`
+(its `docs/install.md` says what that does; it ends every guest), and then
+install this one.
 
-`--migrate` stops the three old units (this ends every guest), renames the users and groups (same uid and gid; the old names stay as second names for them), moves `/etc`, `/var/lib` and `/run` directories to the new names with `mv` (the same inodes), installs the new files, removes the old, and enables and starts the new units that were enabled and running. Through 0.3.x, and removed in 0.4.0, the old paths, unit names and binary names are links to the new ones, so a config or tmpfiles line of yours that still names them works; `--check` says which of your files do. The links are made with `L+` in `/etc/tmpfiles.d/hostside-compat.conf`, so a directory left at an old `/run` path (made at boot by an initramfs built before the move) is replaced by the link. Do not mount anything at an old path (a bind mount or a tmpfs): `L+` would remove the mount's contents and then fail to place the link. `--migrate` and `--check` warn when the running kernel's initramfs, `/boot/initrd.img-$(uname -r)`, still carries the old tmpfiles snippets (`lsinitramfs` must be installed for the check; it is skipped without it). Rebuild it with `sudo update-initramfs -u` on Debian and Ubuntu, then reboot; the script does not rebuild it. Metrics are emitted under both `hostside_*` and the old `sandbox_broker_*` and `sb_cap_*` names for the same release. Every piece of this is marked `compat(HS-36)` in the tree and goes in the release after.
+**What to change first.** An upgrade looks for your files that still use an
+old name, and refuses, listing each file and line, before it changes
+anything:
 
-If `--migrate` stops part way (a failed command, a lost connection), run the same command again. Before it stops the first unit it writes down which units were enabled and running, and which users it will rename, in `/var/lib/hostside-migrate.state`; a re-run reads that file, finishes the renames, the links and `hostside-compat.conf`, enables and starts the units as they were, and removes the file. A line in it that names anything but the three units and the two old users stops the run before any change. Without `--migrate` such a host is refused, as an unmoved one is. `--uninstall` removes a leftover state file.
+- in `/etc/hostside*/`, every `*.toml`: an old path, an old user or group
+  name as the value of a `uid`, `gid`, `user` or `group` key, and, in the
+  broker's `config.toml`, `[agents.<name>]` (now `[clients.<name>]`) and
+  `share_agent_uid` (now `share_client_uid`);
+- in `/etc/tmpfiles.d/*.conf`: an old path, or an old name as a line's user
+  or group;
+- in the units and drop-ins of `/etc/systemd/system`: an old path, an old
+  name in `User=`, `Group=`, `SupplementaryGroups=`, `SocketUser=` or
+  `SocketGroup=`, an old unit name in a dependency such as `Requires=` or
+  `After=`, and a drop-in directory of an old unit name
+  (`sandbox-broker.service.d`).
+
+| old | new |
+|---|---|
+| `/etc/sandbox-broker`, `/etc/sb-cap` | `/etc/hostside`, `/etc/hostside-gateway` |
+| `/var/lib/sandbox-broker`, `/var/lib/sb-runner`, `/var/lib/sb-cap` | `/var/lib/hostside`, `/var/lib/hostside-runner`, `/var/lib/hostside-gateway` |
+| `/run/sandbox-broker`, `/run/sb-runner`, `/run/sb-cap` | `/run/hostside`, `/run/hostside-runner`, `/run/hostside-gateway` |
+| `/opt/sandbox-broker`, `/opt/sb-runner`, `/opt/sb-cap` | `/opt/hostside`, `/opt/hostside-runner`, `/opt/hostside-gateway` |
+| the programs `sandbox-broker`, `sb-runner`, `sb-proxy`, `sb-cap-front`, `sb-cap` | `hostsided`, `hostside-runner`, `hostside-proxy`, `hostside-gateway-front`, `hostside-gateway` |
+| the users and groups `sandbox-broker`, `sb-cap` | `hostside`, `hostside-gateway` |
+| `sandbox-broker.service`, `sb-runner.service`, `sb-cap.service` | `hostsided.service`, `hostside-runner.service`, `hostside-gateway.service` |
+
+Comments do not count. Two kinds of use do no harm and are only noted: a
+path a systemd path setting marks optional with a leading `-` (such as
+`InaccessiblePaths=-/run/sandbox-broker`), and anything in a unit that is
+disabled and not running. `--dry-run` and `--check` print the same lists
+and change nothing. The script reads only the places above: a script, a
+cron job or a dashboard of yours that uses an old name is yours to find.
+
+**What an upgrade removes** from a host that `--migrate` moved, once the
+new files are in, saying each thing:
+
+- the links at the old paths, program names and unit names, each only while
+  it points where `--migrate` pointed it;
+- `/etc/tmpfiles.d/hostside-compat.conf`, only while its lines are the ones
+  hostside shipped (comments aside);
+- the second names `sandbox-broker` and `sb-cap` of the users and groups,
+  each only while its uid or gid is that of `hostside` or
+  `hostside-gateway`. The name alone goes: the users, their groups, their
+  home directories and every file stay. The services may be running.
+
+**What it leaves alone**, and names: anything else at an old path (another
+link, a directory or a file of yours), an edited
+`hostside-compat.conf`, a user or group with an old name and another id,
+and an old group that has members, who reach the new group's files through
+it (add them to the new group, take them out of the old one, and run the
+install again). Nothing is removed recursively. A run that stopped part way
+is finished by running it again.
 
 ## 4. Uninstalling
 

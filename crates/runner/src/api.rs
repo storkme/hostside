@@ -480,19 +480,16 @@ async fn console(State(rt): State<Shared>, Path(id): Path<String>, RawQuery(quer
     Ok(response)
 }
 
-/// `POST /v1/vms/{id}/open` with `Connection: upgrade` and `Upgrade: sb-agent`: the agent's
+/// `POST /v1/vms/{id}/open` with `Connection: upgrade` and `Upgrade: hostside-agent`: the agent's
 /// connection (the CONNECT handshake done, its `ready` frame left unread), 101, then a relay
 /// that reads nothing of what it carries.
 async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request<Body>) -> R {
     let headers = req.headers();
-    // compat(HS-36): `sb-agent` is the old name of `hostside-agent`; accept both and answer with the one sent until removal.
-    let token = headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).and_then(|v| {
-        ["hostside-agent", "sb-agent"].into_iter().find(|t| v.eq_ignore_ascii_case(t))
-    });
+    let token = headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("hostside-agent"));
     let wants_upgrade = headers.get(header::CONNECTION).and_then(|v| v.to_str().ok()).map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false);
-    let (true, Some(token)) = (wants_upgrade, token) else {
-        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: hostside-agent` (`sb-agent` is accepted through 0.3.x and removed in 0.4.0)"));
-    };
+    if !(wants_upgrade && token) {
+        return Err(ApiError::bad_request("open needs `Connection: upgrade` and `Upgrade: hostside-agent`"));
+    }
     let stream = rt.open(&id).await?;
     let on_upgrade = hyper::upgrade::on(&mut req);
     drop(req.into_parts().1); // an upgrade waits for the request's body to be done: dropped, hyper drains it
@@ -510,7 +507,7 @@ async fn open(State(rt): State<Shared>, Path(id): Path<String>, mut req: Request
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     response.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("upgrade"));
-    response.headers_mut().insert(header::UPGRADE, header::HeaderValue::from_static(token));
+    response.headers_mut().insert(header::UPGRADE, header::HeaderValue::from_static("hostside-agent"));
     Ok(response)
 }
 

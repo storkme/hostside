@@ -2,8 +2,7 @@
 //! 2026-12-06: a capability's ceiling takes its kind's default for every key
 //! it leaves out, and the check prints, per capability, the ceiling in force
 //! and which keys came from the default; and `[host_callers.<name>]` is the
-//! name of what was `[agents.<name>]`, which is still read, with one warning
-//! at the check and the same line once in the log at the start.
+//! name of what was `[agents.<name>]`, which is refused by name.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -17,11 +16,10 @@ use hostside_gateway::config::Config;
 mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_hostside-gateway");
-const OLD: &str = "`agents` is now `host_callers`; the old name is accepted for now";
-const BOTH: &str = "the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone";
+const GONE: &str = "`agents` is now `host_callers`, and the old name is not read: rename it";
 
 /// A config with three `backend`s on one tool: no ceiling, a partial one, a whole
-/// one; and a host caller under `table` (`host_callers`, or `agents`, the old name).
+/// one; and a host caller under `table` (`host_callers`, or `agents`, the old name, which is refused).
 fn config(dir: &Path, table: &str, caller: &str) -> String {
     let d = dir.to_str().unwrap();
     let uid = unsafe { libc::geteuid() };
@@ -140,14 +138,12 @@ fn check_config_prints_each_ceiling_in_force_and_its_defaulted_keys() {
     assert_eq!(lines(&out.stdout), [OWN_CEILING, CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
     assert_eq!(out.stderr, b"", "the new name warns of nothing");
 
-    // The same config under the old name: the same lines, and one warning naming the file.
+    // The same config under the old name: refused, in one line naming the file and both names.
     let file = written(dir.path(), &config(dir.path(), "agents", ""));
     let out = check(&file);
-    assert!(out.status.success());
-    assert_eq!(lines(&out.stdout), [OWN_CEILING, CEILINGS[0], CEILINGS[1], CEILINGS[2], OK]);
-    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: WARNING: {}: {OLD}", file.display())]);
-    // Once: the check does not say it a second time for the host caller's own rules.
-    assert_eq!(String::from_utf8_lossy(&out.stderr).matches(OLD).count(), 1);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, b"", "nothing is said of ceilings the config does not hold");
+    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: {}: {GONE}", file.display())]);
 }
 
 #[test]
@@ -232,18 +228,6 @@ listen = {{ path = "{d}/agents/a.sock", uid = {} }}
 }
 
 #[test]
-fn a_config_with_both_names_is_refused_in_one_line_naming_both() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut text = config(dir.path(), "host_callers", "");
-    text.push_str("[agents.b]\nlisten = { path = \"/run/hostside-gateway/b.sock\", uid = 1000 }\n");
-    let file = written(dir.path(), &text);
-    let out = check(&file);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(out.stdout, b"", "nothing is said of ceilings the config does not hold");
-    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: {}: {BOTH}", file.display())]);
-}
-
-#[test]
 fn check_config_reports_max_secs_defaulted_for_a_legacy_ceiling() {
     // A config written before 2026-12-06: the four keys that were required then, and no
     // per_minute. It means what it meant: no minute's limit; max_secs takes today's default,
@@ -299,11 +283,6 @@ fn audit_says_the_old_names_warning_as_the_check_does() {
     let store = hostside_gateway::store::Store::open(&dir.path().join("audit.db"), 30).unwrap();
     store.flush_blocking();
     drop(store);
-    let file = written(dir.path(), &config(dir.path(), "agents", ""));
-    let out = Command::new(BIN).arg("audit").arg("--config").arg(&file).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(out.stdout, b"", "no rows");
-    assert_eq!(lines(&out.stderr), [format!("hostside-gateway: WARNING: {}: {OLD}", file.display())]);
     let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
     let out = Command::new(BIN).arg("audit").arg("--config").arg(&file).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -424,21 +403,18 @@ fn logged_at_start(file: &Path) -> Vec<String> {
     Arc::try_unwrap(logged).ok().unwrap().into_inner().unwrap()
 }
 
+/// The start and `audit` load as the check does: each stops on the old table. Catches a
+/// way into the gateway that takes the old name, or starts without the callers under it.
 #[test]
-fn the_start_logs_the_old_name_once() {
+fn the_start_and_the_audit_stop_on_the_old_name() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("agents")).unwrap();
     let file = written(dir.path(), &config(dir.path(), "agents", ""));
-    let cfg = Config::load(&file).unwrap();
-    assert_eq!(cfg.warnings, [format!("{}: {OLD}", file.display())]);
-    let logged = logged_at_start(&file);
-    let said: Vec<&String> = logged.iter().filter(|l| l.contains(OLD)).collect();
-    assert_eq!(said.len(), 1, "once: {logged:?}");
-    assert!(said[0].contains("WARN") && said[0].ends_with(&format!("{}: {OLD}", file.display())), "as the check says it: {said:?}");
-    // And the new name says nothing.
-    let file = written(dir.path(), &config(dir.path(), "host_callers", ""));
-    let logged = logged_at_start(&file);
-    assert!(!logged.iter().any(|l| l.contains("accepted for now")), "{logged:?}");
+    assert_eq!(Config::load(&file).unwrap_err(), [format!("{}: {GONE}", file.display())]);
+    for args in [vec!["--config"], vec!["audit", "--config"]] {
+        let out = Command::new(BIN).args(&args).arg(&file).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(lines(&out.stderr), [format!("hostside-gateway: {}: {GONE}", file.display())], "{args:?}");
+    }
 }
 
 #[test]

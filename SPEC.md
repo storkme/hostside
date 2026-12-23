@@ -23,8 +23,7 @@ may move, budgets, cleanup, and telling clients about their sandboxes.
 
 A **client** is one identity the broker is configured with: a Unix socket of
 its own, and the caps, profiles and grants that go with it
-(`[clients.<name>]`). Until December 2026 it was called an *agent*, and the
-config's `[agents.<name>]` is still read through 0.3.x and removed in 0.4.0. *Agent* now means the
+(`[clients.<name>]`). *Agent* means the
 program in the guest (`hostside-agent`, PID 1 of every guest) and, in a few
 sentences, the AI agent that a client's tooling runs.
 
@@ -189,7 +188,9 @@ protocol*; the codec, type numbers, refusal words and bodies are the
   name is accepted for now`) — `--check-config`'s on stderr, a warning
   behind the program's name (`hostsided: WARNING: <file>: …`), as
   `hostside-gateway`'s, so stdout stays the report — and a key given under both names
-  is refused, naming both.
+  is refused, naming both. `[agents.<name>]` and `[control] share_agent_uid`
+  are not read: a config that has one is refused, with the file, that name and
+  the new one (`[clients.<name>]`, `share_client_uid`).
 - **Nothing a response names is ever dialled.** The broker builds every path
   from its own table (`v-<tag>-<n>`, the runner's name); every answer is
   parsed, never forwarded; a git source travels to the guest as an argv,
@@ -2153,7 +2154,7 @@ the gateway refuses a runner's `set` without `own_grants`
 ## Stream
 
 `POST /v1/sandboxes/{name}/stream` requires an HTTP/1.1 upgrade with
-`Upgrade: hostside-stream` (`sb-stream`, its old name, is accepted through 0.3.x and removed in 0.4.0, and the 101 answers with the token the request sent), no request body, and exactly one query target:
+`Upgrade: hostside-stream`, no request body, and exactly one query target:
 `unix=/run/...` or `/work/...`, or `port=1..65535`. The broker refuses `/run/hostside`,
 `/work/.sb`, port 1080, port 2500 and port 18787 (the guest's capability relay), and the agent refuses invalid or reserved
 targets. It routes through the guest agent to the target; it does not reach
@@ -3586,9 +3587,7 @@ per offending client even when several profile entries are present, and
 other client keys do not mask it. Any table value at
 `clients.<name>.profiles`, including `{}` and `[clients.<name>.profiles]`,
 gets the refusal. A value that is neither a table nor an array (for example,
-a string) gets the normal TOML type error. The same rule applies under the
-accepted legacy `[agents.<name>]` spelling, and the error still says
-`client <name>:`. The exact error is `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name). There is no alias or fallback for the old forms.
+a string) gets the normal TOML type error. The exact error is `client x: profiles is a list of names; define each profile once under [profiles.<name>] at the top of the file` (x is the client's name). There is no alias or fallback for the old forms.
 
 No unused top-level profile is an error; it produces no `--check-config`
 warning and no startup log. The `/v1` API, CLI, `allow_all_profiles`,

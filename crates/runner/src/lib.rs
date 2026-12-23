@@ -20,7 +20,6 @@
 #[path = "../../build_stamp.rs"]
 pub mod build_stamp;
 pub mod agent;
-pub mod compat_hs36;
 pub mod api;
 pub mod cap;
 pub mod cgroup;

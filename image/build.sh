@@ -39,16 +39,6 @@
 
 set -euo pipefail
 
-# compat(HS-36): the SB_* names of these inputs are now HOSTSIDE_*; an old one set in the environment is taken, with a warning.
-for _v in $(compgen -v SB_ || true); do
-    _n=HOSTSIDE_${_v#SB_}
-    if [ -z "${!_n+x}" ]; then
-        export "$_n=${!_v}"
-        echo "warning: $_v is now $_n (the old name is read through 0.3.x and removed in 0.4.0)" >&2
-    fi
-done
-unset _v _n
-
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # The Dockerfile needs BuildKit, which Ubuntu's `docker.io` lacks without `docker-buildx`: asked
@@ -229,7 +219,7 @@ docker run --rm --user sandbox --network none \
     sudo env | grep -q "^RUSTUP_HOME=/usr/local/rustup$"
     sudo env | grep -q "^HOME=/root$"
     sudo which rustup | grep -q "^/usr/local/cargo/bin/rustup$"
-    test -d /work; test -x /usr/local/bin/hostside-agent; test -x /usr/local/bin/sb-agent; test -x /usr/local/bin/sb-cap-relay; test -x /usr/local/bin/git-remote-cap
+    test -d /work; test -x /usr/local/bin/hostside-agent; test -x /usr/local/bin/git-remote-cap
     test -x /usr/local/bin/hostside-gateway-relay; hostside-gateway-relay --help | grep -q "^usage: hostside-gateway-relay"
     test -x /usr/local/bin/hostside-cap-mcp; hostside-cap-mcp --help | grep -q "^usage: hostside-cap-mcp"
     hostside-bundle --help | grep -q "^usage: hostside-bundle"; test -x /usr/local/bin/hostside-pty; hostside-pty --help | grep -q "^usage: hostside-pty"

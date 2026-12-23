@@ -34,11 +34,7 @@ KEY=firecracker-ci/20261125-454a9e84e707-0/$ARCH/vmlinux-6.18.62
 # setting for a user: install.sh, from a release download, hands over
 # the one it will read (its --cache).
 CACHE=${HOSTSIDE_CACHE_DIR:-}
-if [ -z "$CACHE" ]; then
-    CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside
-    # compat(HS-36): the cache of the last release was named `sandbox-broker`; used while the new one is not there.
-    if [ ! -d "$CACHE" ] && [ -d "${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker" ]; then CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-broker; fi
-fi
+if [ -z "$CACHE" ]; then CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hostside; fi
 mkdir -p "$CACHE/kernel" "$CACHE/firecracker-$V"
 k="$CACHE/kernel/vmlinux-6.18.62"   # the same name for both: the cache is per host
 if [ ! -s "$k" ] || ! echo "$KERNEL_SHA256  $k" | sha256sum -c --quiet >/dev/null 2>&1; then

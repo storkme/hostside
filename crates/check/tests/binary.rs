@@ -571,3 +571,24 @@ fn tmpfiles_refuses_the_flags_it_would_ignore_and_a_missing_file_is_2() {
     assert_eq!((code, out.as_str()), (Some(2), ""));
     assert!(err.contains("missing.toml: not there"), "{err}");
 }
+
+/// A file with a table or key of before the rename stops the check, each in one line naming the
+/// file, the old name and the new one. Catches `hostside-check` passing a config that the
+/// programs would refuse, or refusing it without saying what to write.
+#[test]
+fn the_names_from_before_the_rename_are_errors_naming_the_new_ones() {
+    let dir = test_dir();
+    let old = BROKER.replace("[clients.", "[agents.")
+        + "[control]\nlisten = { path = \"/run/hostside/control.sock\", uid = 1002 }\nshare_agent_uid = true\n";
+    let broker = write(dir.path(), "config.toml", &old);
+    let gateway = write(dir.path(), "gateway.toml", &format!("{GATEWAY}[agents.a]\nlisten = {{ path = \"/run/hostside-gateway/a.sock\", uid = 1003 }}\n"));
+    let (code, out, err) = run(dir.path(), &["--broker", &broker, "--runner", "none.toml", "--gateway", &gateway]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    for line in [
+        format!("{broker}: `agents` is now `clients`, and the old name is not read: rename it"),
+        format!("{broker}: control: `share_agent_uid` is now `share_client_uid`, and the old name is not read: rename it"),
+        format!("{gateway}: `agents` is now `host_callers`, and the old name is not read: rename it"),
+    ] {
+        assert!(out.lines().any(|l| l.ends_with(&line)), "{line}\n{out}{err}");
+    }
+}

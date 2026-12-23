@@ -73,15 +73,14 @@ pub struct Config {
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default)]
     pub capabilities: BTreeMap<String, Capability>,
-    /// Callers on the host: a socket each, the peer's uid checked. `[agents.<name>]`
-    /// until 2026-12-06, a name still read ([`Config::load`]).
+    /// Callers on the host: a socket each, the peer's uid checked.
     #[serde(default)]
     pub host_callers: BTreeMap<String, CallerCfg>,
     /// What a trusted client's own capabilities may reach (proposal 0013, stage 1).
     #[serde(default)]
     pub own: OwnCfg,
-    /// What a valid config still wants an operator to see: one line per old key it
-    /// used, as `--check-config` prints it and the start logs it.
+    /// What a valid config still wants an operator to see, as `--check-config`
+    /// prints it and the start logs it.
     #[serde(skip)]
     pub warnings: Vec<String>,
 }
@@ -646,8 +645,7 @@ pub struct Effective {
     pub max_secs: u64,
 }
 
-/// A caller on the host, as `[host_callers.<name>]` gives it (named `[agents.<name>]`
-/// until 2026-12-06).
+/// A caller on the host, as `[host_callers.<name>]` gives it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallerCfg {
@@ -1126,7 +1124,10 @@ impl Config {
     /// else of the judgement changes.
     pub fn load_for(path: &Path, owner_uid: u32) -> Result<Config, Vec<String>> {
         let one = |s: String| vec![s];
-        let text = read_owned(path, owner_uid).map_err(one)?;
+        let text = read_owned(path, owner_uid).map_err(|e| {
+            let gone = std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            one(if gone { format!("{e}{}", old_default_note(path)) } else { e })
+        })?;
         let mut root: toml::Table = text.parse().map_err(|e| one(format!("{}: {e}", path.display())))?;
         if let Some(dir) = root.get("conf_dir").and_then(|v| v.as_str()).map(PathBuf::from) {
             owner_writable_only(&dir, owner_uid).map_err(one)?;
@@ -1170,13 +1171,15 @@ impl Config {
     /// What is said of a host caller's `limits` that is not a table (HS-120's recheck).
     const NOT_A_TABLE: &str = "a table, as TOML writes one: an array is not taken, its items would be read as the keys in order";
 
-    /// The tables of a config read whole: the old names taken first, then the struct,
+    /// The tables of a config read whole: the old name refused first, then the struct,
     /// then the rules. `file` names the config in what is said of it (nothing, for one
     /// read from text).
-    fn from_table(mut root: toml::Table, file: &Path, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<Config, Vec<String>> {
+    fn from_table(root: toml::Table, file: &Path, user: &dyn Fn(&str) -> Result<u32, String>) -> Result<Config, Vec<String>> {
         let at = |e: String| if file.as_os_str().is_empty() { e } else { format!("{}: {e}", file.display()) };
-        let mut warnings = Vec::new();
-        old_names(&mut root, &mut warnings).map_err(|e| vec![at(e)])?;
+        // Said by name: the struct would only call it unknown.
+        if root.contains_key("agents") {
+            return Err(vec![at("`agents` is now `host_callers`, and the old name is not read: rename it".into())]);
+        }
         if let Some(own) = root.get("own").and_then(toml::Value::as_table) {
             if let Some(value) = own.get("ceiling") {
                 let table = value.as_table().ok_or_else(|| vec![at("own.ceiling: expected a table".into())])?;
@@ -1235,9 +1238,7 @@ impl Config {
                 }
             }
         }
-        let warnings = warnings.into_iter().map(at).collect();
         let mut cfg: Config = toml::Value::Table(root).try_into().map_err(|e| vec![at(e.to_string())])?;
-        cfg.warnings = warnings;
         cfg.check_with(user)?;
         cfg.warnings
             .extend(cfg.check_warnings().into_iter().map(at));
@@ -1978,18 +1979,23 @@ fn check_repos(bad: &mut Vec<Fault>, at: &str, repos: &Option<Vec<String>>, inst
 }
 
 
-/// The old name of a key, still read (the owner's decision of 2026-12-06: `[agents.<name>]`
-/// is now `[host_callers.<name>]`). A config that gives the old name alone is taken as
-/// the new, with a warning; one that gives both is refused, naming both.
-fn old_names(root: &mut toml::Table, warnings: &mut Vec<String>) -> Result<(), String> {
-    match (root.remove("agents"), root.contains_key("host_callers")) {
-        (None, _) => Ok(()),
-        (Some(_), true) => Err("the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone".into()),
-        (Some(old), false) => {
-            root.insert("host_callers".into(), old);
-            warnings.push("`agents` is now `host_callers`; the old name is accepted for now".into());
-            Ok(())
-        }
+/// Where the gateway's unit and `hostside-check` take the config from.
+pub const DEFAULT_PATH: &str = "/etc/hostside-gateway/config.toml";
+/// Where it was before the rename to hostside: not read, only looked for.
+const OLD_DEFAULT_PATH: &str = "/etc/sb-cap/config.toml";
+
+/// What to add to the error for a config that is not there, when `path` is the default
+/// and a file is still at the old one: without it an operator who has not moved the file
+/// is told only that there is none.
+pub fn old_default_note(path: &Path) -> String {
+    old_default_note_with(path, |p| p.exists())
+}
+
+fn old_default_note_with(path: &Path, exists: impl Fn(&Path) -> bool) -> String {
+    if path == Path::new(DEFAULT_PATH) && exists(Path::new(OLD_DEFAULT_PATH)) {
+        format!(" ({OLD_DEFAULT_PATH} is there, and is not read: move it to {DEFAULT_PATH})")
+    } else {
+        String::new()
     }
 }
 
@@ -2117,6 +2123,17 @@ fn owner_writable_only(p: &Path, owner_uid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The note is for the default path with a file left at the old one, and no other case:
+    /// catches an operator told only "not there", and the note on a path of their own.
+    #[test]
+    fn a_config_left_at_the_old_default_path_is_said() {
+        let old = Path::new(OLD_DEFAULT_PATH);
+        let note = old_default_note_with(Path::new(DEFAULT_PATH), |p| p == old);
+        assert!(note.contains(OLD_DEFAULT_PATH) && note.contains("is not read") && note.contains(DEFAULT_PATH), "{note}");
+        assert_eq!(old_default_note_with(Path::new(DEFAULT_PATH), |_| false), "");
+        assert_eq!(old_default_note_with(Path::new("/tmp/x.toml"), |_| true), "");
+    }
 
     #[test]
     fn own_root_rejects_another_owner() {
@@ -2247,18 +2264,18 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
             ("[capabilities.\"Bad\"]\nkind = \"backend\"\nupstream = \"notes\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/\"]\nceiling = { per_day = 1, concurrent = 1, body_max_bytes = 1, response_max_bytes = 1 }".to_string(), "a name is"),
             ("[upstreams.again]\nkind = \"unix\"\nsocket = \"/run/hostside-gateway/front.sock\"".to_string(), "own listeners"),
             ("[upstreams.slow]\nkind = \"unix\"\nsocket = \"/x\"\ntimeout_secs = 0".to_string(), "timeout_secs"),
-            ("[agents.a]\nlisten = { path = \"/run/hostside-gateway/front.sock\", uid = 1000 }".to_string(), "another listener"),
-            ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 0 }".to_string(), "not root"),
-            ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }".to_string(), "has it"),
-            ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.a.grants.\"notes.write\"]".to_string(), "not on the menu"),
-            ("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.a.grants.\"notes.read\"]\nlimits = { per_day = 101 }".to_string(), "over_ceiling"),
+            ("[host_callers.a]\nlisten = { path = \"/run/hostside-gateway/front.sock\", uid = 1000 }".to_string(), "another listener"),
+            ("[host_callers.a]\nlisten = { path = \"/run/a.sock\", uid = 0 }".to_string(), "not root"),
+            ("[host_callers.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[host_callers.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }".to_string(), "has it"),
+            ("[host_callers.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"notes.write\"]".to_string(), "not on the menu"),
+            ("[host_callers.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"notes.read\"]\nlimits = { per_day = 101 }".to_string(), "over_ceiling"),
         ] {
             let got = problems(&extra);
             assert!(got.contains(needle), "{extra}\n  wanted {needle:?}, got {got:?}");
         }
         // And one that holds.
         assert_eq!(
-            problems("[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[agents.a.grants.\"notes.read\"]\nlimits = { per_day = 100 }"),
+            problems("[host_callers.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }\n[host_callers.a.grants.\"notes.read\"]\nlimits = { per_day = 100 }"),
             ""
         );
     }
@@ -2330,7 +2347,7 @@ ceiling = { per_day = 100, per_minute = 10, concurrent = 2, body_max_bytes = 102
 
         std::fs::write(conf_d.join("zz.toml"), "[upstreams.notes]\nkind = \"unix\"\nsocket = \"/elsewhere\"\n").unwrap();
         assert!(Config::load(&main).unwrap_err().join(" ").contains("defined already"));
-        std::fs::write(conf_d.join("zz.toml"), "[agents.x]\nlisten = { path = \"/x\", uid = 5 }\n").unwrap();
+        std::fs::write(conf_d.join("zz.toml"), "[host_callers.x]\nlisten = { path = \"/x\", uid = 5 }\n").unwrap();
         assert!(Config::load(&main).unwrap_err().join(" ").contains("alone"));
         std::fs::remove_file(conf_d.join("zz.toml")).unwrap();
 
@@ -3299,7 +3316,7 @@ path_template = "/items"
             );
         }
         // The old table name is read the same.
-        assert!(problems(&CALLER.replacen("{}", "per_day = nan", 1).replacen("[host_callers.a]", "[agents.a]", 1).replace("[host_callers.a.grants", "[agents.a.grants"))
+        assert!(problems(&CALLER.replacen("{}", "per_day = nan", 1))
             .starts_with("host_callers.a.grants.\"notes.read\".limits.per_day: a limit is a whole number"));
         // A whole number is the judge's, as before: 0 is under 1.
         assert_eq!(problems(&CALLER.replacen("{}", "per_day = 0", 1)), "host_callers.a.grants.\"notes.read\": bad_limits");
@@ -3332,7 +3349,7 @@ path_template = "/items"
         }
         // The old table name is read the same.
         assert_eq!(
-            problems(&CALLER.replacen("{}", "[nan, 1, 1, 1, 1]", 1).replacen("[host_callers.a]", "[agents.a]", 1).replace("[host_callers.a.grants", "[agents.a.grants")),
+            problems(&CALLER.replacen("{}", "[nan, 1, 1, 1, 1]", 1)),
             format!("host_callers.a.grants.\"notes.read\".limits: {NOT_A_TABLE}")
         );
         // A table of whole numbers is taken, and a whole number is the judge's.
@@ -3358,37 +3375,17 @@ path_template = "/items"
         assert_eq!(serde_json::from_value::<Limits>(json!({"per_day": 5, "per_minute": null})).unwrap(), Limits { per_day: Some(5), per_minute: None, ..Limits::default() });
     }
 
+    /// The table of the host callers was `agents`. It stops the load with a line naming the
+    /// file, the old name and the new one; catches it being read, or called only unknown.
     #[test]
-    fn host_callers_is_the_name_and_agents_is_still_read() {
-        const CALLER: &str = "listen = { path = \"/run/hostside-gateway/a.sock\", uid = 1000 }\n[{}.grants.\"notes.read\"]\nlimits = { per_day = 100 }\n";
-        const WARN: &str = "`agents` is now `host_callers`; the old name is accepted for now";
-        const BOTH: &str = "the config gives `agents` and `host_callers`: `agents` is now `host_callers`, so give `host_callers` alone";
-        let new = Config::parse(&format!("{BASE}\n[host_callers.a]\n{}", CALLER.replacen("{}", "host_callers.a", 1))).unwrap();
-        assert_eq!(new.host_callers.len(), 1);
-        assert!(new.host_callers["a"].grants.contains_key("notes.read"));
-        assert!(new.warnings.is_empty(), "the new name is not warned about: {:?}", new.warnings);
-        // The old name: the same config, and one warning.
-        let old = Config::parse(&format!("{BASE}\n[agents.a]\n{}", CALLER.replacen("{}", "agents.a", 1))).unwrap();
-        assert_eq!(old.host_callers.len(), 1);
-        assert_eq!(old.host_callers["a"].grants, new.host_callers["a"].grants);
-        assert_eq!(old.host_callers["a"].listen.path, new.host_callers["a"].listen.path);
-        assert_eq!(old.warnings, [WARN]);
-        // What is said of a host caller names the new table, whichever was written.
-        for table in ["host_callers", "agents"] {
-            let p = problems(&format!("[{table}.a]\nlisten = {{ path = \"/run/a.sock\", uid = 0 }}"));
-            assert!(p.contains("host_callers.a.listen.uid: not root"), "{table}: {p}");
-            assert!(!p.contains("agents."), "{table}: {p}");
+    fn the_old_table_of_the_host_callers_is_refused_by_name() {
+        const GONE: &str = "`agents` is now `host_callers`, and the old name is not read: rename it";
+        for extra in ["[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }", "[agents]", "[host_callers.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }\n[agents]"] {
+            assert_eq!(problems(extra), GONE, "{extra}");
         }
-        // Both: refused, in one line, naming both; an empty table is given too.
-        for both in ["[host_callers.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }\n[agents.a]\nlisten = { path = \"/run/a.sock\", uid = 1000 }", "[host_callers.b]\nlisten = { path = \"/run/b.sock\", uid = 1000 }\n[agents]"] {
-            assert_eq!(problems(both), BOTH, "{both}");
-        }
-        // From a file, the warning and the refusal name it.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
-        std::fs::write(&file, format!("{BASE}\n[agents.a]\n{}", CALLER.replacen("{}", "agents.a", 1))).unwrap();
-        assert_eq!(Config::load(&file).unwrap().warnings, [format!("{}: {WARN}", file.display())]);
-        std::fs::write(&file, format!("{BASE}\n[agents.a]\n[host_callers.b]\n")).unwrap();
-        assert_eq!(Config::load(&file).unwrap_err(), [format!("{}: {BOTH}", file.display())]);
+        std::fs::write(&file, format!("{BASE}\n[agents]\n")).unwrap();
+        assert_eq!(Config::load(&file).unwrap_err(), [format!("{}: {GONE}", file.display())]);
     }
 }

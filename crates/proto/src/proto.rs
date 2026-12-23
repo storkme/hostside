@@ -114,7 +114,7 @@ pub struct Pong {
     pub mem_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_available_bytes: Option<u64>,
-    /// Whether the boot-launched daemon (`sb.daemon`) is still alive; absent when none was configured.
+    /// Whether the boot-launched daemon (`hostside.daemon`) is still alive; absent when none was configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_alive: Option<bool>,
 }
@@ -367,16 +367,16 @@ mod tests {
 
     #[test]
     fn the_ready_and_pong_bodies() {
-        let r = Ready { v: VERSION, agent: "sb-agent".into(), build: Some("a1b2c3d+dirty".into()), work: "rw".into(), boot_ms: 12 };
+        let r = Ready { v: VERSION, agent: "hostside-agent".into(), build: Some("a1b2c3d+dirty".into()), work: "rw".into(), boot_ms: 12 };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            format!(r#"{{"v":{VERSION},"agent":"sb-agent","build":"a1b2c3d+dirty","work":"rw","boot_ms":12}}"#)
+            format!(r#"{{"v":{VERSION},"agent":"hostside-agent","build":"a1b2c3d+dirty","work":"rw","boot_ms":12}}"#)
         );
         // An agent built without a stamp says nothing of one; a `ready` of the first
         // protocol (no stamp, `v` 1) still reads, so the hosts can name its version.
-        let r = Ready { v: VERSION, agent: "sb-agent".into(), build: None, work: "rw".into(), boot_ms: 12 };
-        assert_eq!(serde_json::to_string(&r).unwrap(), format!(r#"{{"v":{VERSION},"agent":"sb-agent","work":"rw","boot_ms":12}}"#));
-        let r: Ready = serde_json::from_str(r#"{"v":1,"agent":"sb-agent","work":"rw","boot_ms":12}"#).unwrap();
+        let r = Ready { v: VERSION, agent: "hostside-agent".into(), build: None, work: "rw".into(), boot_ms: 12 };
+        assert_eq!(serde_json::to_string(&r).unwrap(), format!(r#"{{"v":{VERSION},"agent":"hostside-agent","work":"rw","boot_ms":12}}"#));
+        let r: Ready = serde_json::from_str(r#"{"v":1,"agent":"hostside-agent","work":"rw","boot_ms":12}"#).unwrap();
         assert_eq!((r.v, r.build.as_deref()), (1, None));
         let pong = Pong {
             v: VERSION,

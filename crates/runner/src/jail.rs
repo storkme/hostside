@@ -209,8 +209,8 @@ mod tests {
         assert_eq!(vm["drives"][2]["drive_id"], "bundle");
         let args = vm["boot-source"]["boot_args"].as_str().unwrap();
         assert!(!args.contains("sb.untrusted_sudo"), "{args}");
-        assert!(args.contains("sb.bundle=/dev/vdc"), "{args}");
-        assert!(args.contains("sb.daemon=/opt/bundle/bot-daemon"), "{args}");
+        assert!(args.contains("hostside.bundle=/dev/vdc"), "{args}");
+        assert!(args.contains("hostside.daemon=/opt/bundle/bot-daemon"), "{args}");
         jail.remove().unwrap();
         assert!(bundle.exists(), "bundle source stays after jail removal");
     }

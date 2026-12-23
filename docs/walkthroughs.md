@@ -555,7 +555,7 @@ the guest (bash's `/dev/tcp`), not with a stream: a stream to a port nothing lis
 
 The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8080), started detached by a command,
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
-`Connection: upgrade` and `Upgrade: hostside-stream` (`sb-stream` is still accepted through 0.3.x and removed in 0.4.0) on the client's socket answers 101, and from there the connection is raw
+`Connection: upgrade` and `Upgrade: hostside-stream` on the client's socket answers 101, and from there the connection is raw
 bytes both ways, one connection to the service. The walkthrough writes a plain HTTP/1.0 GET to it and reads the answer with
 a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
@@ -578,7 +578,6 @@ from wlib import Unix, expect, open_stack, request, say
 stack = open_stack()
 PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
 FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hostside_forward.py")
-# compat(HS-36): receivers still accept sb-stream until the compatibility removal
 UPGRADE = {"Connection": "upgrade", "Upgrade": "hostside-stream"}
 N = 256 * 256                                                          # the half-close check's bytes: 64 KiB, every value 256 times
 PAYLOAD = bytes(range(256)) * 256
@@ -608,7 +607,6 @@ def open_stream(sb, query):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(30)
     s.connect(stack.api_sock)
-    # compat(HS-36): receivers still accept sb-stream until the compatibility removal
     s.sendall(f"POST /v1/sandboxes/{sb.name}/stream?{query} HTTP/1.1\r\nHost: broker\r\n"
               "Connection: upgrade\r\nUpgrade: hostside-stream\r\nContent-Length: 0\r\n\r\n".encode())
     head = b""
@@ -737,7 +735,7 @@ with stack.sandbox(task="walkthrough-service") as sb:                 # deny-all
             try:
                 for _ in range(100):                              # each says where it listens once it listens
                     text, text_unix = open(tcp_log).read(), open(log).read()
-                    m = re.search(r"^sb_forward\.py: 127\.0\.0\.1:(\d+) -> ", text, re.M)
+                    m = re.search(r"^hostside_forward\.py: 127\.0\.0\.1:(\d+) -> ", text, re.M)
                     if (m and f"{listen} -> " in text_unix) or p.poll() is not None or q.poll() is not None:
                         break
                     time.sleep(0.1)

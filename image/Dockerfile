@@ -346,7 +346,7 @@ RUN set -eu; \
     install -d -m 0755 -o root -g root /work /opt/bundle
 
 # The agent, PID 1 of the guest: the kernel starts it as
-# init=/usr/local/bin/sb-agent. build.sh builds it static (musl) and puts it
+# init=/usr/local/bin/hostside-agent. build.sh builds it static (musl) and puts it
 # into the context. Last, so that a new agent is one layer.
 COPY --chmod=0755 hostside-agent /usr/local/bin/hostside-agent
 COPY --chmod=0755 git-remote-cap /usr/local/bin/git-remote-cap
@@ -354,6 +354,3 @@ COPY --chmod=0755 hostside-bundle /usr/local/bin/hostside-bundle
 COPY --chmod=0755 hostside-gateway-relay /usr/local/bin/hostside-gateway-relay
 COPY --chmod=0755 hostside-cap-mcp /usr/local/bin/hostside-cap-mcp
 COPY --chmod=0755 hostside-pty /usr/local/bin/hostside-pty
-# compat(HS-36): the runner boots init=/usr/local/bin/sb-agent, and a client's script may call
-# sb-cap-relay; both names stay, as links, until the release that removes the old names.
-RUN ln -s hostside-agent /usr/local/bin/sb-agent && ln -s hostside-gateway-relay /usr/local/bin/sb-cap-relay

@@ -1455,7 +1455,7 @@ async fn help_schema_completions_and_quiet_ls() {
     assert_eq!(o.code, 0, "{o:?}");
     let doc: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
     assert_eq!(doc["name"], json!("hostside"));
-    assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 4), "{doc}");
+    assert!(doc["socket"]["rule"].as_array().is_some_and(|r| r.len() == 3), "{doc}");
     for c in ["ls", "show", "status", "new", "run", "cmds", "logs", "console", "kill", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "stop",
               "rm", "environment", "forward", "shell", "schema", "completions", "help"] {
         let c = &doc["commands"][c];

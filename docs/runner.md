@@ -1208,7 +1208,7 @@ does not outlive its proxy**: a proxy that ends while its
 
 ```json
 {"boot-source": {"kernel_image_path": "/vmlinux",
-                 "boot_args": "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.cap=1081 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/agent-daemon"},
+                 "boot_args": "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 hostside.cap=1081 hostside.bundle=/dev/vdc hostside.daemon=/opt/bundle/agent-daemon"},
  "drives": [{"drive_id": "rootfs", "path_on_host": "/rootfs.ext4", "is_root_device": true,  "is_read_only": true},
             {"drive_id": "work",   "path_on_host": "/work.ext4",   "is_root_device": false, "is_read_only": false},
             {"drive_id": "bundle", "path_on_host": "/bundle.img",  "is_root_device": false, "is_read_only": true}],

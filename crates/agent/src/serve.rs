@@ -73,8 +73,7 @@ fn handle(stream: Stream, state: Arc<State>) {
     };
     let ready = Ready {
         v: proto::VERSION,
-        // compat(HS-36): switch to "hostside-agent" when compat goes (a runner of the last release may compare it)
-        agent: "sb-agent".to_string(),
+        agent: "hostside-agent".to_string(),
         build: crate::BUILD.map(str::to_owned),
         work: state.work().as_str().to_string(),
         boot_ms: state.boot_ms as u64,

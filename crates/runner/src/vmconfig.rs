@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::config::Slot;
 
-/// The agent's vsock port (`sb.port`), the proxy's (`sb.proxy`), and the capability front's (`sb.cap`).
+/// The agent's vsock port (`hostside.port`), the proxy's (`hostside.proxy`), and the capability front's (`hostside.cap`).
 pub const AGENT_PORT: u16 = 2500;
 pub const PROXY_PORT: u16 = 1080;
 pub const CAP_PORT: u16 = 1081;
@@ -60,7 +60,7 @@ pub struct BootOpts {
 /// Validates a guest daemon entrypoint path: absolute, `<= 256` bytes,
 /// printable non-whitespace ASCII, no `..` component, and no double quote:
 /// the path is a value on the kernel's command line, where a `"` opens a
-/// quoted value that would take the arguments after it (`sb.cap=…`, and what
+/// quoted value that would take the arguments after it (`hostside.cap=…`, and what
 /// Firecracker appends) into the path.
 pub fn valid_daemon_entrypoint(path: &str) -> bool {
     path.starts_with('/')
@@ -75,9 +75,6 @@ pub fn boot_args() -> String {
 }
 
 pub fn boot_args_with(opts: &BootOpts) -> String {
-    // compat(HS-36): the init path and the `sb.*` keys are the old names; an image of the last release knows only these,
-    // and the agent of this one reads both (`hostside-agent` is in the image, `sb-agent` a link to it). Switch to
-    // `init=/usr/local/bin/hostside-agent` and `hostside.*` when compat goes.
     // The three `i8042.*` words are those of Firecracker's own default command line. Measured on a nested machine,
     // a boot without them spends 0.4 to 0.5 s between finding the controller's keyboard port and registering the
     // keyboard, and `i8042.dumbkbd` alone (the kernel only reads from the keyboard) takes that away; `noaux` and
@@ -89,23 +86,23 @@ pub fn boot_args_with(opts: &BootOpts) -> String {
     // second of a boot on a nested machine. They are in the guest's own `dmesg` while it runs. `quiet` (errors and
     // worse) measured 0.02 s faster and would hide the kernel's warnings as well.
     let mut parts: Vec<String> = "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd \
-         ro root=/dev/vda init=/usr/local/bin/sb-agent \
-         sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
+         ro root=/dev/vda init=/usr/local/bin/hostside-agent \
+         hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2"
         .split_whitespace()
         .map(str::to_string)
         .collect();
     if opts.new_workspace {
-        parts.push("sb.new_workspace".to_string());
+        parts.push("hostside.new_workspace".to_string());
     }
     if opts.bundle {
-        parts.push("sb.bundle=/dev/vdc".to_string());
+        parts.push("hostside.bundle=/dev/vdc".to_string());
     }
     if let Some(path) = &opts.daemon_entrypoint {
         assert!(valid_daemon_entrypoint(path), "invalid daemon_entrypoint: {path:?}");
-        parts.push(format!("sb.daemon={path}"));
+        parts.push(format!("hostside.daemon={path}"));
     }
     if opts.cap_enabled {
-        parts.push(format!("sb.cap={CAP_PORT}"));
+        parts.push(format!("hostside.cap={CAP_PORT}"));
     }
     parts.join(" ")
 }
@@ -145,9 +142,9 @@ mod tests {
 
     #[test]
     fn new_workspace_word_is_bare_and_opt_in() {
-        assert!(!boot_args().contains("sb.new_workspace"));
+        assert!(!boot_args().contains("hostside.new_workspace"));
         let args = boot_args_with(&BootOpts { new_workspace: true, ..BootOpts::default() });
-        assert!(args.split_whitespace().any(|w| w == "sb.new_workspace"));
+        assert!(args.split_whitespace().any(|w| w == "hostside.new_workspace"));
     }
 
     #[test]
@@ -156,7 +153,7 @@ mod tests {
         let text = to_json(&vm_config(slot, 1, 1024));
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["boot-source"]["kernel_image_path"], "/vmlinux");
-        assert!(v["boot-source"]["boot_args"].as_str().unwrap().contains("sb.cid=2"));
+        assert!(v["boot-source"]["boot_args"].as_str().unwrap().contains("hostside.cid=2"));
         assert_eq!(v["drives"][0]["path_on_host"], "/rootfs.ext4");
         assert_eq!(v["drives"][1]["is_read_only"], false);
         assert_eq!(v["drives"].as_array().unwrap().len(), 2);
@@ -166,7 +163,7 @@ mod tests {
         assert!(v.get("logger").is_none());
         assert_eq!(
             boot_args(),
-            "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2"
+            "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2"
         );
     }
 
@@ -182,7 +179,7 @@ mod tests {
         let args = boot_args_with(&opts);
         assert_eq!(
             args,
-            "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/sb-agent sb.work=/dev/vdb sb.port=2500 sb.proxy=1080 sb.bridge=127.0.0.1:1080 sb.cid=2 sb.bundle=/dev/vdc sb.daemon=/opt/bundle/bot-daemon sb.cap=1081"
+            "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 hostside.bundle=/dev/vdc hostside.daemon=/opt/bundle/bot-daemon hostside.cap=1081"
         );
         let vm = vm_config_with(slot, 1, 1024, &opts);
         let v: serde_json::Value = serde_json::from_str(&to_json(&vm)).unwrap();

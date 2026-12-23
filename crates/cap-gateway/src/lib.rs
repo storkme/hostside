@@ -22,7 +22,6 @@
 #[path = "../../build_stamp.rs"]
 pub mod build_stamp;
 pub mod backend;
-pub mod compat_hs36;
 pub mod body;
 pub mod config;
 pub mod github;

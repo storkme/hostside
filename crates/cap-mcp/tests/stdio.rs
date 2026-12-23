@@ -14,7 +14,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_hostside-cap-mcp");
 /// Runs the binary with `input` on stdin (closed after it); its stdout lines and its stderr.
 fn session(sock: Option<&std::path::Path>, input: &str) -> (Vec<String>, String) {
     let mut cmd = Command::new(BIN);
-    cmd.env_remove("HOSTSIDE_CAP_SOCK").env_remove("SB_CAP_SOCK").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.env_remove("HOSTSIDE_CAP_SOCK").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(s) = sock {
         cmd.env("HOSTSIDE_CAP_SOCK", s);
     }

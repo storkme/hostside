@@ -3,7 +3,7 @@
 # from a built checkout onto a systemd Linux host.
 #
 # Usage:
-#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-preflight]
+#   sudo scripts/install.sh [--root DIR] [--cache DIR] [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --starter [--cache DIR] [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --check [--dry-run] [--skip-host-preflight]
 #   sudo scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
@@ -28,7 +28,8 @@
 # configs written by hand first), "Installed over files left from an earlier install"
 # when a project file alone was. Every path a summary names is the one this run saw,
 # under --root DIR too; every command it prints for the operator is the host's, never
-# the staging root's.
+# the staging root's. A host still on the names of before 0.3 (sandbox-broker), or whose own
+# files use one, is refused before anything changes.
 set -euo pipefail
 umask 022
 
@@ -63,7 +64,6 @@ SKIP_HOST_PREFLIGHT=0
 PURGE=0
 ASSUME_YES=0
 VERBOSE=0
-MIGRATE=0
 STARTER=0
 STARTER_PHASE=""
 TMP_FILES=()
@@ -178,7 +178,7 @@ quiet_failed() {
 usage() {
     cat <<'EOF'
 Usage:
-  scripts/install.sh [--root DIR] [--cache DIR] [--migrate] [--dry-run] [--skip-host-preflight]
+  scripts/install.sh [--root DIR] [--cache DIR] [--dry-run] [--skip-host-preflight]
   scripts/install.sh --starter [--cache DIR] [--verbose] [--dry-run] [--skip-host-preflight]
   scripts/install.sh --check [--dry-run] [--skip-host-preflight]
   scripts/install.sh --uninstall [--purge [--yes]] [--verbose] [--root DIR] [--dry-run]
@@ -214,12 +214,6 @@ Options:
   --cache DIR  Override the kernel/Firecracker cache directory (default:
                $XDG_CACHE_HOME/hostside or ~/.cache/hostside for
                SUDO_USER when run under sudo).
-  --migrate    Move an install made under the old names (sandbox-broker, sb-runner,
-               sb-cap) to the hostside names: stop the three units (this ends every
-               guest), rename the users and groups (same uid), move the state, config
-               and runtime directories, install the new files, remove the old, leave
-               links for the old paths and unit names, and enable and start what was
-               enabled and running. Without it, a host with the old names is refused.
   --dry-run    Print each action without making changes. Needs neither root
                nor systemd (a real run's checks of them are skipped), so it can
                preview on a host that has neither.
@@ -275,10 +269,6 @@ while [ "$#" -gt 0 ]; do
             ;;
         --starter)
             STARTER=1
-            shift
-            ;;
-        --migrate)
-            MIGRATE=1
             shift
             ;;
         --dry-run)
@@ -347,13 +337,8 @@ if [ "$ASSUME_YES" -eq 1 ] && { [ "$MODE" != "uninstall" ] || [ "$PURGE" -ne 1 ]
     usage >&2
     exit 2
 fi
-if [ "$MIGRATE" -eq 1 ] && [ "$MODE" != "install" ]; then
-    printf 'error: --migrate belongs to an install, not to --%s\n' "$MODE" >&2
-    usage >&2
-    exit 2
-fi
-if [ "$STARTER" -eq 1 ] && { [ "$MODE" != "install" ] || [ -n "$ROOT" ] || [ "$MIGRATE" -eq 1 ]; }; then
-    printf 'error: --starter is an install on this host: it cannot be combined with --check, --uninstall, --migrate or --root\n' >&2
+if [ "$STARTER" -eq 1 ] && { [ "$MODE" != "install" ] || [ -n "$ROOT" ]; }; then
+    printf 'error: --starter is an install on this host: it cannot be combined with --check, --uninstall or --root\n' >&2
     usage >&2
     exit 2
 fi
@@ -406,11 +391,6 @@ resolve_default_cache() {
             user_home="${HOME:-/root}"
         fi
         base="${user_home}/.cache"
-    fi
-    # compat(HS-36): the cache of the last release was named `sandbox-broker`; it is used while the new one is not there.
-    if [ ! -d "${base}/hostside" ] && [ -d "${base}/sandbox-broker" ]; then
-        printf '%s\n' "${base}/sandbox-broker"
-        return 0
     fi
     printf '%s\n' "${base}/hostside"
 }
@@ -819,6 +799,11 @@ run_check() {
         problems+=("missing executable: ${check_bin} (run scripts/install.sh first)")
     fi
 
+    # Before the return below: a host that never moved has none of these programs, and the
+    # old names are what its operator must hear of.
+    local failed=0
+    old_names_check || failed=1
+
     if [ "${#problems[@]}" -gt 0 ]; then
         local p
         for p in "${problems[@]}"; do
@@ -826,8 +811,6 @@ run_check() {
         done
         return 1
     fi
-
-    local failed=0
 
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] %s --check-config %s\n' "$runner_bin" "$runner_cfg"
@@ -870,8 +853,6 @@ run_check() {
         fi
     fi
 
-    # compat(HS-36): the initramfs warning, as the end of --migrate (a warning only; never fails --check).
-    compat_initramfs_warning
     return "$failed"
 }
 
@@ -1148,36 +1129,25 @@ upgrade_summary() {
     fi
 }
 
-# ---- compat(HS-36): the move from the sandbox-broker names. Remove this block, its three calls in
-# run_install and the old names in run_uninstall's lists with the compat release (git grep 'compat(HS-36)').
-#
-# The three units, the two users, the directories, and the links that keep the old paths and names
-# working until 0.4.0. Every `old:new` pair is "old name : new name".
-MIG_UNITS=(
-    "sandbox-broker.service:hostsided.service"
-    "sb-cap.service:hostside-gateway.service"
-    "sb-runner.service:hostside-runner.service"
+# ---- The names of before 0.3 (sandbox-broker, sb-runner, sb-cap).
+# Deliberate, not compat left over: a host that never moved is refused, an upgrade of a moved one
+# removes what 0.3's `install.sh --migrate` left, and --uninstall must still clean up either.
+OLD_UNITS=(sandbox-broker.service sb-cap.service sb-runner.service)
+# `old:new`, the second name the move left for a user and its group.
+OLD_USERS=(
+    "sandbox-broker:hostside"
+    "sb-cap:hostside-gateway"
 )
-MIG_USERS=(
-    "sandbox-broker:hostside:/var/lib/hostside"
-    "sb-cap:hostside-gateway:/var/lib/hostside-gateway"
-)
-MIG_DIRS=(
-    "/etc/sandbox-broker:/etc/hostside"
-    "/etc/sb-cap:/etc/hostside-gateway"
-    "/var/lib/sandbox-broker:/var/lib/hostside"
-    "/var/lib/sb-runner:/var/lib/hostside-runner"
-    "/var/lib/sb-cap:/var/lib/hostside-gateway"
-    "/run/sandbox-broker:/run/hostside"
-    "/run/sb-cap:/run/hostside-gateway"
-)
-# The links left behind: `path:target` (the target is relative to the link's directory).
-MIG_LINKS=(
+# The links the move left: `path:target`, the target as the move wrote it.
+OLD_LINKS=(
     "/etc/sandbox-broker:hostside"
     "/etc/sb-cap:hostside-gateway"
     "/var/lib/sandbox-broker:hostside"
     "/var/lib/sb-runner:hostside-runner"
     "/var/lib/sb-cap:hostside-gateway"
+    "/run/sandbox-broker:hostside"
+    "/run/sb-cap:hostside-gateway"
+    "/run/sb-runner:hostside-runner"
     "/opt/sandbox-broker:hostside"
     "/opt/sb-runner:hostside-runner"
     "/opt/sb-cap:hostside-gateway"
@@ -1190,8 +1160,8 @@ MIG_LINKS=(
     "/etc/systemd/system/sb-cap.service:hostside-gateway.service"
     "/etc/systemd/system/sb-runner.service:hostside-runner.service"
 )
-# The old project-owned files: removed once the new ones are in.
-MIG_OLD_FILES=(
+# The project-owned files of an install under the old names.
+OLD_FILES=(
     /etc/systemd/system/sandbox-broker.service
     /etc/systemd/system/sb-runner.service
     /etc/systemd/system/sb-cap.service
@@ -1206,86 +1176,11 @@ MIG_OLD_FILES=(
     /opt/sb-runner/firecracker
     /opt/sb-cap/sb-cap
 )
-MIG_OLD_OPT_DIRS=(/opt/sandbox-broker /opt/sb-runner /opt/sb-cap)
+# What a `--migrate` that stopped part way leaves.
+OLD_STATE=/var/lib/hostside-migrate.state
 LEGACY_FOUND=()
-MIG_PROBLEMS=()
-MIG_LOG=()
-MIG_WAS_ENABLED=()
-MIG_WAS_ACTIVE=()
-MIG_FAILED=()
-MIG_STATE_USERS=()
-# What the move must remember if it stops part way (HS-48): which units were enabled and running, and which
-# users it set out to rename. A file in /var/lib (not a directory: the new state directory must be empty
-# when the old one moves), written before the first unit is stopped, read back by a re-run, removed when
-# the move is done. While it is there, a host counts as one with an unfinished move.
-MIG_STATE=/var/lib/hostside-migrate.state
-
-mlog() { MIG_LOG+=("$1"); }
-
-# TEST HOOK, not a feature: with HOSTSIDE_TEST_MIGRATE_FAIL_AT=<point> in the environment a real (not
-# --dry-run) --migrate exits 1 when it reaches that point, so scripts/test_install.sh can stop a move
-# part way and re-run it. Points: mid-stop (after the first unit is stopped), after-stop, after-groupmod,
-# after-usermod, after-opt-rmdir.
-migrate_fail_point() {
-    if [ "$DRY_RUN" -eq 0 ] && [ "${HOSTSIDE_TEST_MIGRATE_FAIL_AT:-}" = "$1" ]; then
-        printf 'install.sh: test hook: failing --migrate at %s\n' "$1" >&2
-        exit 1
-    fi
-}
-
-# Write the state (units enabled and running, users to rename) atomically; read it back.
-migrate_state_save() {
-    local f="${ROOT}${MIG_STATE}" u
-    [ "$DRY_RUN" -eq 0 ] || return 0
-    install -d -m 0755 "$(dirname "$f")"
-    rm -f "${f}.tmp"
-    {
-        printf '# hostside --migrate state: removed when the move is done\n'
-        for u in "${MIG_WAS_ENABLED[@]}"; do printf 'enabled %s\n' "$u"; done
-        for u in "${MIG_WAS_ACTIVE[@]}"; do printf 'active %s\n' "$u"; done
-        for u in "${MIG_STATE_USERS[@]}"; do printf 'user %s\n' "$u"; done
-    } > "${f}.tmp"
-    mv -f "${f}.tmp" "$f"
-}
-
-migrate_state_load() {
-    local kind val
-    while read -r kind val; do
-        case "$kind" in
-            enabled) MIG_WAS_ENABLED+=("$val") ;;
-            active) MIG_WAS_ACTIVE+=("$val") ;;
-            user) MIG_STATE_USERS+=("$val") ;;
-        esac
-    done < "${ROOT}${MIG_STATE}"
-}
-
-# What is wrong with the state file, one line each: it is read as root and acted on, so only the
-# names this move knows are accepted.
-migrate_state_problems() {
-    local f="${ROOT}${MIG_STATE}" kind val line n=0 ok pair
-    [ -f "$f" ] || return 0
-    while IFS= read -r line || [ -n "$line" ]; do
-        n=$((n + 1))
-        case "$line" in ''|'#'*) continue ;; esac
-        kind=${line%% *}
-        val=${line#* }
-        ok=0
-        case "$kind" in
-            enabled|active)
-                for pair in "${MIG_UNITS[@]}"; do [ "${pair#*:}" = "$val" ] && ok=1; done ;;
-            user)
-                for pair in "${MIG_USERS[@]}"; do [ "${pair%%:*}" = "$val" ] && ok=1; done ;;
-        esac
-        if [ "$ok" -eq 0 ]; then
-            printf '%s line %d is not one this move wrote (%s): not acted on; read it, fix or remove the file, and re-run\n' "$f" "$n" "$line"
-        fi
-    done < "$f"
-}
-
-migrate_state_has_user() {
-    case " ${MIG_STATE_USERS[*]:-} " in *" $1 "*) return 0 ;; esac
-    return 1
-}
+OLD_REFS=()
+OLD_NOTES=()
 
 passwd_gid() {
     local name="$1"
@@ -1297,435 +1192,383 @@ passwd_gid() {
     fi
 }
 
-# True when something of the old install is there that is not a link this migration made: what
-# decides whether a host has the old names. A user counts when it has no new name yet.
+group_members() {
+    local name="$1"
+    if [ -n "$ROOT" ]; then
+        [ -f "${ROOT}/etc/group" ] || return 0
+        awk -F: -v n="$name" '$1 == n { print $4; exit }' "${ROOT}/etc/group"
+    else
+        getent group "$name" | cut -d: -f4 || true
+    fi
+}
+
+# What says that this host never moved. A moved host has links at the old paths, and what else
+# the operator may have put there is theirs: it is not counted. Nothing under /run is (a boot
+# can make a directory there on a moved host, from an old initramfs).
 legacy_scan() {
     LEGACY_FOUND=()
     local p pair old new
-    for p in /etc/systemd/system/sandbox-broker.service /etc/systemd/system/sb-runner.service /etc/systemd/system/sb-cap.service \
-        /opt/sandbox-broker /opt/sb-runner /opt/sb-cap /etc/sandbox-broker /etc/sb-cap \
-        /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap /run/sandbox-broker /run/sb-cap; do
-        if [ -e "${ROOT}${p}" ] && [ ! -L "${ROOT}${p}" ]; then
-            LEGACY_FOUND+=("$p")
+    for p in "${OLD_FILES[@]}"; do
+        # Not through a linked directory: /opt/sb-runner/jailer on a moved host is the new jailer.
+        if [ -f "${ROOT}${p}" ] && [ ! -L "${ROOT}${p}" ] && [ ! -L "$(dirname "${ROOT}${p}")" ]; then
+            LEGACY_FOUND+=("${ROOT}${p}")
         fi
     done
-    for pair in "${MIG_USERS[@]}"; do
+    for pair in "${OLD_LINKS[@]}"; do
+        old=${pair%%:*}
+        case "$old" in /etc/sandbox-broker|/etc/sb-cap|/var/lib/*) ;; *) continue ;; esac
+        new="$(dirname "$old")/${pair#*:}"
+        if [ -d "${ROOT}${old}" ] && [ ! -L "${ROOT}${old}" ] && ! path_present "${ROOT}${new}"; then
+            LEGACY_FOUND+=("${ROOT}${old}")
+        fi
+    done
+    for pair in "${OLD_USERS[@]}"; do
         old=${pair%%:*}
         new=${pair#*:}
-        new=${new%%:*}
         if user_exists "$old" && ! user_exists "$new"; then
             LEGACY_FOUND+=("user ${old}")
         fi
     done
-    if [ -f "${ROOT}${MIG_STATE}" ]; then
-        LEGACY_FOUND+=("an unfinished --migrate (${MIG_STATE})")
+    if [ -f "${ROOT}${OLD_STATE}" ]; then
+        LEGACY_FOUND+=("an unfinished --migrate (${ROOT}${OLD_STATE})")
     fi
 }
 
-migrate_refusal() {
-    if [ "${#LEGACY_FOUND[@]}" -eq 1 ] && [ "${LEGACY_FOUND[0]#an unfinished}" != "${LEGACY_FOUND[0]}" ]; then
-        printf 'error: an earlier --migrate stopped part way (%s is left): finish it by running the same command again with --migrate\n' "${ROOT}${MIG_STATE}" >&2
-        printf '(add --dry-run first to see every step); docs/install.md, "Upgrading from sandbox-broker".\n' >&2
-        return 0
-    fi
-    printf 'error: this host has an install under the old names (sandbox-broker, sb-runner, sb-cap):\n' >&2
+legacy_refusal() {
     local f
+    printf 'error: this host has an install under the old names (sandbox-broker, sb-runner, sb-cap), which this release does not move:\n' >&2
     for f in "${LEGACY_FOUND[@]}"; do
         printf '  %s\n' "$f" >&2
     done
-    printf 'Moving it to the hostside names stops the three units, which ends every guest. Re-run with --migrate\n(add --dry-run first to see every step); docs/install.md, "Upgrading from sandbox-broker".\n' >&2
+    printf 'Install the last 0.3.x release and run its scripts/install.sh --migrate, then this one (docs/install.md, "Upgrading").\n' >&2
 }
 
-# The checks that need nothing changed: all of them before the first change, none after.
-migrate_preflight() {
-    MIG_PROBLEMS=()
-    local pair old new uid_o uid_n t mounts
-    for pair in "${MIG_DIRS[@]}"; do
-        old=${pair%%:*}
-        new=${pair#*:}
-        if [ -d "${ROOT}${old}" ] && [ ! -L "${ROOT}${old}" ] && { [ -L "${ROOT}${new}" ] || [ -e "${ROOT}${new}" ]; }; then
-            if [ -L "${ROOT}${new}" ] || [ ! -d "${ROOT}${new}" ] || [ -n "$(ls -A "${ROOT}${new}")" ]; then
-                MIG_PROBLEMS+=("both ${old} and ${new} are there, and ${new} is not an empty directory: a half-made move? Put one aside and re-run")
-            fi
-        fi
+# Reads one file and prints `LINE<tab>ref|optional<tab>WHAT` for each old name in it that is not in a
+# comment. $1 is the kind: toml, broker (the broker's config.toml), tmpfiles or unit.
+old_names_in_file() {
+    local kind="$1" file="$2" paths="" pair
+    for pair in "${OLD_LINKS[@]}"; do
+        case "$pair" in /etc/systemd/*) ;; *) paths+="${pair%%:*} " ;; esac
     done
-    for pair in "${MIG_USERS[@]}"; do
-        old=${pair%%:*}
-        new=${pair#*:}
-        new=${new%%:*}
-        if user_exists "$old"; then
-            if user_exists "$new"; then
-                uid_o=$(resolve_uid "$old")
-                uid_n=$(resolve_uid "$new")
-                if [ "$uid_o" != "$uid_n" ]; then
-                    MIG_PROBLEMS+=("a user ${new} (uid ${uid_n}) is there, and it is not ${old} (uid ${uid_o}): it is not the install's to take over; rename or remove it and re-run")
-                fi
-            elif group_exists "$new" && ! { ! group_exists "$old" && [ "$(resolve_gid "$new")" = "$(passwd_gid "$old")" ]; }; then
-                # (A group already renamed to the new name with the old gid, and the old group gone, is
-                # this move's own, stopped between groupmod and usermod: the re-run finishes it.)
-                MIG_PROBLEMS+=("a group ${new} is there and no user ${new}: it is not the install's to take over; rename or remove it and re-run")
-            fi
-        fi
-    done
-    local sp
-    while IFS= read -r sp; do
-        [ -n "$sp" ] && MIG_PROBLEMS+=("$sp")
-    done < <(migrate_state_problems)
-    if [ "$DRY_RUN" -eq 0 ]; then
-        for t in usermod groupmod useradd groupadd; do
-            if ! find_sbin_cmd "$t" >/dev/null; then
-                MIG_PROBLEMS+=("missing required command for --migrate: ${t}")
+    awk -v kind="$kind" -v paths="$paths" '
+        function hit(cls, what) { printf "%d\t%s\t%s\n", NR, cls, what }
+        # True when p is in s as a whole path, or a directory above one.
+        function has_path(s, p,   i, at, before, after) {
+            at = 1
+            while ((i = index(substr(s, at), p)) > 0) {
+                i += at - 1
+                before = i > 1 ? substr(s, i - 1, 1) : ""
+                after = substr(s, i + length(p), 1)
+                if (before !~ /[A-Za-z0-9_.]/ && after !~ /[A-Za-z0-9_.-]/) return 1
+                at = i + 1
+            }
+            return 0
+        }
+        function old_user(s) { gsub(/["\047]/, "", s); sub(/^:/, "", s); return (s == "sandbox-broker" || s == "sb-cap") ? s : "" }
+        # A TOML line without its comment: a # outside a string.
+        function uncomment(s,   i, c, q) {
+            q = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (q != "") {
+                    if (c == "\\" && q == "\"") i++
+                    else if (c == q) q = ""
+                } else if (c == "\"" || c == "\047") q = c
+                else if (c == "#") return substr(s, 1, i - 1)
+            }
+            return s
+        }
+        BEGIN { n = split(paths, path, " ") }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (kind == "toml" || kind == "broker") line = uncomment(line)
+            else if (line ~ /^[ \t]*#/ || (kind == "unit" && line ~ /^[ \t]*;/)) next
+            key = ""
+            if (kind == "unit" && index(line, "=")) {
+                key = substr(line, 1, index(line, "=") - 1)
+                gsub(/[ \t]/, "", key)
+                value = substr(line, index(line, "=") + 1)
+            }
+            optional_key = key ~ /^(ReadWritePaths|ReadOnlyPaths|InaccessiblePaths|ExecPaths|NoExecPaths|BindPaths|BindReadOnlyPaths|EnvironmentFile|WorkingDirectory|ReadWriteDirectories|ReadOnlyDirectories|InaccessibleDirectories)$/
+            for (p = 1; p <= n; p++) {
+                if (!has_path(line, path[p])) continue
+                cls = "ref"
+                if (optional_key) {
+                    cls = "optional"
+                    m = split(value, tok, /[ \t]+/)
+                    for (t = 1; t <= m; t++) {
+                        v = tok[t]
+                        gsub(/["\047]/, "", v)
+                        if (has_path(v, path[p]) && v !~ /^\+?-/) cls = "ref"
+                    }
+                }
+                hit(cls, path[p])
+            }
+            if (kind == "tmpfiles") {
+                m = split(line, tok, /[ \t]+/)
+                first = tok[1] == "" ? 2 : 1
+                for (t = first + 3; t <= first + 4 && t <= m; t++)
+                    if (old_user(tok[t]) != "") hit("ref", "user or group " old_user(tok[t]))
+            }
+            if (key ~ /^(User|Group|SupplementaryGroups|SocketUser|SocketGroup)$/) {
+                m = split(value, tok, /[ \t]+/)
+                for (t = 1; t <= m; t++)
+                    if (old_user(tok[t]) != "") hit("ref", key "=" old_user(tok[t]))
+            }
+            if (key ~ /^(After|Before|Wants|Requires|Requisite|BindsTo|PartOf|Upholds|Conflicts)$/) {
+                m = split(value, tok, /[ \t]+/)
+                for (t = 1; t <= m; t++)
+                    if (tok[t] == "sandbox-broker.service" || tok[t] == "sb-cap.service" || tok[t] == "sb-runner.service") hit("ref", "unit " tok[t])
+            }
+            if (kind == "toml" || kind == "broker") {
+                if (line ~ /(uid|gid|user|group)["\047]?[ \t]*=[ \t]*["\047](sandbox-broker|sb-cap)["\047]/)
+                    hit("ref", "an old user or group name")
+            }
+            if (kind == "broker") {
+                # The table, or the same as a dotted or inline key, which is only that above the first header.
+                if (line ~ /^[ \t]*\[\[?[ \t]*agents[ \t]*[].]/ || (!in_table && line ~ /^[ \t]*agents[ \t]*[.=]/)) hit("ref", "[agents.<name>], now [clients.<name>]")
+                if (line ~ /^[ \t]*\[/) in_table = 1
+                if (line ~ /(^|[ \t{,.])share_agent_uid[ \t]*=/) hit("ref", "share_agent_uid, now share_client_uid")
+            }
+        }
+    ' < "$file"
+}
+
+# True when the unit is disabled and not running, as far as this run can tell: what it names
+# then does no harm. Under --root DIR nothing runs; a unit nothing wants, with an [Install]
+# section to be enabled by, counts as disabled. A template's instances cannot be told: never.
+old_unit_idle() {
+    local unit="$1" state f
+    case "$unit" in *@*|service) return 1 ;; esac
+    if [ -n "$ROOT" ]; then
+        for f in "${ROOT}/etc/systemd/system/"*.wants/"$unit" "${ROOT}/etc/systemd/system/"*.requires/"$unit"; do
+            if path_present "$f"; then
+                return 1
             fi
         done
-        if [ -z "$ROOT" ] && command -v findmnt >/dev/null 2>&1; then
-            mounts=$(findmnt -rn -o TARGET 2>/dev/null | grep -E '^/var/lib/(sb-runner|sandbox-broker|sb-cap)(/|$)' || true)
-            if [ -n "$mounts" ]; then
-                MIG_PROBLEMS+=("something is mounted under the old state directories (a guest's jail?): $(printf '%s' "$mounts" | tr '\n' ' ')")
+        for f in "${ROOT}/etc/systemd/system/${unit}" "${ROOT}/usr/lib/systemd/system/${unit}"; do
+            if [ -f "$f" ]; then
+                grep -q '^\[Install\]' "$f"
+                return
             fi
+        done
+        return 1
+    fi
+    command -v systemctl >/dev/null 2>&1 || return 1
+    state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+    [ "$state" = "disabled" ] || return 1
+    state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
+    [ "$state" = "inactive" ] || [ "$state" = "failed" ]
+}
+
+# One file into OLD_REFS and OLD_NOTES. $3, a unit's name, when the file is a unit's.
+old_names_collect() {
+    local kind="$1" file="$2" unit="${3:-}" line cls what idle=0 read_from="$2"
+    # An absolute link under --root DIR is that root's file, not the host's.
+    if [ -n "$ROOT" ] && [ -L "$file" ]; then
+        local target
+        target=$(readlink "$file")
+        case "$target" in /*) read_from="${ROOT}${target}" ;; esac
+    fi
+    [ -f "$read_from" ] && [ -r "$read_from" ] || return 0
+    if [ -n "$unit" ] && old_unit_idle "$unit"; then
+        idle=1
+    fi
+    while IFS=$'\t' read -r line cls what; do
+        if [ "$cls" = "optional" ]; then
+            OLD_NOTES+=("${file}:${line}: ${what} (optional: the path starts with -)")
+        elif [ "$idle" -eq 1 ]; then
+            OLD_NOTES+=("${file}:${line}: ${what} (${unit} is disabled and not running)")
+        else
+            OLD_REFS+=("${file}:${line}: ${what}")
         fi
+    done < <(old_names_in_file "$kind" "$read_from")
+}
+
+# The operator's own files that still use an old name, before anything is changed.
+old_names_scan() {
+    OLD_REFS=()
+    OLD_NOTES=()
+    local f dir unit name
+    for dir in "${ROOT}/etc/hostside"*/; do
+        [ -d "$dir" ] || continue
+        while IFS= read -r f; do
+            if [ "$f" = "${ROOT}/etc/hostside/config.toml" ]; then
+                old_names_collect broker "$f"
+            else
+                old_names_collect toml "$f"
+            fi
+        done < <(find -L "$dir" -type f -name '*.toml' 2>/dev/null | LC_ALL=C sort)
+    done
+    for f in "${ROOT}/etc/tmpfiles.d/"*.conf; do
+        case "${f##*/}" in
+            # This run replaces the first two; the third is the move's, judged where it is removed.
+            hostside.conf|hostside-gateway.conf|hostside-compat.conf) continue ;;
+        esac
+        old_names_collect tmpfiles "$f"
+    done
+    for f in "${ROOT}/etc/systemd/system/"*; do
+        name="${f##*/}"
+        case "$name" in
+            hostsided.service|hostside-runner.service|hostside-gateway.service) continue ;;
+            *.service|*.socket|*.mount|*.automount|*.timer|*.path|*.target|*.slice|*.scope|*.swap) ;;
+            *) continue ;;
+        esac
+        old_names_collect unit "$f" "$name"
+    done
+    for dir in "${ROOT}/etc/systemd/system/"*.d; do
+        [ -d "$dir" ] || continue
+        unit="${dir##*/}"
+        unit="${unit%.d}"
+        for f in "$dir"/*.conf; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            # The move took the drop-ins along; one still under an old name applies only
+            # through the alias link, which goes.
+            case " ${OLD_UNITS[*]} " in
+                *" ${unit} "*) OLD_REFS+=("${f}:1: a drop-in of the old unit name ${unit}: move it to the new name's directory") ;;
+                *) old_names_collect unit "$f" "$unit" ;;
+            esac
+        done
+    done
+}
+
+# Prints what old_names_scan found; fails when something must be changed first.
+old_names_report() {
+    local item
+    if [ "${#OLD_NOTES[@]}" -gt 0 ]; then
+        printf 'note: old names that do no harm, left as they are:\n' >&2
+        for item in "${OLD_NOTES[@]}"; do
+            printf '  %s\n' "$item" >&2
+        done
+    fi
+    [ "${#OLD_REFS[@]}" -gt 0 ] || return 0
+    printf 'error: these files still use a name that this release does not read:\n' >&2
+    for item in "${OLD_REFS[@]}"; do
+        printf '  %s\n' "$item" >&2
+    done
+    printf 'Change each to the new name (docs/install.md, "Upgrading"), then run this again.\n' >&2
+    return 1
+}
+
+# What stops an upgrade: a host that never moved, or else the operator's files that still use an
+# old name. Says which, and fails.
+old_names_check() {
+    legacy_scan
+    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
+        legacy_refusal
+        return 1
+    fi
+    old_names_scan
+    old_names_report
+}
+
+# True when the file is a compat snippet as hostside shipped it (L lines at first, L+ later):
+# those three lines and nothing else but comments.
+old_snippet_is_shipped() {
+    local got want
+    got=$(sed -e '/^[[:space:]]*#/d' -e 's/[[:space:]]\{1,\}/ /g' -e 's/^ //' -e 's/ $//' -e '/^$/d' -e 's/^L+ /L /' "$1" | LC_ALL=C sort)
+    want=$(printf '%s\n' 'L /run/sandbox-broker - - - - hostside' 'L /run/sb-cap - - - - hostside-gateway' 'L /run/sb-runner - - - - hostside-runner' | LC_ALL=C sort)
+    [ "$got" = "$want" ]
+}
+
+old_removed() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'Would remove %s (left by the move from the old names).\n' "$1"
+    else
+        printf 'Removed %s (left by the move from the old names).\n' "$1"
     fi
 }
 
-# Step 1 to 3 of the move: stop, rename the users, move the directories. All of them with
-# the services stopped, each one idempotent (a directory moves only while the old one is a
-# real directory), so a run that stopped half way is finished by the same command again.
-migrate_apply() {
-    local pair old new home unit_state abs_root="" pfx=() uid gid
+old_left() {
+    printf 'Left alone, yours: %s.\n' "$1"
+}
+
+# Removes what the move left, and nothing else: a link only with the move's own target, the
+# snippet only as shipped, a second name only for the same uid or gid. No home directory and no
+# file of a user's goes with it, and nothing is removed recursively. Each step looks before it
+# acts, so a run that stopped part way is finished by the next one.
+old_names_remove() {
+    local pair rel dst target old new snippet="${ROOT}/etc/tmpfiles.d/hostside-compat.conf"
+    local userdel_bin="" groupdel_bin="" abs_root="" pfx=()
     if [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
         abs_root=$(cd "$ROOT" && pwd)
         pfx=(--prefix "$abs_root")
     fi
-    MIG_WAS_ENABLED=()
-    MIG_WAS_ACTIVE=()
-    MIG_STATE_USERS=()
-    if [ -f "${ROOT}${MIG_STATE}" ]; then
-        # A move that stopped part way: the units are stopped and disabled by now, so what they were
-        # is what the first run wrote down, not what is asked now.
-        migrate_state_load
-        mlog "finishing a move that stopped part way: state read from ${ROOT}${MIG_STATE}, written $(stat -c %y "${ROOT}${MIG_STATE}" 2>/dev/null || echo '?'); will enable: ${MIG_WAS_ENABLED[*]:-nothing}; will start: ${MIG_WAS_ACTIVE[*]:-nothing}"
-    else
-        for pair in "${MIG_UNITS[@]}"; do
-            old=${pair%%:*}
-            new=${pair#*:}
-            if [ ! -e "${ROOT}/etc/systemd/system/${old}" ] || [ -L "${ROOT}/etc/systemd/system/${old}" ]; then
-                continue
-            fi
-            unit_state=$(unit_enabled_state "$old" || true)
-            if [ "$unit_state" = "enabled" ]; then
-                MIG_WAS_ENABLED+=("$new")
-            fi
-            if [ -z "$ROOT" ] && systemctl is-active --quiet "$old" 2>/dev/null; then
-                MIG_WAS_ACTIVE+=("$new")
-            fi
-        done
-        for pair in "${MIG_USERS[@]}"; do
-            old=${pair%%:*}
-            new=${pair#*:}
-            new=${new%%:*}
-            if user_exists "$old" && ! user_exists "$new"; then
-                MIG_STATE_USERS+=("$old")
-            fi
-        done
-        migrate_state_save
+
+    # The snippet first: it would make the /run links again.
+    if [ -f "$snippet" ] && [ ! -L "$snippet" ] && old_snippet_is_shipped "$snippet"; then
+        run_cmd rm -f "$snippet"
+        old_removed "$snippet"
+    elif path_present "$snippet"; then
+        old_left "${snippet} is not as hostside shipped it"
     fi
-    for pair in "${MIG_UNITS[@]}"; do
-        old=${pair%%:*}
-        if [ ! -e "${ROOT}/etc/systemd/system/${old}" ] || [ -L "${ROOT}/etc/systemd/system/${old}" ]; then
-            continue
-        fi
-        unit_state=$(unit_enabled_state "$old" || true)
-        if [ -z "$ROOT" ]; then
-            run_cmd systemctl stop "$old"
-            if [ "$unit_state" = "enabled" ]; then
-                run_cmd systemctl disable "$old"
-            fi
-        else
-            run_cmd rm -f "${ROOT}/etc/systemd/system/multi-user.target.wants/${old}"
-        fi
-        mlog "stopped and disabled ${old}"
-        migrate_fail_point mid-stop
-    done
-    migrate_fail_point after-stop
-    for pair in "${MIG_USERS[@]}"; do
-        old=${pair%%:*}
-        new=${pair#*:}
-        home=${new#*:}
-        new=${new%%:*}
-        local renamed=0
-        if user_exists "$old" && ! user_exists "$new"; then
-            uid=$(resolve_uid "$old")
-            gid=$(passwd_gid "$old")
-            if group_exists "$old" && ! group_exists "$new"; then
-                run_cmd groupmod "${pfx[@]}" -n "$new" "$old"
-            fi
-            migrate_fail_point after-groupmod
-            run_cmd usermod "${pfx[@]}" -l "$new" -d "$home" "$old"
-            migrate_fail_point after-usermod
-            renamed=1
-        elif migrate_state_has_user "$old" && user_exists "$new"; then
-            # Renamed by the run that stopped: only the second name may be missing.
-            uid=$(resolve_uid "$new")
-            gid=$(passwd_gid "$new")
-            renamed=1
-        fi
-        if [ "$renamed" -eq 1 ]; then
-            # The old names stay as a second name for the same uid and gid until 0.4.0: the
-            # operator's own files (runner.toml `uid = "sandbox-broker"`, tmpfiles lines naming
-            # the user) still resolve. The new name is first in /etc/passwd, so a uid is shown as it.
-            if ! group_exists "$old"; then
-                run_cmd groupadd "${pfx[@]}" -o -g "$gid" "$old"
-            fi
-            if ! user_exists "$old"; then
-                run_cmd useradd "${pfx[@]}" -o -u "$uid" -g "$gid" -M -N -d /nonexistent -s /usr/sbin/nologin -c "compat(HS-36) the old name of ${new}" "$old"
-            fi
-            mlog "user and group ${old} are now ${new} (uid ${uid}, gid ${gid} kept); ${old} stays as a second name for them through 0.3.x and is removed in 0.4.0"
-        fi
-    done
-    for pair in "${MIG_DIRS[@]}"; do
-        old=${pair%%:*}
-        new=${pair#*:}
-        if [ -d "${ROOT}${old}" ] && [ ! -L "${ROOT}${old}" ]; then
-            if [ -d "${ROOT}${new}" ] && [ ! -L "${ROOT}${new}" ]; then
-                run_cmd rmdir "${ROOT}${new}"
-            fi
-            run_cmd mv -T "${ROOT}${old}" "${ROOT}${new}"
-            mlog "moved ${ROOT}${old} to ${ROOT}${new}"
-        fi
-    done
-}
 
-# After the new files are in: drop the old ones, leave the links, bring back what ran.
-# Under --dry-run nothing has moved yet: a path that the move would take away (an old directory it
-# moves, an old file it deletes, an old /opt directory it empties and removes) is gone for what comes
-# after it, as it is in the real run, so the dry run lists the same links.
-migrate_removes() {
-    local rel="$1" x names
-    [ "$DRY_RUN" -eq 1 ] || return 1
-    [ -L "${ROOT}${rel}" ] && return 1
-    for x in "${MIG_DIRS[@]}"; do
-        [ "${x%%:*}" = "$rel" ] && [ -d "${ROOT}${rel}" ] && return 0
-    done
-    for x in "${MIG_OLD_FILES[@]}"; do
-        [ "$x" = "$rel" ] && [ -f "${ROOT}${rel}" ] && return 0
-    done
-    for x in "${MIG_OLD_OPT_DIRS[@]}"; do
-        if [ "$x" = "$rel" ] && [ -d "${ROOT}${rel}" ]; then
-            case "$rel" in
-                /opt/sandbox-broker) names="sandbox-broker" ;;
-                /opt/sb-runner) names="sb-runner sb-proxy sb-cap-front jailer firecracker" ;;
-                *) names="sb-cap" ;;
-            esac
-            dir_has_unmanaged "${ROOT}${rel}" "$names" || return 0
-        fi
-    done
-    return 1
-}
-
-migrate_finish() {
-    local pair old new rel dst target u opt names
-    # An operator's drop-in is keyed by the unit's name: it goes with the unit.
-    for pair in "${MIG_UNITS[@]}"; do
-        old=${pair%%:*}
-        new=${pair#*:}
-        if [ -d "${ROOT}/etc/systemd/system/${old}.d" ] && [ ! -L "${ROOT}/etc/systemd/system/${old}.d" ] && [ ! -e "${ROOT}/etc/systemd/system/${new}.d" ]; then
-            run_cmd mv -T "${ROOT}/etc/systemd/system/${old}.d" "${ROOT}/etc/systemd/system/${new}.d"
-            mlog "moved the drop-ins of ${old} to ${new}.d (in ${ROOT}/etc/systemd/system)"
-        fi
-    done
-    for rel in "${MIG_OLD_FILES[@]}"; do
-        dst="${ROOT}${rel}"
-        # Never through a link of the old directory's: that is the new file.
-        if [ -f "$dst" ] && [ ! -L "$dst" ] && [ ! -L "$(dirname "$dst")" ]; then
-            run_cmd rm -f "$dst"
-        fi
-    done
-    for opt in "${MIG_OLD_OPT_DIRS[@]}"; do
-        if [ -d "${ROOT}${opt}" ] && [ ! -L "${ROOT}${opt}" ]; then
-            case "$opt" in
-                /opt/sandbox-broker) names="sandbox-broker" ;;
-                /opt/sb-runner) names="sb-runner sb-proxy sb-cap-front jailer firecracker" ;;
-                *) names="sb-cap" ;;
-            esac
-            if dir_has_unmanaged "${ROOT}${opt}" "$names"; then
-                mlog "kept ${ROOT}${opt}: something of yours is in it"
-            else
-                run_cmd rmdir "${ROOT}${opt}"
-            fi
-        fi
-    done
-    migrate_fail_point after-opt-rmdir
-    for pair in "${MIG_LINKS[@]}"; do
+    for pair in "${OLD_LINKS[@]}"; do
         rel=${pair%%:*}
         target=${pair#*:}
         dst="${ROOT}${rel}"
-        if { [ -e "$dst" ] || [ -L "$dst" ]; } && ! migrate_removes "$rel"; then
-            continue
+        if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$target" ]; then
+            run_cmd rm -f "$dst"
+            old_removed "the link ${dst} -> ${target}"
+        elif path_present "$dst"; then
+            old_left "${dst} is not the link the move made"
         fi
-        if [ -e "$(dirname "$dst")" ] || [ "$DRY_RUN" -eq 1 ]; then
-            run_cmd ln -s "$target" "$dst"
+    done
+
+    for pair in "${OLD_USERS[@]}"; do
+        old=${pair%%:*}
+        new=${pair#*:}
+        local new_gid="" old_gid="" group_is_second=0
+        if group_exists "$old"; then
+            old_gid=$(resolve_gid "$old")
+            new_gid=$(resolve_gid "$new")
+            if [ -n "$new_gid" ] && [ "$old_gid" = "$new_gid" ]; then
+                group_is_second=1
+            fi
+        fi
+        if user_exists "$old"; then
+            if ! user_exists "$new" || [ "$(resolve_uid "$old")" != "$(resolve_uid "$new")" ]; then
+                old_left "the user ${old} does not have the uid of ${new}"
+            elif [ -n "$old_gid" ] && [ "$group_is_second" -eq 0 ] && [ "$(passwd_gid "$old")" = "$old_gid" ]; then
+                # userdel takes a user's own group with it, and this one is not a second name.
+                old_left "the user ${old}, whose group ${old} does not have the gid of ${new}"
+            elif ! userdel_bin=$(find_sbin_cmd userdel); then
+                old_left "the user ${old}: userdel is not installed"
+            # -f: the uid is in use by the running services, and userdel refuses a busy one.
+            # Only the name goes; without -r no file does.
+            elif run_cmd "$userdel_bin" "${pfx[@]}" -f "$old"; then
+                old_removed "the user name ${old}, a second name for ${new}"
+            else
+                old_left "the user ${old}: userdel failed"
+            fi
+        fi
+        if [ -n "$old_gid" ]; then
+            if [ "$group_is_second" -eq 0 ]; then
+                old_left "the group ${old} does not have the gid of ${new}"
+            elif [ -n "$(group_members "$old")" ]; then
+                old_left "the group ${old} has members ($(group_members "$old")), who reach ${new}'s files through it: add them to ${new}, take them out of ${old}, and run this again"
+            elif ! group_exists "$old"; then
+                old_removed "the group name ${old}, a second name for ${new}"
+            elif ! groupdel_bin=$(find_sbin_cmd groupdel); then
+                old_left "the group ${old}: groupdel is not installed"
+            # -f: the gid is the primary group of the new user, which stays.
+            elif run_cmd "$groupdel_bin" "${pfx[@]}" -f "$old"; then
+                old_removed "the group name ${old}, a second name for ${new}"
+            else
+                old_left "the group ${old}: groupdel failed"
+            fi
         fi
     done
-    mlog "links for the old names of the paths, the units and the binaries (compat(HS-36)), kept through 0.3.x and removed in 0.4.0"
-    ensure_dir 0755 root root /etc/tmpfiles.d
-    install_upgrade 0644 "${REPO_ROOT}/deploy/hostside-compat.tmpfiles.conf" /etc/tmpfiles.d/hostside-compat.conf
-    if [ -n "$ROOT" ]; then
-        run_cmd systemd-tmpfiles --root "$ROOT" --create "${ROOT}/etc/tmpfiles.d/hostside-compat.conf"
-    else
-        run_cmd systemd-tmpfiles --create /etc/tmpfiles.d/hostside-compat.conf
-        run_cmd systemctl daemon-reload
-    fi
-    for u in "${MIG_WAS_ENABLED[@]}"; do
-        if [ -n "$ROOT" ]; then
-            run_cmd ln -sf "/etc/systemd/system/${u}" "${ROOT}/etc/systemd/system/multi-user.target.wants/${u}"
-        else
-            run_cmd systemctl enable "$u"
+
+    for rel in "${OLD_UNITS[@]}"; do
+        dst="${ROOT}/etc/systemd/system/${rel}.d"
+        if path_present "$dst"; then
+            old_left "${dst} is a drop-in directory of an old unit name"
         fi
-        mlog "enabled ${u}"
     done
-    local -a started=()
-    for u in hostside-gateway.service hostside-runner.service hostsided.service; do
-        case " ${MIG_WAS_ACTIVE[*]:-} " in
-            *" ${u} "*)
-                run_cmd systemctl start "$u"
-                mlog "started ${u} (it was running)"
-                started+=("$u")
-                ;;
-        esac
-    done
-    # A unit that was running and is not running now is the one thing the move cannot undo for
-    # you: say so, with what to look at, and end non-zero once the summary is out.
-    # HOSTSIDE_MIGRATE_WAIT is the seconds to wait for each (20 by default).
-    if [ "$DRY_RUN" -eq 0 ] && [ -z "$ROOT" ]; then
-        local waited wait_max=${HOSTSIDE_MIGRATE_WAIT:-20}
-        # A value that is not a whole number of seconds would make `-ge` fail on
-        # every pass, and the wait would never end: take the default and say so.
-        case "$wait_max" in
-            ''|*[!0-9]*)
-                echo "install.sh: HOSTSIDE_MIGRATE_WAIT is not a whole number of seconds ('$wait_max'); waiting 20 s for each unit" >&2
-                wait_max=20 ;;
-        esac
-        for u in "${started[@]}"; do
-            waited=0
-            until systemctl is-active --quiet "$u" 2>/dev/null; do
-                if [ "$waited" -ge "$wait_max" ]; then
-                    MIG_FAILED+=("$u")
-                    break
-                fi
-                sleep 1
-                waited=$((waited + 1))
-            done
-        done
-    fi
-    # The move is done: what it remembered for a re-run is not needed.
-    if [ "$DRY_RUN" -eq 0 ]; then
-        rm -f "${ROOT}${MIG_STATE}" "${ROOT}${MIG_STATE}.tmp"
-    fi
 }
-
-# What a unit that did not come up gets: its journal, and the way on. The files stay moved.
-migrate_failed_report() {
-    local u
-    [ "${#MIG_FAILED[@]}" -gt 0 ] || return 0
-    for u in "${MIG_FAILED[@]}"; do
-        printf 'error: %s was running before the move and is not running now.\n' "$u" >&2
-        printf '  journalctl -u %s -n 20 --no-pager:\n' "$u" >&2
-        journalctl -u "$u" -n 20 --no-pager >&2 2>&1 || true
-    done
-    printf 'The move itself is done and is not rolled back: the files, users and links are under the new names.\n' >&2
-    printf 'Read the journal above, fix what it says (a config that names an old path or user is the likely cause: --check says which), then:\n' >&2
-    for u in "${MIG_FAILED[@]}"; do
-        printf '       sudo systemctl restart %s\n' "$u" >&2
-    done
-    return 1
-}
-
-# The closing summary of a migration, the same in a --dry-run and in the real run: what the move did
-# to the configs, the keys and the state, and which units it enabled and started again. It stands in
-# for the first-install and upgrade summaries, which speak of configs to write and units to enable.
-migrate_summary() {
-    local u kept="" off="" started=""
-    for u in hostside-gateway.service hostside-runner.service hostsided.service; do
-        case " ${MIG_WAS_ENABLED[*]:-} " in
-            *" ${u} "*) kept+="${kept:+, }${u%.service}" ;;
-            *) off+="${off:+, }${u%.service}" ;;
-        esac
-        case " ${MIG_WAS_ACTIVE[*]:-} " in
-            *" ${u} "*) started+="${started:+, }${u%.service}" ;;
-        esac
-    done
-    cat <<EOF
-Installed hostside over the install under the old names. No config file was written:
-your configs, keys and state were moved to ${ROOT}/etc/hostside, ${ROOT}/etc/hostside-gateway,
-${ROOT}/var/lib/hostside, ${ROOT}/var/lib/hostside-runner and ${ROOT}/var/lib/hostside-gateway, and the old paths link there.
-Units, sysusers and project tmpfiles snippets are replaced on every install;
-customize a unit via a drop-in (\`sudo systemctl edit <unit>\`).
-EOF
-    printf 'Enabled again: %s.\n' "${kept:-none}"
-    if [ -n "$started" ]; then
-        printf 'Started again (they were running): %s.\n' "$started"
-    else
-        printf 'Nothing was started: none of the units was running (or the units cannot be asked under --root).\n'
-    fi
-    if [ -n "$off" ]; then
-        printf 'Not enabled before, and left so: %s. Enable and start those you use, when you use them.\n' "$off"
-    fi
-    printf 'Check the configs: sudo scripts/install.sh --check\n'
-}
-
-migrate_report() {
-    local l
-    if [ "${#MIG_LOG[@]}" -gt 0 ]; then
-        printf 'Moved from the old names (sandbox-broker, sb-runner, sb-cap):\n'
-        for l in "${MIG_LOG[@]}"; do
-            printf '  %s\n' "$l"
-        done
-        printf 'Your own files that still name an old path or user (tmpfiles lines, configs) keep working through 0.3.x and stop in 0.4.0; --check says which.\n\n'
-    fi
-}
-
-# compat(HS-36), HS-70: the running kernel's initramfs, built before the move, still carries the old
-# tmpfiles snippets. Its systemd-tmpfiles runs at boot, before the root's, and makes the old /run
-# directories first. A warning only: the rebuild is named, never run. Live / only (under --root DIR
-# the image is not the one that boots that root), and quiet when lsinitramfs or the image is absent.
-compat_initramfs_warning() {
-    local img list
-    if [ -n "$ROOT" ] || ! command -v lsinitramfs >/dev/null 2>&1; then
-        return 0
-    fi
-    img="/boot/initrd.img-$(uname -r)"
-    if [ ! -f "$img" ]; then
-        return 0
-    fi
-    list=$(lsinitramfs "$img" 2>/dev/null) || return 0
-    if grep -Fxq -e 'etc/tmpfiles.d/sandbox-broker.conf' -e 'etc/tmpfiles.d/sb-cap.conf' <<<"$list"; then
-        printf 'warning: the initramfs of the running kernel (%s) still carries the old tmpfiles snippets (etc/tmpfiles.d/sandbox-broker.conf or sb-cap.conf), from before the move. At boot it makes the old /run directories before the root'"'"'s snippets run. Rebuild it (sudo update-initramfs -u on Debian and Ubuntu), then reboot when you can. install.sh did not rebuild it.\n' "$img" >&2
-    fi
-}
-# compat(HS-70): a host migrated before HS-70 has the old `L` snippet, and migrate_finish (the only
-# writer) does not run again once no old path is left. A plain install refreshes a snippet that is
-# there and differs from this release's copy, and makes none where there is none (a fresh install
-# that never migrated gets no compat links). Called only with no legacy path found: a run that
-# migrates leaves the snippet to migrate_finish, after the old paths are gone.
-compat_snippet_refresh() {
-    local src="${REPO_ROOT}/deploy/hostside-compat.tmpfiles.conf"
-    local dst="${ROOT}/etc/tmpfiles.d/hostside-compat.conf"
-    # A regular file only: a link, a directory or nothing is left as it is.
-    if [ ! -f "$dst" ] || [ -L "$dst" ] || cmp -s "$src" "$dst"; then
-        return 0
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] /etc/tmpfiles.d/hostside-compat.conf differs from this release: a real run refreshes it\n'
-    else
-        printf 'refreshed /etc/tmpfiles.d/hostside-compat.conf: it differed from this release'"'"'s copy (deploy/hostside-compat.tmpfiles.conf)\n'
-    fi
-    install_upgrade 0644 "$src" /etc/tmpfiles.d/hostside-compat.conf
-    if [ -n "$ROOT" ]; then
-        run_cmd systemd-tmpfiles --root "$ROOT" --create "$dst"
-    else
-        run_cmd systemd-tmpfiles --create /etc/tmpfiles.d/hostside-compat.conf
-    fi
-}
-# ---- end of compat(HS-36)
+# ---- end of the names of before 0.3
 
 # ---- --starter (docs/proposals/0017, section 5)
 
@@ -2271,33 +2114,12 @@ run_install() {
         return 1
     fi
 
-    # compat(HS-36): a host with the old names is moved with --migrate, and refused without it.
-    legacy_scan
-    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
-        if [ "$MIGRATE" -eq 0 ]; then
-            migrate_refusal
-            exit 2
-        fi
-        migrate_preflight
-        if [ "${#MIG_PROBLEMS[@]}" -gt 0 ]; then
-            local mp
-            for mp in "${MIG_PROBLEMS[@]}"; do
-                printf 'error: %s\n' "$mp" >&2
-            done
-            exit 2
-        fi
-        if [ -n "$RELEASE_VERSION" ]; then
-            release_ready || return 1
-        fi
-        migrate_apply
-    elif [ "$MIGRATE" -eq 1 ]; then
-        printf 'note: --migrate: no install under the old names was found; this is an ordinary install\n'
-    fi
-    if [ -n "$RELEASE_VERSION" ] && [ "${#LEGACY_FOUND[@]}" -eq 0 ]; then
+    # Before anything is changed, or fetched.
+    old_names_check || exit 2
+    if [ -n "$RELEASE_VERSION" ]; then
         release_ready || return 1
     fi
-    # After the fetch and the build: a run that stops there has made nothing. (A root that is
-    # not there yet holds no old install for --migrate to have moved.)
+    # After the fetch and the build: a run that stops there has made nothing.
     if [ -n "$ROOT" ] && [ ! -d "$ROOT" ]; then
         run_cmd install -d -o 0 -g 0 -m 0755 "$ROOT"
     fi
@@ -2518,9 +2340,8 @@ run_install() {
     install_upgrade 0644 "${deploy_dir}/hostside-gateway.tmpfiles.conf" /etc/tmpfiles.d/hostside-gateway.conf
     install_clients_tmpfiles
     install_cap_callers_tmpfiles
-    if [ "${#LEGACY_FOUND[@]}" -eq 0 ]; then
-        compat_snippet_refresh
-    fi
+    # After the new files are in, and before anything is started.
+    old_names_remove
 
     if [ -n "$ROOT" ]; then
         run_cmd systemd-tmpfiles --root "$ROOT" --create \
@@ -2547,17 +2368,8 @@ run_install() {
     # 6. The three configs against each other (HS-8), on the live / when the broker's is there.
     run_hostside_check
 
-    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
-        migrate_finish
-    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '\n[dry-run] nothing was done; a real run would end with this summary:\n'
-    fi
-    migrate_report
-    if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
-        migrate_summary
-        staged_note
-        return 0
     fi
     if [ -n "$existing" ]; then
         # Which units are enabled, for the advice: known on a live / (systemctl) and
@@ -2699,8 +2511,8 @@ run_uninstall() {
         hostside-gateway
     )
 
-    # compat(HS-36): the old names, when any of them is there: an install not yet moved by
-    # --migrate, or what a move leaves until 0.4.0 (links, aliases, one tmpfiles file).
+    # Deliberate, not compat: the old names, when any of them is there, so that a host that never
+    # moved, or one with what the move left, can be cleaned up.
     local compat_there=0 cpath pair
     for cpath in /etc/systemd/system/sandbox-broker.service /etc/systemd/system/sb-runner.service /etc/systemd/system/sb-cap.service \
         /etc/tmpfiles.d/hostside-compat.conf /etc/sandbox-broker /etc/sb-cap /var/lib/sandbox-broker /var/lib/sb-runner /var/lib/sb-cap \
@@ -2720,7 +2532,7 @@ run_uninstall() {
         managed_opt_names[0]="hostsided hostside-check sandbox-broker"
         managed_opt_names[1]="hostside-runner hostside-proxy hostside-gateway-front jailer firecracker sb-runner sb-proxy sb-cap-front"
         managed_opt_names[2]="hostside-gateway sb-cap"
-        managed_files+=("${MIG_OLD_FILES[@]}" /etc/tmpfiles.d/hostside-compat.conf)
+        managed_files+=("${OLD_FILES[@]}" /etc/tmpfiles.d/hostside-compat.conf)
         for cpath in /opt/sandbox-broker /opt/sb-runner /opt/sb-cap; do
             if [ -L "${ROOT}${cpath}" ]; then
                 managed_files+=("$cpath")
@@ -2834,9 +2646,9 @@ run_uninstall() {
     local kept_nonempty_dirs=()
     local unlinked_symlinks=()
     local failures=()
-    # compat(HS-48): what a --migrate that stopped part way left (its state file) is not for a host without the install.
+    # What a --migrate of 0.3 that stopped part way left is not for a host without the install.
     if [ "$DRY_RUN" -eq 0 ]; then
-        rm -f "${ROOT}${MIG_STATE}" "${ROOT}${MIG_STATE}.tmp"
+        rm -f "${ROOT}${OLD_STATE}" "${ROOT}${OLD_STATE}.tmp"
     fi
 
     # 1. Stop and disable units (skipped when --root DIR is set).
@@ -2978,7 +2790,7 @@ run_uninstall() {
             abs_root=$(cd "$ROOT" && pwd)
         fi
 
-        # The users first, all of them, then the groups: with compat(HS-36) the old and the new
+        # The users first, all of them, then the groups: the old names and the new
         # name share a uid and a gid, and a group is not deleted while a user has it.
         local -A had_group=()
         for u in "${program_users[@]}"; do
@@ -3134,11 +2946,5 @@ elif [ "$MODE" = "uninstall" ]; then
 else
     nonroot_dry_run_note
     run_install
-    # compat(HS-36): the initramfs warning at the end of --migrate (every path of it, dry run too)
-    if [ "$MIGRATE" -eq 1 ]; then
-        compat_initramfs_warning
-    fi
-    # compat(HS-36): a unit the migration started that did not come up
-    migrate_failed_report
     nonroot_dry_run_note
 fi

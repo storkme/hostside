@@ -39,11 +39,25 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # main's history, for the step below
-      # A release is of what main holds: a tag put on a branch or a pull request's commit by
+      # A release is of what main holds, or, for a patch release, of what its own branch
+      # release-X.Y.Z holds: a tag put on another branch or a pull request's commit by
       # mistake stops here. It is no guard against whoever may push tags, as a tag runs its
       # own commit's copy of this file: that is the repository's tag rules' to hold.
-      - name: the tagged commit is on main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      # A tag's name is never put into the script: it is read from the environment.
+      - name: the commit is one a release is cut from
+        shell: bash
+        run: |
+          on() { git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$1"; }
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+            on main || { echo "a trial is run from main only" >&2; exit 1; }
+            exit 0
+          fi
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "the tag is not of the form vX.Y.Z" >&2
+            exit 1
+          fi
+          branch="release-${GITHUB_REF_NAME#v}"
+          on main || on "$branch" || { echo "the tagged commit is on neither main nor $branch" >&2; exit 1; }
       - name: the tag is the version
         if: github.event_name == 'push'
         run: |

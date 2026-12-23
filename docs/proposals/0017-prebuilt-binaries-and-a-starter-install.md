@@ -93,6 +93,7 @@ The release must be built so the host programs load on Ubuntu 22.04 and Debian 1
 - **A build attestation** ([GitHub's artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations), which sign with Sigstore's public instance for public repositories). `gh attestation verify <tarball> -R storkme/hostside` says which workflow and commit made the file. Optional for the user; the docs show it.
 - **A smoke test in the same workflow** before anything is published: unpack on a clean runner, `install.sh --starter`, boot a guest, run `uname -a`. The attestation is made only after it passes.
 - **The tag must match** `v` and the version in `Cargo.toml`, or the workflow stops.
+- **The tagged commit must be on `main`**, or, for a patch release, on the branch `release-X.Y.Z` of the tag's own version. A manual trial runs from `main` only.
 
 What the runners offer, from GitHub's pages, none of it tried for this project:
 

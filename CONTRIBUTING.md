@@ -119,7 +119,8 @@ differently, as **Breaking:** and say what to do instead.
 
 Versions are `0.MINOR.PATCH` while hostside is alpha: a minor release may
 break things, and each break is a **Breaking:** row; a patch release only
-fixes. A release is a tag `vX.Y.Z`; the changelog's *Releases* table names
+fixes. A release is a tag `vX.Y.Z`, on a commit of `main` or of a branch
+`release-X.Y.Z` of that very version; the changelog's *Releases* table names
 each one with its date and commit, and a row belongs to the first release
 whose tag holds it. Cutting a release adds its table row; no
 change adds a row for the release it will be in.

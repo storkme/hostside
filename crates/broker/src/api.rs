@@ -1105,12 +1105,8 @@ async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_
         return Err(BrokerError::not_running(row));
     }
     warn!(sandbox = %row.name, what = call.what, "grants swap failed; stopping guest to fail closed");
-    let stopped = app.stop_row(row, crate::end::CUT_NETWORK).await;
-    if stopped {
-        let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
-        app.notice(&row.client, body);
-        app.after_stop(row).await;
-    } else if timed_out {
+    let stopped = app.stop_fail_closed(row, "sweep").await;
+    if !stopped && timed_out {
         error!(sandbox = %row.name, "expired grant could not be removed and guest could not be stopped");
     }
     if timed_out && stopped {
@@ -1131,12 +1127,10 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     // A removed client has no policy from which to construct a safe runner update.
     // Stop its running guest first; stopped rows need no policy to drop names.
     if running && client.is_none() {
-        if !app.stop_row(row, crate::end::CUT_NETWORK).await {
+        if !app.stop_fail_closed(row, "sweep").await {
             error!(sandbox = %row.name, "expired grant could not be removed without client policy and guest could not be stopped");
             return Err(BrokerError::internal());
         }
-        app.notice(&row.client, json!({"type":"stopped", "reason":"sweep", "sandbox":row.name, "persistent":row.persistent}));
-        app.after_stop(row).await;
         running = false;
     }
     if running && row.cap_enabled {
@@ -1148,10 +1142,8 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     let to = with_own(&next, &own_granted);
     let written = app.db().set_grants_scoped(row.id, &to, &scopes, &limits, &until);
     if let Err(e) = written {
-        if running && row.cap_enabled && app.stop_row(row, crate::end::CUT_NETWORK).await {
-            let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
-            app.notice(&row.client, body);
-            app.after_stop(row).await;
+        if running && row.cap_enabled {
+            app.stop_fail_closed(row, "sweep").await;
         }
         return Err(e.into());
     }
@@ -2179,11 +2171,8 @@ async fn sandbox_op(
                 };
                 if applied_maybe {
                     warn!(sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");
-                    if app.stop_row(&row, crate::end::CUT_NETWORK).await {
-                        let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
-                                          "persistent": row.persistent});
-                        app.notice(&row.client, body);
-                        app.after_stop(&row).await;
+                    if app.stop_fail_closed(&row, "sweep").await {
+                        // Stopped, and the client told.
                     } else if let Some(state) = app.runner_of(&row)?.get(row.vm_id.as_deref().unwrap_or("")).await.ok().map(|g| g.state).filter(|s| s != "running") {
                         // The runner ends a guest whose proxy did not confirm a swap itself (its
                         // proxy killed, the guest with it): the stop found it ended or ending,
@@ -2205,12 +2194,21 @@ async fn sandbox_op(
             // while the network is open: the sweep gives it again when the limit it was
             // given under is not the one in force. Deny-all clears it.
             let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
-            app.db().conn.execute(
+            let written = app.db().conn.execute(
                 "UPDATE sandboxes SET profile = ?1, names = ?4, net_since = ?2,
                  net_warned = CASE WHEN ?2 IS NULL THEN 0 ELSE net_warned END
                  WHERE id = ?3",
                 params![profiles::encode(&list), since, row.id, profiles::encode_names(&new_names)],
-            )?;
+            );
+            // The proxy has the new list and the row the one before, whose clock may not run, so
+            // the sweep would never close it: fail closed, as a grants change's write does.
+            if let Err(e) = written {
+                if !app.stop_fail_closed(&row, "sweep").await {
+                    error!(sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
+                           "a profile change's row was not written and the guest could not be stopped: its proxy allows what the asked profile does while its row says the other; stop or revoke it by hand");
+                }
+                return Err(e.into());
+            }
             if row.tainted && !cur.off_deny_all() && since.is_some() {
                 app.tainted_open(&ctx.client, &row.name, &list, &new_names, "moved off deny-all");
             }
@@ -3849,7 +3847,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
     // stopped (fail closed): a booted session never runs on a row that does not say it.
     if let Err(e) = row_write {
         let stopped = if already_running {
-            app.stop_row(&row, crate::end::CUT_NETWORK).await
+            app.stop_fail_closed(&row, "sweep").await
         } else {
             runner.stop(&vm_id).await.is_ok()
         };

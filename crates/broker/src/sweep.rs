@@ -525,29 +525,13 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             if !runner_says_gone(app, &now).await {
                 continue;
             }
-            // A running session lost so ended without counts: an earlier session's are not
-            // kept for it (SPEC.md, *The network counts*); a stopped one's last are its own.
             // What this call moved, not the row as it was read: a client's call to the guest's
             // agent holds no row lock, and may have found it missing and marked the row while
             // the runner was asked above (`App::guest_missing`, which has then said all this).
-            let Ok((ran, other)) = app.db().mark_gone(row.id) else {
-                continue;
-            };
-            if ran + other == 0 {
-                continue;
+            // The action metric counts the pass's own moves, so it is counted here.
+            if app.mark_gone(&now) {
+                act(app, "gone");
             }
-            if ran == 1 {
-                app.count_end(end::GONE, None, Some(&now.name), None);
-                // HS-230: the CPU went with the guest, and no end is recorded for one its
-                // runner no longer has — no `session` audit row, no ledger entry. The metric, with
-                // the `gone` end above, is what says so, once, here at the transition.
-                app.metrics.inc("hostside_usage_lost_total", &[]);
-            }
-            app.room_freed_by(&now.client, now.runner.as_deref(), None);
-            act(app, "gone");
-            let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
-                              "persistent": row.persistent});
-            app.notice(&row.client, body);
             continue;
         };
         // A kept workspace's size is the runner's, read while it is there.
@@ -1053,12 +1037,8 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
                 app.notice(&row.client, body);
             } else {
                 error!(sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
-                if app.stop_row(&row, end::CUT_NETWORK).await {
+                if app.stop_fail_closed(&row, "sweep").await {
                     act(app, "cut_network_stop");
-                    let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name,
-                                      "persistent": row.persistent});
-                    app.notice(&row.client, body);
-                    app.after_stop(&row).await;
                 }
             }
         } else if open >= limit - s.network_warn_secs && row.net_warned != limit {

@@ -383,7 +383,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         // Fail closed, as the sweep's cut is: no swap, no network/caps. The revoked state is
         // already written (F-12); bring the guest down, its own capabilities with it.
         warn!(sandbox = %row.name, "could not cut network/grants on revoke; stopping the guest instead");
-        if !app.stop_row(row, end::CUT_NETWORK).await {
+        if !app.stop_fail_closed(row, "control").await {
             return Err(BrokerError::upstream(format!(
                 "the runner would not take the swap, and {} could not be stopped",
                 row.name
@@ -392,10 +392,6 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         // Stopped, the guest holds nothing; a stop keeps a row's own names (proposal 0016,
         // `R-111`), and a revoke's are gone with it.
         app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
-        let body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
-                          "persistent": row.persistent});
-        app.notice(&row.client, body);
-        app.after_stop(row).await;
         // `own_revoked`: the client's names the stop took (a record's `own` is what is held
         // after, proposal 0016 `R-104`, and after a revoke nothing is).
         let mut details = json!({"by": "control", "reason": "revoke_fallback"});

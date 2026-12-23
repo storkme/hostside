@@ -478,6 +478,26 @@ async fn a_guest_that_ends_before_the_swap_is_resumed_and_not_stopped() {
     assert_eq!(paths.iter().filter(|p| *p == "POST start").count(), 1, "{paths:?}");
 }
 
+/// HS-270: the row write of a running resume that changed the grants fails: the guest is stopped
+/// (fail closed), and the client is told and an unkept sandbox deleted, as at every such stop.
+#[tokio::test]
+async fn a_running_resume_whose_row_is_not_written_says_the_guest_was_stopped() {
+    for (persistent, after) in [(true, "stopped"), (false, "deleted")] {
+        let h = start_with(with_kv).await;
+        let name = h.create("foreman", json!({"persistent": persistent, "grants": []})).await;
+        let id = h.vm_id(&name);
+        h.sql_exec("CREATE TRIGGER fail_row BEFORE UPDATE OF status ON sandboxes WHEN NEW.status = 'running' BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+        let (r, paths) = resume_with_kv(&h, &name).await;
+        assert_eq!((r.status, r.code()), (500, "broker_internal".to_string()), "{}", say(&r));
+        assert!(paths.contains(&"PUT grants".to_string()) && paths.contains(&"POST stop".to_string()), "{paths:?}");
+        let told: Vec<Value> = h.notices("foreman").await.into_iter().filter(|n| n["type"] == "stopped").collect();
+        assert_eq!(told.len(), 1, "persistent {persistent}: one stopped notice: {told:?}");
+        assert_eq!((&told[0]["sandbox"], &told[0]["reason"], &told[0]["persistent"]), (&json!(name), &json!("sweep"), &json!(persistent)));
+        assert_eq!(h.status_of(&name), after, "persistent {persistent}");
+        assert_eq!(h.fake.lock().unwrap().vms.contains_key(&id), persistent, "an unkept guest is deleted with no sweep");
+    }
+}
+
 /// A grant the host refuses is the answer: the guest is not asked for again.
 #[tokio::test]
 async fn a_refused_grant_of_a_running_resume_is_passed_on() {

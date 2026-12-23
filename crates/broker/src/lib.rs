@@ -1509,36 +1509,63 @@ impl App {
         let _ = self.guest_missing(&row);
     }
 
-    /// The runner does not have the row's guest: the row is `gone`.
+    /// The runner does not have the row's guest: the row is `gone`, and the call
+    /// `broker_not_found`, whichever call made the move.
+    pub(crate) fn guest_missing(&self, row: &Row) -> BrokerError {
+        self.mark_gone(row);
+        BrokerError::not_found("sandbox")
+    }
+
+    /// The row to `gone`, for a call's runner that did not have the guest and for the sweep's
+    /// reconcile: counted, logged and told to the client once, by the call that moves it.
+    /// Returns whether this one did; a write the database does not take moves nothing, and the
+    /// next pass finds the row again.
     ///
     /// No end is recorded for such a session (HS-230): no `session` audit row and no ledger
     /// entry — the audit shows only what it held before, and the metric
     /// `hostside_usage_lost_total` (counted here, once, at the transition) with
     /// `hostside_guest_ends_total{reason="gone"}` is what says its CPU went uncharged.
-    pub(crate) fn guest_missing(&self, row: &Row) -> BrokerError {
+    pub(crate) fn mark_gone(&self, row: &Row) -> bool {
         // The end is counted by the transition that makes it, never by the
         // caller's copy of the row, which a watcher or the sweep may have
         // moved on (a `stopped` row's end is already counted): only the
         // UPDATE that finds the row `running` counts, once. That session
         // ended without counts: an earlier one's are not kept for it
         // (SPEC.md, *The network counts*).
-        let (ran, other) = self.db().mark_gone(row.id).unwrap_or((0, 0));
-        let marked = ran + other;
+        let marked = self.db().mark_gone(row.id);
+        let (ran, other) = match marked {
+            Ok(m) => m,
+            Err(e) => {
+                error!(sandbox = %row.name, error = %e, "the runner no longer has this sandbox's guest, and its row was not marked gone");
+                return false;
+            }
+        };
+        if ran + other == 0 {
+            return false;
+        }
         if ran == 1 {
             self.count_end(end::GONE, None, Some(&row.name), None);
-            // HS-230: the session's CPU went with the guest, and no end is recorded for one
-            // its runner no longer has — no `session` audit row, no ledger entry: the audit
-            // shows only what it held before. The metric, with the `gone` end above and the
-            // row's `gone` state, is what says so, once, here at the transition.
             self.metrics.inc("hostside_usage_lost_total", &[]);
         }
-        if marked == 1 {
-            self.room_freed_by(&row.client, row.runner.as_deref(), None);
-            warn!(sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
-            let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
-            self.notice(&row.client, body);
+        self.room_freed_by(&row.client, row.runner.as_deref(), None);
+        warn!(sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
+        let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
+        self.notice(&row.client, body);
+        true
+    }
+
+    /// Fail closed: the guest may hold a network or grants its row does not say, so it is
+    /// stopped, the client told (`reason`: `sweep`, or `control` for an operator's revoke), and
+    /// a sandbox that is not persistent deleted. `false`: this call did not stop it (`stop_row`),
+    /// and nothing was said; what that means is the caller's to log and answer.
+    pub(crate) async fn stop_fail_closed(&self, row: &Row, reason: &'static str) -> bool {
+        if !self.stop_row(row, end::CUT_NETWORK).await {
+            return false;
         }
-        BrokerError::not_found("sandbox")
+        let body = json!({"type": "stopped", "reason": reason, "sandbox": row.name, "persistent": row.persistent});
+        self.notice(&row.client, body);
+        self.after_stop(row).await;
+        true
     }
 
     /// The broker's own stops (the sweep's, a fail-closed stop, the control

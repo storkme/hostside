@@ -908,3 +908,24 @@ async fn an_unknown_profile_names_what_the_client_has() {
     let r = create(&h, "assistant", json!({"profile": "nosuch"})).await;
     assert_eq!(msg(&r), format!("no profile \"nosuch\" for this client (has: {})", has(&st)));
 }
+
+/// HS-270: a profile change the runner took and whose row write fails: the guest is stopped (fail
+/// closed), so it never runs on with a network its row does not say, and the client is told.
+#[tokio::test]
+async fn a_profile_change_whose_row_is_not_written_stops_the_guest() {
+    for (persistent, after) in [(true, "stopped"), (false, "deleted")] {
+        let h = start_with(roomy).await;
+        let name = h.create("chatbot-a", json!({"profiles": ["deny-all"], "persistent": persistent})).await;
+        let id = h.vm_id(&name);
+        h.sql_exec("CREATE TRIGGER fail_profile BEFORE UPDATE OF profile ON sandboxes BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+        let r = set(&h, "chatbot-a", &name, json!({"profiles": ["deps-rust"]})).await;
+        assert_eq!((r.status, r.code()), (500, "broker_internal".to_string()), "{}", text(&r));
+        assert_eq!(h.reqs_to("PUT", "/names").len(), 1, "the runner took the names");
+        assert_eq!(h.status_of(&name), after, "persistent {persistent}");
+        assert_eq!(h.fake.lock().unwrap().vms.get(&id).map(|vm| vm.state.to_string()), persistent.then(|| "stopped".to_string()));
+        assert_eq!(stored(&h, &name), "deny-all", "the row is as it was");
+        let (kinds, ns) = notices_of(&h, "chatbot-a", &name).await;
+        assert_eq!(kinds, ["stopped/sweep"], "{ns:?}");
+        assert_eq!(ns[0]["persistent"], json!(persistent));
+    }
+}

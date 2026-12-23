@@ -153,7 +153,7 @@ image/build.sh                   <span class="hl-comment"># image/out/sandbox-ba
 cargo build --release --locked   <span class="hl-comment"># the whole workspace, never with -p</span>
 </code></pre>
 <p>A build with <code>HOSTSIDE_BUILD_COMMIT</code> set in its environment carries that commit: each
-program's <code>--version</code> and <code>hostside status</code> then say it (<code>hostside 0.3.0 (7d36640)</code>).
+program's <code>--version</code> and <code>hostside status</code> then say it (<code>hostside 0.4.0 (7d36640)</code>).
 In a git checkout, <code>HOSTSIDE_BUILD_COMMIT=$(git rev-parse HEAD | cut -c1-7) cargo build --release --locked</code>
 sets it (the <code>cut</code> gives exactly seven characters on every clone, where <code>--short=7</code> lengthens the
 abbreviation in a clone with an ambiguous prefix, so two clones could stamp different values); a build without it has no commit to show and works the same. The value is 7 to 40
@@ -305,7 +305,7 @@ the host, <code>--uninstall --purge</code> included; delete them when you like.<
 <h3 id="from-a-release-download">From a release download</h3>
 <p>A release download is a tarball per architecture that holds hostside's own
 programs, scripts and deploy files, and none of the kernel, Firecracker or the
-guest image. No release carries one yet; 0.4.0 is meant to be the first. It
+guest image. 0.4.0 is the first release to carry one. It
 needs no Rust and no git. It does need KVM and systemd as above, Docker with
 buildx (running; Ubuntu: <code>sudo apt-get install docker.io docker-buildx</code>), <code>curl</code>, and
 network to fetch from GitHub, Amazon S3 and the places <code>image/Dockerfile</code> downloads from.

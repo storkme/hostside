@@ -68,7 +68,7 @@ cargo build --release --locked   # the whole workspace, never with -p
 ```
 
 A build with `HOSTSIDE_BUILD_COMMIT` set in its environment carries that commit: each
-program's `--version` and `hostside status` then say it (`hostside 0.3.0 (7d36640)`).
+program's `--version` and `hostside status` then say it (`hostside 0.4.0 (7d36640)`).
 In a git checkout, `HOSTSIDE_BUILD_COMMIT=$(git rev-parse HEAD | cut -c1-7) cargo build --release --locked`
 sets it (the `cut` gives exactly seven characters on every clone, where `--short=7` lengthens the
 abbreviation in a clone with an ambiguous prefix, so two clones could stamp different values); a build without it has no commit to show and works the same. The value is 7 to 40
@@ -268,7 +268,7 @@ the host, `--uninstall --purge` included; delete them when you like.
 
 A release download is a tarball per architecture that holds hostside's own
 programs, scripts and deploy files, and none of the kernel, Firecracker or the
-guest image. No release carries one yet; 0.4.0 is meant to be the first. It
+guest image. 0.4.0 is the first release to carry one. It
 needs no Rust and no git. It does need KVM and systemd as above, Docker with
 buildx (running; Ubuntu: `sudo apt-get install docker.io docker-buildx`), `curl`, and
 network to fetch from GitHub, Amazon S3 and the places `image/Dockerfile` downloads from.

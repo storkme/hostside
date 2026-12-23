@@ -1028,8 +1028,10 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
         None => {
             part_guard.remove_now();
             // Its name is known, so it is asked to stop, unless a second Ctrl-C said to leave now.
+            // The resume is still unanswered: a stop that comes first is answered as done, and
+            // the sandbox starts after it. So this never says that it is stopped.
             if stop_after_export_abort(c, &opts.name, &signals).await.is_ok() {
-                say(&format!("hostside: interrupted; stopped {shown_box}"));
+                say(&format!("hostside: interrupted; asked {shown_box} to stop (check with hostside show {shown_box})"));
                 return Ok(EXIT_INTERRUPTED);
             }
             say(&format!("hostside: interrupted; {shown_box} may have started (check with hostside show {shown_box})"));

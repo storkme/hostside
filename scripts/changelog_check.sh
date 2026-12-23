@@ -107,7 +107,7 @@ if grep -qx 'CHANGELOG.md' <<< "$changed"; then
   echo "changelog_check: interface files changed and CHANGELOG.md has its row"
   exit 0
 fi
-if git log --format=%B "$base..HEAD" | grep -Eq '^Changelog:[[:space:]]*none\b'; then
+if git log --format=%B "$base..HEAD" | grep -E '^Changelog:[[:space:]]*none\b' >/dev/null; then
   echo "changelog_check: interface files changed; a commit says 'Changelog: none'"
   exit 0
 fi

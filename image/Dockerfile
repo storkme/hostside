@@ -57,8 +57,9 @@ RUN set -eu; \
         python3-dev python3-pip python3-venv ripgrep sudo time xz-utils; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
-    make --version | head -1; g++ --version | head -1; cmake --version | head -1; \
-    echo "pkg-config $(pkg-config --version)"; jq --version; rg --version | head -1; \
+    : 'sed, not head: head ends early, and under pipefail the SIGPIPE it gives a writer fails the build (141)'; \
+    make --version | sed -n 1p; g++ --version | sed -n 1p; cmake --version | sed -n 1p; \
+    echo "pkg-config $(pkg-config --version)"; jq --version; rg --version | sed -n 1p; \
     d=$(mktemp -d); \
     printf '#include <iostream>\nint main() { std::cout << "built by make" << std::endl; }\n' > "$d/hello.cpp"; \
     printf 'hello: hello.cpp\n\t$(CXX) -o $@ $<\n' > "$d/Makefile"; \

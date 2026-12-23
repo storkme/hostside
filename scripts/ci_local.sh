@@ -92,7 +92,7 @@ if [ "$(id -u)" = 0 ]; then
   exit 2
 fi
 for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
-  if ! rustup target list --installed 2>/dev/null | grep -qx "$t"; then
+  if ! rustup target list --installed 2>/dev/null | grep -x "$t" >/dev/null; then
     echo "ci_local: the $t target is not installed: rustup target add $t" >&2
     exit 2
   fi

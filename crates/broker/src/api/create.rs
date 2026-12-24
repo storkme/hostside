@@ -1,6 +1,7 @@
 //! `POST /v1/sandboxes`: a create, from its body to its answer.
 
-use super::{audit, grant_end_times, object, parse_wait_ms, pong, read_json, runner_grants, with_own, Ctx, Live, Meta, RoomWait, PONG_TIMEOUT, TAIL};
+use super::boot::{opened, Boot, Call};
+use super::{audit, grant_end_times, object, parse_wait_ms, pong, read_json, with_own, Ctx, Live, Meta, RoomWait, PONG_TIMEOUT, TAIL};
 use crate::agent::{self, Agent, AgentError};
 use crate::audit::kind;
 use crate::config::{ClientCfg, Profile};
@@ -36,10 +37,11 @@ pub(super) async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Res
     let payload = serde_json::to_vec(&Value::Object(m)).map_err(|_| BrokerError::internal())?;
     let runner = ctx.app.cfg.runner(&ctx.client);
     let mut room = RoomWait::new(ctx, wait_ms, crate::waiting::Kind::Create, runner);
+    let call = Call { ctx, a: ctx.app.client(&ctx.client), arrival: room.arrival, waiting: wait_ms.is_some(), own_part: own_part.as_ref() };
     loop {
         room.attempt_begins(meta);
         let body = Body::from(payload.clone());
-        let result = create_attempt(ctx, meta, body, room.arrival, wait_ms.is_some(), own_part.as_ref()).await;
+        let result = create_attempt(&call, meta, body).await;
         // What the client sent, not the size of the attempt's copy of it.
         meta.bytes_in = bytes;
         let Err(e) = result else {
@@ -49,49 +51,35 @@ pub(super) async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Res
     }
 }
 
-/// What every step of one attempt of a create reads of its call. `own_part` is the client's own
-/// capabilities the call carried (proposal 0013), taken out of its body by [`rules::take_own`]
-/// before the first attempt and held in memory alone: carried to the runner here, and written
-/// nowhere but the audit row's list of names (H-56).
-struct Call<'a> {
-    ctx: &'a Ctx,
-    a: &'a ClientCfg,
-    arrival: u64,
-    /// It sent `wait_ms`: a refusal for room is not its answer yet.
-    waiting: bool,
-    own_part: Option<&'a runner::OwnBody>,
-}
-
 /// One attempt of a create. Three guards outlive a step: the environment's shared hold and the
 /// source's turn, until the runner has answered the copy, and the new sandbox's turn, to the end.
-async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, waiting: bool, own_part: Option<&runner::OwnBody>) -> Result<Response, BrokerError> {
+async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<Response, BrokerError> {
+    let Call { ctx, a, .. } = *call;
     meta.sandbox = None;
     // `hostside_create_seconds`: from here to the guest running.
     let began = Instant::now();
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
-    let call = Call { ctx, a, arrival, waiting, own_part };
     let (mut m, n) = read_json(body, true).await?;
     meta.bytes_in = n;
 
     time_limits_have_a_list(&m)?;
     let from_env = environment_asked(ctx, &mut m).await?;
-    let mut asked = Asked::read(&call, m)?;
+    let mut asked = Asked::read(call, m)?;
     if let Some(from) = &from_env {
-        asked.judge_environment(&call, &from.env)?;
+        asked.judge_environment(call, &from.env)?;
     }
     let runner = app.runner(&ctx.client);
     let src_held = source_turn(ctx, &asked.plan).await?;
-    let mut new = write_starting(&call, &mut asked, from_env.as_ref().map(|from| &from.env), &runner.name)?;
+    let mut new = write_starting(call, &mut asked, from_env.as_ref().map(|from| &from.env), &runner.name)?;
     meta.sandbox = Some(new.name.clone());
     // The budget's running place is taken (a `starting` row counts): this call no longer waits for it.
     meta.admit(app, 1);
     let _held = app.lock(new.id).await;
 
-    let (started_ms, made) = make_guest(&call, meta, &asked, &new, from_env.as_ref().map(|from| &from.env), runner).await;
+    let (started_ms, made) = make_guest(call, meta, &asked, &new, from_env.as_ref().map(|from| &from.env), runner).await;
     drop(src_held);
     if let Some(from) = &from_env {
-        environment_still_there(&call, &from.env, new.id, &runner.name, &made)?;
+        environment_still_there(call, &from.env, new.id, &runner.name, &made)?;
     }
     // The environment's lines for its names (proposal 0016, `R-108`), kept for the row below.
     let env_describe = from_env.as_ref().and_then(|from| from.env.defaults_map().get("describe").and_then(Value::as_object).cloned()).unwrap_or_default();
@@ -100,10 +88,10 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
         (env.name, env.build)
     });
     let row = app.row(new.id)?;
-    let guest = running_guest(&call, meta, &asked.plan, &new, &row, &runner.name, made).await?;
+    let guest = running_guest(call, meta, &asked.plan, &new, &row, &runner.name, made).await?;
     let written = write_running(app, &asked, &new, env_describe, started_ms, &guest);
     if !matches!(written, Ok(true)) {
-        return Err(not_recorded(&call, &mut new, &row, written).await);
+        return Err(not_recorded(call, &mut new, &row, written).await);
     }
     if !asked.until.is_empty() { app.grant_due.notify_one(); }
     app.observe_create(&ctx.client, began.elapsed().as_secs_f64());
@@ -117,13 +105,10 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let row = app.row(new.id)?;
     let plan = &asked.plan;
     info!(client = %ctx.client, sandbox = %new.name, profile = %profiles::network_text(&plan.profiles, &plan.names), persistent = plan.persistent, "created");
-    if new.tainted && (plan.profile != Profile::DenyAll || a.has_egress_grant(&plan.grants)) {
-        let how = if plan.profile != Profile::DenyAll {
-            "created off deny-all from a tainted sandbox"
-        } else {
-            "created with egress grants from a tainted sandbox"
-        };
-        app.tainted_open(&ctx.client, &new.name, &plan.profiles, &plan.names, how);
+    if new.tainted {
+        if let Some(how) = opened(a, &plan.profile, &plan.grants, "created off deny-all from a tainted sandbox", "created with egress grants from a tainted sandbox") {
+            app.tainted_open(&ctx.client, &new.name, &plan.profiles, &plan.names, how);
+        }
     }
     let (live, undone) = live_or_undone(app, meta, &row, &guest).await;
     audit(ctx, meta, kind::CREATE, None, audit_details(a, &asked, new.disk_mb, origin.as_ref(), undone));
@@ -133,8 +118,9 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     Ok((StatusCode::CREATED, Json(answer(a, asked, &row, &live))).into_response())
 }
 
-/// `for_ms` and `until` go beside a stated list of grants alone. A stated `wants` names a list
-/// too (HS-216).
+/// `for_ms` and `until` go beside a stated list of grants alone, judged on the body as sent: an
+/// environment's defaults, merged after this, may bring a list ([`grant_end_times`] judges the
+/// rest, and all of a resume's). A stated `wants` names a list too (HS-216).
 fn time_limits_have_a_list(m: &Map<String, Value>) -> Result<(), BrokerError> {
     if !m.get("grants").is_some_and(Value::is_array) && !m.contains_key("wants") || m.contains_key("grant_set") {
         if let Some(key) = ["for_ms", "until"].into_iter().find(|k| m.contains_key(*k)) {
@@ -434,27 +420,20 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
     // deadline's base, and the start its extends are measured from.
     let started_ms = now_ms();
     let deadline_ms = started_ms + plan.timeout_ms as i64;
-    let guest_opts = runner::GuestOpts {
-        daemon_entrypoint: a.daemon_entrypoint.as_deref(),
-        bundle: a.bundle.as_deref(),
+    let guest_opts = Boot {
+        client: &ctx.client,
+        sandbox: &new.name,
+        session: &new.sid,
         cap_enabled: new.cap_enabled,
-        principal: new.cap_enabled.then(|| {
-            let mut p = json!({
-                "client": &*ctx.client,
-                "sandbox": &new.name,
-                "session": &new.sid,
-            });
-            if a.trusted {
-                p["trusted"] = json!(true);
-            }
-            p
-        }),
-        grants: new.cap_enabled.then(|| runner_grants(a, &plan.grants, &plan.scopes, &plan.limits)),
-        own_grants: plan.own_granted.clone(),
+        grants: &plan.grants,
+        scopes: &plan.scopes,
+        limits: &plan.limits,
+        own_granted: &plan.own_granted,
         // HS-111: the client's setting, to a runner whose health said it keeps records.
         audit_connections: ctx.app.audits_connections(&ctx.client, &runner.name),
-        own: own_part.cloned(),
-    };
+        own_part,
+    }
+    .opts(a);
     let made = meta
         .timings
         .timed_both("runner", "boot", runner.create(&new.vm_id, plan.vcpus, plan.mem_mb, disk, &names, any_name, deadline_ms, guest_opts))
@@ -483,7 +462,7 @@ fn environment_still_there(call: &Call, env: &Env, id: i64, runner: &str, made: 
 /// The guest the runner made, running. One that is not, or a refusal, fails the row and frees its
 /// place; a refusal for room, of a call that waits, leaves no trace of the attempt.
 async fn running_guest(call: &Call<'_>, meta: &mut Meta, plan: &rules::CreatePlan, new: &Starting, row: &Row, runner: &str, made: Result<Guest, RunnerError>) -> Result<Guest, BrokerError> {
-    let Call { ctx, arrival, waiting, .. } = *call;
+    let Call { ctx, arrival, .. } = *call;
     let app = &ctx.app;
     match made {
         Ok(g) if g.running() => {
@@ -499,7 +478,7 @@ async fn running_guest(call: &Call<'_>, meta: &mut Meta, plan: &rules::CreatePla
         }
         Err(e) => {
             app.db().set_status(new.id, "failed")?;
-            if waiting && matches!(&e, RunnerError::Refused { code, .. } if code == "limit") {
+            if call.waits_for_room(&e) {
                 app.db().discard_failed_create(new.id)?;
                 meta.sandbox = None;
                 // The probe row held one of the budget's running places while the runner was asked:

@@ -121,6 +121,18 @@ pub fn outcome(end: &End) -> (i32, Option<String>) {
     }
 }
 
+/// Why a body broke off: our ssh connection's own word when it was that, else hyper's.
+fn broke(e: &hyper::Error) -> String {
+    let mut at: Option<&dyn std::error::Error> = Some(e);
+    while let Some(x) = at {
+        if x.to_string() == crate::ssh::LOST {
+            return crate::ssh::LOST.into();
+        }
+        at = x.source();
+    }
+    format!("the connection broke: {e}")
+}
+
 /// Reads a stream to its end, handing each line to `each` (its parsed form and its bytes).
 pub async fn follow(body: hyper::body::Incoming, mut each: impl FnMut(&Line, &[u8])) -> End {
     use http_body_util::BodyExt;
@@ -152,7 +164,7 @@ pub async fn follow(body: hyper::body::Incoming, mut each: impl FnMut(&Line, &[u
                 }
             }
             Some(Err(e)) => {
-                return end.unwrap_or_else(|| End::Broke(format!("the connection broke: {e}")));
+                return end.unwrap_or_else(|| End::Broke(broke(&e)));
             }
         }
     }

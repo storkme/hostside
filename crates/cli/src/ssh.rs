@@ -172,6 +172,11 @@ enum Fail {
 }
 
 impl Host {
+    /// The host's name, as the address has it.
+    pub fn name(&self) -> &str {
+        &self.addr.host
+    }
+
     pub fn new(addr: Address) -> Host {
         Host { addr, program: "ssh".into(), plan: Default::default(), turn: Default::default() }
     }
@@ -556,8 +561,11 @@ pub struct Ssh {
     over: bool,
 }
 
+/// The link ended with no end said: never what a broker that closes a connection looks like.
+pub const LOST: &str = "the ssh connection was lost";
+
 fn lost() -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionReset, "the ssh connection was lost")
+    io::Error::new(io::ErrorKind::ConnectionReset, LOST)
 }
 
 impl Ssh {

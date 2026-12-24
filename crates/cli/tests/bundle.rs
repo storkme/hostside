@@ -662,6 +662,18 @@ async fn import_refuses_bad_manifest_arch_base_and_old_broker() {
     let o = hs(&sock, &["import", arm_file.to_str().unwrap()]).await;
     assert_eq!(o.code, 1, "{o:?}");
     assert!(o.stderr.contains("architecture mismatch") && o.stderr.contains("aarch64") && o.stderr.contains("x86_64"), "{o:?}");
+    // What to do instead, whole: without the switch, `up` would send the branch without the work.
+    assert!(o.stderr.contains("git fetch sw-old-1 --uncommitted\n    git switch hostside/sw-old-1\n") && o.stderr.contains(" up\n"), "{o:?}");
+    // The name is the file's word: one that a shell would read as more is not put into a command.
+    let (bytes, _, _) = build_bundle(&sample_manifest("x;id", "aarch64", IMG_A, 2048), b"hi");
+    std::fs::write(&arm_file, &bytes).unwrap();
+    let o = hs(&sock, &["import", arm_file.to_str().unwrap()]).await;
+    assert!(o.stderr.contains("git fetch BOX --uncommitted") && !o.stderr.contains(";id"), "{o:?}");
+
+    // A copy that stopped half way.
+    std::fs::write(&arm_file, &bytes[..40]).unwrap();
+    let o = hs(&sock, &["import", arm_file.to_str().unwrap()]).await;
+    assert!(o.code == 1 && o.stderr.contains("an incomplete export file") && !o.stderr.contains("deflate"), "{o:?}");
 
     // 4. Broker older than 0.4.0 (no arch/base in status).
     let m_ok = sample_manifest("sw-old-1", "x86_64", IMG_A, 2048);

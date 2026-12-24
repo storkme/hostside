@@ -684,6 +684,9 @@ fn helper_failure(res: &HelperResult, role: &str) -> Error {
         ));
     }
     let detail = res.stderr.trim();
+    if role == "import" && cut_short(detail) {
+        return Error::other(CUT_SHORT);
+    }
     let suffix = if detail.is_empty() {
         String::new()
     } else {
@@ -1360,6 +1363,45 @@ fn other_os_warning(bundle_os: Option<&str>, here: Option<&str>) -> Option<Strin
     })
 }
 
+/// Whether an error, the helper's own words among them, is of a bundle that ends too early. The reason is a
+/// message's end; before it there may be a name from the bundle, which can hold any words.
+fn cut_short(e: &str) -> bool {
+    [
+        "incomplete deflate stream",
+        "failed to fill whole buffer",
+        "unexpected end of file",
+        "unexpected end of stream",
+        "truncated tar block",
+        "unexpected end of bundle before manifest.json",
+        "unexpected end of bundle before end.json",
+        "unexpected end of archive before end.json",
+        "unexpected end of bundle while reading file data",
+        "unexpected end of bundle while skipping file data",
+        "unexpected end of bundle inside sparse extension block",
+    ]
+    .iter()
+    .any(|w| e.trim_end().ends_with(w))
+}
+
+const CUT_SHORT: &str = "an incomplete export file: it ends too early, as when a copy or a download stopped half way; copy it again, or export again";
+
+/// The refusal, and the way that does work: `fetch` puts the work in the branch `hostside/BOX`, and `up` sends the
+/// branch you are on.
+fn other_architecture(m: &Manifest, host: &str) -> String {
+    // The file's word, so only as a name can be before it goes into a command to copy.
+    let plain = !m.sandbox.is_empty() && m.sandbox.starts_with(|c: char| c.is_ascii_alphanumeric()) && m.sandbox.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let name = if plain { m.sandbox.as_str() } else { "BOX" };
+    format!(
+        "architecture mismatch: bundle is {}, this host is {}, and programs built for one do not run on the other\n  \
+         take the project over with git instead, in its repository on your machine:\n    \
+         hostside --sock FIRST-HOST git fetch {name} --uncommitted\n    \
+         git switch hostside/{name}\n    \
+         hostside --sock THIS-HOST up",
+        escape_display(&m.arch),
+        escape_display(host)
+    )
+}
+
 /// `hostside import FILE ...`
 pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result<i32, Error> {
     let shown_file = escaped_path(&opts.file);
@@ -1372,18 +1414,14 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
     }
     let file_size = meta.len();
     let manifest = read_manifest(&mut file)
-        .map_err(|e| Error::other(format!("{shown_file}: {e}")))?;
+        .map_err(|e| Error::other(format!("{shown_file}: {}", if cut_short(&e) { CUT_SHORT } else { &e })))?;
 
     // 2. Check broker status: arch and base must exist and be non-null; arch must match. Another
     // base is said, and the import goes on: each host builds its own image, so they often differ.
     let (status, _) = c.json(Method::GET, "/v1/status", None).await?;
     let (host_arch, host_base) = require_host_arch_and_base(&status)?;
     if manifest.arch != host_arch {
-        return Err(Error::other(format!(
-            "architecture mismatch: bundle is {}, this host is {} (moving between architectures is not supported)",
-            escape_display(&manifest.arch),
-            escape_display(&host_arch)
-        )));
+        return Err(Error::other(other_architecture(&manifest, &host_arch)));
     }
     let other_base = manifest.base != host_base;
     if other_base {
@@ -1815,6 +1853,14 @@ mod tests {
         gz.write_all(&vec![0u8; pad]).unwrap();
         gz.write_all(&[0u8; 1024]).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn a_bundle_cut_short_is_told_by_the_reason_not_by_a_name() {
+        assert!(cut_short("hostside-bundle: entry \"work/f\": failed to read file data: incomplete deflate stream\n"));
+        assert!(cut_short("hostside-bundle: unexpected end of bundle before end.json"));
+        assert!(!cut_short("hostside-bundle: entry \"unexpected end of file\": a second entry of that name"));
+        assert!(!cut_short("cannot read bundle header: invalid gzip header"));
     }
 
     #[test]

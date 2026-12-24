@@ -79,8 +79,17 @@ image missing or name an older version. Installing and upgrading still work.
 been tried.
 
 **Another architecture** is refused: programs built for x86-64 do not run on
-arm64. Push the project with git and build the environment again on the other
-host, from a recipe if you have one ([recipes.md](recipes.md)).
+arm64. Sandboxes on an Apple silicon Mac are arm64. Take the project over with git instead, in its
+repository on your machine, and let `hostside up` build the environment again from
+its recipe ([recipes.md](recipes.md)):
+
+```sh
+hostside --sock FIRST-HOST git fetch sw-dev-4 --uncommitted   # into the branch hostside/sw-dev-4
+git switch hostside/sw-dev-4                                  # up sends the branch you are on
+hostside --sock OTHER-HOST up
+```
+
+The agent's logs and the packages do not come along.
 
 ## If it stops half way
 
@@ -108,3 +117,8 @@ from one x86-64 host to another and back, each with a guest image of its own. No
 file of the workspace was lost or changed either way: contents, owners, modes,
 links and times were compared. On one host, a coding agent stopped half way through a task
 resumed after the move, on another image, and finished it.
+
+A workspace also went from a sandbox on an Apple silicon Mac (hostside running on macOS itself,
+which is a prototype and in no release yet) to an arm64 Linux machine and back, with uncommitted work and a 100 MB file: every file was
+the same both ways, and `git status` too. The Linux machine was a virtual one on that Mac,
+and nothing was installed with `apt`.

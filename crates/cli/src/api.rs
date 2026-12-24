@@ -280,6 +280,11 @@ impl Client {
         Client { listener: Some(uid), ..self }
     }
 
+    /// The host an `ssh://` address names; none for a socket on this machine.
+    pub fn ssh_host(&self) -> Option<&str> {
+        self.ssh.as_deref().map(ssh::Host::name)
+    }
+
     async fn connect(&self) -> Result<Conn, Error> {
         match &self.ssh {
             // Nothing was sent, as when a socket does not take the connection.

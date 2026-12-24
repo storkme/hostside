@@ -143,8 +143,14 @@ image missing or name an older version. Installing and upgrading still work.</p>
 <p><strong>Another Ubuntu release in the image</strong> gets a second warning. That move has not
 been tried.</p>
 <p><strong>Another architecture</strong> is refused: programs built for x86-64 do not run on
-arm64. Push the project with git and build the environment again on the other
-host, from a recipe if you have one (<a href="recipes.html">recipes.md</a>).</p>
+arm64. Sandboxes on an Apple silicon Mac are arm64. Take the project over with git instead, in its
+repository on your machine, and let <code>hostside up</code> build the environment again from
+its recipe (<a href="recipes.html">recipes.md</a>):</p>
+<pre tabindex="0"><code class="language-sh">hostside --sock FIRST-HOST git fetch sw-dev-4 --uncommitted   <span class="hl-comment"># into the branch hostside/sw-dev-4</span>
+git switch hostside/sw-dev-4                                  <span class="hl-comment"># up sends the branch you are on</span>
+hostside --sock OTHER-HOST up
+</code></pre>
+<p>The agent's logs and the packages do not come along.</p>
 <h2 id="if-it-stops-half-way">If it stops half way</h2>
 <p>An export or import that fails or is interrupted cleans up after itself: a
 half-written file or a half-made sandbox is removed. If the new sandbox could not
@@ -167,6 +173,10 @@ from one x86-64 host to another and back, each with a guest image of its own. No
 file of the workspace was lost or changed either way: contents, owners, modes,
 links and times were compared. On one host, a coding agent stopped half way through a task
 resumed after the move, on another image, and finished it.</p>
+<p>A workspace also went from a sandbox on an Apple silicon Mac (hostside running on macOS itself,
+which is a prototype and in no release yet) to an arm64 Linux machine and back, with uncommitted work and a 100 MB file: every file was
+the same both ways, and <code>git status</code> too. The Linux machine was a virtual one on that Mac,
+and nothing was installed with <code>apt</code>.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./remote.html"><span>Previous</span><strong>← From another machine</strong></a>
         <a class="next" href="./mac.html"><span>Next</span><strong>From a Mac →</strong></a>

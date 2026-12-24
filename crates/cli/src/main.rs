@@ -237,13 +237,13 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool, end:
         // never lost to a Ctrl-C at the same moment.
         let ended = tokio::select! {
             biased;
-            code = stream_out_ended(resp, json_out, end) => Some(code),
+            code = stream_out_ended(c, resp, json_out, end) => Some(code),
             _ = int.recv() => None,
         };
         if let Some(code) = ended {
             if let (true, Some(id)) = (end.broke, &cmd_id) {
                 let id = hostside_frame::escape_terminal(id);
-                eprintln!("  the command may still run, only its output stopped coming: hostside logs {name} {id}");
+                eprintln!("  the command may still run there; its output, from the start: hostside logs {name} {id}");
             }
             return Ok(code);
         }
@@ -642,8 +642,8 @@ fn env_map(env: &[(String, String)]) -> Value {
 
 /// A command's stream, written out as it comes: the data to stdout and stderr
 /// (or the lines themselves, with --json). Its exit status for this program.
-async fn stream_out(resp: hyper::Response<hyper::body::Incoming>, json_out: bool) -> i32 {
-    stream_out_ended(resp, json_out, &mut RunEnd::default()).await
+async fn stream_out(c: &Client, resp: hyper::Response<hyper::body::Incoming>, json_out: bool) -> i32 {
+    stream_out_ended(c, resp, json_out, &mut RunEnd::default()).await
 }
 
 /// What an attached run's stream left behind: whether it ended with the command's own non-zero
@@ -681,7 +681,7 @@ impl RunEnd {
 }
 
 /// [`stream_out`], and what the stream ended with.
-async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out: bool, run_end: &mut RunEnd) -> i32 {
+async fn stream_out_ended(c: &Client, resp: hyper::Response<hyper::body::Incoming>, json_out: bool, run_end: &mut RunEnd) -> i32 {
     let mut so = std::io::stdout();
     let mut se = std::io::stderr();
     let end = ndjson::follow(resp.into_body(), |l, bytes| {
@@ -714,7 +714,12 @@ async fn stream_out_ended(resp: hyper::Response<hyper::body::Incoming>, json_out
         ndjson::End::Exit { code, timed_out: false, .. } => code,
         _ => None,
     };
-    let (code, msg) = ndjson::outcome(&end);
+    let (code, mut msg) = ndjson::outcome(&end);
+    if let (ndjson::End::Broke(why), Some(host)) = (&end, c.ssh_host()) {
+        if why == hostside_client::ssh::LOST {
+            msg = Some(format!("the ssh connection to {host} was lost before the command's end"));
+        }
+    }
     if let Some(m) = msg {
         if !json_out || !matches!(end, ndjson::End::Error { .. }) {
             eprintln!("hostside: {m}");
@@ -1405,7 +1410,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             let mut path = sb(&name, &format!("/commands/{}/logs", pct(&id, false)));
             path.push_str(&logs_query(tail, no_follow));
             let resp = c.open(Method::GET, &path, None).await?;
-            Ok(stream_out(resp, json_out).await)
+            Ok(stream_out(&c, resp, json_out).await)
         }
         Cmd::Console { name, tail } => {
             let mut path = sb(&name, "/console");

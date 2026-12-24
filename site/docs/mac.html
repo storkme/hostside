@@ -151,8 +151,8 @@ Finder leaves a <code>.DS_Store</code> in a directory it has shown, which change
 environment's digest, so a build is run again. Delete it from
 <code>.hostside/env</code>; ignoring it in git does not keep it out.</li>
 <li><strong>A workspace does not move between architectures.</strong> <code>hostside export</code> from
-an arm64 host does not import on an x86-64 one. Bring commits with git, and
-let <code>hostside up</code> build the environment again there.</li>
+an arm64 host does not import on an x86-64 one. Bring the work with git, and
+let <code>hostside up</code> build the environment again there (<a href="moving.html">moving.md</a>, <em>What goes</em>).</li>
 </ul>
 <h2 id="what-was-run-and-what-was-not">What was run, and what was not</h2>
 <ul>

@@ -175,7 +175,7 @@ of it.
 
 | what was running | what you see | in the sandbox | afterwards |
 |---|---|---|---|
-| `run` | `the output stream ended without an exit line`, exit 255, and the line below for its output | the command goes on | `hostside logs BOX ID` prints its output from the start, and follows it |
+| `run` | `the ssh connection to HOST was lost` (through a forward: `the output stream ended without an exit line`), exit 255, and the `logs` line for its output | the command goes on | `hostside logs BOX ID` prints its output from the start, and follows it |
 | `run --detach` | nothing: it had returned | the command goes on | `hostside logs BOX ID` |
 | `shell` | `the session ended without the shell's exit status`, exit 255 | the shell is hung up, and what runs in it ends | start again; or use `tmux`, below |
 | `up`, while `setup.sh` runs | `the build failed`, exit 1, and the name of the sandbox it built in | the script goes on, and nothing saves the result | `hostside rm` that sandbox, and `hostside up` again |

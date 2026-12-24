@@ -74,8 +74,8 @@ sandbox stops at the end of its session, so ask for one as long as the work.
   environment's digest, so a build is run again. Delete it from
   `.hostside/env`; ignoring it in git does not keep it out.
 - **A workspace does not move between architectures.** `hostside export` from
-  an arm64 host does not import on an x86-64 one. Bring commits with git, and
-  let `hostside up` build the environment again there.
+  an arm64 host does not import on an x86-64 one. Bring the work with git, and
+  let `hostside up` build the environment again there ([moving.md](moving.md), *What goes*).
 
 ## What was run, and what was not
 

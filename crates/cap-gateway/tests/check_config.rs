@@ -394,7 +394,8 @@ fn logged_at_start(file: &Path) -> Vec<String> {
     });
     let deadline = Instant::now() + Duration::from_secs(30);
     while !logged.lock().unwrap().iter().any(|l| l.contains("serving")) {
-        assert!(Instant::now() < deadline, "the gateway did not start: {:?}", logged.lock().unwrap());
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none() && Instant::now() < deadline, "the gateway did not start: {ended:?}: {:?}", logged.lock().unwrap());
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();

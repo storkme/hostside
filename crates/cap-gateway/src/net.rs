@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -87,19 +87,19 @@ pub struct HttpUp {
     pub target: Target,
     pub timeout: Duration,
     from: Option<Auth>,
-    credential: RwLock<Option<Arc<Credential>>>,
+    credential: Mutex<Option<Arc<Credential>>>,
 }
 
 impl HttpUp {
     pub fn credential(&self) -> Option<Arc<Credential>> {
-        self.credential.read().unwrap().clone()
+        self.credential.lock().unwrap().clone()
     }
 
     /// An own part's upstream (proposal 0013): its key in hand, read from no
     /// file and never reloaded, and its certificate verified by the public
     /// roots alone.
     pub(crate) fn own(name: &str, target: Target, timeout: Duration, credential: Option<Credential>) -> HttpUp {
-        HttpUp { name: name.to_string(), target, timeout, from: None, credential: RwLock::new(credential.map(Arc::new)) }
+        HttpUp { name: name.to_string(), target, timeout, from: None, credential: Mutex::new(credential.map(Arc::new)) }
     }
 }
 
@@ -162,7 +162,7 @@ impl Net {
                         Ok(target) => {
                             http.insert(
                                 name.clone(),
-                                Arc::new(HttpUp { name: name.clone(), target, timeout: Duration::from_secs(*timeout_secs), from: auth.clone(), credential: RwLock::new(credential) }),
+                                Arc::new(HttpUp { name: name.clone(), target, timeout: Duration::from_secs(*timeout_secs), from: auth.clone(), credential: Mutex::new(credential) }),
                             );
                         }
                         Err(e) => bad.push(format!("upstreams.{name}.base: {e}")),
@@ -223,7 +223,7 @@ impl Net {
         for (name, up) in &self.http {
             if let Some(auth) = &up.from {
                 match Credential::read(auth) {
-                    Ok(c) => *up.credential.write().unwrap() = Some(Arc::new(c)),
+                    Ok(c) => *up.credential.lock().unwrap() = Some(Arc::new(c)),
                     Err(_) => failed.push(name.clone()),
                 }
             }

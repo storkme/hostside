@@ -15,11 +15,11 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// The most refusal rows one caller may add in a minute, of refusals made
 /// before a unit of the day was taken. Calls that took one are bounded by
@@ -173,7 +173,8 @@ const TAKE_LOST: &str = "a day's count could not be taken, and the call was refu
 
 #[derive(Clone)]
 pub struct Store {
-    tx: mpsc::SyncSender<Cmd>,
+    /// Tokio's and not std's, whose receiver parks its thread: on a Mac that ends the process (`walls`).
+    tx: mpsc::Sender<Cmd>,
     retention_days: u32,
     refusals: Arc<Mutex<RefusalRows>>,
     /// Rows the queue had no room for.
@@ -260,7 +261,7 @@ fn add_supplier_column(conn: &Connection) -> rusqlite::Result<()> {
 impl Store {
     pub fn open(path: &Path, retention_days: u32) -> io::Result<Store> {
         let conn = open_private(path)?;
-        let (tx, rx) = mpsc::sync_channel::<Cmd>(QUEUE);
+        let (tx, rx) = mpsc::channel::<Cmd>(QUEUE);
         let (lost_queue, lost_write, lost_units) = (Lost::new(ROWS_LOST, "queue_full"), Lost::new(ROWS_LOST, "write_failed"), Lost::new(UNIT_LOST, "store_failed"));
         let lost_takes = [Lost::new(TAKE_LOST, "queue_full"), Lost::new(TAKE_LOST, "write_failed"), Lost::new(TAKE_LOST, "store_gone")];
         let (write, units, take_write) = (Arc::clone(&lost_write), Arc::clone(&lost_units), Arc::clone(&lost_takes[TAKE_WRITE]));
@@ -286,7 +287,7 @@ impl Store {
         let day = today();
         let (reply, rx) = oneshot::channel();
         if let Err(e) = self.tx.try_send(Cmd::Take { day, client: client.into(), cap: cap.into(), limit, reply }) {
-            let why = if matches!(e, mpsc::TrySendError::Full(_)) { TAKE_QUEUE } else { TAKE_GONE };
+            let why = if matches!(e, mpsc::error::TrySendError::Full(_)) { TAKE_QUEUE } else { TAKE_GONE };
             self.lost_takes[why].one_for(client, cap);
             return false;
         }
@@ -366,7 +367,7 @@ impl Store {
     /// Waits until everything sent so far is written.
     pub async fn flush(&self) {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(Cmd::Flush(reply)).is_ok() {
+        if self.tx.send(Cmd::Flush(reply)).await.is_ok() {
             let _ = rx.await;
         }
     }
@@ -390,7 +391,7 @@ impl Store {
     /// [`Store::flush`], from a thread that is no runtime's.
     pub fn flush_blocking(&self) {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(Cmd::Flush(reply)).is_ok() {
+        if self.tx.blocking_send(Cmd::Flush(reply)).is_ok() {
             let _ = rx.blocking_recv();
         }
         for lost in [&self.lost_queue, &self.lost_write, &self.lost_units].into_iter().chain(&self.lost_takes) {
@@ -406,8 +407,8 @@ fn give_back(conn: &Connection, day: i64, client: &str, cap: &str, lost: &Lost) 
     }
 }
 
-fn run(conn: Connection, rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units: &Lost, lost_take: &Lost) {
-    for cmd in rx {
+fn run(conn: Connection, mut rx: mpsc::Receiver<Cmd>, lost_write: &Lost, lost_units: &Lost, lost_take: &Lost) {
+    while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             Cmd::Take { day, client, cap, limit, reply } => {
                 let took = conn
@@ -816,14 +817,14 @@ mod tests {
         let path = dir.path().join("audit.db");
         let store = Store::open(&path, 30).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let (release, held) = mpsc::channel::<()>();
-        let (started, is_started) = mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, is_started) = std::sync::mpsc::channel::<()>();
         rt.spawn_blocking(move || {
             started.send(()).unwrap();
             let _ = held.recv();
         });
         let call = InFlight(store.clone());
-        let (waiting, is_waiting) = mpsc::channel::<()>();
+        let (waiting, is_waiting) = std::sync::mpsc::channel::<()>();
         rt.spawn(async move {
             let _call = call;
             waiting.send(()).unwrap();
@@ -832,7 +833,7 @@ mod tests {
         is_started.recv_timeout(Duration::from_secs(10)).unwrap();
         is_waiting.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        let (done, is_done) = mpsc::channel::<()>();
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
         let ending = store.clone();
         std::thread::spawn(move || {
             ending.flush_after(rt, Duration::from_millis(300));

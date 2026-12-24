@@ -2422,7 +2422,7 @@ does the rest: before it serves, it shuts itself in a Seatbelt profile
 | `ProtectProc=invisible` | the same: no other process is seen |
 | `ProtectControlGroups`, `RestrictNamespaces`, `LockPersonality` | nothing to hold: macOS has none of these |
 | `RestrictRealtime` | none of its own. A thread's policy is asked for with a Mach message, and it sends none |
-| `RestrictSUIDSGID` | the same |
+| `RestrictSUIDSGID` | in the profile, and not seen to hold: on its first run on a Mac a `chmod` to such a mode in the gateway's own directory gave no error. No other account but root can enter that directory |
 | `MemoryDenyWriteExecute` | the same, by the signature it is packed with (the hardened runtime) and the profile |
 | `SystemCallArchitectures=native` | nothing to hold: another architecture's program would have to be started |
 | `SystemCallFilter=@system-service` | as broad: every call macOS has, less what Linux's group leaves out (debugging, mounts, the clock, a restart, swap, accounting) and what starts a program. Any other number is refused, as there. The numbers are from Apple's source for macOS 26 (xnu-12377.121.6, `bsd/kern/syscalls.master`), for 27's was not published when this was written: a number that is new in 27 is refused, and whether the gateway ever needs one shows only on a Mac. Should 27 have given one of these numbers to another call, the list has the wrong one. And no Mach message, which Linux does not have: a process that may send them can fill the kernel's memory, which no limit of its own holds |

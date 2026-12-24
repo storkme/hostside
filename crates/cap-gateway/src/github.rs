@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -131,21 +131,21 @@ pub struct App {
     pub api: Target,
     /// The whole of one mint: the connection, the ask and the answer.
     pub timeout: Duration,
-    key: RwLock<Arc<AppKey>>,
+    key: Mutex<Arc<AppKey>>,
 }
 
 impl App {
     pub fn new(name: String, app_id: u64, api: Target, timeout: Duration, key: AppKey) -> App {
-        App { name, app_id, api, timeout, key: RwLock::new(Arc::new(key)) }
+        App { name, app_id, api, timeout, key: Mutex::new(Arc::new(key)) }
     }
 
     /// A reload (SIGHUP): asks made from now on are signed with `key`.
     pub fn set_key(&self, key: AppKey) {
-        *self.key.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(key);
+        *self.key.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(key);
     }
 
     fn key(&self) -> Arc<AppKey> {
-        Arc::clone(&self.key.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&self.key.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -448,7 +448,7 @@ pub struct Minter {
     again: AtomicU64,
     clock: Clock,
     /// `NEW_WAITS`, but in a test (`set_new_waits`).
-    new_waits: RwLock<Vec<Duration>>,
+    new_waits: Mutex<Vec<Duration>>,
 }
 
 impl Default for Minter {
@@ -476,7 +476,7 @@ impl Minter {
     }
 
     pub(crate) fn with_clock(clock: Clock) -> Minter {
-        Minter { cache: Mutex::new(Cache::default()), minted: AtomicU64::new(0), failed: AtomicU64::new(0), again: AtomicU64::new(0), clock, new_waits: RwLock::new(NEW_WAITS.to_vec()) }
+        Minter { cache: Mutex::new(Cache::default()), minted: AtomicU64::new(0), failed: AtomicU64::new(0), again: AtomicU64::new(0), clock, new_waits: Mutex::new(NEW_WAITS.to_vec()) }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -601,7 +601,7 @@ impl Minter {
     /// and the waits still bound the call. This only judges; a call that is
     /// then made again says so ([`Minter::made_again`]).
     pub fn again(&self, born: Born, made_again: usize) -> Again {
-        let waits = self.new_waits.read().unwrap_or_else(|e| e.into_inner());
+        let waits = self.new_waits.lock().unwrap_or_else(|e| e.into_inner());
         if waits.is_empty() || (self.clock)().saturating_sub(born.0) >= NEW_FOR_SECS {
             return Again::Old;
         }
@@ -632,7 +632,7 @@ impl Minter {
     #[doc(hidden)]
     pub fn set_new_waits(&self, waits: &[Duration]) {
         let kept: Vec<Duration> = waits.iter().zip(NEW_WAITS).map(|(wait, most)| (*wait).min(most)).collect();
-        *self.new_waits.write().unwrap_or_else(|e| e.into_inner()) = kept;
+        *self.new_waits.lock().unwrap_or_else(|e| e.into_inner()) = kept;
     }
 }
 
@@ -1318,14 +1318,14 @@ pub(crate) mod tests {
         // What a gateway that is serving waits: the constants, which no setting reaches.
         assert_eq!(NEW_WAITS, [Duration::from_secs(1), Duration::from_secs(2)]);
         assert_eq!(NEW_FOR_SECS, 5);
-        assert_eq!(*Minter::new().new_waits.read().unwrap(), NEW_WAITS);
+        assert_eq!(*Minter::new().new_waits.lock().unwrap(), NEW_WAITS);
 
         // And they can only shrink the rule: no more waits than the built-in ones, none longer.
         let hour = Duration::from_secs(3600);
         minter.set_new_waits(&[hour, hour, hour, hour]);
-        assert_eq!(*minter.new_waits.read().unwrap(), NEW_WAITS);
+        assert_eq!(*minter.new_waits.lock().unwrap(), NEW_WAITS);
         minter.set_new_waits(&[Duration::from_millis(5), hour]);
-        assert_eq!(*minter.new_waits.read().unwrap(), [Duration::from_millis(5), NEW_WAITS[1]]);
+        assert_eq!(*minter.new_waits.lock().unwrap(), [Duration::from_millis(5), NEW_WAITS[1]]);
     }
 
     #[tokio::test]

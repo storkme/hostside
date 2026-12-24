@@ -30,7 +30,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(not(target_os = "macos"))]
 use std::net::ToSocketAddrs;
 use std::path::Path;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -221,7 +221,7 @@ fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
 
 /// The config every target without roots of its own shares: the public
 /// (webpki) roots.
-fn public_config() -> Result<Arc<ClientConfig>, String> {
+pub(crate) fn public_config() -> Result<Arc<ClientConfig>, String> {
     static PUBLIC: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
     PUBLIC
         .get_or_init(|| {
@@ -326,7 +326,7 @@ impl fmt::Debug for Target {
 
 /// The host's own prefixes, refreshed now and then by the caller.
 pub struct Own {
-    list: RwLock<Arc<Vec<Prefix>>>,
+    list: Mutex<Arc<Vec<Prefix>>>,
     /// Whether the list is the interfaces', to be read again.
     live: bool,
 }
@@ -334,12 +334,12 @@ pub struct Own {
 impl Own {
     /// The interfaces' addresses and on-link prefixes, as they are now.
     pub fn read() -> std::io::Result<Own> {
-        Ok(Own { list: RwLock::new(Arc::new(hostside_addr::interface_prefixes()?)), live: true })
+        Ok(Own { list: Mutex::new(Arc::new(hostside_addr::interface_prefixes()?)), live: true })
     }
 
     /// A list that is given and stays: for tests. [`Own::refresh`] leaves it.
     pub fn fixed(v: Vec<Prefix>) -> Own {
-        Own { list: RwLock::new(Arc::new(v)), live: false }
+        Own { list: Mutex::new(Arc::new(v)), live: false }
     }
 
     /// Reads the interfaces again. A read that fails keeps the old list:
@@ -349,12 +349,12 @@ impl Own {
             return;
         }
         if let Ok(v) = hostside_addr::interface_prefixes() {
-            *self.list.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(v);
+            *self.list.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(v);
         }
     }
 
     fn current(&self) -> Arc<Vec<Prefix>> {
-        Arc::clone(&self.list.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&self.list.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

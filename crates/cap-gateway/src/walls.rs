@@ -1,6 +1,12 @@
 //! macOS: what deploy/hostside-gateway.service puts round the gateway on Linux, the gateway puts round itself
 //! here: a Seatbelt profile (`profile.sb`), for good, before anything is served. The limits a profile cannot say are
 //! its launchd service's (scripts/mac/install.sh).
+//!
+//! **No thread may park behind them.** `std::thread::park` on a Mac waits on a dispatch semaphore, which libdispatch asks the kernel
+//! for with a Mach message; the profile refuses that, and libdispatch ends the process without a word. What parks when it has to
+//! wait: the receivers of `std::sync::mpsc`, `RwLock`, `Once`, `OnceLock`, `LazyLock` and `thread::scope`. `Mutex`, `Condvar`, a join
+//! and tokio's own channels and threads do not. So the gateway's own code has none of the first behind its walls; a library's
+//! `Once` that two threads come to at one moment is what is left, and launchd starts the gateway again.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -160,6 +166,8 @@ pub fn shut_in(cfg: &Config) -> io::Result<()> {
         text += "(allow file-write-data (literal \"%LOG%\"))\n";
         words.push(("LOG".into(), log));
     }
+    // Made while there is one thread, for two that came to it at once would have one park.
+    let _ = crate::outbound::public_config();
     let words: Vec<(&str, &Path)> = words.iter().map(|(w, p)| (w.as_str(), p.as_path())).collect();
     seatbelt::shut_in(&format!("{}{text}", include_str!("profile.sb")), &words)
 }
@@ -175,9 +183,12 @@ mod tests {
     fn config(dir: &Path) -> Config {
         let d = dir.display();
         let text = format!(
-            "db_path = \"{d}/state/audit.db\"\n[listen]\nfront_sock = \"{d}/run/front.sock\"\nregister_sock = \"{d}/run/register.sock\"\n\
+            "db_path = \"{d}/state/audit.db\"\n[listen]\nfront_sock = \"{d}/run/front.sock\"\nregister_sock = \"{d}/run/register.sock\"\nrunner_uid = 501\n\
              [upstreams.api]\nkind = \"http\"\nbase = \"https://api.example.com\"\nauth = {{ kind = \"bearer_file\", file = \"{d}/keys/token\" }}\n\
-             [upstreams.notes]\nkind = \"unix\"\nsocket = \"{d}/tools/notes.sock\"\n"
+             [upstreams.notes]\nkind = \"unix\"\nsocket = \"{d}/tools/notes.sock\"\n\
+             [capabilities.\"notes.read\"]\nkind = \"backend\"\nupstream = \"notes\"\nmethods = [\"GET\"]\nallow_prefixes = [\"/\"]\n\
+             [host_callers.me]\nlisten = {{ path = \"{d}/run/me.sock\", uid = {} }}\ngrants = {{ \"notes.read\" = {{}} }}\n",
+            crate::config::euid()
         );
         toml::from_str(&text).unwrap()
     }
@@ -243,7 +254,7 @@ mod tests {
     #[test]
     fn the_walls_hold_and_leave_the_gateway_its_own() {
         use std::io::{Error, Read};
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use std::os::unix::net::{UnixListener, UnixStream};
         use std::time::{Duration, Instant};
         let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
@@ -255,6 +266,7 @@ mod tests {
             for f in ["keys/token", "keys/beside", "other/file"] {
                 std::fs::write(dir.path().join(f), "k").unwrap();
             }
+            std::fs::set_permissions(dir.path().join("keys/token"), PermissionsExt::from_mode(0o600)).unwrap();
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "walls::tests::the_walls_hold_and_leave_the_gateway_its_own", "--nocapture"])
                 .env(CHILD, dir.path())
@@ -338,8 +350,38 @@ mod tests {
         refused("the devices", std::fs::read_dir("/dev").map(drop));
         refused("another process's arguments", arguments_of(parent));
         std::fs::write(dir.join("state/c"), "").ok();
-        refused("a set-user-ID file, in its state too", std::fs::set_permissions(dir.join("state/c"), PermissionsExt::from_mode(0o4700)));
+        // Refused, or done without that bit: what is on the disk after is what counts.
+        let bit = |p: PathBuf, r: io::Result<()>| r.and_then(|()| match std::fs::metadata(p)?.permissions().mode() {
+            mode if mode & 0o6000 == 0 => Err(PermissionDenied.into()),
+            _ => Ok(()),
+        });
+        let c = dir.join("state/c");
+        refused("a file made set-user-ID, in its state too", bit(c.clone(), std::fs::set_permissions(&c, PermissionsExt::from_mode(0o4700))));
+        let new = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o4700).open(dir.join("state/d"));
+        refused("a new file that is set-user-ID", bit(dir.join("state/d"), new.map(drop)));
         refused("a program", Command::new("/usr/bin/true").status().map(drop));
+        // The whole of it, left alone for a moment so that its threads wait, and then asked. After the rest: should a thread
+        // park, the process ends here.
+        may("the gateway started, idle and asked", &mut || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let store = rt.block_on(async {
+                let running = crate::start(&config(&dir)).await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // A call to a tool that is not up, which takes its unit of the day; and what is left, which the store is asked for.
+                for (path, answer) in [("/call/notes.read/x", "upstream_error"), ("/_grants", "\"used_today\":1")] {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let (mut to, mut said) = (tokio::net::UnixStream::connect(dir.join("run/me.sock")).await?, String::new());
+                    to.write_all(format!("GET {path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                    tokio::time::timeout(Duration::from_secs(10), to.read_to_string(&mut said)).await??;
+                    if !said.contains(answer) {
+                        return Err(Error::other(format!("{path}: {said}")));
+                    }
+                }
+                Ok(running.gateway.store.clone())
+            })?;
+            store.flush_after(rt, Duration::from_secs(5));
+            Ok(())
+        });
         // Last: a daemon that stalls in the middle of its answer holds the thread.
         may("a name looked up", &mut || crate::dnssd::lookup("localhost.", Instant::now() + Duration::from_secs(5)).map(drop));
         assert_eq!(wrong.get(), 0, "wrong, each as said above");

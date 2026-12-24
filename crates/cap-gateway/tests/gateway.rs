@@ -961,7 +961,12 @@ grants = {{ "tool.echo" = {{}} }}
         .spawn()
         .unwrap();
     let sock = dir.path().join("agent-h.sock");
-    until("the gateway is listening", || std::os::unix::net::UnixStream::connect(&sock).is_ok()).await;
+    until("the gateway is listening", || {
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none(), "the gateway ended: {ended:?}");
+        std::os::unix::net::UnixStream::connect(&sock).is_ok()
+    })
+    .await;
 
     const CALLS: usize = 8;
     let mut held = Vec::new();

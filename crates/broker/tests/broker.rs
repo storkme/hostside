@@ -194,6 +194,18 @@ async fn unix_needs_no_authorization_and_ignores_one() {
     assert_eq!(h.send("assistant", &req).await.status, 200);
 }
 
+/// A list's or a status's answer once its first guest was heard: on a busy machine one may take
+/// longer to answer than these wait for it (250 ms).
+async fn guests_heard(h: &H, client: &str, path: &str) -> Value {
+    for _ in 0..20 {
+        let v = h.call(client, "GET", path, None).await.json();
+        if v["sandboxes"][0].get("work_free_bytes").is_some() {
+            return v;
+        }
+    }
+    panic!("{path}: the guest did not answer in twenty tries");
+}
+
 #[tokio::test]
 async fn a_listener_never_reaches_another_clients_sandboxes_or_caps() {
     let h = start().await;
@@ -224,8 +236,7 @@ async fn a_listener_never_reaches_another_clients_sandboxes_or_caps() {
     assert_eq!(h.reqs().len(), before, "refusals must not reach the runner");
     let r = h.call("chatbot-a", "GET", "/v1/sandboxes", None).await;
     assert_eq!(r.json(), json!({"sandboxes": []}));
-    let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
-    let items = r.json()["sandboxes"].as_array().unwrap().clone();
+    let items = guests_heard(&h, "assistant", "/v1/sandboxes").await["sandboxes"].as_array().unwrap().clone();
     let names: Vec<&str> = items.iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec![assistant.as_str()]);
     assert_eq!(keys(&items[0]), RUNNING_KEYS, "a list joins the pong fields too");
@@ -2553,7 +2564,7 @@ async fn status_has_the_stable_keys() {
         Some(json!({"ports": [80]})),
     )
     .await;
-    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    let s = guests_heard(&h, "assistant", "/v1/status").await;
     assert_eq!(
         keys(&s),
         [
@@ -3321,7 +3332,7 @@ async fn resumes_at_once_never_pass_the_running_cap() {
 }
 
 /// The list asks every running guest's agent at once: guests whose agents say nothing cost it
-/// one wait for a pong (2 s), not one each.
+/// one wait for a pong (250 ms), not one each. A read of one of them waits longer (2 s).
 #[tokio::test]
 async fn a_list_waits_for_silent_guests_all_at_once() {
     let h = start().await;
@@ -3332,11 +3343,19 @@ async fn a_list_waits_for_silent_guests_all_at_once() {
     let began = std::time::Instant::now();
     let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
     let took = began.elapsed();
+    assert_eq!(r.status, 200, "{}", r.json());
+    let list = r.json()["sandboxes"].as_array().unwrap().clone();
+    assert_eq!(list.len(), 3);
+    assert!(list.iter().all(|s| s.get("work_free_bytes").is_none()), "a guest answered: {list:?}");
+    assert!(took >= std::time::Duration::from_millis(240), "the guests answered: {took:?}");
+    // Two seconds is one read of one sandbox: a list that waited as long would not be under it.
+    assert!(took < std::time::Duration::from_millis(1900), "silent guests held the list up: {took:?}");
+    let began = std::time::Instant::now();
+    let r = h.call("assistant", "GET", &sb(list[0]["name"].as_str().unwrap(), ""), None).await;
+    let took = began.elapsed();
     h.fake.lock().unwrap().deaf_after_ready = false;
     assert_eq!(r.status, 200, "{}", r.json());
-    assert_eq!(r.json()["sandboxes"].as_array().unwrap().len(), 3);
-    assert!(took >= std::time::Duration::from_millis(1900), "the guests answered: {took:?}");
-    assert!(took < std::time::Duration::from_millis(4000), "three silent guests were waited for in turn: {took:?}");
+    assert!(took >= std::time::Duration::from_millis(1900), "one sandbox's read gave up early: {took:?}");
 }
 
 /// A profile change the runner fails may have reached the proxy (its `ok` came late): the guest

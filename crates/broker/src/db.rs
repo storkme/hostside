@@ -7,6 +7,9 @@ use std::path::Path;
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
+-- A commit returns once it is on the disk (SQLite's default, said here): what the audit and
+-- the state need. `Unwaited` is the one exception.
+PRAGMA synchronous = FULL;
 -- A deleted row's bytes are overwritten, not left in a free page of the
 -- file (the WAL is another matter: `audit_prune` truncates it, ADR-0009).
 PRAGMA secure_delete = ON;
@@ -687,12 +690,67 @@ pub struct Db {
     /// A truncate of the write-ahead log after an env was cleared could not finish (a reader
     /// held the log): the sweep tries again each pass ([`Db::wipe_wal_owed`]).
     pub wal_owed: std::sync::atomic::AtomicBool,
+    /// When a touch was last waited for and put what came before it on the disk; none since the
+    /// start at first ([`Db::touch_by`]).
+    touch_waited: std::cell::Cell<Option<std::time::Instant>>,
     /// For the tests: the next `put_env` fails before its commit, and rolls back.
     #[cfg(feature = "test-hooks")]
     pub fail_env_commit: bool,
     /// Set: the next read of an environment `put_env` has just written fails.
     #[cfg(feature = "test-hooks")]
     pub fail_env_readback: bool,
+}
+
+/// `PRAGMA synchronous` as SQLite reads it back: FULL.
+const FULL: i64 = 2;
+
+fn synchronous(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA synchronous", [], |r| r.get(0))
+}
+
+/// How old (s) the stored `last_used` may be for a touch to go unwaited ([`Unwaited`]), and how
+/// long ago the last touch that was waited for ([`Db::touch_waited`]). Together they bound what a
+/// power cut takes back, whenever the kernel writes. The waited one put every write before it on
+/// the disk, so those lost all came in the 60 s after it, and the use left is under 60 s older
+/// than the first of them: a last use goes back by two minutes at most. The sweep goes by that
+/// use (deletion for being unused, reclaim under disk pressure). The cost is one waited touch a
+/// minute for the whole host, and one for a sandbox's first use after a quiet minute.
+const UNWAITED_TOUCH_SECS: i64 = 60;
+
+/// While this lives, a commit does not wait for the disk (`synchronous = NORMAL`): for the
+/// request log's rows and `last_used` alone, which every call writes and a slow disk made every
+/// call wait for (HS-273). A touch that takes back a warning, or comes after a quiet minute, is
+/// waited for, and so is one a minute for the whole host ([`Db::touch_by`]). Such a commit is in
+/// the log's file, so a broker that dies loses nothing. A host that does may lose the newest
+/// request-log rows, and set a last use back by two minutes at most; never a warning's answer,
+/// the audit or the state, nor one of these that a later commit of those followed, since that
+/// one's sync is of the whole log.
+///
+/// Made and dropped inside one method of [`Db`], so under one hold of the App's mutex: no other
+/// write runs meanwhile. A broker that cannot set the connection back stops, rather than go on
+/// writing its audit this way; the next one opens it anew.
+struct Unwaited<'a>(&'a Connection);
+
+impl<'a> Unwaited<'a> {
+    fn on(conn: &'a Connection) -> Self {
+        // Refused inside a transaction, for one: the write is then made as any other.
+        if let Err(e) = conn.execute_batch("PRAGMA synchronous = NORMAL") {
+            tracing::warn!(error = %e, "a request-log or last-used write waits for the disk: synchronous was not set");
+        }
+        Unwaited(conn)
+    }
+}
+
+impl Drop for Unwaited<'_> {
+    fn drop(&mut self) {
+        // The level read back decides: inside a transaction the set is refused though it is FULL.
+        let set = self.0.execute_batch("PRAGMA synchronous = FULL");
+        let level = synchronous(self.0);
+        if !matches!(level, Ok(FULL)) {
+            tracing::error!(?set, ?level, "the database was not set back to synchronous = FULL: the broker stops, so that no audit row is written without it");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// `PRAGMA wal_checkpoint(TRUNCATE)`, best effort: whether it finished. A reader holding the
@@ -808,6 +866,7 @@ impl Db {
             resuming: HashMap::new(),
             inflight: HashMap::new(),
             wal_owed: std::sync::atomic::AtomicBool::new(wal_owed),
+            touch_waited: std::cell::Cell::new(None),
             #[cfg(feature = "test-hooks")]
             fail_env_commit: false,
             #[cfg(feature = "test-hooks")]
@@ -1405,11 +1464,36 @@ impl Db {
         Ok(())
     }
 
+    /// A touch at `now`, made by `write` (how many rows). It goes unwaited ([`Unwaited`]) only when
+    /// the stored `last_used` is under [`UNWAITED_TOUCH_SECS`] old and not in the future (a clock
+    /// set back), the last waited touch is no older than that, and no warning of the sandbox's
+    /// deletion stands. The touch takes that back, and a power cut that lost it would leave the
+    /// row warned: deleted at the old time, with no new warning.
+    fn touch_by(&self, id: i64, now: i64, write: impl FnOnce() -> rusqlite::Result<usize>) -> rusqlite::Result<usize> {
+        let was: Option<(i64, bool)> = self
+            .conn
+            .query_row("SELECT last_used, delete_warned FROM sandboxes WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        let synced = self.touch_waited.get().is_some_and(|t| t.elapsed().as_secs() < UNWAITED_TOUCH_SECS as u64);
+        let unwaited = synced && was.is_some_and(|(used, warned)| !warned && used <= now && now - used < UNWAITED_TOUCH_SECS);
+        let n = {
+            let _unwaited = unwaited.then(|| Unwaited::on(&self.conn));
+            write()?
+        };
+        // Only a commit that wrote syncs the log, and with it all that was written before. SQLite
+        // writes nothing for a row set to what it held (a second touch in one second), and in a
+        // caller's transaction nothing is committed yet.
+        let wrote = n > 0 && was.is_some_and(|(used, warned)| warned || used != now);
+        if !unwaited && wrote && self.conn.is_autocommit() {
+            self.touch_waited.set(Some(std::time::Instant::now()));
+        }
+        Ok(n)
+    }
+
     pub fn touch(&self, id: i64, now: i64) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE sandboxes SET last_used = ?1, delete_warned = 0 WHERE id = ?2",
-            params![now, id],
-        )?;
+        self.touch_by(id, now, || {
+            self.conn.execute("UPDATE sandboxes SET last_used = ?1, delete_warned = 0 WHERE id = ?2", params![now, id])
+        })?;
         Ok(())
     }
 
@@ -1417,11 +1501,13 @@ impl Db {
     /// sweep's touch from a network read, made under no row lock): `false` when the row stopped
     /// or took another session meanwhile, and nothing was changed.
     pub fn touch_session(&self, id: i64, sid: &str, now: i64) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE sandboxes SET last_used = ?1, delete_warned = 0
-             WHERE id = ?2 AND session_id = ?3 AND status = 'running'",
-            params![now, id, sid],
-        )?;
+        let n = self.touch_by(id, now, || {
+            self.conn.execute(
+                "UPDATE sandboxes SET last_used = ?1, delete_warned = 0
+                 WHERE id = ?2 AND session_id = ?3 AND status = 'running'",
+                params![now, id, sid],
+            )
+        })?;
         Ok(n == 1)
     }
 
@@ -1707,6 +1793,7 @@ impl Db {
         bytes_in: u64,
         bytes_out: u64,
     ) -> rusqlite::Result<()> {
+        let _unwaited = Unwaited::on(&self.conn);
         self.conn.execute(
             "INSERT INTO events (time, agent, op, sandbox, status, exit_code, bytes_in, bytes_out)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2041,6 +2128,203 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const NORMAL: i64 = 1;
+
+    /// Triggers on every table that record the level each write is made under ([`seen`]).
+    fn record_levels(db: &Db) {
+        let tables: Vec<String> = {
+            let mut st = db.conn.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").unwrap();
+            let names = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            names
+        };
+        db.conn.execute_batch("CREATE TEMP TABLE seen (level INTEGER)").unwrap();
+        for t in &tables {
+            for on in ["INSERT", "UPDATE", "DELETE"] {
+                db.conn
+                    .execute_batch(&format!("CREATE TEMP TRIGGER {t}_{on} AFTER {on} ON main.{t} BEGIN INSERT INTO seen SELECT synchronous FROM pragma_synchronous('main'); END"))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The levels of the writes since the last look, each once.
+    fn seen(db: &Db, what: &str) -> Vec<i64> {
+        assert_eq!(synchronous(&db.conn).unwrap(), FULL, "after {what}");
+        let mut st = db.conn.prepare("SELECT DISTINCT level FROM seen").unwrap();
+        let levels = st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        db.conn.execute("DELETE FROM seen", []).unwrap();
+        levels
+    }
+
+    /// The `synchronous` each write is made under, by a trigger on every table; and FULL is back
+    /// after each.
+    #[test]
+    fn only_the_request_log_and_last_used_are_not_waited_for() {
+        let mut db = Db::open(Path::new(":memory:")).unwrap();
+        assert_eq!(synchronous(&db.conn).unwrap(), FULL);
+        record_levels(&db);
+        db.next_id().unwrap();
+        assert_eq!(seen(&db, "a counter"), [FULL]);
+        let id = db
+            .insert_starting("assistant", None, "s-1", "deny-all", None, true, 1, 0, "v-x-1", "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
+            .unwrap()
+            .0;
+        assert_eq!(seen(&db, "a sandbox"), [FULL]);
+        db.conn.execute("UPDATE sandboxes SET status = 'running' WHERE id = ?1", params![id]).unwrap();
+        assert_eq!(seen(&db, "its state"), [FULL]);
+
+        db.event(1, "assistant", "status", None, 200, None, 0, 0).unwrap();
+        assert_eq!(seen(&db, "a request-log row"), [NORMAL]);
+        db.touch(id, 4).unwrap();
+        assert_eq!(seen(&db, "the first touch since the start"), [FULL]);
+        db.touch(id, 5).unwrap();
+        assert_eq!(seen(&db, "a touch"), [NORMAL]);
+        assert!(db.touch_session(id, "s-1", 6).unwrap());
+        assert_eq!(seen(&db, "a session's touch"), [NORMAL]);
+        // One that takes back a warning of the sandbox's deletion is waited for; the next is not.
+        db.delete_warned(id).unwrap();
+        assert_eq!(seen(&db, "a warning"), [FULL]);
+        db.touch(id, 7).unwrap();
+        assert_eq!(seen(&db, "a warned row's touch"), [FULL]);
+        db.touch(id, 8).unwrap();
+        assert_eq!(seen(&db, "the touch after it"), [NORMAL]);
+        db.delete_warned(id).unwrap();
+        seen(&db, "a second warning");
+        assert!(db.touch_session(id, "s-1", 9).unwrap());
+        assert_eq!(seen(&db, "a warned row's session's touch"), [FULL]);
+        assert!(db.touch_session(id, "s-1", 10).unwrap());
+        assert_eq!(seen(&db, "the session's touch after it"), [NORMAL]);
+        // So is one after a quiet minute, and one when the stored time is in the future.
+        db.touch(id, 69).unwrap();
+        assert_eq!(seen(&db, "a touch after 59 s"), [NORMAL]);
+        db.touch(id, 129).unwrap();
+        assert_eq!(seen(&db, "a touch after 60 s"), [FULL]);
+        db.touch(id, 190).unwrap();
+        assert_eq!(seen(&db, "a touch after 61 s"), [FULL]);
+        db.touch(id, 190).unwrap();
+        assert_eq!(seen(&db, "the touch right after it"), [NORMAL]);
+        db.touch(id, 189).unwrap();
+        assert_eq!(seen(&db, "a touch with the stored time in the future"), [FULL]);
+        assert!(db.touch_session(id, "s-1", 250).unwrap());
+        assert_eq!(seen(&db, "a session's touch after 61 s"), [FULL]);
+        assert!(db.touch_session(id, "s-1", 250).unwrap());
+        assert_eq!(seen(&db, "the session's touch right after it"), [NORMAL]);
+        assert!(db.touch_session(id, "s-1", 249).unwrap());
+        assert_eq!(seen(&db, "a session's touch with the stored time in the future"), [FULL]);
+
+        db.insert_command("c-1", id, "s-1", 1, 1, None, "attached").unwrap();
+        assert_eq!(seen(&db, "a command"), [FULL]);
+        db.audit(1, "assistant", None, "command", Some("c-1"), &serde_json::json!({})).unwrap();
+        assert_eq!(seen(&db, "an audit row"), [FULL]);
+        assert!(db.finish_command("c-1", 2, &CommandEnd::Lost).unwrap());
+        assert_eq!(seen(&db, "a command's end"), [FULL]);
+        db.audit_end("c-1", &serde_json::Map::from_iter([("outcome".into(), "lost".into())])).unwrap();
+        assert_eq!(seen(&db, "an audit row's end"), [FULL]);
+        db.add_usage("assistant", "2026-12-24", 5).unwrap();
+        assert_eq!(seen(&db, "usage"), [FULL]);
+        db.insert_notice("assistant", 1, &serde_json::json!({})).unwrap();
+        assert_eq!(seen(&db, "a notice"), [FULL]);
+        db.set_status(id, "deleted").unwrap();
+        assert_eq!(seen(&db, "a delete"), [FULL]);
+
+        // Inside a transaction SQLite takes no change of it: the write is one of the
+        // transaction's, waited for as they are.
+        let tx = db.conn.unchecked_transaction().unwrap();
+        db.touch(id, 249).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(seen(&db, "a touch in a transaction"), [FULL]);
+    }
+
+    /// Touches that each follow another within the minute: one is waited for at least every 60 s
+    /// all the same, on one sandbox and on two in turn. It shows the level each commit is made
+    /// under, not what a power cut leaves.
+    #[test]
+    fn a_chain_of_touches_is_waited_for_every_minute() {
+        for (sandboxes, step) in [(1, 30), (2, 15)] {
+            let db = Db::open(Path::new(":memory:")).unwrap();
+            let ids: Vec<i64> = (1..=sandboxes).map(|n| stopped_sandbox(&db, n)).collect();
+            record_levels(&db);
+            let (mut waited, mut unwaited) = (vec![], 0);
+            for (at, id) in (0..=600).step_by(step).zip(ids.iter().cycle()) {
+                db.touch_waited.set(db.touch_waited.get().map(|t| t - std::time::Duration::from_secs(step as u64)));
+                db.touch(*id, 1000 + at).unwrap();
+                match seen(&db, "a touch")[..] {
+                    [FULL] => waited.push(at),
+                    [NORMAL] => unwaited += 1,
+                    ref other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(waited[0], 0);
+            // The first touch of the second sandbox is waited for too: its stored time is 0.
+            assert!(waited.windows(2).all(|w| w[1] - w[0] <= 60) && waited.last() >= Some(&540), "{sandboxes}: {waited:?}");
+            assert!(unwaited >= waited.len() - 2, "{sandboxes}: {unwaited} not waited for, {waited:?}");
+        }
+    }
+
+    /// Only a waited touch that put something on the disk starts the minute.
+    #[test]
+    fn a_touch_that_synced_nothing_does_not_count_as_waited() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = stopped_sandbox(&db, 1);
+        assert!(db.touch_waited.get().is_none(), "none since the start");
+        assert!(!db.touch_session(id, "s-other", 100).unwrap());
+        assert!(db.touch_waited.get().is_none(), "no row was its session's");
+        let tx = db.conn.unchecked_transaction().unwrap();
+        db.touch(id, 100).unwrap();
+        assert!(db.touch_waited.get().is_none(), "not committed yet");
+        tx.commit().unwrap();
+        db.touch(id, 100).unwrap();
+        assert!(db.touch_waited.get().is_none(), "the row held that time already, so nothing was written");
+        db.conn.execute_batch("CREATE TEMP TRIGGER no BEFORE UPDATE ON main.sandboxes BEGIN SELECT RAISE(ABORT, 'no'); END").unwrap();
+        assert!(db.touch(id, 101).is_err());
+        assert!(db.touch_waited.get().is_none(), "it failed");
+        db.conn.execute_batch("DROP TRIGGER no").unwrap();
+        db.touch(id, 101).unwrap();
+        let first = db.touch_waited.get();
+        assert!(first.is_some());
+        db.touch(id, 102).unwrap();
+        assert_eq!(db.touch_waited.get(), first, "an unwaited touch does not count");
+    }
+
+    #[test]
+    fn full_is_back_after_a_failed_write_and_after_a_panic() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.conn.execute_batch("ALTER TABLE events RENAME TO e; ALTER TABLE sandboxes RENAME TO s").unwrap();
+        assert!(db.event(1, "assistant", "status", None, 200, None, 0, 0).is_err());
+        assert_eq!(synchronous(&db.conn).unwrap(), FULL);
+        assert!(db.touch(1, 5).is_err());
+        assert_eq!(synchronous(&db.conn).unwrap(), FULL);
+        assert!(db.touch_session(1, "s-1", 5).is_err());
+        assert_eq!(synchronous(&db.conn).unwrap(), FULL);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _unwaited = Unwaited::on(&db.conn);
+            assert_ne!(synchronous(&db.conn).unwrap(), FULL);
+            panic!("in between");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(synchronous(&db.conn).unwrap(), FULL);
+    }
+
+    /// A connection that cannot be set back ends the process. This test runs itself again as the
+    /// process that ends: a transaction left open is what refuses the change there.
+    #[test]
+    fn a_broker_that_cannot_set_full_back_stops() {
+        const CHILD: &str = "HOSTSIDE_TEST_NOT_SET_BACK";
+        if std::env::var_os(CHILD).is_some() {
+            let conn = Connection::open_in_memory().unwrap();
+            let unwaited = Unwaited::on(&conn);
+            conn.execute_batch("BEGIN").unwrap();
+            drop(unwaited);
+            std::process::exit(42);
+        }
+        let end = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::tests::a_broker_that_cannot_set_full_back_stops"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(end.status.code(), Some(1), "{end:?}");
     }
 
     /// A build sandbox as a `PUT` finds one: kept and stopped.

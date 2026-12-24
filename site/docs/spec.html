@@ -462,8 +462,9 @@ effective values. <code>mem_mb</code> and <code>disk_mb</code> are the old names
 kept for now in every object and list with the same value. <code>disk_used_bytes</code> is what the workspace's sparse file
 holds on the runner. While it runs, <code>work_free_bytes</code> and
 <code>mem_available_bytes</code> are the agent's (its <code>pong</code>), absent when it does
-not answer within 2 s (a list asks all its running guests at once, so
-silent ones cost it 2 s together, not each).</li>
+not answer within 2 s, or within 250 ms in a list and <code>GET /v1/status</code>
+(which ask all their running guests at once, so silent ones cost the call
+250 ms together, not each).</li>
 <li><code>snapshot_expiry_ms</code> is the effective kept-workspace duration from the create,
 stored after the broker clamps it (<code>0</code> means no expiry; <code>null</code> when the
 sandbox is not kept). <code>snapshot</code> is
@@ -3907,6 +3908,18 @@ the write-ahead log, whose frames keep the rows' earlier pages: after a
 prune that deleted something the broker runs <code>PRAGMA wal_checkpoint(TRUNCATE)</code>, which empties the log (a reader holding it, the
 <code>audit</code> command mid-read, can leave the truncate partial until the next
 prune that deletes something).</p>
+<p>A commit returns once it is on the disk (<code>PRAGMA synchronous = FULL</code>), but for
+two kinds of write, which every call makes: a row of <code>events</code>, and a sandbox's
+<code>last_used</code> when the one stored is under 60 s old. A use after a longer quiet
+time is waited for, and so is one that takes back a warning of the sandbox's
+deletion, or that finds the stored time in the future. One use a minute, of
+whichever sandbox, is waited for as well, the first since the broker's start
+among them: it puts every write before it on the disk. A host that loses power,
+or whose kernel crashes, can lose the newest rows of <code>events</code>, normally about
+the last half minute, and set a <code>last_used</code> back by two minutes at most; never
+the answer to a warning, the audit or any other state. A broker that crashes or is
+killed loses none of them. A broker that could not go back to waiting after such a
+write stops (exit 1), rather than write its audit that way.</p>
 <p><strong>Taint is recorded, not enforced.</strong> A sandbox is <em>tainted</em> once it has had
 an upload from its client, because an upload can carry the client's private
 data. The <code>tainted</code> column on <code>sandboxes</code> is set when

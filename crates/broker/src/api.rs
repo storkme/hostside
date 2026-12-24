@@ -47,8 +47,13 @@ const CLONE_TAIL: usize = 2048;
 const NOTICE_WAIT_MAX: u64 = 120;
 /// `?wait=<s>` on a command: at most this many seconds.
 const CMD_WAIT_MAX: u64 = 20;
-/// How long the broker waits for the agent's `pong` before its fields are absent.
+/// How long a call about one sandbox waits for the agent's `pong` before its fields are absent. A
+/// create too: it is when a client that hung up is noticed (HS-230).
 const PONG_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The same for the list and `GET /v1/status`, which are asked often and need no guest's word: a
+/// guest too busy to answer does not hold them up (HS-273).
+const LIST_PONG_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum `sun_path` length on Linux (`sizeof(sockaddr_un.sun_path) - 1`).
 const UNIX_PATH_MAX: usize = 107;
 /// Minimum interval between `last_used` database updates driven by `/stream` I/O, either way
@@ -697,15 +702,15 @@ async fn undo_create(app: &App, client: &str, name: &str, row: &Row) {
     }
 }
 
-/// A running guest's `pong`, in 2 s or not at all.
-async fn pong(app: &App, r: &Row) -> Option<proto::Pong> {
+/// A running guest's `pong`, within `wait` or not at all.
+async fn pong(app: &App, r: &Row, wait: Duration) -> Option<proto::Pong> {
     let id = r.vm_id.clone()?;
     let p = async {
         let runner = app.runner_of(r).ok()?;
         let mut a = Agent::open(runner, &id).await.ok()?;
         a.roundtrip::<proto::Pong, proto::Pong>(ty::PING, &proto::Pong::default(), ty::PONG).await.ok()
     };
-    tokio::time::timeout(PONG_TIMEOUT, p).await.ok().flatten()
+    tokio::time::timeout(wait, p).await.ok().flatten()
 }
 
 /// The row's guest's agent, opened for one operation, the agent's own errors
@@ -748,7 +753,7 @@ async fn live_of(app: &App, r: &Row) -> Live {
         Err(_) => Live::default(),
     };
     if r.status == "running" && !live.missing && live.state.as_deref().is_some_and(|s| s == "running") {
-        if let Some(p) = pong(app, r).await {
+        if let Some(p) = pong(app, r, PONG_TIMEOUT).await {
             live.work_free_bytes = p.work_free_bytes;
             live.mem_available_bytes = p.mem_available_bytes;
         }
@@ -793,11 +798,11 @@ async fn live_map(app: &App, rows: &[Row]) -> BTreeMap<i64, Live> {
             Some(_) => Live::default(),
         };
         if r.status == "running" && !live.missing && live.state.as_deref() == Some("running") {
-            pings.push((r.id, pong(app, r)));
+            pings.push((r.id, pong(app, r, LIST_PONG_TIMEOUT)));
         }
         out.insert(r.id, live);
     }
-    // All at once: a guest whose agent says nothing costs the call one `PONG_TIMEOUT`, however
+    // All at once: a guest whose agent says nothing costs the call one `LIST_PONG_TIMEOUT`, however
     // many of them there are (they are at most the client's running sandboxes).
     let (ids, pongs): (Vec<i64>, Vec<_>) = pings.into_iter().unzip();
     for (id, p) in ids.into_iter().zip(futures_util::future::join_all(pongs).await) {
@@ -1746,7 +1751,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let mut undone = meta.gone.load(Ordering::SeqCst);
     let mut live = Live::of(&guest);
     if !undone {
-        if let Some(p) = pong(app, &row).await {
+        if let Some(p) = pong(app, &row, PONG_TIMEOUT).await {
             live.work_free_bytes = p.work_free_bytes;
             live.mem_available_bytes = p.mem_available_bytes;
         }

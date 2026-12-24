@@ -437,8 +437,9 @@ answer, the list, a show and `/v1/status`.
   kept for now in every object and list with the same value. `disk_used_bytes` is what the workspace's sparse file
   holds on the runner. While it runs, `work_free_bytes` and
   `mem_available_bytes` are the agent's (its `pong`), absent when it does
-  not answer within 2 s (a list asks all its running guests at once, so
-  silent ones cost it 2 s together, not each).
+  not answer within 2 s, or within 250 ms in a list and `GET /v1/status`
+  (which ask all their running guests at once, so silent ones cost the call
+  250 ms together, not each).
 - `snapshot_expiry_ms` is the effective kept-workspace duration from the create,
   stored after the broker clamps it (`0` means no expiry; `null` when the
   sandbox is not kept). `snapshot` is
@@ -4294,6 +4295,19 @@ prune that deleted something the broker runs `PRAGMA
 wal_checkpoint(TRUNCATE)`, which empties the log (a reader holding it, the
 `audit` command mid-read, can leave the truncate partial until the next
 prune that deletes something).
+
+A commit returns once it is on the disk (`PRAGMA synchronous = FULL`), but for
+two kinds of write, which every call makes: a row of `events`, and a sandbox's
+`last_used` when the one stored is under 60 s old. A use after a longer quiet
+time is waited for, and so is one that takes back a warning of the sandbox's
+deletion, or that finds the stored time in the future. One use a minute, of
+whichever sandbox, is waited for as well, the first since the broker's start
+among them: it puts every write before it on the disk. A host that loses power,
+or whose kernel crashes, can lose the newest rows of `events`, normally about
+the last half minute, and set a `last_used` back by two minutes at most; never
+the answer to a warning, the audit or any other state. A broker that crashes or is
+killed loses none of them. A broker that could not go back to waiting after such a
+write stops (exit 1), rather than write its audit that way.
 
 **Taint is recorded, not enforced.** A sandbox is *tainted* once it has had
 an upload from its client, because an upload can carry the client's private

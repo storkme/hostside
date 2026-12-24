@@ -10,7 +10,16 @@ use std::path::Path;
 use std::process::Command;
 
 fn test_dir() -> tempfile::TempDir {
-    if hostside_runner::os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+    if !hostside_runner::os::is_root() {
+        return tempfile::tempdir().unwrap();
+    }
+    if !cfg!(target_os = "macos") {
+        return tempfile::tempdir_in("/root").unwrap();
+    }
+    // Root's on a Mac, and everybody's to walk through, as a guest's uid must (root's home is not).
+    let dir = tempfile::tempdir_in("/private/var/db").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    dir
 }
 
 /// The files a jail is built from, the state directory under `dir`, and the TOML that names
@@ -36,7 +45,7 @@ fn config_with_capabilities(dir: &Path, gateway_dir: &Path, slots: u16) -> Strin
     let state = dir.join("state");
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    format!(
+    let linux = format!(
         "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\ncap_service_uid = \"root\"\ncap_uid_base = 920000\ncap_front = {:?}\ncap_front_sock = {:?}\ncap_register_sock = {:?}\n[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n",
         state,
         bin.join("jailer"),
@@ -47,7 +56,12 @@ fn config_with_capabilities(dir: &Path, gateway_dir: &Path, slots: u16) -> Strin
         bin.join("hostside-gateway-front"),
         gateway_dir.join("front.sock"),
         gateway_dir.join("register.sock"),
-    )
+    );
+    if !cfg!(target_os = "macos") {
+        return linux;
+    }
+    // One program in the place of two.
+    linux.lines().filter(|l| !l.starts_with("jailer = ")).map(|l| l.replace("firecracker = ", "vm_helper = ") + "\n").collect()
 }
 
 #[test]

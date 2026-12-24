@@ -8,7 +8,16 @@ use std::path::Path;
 use std::process::Command;
 
 fn test_dir() -> tempfile::TempDir {
-    if hostside_runner::os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+    if !hostside_runner::os::is_root() {
+        return tempfile::tempdir().unwrap();
+    }
+    if !cfg!(target_os = "macos") {
+        return tempfile::tempdir_in("/root").unwrap();
+    }
+    // Root's on a Mac, and everybody's to walk through, as a guest's uid must (root's home is not).
+    let dir = tempfile::tempdir_in("/private/var/db").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    dir
 }
 
 /// The files a jail is built from and the state directory under `dir`, and the TOML that names
@@ -77,6 +86,9 @@ fn check_config_refuses_the_capability_keys_on_any_host() {
     assert_eq!((code, out.as_str()), (Some(1), ""));
     assert!(!err.contains("cap_uid_base"), "{err}");
     if hostside_runner::os::is_root() {
+        // With `cap_front` given: its default is beside the runner, where a build's files are the builder's.
+        let (code, _, err) = check(dir.path(), &format!("{base}cap_service_uid = \"hostside-no-such-user\"\ncap_front = {front:?}\n{QUIET_LIMITS}"));
+        assert_eq!(code, Some(1));
         assert_eq!(err, "hostside-runner: cap_service_uid: hostside-no-such-user: no user named hostside-no-such-user\n");
     }
 

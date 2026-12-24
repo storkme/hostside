@@ -28,9 +28,12 @@ on:
       - 'crates/image-build/**'
       - 'crates/log_cap.rs'
       - 'crates/seatbelt.rs'
+      - 'crates/dnssd.rs'
       - 'crates/build_stamp.rs'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
+      - 'scripts/mac/**'
+      - 'scripts/starter.sh'
       - '.github/workflows/macos.yml'
   pull_request:
     paths:
@@ -48,9 +51,12 @@ on:
       - 'crates/image-build/**'
       - 'crates/log_cap.rs'
       - 'crates/seatbelt.rs'
+      - 'crates/dnssd.rs'
       - 'crates/build_stamp.rs'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
+      - 'scripts/mac/**'
+      - 'scripts/starter.sh'
       - '.github/workflows/macos.yml'
   workflow_dispatch:
 
@@ -101,6 +107,16 @@ jobs:
       # $TMPDIR on a Mac is long, and a socket's path is at most 103 bytes there.
       - run: mkdir "$HOME/t" && echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
       - run: cargo clippy -p hostside-proxy -p hostside-gateway-front -p hostside-gateway -p hostside-runner -p hostside-vm -p hostside-image-build --locked --all-targets -- -D warnings
-      # As above for the open files. Two of the runner's tests skip here and say so: they want root.
+      # As above for the open files. Two of the runner's tests skip here and say so: they want root, which is the next step.
       - run: ulimit -n 4096 && cargo test -p hostside-proxy -p hostside-gateway-front -p hostside-runner -p hostside-vm -p hostside-image-build --locked --profile ci
+      - run: CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER=sudo cargo test -p hostside-runner --test check_config --test uids_lock --locked --profile ci
       - run: ulimit -n 4096 && cargo test -p hostside-gateway --locked --profile ci --no-fail-fast
+      # The gateway as a launchd service, by the installer's own functions: root, and a Mac that is thrown away after.
+      # Also after a test that failed: a Mac says all it can in one run.
+      - if: ${{ !cancelled() }}
+        run: cargo build -p hostsided -p hostside-gateway --locked --profile ci && sudo GITHUB_ACTIONS=true ./scripts/mac/test_gateway_service.sh target/ci
+      # What Seatbelt refused, and how a program that ended without a word did.
+      - if: failure()
+        run: |
+          sudo log show --last 40m --style compact --predicate 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS[c] "hostside"' | sort -u -k 5 | tail -n 150 || true
+          sudo find ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports -iname 'hostside*' -print -exec head -c 6000 {} \; || true

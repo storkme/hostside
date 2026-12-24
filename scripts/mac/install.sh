@@ -190,6 +190,13 @@ stop_and_free() {
     stop_both
     while held=$(all_held 0); [ -n "$held" ]; do n=$((n + 1)); [ $n -lt 30 ] || die "$HELD: $held"; sleep 0.1; done
 }
+start_gateway() {
+    local n=0
+    (cd / && sudo -u $GW_ACCOUNT $OPT/bin/hostside-gateway --check-config $GW_ETC/config.toml) || return 1
+    launchctl enable system/$GATEWAY || return 1
+    loaded $GATEWAY || launchctl bootstrap system $DAEMONS/$GATEWAY.plist || return 1
+    until gateway_listens; do n=$((n + 1)); [ $n -lt 100 ] || { tail -n 5 $LOGS/gateway.log >&2; die "the capability gateway did not answer in 20 s"; }; sleep 0.2; done
+}
 start_both() { # USER
     local s n=0
     # It also runs as a condition (roll_back), where set -e does nothing: each command says itself that it failed.
@@ -197,13 +204,7 @@ start_both() { # USER
     # As the account it runs as: what that one cannot read stops here.
     (cd / && sudo -u $ACCOUNT $OPT/bin/hostsided --check-config $ETC/config.toml) || return 1
     # The gateway first, as on Linux. launchd itself knows no order: at the Mac's start a runner that is first tries again until the gateway is there.
-    if [ -f $DAEMONS/$GATEWAY.plist ]; then
-        (cd / && sudo -u $GW_ACCOUNT $OPT/bin/hostside-gateway --check-config $GW_ETC/config.toml) || return 1
-        launchctl enable system/$GATEWAY || return 1
-        loaded $GATEWAY || launchctl bootstrap system $DAEMONS/$GATEWAY.plist || return 1
-        until gateway_listens; do n=$((n + 1)); [ $n -lt 100 ] || { tail -n 5 $LOGS/gateway.log >&2; die "the capability gateway did not answer in 20 s"; }; sleep 0.2; done
-        n=0
-    fi
+    [ ! -f $DAEMONS/$GATEWAY.plist ] || start_gateway || return 1
     for s in $RUNNER $BROKER; do
         launchctl enable "system/$s" || return 1
         loaded "$s" || launchctl bootstrap system "$DAEMONS/$s.plist" || return 1

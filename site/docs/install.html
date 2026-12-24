@@ -284,18 +284,24 @@ is not root's, or is writable by its group or others;</li>
 <li><code>--check</code>, <code>--uninstall</code> or <code>--root</code> is given too.</li>
 </ul>
 <p>So a second run refuses; a re-run or an upgrade is plain <code>install.sh</code>.</p>
-<p><strong>What it writes.</strong> <code>config.toml</code> (root:hostside 0640): the broker's database,
+<p><strong>What it writes.</strong> The gateway's part, here and below, is new after 0.4.0: that
+release's <code>--starter</code> sets up no gateway. <code>config.toml</code> (root:hostside 0640): the broker's database,
 the runner's socket, and one client with your user's name, <code>trusted</code>
 (<a href="config-cookbook.html">config-cookbook.md</a>, setup 8). <code>runner.toml</code> (root:root
-0644): the installed paths and these limits. One line in
+0644): the installed paths, the gateway's user and the limits below.
+<code>/etc/hostside-gateway/config.toml</code> (root:hostside-gateway 0640): a gateway that
+offers nothing of its own, only what your user lists in
+<a href="capabilities-file.html">a capabilities file</a>, over <code>https</code> and at public addresses
+alone. For a service on this machine or its network, add <code>[own] allow_private</code> or
+<code>[own] sockets</code> (<a href="cap.html">cap.md</a>, <em>A trusted client's own capabilities</em>). One line in
 <code>/etc/tmpfiles.d/hostside-clients.conf</code> for your socket's directory, in your
 primary group (by its number). They are yours afterwards: no run changes them.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>value</th><th>rule</th></tr></thead><tbody><tr><td><code>mem_budget_mib</code></td><td>half of the memory, rounded down to 128, at most 5632</td></tr><tr><td><code>mem_mib_max</code></td><td>2048, or <code>mem_budget_mib - 224</code> if less</td></tr><tr><td><code>slots</code></td><td><code>mem_budget_mib / 704</code>, 1 to 12</td></tr><tr><td><code>vcpus_max</code></td><td>2, or 1 on a one-CPU machine</td></tr><tr><td><code>state_reserve_bytes</code></td><td>an eighth of the free space on the state filesystem, 2 to 10 GiB, whole GiB</td></tr><tr><td><code>disks_max_bytes</code></td><td>the free space less the reserve and 2 GiB, whole GiB, at most 100 GiB</td></tr><tr><td><code>disk_mib_max</code></td><td>only when <code>disks_max_bytes</code> is under 16 GiB: the same size</td></tr></tbody></table></div>
-<p>The two files are checked aside with <code>hostside-check</code> before they are written.
-Then <code>hostside-check</code> and the broker's <code>--check-config</code> run on the installed
-files, <code>hostside-runner</code> and <code>hostsided</code> are enabled and started, and the
-script waits up to 30 s for both sockets, then up to 120 s for the runner to
-answer: it reads the whole guest image before it does, at every start. The three files are written beside
+<p>The three configs are checked aside with <code>hostside-check</code> before they are written.
+Then <code>hostside-check</code> and the broker's and the gateway's <code>--check-config</code> run on the installed
+files, <code>hostside-gateway</code>, <code>hostside-runner</code> and <code>hostsided</code> are enabled and started, and the
+script waits up to 30 s for their sockets, then up to 120 s for the runner to
+answer: it reads the whole guest image before it does, at every start. The four files are written beside
 their places first and no config is ever replaced. If writing or placing one,
 or <code>systemd-tmpfiles</code>, fails, what this run made is removed and <code>--starter</code>
 can be run again; a failure after that leaves the files, and says how to go on. To remove everything, <code>--uninstall --purge</code> (§4): it deletes the configs and every workspace.</p>
@@ -304,6 +310,15 @@ the summary. Everything else goes to a log, <code>/var/log/hostside-install.</co
 characters, which only root reads; the run prints its name, and shows its last lines if it
 stops early. <code>--verbose</code> shows everything on the terminal and writes no log. The logs stay on
 the host, <code>--uninstall --purge</code> included; delete them when you like.</p>
+<p><strong>A starter from 0.4.0 or before has no gateway,</strong> and an upgrade adds none: the configs are
+yours. To add it, run these in the new version's directory. The last one restarts the runner,
+which stops every running sandbox (a kept one can be resumed):</p>
+<pre tabindex="0"><code class="language-sh">bash -c <span class="hl-string">'. scripts/starter.sh; starter_gateway_config'</span> <span class="hl-punct">|</span>
+    sudo install -o root -g hostside-gateway -m <span class="hl-number">0640</span> /dev/stdin /etc/hostside-gateway/config.toml
+sudo sed -i <span class="hl-string">'/^slots = /a cap_service_uid = "hostside-gateway"'</span> /etc/hostside/runner.toml
+sudo scripts/install.sh --check
+sudo systemctl enable --now hostside-gateway <span class="hl-punct">&amp;&amp;</span> sudo systemctl restart hostside-runner
+</code></pre>
 <h3 id="from-a-release-download">From a release download</h3>
 <p>A release download is a tarball per architecture that holds hostside's own
 programs, scripts and deploy files, and none of the kernel, Firecracker or the

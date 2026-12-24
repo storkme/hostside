@@ -71,9 +71,16 @@ It installs, writes `/etc/hostside/config.toml`, `/etc/hostside/runner.toml`
 the broker and the runner. A sandbox has no network unless you name a host
 (`hostside new --allow api.example.com`). Your client is `trusted`, so it
 may keep sandboxes and hold environments already; do not hand its socket to
-an agent that takes instructions from strangers. There is
-no gateway, so no capabilities. It refuses where a config is already there:
+an agent that takes instructions from strangers. It refuses where a config is already there:
 [install.md](install.md), *`--starter`*, says when and what it writes.
+
+**After 0.4.0** (a checkout of `main`, or the next release) it also writes
+`/etc/hostside-gateway/config.toml` and starts the gateway, which offers
+nothing of its own: list a service and its key in your own
+[capabilities file](capabilities-file.md), and a sandbox can call the service
+while the key stays outside it. The `--starter` of 0.4.0 sets up no gateway, so
+no capabilities; [install.md](install.md) has the commands that add it once
+you have a later version.
 
 The setups below are the config by hand.
 

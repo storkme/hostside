@@ -1,4 +1,4 @@
-//! `install.sh --starter`'s two config files, as `scripts/starter.sh` writes them, read by the
+//! `install.sh --starter`'s three config files, as `scripts/starter.sh` writes them, read by the
 //! built `hostside-check`: at a small, a middle and a large machine it finds no error and no
 //! warning. Off the host: the users and the installed paths are not there.
 
@@ -23,10 +23,14 @@ fn hostside_check_accepts_what_the_starter_writes() {
     const GIB: u64 = 1 << 30;
     for (mem_mib, cpus, free_gib) in [(2048, 1, 8), (3900, 2, 15), (7987, 4, 30), (65536, 32, 900)] {
         let free = free_gib * GIB;
+        let conf_d = dir.path().join("conf.d");
+        std::fs::create_dir_all(&conf_d).expect("conf.d");
+        let gateway = dir.path().join("gateway.toml");
+        std::fs::write(&gateway, starter(&root, "starter_gateway_config")).expect("write");
         let broker = dir.path().join("config.toml");
         let runner = dir.path().join("runner.toml");
         std::fs::write(&broker, starter(&root, "starter_broker_config dev")).expect("write");
-        let text = starter(&root, &format!("starter_runner_config vmlinux-6.18.62 sandbox-base.ext4 {mem_mib} {cpus} {free}"));
+        let text = starter(&root, &format!("starter_runner_config vmlinux-6.18.62 sandbox-base.ext4 {mem_mib} {cpus} {free} gateway"));
         std::fs::write(&runner, text).expect("write");
         let out = Command::new(env!("CARGO_BIN_EXE_hostside-check"))
             .arg("--off-host")
@@ -34,6 +38,10 @@ fn hostside_check_accepts_what_the_starter_writes() {
             .arg(&broker)
             .arg("--runner")
             .arg(&runner)
+            .arg("--gateway")
+            .arg(&gateway)
+            .arg("--gateway-conf-dir")
+            .arg(&conf_d)
             .output()
             .expect("hostside-check");
         let said = String::from_utf8_lossy(&out.stdout);

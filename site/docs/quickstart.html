@@ -153,9 +153,15 @@ hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><spa
 the broker and the runner. A sandbox has no network unless you name a host
 (<code>hostside new --allow api.example.com</code>). Your client is <code>trusted</code>, so it
 may keep sandboxes and hold environments already; do not hand its socket to
-an agent that takes instructions from strangers. There is
-no gateway, so no capabilities. It refuses where a config is already there:
+an agent that takes instructions from strangers. It refuses where a config is already there:
 <a href="install.html">install.md</a>, <em><code>--starter</code></em>, says when and what it writes.</p>
+<p><strong>After 0.4.0</strong> (a checkout of <code>main</code>, or the next release) it also writes
+<code>/etc/hostside-gateway/config.toml</code> and starts the gateway, which offers
+nothing of its own: list a service and its key in your own
+<a href="capabilities-file.html">capabilities file</a>, and a sandbox can call the service
+while the key stays outside it. The <code>--starter</code> of 0.4.0 sets up no gateway, so
+no capabilities; <a href="install.html">install.md</a> has the commands that add it once
+you have a later version.</p>
 <p>The setups below are the config by hand.</p>
 <h2 id="1-run-commands">1. Run commands</h2>
 <p>One client, <code>assistant</code>: in the config, one client. It gets sandboxes with

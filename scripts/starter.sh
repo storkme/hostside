@@ -7,8 +7,7 @@ STARTER_GIB=1073741824
 # The least disk for guests, and the least memory budget, a starter will set up.
 STARTER_DISKS_MIN_GIB=4
 STARTER_MEM_BUDGET_MIN=1024
-# The first uid of each range the runner hands out: guests, proxies, and the capability
-# fronts of a gateway added later.
+# The first uid of each range the runner hands out: guests, proxies and capability fronts.
 STARTER_VM_UID_BASE=900000
 STARTER_PROXY_UID_BASE=910000
 STARTER_CAP_UID_BASE=920000
@@ -35,8 +34,7 @@ starter_sizing() {
     if [ "$budget" -lt "$STARTER_MEM_BUDGET_MIN" ]; then
         return 2
     fi
-    # 224: what the runner counts beside a guest, a capability front (32) included, so that
-    # adding the gateway later leaves the file valid.
+    # 224: what the runner counts beside a guest, a capability front (32) included.
     mem_max=$((budget - 224))
     if [ "$mem_max" -gt 2048 ]; then mem_max=2048; fi
     # 704: a default guest (512) and what the runner counts beside it (128 + 64).
@@ -72,7 +70,26 @@ trusted = true
 TOML
 }
 
-# starter_runner_config KERNEL_NAME IMAGE_NAME MEM_MIB CPUS FREE_BYTES
+# starter_gateway_config: a gateway with nothing on its menu. It serves what a trusted client
+# brings itself (docs/capabilities-file.md): `[own] allow_private` and `[own] sockets` are left
+# out, so that is https to public addresses alone.
+starter_gateway_config() {
+    cat <<TOML
+# Written by install.sh --starter. Yours now: no later run changes it.
+# It offers nothing of its own: what you list in ~/.config/hostside/capabilities.toml is
+# reached through it, over https and at public addresses alone (docs/cap.md, [own]).
+db_path = "/var/lib/hostside-gateway/audit.db"
+conf_dir = "/etc/hostside-gateway/conf.d"
+
+[listen]
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
+runner_uid = "root"
+TOML
+}
+
+# starter_runner_config KERNEL_NAME IMAGE_NAME MEM_MIB CPUS FREE_BYTES [gateway]
+# With a last argument `gateway`, capabilities are on; without it the file needs no gateway.
 starter_runner_config() {
     local sized disks reserve disk_mib_max
     sized=$(starter_sizing "$3" "$4" "$5") || return
@@ -91,6 +108,11 @@ image = "/var/lib/hostside-runner/images/$2"
 vm_uid_base = $STARTER_VM_UID_BASE
 proxy_uid_base = $STARTER_PROXY_UID_BASE
 slots = $(starter_value slots "$sized")
+TOML
+    if [ "${6:-}" = gateway ]; then
+        printf 'cap_service_uid = "hostside-gateway"\n'
+    fi
+    cat <<TOML
 
 [limits]
 vcpus_max = $(starter_value vcpus_max "$sized")

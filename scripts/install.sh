@@ -190,8 +190,9 @@ Usage:
 
 Options:
   --starter    Install, then write a small config for the user who ran sudo, sized to this
-               machine, and enable and start hostside-runner and hostsided (no gateway).
-               Refuses, before any change, where a config already is. That user's sandboxes
+               machine, and enable and start hostside-gateway, hostside-runner and hostsided.
+               The gateway offers nothing of its own, only what that user lists in
+               ~/.config/hostside/capabilities.toml. Refuses, before any change, where a config already is. That user's sandboxes
                have no network unless the user names hosts: the client is `trusted`.
   --check      Run --check-config for hostside-runner (as root), hostside-gateway (as hostside-gateway,
                skipped when /etc/hostside-gateway/config.toml does not exist) and
@@ -1670,7 +1671,7 @@ starter_preflight() {
     if ! command -v setpriv >/dev/null 2>&1; then
         printf -- '--starter: missing required command: setpriv\n'
     fi
-    for f in /etc/hostside /etc/tmpfiles.d /etc/tmpfiles.d/hostside-clients.conf; do
+    for f in /etc/hostside /etc/hostside-gateway /etc/tmpfiles.d /etc/tmpfiles.d/hostside-clients.conf; do
         if [ -e "$f" ] && { [ "$(stat -L -c %u "$f")" != 0 ] || ((8#$(stat -L -c %a "$f") & 8#022)); }; then
             printf -- '--starter: %s must be owned by root and writable by no one else (it is uid %s, mode %s)\n' \
                 "$f" "$(stat -L -c %u "$f")" "$(stat -L -c %a "$f")"
@@ -1729,6 +1730,7 @@ starter_id_problems() {
 STARTER_STAGED=""
 STARTER_CONFIG_STAGED=""
 STARTER_RUNNER_STAGED=""
+STARTER_GATEWAY_STAGED=""
 STARTER_CLIENTS_NEW=""
 STARTER_CLIENTS_OLD=""
 STARTER_RUN_DIR=""
@@ -1766,6 +1768,7 @@ starter_undo() {
     local clients=/etc/tmpfiles.d/hostside-clients.conf
     starter_take_back "$STARTER_CONFIG_STAGED" /etc/hostside/config.toml
     starter_take_back "$STARTER_RUNNER_STAGED" /etc/hostside/runner.toml
+    starter_take_back "$STARTER_GATEWAY_STAGED" /etc/hostside-gateway/config.toml
     if [ -n "$STARTER_CLIENTS_NEW" ] && [ "$clients" -ef "$STARTER_CLIENTS_NEW" ]; then
         if [ -z "$STARTER_CLIENTS_OLD" ]; then
             starter_take_back "$STARTER_CLIENTS_NEW" "$clients"
@@ -1783,10 +1786,10 @@ starter_undo() {
     printf 'The programs, image and units stay installed. Fix the cause above and run --starter again.\n' >&2
 }
 
-# The three files: all staged beside their places first, then published, then applied. A
+# The four files: all staged beside their places first, then published, then applied. A
 # failure or a signal before the end takes back what was published (cleanup, starter_undo).
 starter_publish() {
-    local broker_text="$1" runner_text="$2" clients=/etc/tmpfiles.d/hostside-clients.conf
+    local broker_text="$1" runner_text="$2" gateway_text="$3" clients=/etc/tmpfiles.d/hostside-clients.conf
     local run_dir="/run/hostside/${STARTER_USER}"
 
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -1794,6 +1797,8 @@ starter_publish() {
         printf '%s\n' "$broker_text" | sed 's/^/    /'
         printf '[dry-run] write /etc/hostside/runner.toml (root:root 0644):\n'
         printf '%s\n' "$runner_text" | sed 's/^/    /'
+        printf '[dry-run] write /etc/hostside-gateway/config.toml (root:hostside-gateway 0640):\n'
+        printf '%s\n' "$gateway_text" | sed 's/^/    /'
         # A dry run of a host with no install yet has no template to add the line to.
         printf '[dry-run] write %s (root:root 0644), adding:\n' "$clients"
         starter_client_line "$STARTER_USER" "$STARTER_GROUP" | sed 's/^/    /'
@@ -1806,6 +1811,8 @@ starter_publish() {
     STARTER_CONFIG_STAGED=$STARTER_STAGED
     starter_stage 0644 root /etc/hostside/runner.toml <<< "$runner_text"
     STARTER_RUNNER_STAGED=$STARTER_STAGED
+    starter_stage 0640 hostside-gateway /etc/hostside-gateway/config.toml <<< "$gateway_text"
+    STARTER_GATEWAY_STAGED=$STARTER_STAGED
     if [ -f "$clients" ]; then
         STARTER_CLIENTS_OLD="${clients}.old.tmp.$$"
         TMP_FILES+=("$STARTER_CLIENTS_OLD")
@@ -1826,6 +1833,7 @@ starter_publish() {
 
     starter_publish_config "$STARTER_CONFIG_STAGED" /etc/hostside/config.toml
     starter_publish_config "$STARTER_RUNNER_STAGED" /etc/hostside/runner.toml
+    starter_publish_config "$STARTER_GATEWAY_STAGED" /etc/hostside-gateway/config.toml
     mv -fT "$STARTER_STAGED" "$clients"
     printf 'Wrote %s.\n' "$clients"
     if [ ! -e "$run_dir" ]; then
@@ -1837,22 +1845,25 @@ starter_publish() {
 
 # The part of an install that --starter adds, after the files and directories are in place.
 run_starter() {
-    local broker_text runner_text staged rc=0
+    local broker_text runner_text gateway_text staged rc=0
     step 'Writing the config, and checking it.'
     broker_text=$(starter_broker_config "$STARTER_USER")
-    runner_text=$(starter_runner_config "$KERNEL_NAME" "$IMAGE_NAME" "$STARTER_MEM_MIB" "$STARTER_CPUS" "$STARTER_FREE_BYTES")
+    runner_text=$(starter_runner_config "$KERNEL_NAME" "$IMAGE_NAME" "$STARTER_MEM_MIB" "$STARTER_CPUS" "$STARTER_FREE_BYTES" gateway)
+    gateway_text=$(starter_gateway_config)
 
-    # The two files are checked aside first: an error here leaves no config behind.
+    # The three files are checked aside first: an error here leaves no config behind.
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] check the two config files aside with /opt/hostside/hostside-check\n'
+        printf '[dry-run] check the three config files aside with /opt/hostside/hostside-check\n'
     else
         staged=$(mktemp -d)
-        TMP_FILES+=("${staged}/config.toml" "${staged}/runner.toml")
+        TMP_FILES+=("${staged}/config.toml" "${staged}/runner.toml" "${staged}/gateway.toml")
         printf '%s\n' "$broker_text" > "${staged}/config.toml"
         printf '%s\n' "$runner_text" > "${staged}/runner.toml"
+        printf '%s\n' "$gateway_text" > "${staged}/gateway.toml"
         printf '== hostside-check: the files to be written\n'
-        /opt/hostside/hostside-check --broker "${staged}/config.toml" --runner "${staged}/runner.toml" || rc=$?
-        rm -f "${staged}/config.toml" "${staged}/runner.toml"
+        /opt/hostside/hostside-check --broker "${staged}/config.toml" --runner "${staged}/runner.toml" \
+            --gateway "${staged}/gateway.toml" || rc=$?
+        rm -f "${staged}/config.toml" "${staged}/runner.toml" "${staged}/gateway.toml"
         rmdir "$staged"
         if [ "$rc" -ne 0 ]; then
             printf 'error: hostside-check found an error, so no config was written and nothing was started.\n' >&2
@@ -1860,30 +1871,33 @@ run_starter() {
         fi
     fi
 
-    starter_publish "$broker_text" "$runner_text"
+    starter_publish "$broker_text" "$runner_text" "$gateway_text"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] /opt/hostside/hostside-check\n'
         printf '[dry-run] setpriv --reuid hostside --regid hostside --init-groups /opt/hostside/hostsided --check-config /etc/hostside/config.toml\n'
+        printf '[dry-run] setpriv --reuid hostside-gateway --regid hostside-gateway --init-groups /opt/hostside-gateway/hostside-gateway --check-config /etc/hostside-gateway/config.toml\n'
     else
         printf '== hostside-check: the configs against each other, as root\n'
-        # The broker's own check, as its user, sees what root's does not: a file or a
-        # directory that user may not read.
+        # The broker's own check and the gateway's, each as its user, see what root's does
+        # not: a file or a directory that user may not read.
         if ! /opt/hostside/hostside-check \
-            || ! setpriv --reuid hostside --regid hostside --init-groups /opt/hostside/hostsided --check-config /etc/hostside/config.toml; then
+            || ! setpriv --reuid hostside --regid hostside --init-groups /opt/hostside/hostsided --check-config /etc/hostside/config.toml \
+            || ! setpriv --reuid hostside-gateway --regid hostside-gateway --init-groups /opt/hostside-gateway/hostside-gateway --check-config /etc/hostside-gateway/config.toml; then
             printf 'error: a check of the installed configs failed, so nothing was started.\n' >&2
             return 1
         fi
     fi
     sync_written
-    step 'Starting hostside-runner and hostsided.'
-    if ! run_cmd systemctl enable --now hostside-runner hostsided; then
-        printf 'error: the units did not start (journalctl -u hostside-runner -u hostsided).\n' >&2
+    step 'Starting hostside-gateway, hostside-runner and hostsided.'
+    if ! run_cmd systemctl enable --now hostside-gateway hostside-runner hostsided; then
+        printf 'error: the units did not start (journalctl -u hostside-gateway -u hostside-runner -u hostsided).\n' >&2
         return 1
     fi
 
-    # The runner's socket too: the broker's can be there before the runner is ready, or without it.
-    local socks=(/run/hostside-runner/api.sock "/run/hostside/${STARTER_USER}/api.sock") sock
+    # The runner's socket and the gateway's two: the broker's can be there before those are
+    # ready, or without them.
+    local socks=(/run/hostside-gateway/front.sock /run/hostside-gateway/register.sock /run/hostside-runner/api.sock "/run/hostside/${STARTER_USER}/api.sock") sock
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] wait up to %s s for %s\n' "$STARTER_WAIT_SECS" "${socks[*]}"
         printf '[dry-run] wait up to %s s for hostside-runner to answer\n' "$STARTER_READY_SECS"
@@ -1893,7 +1907,7 @@ run_starter() {
         for sock in "${socks[@]}"; do
             while [ ! -S "$sock" ]; do
                 if [ "$waited" -ge "$STARTER_WAIT_SECS" ]; then
-                    printf 'error: %s did not appear in %s s (journalctl -u hostside-runner -u hostsided).\n' "$sock" "$STARTER_WAIT_SECS" >&2
+                    printf 'error: %s did not appear in %s s (journalctl -u hostside-gateway -u hostside-runner -u hostsided).\n' "$sock" "$STARTER_WAIT_SECS" >&2
                     return 1
                 fi
                 sleep 1
@@ -1902,7 +1916,7 @@ run_starter() {
         done
         starter_wait_ready
     fi
-    # The links that enable the two units.
+    # The links that enable the three units.
     sync_written
     STARTER_PHASE=""
     quiet_end
@@ -1930,7 +1944,7 @@ starter_wait_ready() {
     printf 'note: hostside-runner has not answered in %s s; the first sandbox will wait for it (journalctl -u hostside-runner).\n' "$STARTER_READY_SECS"
 }
 
-STARTER_LEFT="The configs are written and stay: fix the cause, then 'sudo ./scripts/install.sh --check' and 'sudo systemctl enable --now hostside-runner hostsided', or remove everything with 'sudo ./scripts/install.sh --uninstall --purge'."
+STARTER_LEFT="The configs are written and stay: fix the cause, then 'sudo ./scripts/install.sh --check' and 'sudo systemctl enable --now hostside-gateway hostside-runner hostsided', or remove everything with 'sudo ./scripts/install.sh --uninstall --purge'."
 
 starter_summary() {
     local version="" sized
@@ -1945,10 +1959,13 @@ starter_summary() {
 Installed hostside${version} and started it for user ${STARTER_USER}.
   sandboxes at once: $(starter_value slots "$sized") of 512 MiB     guest disks: $(starter_value disks_gib "$sized") GiB in all
   network in a sandbox: none, unless you name a host: hostside new --allow api.example.com
+  keys: list a service in ~/.config/hostside/capabilities.toml, and its key stays out of
+  the sandbox (docs/capabilities-file.md)
   ${STARTER_USER} may open any host and change a running sandbox: do not hand this
   socket to an agent that takes instructions from strangers.
 Written (yours; never replaced):
-  /etc/hostside/config.toml  /etc/hostside/runner.toml  /etc/tmpfiles.d/hostside-clients.conf
+  /etc/hostside/config.toml  /etc/hostside/runner.toml
+  /etc/hostside-gateway/config.toml  /etc/tmpfiles.d/hostside-clients.conf
 Try:    box=\$(hostside new) && hostside run "\$box" -- uname -a
 Remove: sudo ./scripts/install.sh --uninstall --purge   (deletes these files and every workspace)
 EOF

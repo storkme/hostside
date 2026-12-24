@@ -214,6 +214,8 @@ The disks matter: `deploy/runner.toml` assumes 110 GiB, and on a smaller filesys
 
 ### 5.5 No gateway
 
+*Reversed by the owner, 2026-12-24 (HS-287): the starter sets up a gateway with an empty menu, which serves what the user's own capabilities file lists. [install.md](../install.md) says what is written.*
+
 The gateway holds credentials, and every one of its upstreams needs a key the installer does not have. A starter without it runs commands, clones public repositories (`--git`) and reaches named hosts. Adding it later is quickstart setup 3, by hand.
 
 ### 5.6 Undo

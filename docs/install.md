@@ -231,10 +231,16 @@ the user who ran `sudo`, and the units started. It takes `--cache`,
 
 So a second run refuses; a re-run or an upgrade is plain `install.sh`.
 
-**What it writes.** `config.toml` (root:hostside 0640): the broker's database,
+**What it writes.** The gateway's part, here and below, is new after 0.4.0: that
+release's `--starter` sets up no gateway. `config.toml` (root:hostside 0640): the broker's database,
 the runner's socket, and one client with your user's name, `trusted`
 ([config-cookbook.md](config-cookbook.md), setup 8). `runner.toml` (root:root
-0644): the installed paths and these limits. One line in
+0644): the installed paths, the gateway's user and the limits below.
+`/etc/hostside-gateway/config.toml` (root:hostside-gateway 0640): a gateway that
+offers nothing of its own, only what your user lists in
+[a capabilities file](capabilities-file.md), over `https` and at public addresses
+alone. For a service on this machine or its network, add `[own] allow_private` or
+`[own] sockets` ([cap.md](cap.md), *A trusted client's own capabilities*). One line in
 `/etc/tmpfiles.d/hostside-clients.conf` for your socket's directory, in your
 primary group (by its number). They are yours afterwards: no run changes them.
 
@@ -248,11 +254,11 @@ primary group (by its number). They are yours afterwards: no run changes them.
 | `disks_max_bytes` | the free space less the reserve and 2 GiB, whole GiB, at most 100 GiB |
 | `disk_mib_max` | only when `disks_max_bytes` is under 16 GiB: the same size |
 
-The two files are checked aside with `hostside-check` before they are written.
-Then `hostside-check` and the broker's `--check-config` run on the installed
-files, `hostside-runner` and `hostsided` are enabled and started, and the
-script waits up to 30 s for both sockets, then up to 120 s for the runner to
-answer: it reads the whole guest image before it does, at every start. The three files are written beside
+The three configs are checked aside with `hostside-check` before they are written.
+Then `hostside-check` and the broker's and the gateway's `--check-config` run on the installed
+files, `hostside-gateway`, `hostside-runner` and `hostsided` are enabled and started, and the
+script waits up to 30 s for their sockets, then up to 120 s for the runner to
+answer: it reads the whole guest image before it does, at every start. The four files are written beside
 their places first and no config is ever replaced. If writing or placing one,
 or `systemd-tmpfiles`, fails, what this run made is removed and `--starter`
 can be run again; a failure after that leaves the files, and says how to go on. To remove everything, `--uninstall
@@ -263,6 +269,18 @@ the summary. Everything else goes to a log, `/var/log/hostside-install.` and ten
 characters, which only root reads; the run prints its name, and shows its last lines if it
 stops early. `--verbose` shows everything on the terminal and writes no log. The logs stay on
 the host, `--uninstall --purge` included; delete them when you like.
+
+**A starter from 0.4.0 or before has no gateway,** and an upgrade adds none: the configs are
+yours. To add it, run these in the new version's directory. The last one restarts the runner,
+which stops every running sandbox (a kept one can be resumed):
+
+```sh
+bash -c '. scripts/starter.sh; starter_gateway_config' |
+    sudo install -o root -g hostside-gateway -m 0640 /dev/stdin /etc/hostside-gateway/config.toml
+sudo sed -i '/^slots = /a cap_service_uid = "hostside-gateway"' /etc/hostside/runner.toml
+sudo scripts/install.sh --check
+sudo systemctl enable --now hostside-gateway && sudo systemctl restart hostside-runner
+```
 
 ### From a release download
 

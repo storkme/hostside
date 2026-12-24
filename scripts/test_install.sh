@@ -2767,11 +2767,12 @@ chmod 0755 "$TMP_DIR" "$STARTER_FAIL"
 : > "$STARTER_LOG"
 chmod 0666 "$STARTER_LOG"
 if [ -n "${HOSTSIDE_REAL_BIN:-}" ]; then
-    printf '   with the real hostside-check and hostsided of %s\n' "$HOSTSIDE_REAL_BIN"
-    install -m 0755 "${HOSTSIDE_REAL_BIN}/hostside-check" "${HOSTSIDE_REAL_BIN}/hostsided" "${FAKE_REPO}/target/release/"
+    printf '   with the real hostside-check, hostsided and hostside-gateway of %s\n' "$HOSTSIDE_REAL_BIN"
+    install -m 0755 "${HOSTSIDE_REAL_BIN}/hostside-check" "${HOSTSIDE_REAL_BIN}/hostsided" \
+        "${HOSTSIDE_REAL_BIN}/hostside-gateway" "${FAKE_REPO}/target/release/"
 else
-    printf '   with stand-ins for hostside-check and hostsided (HOSTSIDE_REAL_BIN is not set)\n'
-    for bin in hostside-check hostsided; do
+    printf '   with stand-ins for hostside-check, hostsided and hostside-gateway (HOSTSIDE_REAL_BIN is not set)\n'
+    for bin in hostside-check hostsided hostside-gateway; do
         cat > "${FAKE_REPO}/target/release/${bin}" <<EOF
 #!/bin/sh
 printf '%s %s uid=%s\n' ${bin} "\$*" "\$(id -u)" >> ${STARTER_LOG}
@@ -2784,7 +2785,7 @@ EOF
     done
 fi
 
-# systemctl with `enable --now`, which makes the two sockets as the units would; and the
+# systemctl with `enable --now`, which makes the sockets as the units would; and the
 # machine of the proposal's example: 4 CPUs, 7987 MiB, 30 GiB free.
 STARTER_BIN="${TMP_DIR}/starter-bin"
 mkdir -p "$STARTER_BIN"
@@ -2815,7 +2816,9 @@ if [ "\$1" = enable ]; then
         exit 0
     fi
     [ -e ${STARTER_FAIL}/no-socket ] && exit 0
-    for s in /run/hostside-runner/api.sock /run/hostside/starterdev/api.sock; do
+    for s in /run/hostside-gateway/front.sock /run/hostside-gateway/register.sock \\
+        /run/hostside-runner/api.sock /run/hostside/starterdev/api.sock; do
+        if [ -e ${STARTER_FAIL}/no-gateway ] && [ "\${s%/*}" = /run/hostside-gateway ]; then continue; fi
         mkdir -p "\${s%/*}"
         rm -f "\$s"
         perl -MSocket -e 'socket(S, PF_UNIX, SOCK_STREAM, 0) && bind(S, sockaddr_un(\$ARGV[0])) or die' "\$s"
@@ -2944,8 +2947,8 @@ for f in /etc/subuid /etc/subgid; do
     refused "a range in $f" starterdev "${f} gives ids that sandboxes would run as"
     cat "${TMP_DIR}/subid.saved" > "$f"
 done
-mkdir -p /etc/hostside
-for f in /etc/hostside /etc/tmpfiles.d; do
+mkdir -p /etc/hostside /etc/hostside-gateway
+for f in /etc/hostside /etc/hostside-gateway /etc/tmpfiles.d; do
     chmod g+w "$f"
     refused "$f writable by its group" starterdev "${f} must be owned by root"
     chmod g-w,o+w "$f"
@@ -2955,7 +2958,7 @@ for f in /etc/hostside /etc/tmpfiles.d; do
     refused "$f owned by a user" starterdev "${f} must be owned by root"
     chown 0 "$f"
 done
-rmdir /etc/hostside
+rmdir /etc/hostside /etc/hostside-gateway
 printf '# a template\n' > "$CLIENTS"
 chmod 0666 "$CLIENTS"
 refused "a client file writable by all" starterdev "${CLIENTS} must be owned by root"
@@ -3016,6 +3019,7 @@ image = "/var/lib/hostside-runner/images/${IMAGE_NAME}"
 vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 5
+cap_service_uid = "hostside-gateway"
 
 [limits]
 vcpus_max = 2
@@ -3024,6 +3028,18 @@ mem_mib_max = 2048
 disks_max_bytes = 26843545600      # 25 GiB
 state_reserve_bytes = 3221225472   # 3 GiB
 EOF
+cat > "${TMP_DIR}/want-gateway.toml" <<'EOF'
+# Written by install.sh --starter. Yours now: no later run changes it.
+# It offers nothing of its own: what you list in ~/.config/hostside/capabilities.toml is
+# reached through it, over https and at public addresses alone (docs/cap.md, [own]).
+db_path = "/var/lib/hostside-gateway/audit.db"
+conf_dir = "/etc/hostside-gateway/conf.d"
+
+[listen]
+front_sock = "/run/hostside-gateway/front.sock"
+register_sock = "/run/hostside-gateway/register.sock"
+runner_uid = "root"
+EOF
 if [ -n "${HOSTSIDE_REAL_BIN:-}" ]; then
     # The files aside, then the installed ones: no error and no warning, both times.
     [ "$(grep -c '^hostside-check: no errors, no warnings' "${TMP_DIR}/starter.out")" -eq 2 ] \
@@ -3031,6 +3047,10 @@ if [ -n "${HOSTSIDE_REAL_BIN:-}" ]; then
 fi
 diff -u "${TMP_DIR}/want-config.toml" /etc/hostside/config.toml >&2 || fail "config.toml is not the expected text"
 diff -u "${TMP_DIR}/want-runner.toml" /etc/hostside/runner.toml >&2 || fail "runner.toml is not the expected text"
+diff -u "${TMP_DIR}/want-gateway.toml" /etc/hostside-gateway/config.toml >&2 || fail "the gateway's config.toml is not the expected text"
+# Without its last argument, as a machine with no gateway calls it, the file names none.
+diff -u <(grep -v '^cap_service_uid' "${TMP_DIR}/want-runner.toml") \
+    <(starter_runner_config "$KERNEL_NAME" "$IMAGE_NAME" 7987 4 $((30 * GIB))) >&2 || fail "a runner.toml for no gateway is not the expected text"
 [ "$(tail -n 1 "$CLIENTS")" = "d /run/hostside/starterdev  2750 hostside $(id -g starterdev) -" ] || fail "the client line is not the expected one"
 [ "$(grep -cvE '^[[:space:]]*(#|$)' "$CLIENTS")" -eq 1 ] || fail "${CLIENTS} holds more than the one line"
 BROKER_GID=$(getent group hostside | cut -d: -f3)
@@ -3038,8 +3058,8 @@ assert_entry f /etc/hostside/config.toml "0:${BROKER_GID}" "640"
 assert_entry f /etc/hostside/runner.toml "0:0" "644"
 assert_entry f "$CLIENTS" "0:0" "644"
 assert_entry d /run/hostside/starterdev "$(getent passwd hostside | cut -d: -f3):$(id -g starterdev)" "2750"
-assert_absent /etc/hostside-gateway/config.toml
-grep -Fxq 'enable --now hostside-runner hostsided' "$STARTER_LOG" || fail "the two units were not enabled and started"
+assert_entry f /etc/hostside-gateway/config.toml "0:$(getent group hostside-gateway | cut -d: -f3)" "640"
+grep -Fxq 'enable --now hostside-gateway hostside-runner hostsided' "$STARTER_LOG" || fail "the three units were not enabled and started"
 if [ -z "${HOSTSIDE_REAL_BIN:-}" ]; then
     BROKER_UID=$(getent passwd hostside | cut -d: -f3)
     sed 's/--broker .*uid=/--broker ASIDE uid=/' "$STARTER_LOG" > "${TMP_DIR}/starter-calls"
@@ -3048,8 +3068,9 @@ sync
 hostside-check --broker ASIDE uid=0
 hostside-check  uid=0
 hostsided --check-config /etc/hostside/config.toml uid=${BROKER_UID}
+hostside-gateway --check-config /etc/hostside-gateway/config.toml uid=$(id -u hostside-gateway)
 sync
-enable --now hostside-runner hostsided
+enable --now hostside-gateway hostside-runner hostsided
 curl uid=${BROKER_UID} -s -o /dev/null --max-time 5 --unix-socket /run/hostside-runner/api.sock http://runner/v1/health
 sync
 EOF
@@ -3087,7 +3108,7 @@ logs=(/var/log/hostside-install.*)
 [ "${#logs[@]}" -eq 1 ] && [ -f "${logs[0]}" ] || fail "a quiet --starter made no single log: ${logs[*]}"
 assert_entry f "${logs[0]}" "0:0" "600"
 grep -Fq "Full output: ${logs[0]}" "${TMP_DIR}/starter-quiet.out" || fail "a quiet --starter did not name its log"
-for line in 'Installing the programs' 'Writing the config' 'Starting hostside-runner' 'Waiting for hostside-runner' 'Installed hostside'; do
+for line in 'Installing the programs' 'Writing the config' 'Starting hostside-gateway' 'Waiting for hostside-runner' 'Installed hostside'; do
     grep -q "^${line}" "${TMP_DIR}/starter-quiet.out" \
         || { cat "${TMP_DIR}/starter-quiet.out" >&2; fail "a quiet --starter has no line '${line}'"; }
 done
@@ -3153,11 +3174,15 @@ if [ -z "${HOSTSIDE_REAL_BIN:-}" ]; then
     rm -f "${STARTER_FAIL:?}/hostside-check-aside"
     assert_absent /etc/hostside/config.toml
     assert_absent /etc/hostside/runner.toml
+    assert_absent /etc/hostside-gateway/config.toml
     if grep -qvE '^[[:space:]]*(#|$)' "$CLIENTS"; then fail "a failed check aside added a client line"; fi
     if grep -q '^enable' "$STARTER_LOG"; then fail "started after a failed check"; fi
     starter_fails hostsided 'a check of the installed configs failed'
     [ -f /etc/hostside/config.toml ] || fail "a failed check of the installed files removed them"
     if grep -q '^enable' "$STARTER_LOG"; then fail "started after a failed check of the installed files"; fi
+    purge_all
+    starter_fails hostside-gateway 'a check of the installed configs failed'
+    if grep -q '^enable' "$STARTER_LOG"; then fail "started after the gateway's failed check"; fi
     purge_all
 fi
 # A write, a publish or the tmpfiles run that fails: what this run made is removed, and a
@@ -3174,18 +3199,21 @@ fails_and_leaves_nothing() {
     grep -Fq 'run --starter again' <<< "$out" || fail "${label}: no way on: ${out}"
     assert_absent /etc/hostside/config.toml
     assert_absent /etc/hostside/runner.toml
+    assert_absent /etc/hostside-gateway/config.toml
     assert_absent /run/hostside/starterdev
     if grep -qvE '^[[:space:]]*(#|$)' "$CLIENTS"; then fail "${label}: the client line stayed"; fi
     assert_entry f "$CLIENTS" "0:0" "644"
-    [ -z "$(find /etc/hostside /etc/tmpfiles.d -name '*.tmp.*')" ] || fail "${label}: temporary files stayed"
+    [ -z "$(find /etc/hostside /etc/hostside-gateway /etc/tmpfiles.d -name '*.tmp.*')" ] || fail "${label}: temporary files stayed"
     if grep -q '^enable' "$STARTER_LOG"; then fail "${label}: started"; fi
     starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-again.out" 2>&1 \
         || { cat "${TMP_DIR}/starter-again.out" >&2; fail "${label}: the second --starter failed"; }
     purge_all
 }
 fails_and_leaves_nothing "writing runner.toml fails" install runner.toml.starter.tmp
+fails_and_leaves_nothing "writing the gateway's config fails" install hostside-gateway/config.toml.starter.tmp
 fails_and_leaves_nothing "writing the client file fails" install hostside-clients.conf.starter.tmp
 fails_and_leaves_nothing "publishing runner.toml fails" ln /etc/hostside/runner.toml
+fails_and_leaves_nothing "publishing the gateway's config fails" ln /etc/hostside-gateway/config.toml
 fails_and_leaves_nothing "systemd-tmpfiles fails" systemd-tmpfiles hostside-clients.conf
 # A file that arrives at a config's place is left as it is, and the run's own are removed.
 : > "${STARTER_FAIL:?}/theirs"
@@ -3197,6 +3225,11 @@ purge_all
 starter_fails enable 'the units did not start'
 purge_all
 starter_fails no-socket 'did not appear in 30 s'
+purge_all
+# The gateway's sockets alone missing; the wait cut short.
+sed -i 's/^STARTER_WAIT_SECS=30$/STARTER_WAIT_SECS=2/' "${FAKE_REPO}/scripts/install.sh"
+starter_fails no-gateway '/run/hostside-gateway/front.sock did not appear in 2 s'
+sed -i 's/^STARTER_WAIT_SECS=2$/STARTER_WAIT_SECS=30/' "${FAKE_REPO}/scripts/install.sh"
 purge_all
 # Ended by a signal once the configs are written (the stub sends it to the script): it
 # still says what is left.

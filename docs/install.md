@@ -410,7 +410,8 @@ another protocol version, is ended at its boot (docs/engine.md, *The
 version*). The runner logs the image's stamp (`build=…`) at each guest's
 ready, so the journal says which image ran. Replaced: the binaries, the kernel,
 the image, the units, the sysusers snippet and the two project tmpfiles
-snippets; `daemon-reload` is done. Kept: every config, key and fragment,
+snippets; `daemon-reload` is done, and all of it is on the disk when the
+script says it is done (HS-281). Kept: every config, key and fragment,
 the two operator tmpfiles files, the state directories and their
 contents, the users and the uids they were given. Nothing is restarted:
 a running service keeps its old binary until `sudo systemctl restart`

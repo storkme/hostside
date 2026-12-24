@@ -557,6 +557,41 @@ if grep -Fq 'Upgraded an existing install' "$INSTALL_OUT"; then
     fail "first install printed an upgrade's summary"
 fi
 
+# What an install wrote is on the disk before it says it is done (HS-281): a sync of the
+# filesystem comes after its last write, a first install's as an upgrade's. The stub notes
+# the root as it is at each sync, so a later write shows as a difference. A sync that fails
+# is an install that fails.
+SYNC_BIN="${TMP_DIR}/sync-bin"
+SYNC_STAGE="${TMP_DIR}/sync-stage"
+mkdir -p "$SYNC_BIN" "$SYNC_STAGE"
+sync_snapshot() {
+    find "$SYNC_STAGE" -printf '%p %y %s %i %C@\n' | LC_ALL=C sort
+}
+cat > "${SYNC_BIN}/sync" <<EOF
+#!/bin/sh
+[ ! -e ${TMP_DIR}/sync-fails ] || exit 1
+[ "\$1" = -f ] && [ "\$#" -eq 2 ] || { echo "unexpected sync call: \$*" >&2; exit 1; }
+case "\$2" in ${SYNC_STAGE}/*) ;; *) echo "a sync outside the root: \$2" >&2; exit 1 ;; esac
+find ${SYNC_STAGE} -printf '%p %y %s %i %C@\n' | LC_ALL=C sort > ${TMP_DIR}/at-sync
+exec $(command -v sync) "\$@"
+EOF
+chmod 0755 "${SYNC_BIN}/sync"
+for what in 'a first install' 'an upgrade'; do
+    rm -f "${TMP_DIR}/at-sync"
+    PATH="${SYNC_BIN}:${PATH}" "${FAKE_REPO}/scripts/install.sh" --root "$SYNC_STAGE" --cache "$FAKE_CACHE" > "${TMP_DIR}/sync.out" 2>&1 \
+        || { cat "${TMP_DIR}/sync.out" >&2; fail "${what} with the sync stub failed"; }
+    [ -s "${TMP_DIR}/at-sync" ] || fail "${what} never synced what it wrote"
+    sync_snapshot | diff -u "${TMP_DIR}/at-sync" - >&2 || fail "${what} wrote something after its last sync"
+done
+: > "${TMP_DIR}/sync-fails"
+if PATH="${SYNC_BIN}:${PATH}" "${FAKE_REPO}/scripts/install.sh" --root "$SYNC_STAGE" --cache "$FAKE_CACHE" > "${TMP_DIR}/sync.out" 2>&1; then
+    fail "an install whose sync failed said it was done"
+fi
+rm -f "${TMP_DIR}/sync-fails"
+grep -Fq 'could not be put safely on the disk; run the install again.' "${TMP_DIR}/sync.out" || fail "a failed sync was not explained"
+if grep -Eq '^(Installed|Upgraded)' "${TMP_DIR}/sync.out"; then fail "a failed sync was followed by a summary"; fi
+rm -rf "$SYNC_STAGE"
+
 printf '== 4. second run upgrades project-owned files, preserves operator files and runtime dirs, and says so\n'
 printf 'broker-config-sentinel\n' > "${STAGE}/etc/hostside/config.toml"
 printf 'runner-config-sentinel\n' > "${STAGE}/etc/hostside/runner.toml"
@@ -2764,6 +2799,12 @@ echo \$((n - 1)) > ${STARTER_FAIL}/not-ready
 exit 7
 EOF
 chmod 0755 "${STARTER_BIN}/curl"
+# sync: its place among the calls is what counts, not how many filesystems it is asked for.
+cat > "${STARTER_BIN}/sync" <<EOF
+#!/bin/sh
+[ "\$(tail -n 1 ${STARTER_LOG})" = sync ] || echo sync >> ${STARTER_LOG}
+exec $(command -v sync) "\$@"
+EOF
 cat > "${STARTER_BIN}/systemctl" <<EOF
 #!/bin/sh
 if [ "\$1" = enable ]; then
@@ -3003,11 +3044,14 @@ if [ -z "${HOSTSIDE_REAL_BIN:-}" ]; then
     BROKER_UID=$(getent passwd hostside | cut -d: -f3)
     sed 's/--broker .*uid=/--broker ASIDE uid=/' "$STARTER_LOG" > "${TMP_DIR}/starter-calls"
     diff -u - "${TMP_DIR}/starter-calls" >&2 <<EOF || fail "--starter's calls are not the expected ones, in order"
+sync
 hostside-check --broker ASIDE uid=0
 hostside-check  uid=0
 hostsided --check-config /etc/hostside/config.toml uid=${BROKER_UID}
+sync
 enable --now hostside-runner hostsided
 curl uid=${BROKER_UID} -s -o /dev/null --max-time 5 --unix-socket /run/hostside-runner/api.sock http://runner/v1/health
+sync
 EOF
 fi
 grep -Eq '^Installed hostside.* and started it for user starterdev\.$' "${TMP_DIR}/starter.out" || fail "no starter summary"

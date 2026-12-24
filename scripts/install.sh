@@ -750,6 +750,34 @@ run_cmd() {
     "$@"
 }
 
+# Waits until what this run wrote is on the disk: ext4 gives a new file its name some seconds
+# before its content, so a power cut soon after an install left units of 0 bytes (HS-281). Each
+# filesystem written to is synced, once, and no other: a plain sync waits for every mount of the
+# host, a dead network one included.
+sync_written() {
+    local dir dev seen=" "
+    # Every directory this script, systemd-sysusers, systemd-tmpfiles or systemctl enable writes
+    # in, and the parents of those it makes: any may be a filesystem of its own.
+    # Not --starter's log in /var/log: nothing needs it to start.
+    for dir in /etc /etc/sysusers.d /etc/tmpfiles.d /etc/systemd /etc/systemd/system \
+        /etc/systemd/system/multi-user.target.wants /etc/hostside \
+        /etc/hostside-gateway /etc/hostside-gateway/conf.d /etc/hostside-gateway/keys \
+        /opt /opt/hostside /opt/hostside-runner /opt/hostside-gateway \
+        /usr/local /usr/local/bin /usr/local/lib /usr/local/lib/hostside \
+        /var/lib /var/lib/hostside /var/lib/hostside-gateway \
+        /var/lib/hostside-runner /var/lib/hostside-runner/images; do
+        dir="${ROOT}${dir}"
+        [ -d "$dir" ] || continue
+        dev=$(stat -L -c %d "$dir")
+        case "$seen" in *" ${dev} "*) continue ;; esac
+        seen+="${dev} "
+        if ! run_cmd sync -f "$dir"; then
+            printf 'error: the files written under %s could not be put safely on the disk; run the install again.\n' "$dir" >&2
+            return 1
+        fi
+    done
+}
+
 # The host's KVM and cgroups v2, as a list of problems, one line each. Each line
 # names its cause and says how to go on. Prints nothing on a host that passes.
 host_preflight_problems() {
@@ -1847,6 +1875,7 @@ run_starter() {
             return 1
         fi
     fi
+    sync_written
     step 'Starting hostside-runner and hostsided.'
     if ! run_cmd systemctl enable --now hostside-runner hostsided; then
         printf 'error: the units did not start (journalctl -u hostside-runner -u hostsided).\n' >&2
@@ -1873,6 +1902,8 @@ run_starter() {
         done
         starter_wait_ready
     fi
+    # The links that enable the two units.
+    sync_written
     STARTER_PHASE=""
     quiet_end
     starter_summary
@@ -2427,6 +2458,9 @@ run_install() {
     ensure_dir 0750 root hostside-gateway /etc/hostside-gateway
     ensure_dir 0750 root hostside-gateway /etc/hostside-gateway/conf.d
     ensure_dir 0700 hostside-gateway hostside-gateway /etc/hostside-gateway/keys
+
+    # The last of an install's own writes; --starter's are synced where it makes them.
+    sync_written
 
     if [ "$STARTER" -eq 1 ]; then
         run_starter

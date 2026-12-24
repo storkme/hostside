@@ -445,7 +445,11 @@ such a directory configures, so do not run <code>hostside up</code>, or any git 
 in one. Your environment, <code>PATH</code> and other processes are your own.</p></li>
 <li><p>The environment's name: the recipe's <code>name</code>, or else the name of the
 checkout's top directory, when that is an environment's name (1 to 40 of
-<code>a-z</code>, <code>0-9</code> and <code>-</code>). Neither is exit 2 (<code>hostside: the checkout's directory name "My_Project" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = "..." to .hostside/env/recipe.toml</code>).</p></li>
+<code>a-z</code>, <code>0-9</code> and <code>-</code>). Neither is exit 2 (<code>hostside: the checkout's directory name "My_Project" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = "..." to .hostside/env/recipe.toml</code>).</p>
+<p>Then <code>HEAD</code> must have a commit, as step 5's push needs one: in a repository
+with no commit, or on a branch that has none yet (<code>git switch --orphan</code>),
+<code>up</code> ends with exit 2, with nothing asked of the host (<code>hostside: HEAD in /home/you/src/app has no commit yet, so there is nothing to push; make a first commit on this branch, then run hostside up again</code>). A detached <code>HEAD</code>
+has one.</p></li>
 <li><p><code>hostside environment build NAME &lt;top&gt;/.hostside/env --if-changed</code>, with the
 top of the checkout as the recipe's source (<code>--source</code>, <em>environment
 build</em>), so an environment that is current is not built again. Its
@@ -469,8 +473,7 @@ is: the same git directory, or a root commit in common. So a fork, and a
 project begun as a copy of another with its history, count as the same
 project, and are not refused. Nor is anything refused where a shallow clone
 is on either side, whose root commit is not known, or a repository with more
-than 16 root commits. A repository with no commit that was moved, or got its
-first commit since, is not refused either.</p>
+than 16 root commits.</p>
 <p><code>up</code> knows only what it recorded itself, in <code>environments-built</code>, beside the
 trusted-capabilities file: digests of the host and of the git directory, the
 environment's name, build and time, the checkout's path and the root commits.

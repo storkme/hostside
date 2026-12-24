@@ -607,8 +607,8 @@ pub enum Commands {
         after_long_help = "Exit status: 0, the name on stdout; 1 a step was refused by the \
                           broker or could not reach it; 2 a usage error, or a recipe or checkout \
                           that cannot be used (no .hostside/env/recipe.toml, not a git \
-                          checkout, no name for the environment, another project's environment \
-                          of that name, a refused recipe); 3 a command \
+                          checkout, no name for the environment, no commit at HEAD, another \
+                          project's environment of that name, a refused recipe); 3 a command \
                           of the build, or git, ended without success; 4 not known whether \
                           something was made (the step says which); 130 Ctrl-C, SIGTERM or \
                           SIGHUP. A step that fails ends `up` with that step's own status."

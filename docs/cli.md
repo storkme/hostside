@@ -449,6 +449,13 @@ order, each step the command of that name, by the same code:
    `a-z`, `0-9` and `-`). Neither is exit 2 (`hostside: the checkout's
    directory name "My_Project" is not an environment's name (1 to 40 of a-z,
    0-9 and -); add name = "..." to .hostside/env/recipe.toml`).
+
+   Then `HEAD` must have a commit, as step 5's push needs one: in a repository
+   with no commit, or on a branch that has none yet (`git switch --orphan`),
+   `up` ends with exit 2, with nothing asked of the host (`hostside: HEAD in
+   /home/you/src/app has no commit yet, so there is nothing to push; make a
+   first commit on this branch, then run hostside up again`). A detached `HEAD`
+   has one.
 3. `hostside environment build NAME <top>/.hostside/env --if-changed`, with the
    top of the checkout as the recipe's source (`--source`, *environment
    build*), so an environment that is current is not built again. Its
@@ -478,8 +485,7 @@ order, each step the command of that name, by the same code:
    project begun as a copy of another with its history, count as the same
    project, and are not refused. Nor is anything refused where a shallow clone
    is on either side, whose root commit is not known, or a repository with more
-   than 16 root commits. A repository with no commit that was moved, or got its
-   first commit since, is not refused either.
+   than 16 root commits.
 
    `up` knows only what it recorded itself, in `environments-built`, beside the
    trusted-capabilities file: digests of the host and of the git directory, the

@@ -4058,3 +4058,32 @@ async fn up_goes_on_where_the_record_does_not_tell() {
     assert!(built_line(&up_saying(&h, &sock, &two, &xdg, "two").await, "unchanged"));
     assert_eq!(up_saying(&h, &sock, &one, &xdg, "one").await.code, 2);
 }
+
+/// `up` where `HEAD` has no commit has nothing to push: it is refused before the broker is asked
+/// for anything (HS-301). A detached `HEAD` has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_refuses_a_head_with_no_commit() {
+    let h = several().await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = pushable(&h, "app") else { return };
+    let top = std::fs::canonicalize(top).unwrap();
+    let xdg = state_of(&h, "unborn");
+    let line = format!("hostside: HEAD in {} has no commit yet, so there is nothing to push; make a first commit on this branch, then run hostside up again\n", top.display());
+    // A branch not yet born, in a repository with commits on another.
+    git_ok(&top, &["checkout", "-q", "--orphan", "fresh"]);
+    let elsewhere = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    // No commit at all.
+    git_ok(&top, &["update-ref", "-d", "refs/heads/main"]);
+    let none = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    for o in [elsewhere, none] {
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (2, "", line.as_str()), "{o:?}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+    // The first commit, then detached: `up` goes on, to `main`.
+    git_ok(&top, &["commit", "-q", "-m", "first"]);
+    git_ok(&top, &["checkout", "-q", "--detach"]);
+    program(&h, "git --no-optional-locks -c core.hooksPath=/dev/null -C /work/sandbox rev-parse", Program::Instant { stderr: vec![], stdout: vec![format!("{}\n", git_ok(&top, &["rev-parse", "HEAD"])).into_bytes()], exit: 0 });
+    let o = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("HEAD -> main"), "{o:?}");
+}

@@ -2258,6 +2258,13 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         }
     };
     let branch = git_in(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty());
+    // The push needs a commit at `HEAD`: asked as the push asks it, before anything is made
+    // (HS-301). Only git's "none" (exit 1) refuses; any other failure is left to the push.
+    let head = hostside_client::git::local::run(&top, ["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
+    if head.is_err_and(|e| e.code == Some(1)) {
+        eprintln!("hostside: HEAD in {} has no commit yet, so there is nothing to push; make a first commit on this branch, then run hostside up again", own::escaped_path(&top));
+        return Ok(2);
+    }
     // 3. The environment.
     let supply = BuildSupply { grant, hold, ..BuildSupply::new(supply::Whose::Checkout(std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone())), approval_host(g), trust, allow_open_key_file, Some(name.clone())) };
     // Not over another project's of the same name (HS-295), where that is known.

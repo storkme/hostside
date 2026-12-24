@@ -977,16 +977,19 @@ pub enum Commands {
                       is the union of their allow lists. `--allow HOST` (repeat it) adds \
                       hosts of your own, beside the profiles or alone (then with deny-all). \
                       The change states the sandbox's whole network: with no `--allow` the \
-                      sandbox keeps no hosts of its own. Your client's rule decides \
+                      sandbox keeps no hosts of its own. `--add-allow HOST` (repeat it) \
+                      instead keeps the profiles and hosts the sandbox has and adds these; \
+                      it takes no PROFILE and no `--allow`. Your client's rule decides \
                       which moves it allows. A move it does not allow is a refusal, exit 1: \
                       `hostside: broker_widen: ...` when the network would be wider than the \
                       rule lets it become, and `hostside: broker_refused: ...` when `--allow` \
                       names hosts and your client may not name its own (only a trusted client \
-                      may).\n\
+                      may). `--add-allow` is judged the same way.\n\
                       \n\
                       hostside profile sw-dev-1 deny-all\n\
                       hostside profile sw-dev-1 github deps-rust\n\
-                      hostside profile sw-dev-1 github --allow api.example.com",
+                      hostside profile sw-dev-1 github --allow api.example.com\n\
+                      hostside profile sw-dev-1 --add-allow files.example.com",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -997,6 +1000,8 @@ pub enum Commands {
         profiles: Vec<String>,
         #[arg(long = "allow", value_name = "HOST", help = "a host of your own; repeat it for several")]
         allow: Vec<String>,
+        #[arg(long = "add-allow", value_name = "HOST", conflicts_with_all = ["profiles", "allow"], help = "a host of your own to add to what the sandbox has; repeat it")]
+        add_allow: Vec<String>,
     },
 
     #[command(
@@ -2117,6 +2122,9 @@ pub enum Cmd {
     NoticesAck { ids: Vec<u64> },
     Cp { from: Loc, to: Loc },
     Profile { name: String, profiles: Vec<String>, allow: Vec<String> },
+    /// `profile --add-allow` (HS-201): the network the sandbox has, and these hosts of the
+    /// client's own.
+    ProfileAdd { name: String, hosts: Vec<String> },
     /// `for_ms` is `--for`: the limit of each name of `sel` (`grants BOX --grant NAME`) alone.
     Grants { name: String, sel: GrantSel, for_ms: Option<u64> },
     /// `grants BOX --add NAME --remove NAME`: the sandbox's granted names with these added and
@@ -2398,10 +2406,10 @@ pub fn command() -> Command {
     cmd = cmd.mut_subcommand("grants", |c| {
         c.group(selection).override_usage("hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants|--add <NAME>|--remove <NAME>>")
     });
-    // `profile` needs a network: profiles, host names, or both (HS-158). A group, so that the usage
-    // and the error name both.
-    let network = ArgGroup::new("network").required(true).multiple(true).args(["profiles", "allow"]);
-    cmd = cmd.mut_subcommand("profile", |c| c.group(network).override_usage("hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>>"));
+    // `profile` needs a network: profiles, host names, or both (HS-158), or host names to add
+    // (HS-201, which goes with neither). A group, so that the usage and the error name them.
+    let network = ArgGroup::new("network").required(true).multiple(true).args(["profiles", "allow", "add_allow"]);
+    cmd = cmd.mut_subcommand("profile", |c| c.group(network).override_usage("hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>|--add-allow <HOST>>"));
     for (command, flag, needs) in REQUIRES {
         cmd = cmd.mut_subcommand(command, |c| c.mut_arg(*flag, |a| a.requires(*needs)));
     }
@@ -2589,7 +2597,8 @@ impl Commands {
                 }
                 Cmd::Cp { from, to }
             }
-            Commands::Profile { name, profiles, allow } => Cmd::Profile { name, profiles, allow },
+            Commands::Profile { name, add_allow, .. } if !add_allow.is_empty() => Cmd::ProfileAdd { name, hosts: add_allow },
+            Commands::Profile { name, profiles, allow, .. } => Cmd::Profile { name, profiles, allow },
             Commands::Grants { name, add, remove, grants, .. } if !add.is_empty() || !remove.is_empty() => {
                 Cmd::GrantsEdit { name, add, remove, for_ms: grants.for_ms }
             }
@@ -3593,6 +3602,12 @@ mod tests {
         assert_eq!(cmd("profile sw-a-1 --allow a.example.com"), Cmd::Profile { name: "sw-a-1".into(), profiles: vec![], allow: vec!["a.example.com".into()] });
 
         assert_eq!(p("profile sw-a-1").unwrap_err().exit_code(), 2);
+        // HS-201: `--add-allow` alone, repeated; beside a PROFILE or `--allow` it is refused.
+        assert_eq!(cmd("profile sw-a-1 --add-allow a.example.com --add-allow b.example.com"), Cmd::ProfileAdd { name: "sw-a-1".into(), hosts: vec!["a.example.com".into(), "b.example.com".into()] });
+        for line in ["profile sw-a-1 github --add-allow a.example.com", "profile sw-a-1 --allow a.example.com --add-allow b.example.com"] {
+            assert_eq!(p(line).unwrap_err().exit_code(), 2, "{line}");
+            assert!(err(line).contains("cannot be used with"), "{}", err(line));
+        }
         assert_eq!(cmd("extend sw-a-1"), Cmd::Extend { name: "sw-a-1".into(), ms: None });
         assert_eq!(cmd("extend sw-a-1 10m"), Cmd::Extend { name: "sw-a-1".into(), ms: Some(600_000) });
         assert!(err("extend sw-a-1 soon").contains("is not a duration"), "{}", err("extend sw-a-1 soon"));

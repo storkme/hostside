@@ -188,7 +188,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "profile",
         Io {
-            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`)",
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is several profiles joined by `+` when there are several, then its own host names, each after a `+`); with `--add-allow`, also on stderr `hostside: BOX: added to its own hosts: H` and, for those it had, `hostside: BOX: already among its own hosts: H`; a change without it that drops hosts of its own says `hostside: BOX: taken from its own hosts: H; --add-allow puts them back` on stderr",
             json: "the sandbox's JSON as the broker answered it",
             ends: ORDINARY,
         },

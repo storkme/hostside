@@ -1221,18 +1221,46 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         }
         Cmd::Profile { name, profiles, allow } => {
             let body = profile_body(&profiles, &allow);
-            // A change states the whole network: without `--allow` it takes away any host names
-            // the sandbox has of its own. Say so, when it did (advisory: read before the change,
-            // and nothing is said if that read does not answer).
-            let had = if allow.is_empty() { own_hosts_of(&c, &name).await } else { Vec::new() };
+            // A change states the whole network: it takes away the host names of the sandbox's
+            // own that it does not repeat. Say which, when it did (advisory: read before the
+            // change, and nothing is said if that read does not answer).
+            let mut taken = own_hosts_of(&c, &name).await;
+            taken.retain(|h| !allow.iter().any(|a| a.eq_ignore_ascii_case(h)));
             let (v, bytes) = c.json(Method::PUT, &sb(&name, "/profile"), Some(&body)).await?;
             if json_out {
                 raw(&bytes);
             } else {
                 out(&show::changed(&v));
             }
-            if !had.is_empty() {
-                eprintln!("hostside: {name} no longer has hosts of its own ({}); give --allow to keep them", had.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
+            if !taken.is_empty() {
+                eprintln!("hostside: {name}: taken from its own hosts: {}; --add-allow puts them back", taken.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
+            }
+            Ok(0)
+        }
+        Cmd::ProfileAdd { name, hosts } => {
+            // The sandbox's profiles and own hosts as it says them, with these added, stated
+            // whole; the broker judges it as any profile change. Names compare as it keeps
+            // them, in lower case.
+            let (v, _) = c.json(Method::GET, &sb(&name, ""), None).await?;
+            let profiles = strings(v.get("profiles"));
+            if profiles.is_empty() {
+                // Sending the hosts alone would put the sandbox on deny-all.
+                return Err(Error::other(format!("the broker names no profiles for {}: nothing was changed", hostside_client::display::escape_display(&name))));
+            }
+            let mut own = strings(v.get("allow"));
+            let asked: std::collections::BTreeSet<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+            let (already, added): (Vec<String>, Vec<String>) = asked.into_iter().partition(|h| own.contains(h));
+            own.extend(added.iter().cloned());
+            let (v, bytes) = c.json(Method::PUT, &sb(&name, "/profile"), Some(&profile_body(&profiles, &own))).await?;
+            if json_out {
+                raw(&bytes);
+            } else {
+                out(&show::changed(&v));
+            }
+            for (what, names) in [("added to its own hosts", added), ("already among its own hosts", already)] {
+                if !names.is_empty() {
+                    eprintln!("hostside: {name}: {what}: {}", names.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
+                }
             }
             Ok(0)
         }

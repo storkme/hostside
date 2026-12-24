@@ -672,7 +672,7 @@ command, and never changes the exit status.</p>
 hostside cp sw-dev-1:coverage/report.txt .
 hostside cp sw-dev-1:out.json - <span class="hl-punct">|</span> jq .
 </code></pre>
-<p><strong><code>profile BOX [PROFILE...] [--allow HOST...]</code></strong>, <strong><code>grants BOX ...</code></strong>,
+<p><strong><code>profile BOX [PROFILE...] [--allow HOST...]</code></strong> (or <code>profile BOX --add-allow HOST...</code>), <strong><code>grants BOX ...</code></strong>,
 <strong><code>extend BOX [DURATION]</code></strong>: a network profile, or several together (your
 client's rule decides which moves it allows, a list judged by every name any
 of its profiles allows: SPEC.md, <em>Profiles that compose</em>; as for <code>new</code>, one
@@ -680,9 +680,16 @@ is sent as <code>profile</code> and several as <code>profiles</code>, and the br
 exit 1 for a refusal: <code>broker_widen</code> for a move the client's rule does not
 allow, <code>broker_refused</code> for <code>--allow</code> from a client that may not name its own
 hosts), with hosts of your own as <code>new --allow</code> takes
-them (at least one <code>PROFILE</code> or one <code>--allow</code>; <code>--allow</code> alone is <code>deny-all</code>
-and those hosts). A change states the sandbox's whole network: <code>profile</code> without
-<code>--allow</code> leaves it no hosts of its own, so <code>hostside profile BOX deny-all</code> closes everything; the capability grants (<code>--grant NAME</code>, repeated, or
+them (at least one <code>PROFILE</code>, <code>--allow</code> or <code>--add-allow</code>; <code>--allow</code> alone is
+<code>deny-all</code> and those hosts). A change states the sandbox's whole network: <code>profile</code> without
+<code>--allow</code> leaves it no hosts of its own, so <code>hostside profile BOX deny-all</code> closes everything. <code>--add-allow HOST</code> (repeated) keeps the profiles
+and hosts of its own the sandbox has and adds these; with a <code>PROFILE</code> or
+<code>--allow</code> it is a usage error (exit 2). The broker judges the result as any
+profile change. After the sandbox line, stderr says <code>hostside: sw-dev-1: added to its own hosts: files.example.com</code>, and for a name that was among them
+<code>hostside: sw-dev-1: already among its own hosts: api.example.com</code> (exit 0).
+A host a profile already allows is added to its own all the same.
+<code>--add-allow</code> reads the sandbox, then writes: a change another command makes
+in between is written over. The capability grants (<code>--grant NAME</code>, repeated, or
 <code>--grant-set NAME</code>, or <code>--no-grants</code>; <code>--for DURATION</code> with <code>--grant</code> gives
 those names a time limit), and the session's expiry (by
 <code>DURATION</code>, or with none given by your client's extend cap as <code>hostside status</code> shows it; clamped to the extend cap and to what is left of the
@@ -692,13 +699,14 @@ one past the host's session length is refused, naming it. Each prints one line, 
 (<code>sw-dev-1 running, profile deps-rust+github, session ends in …</code>): its name,
 status, profile (several joined by <code>+</code>, then its own hosts, each after
 a <code>+</code>), grants (a name with a time limit followed by <code>(until HH:MM)</code>, your
-local time: <code>sw-dev-12 running, grants tracker.read (host), tracker.write (host) (until 14:07)</code>) and expiry. When a <code>profile</code> change without <code>--allow</code> took
-away hosts the sandbox had, a second line on stderr says so:
-<code>hostside: sw-dev-1 no longer has hosts of its own (api.example.com); give --allow to keep them</code>. <code>resume</code>,
+local time: <code>sw-dev-12 running, grants tracker.read (host), tracker.write (host) (until 14:07)</code>) and expiry. When a <code>profile</code> change, with <code>--allow</code> or without,
+took away hosts of its own the sandbox had, a second line on stderr names
+them: <code>hostside: sw-dev-1: taken from its own hosts: api.example.com; --add-allow puts them back</code>. <code>resume</code>,
 <code>protect</code> and <code>unprotect</code> print the same line.</p>
 <pre tabindex="0"><code class="language-sh">hostside profile sw-dev-1 deny-all
 hostside profile sw-dev-1 deps-rust github
 hostside profile sw-dev-1 github --allow api.example.com
+hostside profile sw-dev-1 --add-allow files.example.com
 hostside extend sw-dev-1 15m
 </code></pre>
 <p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong> (also <code>start BOX</code>, its alias), <strong><code>rm BOX</code></strong>: stop it (it prints what the

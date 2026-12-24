@@ -712,7 +712,7 @@ hostside cp sw-dev-1:coverage/report.txt .
 hostside cp sw-dev-1:out.json - | jq .
 ```
 
-**`profile BOX [PROFILE...] [--allow HOST...]`**, **`grants BOX ...`**,
+**`profile BOX [PROFILE...] [--allow HOST...]`** (or `profile BOX --add-allow HOST...`), **`grants BOX ...`**,
 **`extend BOX [DURATION]`**: a network profile, or several together (your
 client's rule decides which moves it allows, a list judged by every name any
 of its profiles allows: SPEC.md, *Profiles that compose*; as for `new`, one
@@ -720,10 +720,18 @@ is sent as `profile` and several as `profiles`, and the broker judges them,
 exit 1 for a refusal: `broker_widen` for a move the client's rule does not
 allow, `broker_refused` for `--allow` from a client that may not name its own
 hosts), with hosts of your own as `new --allow` takes
-them (at least one `PROFILE` or one `--allow`; `--allow` alone is `deny-all`
-and those hosts). A change states the sandbox's whole network: `profile` without
+them (at least one `PROFILE`, `--allow` or `--add-allow`; `--allow` alone is
+`deny-all` and those hosts). A change states the sandbox's whole network: `profile` without
 `--allow` leaves it no hosts of its own, so `hostside profile BOX
-deny-all` closes everything; the capability grants (`--grant NAME`, repeated, or
+deny-all` closes everything. `--add-allow HOST` (repeated) keeps the profiles
+and hosts of its own the sandbox has and adds these; with a `PROFILE` or
+`--allow` it is a usage error (exit 2). The broker judges the result as any
+profile change. After the sandbox line, stderr says `hostside: sw-dev-1: added
+to its own hosts: files.example.com`, and for a name that was among them
+`hostside: sw-dev-1: already among its own hosts: api.example.com` (exit 0).
+A host a profile already allows is added to its own all the same.
+`--add-allow` reads the sandbox, then writes: a change another command makes
+in between is written over. The capability grants (`--grant NAME`, repeated, or
 `--grant-set NAME`, or `--no-grants`; `--for DURATION` with `--grant` gives
 those names a time limit), and the session's expiry (by
 `DURATION`, or with none given by your client's extend cap as `hostside
@@ -735,16 +743,17 @@ one past the host's session length is refused, naming it. Each prints one line, 
 status, profile (several joined by `+`, then its own hosts, each after
 a `+`), grants (a name with a time limit followed by `(until HH:MM)`, your
 local time: `sw-dev-12 running, grants tracker.read (host), tracker.write (host)
-(until 14:07)`) and expiry. When a `profile` change without `--allow` took
-away hosts the sandbox had, a second line on stderr says so:
-`hostside: sw-dev-1 no longer has hosts of its own (api.example.com); give
---allow to keep them`. `resume`,
+(until 14:07)`) and expiry. When a `profile` change, with `--allow` or without,
+took away hosts of its own the sandbox had, a second line on stderr names
+them: `hostside: sw-dev-1: taken from its own hosts: api.example.com;
+--add-allow puts them back`. `resume`,
 `protect` and `unprotect` print the same line.
 
 ```sh
 hostside profile sw-dev-1 deny-all
 hostside profile sw-dev-1 deps-rust github
 hostside profile sw-dev-1 github --allow api.example.com
+hostside profile sw-dev-1 --add-allow files.example.com
 hostside extend sw-dev-1 15m
 ```
 

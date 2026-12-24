@@ -1880,7 +1880,7 @@ async fn nine_profiles_are_sent_and_the_broker_refuses_them() {
 
 /// A trusted client that may name its own hosts: `new --allow` and `profile --allow` are sent as
 /// `allow`, the listings carry them after the profiles, `show` has an `allow` line, `status`
-/// says `own hosts  yes`; a `profile` change with no `--allow` says what it took away.
+/// says `own hosts  yes`; a `profile` change that drops some says which.
 #[tokio::test]
 async fn own_hosts_are_sent_printed_and_a_change_that_drops_them_says_so() {
     let h = start_with(|s| {
@@ -1903,11 +1903,23 @@ async fn own_hosts_are_sent_printed_and_a_change_that_drops_them_says_so() {
     // `--allow` alone is deny-all and those hosts; the line shows the sandbox as it now is.
     let o = hs(&sock, &["profile", &name, "--allow", "c.example.com"]).await;
     assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile deny-all+c.example.com, ")), "{o:?}");
-    assert_eq!(o.stderr, "", "it kept hosts of its own: nothing was taken away");
+    assert_eq!(o.stderr, format!("hostside: {name}: taken from its own hosts: api.example.com, b.example.com; --add-allow puts them back\n"), "{o:?}");
+    // Another `--allow` takes away what it does not repeat, and says which.
+    let o = hs(&sock, &["profile", &name, "--allow", "c.example.com", "--allow", "d.example.com"]).await;
+    assert!(o.code == 0 && o.stderr.is_empty(), "{o:?}");
+    let o = hs(&sock, &["profile", &name, "--allow", "D.example.com", "--allow", "e.example.com"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {name}: taken from its own hosts: c.example.com; --add-allow puts them back\n"), "{o:?}");
+    // All of them repeated, in another case of letters: nothing was taken.
+    let o = hs(&sock, &["profile", &name, "--allow", "D.EXAMPLE.COM", "--allow", "E.example.com"]).await;
+    assert!(o.code == 0 && o.stderr.is_empty(), "{o:?}");
+    // A refused change takes nothing, and says nothing of it.
+    let o = hs(&sock, &["profile", &name, "--allow", "localhost"]).await;
+    assert!(o.code == 1 && !o.stderr.contains("own hosts"), "{o:?}");
     // A change with no `--allow` takes them away, and says so on a second line on stderr.
     let o = hs(&sock, &["profile", &name, "docs"]).await;
     assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile docs, ")), "{o:?}");
-    assert_eq!(o.stderr, format!("hostside: {name} no longer has hosts of its own (c.example.com); give --allow to keep them\n"), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {name}: taken from its own hosts: d.example.com, e.example.com; --add-allow puts them back\n"), "{o:?}");
     // With none to lose it says nothing.
     let o = hs(&sock, &["profile", &name, "deny-all"]).await;
     assert!(o.code == 0 && o.stderr.is_empty(), "{o:?}");
@@ -2136,13 +2148,88 @@ async fn notices_list_without_acking_and_ack_by_id() {
     assert!(o.code == 0 && o.stdout.contains(&format!("cmd={c}")), "{o:?}");
 }
 
+/// HS-201: `profile --add-allow` keeps the sandbox's profiles and own hosts and adds to them.
+#[tokio::test]
+async fn add_allow_keeps_the_network_and_adds_to_it() {
+    let h = start_with(|s| {
+        let s = s.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1);
+        s.replacen("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]\n", "", 1)
+    })
+    .await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--keep", "--profile", "docs", "--profile", "deps-npm", "--allow", "a.example.com"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let network = || async {
+        let o = hs(&sock, &["--json", "show", &name]).await;
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        (v["profiles"].clone(), v["allow"].clone())
+    };
+
+    let o = hs(&sock, &["profile", &name, "--add-allow", "c.example.com", "--add-allow", "*.b.example.com"]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile deps-npm+docs+*.b.example.com+a.example.com+c.example.com, ")), "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {name}: added to its own hosts: *.b.example.com, c.example.com\n"), "{o:?}");
+    assert_eq!(network().await, (json!(["deps-npm", "docs"]), json!(["*.b.example.com", "a.example.com", "c.example.com"])));
+
+    // There already, in any case of letters: no error, and it says so; a new one beside it is added.
+    let o = hs(&sock, &["profile", &name, "--add-allow", "A.Example.COM", "--add-allow", "D.example.com", "--add-allow", "d.example.com"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(
+        o.stderr,
+        format!("hostside: {name}: added to its own hosts: d.example.com\nhostside: {name}: already among its own hosts: a.example.com\n"),
+        "{o:?}"
+    );
+    let now = (json!(["deps-npm", "docs"]), json!(["*.b.example.com", "a.example.com", "c.example.com", "d.example.com"]));
+    assert_eq!(network().await, now);
+
+    // The same checks as `--allow`, by the broker; nothing changes.
+    for bad in ["localhost", "e.example.com:443"] {
+        let o = hs(&sock, &["profile", &name, "--add-allow", bad]).await;
+        assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_bad_request: ") && !o.stderr.contains("added"), "{o:?}");
+    }
+    // Beside a PROFILE or `--allow` it is a usage error, and nothing changes.
+    for more in [&["docs"][..], &["--allow", "e.example.com"]] {
+        let mut args = vec!["profile", &name, "--add-allow", "e.example.com"];
+        args.extend(more);
+        let o = hs(&sock, &args).await;
+        assert!(o.code == 2 && o.stderr.contains("--add-allow <HOST>' cannot be used with") && o.stdout.is_empty(), "{o:?}");
+    }
+    assert_eq!(network().await, now);
+
+    // On deny-all with no hosts of its own, only the added one is opened.
+    assert_eq!(hs(&sock, &["profile", &name, "deny-all"]).await.code, 0);
+    let o = hs(&sock, &["profile", &name, "--add-allow", "e.example.com"]).await;
+    assert!(o.code == 0 && o.stdout.starts_with(&format!("{name} running, profile deny-all+e.example.com, ")), "{o:?}");
+
+    // A stopped sandbox is refused as `profile` refuses it, and nothing is said of the hosts.
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    let o = hs(&sock, &["profile", &name, "--add-allow", "f.example.com"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_not_running: ") && !o.stderr.contains("own hosts"), "{o:?}");
+}
+
+/// HS-201: adding is judged as `--allow` is: a client whose rule only narrows may not.
+#[tokio::test]
+async fn add_allow_does_not_get_round_the_rule() {
+    let h = start_with(|s| {
+        let s = s.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\nwiden = \"tighten-only\"\n", 1);
+        s.replacen("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]\n", "", 1)
+    })
+    .await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--profile", "deny-all"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(&sock, &["profile", &name, "--add-allow", "a.example.com"]).await;
+    assert!(o.code == 1 && o.stderr.starts_with("hostside: broker_widen: ") && !o.stderr.contains("added"), "{o:?}");
+}
+
 /// The usage lines of `profile` and `grants` name the sandbox first, as the commands take it (HS-163).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_and_grants_usage_names_the_sandbox_first() {
     let h = start().await;
     let sock = h.sock("assistant");
     let o = hs(&sock, &["profile", "--help"]).await;
-    assert!(o.stdout.contains("Usage: hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>>"), "{o:?}");
+    assert!(o.stdout.contains("Usage: hostside profile [OPTIONS] <BOX> <PROFILE|--allow <HOST>|--add-allow <HOST>>"), "{o:?}");
     let o = hs(&sock, &["grants", "--help"]).await;
     assert!(o.stdout.contains("Usage: hostside grants [OPTIONS] <BOX> <--grant <NAME>|--grant-set <NAME>|--no-grants|--add <NAME>|--remove <NAME>>"), "{o:?}");
     // The usage error of a missing group prints the same line.

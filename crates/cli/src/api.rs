@@ -428,6 +428,30 @@ impl Client {
         Ok((v, bytes))
     }
 
+    /// After a command's stream or a shell broke off: whether the session's time had run out, as one line that says
+    /// what gives more. One look, and nothing when that is not plainly why. The time is the host's own, off the
+    /// answer: this machine's clock may be another.
+    pub async fn time_ran_out(&self, name: &str) -> Option<String> {
+        let look = async {
+            let resp = self.send(Method::GET, &sb(name, ""), None).await.ok()?;
+            let now = date_ms(resp.headers().get("date")?.to_str().ok()?)?;
+            let ok = resp.status().is_success();
+            let bytes = read_all(resp.into_body()).await.ok()?;
+            ok.then_some((now, serde_json::from_slice::<Value>(&bytes).ok()?))
+        };
+        let (now, v) = tokio::time::timeout(Duration::from_secs(5), look).await.ok()??;
+        let at = v.get("expires_at")?.as_str()?;
+        if now < crate::units::parse_time_ms(at)? {
+            return None;
+        }
+        let after = match v.get("persistent").and_then(Value::as_bool) {
+            // The stop has the end recorded, which the broker may not have got to; a resume is refused till then.
+            Some(true) => format!("its files are kept: hostside stop {name}, then hostside resume {name} --timeout 2h"),
+            _ => "a longer one: hostside new --timeout 2h".into(),
+        };
+        Some(format!("the sandbox's session ran out of time at {}; {after}", hostside_frame::escape_terminal(at)))
+    }
+
     /// A JSON call with a callback at the point the request is sent.
     pub async fn json_before_send<F>(&self, method: Method, path: &str, body: &Value, before_send: F) -> Result<(Value, Bytes), Error>
     where F: FnOnce() -> Result<(), Error> {
@@ -488,6 +512,14 @@ impl Client {
     }
 }
 
+/// An HTTP `Date` (`Thu, 24 Dec 2026 00:19:30 GMT`), in ms.
+fn date_ms(s: &str) -> Option<i64> {
+    let mut p = s.split_once(", ")?.1.split(' ');
+    let (day, month, year, time) = (p.next()?, p.next()?, p.next()?, p.next()?);
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == month)? + 1;
+    crate::units::parse_time_ms(&format!("{year}-{month:02}-{day}T{time}Z"))
+}
+
 /// A body, whole, up to `ANSWER_MAX`.
 pub async fn read_all(mut body: Incoming) -> Result<Bytes, Error> {
     let mut out = Vec::new();
@@ -536,6 +568,36 @@ pub mod fields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_out_of_time_is_told_by_the_hosts_clock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = std::env::temp_dir().join(format!("hs-time-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let answers = [
+            ("Thu, 24 Dec 2026 00:19:02 GMT", r#"{"expires_at":"2026-12-24T00:19:02Z","persistent":true}"#),
+            ("Thu, 24 Dec 2026 00:19:14 GMT", r#"{"expires_at":"2026-12-24T00:19:02Z","persistent":false}"#),
+            ("Thu, 24 Dec 2026 00:19:01 GMT", r#"{"expires_at":"2026-12-24T00:19:02Z","persistent":true}"#),
+            ("Thu, 24 Dec 2026 00:19:14 GMT", r#"{"expires_at":null,"persistent":true}"#),
+        ];
+        tokio::spawn(async move {
+            for (date, body) in answers {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ndate: {date}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let c = Client::new(&sock);
+        let kept = c.time_ran_out("sw-a-1").await.unwrap();
+        assert!(kept.contains("ran out of time at 2026-12-24T00:19:02Z") && kept.contains("hostside resume sw-a-1 --timeout"), "{kept}");
+        assert!(c.time_ran_out("sw-a-1").await.unwrap().contains("hostside new --timeout"));
+        assert_eq!(c.time_ran_out("sw-a-1").await, None);
+        assert_eq!(c.time_ran_out("sw-a-1").await, None);
+        // Nobody answers.
+        std::fs::remove_file(&sock).unwrap();
+        assert_eq!(c.time_ran_out("sw-a-1").await, None);
+    }
 
     #[test]
     fn own_socket_refusal_explains_the_operator_setting() {

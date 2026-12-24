@@ -179,6 +179,9 @@ fn stdin_thread(frames: mpsc::Sender<Vec<u8>>, ctl: mpsc::Sender<Input>, tty: bo
     });
 }
 
+/// The far side ended it and gave no status: a guest that went away, its deadline's end included.
+const CLOSED: &str = "the stream closed";
+
 /// How the session ended.
 enum End {
     Exit(i32),
@@ -309,7 +312,7 @@ async fn session(c: &Client, o: &Run) -> Result<i32, Error> {
             n = rd.read(&mut buf) => match n {
                 Ok(0) => break match status {
                     Some(s) => End::Exit(s),
-                    None => End::Broke("the stream closed".into()),
+                    None => End::Broke(CLOSED.into()),
                 },
                 Ok(n) => pending.extend_from_slice(&buf[..n]),
                 Err(e) => break End::Broke(format!("the stream broke: {e}")),
@@ -348,6 +351,19 @@ async fn session(c: &Client, o: &Run) -> Result<i32, Error> {
                 "\r\nhostside: the session ended without the shell's exit status ({why}); the helper's log: hostside logs {} {id}",
                 o.name
             );
+            // Not after a lost link: the look would only log in again.
+            if why == CLOSED {
+                let ran_out = tokio::select! {
+                    w = c.time_ran_out(&o.name) => w,
+                    _ = int.recv() => None,
+                    _ = term_sig.recv() => None,
+                    _ = hup.recv() => None,
+                    _ = quit.recv() => None,
+                };
+                if let Some(w) = ran_out {
+                    eprintln!("  {w}");
+                }
+            }
             EXIT_FAILED
         }
     })

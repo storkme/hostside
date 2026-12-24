@@ -241,6 +241,15 @@ async fn run_attached(c: &Client, name: &str, body: &Value, json_out: bool, end:
             _ = int.recv() => None,
         };
         if let Some(code) = ended {
+            if end.cut_there && !json_out {
+                let ran_out = tokio::select! {
+                    w = c.time_ran_out(name) => w,
+                    _ = int.recv() => None,
+                };
+                if let Some(why) = ran_out {
+                    eprintln!("  {why}");
+                }
+            }
             if let (true, Some(id)) = (end.broke, &cmd_id) {
                 let id = hostside_frame::escape_terminal(id);
                 eprintln!("  the command may still run there; its output, from the start: hostside logs {name} {id}");
@@ -653,6 +662,8 @@ struct RunEnd {
     failed: bool,
     /// The stream broke off before the command's end.
     broke: bool,
+    /// The broker said that it broke off between it and the sandbox.
+    cut_there: bool,
     stderr_open: bool,
     /// The command's exit code, when it ended with one and did not time out.
     code: Option<i64>,
@@ -709,6 +720,7 @@ async fn stream_out_ended(c: &Client, resp: hyper::Response<hyper::body::Incomin
     })
     .await;
     run_end.failed = matches!(end, ndjson::End::Exit { code: Some(c), timed_out: false, .. } if c != 0);
+    run_end.cut_there = matches!(&end, ndjson::End::Error { code, .. } if code == "broker_upstream");
     run_end.broke = matches!(end, ndjson::End::Broke(_));
     run_end.code = match end {
         ndjson::End::Exit { code, timed_out: false, .. } => code,

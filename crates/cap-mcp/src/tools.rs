@@ -235,7 +235,7 @@ fn route_tool(c: &Value, menu_desc: &str) -> Option<(Value, Shape)> {
     } else if !matches!(method.as_str(), "GET" | "HEAD") {
         // The menu puts no rule on this route's body: any JSON, held as one argument.
         let name = free_name(&used, "body", "body_");
-        props.insert(name.clone(), json!({"description": "the request's JSON body"}));
+        props.insert(name.clone(), json!({"description": "the request's JSON body: give the object or array itself, not a string holding it (a string is sent as a JSON string, not parsed)"}));
         used.insert(name.clone());
         Body::Free(name)
     } else {
@@ -298,7 +298,7 @@ fn prefix_tool(c: &Value, menu_desc: &str) -> (Value, Shape) {
                 "method": {"type": "string", "enum": methods, "description": "the HTTP method"},
                 "path": {"type": "string", "description": format!("a path under one of: {}", shown_prefixes.join(", "))},
                 "query": {"type": "object", "additionalProperties": {"type": "string"}, "description": format!("query parameters, name to string value ({query_note})")},
-                "body": {"description": "the request's JSON body, if the method takes one"},
+                "body": {"description": "the request's JSON body, if the method takes one: give the object or array itself, not a string holding it (a string is sent as a JSON string, not parsed)"},
             },
             "required": ["method", "path"],
             "additionalProperties": false,

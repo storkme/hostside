@@ -172,6 +172,7 @@ fn a_route_with_a_body_and_no_body_keys_takes_one_free_body_and_a_get_route_none
     let d = defs(&g);
     let has_body = |n: &str| d.iter().find(|t| t["name"] == n).unwrap()["inputSchema"]["properties"].as_object().unwrap().contains_key("body");
     assert!(has_body("x_post"));
+    assert_eq!(d.iter().find(|t| t["name"] == "x_post").unwrap()["inputSchema"]["properties"]["body"]["description"], "the request's JSON body: give the object or array itself, not a string holding it (a string is sent as a JSON string, not parsed)");
     assert!(!has_body("x_get"));
 }
 
@@ -189,6 +190,7 @@ fn the_generic_tool_lists_methods_and_prefixes_and_what_the_query_may_be() {
     assert_eq!(d[2]["description"], "A tool\nMethods: GET, POST.\nPaths under: /mcp, /x.\nQuery: none allowed.");
     assert_eq!(d[2]["inputSchema"]["properties"]["method"]["enum"], json!(["GET", "POST"]));
     assert_eq!(d[2]["inputSchema"]["required"], json!(["method", "path"]));
+    assert_eq!(d[2]["inputSchema"]["properties"]["body"]["description"], "the request's JSON body, if the method takes one: give the object or array itself, not a string holding it (a string is sent as a JSON string, not parsed)");
 }
 
 #[test]

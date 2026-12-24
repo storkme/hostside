@@ -255,6 +255,8 @@ fn the_generic_tool_sends_the_method_path_query_and_body_it_is_given() {
     let seen = calls(&f);
     assert_eq!(seen[1].request_line, "GET /call/tools.mcp/mcp/a?n=3&t=true&x=a%20b HTTP/1.1");
     assert_eq!(seen[2].request_line, "DELETE /call/tools.mcp/mcp HTTP/1.1");
+    call(&mut s, "tools_mcp", json!({"method": "POST", "path": "/mcp", "body": "{\"a\":1}"}));
+    assert_eq!(calls(&f)[3].body, br#""{\"a\":1}""#);
 }
 
 #[test]
@@ -296,6 +298,8 @@ fn the_other_methods_a_route_lists_are_not_used_the_first_is() {
     let mut s = server(&f);
     call(&mut s, "x_r", json!({"id": "1", "body": {"a": 1}}));
     assert_eq!(calls(&f)[0].request_line, "PUT /call/x.r/r/1 HTTP/1.1");
+    call(&mut s, "x_r", json!({"id": "1", "body": "{\"a\":1}"}));
+    assert_eq!(calls(&f)[1].body, br#""{\"a\":1}""#);
 }
 
 #[test]

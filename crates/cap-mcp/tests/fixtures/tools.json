@@ -271,7 +271,7 @@
       "additionalProperties": false,
       "properties": {
         "body": {
-          "description": "the request's JSON body, if the method takes one"
+          "description": "the request's JSON body, if the method takes one: give the object or array itself, not a string holding it (a string is sent as a JSON string, not parsed)"
         },
         "method": {
           "description": "the HTTP method",

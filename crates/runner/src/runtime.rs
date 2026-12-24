@@ -1225,7 +1225,13 @@ impl Runtime {
                 Err(ApiError::boot_failed(e.to_string()))
             }
             Err(e) => {
-                tracing::warn!(id = %req.id, error = %e, "the boot failed: the disk and the record are removed");
+                // Its console before its directory goes, and while the guest is still in the map
+                // (as a delete does): why a boot failed is often said there alone. The text stays
+                // in that file: a guest may have written it (G-9).
+                match self.keep_console(&req.id, &dir, &guest.console_lock, None) {
+                    Some(kept) => tracing::warn!(id = %req.id, error = %e, console = %kept.display(), "the boot failed: the disk and the record are removed, the console is kept"),
+                    None => tracing::warn!(id = %req.id, error = %e, "the boot failed: the disk and the record are removed, no console is kept"),
+                }
                 undo(self, Some(slot), true);
                 Err(ApiError::boot_failed(e.to_string()))
             }
@@ -1642,7 +1648,7 @@ impl Runtime {
             guest.persist();
         }
         if let Some(until) = keep_until_ms.filter(|&u| u > now_ms()) {
-            self.keep_console(&guest, until);
+            self.keep_console(id, &guest.dir, &guest.console_lock, Some(until));
         }
         if let Err(e) = std::fs::remove_dir_all(&guest.dir) {
             if guest.dir.exists() {
@@ -1784,24 +1790,30 @@ impl Runtime {
         }
     }
 
-    /// Moves a deleted guest's console into the pool until `until_ms`, then trims the pool.
-    fn keep_console(&self, guest: &Arc<Guest>, until_ms: i64) {
-        let id = guest.id.as_str();
+    /// Moves the console in `from`, the directory of the guest `id`, into the pool until
+    /// `until_ms` (None: as a failed boot's, `kept::keep_failed_boot`), then trims the pool. Where it is kept: None when there was none, it could not
+    /// be moved, or the pool has no room for it.
+    fn keep_console(&self, id: &str, from: &Path, lock: &crate::console::Lock, until_ms: Option<i64>) -> Option<PathBuf> {
         let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         let kept = {
-            let _l = guest.console_lock.lock().unwrap_or_else(|e| e.into_inner());
-            crate::kept::keep(&self.cfg.state_dir, id, &guest.dir, now_ms(), until_ms)
+            let _l = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match until_ms {
+                Some(until_ms) => crate::kept::keep(&self.cfg.state_dir, id, from, now_ms(), until_ms),
+                None => crate::kept::keep_failed_boot(&self.cfg.state_dir, id, from, now_ms()),
+            }
         };
-        match kept {
+        match &kept {
             Ok(Some(bytes)) => tracing::info!(id, bytes, until_ms, "its console is kept"),
             Ok(None) => {}
             Err(e) => tracing::warn!(id, error = %e, "its console was not kept"),
         }
         self.trim_kept_locked();
+        let at = crate::kept::dir(&self.cfg.state_dir, id).join(crate::console::LOG);
+        (matches!(kept, Ok(Some(_))) && at.is_file()).then_some(at)
     }
 
-    /// The pool of kept consoles, trimmed: what is past its time goes, then the oldest while it
-    /// holds more than `consoles_kept_max_bytes`. At every keep, at the start, and once a minute.
+    /// The pool of kept consoles, trimmed: what is past its time goes, then, while it holds
+    /// more than `consoles_kept_max_bytes`, failed boots' and then the oldest. At every keep, at the start, and once a minute.
     pub fn trim_kept(&self) {
         let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         self.trim_kept_locked();
@@ -2092,6 +2104,9 @@ impl Runtime {
         let vms = self.cfg.state_dir.join("vms");
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&vms);
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.cfg.state_dir.join("jail").join("firecracker"));
+        // Before any directory goes: a keep the last runner died in is finished, or what it had
+        // moved is put back beside the console it was for.
+        self.trim_kept();
         // The records first, read and left as they are, for the slot each one says it held.
         let mut records: Vec<(String, PathBuf, Option<Meta>)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&vms) {
@@ -2144,7 +2159,11 @@ impl Runtime {
                     // kept, as the runner that failed it kept them.
                     tracing::error!(id, "a create that never finished, its process still there: its record and slot are kept, the guest not loaded");
                 } else {
-                    tracing::warn!(id, "a create that never finished: the disk and the record are removed");
+                    // Its console as a failed boot's: the last runner died in the boot, or before it
+                    // had kept what a failed one left, or the process that survived it is gone.
+                    let kept = self.keep_console(id, &dir, &crate::console::new_lock(), None);
+                    let console = kept.map(|p| p.display().to_string());
+                    tracing::warn!(id, console, "a create that never finished: the disk and the record are removed");
                     let _ = std::fs::remove_dir_all(&dir);
                 }
                 continue;
@@ -2211,7 +2230,6 @@ impl Runtime {
             }
         }
         tracing::info!(guests = found, jails = removed, cgroups = gone, still_running = stuck.len(), "reconciled the state the last runner left");
-        self.trim_kept();
     }
 
     /// The slot of a guest's uid, of its proxy's, or of its `hostside-gateway-front`'s.

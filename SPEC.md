@@ -788,7 +788,9 @@ never a byte of its output.
   write the same text to its serial port, so it marks a boot for a reader
   and proves none.
 - A create that failed (its clone, or one undone when its client hung up)
-  keeps nothing: its client never had the name.
+  keeps nothing for its client, which never had the name. When its boot
+  failed, the host keeps the console a day for the operator alone
+  (docs/runner.md, *What a failed boot keeps*).
 - Another client's sandbox looks like none: `broker_not_found`. A console
   read is a long call (*Long calls*) and counts in `hostside_requests_total`
   as `op="console"`.

@@ -813,8 +813,9 @@ walk through. `scripts/install.sh` sets `/var/lib/hostside-runner` to
 `root:root` `0700` even when it already exists (docs/install.md).
 
 `consoles_kept_max_bytes` bounds the pool of consoles a delete keeps (*What a
-delete keeps*), each entry counted its console and 4096 bytes: past it the
-oldest kept go first. 0 keeps none. `--check-config` warns when it is over 0
+delete keeps*) or a failed boot does (*What a failed boot keeps*), each entry
+counted its console and 4096 bytes: past it failed boots' go first, then the
+oldest kept. 0 keeps none. `--check-config` warns when it is over 0
 and under one full entry (`console_keep_bytes` and 4096), as a console the
 guest filled would then be dropped as soon as it is kept, and
 hostside-check refuses a broker that serves deleted consoles (`[logs]
@@ -906,7 +907,7 @@ log (a seal's is the seal's failure, *Sealed guests*).
 <state_dir>/vms/<id>/console.log   the guest's serial console, its last console_keep_bytes: guest content, root's 0600
 <state_dir>/vms/<id>/console.cut   there when the console was cut to its tail, at any boot since the guest's create: empty, root's 0600
 <state_dir>/vms/<id>/connections.json   the last session's connection records (HS-111), when it kept them: hostnames, so root's 0600, never logged; gone at the next boot and with the guest
-<state_dir>/kept/<id>/             a deleted guest's console.log and console.cut, and kept.json ({"at_ms","until_ms"}): root's 0700
+<state_dir>/kept/<id>/             a deleted guest's, or a failed create's, console.log and console.cut, and kept.json ({"at_ms","until_ms"}): root's 0700
 <state_dir>/jail/firecracker/<id>/root/   the jail while it runs (the jailer's own layout: <base>/<exec file's name>/<id>/root)
 ```
 
@@ -1020,7 +1021,8 @@ marked as dropped; a keep that fails puts back what it moved the same way. The b
 sends `keep_until_ms` at every delete its client could still ask after
 (SPEC.md, *The console*). An entry goes at its `until_ms` (a read past it
 finds none, and removes it), and the pool is held to
-`consoles_kept_max_bytes`, the oldest kept going first, at every keep, the
+`consoles_kept_max_bytes`, failed boots' going first and then the oldest
+kept, at every keep, the
 runner's start, and once a minute: each entry counts its console's bytes and
 4096 more (`kept::ENTRY_BYTES`, for its directory, record and mark), so
 entries of empty consoles are bounded in number too (65536 in the default
@@ -1038,6 +1040,38 @@ broker's retention (HS-59), the broker keeps on its own row from the end's
 takes them and a sandbox without a console still has them. The proxy's stderr,
 too, is drained and counted (lines and bytes: what the log says of it), never
 kept.
+
+**What a failed boot keeps** (HS-268). A create whose boot fails removes the
+guest's directory, and with it what the jailer, Firecracker and the guest had
+printed: often the only word of why. So the runner first moves the console
+into the same pool, as a delete that keeps does:
+
+- **How long:** 24 hours, a constant (`kept::FAILED_BOOT_KEPT_MS`). It does
+  not follow the broker's `[logs] retention_secs`, 0 included.
+- **Where:** `<state_dir>/kept/<id>/console.log`, readable by root only. No
+  client is served it: the broker's row of such a create is `failed`.
+- **Off:** `consoles_kept_max_bytes = 0` keeps none, of deleted guests either.
+- **Room:** the pool's cap. Past it failed boots' consoles go first, the
+  oldest of them first, and only then deleted guests': those were promised to
+  their clients (`logs_until`), so failing creates never push one out. A pool
+  full of deleted guests' consoles keeps no failed boot's.
+
+The log's line says where, and nothing of what is in it, since a guest may have
+written it (G-9, ADR-0009):
+
+```
+WARN the boot failed: the disk and the record are removed, the console is kept id=v-… error=exited: the process ended before ready, exit code 1 console=/var/lib/hostside-runner/kept/v-…/console.log
+```
+
+Read it with `cat -v`. Where none is kept the line says so. A boot
+that failed before there was a process (the disk, the proxy, the jail) has no
+console. One whose process survived SIGKILL keeps its directory, console
+included; the next start of the runner that finds the process gone keeps the
+console before that directory goes, as it does for a create the last runner
+died in. A start's failed boot keeps nothing here: its guest stays, and its
+console with it. On a Mac the console holds the guest's words alone (the VM
+helper's own are in the runner's log), and a failed boot does not wait for the
+console's writer, so its last words can be missing.
 
 **The image** (HS-88). The runner hashes its `image` file (SHA-256, 64
 lowercase hex) when it starts, and keeps the hash with the file's identity
@@ -1438,7 +1472,8 @@ yet) and the time since the session's start, no bytes, and `counts_lost: true`: 
 never read, HS-59), its disk chowned back, and stale jails, sockets
 and cgroups removed (a stale cgroup that still holds a process is killed
 through `cgroup.kill` first, and waited for, 5 s at most). A guest that was
-still `starting` never answered its create: its record and disk go, unless
+still `starting` never answered its create: its record and disk go (its
+console is kept, *What a failed boot keeps*), unless
 its process is still in its cgroup (a failed create whose process survived
 SIGKILL keeps its record for this): then the record stays, for its slot and
 the next restart, and no guest is loaded from it (a `starting` record with a
@@ -1591,7 +1626,7 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `PUT /v1/vms/{id}/names` | `{"names":[…],"any_name":false}` | the proxy's policy swapped (`{"op":"policy"}`, `ok` awaited); a guest that is not running is `conflict`; a swap the proxy does not confirm (no `ok` in its turn: 5 s from the later of its asking and the proxy's last answer, 30 s from its asking at most; another answer; the proxy gone) is `internal`, and the proxy is killed and the guest with it, normally an end as `crash` (*The proxy's process*) | the guest |
 | `PUT /v1/vms/{id}/grants` | `{"grants":{…},"own_grants":[…]}`, or `{"grants":{},"own_grants":[],"revoke":true}` | replaces live capability grants and bumps the registration generation; the gateway ends the calls of a grant removed or changed and no other's, and the front is left alone, so a tunnel carrying another capability's call goes on (proposal 0016 stage 4); `revoke` revokes the front too (every tunnel ends, whatever it carried) and takes the sandbox's own capabilities back with them (*A client's own capabilities*, below) | the guest; a stopped or capability-disabled guest is `conflict`; a `revoke` with grants or `own_grants` is `bad_request` (`a revoke takes empty grants`), and so is a name in both fields; a refused grant is `grant_refused`, any other failed registration `internal`, an own refusal included (the broker fails closed) |
 | `PUT /v1/vms/{id}/own/keys` | `{"own":{"upstreams":{…},"capabilities":{…},"keys":{…}}}` (proposal 0016, `R-112`; a body without `own` as an object, HS-197's `{"keys":…}` among them, is `bad_request`; the runner does not judge the three tables' forms, which the broker and the gateway do; it compares the part's `upstreams` and `capabilities` with the slot's, and a part whose definitions are not the slot's is `changed` below) | refuses, sending nothing, a part whose upstreams and capabilities are not the ones the slot holds (`own_refused`, word `changed`, `where` the first that differs); else sends it on the registration line with `"renew": true` and the slot's `own_grants` as they are, and the gateway judges it the same way. A refused renewal keeps the old part; one whose answer was lost keeps the new one, whose definitions are the old ones (HS-206) | the guest; a stopped guest is `conflict`, a guest without an own part `no_own`, and a gateway refusal `own_refused` |
-| `GET /v1/vms/{id}/console` | `?tail_bytes=N` | the guest's console: a running or stopped guest's, else a deleted guest's that the pool still keeps; its most recent `console_keep_bytes` at most, and at most the last N | 200, the bytes as they are (`application/octet-stream`), and the header `console-cut: true` or `false`: whether its start is left out (the file was cut to its tail, or N left it out). A guest with no console yet is 200 and empty; `not_found` for an id with neither a guest nor a kept console |
+| `GET /v1/vms/{id}/console` | `?tail_bytes=N` | the guest's console: a running or stopped guest's, else a deleted guest's or a failed create's that the pool still keeps; its most recent `console_keep_bytes` at most, and at most the last N | 200, the bytes as they are (`application/octet-stream`), and the header `console-cut: true` or `false`: whether its start is left out (the file was cut to its tail, or N left it out). A guest with no console yet is 200 and empty; `not_found` for an id with neither a guest nor a kept console |
 | `GET /v1/vms/{id}/network` | | the guest's session's counts: a running guest's now (the proxy's `names`; the gateway's `counts` of its slot when it has capabilities), one whose end is under way once the end is done, else its `last_end.usage`'s (*The proxy's process*, *A guest's network counts*) | `{"live", "names", "caps"}`, and `"counts_lost": true` when the last session's were lost (a restart, a proxy that never gave its counters, an end taken up after the first had taken them, a `clear` never acknowledged, or a capability registration connection lost or replaced during the session, reconnected or not); `internal` when a running guest's capability counts could not be read, or its end outlasted the wait; `not_found` for an id with no guest |
 | `GET /v1/vms/{id}/connections` | | HS-111: a **stopped** guest's last session's connection records, from `vms/<id>/connections.json` (*A guest's connection records*): taken under the guest's turn, so never during an end | `{"session","connections":[…],"total","lost"}`: `session` the runner's number of the session they are of; each record `{"at_ms","host","port","outcome","egress_bytes","ingress_bytes","duration_ms"}` as the proxy keeps it (*The proxy's process*, *Connection records*), at most 4096; `total` the sums over the attempts without a record (`{"count","at_ms","egress_bytes","ingress_bytes","duration_ms"}`), `null` when there are none or the session ran off; `lost: true` when the session kept records and they are not whole (never a complete empty record for one that made connections); a guest that runs, starts or stops is `conflict`; `not_found` for an id with no guest. One answer, under the broker's 16 MiB bound on a runner answer: at most about 1.8 MiB, with 4096 records of a 253-byte host and the largest counts (a runner test builds it) |
 | `DELETE /v1/vms/{id}` | `?keep_until_ms=<unix ms>` (optional) | ends it if it runs; removes its disk and record, and keeps its console until then (*What a delete keeps*). Also the way out of a record a call left between two states (its task gone without an answer): `stopping` with its session parked, the end is taken up again; `starting` with no session, whatever still runs in the guest's three cgroups is killed through them (`cgroup.kill`, 5 s for the guest's and 2 s for each side's), the jail and the cgroups go, the slot's registration is cleared and the slot freed. A slot kept from an earlier end (*Ending a guest*) is asked about once more the same way | 204; a directory that will not go is `internal`, and the record stays; `slot_kept` while a slot is kept for a process that survived its end and is still there after one more asking (a later delete, or a restart of the runner, finds it gone); `conflict` while what an unfinished start left will not clear |

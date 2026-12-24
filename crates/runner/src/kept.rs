@@ -1,11 +1,14 @@
 //! What a delete keeps: a deleted guest's console, for the time the broker asked
-//! (`DELETE /v1/vms/{id}?keep_until_ms=…`), in `<state_dir>/kept/<id>/`: its `console.log`
+//! (`DELETE /v1/vms/{id}?keep_until_ms=…`); and that of a create whose boot failed, for a day
+//! ([`FAILED_BOOT_KEPT_MS`]). In `<state_dir>/kept/<id>/`: its `console.log`
 //! and `console.cut` as the guest's directory had them, and `kept.json`, the runner's own
 //! record of when it was kept and until when. Root's, 0700 and 0600, never logged.
 //!
 //! The pool is bounded by `limits.consoles_kept_max_bytes`: the sum of the kept consoles'
 //! sizes, each entry counted [`ENTRY_BYTES`] more for what it holds besides (so entries of
-//! empty consoles are bounded in number too). Past it the oldest kept go first. An entry past
+//! empty consoles are bounded in number too). Past it failed boots' go first, whatever their
+//! age, then the oldest kept: a deleted guest's console was promised to its client until its
+//! time, and a failed boot's to nobody, so failing creates never push a promised one out. An entry past
 //! its time goes at the next trim (every keep, the runner's start, once a minute) or the next
 //! read of it. The caller holds the runtime's pool lock around every function here, so a
 //! keep, a trim and a read never cross.
@@ -43,15 +46,22 @@ const RECORD: &str = "kept.json";
 /// its mark, a block each at most, rounded up.
 pub const ENTRY_BYTES: u64 = 4096;
 
+/// How long the console of a create whose boot failed is kept, in ms: a day. The runner's own
+/// constant, since no delete of such a guest ever comes to say until when.
+pub const FAILED_BOOT_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// `kept.json`: the wall clock, in ms since the epoch.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
-    /// When the delete kept it, by the wall clock, or the newest kept's if the clock had
+    /// When it was kept, by the wall clock, or the newest kept's if the clock had
     /// stepped back since: the pool's order, oldest first out.
     pub at_ms: i64,
     /// Until when: past it the entry goes.
     pub until_ms: i64,
+    /// A create's whose boot failed: the first to go past the pool's cap. Written only when so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed_boot: bool,
 }
 
 /// An entry of the pool, as a trim sees it.
@@ -67,6 +77,15 @@ struct Entry {
 /// delete took it): an entry already kept stays. An entry of the id that is there is replaced.
 /// The caller holds the guest's console lock as well. Whether a console was kept, and its size.
 pub fn keep(state_dir: &Path, id: &str, from: &Path, at_ms: i64, until_ms: i64) -> io::Result<Option<u64>> {
+    keep_as(state_dir, id, from, Record { at_ms, until_ms, failed_boot: false })
+}
+
+/// [`keep`] for a create whose boot failed, for [`FAILED_BOOT_KEPT_MS`].
+pub fn keep_failed_boot(state_dir: &Path, id: &str, from: &Path, at_ms: i64) -> io::Result<Option<u64>> {
+    keep_as(state_dir, id, from, Record { at_ms, until_ms: at_ms.saturating_add(FAILED_BOOT_KEPT_MS), failed_boot: true })
+}
+
+fn keep_as(state_dir: &Path, id: &str, from: &Path, record: Record) -> io::Result<Option<u64>> {
     if !valid_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
     }
@@ -87,8 +106,8 @@ pub fn keep(state_dir: &Path, id: &str, from: &Path, at_ms: i64, until_ms: i64) 
     // The pool's order is the order of the keeps, strictly: a wall clock that stepped back
     // since the newest entry was kept (a time sync does), or two keeps in one millisecond, do
     // not put this one before it or beside it (a tie would fall to the ids).
-    let at_ms = newest_at_ms(&root, id).map_or(at_ms, |newest| at_ms.max(newest.saturating_add(1)));
-    let record = Record { at_ms, until_ms };
+    let at_ms = newest_at_ms(&root, id).map_or(record.at_ms, |newest| record.at_ms.max(newest.saturating_add(1)));
+    let record = Record { at_ms, ..record };
     let built = (|| -> io::Result<()> {
         write_private(&tmp.join(RECORD), &serde_json::to_vec(&record).expect("a record serializes"))?;
         match std::fs::rename(from.join(console::CUT), tmp.join(console::CUT)) {
@@ -212,7 +231,7 @@ fn unfinished(name: &std::ffi::OsStr) -> Option<&str> {
 /// there ([`put_back`]: a failure leaves it to go with the `.new`, the mark lost); then every
 /// entry past its time goes, and whatever is not an entry; then, while the pool
 /// holds more than `max_bytes` (each entry its console and [`ENTRY_BYTES`]), the oldest kept
-/// goes. One entry that cannot be removed or finished is logged and counted in `failed`, and the
+/// goes, every failed boot's before any other. One entry that cannot be removed or finished is logged and counted in `failed`, and the
 /// pass goes on with the rest: it never stops the expiry of the entries after it. A keep that
 /// cannot be finished stays as it is, its console with it, for the next pass; what will not go
 /// is still on the disk, so what is left of it counts towards the cap and in `bytes`. Under the
@@ -287,7 +306,7 @@ pub fn trim(state_dir: &Path, now_ms: i64, max_bytes: u64) -> io::Result<Trimmed
             }
         }
     }
-    live.sort_by(|a, b| a.record.at_ms.cmp(&b.record.at_ms).then_with(|| a.id.cmp(&b.id)));
+    live.sort_by(|a, b| (!a.record.failed_boot, a.record.at_ms, &a.id).cmp(&(!b.record.failed_boot, b.record.at_ms, &b.id)));
     let mut total: u64 = live.iter().map(|e| e.bytes).sum::<u64>().saturating_add(stuck);
     for e in &live {
         if total <= max_bytes {
@@ -404,6 +423,41 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_boots_console_goes_before_any_a_delete_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let one = ENTRY_BYTES + 10;
+        let there = || {
+            let mut ids: Vec<String> = std::fs::read_dir(root(state)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            ids.sort();
+            ids
+        };
+        // Two promised ones, the oldest in the pool, and room for three in all.
+        for (id, at) in [("d-1", 1_000), ("d-2", 2_000)] {
+            keep(state, id, &guest_with_console(state, id, &[b'd'; 10], false), at, 100_000).unwrap();
+        }
+        // However many boots fail after them, the promised stay; of the failed, the newest does.
+        for n in 1..=5 {
+            let id = format!("f-{n}");
+            keep_failed_boot(state, &id, &guest_with_console(state, &id, &[b'f'; 10], false), 3_000 + n).unwrap();
+            trim(state, 4_000, 3 * one).unwrap();
+            assert_eq!(there(), ["d-1", "d-2", id.as_str()]);
+        }
+        // A promised one takes the failed one's room, though it is the newer of the two kept last.
+        keep(state, "d-3", &guest_with_console(state, "d-3", &[b'd'; 10], false), 5_000, 100_000).unwrap();
+        trim(state, 5_000, 3 * one).unwrap();
+        assert_eq!(there(), ["d-1", "d-2", "d-3"]);
+        // A pool full of promised ones has no room for a failed boot's, one full console or not.
+        keep_failed_boot(state, "f-6", &guest_with_console(state, "f-6", &[b'f'; 9_000], false), 6_000).unwrap();
+        let r = trim(state, 6_000, 3 * one).unwrap();
+        assert_eq!((r.over_cap, r.bytes), (1, 3 * one));
+        assert_eq!(there(), ["d-1", "d-2", "d-3"]);
+        // A promised console's record is as it was before there were failed boots' beside them.
+        let record = std::fs::read_to_string(dir(state, "d-1").join(RECORD)).unwrap();
+        assert_eq!(record, r#"{"at_ms":1000,"until_ms":100000}"#);
+    }
+
+    #[test]
     fn a_clock_that_stepped_back_does_not_reorder_the_pool() {
         let t = tempfile::tempdir().unwrap();
         let state = t.path();
@@ -478,7 +532,7 @@ mod tests {
         // Its record went, its console did not.
         std::fs::write(at.join(console::LOG), [b'x'; 10]).unwrap();
         assert_eq!(left(&at), 10 + ENTRY_BYTES);
-        std::fs::write(at.join(RECORD), serde_json::to_vec(&Record { at_ms: 1, until_ms: 2 }).unwrap()).unwrap();
+        std::fs::write(at.join(RECORD), serde_json::to_vec(&Record { at_ms: 1, until_ms: 2, failed_boot: false }).unwrap()).unwrap();
         assert_eq!(left(&at), 10 + ENTRY_BYTES, "whole");
     }
 
@@ -490,7 +544,7 @@ mod tests {
         let state = t.path();
         let tmp = root(state).join(".v-8.new");
         std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 10_000, until_ms: 100_000 }).unwrap()).unwrap();
+        std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 10_000, until_ms: 100_000, failed_boot: false }).unwrap()).unwrap();
         std::fs::write(tmp.join(console::LOG), b"x").unwrap();
         let g = guest_with_console(state, "v-1", b"x", false);
         keep(state, "v-1", &g, 3_900, 100_000).unwrap();
@@ -508,7 +562,7 @@ mod tests {
         keep(state, "v-7", &g, 1, 10_000).unwrap();
         let tmp = root(state).join(".v-7.new");
         std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 2, until_ms: 10_000 }).unwrap()).unwrap();
+        std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 2, until_ms: 10_000, failed_boot: false }).unwrap()).unwrap();
         std::fs::write(tmp.join(console::LOG), b"its last words").unwrap();
         let old = dir(state, "v-7");
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -578,7 +632,7 @@ mod tests {
         let half = |id: &str, until: i64, with_console: bool| {
             let tmp = root(state).join(format!(".{id}.new"));
             std::fs::create_dir_all(&tmp).unwrap();
-            std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 1, until_ms: until }).unwrap()).unwrap();
+            std::fs::write(tmp.join(RECORD), serde_json::to_vec(&Record { at_ms: 1, until_ms: until, failed_boot: false }).unwrap()).unwrap();
             std::fs::write(tmp.join(console::CUT), b"").unwrap();
             if with_console {
                 std::fs::write(tmp.join(console::LOG), b"its last words").unwrap();

@@ -3332,6 +3332,141 @@ async fn a_restart_keeps_the_kept_consoles_in_their_time() {
     assert!(rt2.list().is_empty(), "a kept console is no guest");
 }
 
+/// HS-268: a create whose boot fails leaves its console in the pool, for a day, under the pool's
+/// cap; the create's answer, its slot and its directory are as they were without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_boots_console_is_kept() {
+    let mut limits = Limits::default();
+    limits.console_keep_bytes = 4096;
+    limits.consoles_kept_max_bytes = 13_000; // one full console and a short one, not two full ones
+    let (dir, rt, fake, server, sock) = setup("failed-console", limits, Some(4));
+    let state = dir.path().join("state");
+    let fail = |id: &str, text: Option<&[u8]>| {
+        fake.set(|b| {
+            b.fail_boot = true;
+            b.boot_console = text.map(<[u8]>::to_vec);
+        });
+        let (status, body) = create(&sock, id, now_ms() + 60_000);
+        assert_eq!((status, &body["error"]), (502, &serde_json::json!({"code": "boot_failed", "message": "ready: no ready frame within 30 s (fake)"})));
+        assert!(!state.join("vms").join(id).exists(), "{id}: nothing else of it stays");
+        assert_eq!(rt.slots_free(), 4, "{id}: its slot is free");
+        assert_eq!(http(&sock, "GET", &format!("/v1/vms/{id}"), None, &[]).0, 404);
+    };
+    let read = |id: &str| {
+        let (status, _, body) = http(&sock, "GET", &format!("/v1/vms/{id}/console"), None, &[]);
+        (status, body)
+    };
+
+    // With text, for a day from now.
+    let before = now_ms();
+    fail("v-1", Some(b"jailer: no such file"));
+    assert_eq!(read("v-1"), (200, b"jailer: no such file".to_vec()));
+    let record = json(&std::fs::read(state.join("kept/v-1/kept.json")).unwrap());
+    let day = 24 * 60 * 60 * 1000;
+    let until = record["until_ms"].as_i64().unwrap();
+    // The wall clock can step back a second or so between the two readings (HS-81).
+    assert!((before + day - 10_000..=now_ms() + day + 10_000).contains(&until), "{until}");
+    assert!(rt.list().is_empty(), "a kept console is no guest");
+
+    // Empty: kept as such. No console at all (a failure before the process): no entry.
+    fail("v-2", Some(b""));
+    assert_eq!(read("v-2"), (200, vec![]));
+    fail("v-3", None);
+    assert_eq!(read("v-3").0, 404);
+    assert!(!state.join("kept/v-3").exists());
+
+    // At its cap the pool drops the oldest first, however many creates fail.
+    for id in ["v-4", "v-5", "v-6"] {
+        fail(id, Some(&[b'k'; 4096]));
+    }
+    assert_eq!((read("v-1").0, read("v-4").0, read("v-5").0), (404, 404, 404));
+    assert_eq!(read("v-6").1.len(), 4096, "the newest stays");
+    assert_eq!(std::fs::read_dir(state.join("kept")).unwrap().count(), 1);
+
+    // One a delete kept, whose client was promised it, stays whatever fails after it.
+    fake.set(|b| b.fail_boot = false);
+    assert_eq!(create(&sock, "d-1", now_ms() + 60_000).0, 201);
+    std::fs::write(state.join("vms/d-1/console.log"), b"promised").unwrap();
+    assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/d-1?keep_until_ms={}", now_ms() + 60_000), None, &[]).0, 204);
+    for id in ["v-8", "v-9", "v-6"] {
+        fail(id, Some(&[b'k'; 4096]));
+    }
+    assert_eq!(read("d-1"), (200, b"promised".to_vec()));
+    assert_eq!((read("v-8").0, read("v-9").0, read("v-6").0), (404, 404, 200));
+
+    // Past its time it goes.
+    std::fs::write(state.join("kept/v-6/kept.json"), format!("{{\"at_ms\":1,\"until_ms\":{}}}", now_ms() - 60_000)).unwrap();
+    rt.trim_kept();
+    assert_eq!(read("v-6").0, 404);
+
+    // The id is free for a create, which starts with none of it.
+    fail("v-7", Some(b"the first try"));
+    fake.set(|b| {
+        b.fail_boot = false;
+        b.boot_console = None;
+    });
+    assert_eq!(create(&sock, "v-7", now_ms() + 60_000).0, 201);
+    assert_eq!(read("v-7"), (200, vec![]));
+    server.abort();
+}
+
+/// A pool of 0 keeps no failed boot's console either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_boots_console_is_not_kept_where_none_are() {
+    let mut limits = Limits::default();
+    limits.consoles_kept_max_bytes = 0;
+    let (dir, _rt, fake, server, sock) = setup("failed-console-none", limits, None);
+    fake.set(|b| {
+        b.fail_boot = true;
+        b.boot_console = Some(b"text".to_vec());
+    });
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 502);
+    assert_eq!(http(&sock, "GET", "/v1/vms/v-1/console", None, &[]).0, 404);
+    assert_eq!(std::fs::read_dir(dir.path().join("state/kept")).unwrap().count(), 0);
+    server.abort();
+}
+
+/// A restart leaves a failed boot's kept console as it is, and keeps the one of a create that
+/// never finished (the runner died in it, or its process outlived it) before its directory goes,
+/// with the mark a keep the last runner died in had moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_console_of_a_create_that_never_finished() {
+    let (dir, rt, fake, server, sock) = setup("failed-console-restart", Limits::default(), Some(4));
+    let state = dir.path().join("state");
+    fake.set(|b| {
+        b.fail_boot = true;
+        b.boot_console = Some(b"failed".to_vec());
+    });
+    assert_eq!(create(&sock, "v-1", now_ms() + 60_000).0, 502);
+    fake.set(|b| {
+        b.fail_boot_survives = true;
+        b.boot_console = Some(b"survived".to_vec());
+    });
+    assert_eq!(create(&sock, "v-2", now_ms() + 60_000).0, 502);
+    assert!(state.join("vms/v-2/console.log").exists(), "a survivor's directory stays whole");
+    assert!(!state.join("kept/v-2").exists());
+    // A keep of it that a runner died in, its mark moved and its console not yet.
+    let half = state.join("kept/.v-2.new");
+    std::fs::create_dir_all(&half).unwrap();
+    std::fs::write(half.join("kept.json"), format!("{{\"at_ms\":1,\"until_ms\":{}}}", now_ms() + 60_000)).unwrap();
+    std::fs::write(half.join("console.cut"), b"").unwrap();
+    server.abort();
+
+    let restarted = || Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    // Its process still there: nothing of it is moved.
+    let rt2 = restarted();
+    rt2.reconcile_with_stale_for_test(vec![("v-2".to_string(), vec![0x3fff_fff0])]);
+    assert!(state.join("vms/v-2/console.log").exists());
+    assert_eq!(rt2.console("v-1", None).unwrap().bytes, b"failed");
+    // Gone: the directory goes, its console is kept.
+    let rt3 = restarted();
+    rt3.reconcile();
+    assert!(!state.join("vms/v-2").exists());
+    let read = rt3.console("v-2", None).unwrap();
+    assert_eq!((read.bytes.as_slice(), read.cut), (&b"survived"[..], true));
+    assert_eq!(rt3.console("v-1", None).unwrap().bytes, b"failed");
+}
+
 
 // ------------------------------------------------------------------------------ HS-88: seal,
 // the grown copy, the image's hash (docs/runner.md: *Sealed guests*, *The image*, *The API*)

@@ -777,7 +777,9 @@ anything of the guest's. It holds nothing the guest chose; a guest can
 write the same text to its serial port, so it marks a boot for a reader
 and proves none.</li>
 <li>A create that failed (its clone, or one undone when its client hung up)
-keeps nothing: its client never had the name.</li>
+keeps nothing for its client, which never had the name. When its boot
+failed, the host keeps the console a day for the operator alone
+(docs/runner.md, <em>What a failed boot keeps</em>).</li>
 <li>Another client's sandbox looks like none: <code>broker_not_found</code>. A console
 read is a long call (<em>Long calls</em>) and counts in <code>hostside_requests_total</code>
 as <code>op="console"</code>.</li>

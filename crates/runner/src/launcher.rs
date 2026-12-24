@@ -252,6 +252,9 @@ pub struct FakeBehaviours {
     pub fail_boot: bool,
     /// A failed boot's process survives its SIGKILL (with `fail_boot`).
     pub fail_boot_survives: bool,
+    /// What a boot leaves on the guest's console, there by the time the boot answers (as the
+    /// real one's reader has it). None: no console file.
+    pub boot_console: Option<Vec<u8>>,
     /// The guest ends on its own after this (a crash); the status is `exit_status` or 127.
     pub exit_after: Option<Duration>,
     pub exit_status: Option<i32>,
@@ -401,6 +404,9 @@ impl Launcher for FakeLauncher {
             });
             let b = self.state.behaviours.lock().unwrap().clone();
             tokio::time::sleep(b.boot_delay).await;
+            if let Some(text) = &b.boot_console {
+                std::fs::write(req.disk.with_file_name(crate::console::LOG), text).expect("the fake's console");
+            }
             if b.fail_boot {
                 return Err(BootError::after_abort(BootKind::Ready, "no ready frame within 30 s (fake)", !b.fail_boot_survives));
             }

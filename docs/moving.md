@@ -58,7 +58,7 @@ hostside --sock ssh://proj@box.example.com import dev.hsb --profile deps-npm
 | left out by default | caches: cargo, npm, pip and apt, and Rust's `target` directories under `/work/sandbox`. `--with-caches` takes them too |
 | left out when you say so | `--exclude PATH`, as often as you like |
 | does not go | the sandbox's name and hostside's records of its commands: the new host gives a name of its own, and `hostside logs` there does not have the output of commands run before the move. A coding agent's own logs are files, and go |
-| does not go | running processes and memory: the sandbox is stopped, so start servers again after the move |
+| does not go | running processes and memory: the sandbox is stopped, so start servers again after the move. Check services installed with `apt` too: Redis was not running after the move, and `sudo service redis-server start` started it |
 | does not go | grants, network profiles and allowed hosts. The import has only what you give it, and says which ones the old sandbox used and this one lacks |
 
 ## Keep the file private
@@ -119,6 +119,11 @@ links and times were compared. On one host, a coding agent stopped half way thro
 resumed after the move, on another image, and finished it.
 
 A workspace also went from a sandbox on an Apple silicon Mac (hostside running on macOS itself,
-which is a prototype and in no release yet) to an arm64 Linux machine and back, with uncommitted work and a 100 MB file: every file was
-the same both ways, and `git status` too. The Linux machine was a virtual one on that Mac,
-and nothing was installed with `apt`.
+which is a prototype and in no release yet) to a separate arm64 Linux host over a long-distance link,
+and back, each with a guest image of its own. It had uncommitted work, an `apt` package
+and changed files in `/etc`, and on the way there a 100 MB file: every file was the same after each
+move, and `git status` too, also after a stop and a resume on each side.
+
+A second workspace took the same route with a Redis server from `apt`. Its data, changed port and
+file owners came along, and the server had to be started by hand on each host. A package installed
+with `apt` after the move worked too, once the new sandbox was given its network hosts again.

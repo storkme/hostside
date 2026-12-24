@@ -736,7 +736,11 @@ a second, and where they have moved half a second apart it sets the guest's, by 
 under `Sockets` has the client's name, and hands it over. With the client's uid as that entry's `SockPathOwner` and 0600 (384) as its `SockPathMode`
 the socket is the client's own file whatever account the broker runs as; the broker does not check that they are there. A call
 made while the broker restarts waits for it. A job without an entry for a client does not start, and says which is missing. A broker started
-by hand makes its own, as on Linux.
+by hand makes its own, as on Linux. Two clients whose socket paths in `config.toml` differ only in capital letters (`Dev` and `dev`, say, by
+default) are refused, at the start and by `--check-config`, however the broker was started: to a Mac's disk as it comes they are one file, and
+only one client would be served. That goes by the letters alone, so it refuses the two on a volume that tells capitals apart as well; and
+outside ASCII it is not the disk's own rule: it does not normalise Unicode (an `é` of one character and one of two are not seen as the same), and `ß` counts as `ss`. The broker reads no plist: two
+`SockPathName`s that differ from `config.toml` are not compared.
 
 **The log.** launchd gives a service one file for its stderr and never cuts it. The runner and the broker, when launchd started them, keep
 the last 16 MiB of theirs once it is over 64.

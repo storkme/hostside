@@ -730,7 +730,11 @@ a second, and where they have moved half a second apart it sets the guest's, by 
 under <code>Sockets</code> has the client's name, and hands it over. With the client's uid as that entry's <code>SockPathOwner</code> and 0600 (384) as its <code>SockPathMode</code>
 the socket is the client's own file whatever account the broker runs as; the broker does not check that they are there. A call
 made while the broker restarts waits for it. A job without an entry for a client does not start, and says which is missing. A broker started
-by hand makes its own, as on Linux.</p>
+by hand makes its own, as on Linux. Two clients whose socket paths in <code>config.toml</code> differ only in capital letters (<code>Dev</code> and <code>dev</code>, say, by
+default) are refused, at the start and by <code>--check-config</code>, however the broker was started: to a Mac's disk as it comes they are one file, and
+only one client would be served. That goes by the letters alone, so it refuses the two on a volume that tells capitals apart as well; and
+outside ASCII it is not the disk's own rule: it does not normalise Unicode (an <code>é</code> of one character and one of two are not seen as the same), and <code>ß</code> counts as <code>ss</code>. The broker reads no plist: two
+<code>SockPathName</code>s that differ from <code>config.toml</code> are not compared.</p>
 <p><strong>The log.</strong> launchd gives a service one file for its stderr and never cuts it. The runner and the broker, when launchd started them, keep
 the last 16 MiB of theirs once it is over 64.</p>
 <p><strong>Not held on a Mac.</strong> A VMM that has been taken over can hold up to twice its guest's memory and <code>vmm_overhead_mib</code> until the runner's next

@@ -1083,6 +1083,15 @@ pub struct Listen {
     written_empty: bool,
 }
 
+/// The listener (its client, its path) whose path is `path` but for capital letters, by the upper case of
+/// Unicode's lower case (one alone keeps two sigmas apart, or two sharp s). Near to what a
+/// Mac's volume does as it comes, not the same: docs/runner.md, *macOS*, says where the two part.
+fn but_for_case<'a>(listeners: &'a BTreeMap<String, &'a str>, path: &str) -> Option<(&'a str, &'a str)> {
+    let fold = |p: &str| p.to_lowercase().to_uppercase();
+    let folded = fold(path);
+    listeners.iter().find(|(p, _)| p.as_str() != path && fold(p) == folded).map(|(p, name)| (*name, p.as_str()))
+}
+
 /// Where a client's socket is when its `listen` has no `path` (proposal 0014, `R-70`): the
 /// directory `hostside-check --tmpfiles` prints a line for.
 pub fn derived_client_path(client: &str) -> PathBuf {
@@ -1757,6 +1766,13 @@ impl Config {
                     "client {name}: listener reused (client {other} has {key})"
                 )),
                 None => {
+                    // A Mac's volume takes two such paths for one file: the later listener would take the socket from
+                    // the other, and both would be logged as listening.
+                    if let Some((other, theirs)) = cfg!(target_os = "macos").then(|| but_for_case(&listeners, &key)).flatten() {
+                        p.push(format!(
+                            "client {name}: listener {key} differs from client {other}'s, {theirs}, only in capital letters, and a Mac's disk takes the two for one file"
+                        ));
+                    }
                     listeners.insert(key, name.as_str());
                 }
             }
@@ -3030,6 +3046,39 @@ mod tests {
             all,
             vec!["client b: listener reused (client a has /tmp/x/a.sock)".to_string()]
         );
+    }
+
+    #[test]
+    fn paths_that_differ_only_in_capitals_are_found() {
+        let have = BTreeMap::from([("/s/Dev/api.sock".to_string(), "Dev"), ("/s/caf\u{c9}.sock".to_string(), "c")]);
+        assert_eq!(but_for_case(&have, "/s/dev/api.sock"), Some(("Dev", "/s/Dev/api.sock")));
+        assert_eq!(but_for_case(&have, "/S/DEV/API.SOCK"), Some(("Dev", "/s/Dev/api.sock")));
+        assert_eq!(but_for_case(&have, "/s/caf\u{e9}.sock"), Some(("c", "/s/caf\u{c9}.sock")));
+        let greek = BTreeMap::from([("/s/\u{39f}\u{3a3}/a".to_string(), "g")]);
+        assert!(["/s/\u{3bf}\u{3c3}/a", "/s/\u{3bf}\u{3c2}/a"].iter().all(|p| but_for_case(&greek, p).is_some()), "both small sigmas");
+        assert!(but_for_case(&BTreeMap::from([("/s/\u{1e9e}/a".to_string(), "s")]), "/s/\u{df}/a").is_some(), "both sharp s");
+        // The same path is the other refusal's; a letter more is another file; an accent written as a letter of its own is not seen.
+        for none in ["/s/Dev/api.sock", "/s/dev2/api.sock", "/s/de/api.sock", "/s/cafe\u{301}.sock"] {
+            assert_eq!(but_for_case(&have, none), None, "{none}");
+        }
+    }
+
+    /// Refused on a Mac, for a derived path and a written one; on Linux two files, as ever.
+    #[test]
+    fn clients_whose_sockets_differ_only_in_capitals_are_a_macs_refusal() {
+        let two = |a: &str, b: &str| {
+            Config::parse_all(&two_with_listens(a, b).replace("[clients.a]", "[clients.Dev]").replace("[clients.b]", "[clients.dev]")).err().unwrap_or_default()
+        };
+        let said = |dev: &str, big: &str| match cfg!(target_os = "macos") {
+            true => vec![format!("client dev: listener {dev} differs from client Dev's, {big}, only in capital letters, and a Mac's disk takes the two for one file")],
+            false => vec![],
+        };
+        assert_eq!(two("listen = { uid = 1 }", "listen = { uid = 2 }"), said("/run/hostside/dev/api.sock", "/run/hostside/Dev/api.sock"));
+        assert_eq!(
+            two("listen = { path = \"/tmp/x/A.sock\", uid = 1 }", "listen = { path = \"/tmp/x/a.sock\", uid = 2 }"),
+            said("/tmp/x/a.sock", "/tmp/x/A.sock")
+        );
+        assert_eq!(two("listen = { uid = 1 }", "listen = { path = \"/tmp/x/a.sock\", uid = 2 }"), Vec::<String>::new());
     }
 
     /// `two_clients` with the given listen lines for a and b (each a whole `listen = ...` line).

@@ -550,15 +550,23 @@ fn end_helper(child: &mut Child) {
 }
 
 fn state_path() -> Result<PathBuf, String> {
+    state_file("trusted-capabilities")
+}
+
+/// The file `name` of hostside's own state: under `$XDG_STATE_HOME`, or `~/.local/state`.
+pub(crate) fn state_file(name: &str) -> Result<PathBuf, String> {
     Ok(
         match std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
             Some(p) => PathBuf::from(p),
             None => expand("~/.local/state")?,
         }
-        .join("hostside/trusted-capabilities"),
+        .join("hostside")
+        .join(name),
     )
 }
-fn trust_file(path: &Path) -> Result<File, String> {
+/// A state file opened (read and append, made 0600 when there is none, never through a link),
+/// in a directory and as a file that only the caller can write.
+pub(crate) fn trust_file(path: &Path) -> Result<File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path.parent().unwrap();
     fs::DirBuilder::new()
@@ -1077,12 +1085,13 @@ fn import_with(file: &Path, trust: Option<&str>, terminal: bool, reader: &mut im
 
 /// Replaces `path` with `bytes` in one step: a file of the caller's (mode 0600) beside it,
 /// renamed over it. Its directory is made (0700) when there is none.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path.parent().ok_or_else(|| format!("{} has no directory", escaped_path(path)))?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_| format!("cannot create {}", escaped_path(dir)))?;
-    let tmp = dir.join(format!(".capabilities.toml.{}", std::process::id()));
+    let name = path.file_name().ok_or_else(|| format!("{} has no name", escaped_path(path)))?;
+    let tmp = dir.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

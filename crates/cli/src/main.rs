@@ -7,6 +7,7 @@ mod args;
 mod bundle;
 mod dial;
 mod forward;
+mod made;
 mod own;
 mod progress;
 mod schema;
@@ -1991,7 +1992,7 @@ fn left_out_line(name: &str, reason: &str) -> String {
     format!("starting without {}: {}", esc(name), esc(reason))
 }
 
-async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<String, Error> {
+async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<(String, String), Error> {
     let mut n = n;
     let (supplied, pending) = supply_create(c, &n, up_approved, up_pending).await?;
     let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
@@ -2068,7 +2069,8 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         } else { keep_line };
         eprintln!("sandbox {}  made  ·  {}  ·  {}", hostside_client::display::escape_display(name), end_line, keep_line);
     }
-    Ok(v.get("name").and_then(Value::as_str).unwrap_or("").to_string())
+    let of = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Ok((of("name"), of("created_at")))
 }
 
 /// `environment build --dry-run`: the recipe read and its `include` resolved, as a build does
@@ -2243,13 +2245,19 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     let pending = supply.pending.borrow_mut().take();
     // A signal during the create ends `up` with 130, and says the sandbox may have been made;
     // nothing is deleted. (The build's own listener is gone, so the signal is ours here.)
-    let boxn = tokio::select! {
+    let (boxn, created_at) = tokio::select! {
         r = new_sandbox(&c, n, false, false, Some(&approved), pending) => r?,
         _ = any_signal() => {
             eprintln!("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted");
             return Ok(EXIT_INTERRUPTED);
         }
     };
+    // Remembered as soon as it exists, so that an `up` cut off from here on is too.
+    let host = approval_host(g);
+    let made = host.as_deref().map(|h| made::Key::new(&std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone()), h));
+    if let Some(m) = &made {
+        m.record(&boxn, &created_at);
+    }
     // 5. The commit.
     let refspec = format!("HEAD:{}", branch.as_deref().unwrap_or("main"));
     let push = GitPush { name: boxn.clone(), dir: top.clone(), refspec: Some(refspec), history: None, force: false };
@@ -2270,8 +2278,9 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         let top = top.clone();
         tokio::task::spawn_blocking(move || git_in(&top, &["status", "--porcelain"]))
     };
-    let status = tokio::select! {
-        r = status => r.ok().flatten(),
+    let earlier = async { made.as_ref()?.note(&c, &boxn, &command_of(g)?).await };
+    let (status, earlier) = tokio::select! {
+        (r, note) = async { tokio::join!(status, earlier) } => (r.ok().flatten(), note),
         _ = any_signal() => {
             let boxn = hostside_client::display::escape_display(&boxn);
             eprintln!("hostside: interrupted; {boxn} was made and is left as it is (hostside show {boxn}); nothing was deleted");
@@ -2282,10 +2291,31 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     if differ > 0 {
         eprintln!("hostside: {}", not_sent_line(differ));
     }
+    if let Some(line) = earlier {
+        eprintln!("hostside: {line}");
+    }
     // 6. The name.
     out(&format!("{boxn}\n"));
     eprintln!("hostside shell {}", hostside_client::display::escape_display(&boxn));
     Ok(0)
+}
+
+/// How a printed command begins: a `--sock` that was given is said again, quoted for a shell,
+/// so that the command asks the same host. `None` for a path with a control character, or
+/// one a terminal does not show as itself: printed safely it would not be the same path. (`HOSTSIDE_SOCK` is the shell's own, and holds.)
+fn command_of(g: &Global) -> Option<String> {
+    let Some(s) = &g.sock else { return Some("hostside".into()) };
+    // A relative path is said whole, so that the command works from another directory too.
+    let s = match hostside_client::ssh::Address::parse(s) {
+        Some(_) => s.clone(),
+        None => std::path::absolute(s).ok()?.into_os_string().into_string().ok()?,
+    };
+    let unsafe_to_print = |c: char| c.is_control() || (!c.is_ascii() && hostside_frame::escape_terminal(c.encode_utf8(&mut [0; 4])) != c.to_string());
+    if s.chars().any(unsafe_to_print) {
+        return None;
+    }
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@-".contains(c));
+    Some(if plain { format!("hostside --sock {s}") } else { format!("hostside --sock '{}'", s.replace('\'', r"'\''")) })
 }
 
 /// The commands whose own failures are 255, since their success is the
@@ -2802,6 +2832,19 @@ mod tests {
 
 #[cfg(test)]
 mod limit_tests {
+    #[test]
+    fn a_printed_command_says_the_sock_that_was_given() {
+        let with = |s: Option<&str>| super::command_of(&super::Global { sock: s.map(String::from), ..Default::default() });
+        assert_eq!(with(None).unwrap(), "hostside");
+        let here = std::env::current_dir().unwrap();
+        assert!(with(Some("broker.sock")).unwrap().contains(&format!("{}/broker.sock", here.display())));
+        assert_eq!(with(Some("/run/hostside/dev/api.sock")).unwrap(), "hostside --sock /run/hostside/dev/api.sock");
+        assert_eq!(with(Some("/tmp/my dir/it's.sock")).unwrap(), r"hostside --sock '/tmp/my dir/it'\''s.sock'");
+        assert_eq!(with(Some(r"/tmp/a\b.sock")).unwrap(), r"hostside --sock '/tmp/a\b.sock'");
+        assert_eq!(with(Some("/tmp/café.sock")).unwrap(), "hostside --sock '/tmp/café.sock'");
+        assert_eq!(with(Some("/tmp/a\nb.sock")), None);
+        assert_eq!(with(Some("/tmp/a\u{202e}b.sock")), None);
+    }
     use super::*;
 
     /// Proposal 0016, `R-101`: `--for` with no name it limits is a usage error; with one, none.

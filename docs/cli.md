@@ -480,6 +480,21 @@ order, each step the command of that name, by the same code:
 6. The sandbox's name on stdout, one line (so `box=$(hostside up)` works),
    and last on stderr `hostside shell sw-dev-12`.
 
+   Where an earlier `up` in this checkout, on this host, made a sandbox that
+   can still be gone back to, one line comes just before that last one, naming
+   the newest and saying how many others there are: `hostside: this checkout
+   already has sw-dev-3 (running): hostside shell sw-dev-3`, or `hostside:
+   this checkout already has sw-dev-3 (stopped) and 1 other: hostside resume
+   sw-dev-3 && hostside shell sw-dev-3` (with `--sock` in the commands when
+   `up` was given it). A stopped sandbox counts only if it is kept, and
+   neither held nor protected. `up` still makes the new one. It remembers what
+   it made in `sandboxes-made`, beside the trusted-capabilities file
+   (`$XDG_STATE_HOME/hostside/`, or `~/.local/state/hostside/`): digests of
+   the checkout's path and of the host, each sandbox's name and when it was
+   made, and nothing else. A sandbox made by `new`, or from another checkout,
+   is not counted, and where the file or the list cannot be read, nothing is
+   said.
+
 The push sends the commit, and the build reads the recipe directory and the
 tracked files its `include` matches as they are on disk, including staged files:
 an uncommitted change to one of them is in the environment, and not in the

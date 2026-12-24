@@ -421,7 +421,7 @@ with the checkout's commit in it, in one command. Run it inside a checkout
 whose top holds <code>.hostside/env/recipe.toml</code> (<a href="recipes.html">recipes.md</a>). In
 order, each step the command of that name, by the same code:</p>
 <ol>
-<li>The checkout's top and its recipe, <code>&lt;top&gt;/.hostside/env/</code>. The top is the
+<li><p>The checkout's top and its recipe, <code>&lt;top&gt;/.hostside/env/</code>. The top is the
 nearest directory, from the current directory's real path upward, in which
 the file system finds the name <code>.git</code> (a directory or a file), so a
 checkout nested in another is its own. Git is asked too, with none of
@@ -442,11 +442,11 @@ uploaded, or your capabilities sent without your approval of that project
 on that host. It does not defend against a <code>.git</code> directory someone else
 wrote (an unpacked archive, a copied working tree): git itself runs what
 such a directory configures, so do not run <code>hostside up</code>, or any git tool,
-in one. Your environment, <code>PATH</code> and other processes are your own.</li>
-<li>The environment's name: the recipe's <code>name</code>, or else the name of the
+in one. Your environment, <code>PATH</code> and other processes are your own.</p></li>
+<li><p>The environment's name: the recipe's <code>name</code>, or else the name of the
 checkout's top directory, when that is an environment's name (1 to 40 of
-<code>a-z</code>, <code>0-9</code> and <code>-</code>). Neither is exit 2 (<code>hostside: the checkout's directory name "My_Project" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = "..." to .hostside/env/recipe.toml</code>).</li>
-<li><code>hostside environment build NAME &lt;top&gt;/.hostside/env --if-changed</code>, with the
+<code>a-z</code>, <code>0-9</code> and <code>-</code>). Neither is exit 2 (<code>hostside: the checkout's directory name "My_Project" is not an environment's name (1 to 40 of a-z, 0-9 and -); add name = "..." to .hostside/env/recipe.toml</code>).</p></li>
+<li><p><code>hostside environment build NAME &lt;top&gt;/.hostside/env --if-changed</code>, with the
 top of the checkout as the recipe's source (<code>--source</code>, <em>environment
 build</em>), so an environment that is current is not built again. Its
 progress is on stderr as for that command (on a terminal, the status line
@@ -456,8 +456,8 @@ follows it. <code>--wait</code> is its <code>--wait</code>. Before the build's c
 recipe's names, the build's (<code>grants</code> at its top level) and the
 sandbox's (<code>[sandbox]</code>'s <code>grants</code> and <code>wants</code>), are looked up and printed,
 and approved together where they draw on your own file (<em>Your own
-capabilities</em>, above); <code>--trust</code> is for that list.</li>
-<li><code>hostside new --environment NAME</code>, with the environment's own defaults
+capabilities</em>, above); <code>--trust</code> is for that list.</p></li>
+<li><p><code>hostside new --environment NAME</code>, with the environment's own defaults
 and nothing else added: its sandbox, session and keeping information on one line on stderr, as <code>new</code> prints them. <code>--task TEXT</code> is
 <code>new</code>'s; left out, the task is the current branch's name with each run of
 characters other than <code>a-z</code> and <code>0-9</code> made one <code>-</code>, in lowercase, with no
@@ -469,12 +469,23 @@ usage error is exit 2 with nothing built). <code>--wait</code> is
 <code>new</code>'s <code>--wait</code>: each of the two creates waits at most that long.
 <code>--keep [DURATION]</code> and <code>--no-keep</code> are <code>new</code>'s, with its parsing (the two
 together are a usage error), its lines and its hint when a cap refuses a
-keep; with neither, <code>up</code> does what <code>new --environment NAME</code> does.</li>
-<li><code>hostside git push BOX HEAD:BRANCH</code>, where BRANCH is the current branch
+keep; with neither, <code>up</code> does what <code>new --environment NAME</code> does.</p></li>
+<li><p><code>hostside git push BOX HEAD:BRANCH</code>, where BRANCH is the current branch
 (<code>main</code> for a detached <code>HEAD</code>), so the workspace has the branch checked out
-at <code>/work/sandbox</code> with the commit in it. The push's result is on one line on stderr.</li>
-<li>The sandbox's name on stdout, one line (so <code>box=$(hostside up)</code> works),
-and last on stderr <code>hostside shell sw-dev-12</code>.</li>
+at <code>/work/sandbox</code> with the commit in it. The push's result is on one line on stderr.</p></li>
+<li><p>The sandbox's name on stdout, one line (so <code>box=$(hostside up)</code> works),
+and last on stderr <code>hostside shell sw-dev-12</code>.</p>
+<p>Where an earlier <code>up</code> in this checkout, on this host, made a sandbox that
+can still be gone back to, one line comes just before that last one, naming
+the newest and saying how many others there are: <code>hostside: this checkout already has sw-dev-3 (running): hostside shell sw-dev-3</code>, or <code>hostside: this checkout already has sw-dev-3 (stopped) and 1 other: hostside resume sw-dev-3 &amp;&amp; hostside shell sw-dev-3</code> (with <code>--sock</code> in the commands when
+<code>up</code> was given it). A stopped sandbox counts only if it is kept, and
+neither held nor protected. <code>up</code> still makes the new one. It remembers what
+it made in <code>sandboxes-made</code>, beside the trusted-capabilities file
+(<code>$XDG_STATE_HOME/hostside/</code>, or <code>~/.local/state/hostside/</code>): digests of
+the checkout's path and of the host, each sandbox's name and when it was
+made, and nothing else. A sandbox made by <code>new</code>, or from another checkout,
+is not counted, and where the file or the list cannot be read, nothing is
+said.</p></li>
 </ol>
 <p>The push sends the commit, and the build reads the recipe directory and the
 tracked files its <code>include</code> matches as they are on disk, including staged files:

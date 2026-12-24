@@ -3782,3 +3782,164 @@ async fn up_and_build_by_disallowed_client_refuse_before_any_post_and_never_clai
     assert_eq!(st.code, 0, "{st:?}");
     assert!(!st.stdout.contains("own capabilities"), "client that may own should have no own capabilities line:\n{}", st.stdout);
 }
+
+// HS-284: a second `up` in a checkout says that a sandbox made there exists already.
+
+/// A checkout `up` goes through to its end: the fake guest answers as its git would.
+fn pushable(h: &H, dir_name: &str) -> Option<PathBuf> {
+    let top = checkout(dir_name, Some("name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n"))?;
+    let head = std::process::Command::new("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().unwrap().stdout;
+    program(h, "sh", Program::Instant { stderr: vec![], stdout: vec![b"missing\n".to_vec()], exit: 0 });
+    program(h, "git", Program::Instant { stderr: vec![], stdout: vec![b"git version 2.43.0\n".to_vec()], exit: 0 });
+    program(h, "git --no-optional-locks -c core.hooksPath=/dev/null -C /work/sandbox rev-parse", Program::Instant { stderr: vec![], stdout: vec![head], exit: 0 });
+    program(h, "/usr/local/bin/hostside-pty", Program::Never);
+    Some(top)
+}
+
+async fn several() -> H {
+    with_environments_and(2, |c| c.replacen("max_persistent = 2\n", "max_persistent = 9\n", 1).replacen("[budgets.assistant]\nmax_running = 3\n", "[budgets.assistant]\nmax_running = 9\n", 1)).await
+}
+
+/// `up` that succeeded: the sandbox's name, and the line about an earlier one, if any.
+async fn up_in(sock: &Path, top: &Path, xdg: &Path) -> (String, Option<String>) {
+    let o = hs_in_with(sock, top, &["up"], Some(xdg)).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let name = o.stdout.strip_suffix('\n').expect("the name alone on stdout").to_string();
+    assert!(o.stderr.ends_with(&format!("hostside shell {name}\n")), "{o:?}");
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    let said = lines.iter().position(|l| l.contains(" already has ")).map(|at| {
+        assert_eq!(at, lines.len() - 2, "just before the last line: {o:?}");
+        lines[at].to_string()
+    });
+    println!("{}", o.stderr);
+    (name, said)
+}
+
+fn state_of(h: &H, tag: &str) -> PathBuf {
+    let xdg = h.dir.join(format!("made-{tag}"));
+    std::fs::create_dir_all(&xdg).unwrap();
+    xdg
+}
+
+fn record_of(xdg: &Path) -> String {
+    std::fs::read_to_string(xdg.join("state/hostside/sandboxes-made")).unwrap()
+}
+
+/// Runs a printed command as printed: `resume` to its end; `shell` until its helper is started
+/// in the sandbox it names (the fake guest has no terminal to give), and then ends it.
+async fn run_printed(h: &H, command: &str) {
+    for one in command.split(" && ") {
+        let words: Vec<&str> = one.split(' ').collect();
+        assert_eq!(words[0], "hostside", "{command}");
+        let name = words.last().unwrap();
+        if words[words.len() - 2] == "shell" {
+            let helpers = |h: &H| commands(h).iter().filter(|a| a[0] == "/usr/local/bin/hostside-pty").count();
+            let before = helpers(h);
+            let mut c = hostside_cmd().args(&words[1..]).env_remove("HOSTSIDE_SOCK").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let vm = h.vm_id(name);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while helpers(h) == before {
+                    assert!(c.try_wait().unwrap().is_none(), "`{one}` ended before it reached the sandbox");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("`{one}` started nothing in {name}"));
+            assert!(h.fake.lock().unwrap().vms[&vm].ws.cmds.values().any(|c| c.argv[0] == "/usr/local/bin/hostside-pty"), "{one}");
+            sig(&c);
+            let _ = tokio::time::timeout(Duration::from_secs(20), c.wait()).await;
+        } else {
+            let o = tokio::time::timeout(Duration::from_secs(30), hostside_cmd().args(&words[1..]).env_remove("HOSTSIDE_SOCK").output()).await.unwrap().unwrap();
+            assert!(o.status.success(), "`{one}`: {}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_up_names_the_sandbox_there_is_and_its_command_works() {
+    let h = several().await;
+    let sock = h.sock("assistant");
+    let s = sock.display().to_string();
+    let Some(top) = pushable(&h, "app") else { return };
+    let xdg = state_of(&h, "second");
+    let (a, said) = up_in(&sock, &top, &xdg).await;
+    assert_eq!(said, None);
+    let (b, said) = up_in(&sock, &top, &xdg).await;
+    let running = format!("hostside --sock {s} shell {a}");
+    assert_eq!(said.unwrap(), format!("hostside: this checkout already has {a} (running): {running}"));
+    run_printed(&h, &running).await;
+    // Stopped, and more than one: the newest is named.
+    for n in [&a, &b] {
+        assert_eq!(hs(&sock, &["stop", n]).await.code, 0);
+    }
+    let (c, said) = up_in(&sock, &top, &xdg).await;
+    let resume = format!("hostside --sock {s} resume {b} && hostside --sock {s} shell {b}");
+    assert_eq!(said.unwrap(), format!("hostside: this checkout already has {b} (stopped) and 1 other: {resume}"));
+    run_printed(&h, &resume).await;
+    let (_, said) = up_in(&sock, &top, &xdg).await;
+    assert_eq!(said.unwrap(), format!("hostside: this checkout already has {c} (running) and 2 others: hostside --sock {s} shell {c}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_says_nothing_of_another_checkout_another_host_or_a_sandbox_gone() {
+    let h = several().await;
+    let sock = h.sock("assistant");
+    let Some(one) = pushable(&h, "app") else { return };
+    let xdg = state_of(&h, "false");
+    let (a, _) = up_in(&sock, &one, &xdg).await;
+    // Another project in a directory of the same name, with the same environment's name.
+    let Some(two) = pushable(&h, "app") else { return };
+    assert_eq!(up_in(&sock, &two, &xdg).await.1, None);
+    // Another socket is another host, whatever is behind it.
+    let _ = pushable(&h, "app");
+    program(&h, "git --no-optional-locks -c core.hooksPath=/dev/null -C /work/sandbox rev-parse", Program::Instant { stderr: vec![], stdout: vec![std::process::Command::new("git").arg("-C").arg(&one).args(["rev-parse", "HEAD"]).output().unwrap().stdout], exit: 0 });
+    let other = relay(&h, vec![]);
+    assert_eq!(up_in(&other, &one, &xdg).await.1, None);
+    // A sandbox deleted is not named, and its line goes.
+    assert!(record_of(&xdg).contains(&format!("\"{a}\"")));
+    let listed = json_of(&hs(&sock, &["--json", "ls"]).await);
+    for b in listed["sandboxes"].as_array().unwrap() {
+        let _ = hs(&sock, &["stop", b["name"].as_str().unwrap()]).await;
+    }
+    let o = hs(&sock, &["rm", &a]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(up_in(&sock, &one, &xdg).await.1, None);
+    assert!(!record_of(&xdg).contains(&format!("\"{a}\"")), "{}", record_of(&xdg));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_goes_on_without_the_list_or_the_record() {
+    let h = several().await;
+    let sock = h.sock("assistant");
+    let Some(top) = pushable(&h, "app") else { return };
+    let xdg = state_of(&h, "failing");
+    // Built first: the rule below also matches the build's reads of its own sandbox.
+    up_in(&sock, &top, &xdg).await;
+    // The list fails: nothing is said, and the sandbox is remembered all the same.
+    let failing = relay(&h, vec![rule("GET", "/v1/sandboxes", 0, 99, Do::Canned(500, "{}"))]);
+    let (a, said) = up_in(&failing, &top, &xdg).await;
+    assert_eq!(said, None);
+    assert_eq!(up_in(&failing, &top, &xdg).await.1, None);
+    assert!(record_of(&xdg).contains(&format!("\"{a}\"")));
+    // A record that is not one, and one that cannot be written.
+    let record = xdg.join("state/hostside/sandboxes-made");
+    std::fs::write(&record, "nonsense\n").unwrap();
+    assert_eq!(up_in(&sock, &top, &xdg).await.1, None);
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    assert_eq!(up_in(&sock, &top, &xdg).await.1, None);
+    assert_eq!(up_in(&sock, &top, &xdg).await.1, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_ups_at_once_are_both_remembered() {
+    let h = several().await;
+    let sock = h.sock("assistant");
+    let Some(top) = pushable(&h, "app") else { return };
+    let xdg = state_of(&h, "at-once");
+    // The environment first, so that the two do not build it at once.
+    up_in(&sock, &top, &xdg).await;
+    let ((a, _), (b, _)) = tokio::join!(up_in(&sock, &top, &xdg), up_in(&sock, &top, &xdg));
+    let record = record_of(&xdg);
+    assert!(record.contains(&format!("\"{a}\"")) && record.contains(&format!("\"{b}\"")), "{record}");
+}

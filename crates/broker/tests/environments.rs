@@ -436,7 +436,7 @@ async fn a_seal_without_its_commit() {
     assert!(used2 > used - 100, "last_used touched, as any call by name: before={used}, after={used2}");
     assert_ne!(sid2, sid, "the session id the resume wrote before the start stays");
     assert!(persistent, "kept");
-    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{vm}")).len(), 1, "the guest asked for once");
+    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{vm}")).len(), 0, "the refusal said sealed: the guest is not asked for");
     assert_eq!(put(&h, "assistant", "e", from(&s)).await.status, 201);
 }
 
@@ -1321,12 +1321,13 @@ async fn resume_conflict_without_seal_is_internal() {
     assert_eq!(resume(&h, "assistant", &s).await.status, 200);
 }
 
-/// K-97's fallbacks: a sealed guest whose `GET` fails or answers `not_found` leaves the
+/// K-97's fallbacks, at a runner from before a `conflict`'s reason (HS-272): a sealed guest whose `GET` fails or answers `not_found` leaves the
 /// conflict's mapping (`broker_internal`), the row not `gone`; once the `GET` answers, the
 /// resume is `broker_refused`, at a growth as at a start.
 #[tokio::test]
 async fn sealed_resume_fallbacks() {
     let h = start_with(envs(2)).await;
+    h.fake.lock().unwrap().conflict_reason = Some(Value::Null);
     let s = kept(&h, "chatbot-a", json!({"disk_mib": 2048})).await;
     let vm = h.vm_id(&s);
     h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().sealed = true;
@@ -2083,7 +2084,7 @@ fn runner_ms(r: &Resp) -> u128 {
 
 /// B107: an environment call's runner calls are its `runner` step, in `Server-Timing` and in
 /// `hostside_step_seconds`: a `PUT`'s seal, its owed and replaced disks' deletes, a `DELETE`'s,
-/// and K-97's `GET` of the guest at a resume.
+/// and K-97's `GET` of the guest at a resume (made when the runner gives no reason).
 #[tokio::test]
 async fn environment_calls_time_their_runner_calls() {
     let h = start_with(envs(3)).await;
@@ -2114,12 +2115,13 @@ async fn environment_calls_time_their_runner_calls() {
     let r = h.call("assistant", "DELETE", &ep("f"), None).await;
     assert_eq!(r.status, 204);
     assert!(runner_ms(&r) >= 300, "the DELETE's");
-    // K-97: a sealed guest's resume, its GET the slow call.
+    // K-97: a sealed guest's resume at a runner that gives no reason, its GET the slow call.
     let s4 = kept(&h, "assistant", json!({})).await;
     let vm4 = h.vm_id(&s4);
     {
         let mut f = h.fake.lock().unwrap();
         f.vms.get_mut(&vm4).unwrap().sealed = true;
+        f.conflict_reason = Some(Value::Null);
         f.delay = vec![(format!("GET /v1/vms/{vm4} "), 300)];
     }
     let r = resume(&h, "assistant", &s4).await;

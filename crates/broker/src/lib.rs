@@ -1470,7 +1470,7 @@ impl App {
                     true => Some(runner.get(&id).await.map_err(|e| self.runner_err(row, e, "a stop"))?),
                     false => None,
                 };
-                if !take_ended && conflict && self.guest_ended(row).await {
+                if !take_ended && conflict && self.guest_ended(row, &e).await {
                     return Err(BrokerError::not_running(row));
                 }
                 match seen {
@@ -1493,9 +1493,13 @@ impl App {
         Ok((usage, reason, guest))
     }
 
-    /// Whether the row's guest reads `stopped` from its runner, asked after the runner refused a
-    /// call with `conflict`. `false` when the runner cannot say.
-    pub(crate) async fn guest_ended(&self, row: &Row) -> bool {
+    /// Whether the row's guest is `stopped`, after the runner refused a call with the `conflict`
+    /// `e`: by its reason, or as the guest reads from its runner after any other (it may have ended
+    /// since, HS-272). `false` when the runner cannot say.
+    pub(crate) async fn guest_ended(&self, row: &Row, e: &runner::RunnerError) -> bool {
+        if e.conflict_reason() == Some(runner::RefusalReason::Stopped) {
+            return true;
+        }
         let Ok(runner) = self.runner_of(row) else { return false };
         matches!(runner.get(row.vm_id.as_deref().unwrap_or("")).await, Ok(g) if g.state == "stopped")
     }

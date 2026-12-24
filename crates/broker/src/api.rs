@@ -1156,9 +1156,9 @@ async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_
     if call.record_ended && conflict(&e) && crate::sweep::reconcile_ended(app, row.id).await {
         return Ok(None);
     }
-    // A `conflict` is also the runner's word for a running guest without capabilities, so the
-    // guest is read: only one that has ended has nothing left to stop.
-    if !call.record_ended && conflict(&e) && app.guest_ended(row).await {
+    // A `conflict` is also the runner's word for a running guest without capabilities, so unless
+    // its reason is `stopped` the guest is read: only one that has ended has nothing left to stop.
+    if !call.record_ended && conflict(&e) && app.guest_ended(row, &e).await {
         return Err(BrokerError::not_running(row));
     }
     warn!(sandbox = %row.name, what = call.what, "grants swap failed; stopping guest to fail closed");
@@ -3407,10 +3407,11 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
 }
 
 /// A resume's growth or start the runner refused. Its `conflict` may be a guest an
-/// environment's `PUT` sealed and never committed (K-97): the guest is asked for, under the
-/// resume's turn, and only a guest that says `sealed` makes the resume `broker_refused`. Any
-/// other end of that ask leaves the conflict's own mapping (`broker_internal`); a `not_found`
-/// of the ask marks nothing gone. A start that carried the client's own capabilities
+/// environment's `PUT` sealed and never committed (K-97): the reason `sealed` says so and makes
+/// the resume `broker_refused` (HS-272). At any other reason, or none, the guest is asked for,
+/// under the resume's turn, and only a guest that says `sealed` does. Any other end of that
+/// ask leaves the conflict's own mapping (`broker_internal`); a `not_found` of the ask marks
+/// nothing gone. A start that carried the client's own capabilities
 /// (`own_part`) has the gateway's refusal of them as its own answer
 /// ([`runner::own_refusal`]), as a refused grant's is; every other answer is mapped as ever.
 #[allow(clippy::too_many_arguments)]
@@ -3437,16 +3438,16 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
             };
         }
     }
-    if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
-        if let Ok(g) = meta.timings.timed("runner", runner.get(vm_id)).await {
-            if g.sealed {
-                // Never started again: no boot to settle (HS-251).
-                let _ = app.db().boot_settled(row.id);
-                return BrokerError::refused(format!(
-                    "{}'s guest was sealed by an environment PUT that did not finish; send the PUT again, or delete the sandbox",
-                    row.name
-                ));
-            }
+    if conflict(&e) {
+        let sealed = e.conflict_reason() == Some(runner::RefusalReason::Sealed)
+            || matches!(meta.timings.timed("runner", runner.get(vm_id)).await, Ok(g) if g.sealed);
+        if sealed {
+            // Never started again: no boot to settle (HS-251).
+            let _ = app.db().boot_settled(row.id);
+            return BrokerError::refused(format!(
+                "{}'s guest was sealed by an environment PUT that did not finish; send the PUT again, or delete the sandbox",
+                row.name
+            ));
         }
     }
     app.runner_err(row, e, "a resume")

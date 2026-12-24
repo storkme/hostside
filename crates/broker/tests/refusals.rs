@@ -1,5 +1,6 @@
 //! HS-272: the runner says why it answered `conflict`. The fake runner's refusals are the listed
-//! ones, each at its own case; and the broker answers the same whatever the reason, or with none.
+//! ones, each at its own case; and the broker answers the same whatever the reason, or with none,
+//! and does not ask for the guest where the reason is final and is all it wanted to know.
 
 mod common;
 use common::fake_runner::{refusals, Hold};
@@ -141,9 +142,9 @@ struct Case {
 #[tokio::test]
 async fn a_reason_changes_no_answer() {
     let cases = [
-        Case { what: "a resume of a sealed guest", guest: "sealed", call: ("POST", "/resume", None), status: 403, gets: (1, 1), stops: 0 },
+        Case { what: "a resume of a sealed guest", guest: "sealed", call: ("POST", "/resume", None), status: 403, gets: (0, 1), stops: 0 },
         Case { what: "a resume of a guest that runs", guest: "row stopped", call: ("POST", "/resume", None), status: 500, gets: (1, 1), stops: 0 },
-        Case { what: "a grants change of an ended guest", guest: "stopped", call: ("PUT", "/grants", Some(json!({"grants": []}))), status: 409, gets: (1, 1), stops: 0 },
+        Case { what: "a grants change of an ended guest", guest: "stopped", call: ("PUT", "/grants", Some(json!({"grants": []}))), status: 409, gets: (0, 1), stops: 0 },
         Case { what: "a grants change of a guest without capabilities", guest: "no_capabilities", call: ("PUT", "/grants", Some(json!({"grants": []}))), status: 500, gets: (1, 1), stops: 1 },
         Case { what: "a stop of an ended guest: its end is read", guest: "stopped", call: ("POST", "/stop", None), status: 200, gets: (1, 1), stops: 1 },
         Case { what: "a stop of a guest that is ending", guest: "stopping", call: ("POST", "/stop", None), status: 500, gets: (1, 1), stops: 1 },
@@ -262,4 +263,35 @@ async fn a_guest_that_ends_after_its_refusal_is_answered_as_ended() {
             assert_eq!(got, (status, code.to_string(), after.to_string(), ends, stops), "{what} at {guest} ({said:?}): {text:?}");
         }
     }
+}
+
+/// The guest cannot be read after the refusal (the runner fails, or has lost it): the reason was
+/// already the answer. Each case's status, code and what the row says after.
+#[tokio::test]
+async fn a_known_reason_answers_when_the_guest_cannot_be_read() {
+    let cases = [
+        ("a resume of a sealed guest", "sealed", ("POST", "/resume", None), (403, "broker_refused"), "stopped"),
+        ("a grants change of an ended guest", "stopped", ("PUT", "/grants", Some(json!({"grants": []}))), (409, "broker_not_running"), "running"),
+    ];
+    let mut wrong = vec![];
+    for (what, guest, (method, rest, body), (status, code), after) in &cases {
+        for fail in [(500, "internal"), (404, "not_found")] {
+            let h = started().await;
+            let name = h.create(ME, json!({"persistent": true, "grants": ["local.kv"]})).await;
+            let vm = h.vm_id(&name);
+            if *guest == "sealed" {
+                h.stop(ME, &name).await;
+                h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().sealed = true;
+            } else {
+                h.fake.lock().unwrap().crash(&vm);
+            }
+            h.fake.lock().unwrap().get_fails.insert(vm, fail);
+            let r = h.call(ME, method, &sb(&name, rest), body.clone()).await;
+            let got = (r.status, r.code(), h.status_of(&name));
+            if got != (*status, code.to_string(), after.to_string()) {
+                wrong.push(format!("{what}, the read {fail:?}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

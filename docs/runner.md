@@ -1477,7 +1477,8 @@ process of a start that never finished is still there); `source_not_stopped`
 session booted without them; the *code* `no_capabilities` is another thing, a
 runner without a capability setup). A broker reads the word, never the
 message, and a word it does not know as none (a runner from before the
-reasons gives none).
+reasons gives none). It acts on `stopped` and `sealed` alone, which are final;
+at any other word, or none, it asks for the guest, which may have ended since.
 
 A `too_big`, a `too_long` and a `disk_too_big` each say the limit that the call
 is over (HS-272): `limit`, its key in `[limits]` (`vcpus_max`, `mem_mib_max`,

@@ -1435,7 +1435,8 @@ process of a start that never finished is still there); <code>source_not_stopped
 session booted without them; the <em>code</em> <code>no_capabilities</code> is another thing, a
 runner without a capability setup). A broker reads the word, never the
 message, and a word it does not know as none (a runner from before the
-reasons gives none).</p>
+reasons gives none). It acts on <code>stopped</code> and <code>sealed</code> alone, which are final;
+at any other word, or none, it asks for the guest, which may have ended since.</p>
 <p>A <code>too_big</code>, a <code>too_long</code> and a <code>disk_too_big</code> each say the limit that the call
 is over (HS-272): <code>limit</code>, its key in <code>[limits]</code> (<code>vcpus_max</code>, <code>mem_mib_max</code>,
 <code>disk_mib_max</code>, <code>mem_budget_mib</code>, <code>disks_max_bytes</code> or <code>max_lifetime_secs</code>),

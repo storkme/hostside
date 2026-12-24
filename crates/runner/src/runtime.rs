@@ -13,7 +13,6 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::cap::{CapRegistry, OwnArg, OwnPart, Principal, SetError};
-use crate::cgroup::Cgroups;
 use crate::config::{Config, Slot};
 use crate::error::{ApiError, Conflict, Limit};
 use crate::id::{name_fault, valid_id};
@@ -52,8 +51,8 @@ fn end_beyond_the_halt() -> Duration {
     use crate::proxy::{EXIT_TIMEOUT, REPLY_TIMEOUT};
     let clear = 3 * crate::cap::REG_REPLY_TIMEOUT;
     let revoke = 2 * REPLY_TIMEOUT;
-    let side = 2 * REPLY_TIMEOUT + 2 * EXIT_TIMEOUT + crate::cgroup::CGROUP_KILL_WAIT;
-    let finish = 2 * side + crate::launcher::CONSOLE_DRAIN_WAIT + crate::cgroup::GUEST_KILL_WAIT;
+    let side = 2 * REPLY_TIMEOUT + 2 * EXIT_TIMEOUT + crate::spawner::CGROUP_KILL_WAIT;
+    let finish = 2 * side + crate::launcher::CONSOLE_DRAIN_WAIT + crate::spawner::GUEST_KILL_WAIT;
     clear + revoke + crate::launcher::HALT_CONNECT + KILL_WAIT + finish + clear + Duration::from_secs(10)
 }
 
@@ -148,8 +147,6 @@ pub struct Health {
 
 pub struct Runtime {
     pub cfg: Arc<Config>,
-    /// None in the tests, where no cgroup can be made.
-    pub cg: Option<Cgroups>,
     pub launcher: Arc<dyn Launcher>,
     cap_registry: Option<Arc<CapRegistry>>,
     guests: RwLock<HashMap<String, Arc<Guest>>>,
@@ -331,7 +328,7 @@ impl Guest {
     }
 
     pub fn disk_used_bytes(&self) -> u64 {
-        crate::linux::stat(&self.disk).map(|s| s.blocks * 512).unwrap_or(0)
+        crate::os::stat(&self.disk).map(|s| s.blocks * 512).unwrap_or(0)
     }
 
     /// Refresh the accounting while the guest's turn is held.
@@ -413,7 +410,7 @@ impl Guest {
 
 impl Runtime {
     /// The runtime over an empty state directory; `reconcile` finds what the last runner left.
-    pub fn new(cfg: Arc<Config>, launcher: Arc<dyn Launcher>, cg: Option<Cgroups>) -> Arc<Runtime> {
+    pub fn new(cfg: Arc<Config>, launcher: Arc<dyn Launcher>) -> Arc<Runtime> {
         let image_path = cfg.image.clone();
         let slots = Slots { holder: vec![None; cfg.slots as usize], cost: vec![0; cfg.slots as usize] };
         let cap_registry = cfg
@@ -422,7 +419,6 @@ impl Runtime {
             .map(|sock| CapRegistry::new(sock, cfg.gateway_uid()));
         Arc::new(Runtime {
             cfg,
-            cg,
             launcher,
             cap_registry,
             guests: RwLock::new(HashMap::new()),
@@ -601,9 +597,9 @@ impl Runtime {
         let image = self.image.current().await;
         let guests = self.guests();
         let running = guests.iter().filter(|g| g.state() != State::Stopped).count();
-        let state_free = crate::linux::statfs_available(&self.cfg.state_dir).unwrap_or(0);
-        let host_mem = crate::linux::mem_available().unwrap_or(0);
-        let mem = match self.cg.as_ref().and_then(|c| c.memory_available()) {
+        let state_free = crate::os::statfs_available(&self.cfg.state_dir).unwrap_or(0);
+        let host_mem = crate::os::mem_available().unwrap_or(0);
+        let mem = match self.launcher.memory_available() {
             Some(m) => m.min(host_mem),
             None => host_mem,
         };
@@ -617,7 +613,7 @@ impl Runtime {
             state_free_bytes: state_free,
             disks_bytes: guests.iter().map(|g| g.meta().disk_size_bytes).sum(),
             mem_available_bytes: mem,
-            kvm: crate::linux::kvm_present(),
+            kvm: crate::os::hypervisor_present(),
             image,
             image_without: self.image.without(),
             connection_audit: true,
@@ -680,7 +676,7 @@ impl Runtime {
         if disk_size > self.cfg.limits.disks_max_bytes {
             return Err(ApiError::too_big(Limit::DisksMaxBytes, self.cfg.limits.disks_max_bytes, format!("a disk of {disk_size} bytes is over disks_max_bytes ({})", self.cfg.limits.disks_max_bytes)));
         }
-        let free = crate::linux::statfs_available(&self.cfg.state_dir).map_err(|e| ApiError::internal(format!("the state filesystem: {e}")))?;
+        let free = crate::os::statfs_available(&self.cfg.state_dir).map_err(|e| ApiError::internal(format!("the state filesystem: {e}")))?;
         if free < self.cfg.limits.state_reserve_bytes {
             return Err(ApiError::limit(format!("the state filesystem has {free} bytes free, under its reserve")));
         }
@@ -1407,11 +1403,7 @@ impl Runtime {
             // grace with capabilities it may still spend.
             if let (Err(e), false, true) = (&revoked, clear_acked, self.is_stopping()) {
                 tracing::error!(id = %id, error = %e, "hostside-gateway-front did not revoke and the slot is not cleared: killed");
-                let front_gone = match &self.cg {
-                    Some(cg) => cg.kill_cap_front(&id).await,
-                    None => false,
-                };
-                no_halt = !front_gone;
+                no_halt = !live.handle.kill_cap_front().await;
             }
         }
         let already_exited = live.handle.exit_now().exited();
@@ -1460,10 +1452,7 @@ impl Runtime {
             // (`hostside-proxy` / `hostside-gateway-front`) and `cgroup.kill` their cgroups, take the cgroup's
             // reading, and leave the disk, jail, and guest cgroup as they are.
             let (counters, connections) = live.handle.shutdown_sides().await;
-            if let Some(cg) = &self.cg {
-                let _ = cg.kill_cap_front(&id).await;
-                let _ = cg.kill_proxy(&id).await;
-            }
+            live.handle.kill_sides().await;
             Final { cpu_usec: live.handle.cpu_usec(), counters, connections, cap_front_survived: false, proxy_survived: false, guest_survived: false }
         } else {
             live.handle.finish().await
@@ -2084,7 +2073,7 @@ impl Runtime {
     /// invisible` hides other uids' processes from a root without `CAP_SYS_PTRACE`); where
     /// neither says, every slot is kept taken: fail closed.
     pub fn reconcile(&self) {
-        self.reconcile_with(|| self.cg.as_ref().map(|cg| cg.reconcile()))
+        self.reconcile_with(|| self.launcher.reconcile())
     }
 
     /// For the tests: the reconcile, with the stale cgroups (by id, their pids) a test says
@@ -2238,7 +2227,7 @@ impl Runtime {
         let mut keep: Vec<u16> = Vec::new();
         let mut unknown = pids.is_empty();
         for &pid in pids {
-            match crate::linux::proc_uid(pid).ok().and_then(|uid| self.slot_of_uid(uid)) {
+            match crate::os::proc_uid(pid).ok().and_then(|uid| self.slot_of_uid(uid)) {
                 Some(n) => keep.push(n),
                 None => unknown = true, // hidden by ProtectProc, gone, or a uid of no slot's (the jailer, still root)
             }
@@ -2344,7 +2333,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let fake = Arc::new(crate::launcher::FakeLauncher::new());
-        let rt = Runtime::new(cfg, fake.clone(), None);
+        let rt = Runtime::new(cfg, fake.clone());
         rt.reconcile();
         let deadline_ms = now_ms() + 600_000;
         rt.create(CreateReq {
@@ -2355,17 +2344,17 @@ mod tests {
         }).await.unwrap();
         rt.stop("disk").await.unwrap();
         let guest = rt.get("disk").unwrap();
-        crate::linux::chmod(&guest.disk, 0o666).unwrap();
-        if crate::linux::is_root() { crate::linux::chown(&guest.disk, 12345, 12345).unwrap(); }
+        crate::os::chmod(&guest.disk, 0o666).unwrap();
+        if crate::os::is_root() { crate::os::chown(&guest.disk, 12345, 12345).unwrap(); }
         fake.set(|b| b.fail_boot = true);
         assert!(rt.start("disk", StartReq {
             vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
             daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
             grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
         }).await.is_err());
-        let disk = crate::linux::stat(&guest.disk).unwrap();
+        let disk = crate::os::stat(&guest.disk).unwrap();
         assert_eq!(disk.mode, 0o600);
-        if crate::linux::is_root() { assert_eq!(disk.uid, 0); }
+        if crate::os::is_root() { assert_eq!(disk.uid, 0); }
         assert_eq!(guest.state(), State::Stopped);
         assert_eq!(rt.slots_free(), 2);
     }
@@ -2375,7 +2364,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let fake = Arc::new(crate::launcher::FakeLauncher::new());
-        let rt = Runtime::new(cfg, fake.clone(), None);
+        let rt = Runtime::new(cfg, fake.clone());
         rt.reconcile();
         let deadline_ms = now_ms() + 600_000;
         rt.create(CreateReq {
@@ -2387,7 +2376,7 @@ mod tests {
         rt.stop("src").await.unwrap();
         let guest = rt.get("src").unwrap();
         for path in [dir.path().join("vms"), guest.dir.clone(), dir.path().join("jail"), dir.path().join("jail/firecracker")] {
-            assert_eq!(crate::linux::stat(&path).unwrap().mode & 0o077, 0, "{}", path.display());
+            assert_eq!(crate::os::stat(&path).unwrap().mode & 0o077, 0, "{}", path.display());
         }
         fake.set(|b| b.boot_delay = Duration::from_secs(30));
         let call = tokio::spawn({
@@ -2409,14 +2398,14 @@ mod tests {
         std::fs::OpenOptions::new().write(true).open(&guest.disk).unwrap().set_len(160 << 20).unwrap();
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
-        crate::linux::chmod(&guest.disk, 0o666).unwrap();
-        if crate::linux::is_root() { crate::linux::chown(&guest.disk, 12345, 12345).unwrap(); }
+        crate::os::chmod(&guest.disk, 0o666).unwrap();
+        if crate::os::is_root() { crate::os::chown(&guest.disk, 12345, 12345).unwrap(); }
         let _turn = guest.turn.lock().await;
         rt.clear_unfinished_start(&guest).await.unwrap();
         assert_eq!(guest.state(), State::Stopped);
-        let disk = crate::linux::stat(&guest.disk).unwrap();
+        let disk = crate::os::stat(&guest.disk).unwrap();
         assert_eq!(disk.mode, 0o600);
-        if crate::linux::is_root() { assert_eq!(disk.uid, 0); }
+        if crate::os::is_root() { assert_eq!(disk.uid, 0); }
         assert_eq!(guest.meta().disk_size_bytes, 160 << 20, "cleanup records the real length");
         let saved: Meta = serde_json::from_slice(&std::fs::read(guest.dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(saved.disk_size_bytes, 160 << 20);
@@ -2438,7 +2427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let limits = crate::config::Limits { disk_mib_max: 128, disks_max_bytes: 192 << 20, ..Default::default() };
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), limits));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         let deadline_ms = now_ms() + 600_000;
         let create = |id: &str| CreateReq {
@@ -2489,7 +2478,7 @@ mod tests {
         // session's. The later session's end frees its slot by index, never the kept one.
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         let kept = rt.take_slot("g", 512, false).unwrap();
         let later = rt.take_slot("g", 512, false).unwrap();
         assert!(rt.slot_kept_by("g"));
@@ -2508,7 +2497,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let fake = Arc::new(crate::launcher::FakeLauncher::new());
-        let rt = Runtime::new(cfg, fake.clone(), None);
+        let rt = Runtime::new(cfg, fake.clone());
         rt.reconcile();
         let req = |id: &str| CreateReq {
             id: id.into(),
@@ -2586,7 +2575,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         let req = CreateReq {
             id: "g".into(),
@@ -2649,7 +2638,7 @@ mod tests {
         // the guest; the new deadline still does.
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         let req = CreateReq {
             id: "g".into(),
@@ -2696,7 +2685,7 @@ mod tests {
         // (H-7), however far the deadline moved.
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         let req = CreateReq {
             id: "g".into(),
@@ -2739,7 +2728,7 @@ mod tests {
     async fn a_look_in_the_middle_of_a_boot_or_an_end_says_which() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None }).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2768,7 +2757,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let launcher = Arc::new(crate::launcher::FakeLauncher::new());
-        let rt = Runtime::new(cfg, launcher.clone(), None);
+        let rt = Runtime::new(cfg, launcher.clone());
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
         let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None };
@@ -2790,7 +2779,7 @@ mod tests {
         // and the new guest's directory, record and disk must be as they were.
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
         let create = |id: &str, disk: DiskSpec| CreateReq {
@@ -2882,7 +2871,7 @@ mod tests {
         cfg.limits.mem_budget_mib = 1 << 20;
         std::fs::create_dir_all(&cfg.state_dir).unwrap();
         let fake = Arc::new(crate::launcher::FakeLauncher::new());
-        let rt = Runtime::new(Arc::new(cfg), fake.clone(), None);
+        let rt = Runtime::new(Arc::new(cfg), fake.clone());
         rt.reconcile();
         let req = |id: &str| CreateReq {
             id: id.into(),
@@ -2926,7 +2915,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let limits = crate::config::Limits { disks_max_bytes: 320 << 20, ..Default::default() };
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), limits));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
         let create = |id: &str, disk: DiskSpec| CreateReq {
@@ -3142,7 +3131,7 @@ mod tests {
     fn cap_enabled_without_a_capability_setup_is_no_capabilities() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
-        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         let principal = Principal { client: "a".into(), sandbox: "s".into(), session: "1".into(), trusted: false };
         let e = rt.resolve_cap_opts(true, Some(principal), serde_json::json!({}), false).unwrap_err();
         assert_eq!((e.status, e.code, e.refused.is_none()), (axum::http::StatusCode::BAD_REQUEST, "no_capabilities", true));

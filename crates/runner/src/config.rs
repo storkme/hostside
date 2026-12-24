@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::linux;
+use crate::os;
 
 /// Check all directories used to resolve the configured path, including the ancestors of
 /// intermediate symlink targets. A symlink is safe only within directories root controls.
-fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf, linux::Stat)> {
+fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf, os::Stat)> {
     let resolved = match std::fs::canonicalize(path) {
         Ok(path) => path,
         Err(e) => {
@@ -22,8 +22,8 @@ fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf,
             return None;
         }
     };
-    let state = match linux::stat(&resolved) {
-        Ok(st) if st.kind == linux::Kind::Dir => st,
+    let state = match os::stat(&resolved) {
+        Ok(st) if st.kind == os::Kind::Dir => st,
         Ok(_) => {
             problems.push(format!("state_dir: {} resolves to {} which is not a directory", path.display(), resolved.display()));
             return None;
@@ -77,14 +77,14 @@ fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf,
     }
     directories.extend(resolved.ancestors().map(Path::to_path_buf));
     for dir in directories {
-        let st = match linux::lstat(&dir) {
+        let st = match os::lstat(&dir) {
             Ok(st) => st,
             Err(e) => {
                 problems.push(format!("state_dir: {}: {}", dir.display(), path_error(&e)));
                 continue;
             }
         };
-        if st.kind != linux::Kind::Dir {
+        if st.kind != os::Kind::Dir {
             problems.push(format!("state_dir: {} is not a directory", dir.display()));
             continue;
         }
@@ -182,7 +182,7 @@ pub enum Uid {
 impl Uid {
     /// The uid: the number, or the uid of the user named (`no user named …` when there is none).
     pub fn resolve(&self) -> io::Result<u32> {
-        self.resolve_with(&linux::resolve_uid)
+        self.resolve_with(&os::resolve_uid)
     }
 
     /// The uid, a name looked up by `user`: this host's users ([`Uid::resolve`]), or whatever a
@@ -197,7 +197,7 @@ impl Uid {
 
 /// What a check does not ask of the machine it runs on (`hostside-check --off-host`): who the
 /// users are, and what is at each path. `user` looks a name up (a number is itself, as
-/// [`linux::resolve_uid`] takes it); `unlooked` collects, in the order they were passed over,
+/// [`os::resolve_uid`] takes it); `unlooked` collects, in the order they were passed over,
 /// the keys whose path was not looked at. The daemons never make one: their check asks all of it.
 pub struct OffHost<'a> {
     pub user: &'a dyn Fn(&str) -> io::Result<u32>,
@@ -223,7 +223,7 @@ pub fn access_error(e: &io::Error, reader: &str) -> String {
     if e.kind() == io::ErrorKind::PermissionDenied {
         format!(
             "{e}: this check ran as uid {}; in service {reader} reads it, so run the check as that user",
-            linux::euid()
+            os::euid()
         )
     } else {
         e.to_string()
@@ -481,7 +481,7 @@ impl Config {
     /// (`warning: …`) and logged at every start. Nothing here stops a start.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        if let Ok(total) = linux::statfs_total(&self.state_dir) {
+        if let Ok(total) = os::statfs_total(&self.state_dir) {
             warnings.extend(self.limits.over_filesystem(total));
         }
         warnings.extend(self.limits.pool_under_one_console());
@@ -775,7 +775,7 @@ impl Config {
             }
         }
         if problems.is_empty() {
-            let user = off.map_or(&linux::resolve_uid as &dyn Fn(&str) -> io::Result<u32>, |off| off.user);
+            let user = off.map_or(&os::resolve_uid as &dyn Fn(&str) -> io::Result<u32>, |off| off.user);
             match user(&self.listen.uid) {
                 Ok(uid) => report.push(format!("listen.uid: {} is uid {uid}", self.listen.uid)),
                 Err(e) => problems.push(format!("listen.uid: {}: {e}", self.listen.uid)),
@@ -847,7 +847,7 @@ impl Config {
         paths.extend(self.bundles.iter().map(|(n, p)| (format!("bundles.{n}"), p)));
         paths.push(("state_dir".into(), &self.state_dir));
         for (name, path) in paths {
-            if let Err(e) = linux::cstr(path) {
+            if let Err(e) = os::cstr(path) {
                 problems.push(format!("{name}: {}: {}", path.display(), path_error(&e)));
             }
         }
@@ -871,11 +871,11 @@ impl Config {
             file_checks.push((format!("bundles.{name}"), path, false, false, Some(0o444)));
         }
         for (name, path, exec, follow, exact_mode) in file_checks {
-            let st_res = if follow { linux::stat(path) } else { linux::lstat(path) };
+            let st_res = if follow { os::stat(path) } else { os::lstat(path) };
             match st_res {
                 Err(e) => problems.push(format!("{name}: {}: {}", path.display(), path_error(&e))),
                 Ok(st) => {
-                    if st.kind != linux::Kind::File {
+                    if st.kind != os::Kind::File {
                         problems.push(format!("{name}: {} is not a regular file", path.display()));
                         continue;
                     }
@@ -921,7 +921,7 @@ impl Config {
         }
         // The jail hard-links each of these into the state directory, which `link(2)` allows
         // within one filesystem alone, so the link itself is asked: one is made in the state
-        // directory under a name of this process's and removed at once ([`linux::Dir::hard_link_holds`]),
+        // directory under a name of this process's and removed at once ([`os::Dir::hard_link_holds`]),
         // wherever that can be done (the start and a check as root: the directory is root's and
         // writable), and its `EXDEV` is the refusal. The trial is the jail's link in miniature, and
         // does to a file what that does: nothing, but for a file on an overlay's lower layer, which
@@ -933,9 +933,9 @@ impl Config {
         // number and a file its layer's, so they said of every kernel and image that it was not on
         // one filesystem with the state directory, however it was laid out, though the link holds
         // (the file is copied up).
-        let probe = linux::Dir::open(&resolved_state).ok().map(|dir| (dir, link_probe_name()));
+        let probe = os::Dir::open(&resolved_state).ok().map(|dir| (dir, link_probe_name()));
         for (name, path) in same_fs {
-            if let Ok(st) = linux::stat(path) {
+            if let Ok(st) = os::stat(path) {
                 let holds = match &probe {
                     Some((dir, probe_name)) => dir.hard_link_holds(path, probe_name).unwrap_or(st.dev == state.dev),
                     None => st.dev == state.dev,
@@ -949,7 +949,7 @@ impl Config {
             }
         }
         problems.extend(self.socket_path_problem());
-        match linux::statfs_available(&self.state_dir) {
+        match os::statfs_available(&self.state_dir) {
             Ok(free) => report.push(format!("state filesystem: {free} bytes free")),
             Err(e) => problems.push(format!("state_dir: {e}")),
         }
@@ -1053,7 +1053,7 @@ mod tests {
 
     // Root's positive checks need trusted ancestors; /tmp is deliberately not trusted.
     fn test_dir() -> tempfile::TempDir {
-        if linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+        if os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
     }
 
     fn text() -> String {
@@ -1211,7 +1211,7 @@ slots = 8
         let report = cfg.check();
         // The check tried its link in the state directory and removed it: nothing is there.
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
-        if linux::is_root() {
+        if os::is_root() {
             assert!(report.is_ok(), "{report:?}");
         } else {
             // Not root, the five files and state directory are ours.
@@ -1237,7 +1237,7 @@ slots = 8
     #[test]
     fn files_on_another_filesystem_than_the_state_directory_are_refused_by_the_link() {
         use std::os::unix::fs::PermissionsExt;
-        let Some(other) = linux::a_directory_on_another_filesystem() else { return };
+        let Some(other) = os::a_directory_on_another_filesystem() else { return };
         let dir = test_dir();
         let base = base_with_files(dir.path());
         // The kernel and the image moved to the other filesystem (a copy keeps the mode).
@@ -1259,7 +1259,7 @@ slots = 8
             [kernel_said.as_str(), image_said.as_str()],
             "{problems:?}"
         );
-        if linux::is_root() {
+        if os::is_root() {
             assert_eq!(problems.len(), 2, "the two lines alone: {problems:?}");
         } else {
             assert!(problems.iter().filter(|p| p.contains("not root")).count() >= 6, "{problems:?}");
@@ -1281,7 +1281,7 @@ slots = 8
     #[test]
     fn where_the_link_cannot_be_tried_the_device_numbers_decide() {
         use std::os::unix::fs::PermissionsExt;
-        if linux::is_root() {
+        if os::is_root() {
             eprintln!("skipping: root writes into any directory, so the link is always tried");
             return;
         }
@@ -1292,9 +1292,9 @@ slots = 8
         // What the numbers say of each file is exactly what the check says: not on one filesystem
         // with the state directory when its number differs from the directory's, and nothing else.
         let as_the_numbers_say = |problems: &[String], files: &[(&str, &Path)]| {
-            let state_dev = linux::stat(&state).unwrap().dev;
+            let state_dev = os::stat(&state).unwrap().dev;
             let lines: Vec<String> = files.iter().map(|(name, path)| format!("{name}: {} and the state directory are not on one filesystem: the jail's hard links need it", path.display())).collect();
-            let expected: Vec<&String> = lines.iter().zip(files).filter(|(_, (_, path))| linux::stat(path).unwrap().dev != state_dev).map(|(line, _)| line).collect();
+            let expected: Vec<&String> = lines.iter().zip(files).filter(|(_, (_, path))| os::stat(path).unwrap().dev != state_dev).map(|(line, _)| line).collect();
             assert_eq!(problems.iter().filter(|p| p.contains("one filesystem")).collect::<Vec<&String>>(), expected, "{problems:?}");
         };
         // The kernel and the image beside the state directory.
@@ -1306,7 +1306,7 @@ slots = 8
         as_the_numbers_say(&problems, &[("kernel", &kernel), ("image", &image)]);
         // The kernel on another filesystem: its number differs from the directory's on every host,
         // and the link would be refused too.
-        let Some(other) = linux::a_directory_on_another_filesystem() else { return };
+        let Some(other) = os::a_directory_on_another_filesystem() else { return };
         let kernel = other.path().join("vmlinux");
         std::fs::copy(dir.path().join("img/vmlinux"), &kernel).unwrap();
         let t = base.replace(&format!("kernel = {:?}", dir.path().join("img/vmlinux")), &format!("kernel = {kernel:?}"));
@@ -1368,7 +1368,7 @@ slots = 8
         let cfg: Config = toml::from_str(&seven_days).unwrap();
         assert_eq!(cfg.limits.max_lifetime_secs, 604_800);
         let res = cfg.check();
-        if linux::is_root() {
+        if os::is_root() {
             assert!(res.is_ok(), "{res:?}");
         } else {
             let problems = res.unwrap_err();
@@ -1449,7 +1449,7 @@ slots = 8
 
         let cfg_ok: Config = toml::from_str(&format!("{base}\n[bundles]\nbot-runtime = {:?}\n", bundle)).unwrap();
         let res = cfg_ok.check();
-        if linux::is_root() {
+        if os::is_root() {
             assert!(res.is_ok(), "{res:?}");
         } else {
             let errs = res.unwrap_err();
@@ -1538,7 +1538,7 @@ slots = 8
         assert_eq!(ok_cfg.slot(3).cap_uid, Some(920003));
         assert_eq!(ok_cfg.limits.cap_front_mem_mib, 32);
         let res = ok_cfg.check();
-        if linux::is_root() {
+        if os::is_root() {
             assert!(res.is_ok(), "{res:?}");
         } else {
             let errs = res.unwrap_err();
@@ -1560,16 +1560,16 @@ slots = 8
             assert!(problems.iter().any(|p| p.contains(&format!("chmod 0700 {}", state.display()))), "{problems:?}");
         }
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if linux::is_root() { linux::chown(&state, 12345, 12345).unwrap(); }
+        if os::is_root() { os::chown(&state, 12345, 12345).unwrap(); }
         assert!(cfg.check().unwrap_err().iter().any(|p| p.contains(&format!("chown root:root {}", state.display()))));
-        if linux::is_root() { linux::chown(&state, 0, 0).unwrap(); }
+        if os::is_root() { os::chown(&state, 0, 0).unwrap(); }
         let link = dir.path().join("state-link");
         symlink("state", &link).unwrap();
         for spelling in [link.clone(), link.join("")] {
             cfg.state_dir = spelling;
             let mut problems = Vec::new();
             assert!(check_state_path(&cfg.state_dir, &mut problems).is_some());
-            if linux::is_root() { assert!(problems.is_empty(), "{problems:?}"); }
+            if os::is_root() { assert!(problems.is_empty(), "{problems:?}"); }
             assert!(!problems.iter().any(|p| p.contains("not a directory")), "{problems:?}");
         }
         let file = dir.path().join("not-a-dir");
@@ -1713,7 +1713,7 @@ slots = 8
         m.set_mode(0o755);
         std::fs::set_permissions(&beside, m).unwrap();
         let loaded = Config::load_and_check(&file);
-        if linux::is_root() {
+        if os::is_root() {
             // A name the host has not is the one problem of an otherwise sound file (as non-root
             // the files' owners are said first, and this line with them is not reached).
             let gone = dir.path().join("gone.toml");

@@ -278,7 +278,7 @@ fn run(args: Vec<String>) -> i32 {
         }
     }
     let mut report = Report { users: off_host.then_some(&users), ..Report::default() };
-    if !off_host && !hostside_runner::linux::is_root() {
+    if !off_host && !hostside_runner::os::is_root() {
         report.note("not run as root: the three files have three owners, and the runner's check judges its files by theirs. Run it as root".to_string());
     }
     let gateway_uid = if off_host {
@@ -435,7 +435,7 @@ fn read_subids(path: &str, report: &mut Report) -> Option<String> {
 /// The uid of the gateway's user, for its file to be judged by. A user that is not there: said
 /// in a note, and root's alone.
 fn gateway_uid_of(user: &str, report: &mut Report) -> u32 {
-    match hostside_runner::linux::resolve_uid(user) {
+    match hostside_runner::os::resolve_uid(user) {
         Ok(uid) => uid,
         Err(e) => {
             report.note(format!(
@@ -767,7 +767,7 @@ fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
             let user = |name: &str| -> std::io::Result<u32> {
                 match name.parse() {
                     Ok(n) => Ok(n),
-                    Err(_) => hostside_runner::linux::user_cstring(name).map(|_| users.uid(name)),
+                    Err(_) => hostside_runner::os::user_cstring(name).map(|_| users.uid(name)),
                 }
             };
             let off = OffHost { user: &user, unlooked: Default::default() };

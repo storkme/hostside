@@ -2077,7 +2077,7 @@ fn read_menu_file(p: &Path, owner_uid: Option<u32>) -> Result<String, String> {
     if let Some(owner_uid) = owner_uid {
         judge_owner(p, &md, owner_uid)?;
         // Where the opened file really is: its directory is judged too.
-        let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).map_err(|e| at(&access_error(&e)))?;
+        let real = path_of(&file).map_err(|e| at(&access_error(&e)))?;
         if let Some(dir) = real.parent() {
             let dmd = std::fs::metadata(dir).map_err(|e| format!("{}: {}", dir.display(), access_error(&e)))?;
             judge_owner(dir, &dmd, owner_uid)?;
@@ -2086,6 +2086,24 @@ fn read_menu_file(p: &Path, owner_uid: Option<u32>) -> Result<String, String> {
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|e| at(&access_error(&e)))?;
     Ok(text)
+}
+
+/// Opens a directory to walk from it and not to read it: that takes only leave to search it.
+#[cfg(target_os = "linux")]
+pub(crate) const PIN_DIR: libc::c_int = libc::O_PATH;
+#[cfg(not(target_os = "linux"))]
+pub(crate) const PIN_DIR: libc::c_int = libc::O_SEARCH;
+
+/// The path of the file a descriptor has open, as the kernel has it now.
+#[cfg(target_os = "linux")]
+pub(crate) fn path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(file)))
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let path = rustix::fs::getpath(file)?;
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(path.into_bytes())))
 }
 
 /// `p` is root's or `owner_uid`'s, and writable by its owner alone.
@@ -2102,7 +2120,7 @@ fn judge_owner(p: &Path, md: &std::fs::Metadata, owner_uid: u32) -> Result<(), S
 pub(crate) fn open_own_root(p: &Path, owner_uid: u32) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(PIN_DIR | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(p).map_err(|e| format!("own.sockets {}: {}", p.display(), access_error(&e)))?;
     let md = file.metadata().map_err(|e| format!("own.sockets {}: {}", p.display(), access_error(&e)))?;
     judge_owner(p, &md, owner_uid)?;

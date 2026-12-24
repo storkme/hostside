@@ -29,7 +29,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+#[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
@@ -492,7 +494,8 @@ pub struct Proxy {
 impl Proxy {
     /// Listens on `path` (made by this call, mode 0600, owned by `owner`
     /// when given) until `shutdown`. A path that exists is an error, not
-    /// removed: another proxy's socket is not this one's to take.
+    /// removed: another proxy's socket is not this one's to take. The directory must be the
+    /// caller's alone to write: the owner (and on macOS the mode) is set by the name.
     pub async fn bind(path: &Path, owner: Option<(u32, u32)>, policy: Policy, rules: Rules) -> io::Result<Proxy> {
         let listener = bind_unix(path, owner)?;
         let listener = UnixListener::from_std(listener)?;
@@ -823,6 +826,7 @@ async fn connect(addrs: &[IpAddr], port: u16, deadline: Instant, connect: Durati
 /// Binds a Unix socket at `path` with mode 0600 from its first instant (the
 /// mode is set on the descriptor before the path exists), owned by `owner`
 /// when given, listening, non-blocking.
+#[cfg(target_os = "linux")]
 fn bind_unix(path: &Path, owner: Option<(u32, u32)>) -> io::Result<StdUnixListener> {
     // SAFETY: each call is checked; the descriptor is closed on every failure
     // and given to a `UnixListener` on success; `addr` is a whole `sockaddr_un`
@@ -874,6 +878,48 @@ fn bind_unix(path: &Path, owner: Option<(u32, u32)>) -> io::Result<StdUnixListen
                 Err(e)
             }
         }
+    }
+}
+
+/// The same on macOS, where a socket's descriptor has no mode to set: the file gets its mode and
+/// owner between the bind and the listen. Nobody can connect before the listen (ECONNREFUSED), so
+/// no one gets in while the file still has the mode the umask gave it.
+#[cfg(not(target_os = "linux"))]
+fn bind_unix(path: &Path, owner: Option<(u32, u32)>) -> io::Result<StdUnixListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let check = |r: libc::c_int| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: plain calls with checked results; `sock` alone owns the descriptor; `addr` is a
+    // whole `sockaddr_un`, zeroed, and the name fits it with its closing NUL; `name` outlives its uses.
+    unsafe {
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        let bytes = name.as_bytes_with_nul();
+        if bytes.len() > addr.sun_path.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the socket path is too long"));
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+            *to = *from as libc::c_char;
+        }
+        let sock = OwnedFd::from_raw_fd(check(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0))?);
+        check(libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
+        check(libc::bind(sock.as_raw_fd(), (&raw const addr).cast(), size_of::<libc::sockaddr_un>() as libc::socklen_t))?;
+        let rest = || -> io::Result<()> {
+            // By name, never through a link.
+            check(libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW))?;
+            if let Some((uid, gid)) = owner {
+                check(libc::lchown(name.as_ptr(), uid, gid))?;
+            }
+            check(libc::listen(sock.as_raw_fd(), 128)).map(drop)
+        };
+        if let Err(e) = rest() {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        let listener = StdUnixListener::from(sock);
+        listener.set_nonblocking(true)?;
+        Ok(listener)
     }
 }
 

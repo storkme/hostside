@@ -17,7 +17,8 @@ tests of the build's status (HS-221) need a real pseudo-terminal for stderr, and
 `crates/cli/tests/build.rs`'s `pty()` opens one (`openpty`, then each descriptor
 wrapped once); 364 on 2026-12-23, when a workspace's export and import came in
 with one site of their own; 361 the same day, when four tests that make a FIFO
-came to share one helper.*
+came to share one helper; and 366 on 2026-12-24, five more for what the proxy and
+the gateway front ask of a socket on macOS, where Linux's options for it are not there.*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it
@@ -30,7 +31,7 @@ The shipped half, by area:
 
 | area | sites | what the unsafe is |
 |---|--:|---|
-| `runner/src/linux.rs` | ~60 | the jailer and its drop: cgroups, `capset`, `pivot_root`, pidfds, uid/gid — plus `open`, `stat`, `umask` |
+| `runner/src/os.rs`, `runner/src/linux.rs` | ~60 | the system calls: `open`, `stat`, uid/gid (`os.rs`); cgroups, `capset`, pidfds, one thread's credentials (`linux.rs`) |
 | `cli/bin/hostside_pty/linux.rs` | ~38 | a pty: `termios`, `ioctl`, `fork` |
 | `cli/src/recipe.rs` | ~19 | walking a tree: `open`, `lstat`, `readlink`, `errno` |
 | `agent/` (connect, exec, init, files, tarput, vsock, …) | ~56 | the guest's sockets, `openat2`, `fork`/`exec`, `mount`, vsock, ioctls |

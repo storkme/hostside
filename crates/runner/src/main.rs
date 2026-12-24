@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use hostside_runner::api;
 use hostside_runner::config::Config;
-use hostside_runner::launcher::{Launcher, RealLauncher};
+use hostside_runner::firecracker::RealLauncher;
+use hostside_runner::launcher::Launcher;
 use hostside_runner::runtime::{Runtime, STOP_BOUND};
 
 
@@ -66,7 +67,7 @@ fn main() {
         }
         return;
     }
-    if !hostside_runner::linux::is_root() {
+    if !hostside_runner::os::is_root() {
         eprintln!("hostside-runner: the runner is root's work (the jailer, the jail's files, the proxy's uid): refusing to start as uid {}", unsafe { libc::getuid() });
         std::process::exit(1);
     }
@@ -106,7 +107,7 @@ fn usage(msg: &str) -> ! {
 async fn serve(cfg: Config) {
     let cfg = Arc::new(cfg);
     let cg = match hostside_runner::cgroup::Cgroups::setup() {
-        Ok(cg) => Some(cg),
+        Ok(cg) => cg,
         Err(e) => {
             tracing::error!(error = %e, "the cgroup subtree could not be made");
             std::process::exit(1);
@@ -121,8 +122,8 @@ async fn serve(cfg: Config) {
     };
     let refused = listener.refused.clone();
     let (spawner, _spawner_thread) = hostside_runner::spawner::Spawner::new();
-    let launcher: Arc<dyn Launcher> = Arc::new(RealLauncher { cfg: cfg.clone(), cg: cg.clone().expect("cgroups"), spawner });
-    let rt = Runtime::new(cfg.clone(), launcher, cg);
+    let launcher: Arc<dyn Launcher> = Arc::new(RealLauncher { cfg: cfg.clone(), cg, spawner });
+    let rt = Runtime::new(cfg.clone(), launcher);
     rt.reconcile();
     // The kept consoles' times run out whether or not anything is deleted or read.
     {
@@ -141,7 +142,7 @@ async fn serve(cfg: Config) {
     for warning in cfg.warnings() {
         tracing::warn!("{warning}");
     }
-    if !hostside_runner::linux::kvm_present() {
+    if !hostside_runner::os::hypervisor_present() {
         tracing::warn!("/dev/kvm is not a character device: no sandbox can start until it is (see docs/install.md section 1)");
     }
     // Caught from here only: a SIGTERM while the runner is still starting (the image's hash,

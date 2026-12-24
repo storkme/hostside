@@ -5,7 +5,6 @@
 //! the proxy writes to its stderr is drained and counted, never kept.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -20,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{oneshot, watch};
 
-use crate::linux::{JailerDrop, Pidfd, ProxyDrop};
+use crate::os::{Bounds, Pidfd, Privileges, ProxyDrop};
 use crate::meta::NameCounts;
 use crate::spawner::Spawner;
 
@@ -328,8 +327,7 @@ pub struct ProxySpec {
     pub gid: u32,
     /// The listener, already bound: it becomes fd 3.
     pub listener: RawFd,
-    /// `…/proxies/<id>/cgroup.procs`.
-    pub cgroup_procs: CString,
+    pub bounds: Bounds,
 }
 
 pub struct ProxyProcess {
@@ -360,7 +358,7 @@ pub struct ProxyProcess {
 impl ProxyProcess {
     /// Starts the proxy with the first policy line, from the spawner's thread.
     pub async fn start(spawner: &Spawner, spec: ProxySpec, policy: &Policy) -> Result<ProxyProcess, ProxyError> {
-        let ProxySpec { path, own, tls_name_check, uid, gid, listener, cgroup_procs } = spec;
+        let ProxySpec { path, own, tls_name_check, uid, gid, listener, bounds } = spec;
         let mut cmd = Command::new(&path);
         for prefix in &own {
             cmd.arg("--own").arg(prefix);
@@ -370,8 +368,8 @@ impl ProxyProcess {
         // Its whole environment: nothing of the runner's own reaches the proxy.
         cmd.env_clear();
         cmd.env("RES_OPTIONS", RES_OPTIONS);
-        let nofile = crate::linux::nofile_for_child().map_err(ProxyError::Spawn)?;
-        let drop = ProxyDrop { uid, gid, fd3: listener, cgroup_procs, parent_pid: spawner.parent_pid(), cap_last_cap: crate::linux::cap_last_cap(), nofile };
+        let nofile = crate::os::nofile_for_child().map_err(ProxyError::Spawn)?;
+        let drop = ProxyDrop { uid, gid, fd3: listener, bounds, parent_pid: spawner.parent_pid(), privileges: Privileges::prepare(), nofile };
         // Safety: the closure makes syscalls alone (dup2, prctl, setgroups, setgid, setuid,
         // capset, open, write, close): nothing allocates and no lock is taken.
         unsafe {
@@ -877,24 +875,6 @@ pub(crate) async fn drain_stderr(stderr: ChildStderr, counts: Arc<StderrCounts>)
         }
     }
     tracing::debug!(lines = counts.lines.load(Ordering::Relaxed), bytes = counts.bytes.load(Ordering::Relaxed), "the proxy's stderr closed");
-}
-
-/// The jailer's command, forked from the spawner's thread with the parent-death signal: its
-/// stdio are the pipes the runner made (`std::io::pipe`: close on exec, so nothing leaks in).
-pub async fn spawn_jailer(
-    spawner: &Spawner,
-    mut cmd: Command,
-    stdin: std::io::PipeReader,
-    stdout: std::io::PipeWriter,
-    stderr: std::io::PipeWriter,
-) -> io::Result<std::process::Child> {
-    let drop = JailerDrop { parent_pid: spawner.parent_pid() };
-    // Safety: prctl and getppid alone.
-    unsafe {
-        cmd.pre_exec(move || drop.apply());
-    }
-    cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
-    spawner.spawn(cmd).await
 }
 
 /// The exit status of a pid that is gone, for the words of a failure.

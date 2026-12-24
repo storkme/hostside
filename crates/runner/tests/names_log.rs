@@ -52,7 +52,7 @@ async fn the_runner_logs_no_name_a_guest_asked_for() {
     let cfg = Arc::new(Config::for_tests(state, sock.clone(), Limits::default()));
     let fake = Arc::new(FakeLauncher::new());
     *fake.state.names.lock().unwrap() = [("secret-host.example.com".to_string(), NameCounts { granted: 4, refused: [("not_allowed".to_string(), 1)].into_iter().collect(), warned: Default::default() })].into_iter().collect();
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());

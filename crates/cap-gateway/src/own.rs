@@ -548,7 +548,7 @@ pub(crate) fn open_client_dir(dir: &Path, gateway_uid: u32) -> Result<std::fs::F
     let root_path = dir.parent().ok_or(())?;
     let name = dir.file_name().ok_or(())?;
     let root = config::open_own_root(root_path, config::euid()).map_err(|_| ())?;
-    let fd = rustix::fs::openat(&root, name, rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).map_err(|_| ())?;
+    let fd = rustix::fs::openat(&root, name, rustix::fs::OFlags::from_bits_retain(config::PIN_DIR as _) | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).map_err(|_| ())?;
     let file = std::fs::File::from(fd);
     if !allowed_client_owner(file.metadata().map_err(|_| ())?.uid(), gateway_uid) { return Err(()); }
     Ok(file)

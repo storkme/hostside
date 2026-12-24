@@ -55,6 +55,10 @@ pub type ExitWatch = tokio::sync::watch::Receiver<Option<Option<std::process::Ex
 
 /// How long a child given up on is waited for after its SIGKILL.
 pub const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long to poll `cgroup.events` (`populated 0`) after writing `cgroup.kill`.
+pub const CGROUP_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The same for `guests/<id>`: as long as a guest's process is waited for after its SIGKILL.
+pub const GUEST_KILL_WAIT: std::time::Duration = KILL_WAIT;
 
 /// A child given up on before anything waited for it (so its pid is still its own and `kill`
 /// by pid is safe): SIGKILL, then reaped, [`KILL_WAIT`] at most. False when it is still there

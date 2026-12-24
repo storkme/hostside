@@ -298,7 +298,7 @@ pub fn check(
     runner: Option<&RunnerConfig>,
     gateway: Option<&GatewayConfig>,
 ) -> Vec<Finding> {
-    check_with_user(broker, runner, gateway, &|name| hostside_runner::linux::resolve_uid(name).map_err(|e| e.to_string()))
+    check_with_user(broker, runner, gateway, &|name| hostside_runner::os::resolve_uid(name).map_err(|e| e.to_string()))
 }
 
 /// Compare configurations using the supplied user lookup, including for off-host checks.

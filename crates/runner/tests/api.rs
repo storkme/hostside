@@ -44,7 +44,7 @@ fn setup_with(name: &str, limits: Limits, slots: Option<u16>, adjust: impl FnOnc
     adjust(&mut cfg);
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());
@@ -711,7 +711,7 @@ async fn a_start_finds_what_the_last_runner_left() {
     let sock = dir.path().join("api.sock");
     let cfg = Arc::new(Config::for_tests(state.clone(), sock, Limits::default()));
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let v: serde_json::Value = serde_json::to_value(rt.list()).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 3, "{v}");
@@ -761,7 +761,7 @@ async fn the_proxy_process_speaks_the_control_protocol() {
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
-        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+        bounds: bounds(&cgroup),
     };
     let policy = Policy { names: vec!["example.com".into()], any_name: false };
     let mut p = ProxyProcess::start(&spawner, spec.clone(), &policy).await.expect("the fake proxy starts");
@@ -822,7 +822,7 @@ async fn a_late_answer_of_the_proxy_s_goes_to_no_later_question() {
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
-        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+        bounds: bounds(&cgroup),
     };
     let mut p = ProxyProcess::start(&spawner, spec, &Policy { names: vec!["example.com".into()], any_name: false }).await.expect("ready");
     let late = p.counters().await.expect_err("the first counters come too late");
@@ -855,7 +855,7 @@ async fn a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once(
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
-        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+        bounds: bounds(&cgroup),
     };
     let mut p = ProxyProcess::start(&spawner, spec, &Policy::default()).await.expect("ready");
     let t0 = Instant::now();
@@ -864,6 +864,11 @@ async fn a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once(
     assert!(t0.elapsed() < Duration::from_secs(3), "answered at the kill, not at the 5 s limit: {:?}", t0.elapsed());
     let status = p.exited().await.expect("the proxy was ended");
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+/// The file a side process writes itself into, in the place of its cgroup's.
+fn bounds(cgroup: &Path) -> hostside_runner::os::Bounds {
+    hostside_runner::os::Bounds { cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap() }
 }
 
 /// The fake proxy started under the name `hostside-fake-proxy-<as>` (a symlink in `dir`), with
@@ -882,7 +887,7 @@ fn fake_proxy_as(dir: &Path, r#as: &str) -> (ProxySpec, std::os::unix::net::Unix
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
-        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+        bounds: bounds(&cgroup),
     };
     (spec, listener)
 }
@@ -971,7 +976,7 @@ async fn a_swap_the_proxy_does_not_confirm_kills_it_and_its_guest() {
     let (spawner, _thread) = hostside_runner::spawner::Spawner::new();
     let (spec, _listener) = fake_proxy_as(dir.path(), "mute");
     let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-    let guest_pidfd = Arc::new(hostside_runner::linux::Pidfd::open(guest.id()).unwrap());
+    let guest_pidfd = Arc::new(hostside_runner::os::Pidfd::open(guest.id()).unwrap());
     let (guest_tx, guest_rx) = tokio::sync::watch::channel(None);
     let waiter = std::thread::spawn(move || {
         let _ = guest_tx.send(Some(guest.wait().ok()));
@@ -1040,10 +1045,10 @@ async fn a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it() {
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
-        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+        bounds: bounds(&cgroup),
     };
     let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-    let guest_pidfd = Arc::new(hostside_runner::linux::Pidfd::open(guest.id()).unwrap());
+    let guest_pidfd = Arc::new(hostside_runner::os::Pidfd::open(guest.id()).unwrap());
     let (guest_tx, guest_rx) = tokio::sync::watch::channel(None);
     let waiter = std::thread::spawn(move || {
         let _ = guest_tx.send(Some(guest.wait().ok()));
@@ -1080,7 +1085,7 @@ async fn a_proxy_whose_start_fails_is_killed_and_reaped_before_the_error() {
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         listener: listener.as_raw_fd(),
-        cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap(),
+        bounds: bounds(&cgroup),
     };
     let t0 = Instant::now();
     let started = ProxyProcess::start(&spawner, spec, &Policy::default()).await;
@@ -1247,14 +1252,14 @@ async fn a_failed_create_whose_process_survives_keeps_its_record_so_a_restart_ke
     assert_eq!(status, 404, "a create that failed is no guest");
     // A restart with the process still in its cgroup, its uid hidden: its slot alone is kept.
     let hidden = 0x3fff_fff0;
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile_with_stale_for_test(vec![("c".to_string(), vec![hidden])]);
     assert_eq!(rt2.slots_held(), vec![None, Some("c".to_string()), None], "that slot, not every slot");
     assert!(rt2.get("c").is_err(), "still no guest");
     assert!(rt2.get("a").is_ok());
     assert!(record.exists(), "and the record stays for the next restart");
     // A restart once the process is gone: the record goes, and so does the slot.
-    let rt3 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt3 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt3.reconcile();
     assert_eq!(rt3.slots_free(), 3);
     assert!(!dir.path().join("state/vms/c").exists());
@@ -1837,7 +1842,7 @@ async fn bundle_and_entrypoint_are_validated_and_forwarded() {
     cfg.bundles.insert("bot-runtime".into(), bundle_file.clone());
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());
@@ -2071,7 +2076,7 @@ fn setup_with_cap(
     cfg.cap_service_uid = Some(hostside_runner::config::Uid::Number(unsafe { libc::geteuid() }));
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());
@@ -2640,7 +2645,7 @@ fn empty_grants_fast_path_works_without_cap_config() {
     std::fs::create_dir_all(&state).unwrap();
     let sock = dir.path().join("api.sock");
     let cfg = Config::for_tests(state, sock.clone(), Limits::default());
-    let rt = Runtime::new(Arc::new(cfg), Arc::new(FakeLauncher::new()), None);
+    let rt = Runtime::new(Arc::new(cfg), Arc::new(FakeLauncher::new()));
     rt.reconcile();
     let rt_handle = tokio::runtime::Runtime::new().unwrap();
     let listener = rt_handle.block_on(async { tokio::net::UnixListener::bind(&sock).unwrap() });
@@ -3293,7 +3298,7 @@ async fn a_restart_keeps_the_kept_consoles_in_their_time() {
     let sock2 = dir.path().join("api2.sock");
     let mut cfg = Config::for_tests(state.clone(), sock2.clone(), Limits::default());
     cfg.limits.mem_budget_mib = 1 << 20;
-    let rt2 = Runtime::new(Arc::new(cfg), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(Arc::new(cfg), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     assert_eq!(std::fs::read_dir(state.join("kept")).unwrap().count(), 2, "the broken entries went, the half-kept one was finished");
     let read = rt2.console("v-1", None).unwrap();
@@ -3456,7 +3461,7 @@ async fn a_sealed_guest_never_starts_again() {
     // A runner that restarts on the same state: still sealed, still never started.
     server.abort();
     let fake2 = Arc::new(FakeLauncher::new());
-    let rt2 = Runtime::new(rt.cfg.clone(), fake2 as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(rt.cfg.clone(), fake2 as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     let sock2 = dir.path().join("api2.sock");
     let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
@@ -3652,7 +3657,7 @@ async fn a_seal_survives_a_restart() {
     assert_eq!(seal(&sock, "g").0, 200);
     server.abort();
     // The same state directory, a runner that starts anew.
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     let sock2 = dir.path().join("api2.sock");
     let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
@@ -3992,7 +3997,7 @@ async fn a_record_from_before_reads_image_null() {
     object.remove("image");
     object.remove("sealed");
     std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     let sock2 = dir.path().join("api2.sock");
     let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
@@ -4058,7 +4063,7 @@ async fn a_restart_takes_the_disk_files_length_when_it_is_longer_than_its_record
     server.abort();
     let disk = dir.path().join("state/vms/g/work.ext4");
     std::fs::OpenOptions::new().write(true).open(&disk).unwrap().set_len(160 << 20).unwrap();
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     assert_eq!(rt2.get("g").unwrap().meta().disk_size_bytes, 160u64 << 20);
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("state/vms/g/meta.json")).unwrap()).unwrap();

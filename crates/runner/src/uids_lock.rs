@@ -180,7 +180,7 @@ mod tests {
     use std::process::Command;
 
     fn temp_dir() -> tempfile::TempDir {
-        if crate::linux::is_root() {
+        if crate::os::is_root() {
             tempfile::tempdir_in("/root").unwrap()
         } else {
             tempfile::tempdir().unwrap()

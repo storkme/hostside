@@ -53,7 +53,7 @@ async fn a_call_with_the_brokers_request_id_is_logged_with_it() {
     let sock = dir.path().join("api.sock");
     let cfg = Arc::new(Config::for_tests(state, sock.clone(), Limits::default()));
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());

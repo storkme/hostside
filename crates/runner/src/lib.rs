@@ -7,12 +7,12 @@
 //! logged (G-9).
 //!
 //! Modules: [`config`] (the TOML and its checks), [`id`] (ids and names),
-//! [`linux`] (the syscalls), [`cgroup`] (the subtree), [`jail`] and
+//! [`os`] (the system calls; [`linux`] what Linux alone has), [`cgroup`] (the subtree), [`jail`] and
 //! [`vmconfig`] (what the jailer takes), [`agent`] (the ready probe and
 //! `halt`), [`proxy`] (the proxy's process), [`console`] (the serial port),
 //! [`kept`] (what a delete keeps: the console, for the broker's retention),
 //! [`spawner`] (the one thread that forks), [`meta`] (the record),
-//! [`launcher`] (what boots a guest: real and fake), [`runtime`] (turns,
+//! [`launcher`] (what boots a guest, and the fake), [`firecracker`] (the real one), [`runtime`] (turns,
 //! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface),
 //! [`uids_lock`] (the range of capability uids, held from the start to the exit).
 
@@ -26,12 +26,14 @@ pub mod cgroup;
 pub mod config;
 pub mod console;
 pub mod error;
+pub mod firecracker;
 pub mod id;
 pub mod image;
 pub mod jail;
 pub mod kept;
 pub mod launcher;
 pub mod linux;
+pub mod os;
 pub mod meta;
 pub mod proxy;
 pub mod records;

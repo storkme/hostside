@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn test_dir() -> tempfile::TempDir {
-    if hostside_runner::linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+    if hostside_runner::os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
 }
 
 /// The first line of stdout when the run is not root's: taken off before a test looks, as
@@ -309,7 +309,7 @@ fn the_runners_own_check_runs_as_its_program_does() {
         "{out}"
     );
     assert!(out.contains(GATEWAY_SKIPPED), "{out}");
-    if hostside_runner::linux::is_root() {
+    if hostside_runner::os::is_root() {
         // The files are root's, as the runner's check wants them: the runner passes, and the
         // comparison runs. The runner has no cap_service_uid, and the client has a grant.
         assert!(
@@ -350,9 +350,9 @@ fn the_gateways_file_is_judged_by_its_users() {
     let gateway = write(dir.path(), "gateway.toml", GATEWAY);
     // The file is the gateway's user's: root gives it to a uid of its own (an install's gateway
     // has one); without root it stays this test's, which is the user named then.
-    let gateway_user = if hostside_runner::linux::is_root() {
+    let gateway_user = if hostside_runner::os::is_root() {
         let uid = 930_000;
-        hostside_runner::linux::chown(&dir.path().join("gateway.toml"), uid, uid).unwrap();
+        hostside_runner::os::chown(&dir.path().join("gateway.toml"), uid, uid).unwrap();
         uid
     } else {
         std::fs::metadata(dir.path()).unwrap().uid()

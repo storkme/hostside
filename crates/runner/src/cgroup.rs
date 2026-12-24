@@ -12,13 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::linux;
+use crate::spawner::{CGROUP_KILL_WAIT, GUEST_KILL_WAIT};
 
 pub const ROOT: &str = "/sys/fs/cgroup";
 const CONTROLLERS: &str = "+cpu +memory +pids";
-/// How long to poll `cgroup.events` (`populated 0`) after writing `cgroup.kill`.
-pub const CGROUP_KILL_WAIT: Duration = Duration::from_secs(2);
-/// The same for `guests/<id>`: as long as a guest's process is waited for after its SIGKILL.
-pub const GUEST_KILL_WAIT: Duration = crate::spawner::KILL_WAIT;
 /// A proxy's `pids.max`, as docs/runner.md gives it; its `memory.max` is `limits.proxy_mem_mib`.
 pub const PROXY_PIDS_MAX: u64 = 32;
 /// A capability front's `pids.max`; its `memory.max` is `limits.cap_front_mem_mib`.

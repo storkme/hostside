@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
-use crate::linux;
+use crate::os;
 use crate::vmconfig::AGENT_PORT;
 
 /// The most one probe's frame may hold: the agent's `ready` is a few dozen bytes.
@@ -61,7 +61,7 @@ impl std::fmt::Display for AgentError {
 /// Where a guest's agent answers, and who must be at the other end: the guest's Firecracker,
 /// the process the runner forked for the jailer (which execs Firecracker in place: no
 /// `--new-pid-ns`, no `--daemonize`), as the slot's uid and gid. The path is walked with that
-/// uid's filesystem credentials, never root's (`linux::connect_unix_as`).
+/// uid's filesystem credentials, never root's (`os::connect_unix_as`).
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     /// `…/root/v.sock`, in the jail's root, which is the guest's.
@@ -71,7 +71,7 @@ pub struct Endpoint {
     pub gid: u32,
     /// The process's descriptor, when the runner holds one: the peer's pid is checked to be
     /// still that process's (not reaped, so not reused) after `SO_PEERCRED` named it.
-    pub pidfd: Option<Arc<linux::Pidfd>>,
+    pub pidfd: Option<Arc<os::Pidfd>>,
 }
 
 impl Endpoint {
@@ -86,8 +86,8 @@ impl Endpoint {
 fn connect_checked(ep: &Endpoint) -> Result<std::os::unix::net::UnixStream, AgentError> {
     let dir = ep.path.parent().ok_or(AgentError::Bad("a vsock path with no directory"))?;
     let name = ep.path.file_name().ok_or(AgentError::Bad("a vsock path with no name"))?;
-    let fd = linux::connect_unix_as(dir, name, ep.uid, ep.gid)?;
-    let peer = linux::peer_cred(fd.as_raw_fd())?;
+    let fd = os::connect_unix_as(dir, name, ep.uid, ep.gid)?;
+    let peer = os::peer_cred(fd.as_raw_fd())?;
     let reaped = ep.pidfd.as_ref().map(|p| !p.unreaped()).unwrap_or(false);
     if peer.pid < 0 || peer.pid as u32 != ep.pid || peer.uid != ep.uid || peer.gid != ep.gid || reaped {
         tracing::error!(expected_pid = ep.pid, peer_pid = peer.pid, peer_uid = peer.uid, uid = ep.uid, reaped, "the guest's vsock is served by another process: closed unwritten");
@@ -483,7 +483,7 @@ mod tests {
         });
         // The guest's process: another process than the one serving the socket.
         let mut guest = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let pidfd = Arc::new(linux::Pidfd::open(guest.id()).unwrap());
+        let pidfd = Arc::new(os::Pidfd::open(guest.id()).unwrap());
         let ep = Endpoint { pid: guest.id(), pidfd: Some(pidfd.clone()), ..Endpoint::own(vsock.clone()) };
         let e = connect(&ep, Duration::from_secs(2)).await.unwrap_err();
         assert!(matches!(e, AgentError::NotTheGuest), "{e}");
@@ -517,9 +517,9 @@ mod tests {
         assert!(matches!(e, AgentError::NotTheGuest), "{e}");
         assert_eq!(served.await.unwrap(), b"");
         // The thread that connected gave its filesystem credentials back; this one never had others.
-        assert_eq!(linux::fsuid_now(), unsafe { libc::geteuid() });
+        assert_eq!(os::fsuid_now(), os::euid());
         // A uid this process may not take for its walk is a failure, never a walk as root.
-        if !linux::is_root() {
+        if !os::is_root() {
             let ep = Endpoint { uid: unsafe { libc::getuid() } + 1, ..Endpoint::own(jail.join("v.sock")) };
             let e = connect(&ep, Duration::from_secs(2)).await.unwrap_err();
             assert!(matches!(e, AgentError::Io(ref io) if io.kind() == io::ErrorKind::PermissionDenied), "{e}");

@@ -22,7 +22,7 @@ docs = ["docs/runner.md"]
 enforcers = ["crates/runner/src/api.rs", "crates/runner/src/linux.rs"]
 oracle = "A peer with a different UID cannot make a runner API request."
 status = "enforced"
-tests = ["crates/runner/src/linux.rs::a_private_socket_is_0600_from_its_bind_and_listens"]
+tests = ["crates/runner/src/os.rs::a_private_socket_is_0600_from_its_bind_and_listens"]
 
 [[contract]]
 id = "SEC-ID-03"
@@ -142,7 +142,7 @@ domain = "vm"
 claim = "Proxy and capability front use separate unprivileged identities and cgroups from the VM."
 attacker = ["guest_root", "hostile_tool"]
 docs = ["docs/runner.md"]
-enforcers = ["crates/runner/src/linux.rs", "crates/runner/src/launcher.rs", "crates/runner/src/config.rs"]
+enforcers = ["crates/runner/src/linux.rs", "crates/runner/src/os.rs", "crates/runner/src/launcher.rs", "crates/runner/src/firecracker.rs", "crates/runner/src/config.rs"]
 oracle = "Overlapping proxy and VM UID pools are rejected before launch."
 status = "known_gap"
 tests = ["crates/runner/src/config.rs::checks_refuse_the_wrong_values", "crates/runner/src/config.rs::cap_config_validation", "scripts/kvm_proof.sh"]
@@ -518,7 +518,7 @@ domain = "state"
 claim = "A guest is stopped if its proxy or capability front dies."
 attacker = ["guest_root"]
 docs = ["docs/runner.md"]
-enforcers = ["crates/runner/src/proxy.rs", "crates/runner/src/launcher.rs", "crates/runner/src/runtime.rs"]
+enforcers = ["crates/runner/src/proxy.rs", "crates/runner/src/launcher.rs", "crates/runner/src/firecracker.rs", "crates/runner/src/runtime.rs"]
 oracle = "Killing the proxy process causes the corresponding guest to stop."
 status = "known_gap"
 tests = ["crates/runner/tests/api.rs::a_swap_the_proxy_does_not_confirm_kills_it_and_its_guest", "crates/runner/tests/api.rs::a_proxy_that_floods_the_runner_is_killed_and_its_guest_with_it", "crates/runner/tests/api.rs::a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once"]

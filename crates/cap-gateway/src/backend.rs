@@ -13,6 +13,7 @@
 //! No credential is attached: a tool holds its own.
 
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
@@ -282,10 +283,7 @@ pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capab
     };
     let pinned = crate::own::open_client_dir(dir, gateway_uid).map_err(|_| unavailable())?;
     let md = pinned.metadata().map_err(|_| unavailable())?;
-    let socket_fd = rustix::fs::openat(&pinned, socket, rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).map_err(|_| unavailable())?;
-    let stat = rustix::fs::fstat(&socket_fd).map_err(|_| unavailable())?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Socket { return Err(unavailable()); }
-    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", socket_fd.as_raw_fd()));
+    let (path, _socket_fd) = own_socket(&pinned, socket).map_err(|_| unavailable())?.ok_or_else(unavailable)?;
     let stream = tokio::select! {
         biased;
         _ = cancelled(cancel) => return Err(REVOKED),
@@ -304,6 +302,27 @@ pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capab
         return Err(UPSTREAM_ERROR);
     }
     Ok(Box::new(stream))
+}
+
+/// The name to connect to for `socket` in the pinned directory, and what must stay open while
+/// it is used; None if a link or anything else but a socket is there.
+#[cfg(target_os = "linux")]
+fn own_socket(pinned: &std::fs::File, socket: &Path) -> std::io::Result<Option<(std::path::PathBuf, std::os::fd::OwnedFd)>> {
+    let socket_fd = rustix::fs::openat(pinned, socket, rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
+    let stat = rustix::fs::fstat(&socket_fd)?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Socket { return Ok(None); }
+    Ok(Some((std::path::PathBuf::from(format!("/proc/self/fd/{}", socket_fd.as_raw_fd())), socket_fd)))
+}
+
+/// macOS cannot open a socket's file, so it cannot pin one: the name is the pinned directory's
+/// own path and the socket's. The client may put a link there after the look. The connection it
+/// gets that way is closed unwritten, since the peer must have the directory's uid; what is lost
+/// against Linux is that a socket of somebody else's sees a connection come and go.
+#[cfg(not(target_os = "linux"))]
+fn own_socket(pinned: &std::fs::File, socket: &Path) -> std::io::Result<Option<(std::path::PathBuf, ())>> {
+    let stat = rustix::fs::statat(pinned, socket, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Socket { return Ok(None); }
+    Ok(Some((crate::config::path_of(pinned)?.join(socket), ())))
 }
 
 fn same_uid(directory_uid: u32, peer_uid: u32) -> bool {

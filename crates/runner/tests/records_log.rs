@@ -60,7 +60,7 @@ async fn the_runner_logs_nothing_of_a_sessions_connection_records() {
     records.finish();
     assert!(records.lost(), "the second row is not the proxy's: lost, and still the first is kept");
     fake.set(|b| b.connections = records);
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());

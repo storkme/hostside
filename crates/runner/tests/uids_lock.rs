@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn test_dir() -> tempfile::TempDir {
-    if hostside_runner::linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+    if hostside_runner::os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
 }
 
 /// The files a jail is built from, the state directory under `dir`, and the TOML that names
@@ -52,7 +52,7 @@ fn config_with_capabilities(dir: &Path, gateway_dir: &Path, slots: u16) -> Strin
 
 #[test]
 fn a_runner_whose_uid_range_is_held_refuses_to_start_before_anything_else() {
-    if !hostside_runner::linux::is_root() {
+    if !hostside_runner::os::is_root() {
         eprintln!("skipping: the runner refuses a non-root start before it reaches the lock");
         return;
     }
@@ -90,6 +90,6 @@ fn check_config_takes_no_lock() {
     let _held = hostside_runner::uids_lock::lock_range(&gateway, 920000, 8).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_hostside-runner")).arg("--check-config").arg(&file).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.success(), hostside_runner::linux::is_root(), "{err}");
+    assert_eq!(out.status.success(), hostside_runner::os::is_root(), "{err}");
     assert!(!err.contains("runner-uids.lock"), "{err}");
 }

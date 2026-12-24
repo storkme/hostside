@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn test_dir() -> tempfile::TempDir {
-    if hostside_runner::linux::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+    if hostside_runner::os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
 }
 
 /// The files a jail is built from and the state directory under `dir`, and the TOML that names
@@ -71,7 +71,7 @@ fn check_config_refuses_the_capability_keys_on_any_host() {
     let (code, out, err) = check(dir.path(), &format!("{base}cap_service_uid = \"hostside-no-such-user\"\n{QUIET_LIMITS}"));
     assert_eq!((code, out.as_str()), (Some(1), ""));
     assert!(!err.contains("cap_uid_base"), "{err}");
-    if hostside_runner::linux::is_root() {
+    if hostside_runner::os::is_root() {
         assert_eq!(err, "hostside-runner: cap_service_uid: hostside-no-such-user: no user named hostside-no-such-user\n");
     }
 
@@ -115,7 +115,7 @@ fn check_config_refuses_the_capability_keys_on_any_host() {
 
 #[test]
 fn check_config_prints_the_capability_settings_in_force_as_root() {
-    if !hostside_runner::linux::is_root() {
+    if !hostside_runner::os::is_root() {
         eprintln!("skipping: the files a jail is built from are judged against root, and this test's are not");
         return;
     }

@@ -29,7 +29,6 @@
 //! (`claim_then_set`).
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::CommandExt;
@@ -46,7 +45,7 @@ use tokio::net::UnixStream;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::linux::{Pidfd, ProxyDrop};
+use crate::os::{Bounds, Pidfd, Privileges, ProxyDrop};
 use crate::meta::CapCounts;
 use crate::proxy::{
     drain_stderr, end_unstarted, read_line_bounded, StderrCounts, EXIT_TIMEOUT, QUEUE_MAX,
@@ -132,7 +131,7 @@ pub struct CapFrontSpec {
     pub uid: u32,
     pub gid: u32,
     pub listener: RawFd,
-    pub cgroup_procs: CString,
+    pub bounds: Bounds,
 }
 
 pub struct CapFrontProcess {
@@ -147,20 +146,20 @@ pub struct CapFrontProcess {
 
 impl CapFrontProcess {
     pub async fn start(spawner: &Spawner, spec: CapFrontSpec) -> Result<CapFrontProcess, CapFrontError> {
-        let CapFrontSpec { path, front_sock, uid, gid, listener, cgroup_procs } = spec;
+        let CapFrontSpec { path, front_sock, uid, gid, listener, bounds } = spec;
         let mut cmd = Command::new(&path);
         cmd.arg("--front").arg(&front_sock);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // No environment: nothing of the runner's own reaches the front.
         cmd.env_clear();
-        let nofile = crate::linux::nofile_for_child().map_err(CapFrontError::Spawn)?;
+        let nofile = crate::os::nofile_for_child().map_err(CapFrontError::Spawn)?;
         let drop = ProxyDrop {
             uid,
             gid,
             fd3: listener,
-            cgroup_procs,
+            bounds,
             parent_pid: spawner.parent_pid(),
-            cap_last_cap: crate::linux::cap_last_cap(),
+            privileges: Privileges::prepare(),
             nofile,
         };
         // Safety: async-signal-safe syscalls alone in pre_exec.
@@ -2513,7 +2512,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         // Set out of order, so the order of the sets after the claim is the slots', not the calls'.
         reg.set_menu(2, 920002, principal("sw-2"), serde_json::json!({ "git.push": {} })).await.unwrap();
         reg.set_menu(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": { "limits": { "per_day": 3 } } })).await.unwrap();
@@ -2564,8 +2563,8 @@ mod tests {
         let (sock_a, sock_b) = (dir.path().join("register-a.sock"), dir.path().join("register-b.sock"));
         let (stop_a, task_a) = standin(&sock_a, &st);
         let (stop_b, task_b) = standin(&sock_b, &st);
-        let a = CapRegistry::new(sock_a.clone(), Some(crate::linux::euid()));
-        let b = CapRegistry::new(sock_b.clone(), Some(crate::linux::euid()));
+        let a = CapRegistry::new(sock_a.clone(), Some(crate::os::euid()));
+        let b = CapRegistry::new(sock_b.clone(), Some(crate::os::euid()));
         a.set_menu(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
         b.set_menu(0, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} })).await.unwrap();
         wait_for("both registries claimed", || st.lock().unwrap().claims.len() == 2).await;
@@ -2601,7 +2600,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let grants = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(48 * 1024))] } } });
         let one = SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: grants.clone(), own: None }.line();
         let one = serde_json::to_vec(&one).unwrap().len();
@@ -2642,7 +2641,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let grants = serde_json::json!({ "git.push": { "scope": { "repos": ["acme/secret-scope-value"] } } });
         for slot in 0..3u16 {
             reg.set_menu(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), grants.clone()).await.unwrap();
@@ -2730,7 +2729,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         for slot in 0..2u16 {
             reg.set_menu(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), serde_json::json!({ "git.push": {} })).await.unwrap();
         }
@@ -2766,7 +2765,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         for slot in 0..6u16 {
             reg.set_menu(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), serde_json::json!({ "git.push": {} })).await.unwrap();
         }
@@ -2817,7 +2816,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn { claim_error: Some("unknown op"), ..Default::default() }));
         let (_stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let (err, log) = logged(async {
             reg.set_menu(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap_err()
         })
@@ -2869,11 +2868,11 @@ mod tests {
         let (_stop_tx, task) = standin(&sock, &st);
         let grants = serde_json::json!({ "git.push": { "scope": { "repos": ["acme/secret-scope-value"] } } });
         // Runner A holds the registration, a slot of its own registered.
-        let mut a = Some(CapRegistry::new(sock.clone(), Some(crate::linux::euid())));
+        let mut a = Some(CapRegistry::new(sock.clone(), Some(crate::os::euid())));
         a.as_ref().unwrap().set_menu(0, 920000, principal("sw-a"), grants.clone()).await.unwrap();
         assert_eq!(StandIn::held(&st.lock().unwrap()), vec![(0, 1, 0)]);
         // Runner B: another registry, which is another process as far as the gateway can tell.
-        let b = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let b = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let ((first, second), log) = logged(async {
             let first = b.set_menu(0, 920001, principal("sw-b"), grants.clone()).await.map(|_| ());
             // B's loop keeps trying: a connection a try, every one refused.
@@ -2922,7 +2921,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         for slot in 0..2u16 {
             reg.set_menu(slot, 920000 + u32::from(slot), principal(&format!("sw-{slot}")), serde_json::json!({ "git.push": {} })).await.unwrap();
         }
@@ -2961,7 +2960,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (_stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         reg.set_menu(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
         let huge = serde_json::json!({ "git.push": { "scope": { "repos": [format!("acme/{}", "r".repeat(LINE_MAX))] } } });
         let err = reg.set_menu(0, 920000, principal("sw-0"), huge).await.unwrap_err();
@@ -2989,7 +2988,7 @@ mod tests {
         let mut active = BTreeMap::new();
         active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: huge, own: None });
         active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 4, counts_lost: false, principal: principal("sw-1"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: None });
-        let (res, log) = logged(async { connect_and_claim(&sock, Some(crate::linux::euid()), 7, &mut active).await }).await;
+        let (res, log) = logged(async { connect_and_claim(&sock, Some(crate::os::euid()), 7, &mut active).await }).await;
         assert!(res.is_ok(), "the sequence finished");
         let s = st.lock().unwrap();
         assert_eq!(s.conns, vec![vec!["claim", "clear", "set"]], "the oversized set is not sent; its slot is cleared, and the next goes on");
@@ -3165,7 +3164,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let part = own_part_for_test("k9");
         // What no line of the runner's may hold: the word that is merely plain, the part's own
         // marks, a place's text, a forged line, a quote and a character out of ASCII.
@@ -3231,7 +3230,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (_stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         // A `clear` answered: the registry's connection is made and claimed before the line
         // to drop is counted, whatever the stand-in has seen first.
         assert!(!reg.clear_status(2).await.1, "slot 2 was never registered");
@@ -3573,7 +3572,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop1, task1) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         reg.set(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} }), OwnArg::Replace(None, vec![])).await.unwrap();
         // Gateway restarts: drops the connection (EOF) and comes back with an empty table.
         stop1.send(true).unwrap();
@@ -3768,7 +3767,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock, Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock, Some(crate::os::euid()));
         let part = own_part_for_test("original");
         reg.set(0, 920000, principal("sw-0"), serde_json::json!({}), OwnArg::Replace(Some(part.clone()), vec![])).await.unwrap();
         let keys = renewal(&part, serde_json::json!({"search":"OWN-RENEW-KEY-a1"}));
@@ -3836,7 +3835,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock, Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock, Some(crate::os::euid()));
         let old = own_part_for_test("original");
         let keys = renewal(&old, serde_json::json!({"search":"OWN-RENEW-KEY-a1"}));
         let grants = serde_json::json!({});
@@ -3911,7 +3910,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let part = own_part_for_test("k1");
 
         // 1. The create's set: the part as it came, beside the grants; a partless slot: null.
@@ -3986,7 +3985,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         let part = own_part_for_test("k2");
 
         // 1. Slot 0 holds a part; the connection drops on the revoke's line (the third of connection
@@ -4051,7 +4050,7 @@ mod tests {
         let huge = OwnPart::of_body(Some(serde_json::json!({ "upstreams": { "search": { "kind": "http", "base": format!("https://{}.", "h".repeat(LINE_MAX)) } } }))).unwrap().unwrap();
         let line = SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: serde_json::json!({}), own: Some(huge.clone()) }.line();
         assert!(serde_json::to_vec(&line).unwrap().len() > LINE_MAX);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
 
         // 1. A create's set over the limit: not sent, and the call fails as any registration the
         //    gateway did not take; nothing is written.
@@ -4080,7 +4079,7 @@ mod tests {
         let mut active = BTreeMap::new();
         active.insert(0, SlotReg { slot: 0, uid: 920000, generation: 1, counts_lost: false, principal: principal("sw-0"), own_grants: vec![], grants: serde_json::json!({}), own: Some(huge) });
         active.insert(1, SlotReg { slot: 1, uid: 920001, generation: 1, counts_lost: false, principal: principal("sw-1"), own_grants: vec![], grants: serde_json::json!({ "git.push": {} }), own: None });
-        let (res, log) = logged(async { connect_and_claim(&sock2, Some(crate::linux::euid()), 7, &mut active).await }).await;
+        let (res, log) = logged(async { connect_and_claim(&sock2, Some(crate::os::euid()), 7, &mut active).await }).await;
         let e = res.as_ref().err().map(ToString::to_string);
         assert!(res.is_ok(), "{e:?}");
         let s = st2.lock().unwrap();
@@ -4101,7 +4100,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         reg.set_menu(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
         reg.set_menu(1, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} })).await.unwrap();
         assert_eq!(StandIn::held(&st.lock().unwrap()), vec![(0, 1, 0), (1, 2, 0)]);
@@ -4177,7 +4176,7 @@ mod tests {
         let sock = dir.path().join("register.sock");
         let st = Arc::new(Mutex::new(StandIn::default()));
         let (stop_tx, task) = standin(&sock, &st);
-        let reg = CapRegistry::new(sock.clone(), Some(crate::linux::euid()));
+        let reg = CapRegistry::new(sock.clone(), Some(crate::os::euid()));
         reg.set_menu(0, 920000, principal("sw-0"), serde_json::json!({ "git.push": {} })).await.unwrap();
         reg.set_menu(1, 920001, principal("sw-1"), serde_json::json!({ "git.push": {} })).await.unwrap();
         {

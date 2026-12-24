@@ -101,10 +101,10 @@ fn setup(name: &str, reg_sock: PathBuf, front_sock: PathBuf) -> (tempfile::TempD
     cfg.cap_uid_base = Some(920000);
     cfg.cap_front_sock = Some(front_sock);
     cfg.cap_register_sock = Some(reg_sock);
-    cfg.cap_service_uid = Some(hostside_runner::config::Uid::Number(hostside_runner::linux::euid()));
+    cfg.cap_service_uid = Some(hostside_runner::config::Uid::Number(hostside_runner::os::euid()));
     let cfg = Arc::new(cfg);
     let fake = Arc::new(FakeLauncher::new());
-    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>, None);
+    let rt = Runtime::new(cfg, fake.clone() as Arc<dyn hostside_runner::launcher::Launcher>);
     rt.reconcile();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = api::router(rt.clone());

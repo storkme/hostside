@@ -12,7 +12,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::Slot;
-use crate::linux;
+use crate::os;
 use crate::vmconfig;
 
 #[derive(Clone, Debug)]
@@ -71,7 +71,7 @@ impl Jail {
         let id = self.dir.file_name().and_then(|n| n.to_str()).expect("a jail's directory is named by its id");
         // `<state_dir>/jail/firecracker`: root's, made at the start; trusted down to here.
         fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
-        let base = linux::Dir::open(base)?;
+        let base = os::Dir::open(base)?;
         let dir = base.make_dir(id, 0o700).map_err(|e| io::Error::new(e.kind(), format!("the jail's directory: {e}")))?;
         let root = dir.make_dir("root", 0o700)?;
         // `/dev` is root's 0755: the guest walks it to its nodes and writes nothing there.
@@ -114,10 +114,10 @@ impl Jail {
 
     /// The disk's owner and mode while the guest is stopped: root's, 0600.
     pub fn park_disk(disk: &Path) -> io::Result<()> {
-        if linux::is_root() {
-            linux::chown(disk, 0, 0)?;
+        if os::is_root() {
+            os::chown(disk, 0, 0)?;
         }
-        linux::chmod(disk, 0o600)
+        os::chmod(disk, 0o600)
     }
 }
 

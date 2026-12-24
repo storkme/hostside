@@ -217,6 +217,31 @@ impl Lines {
     }
 }
 
+/// Whether fd 3, a socket, is a Unix one.
+#[cfg(target_os = "linux")]
+fn fd3_is_unix() -> io::Result<bool> {
+    let (mut domain, mut len) = (0 as libc::c_int, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+    // SAFETY: an int and its length, both this frame's.
+    if unsafe { libc::getsockopt(3, libc::SOL_SOCKET, libc::SO_DOMAIN, &mut domain as *mut libc::c_int as *mut libc::c_void, &mut len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(domain == libc::AF_UNIX)
+}
+
+/// The same where there is no `SO_DOMAIN` (macOS): the family of the name it is bound to.
+#[cfg(not(target_os = "linux"))]
+fn fd3_is_unix() -> io::Result<bool> {
+    // SAFETY: an all-zero `sockaddr_storage` is a valid one; it and its length are this frame's.
+    unsafe {
+        let mut name: libc::sockaddr_storage = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if libc::getsockname(3, &mut name as *mut libc::sockaddr_storage as *mut libc::sockaddr, &mut len) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(libc::c_int::from(name.ss_family) == libc::AF_UNIX)
+    }
+}
+
 /// `fd 3`, which must be a listening Unix stream socket bound by the runner.
 fn fd3() -> io::Result<UnixListener> {
     unsafe {
@@ -245,17 +270,25 @@ fn fd3() -> io::Result<UnixListener> {
             }
             Ok(())
         };
-        get(libc::SO_DOMAIN, &mut value)?;
-        if value != libc::AF_UNIX {
+        if !fd3_is_unix()? {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not a Unix socket"));
         }
         get(libc::SO_TYPE, &mut value)?;
         if value != libc::SOCK_STREAM {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not a stream socket"));
         }
-        get(libc::SO_ACCEPTCONN, &mut value)?;
-        if value != 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not listening"));
+        #[cfg(target_os = "linux")]
+        {
+            get(libc::SO_ACCEPTCONN, &mut value)?;
+            if value != 1 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "fd 3 is not listening"));
+            }
+        }
+        // macOS does not say of a Unix socket whether it listens. Asked again, a listening one goes
+        // on as it was, and one with no name or with a peer refuses.
+        #[cfg(not(target_os = "linux"))]
+        if libc::listen(3, 128) != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(UnixListener::from_raw_fd(3))
     }

@@ -639,11 +639,11 @@ impl axum::serve::Listener for CheckedListener {
 /// `SO_PEERCRED` check, as hostside-proxy binds its own.
 pub async fn bind(cfg: &Config) -> std::io::Result<CheckedListener> {
     let path = cfg.listen.path.as_path();
-    let uid = crate::linux::resolve_uid(&cfg.listen.uid)?;
-    let gid = crate::linux::resolve_gid(&cfg.listen.uid, uid)?;
+    let uid = crate::os::resolve_uid(&cfg.listen.uid)?;
+    let gid = crate::os::resolve_gid(&cfg.listen.uid, uid)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        crate::linux::chmod(parent, 0o755)?;
+        crate::os::chmod(parent, 0o755)?;
     }
     if path.exists() {
         match UnixStream::connect(path).await {
@@ -653,10 +653,10 @@ pub async fn bind(cfg: &Config) -> std::io::Result<CheckedListener> {
             Err(_) => std::fs::remove_file(path)?,
         }
     }
-    let listener = UnixListener::from_std(crate::linux::bind_unix_private(path)?)?;
+    let listener = UnixListener::from_std(crate::os::bind_unix_private(path)?)?;
     // By the path: the socket's own inode is not the file's, and the path is what is checked.
-    if crate::linux::is_root() {
-        crate::linux::chown(path, uid, gid)?;
+    if crate::os::is_root() {
+        crate::os::chown(path, uid, gid)?;
     }
     tracing::info!(path = %path.display(), uid, "listening for the broker alone");
     Ok(CheckedListener { inner: listener, uid, refused: Arc::new(AtomicU64::new(0)) })

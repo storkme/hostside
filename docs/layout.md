@@ -8,7 +8,8 @@ repository root.
 |---|---|
 | `crates/broker/src/config.rs` | config: runners, clients, listeners, cap groups, profiles, sizes, and a grant's `limits` read by the gateway's keys (`GrantLimits`, the gateway's `Limits` in a second crate) |
 | `crates/broker/src/rules.rs` | IDs, create's forced and refused fields, switch rules, the secret-shape check, a client's paths in the guest's terms |
-| `crates/broker/src/api.rs` | the `/v1` API: routing, the sandbox and command objects, create, commands and their lines, waits, logs, files, resume, notices, status |
+| `crates/broker/src/api.rs` | the `/v1` API: routing, the sandbox and command objects, create, commands and their lines, waits, logs, resume, notices, status |
+| `crates/broker/src/api/` | the `/v1` calls with a file of their own: `environments.rs`; and of one sandbox, `lifecycle.rs` (delete, stop, protect, extend), `switch.rs` (profile, grants), `own_keys.rs`, `files.rs` (up and down) and `kill.rs` |
 | `crates/broker/src/runner.rs` | the runner's client: its calls, `open`, its errors mapped |
 | `crates/broker/src/agent.rs` | the agent's client over `open`: frames, its refusal words mapped |
 | `crates/broker/src/sweep.rs` | the sweep table from SPEC.md |

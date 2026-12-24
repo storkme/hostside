@@ -65,6 +65,7 @@ INTERFACE=(
   SPEC.md
   contract/
   crates/broker/src/api.rs
+  crates/broker/src/api/
   crates/broker/src/config.rs
   crates/runner/src/config.rs
   crates/cap-gateway/src/config.rs

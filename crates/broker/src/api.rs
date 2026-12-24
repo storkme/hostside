@@ -34,6 +34,11 @@ use tokio::sync::{watch, OwnedMutexGuard};
 use tracing::{error, info, warn};
 
 mod environments;
+mod files;
+mod kill;
+mod lifecycle;
+mod own_keys;
+mod switch;
 
 const JSON_BODY_MAX: usize = 1 << 20;
 const TAIL: usize = 8192;
@@ -67,7 +72,7 @@ pub struct Ctx {
     pub app: Arc<App>,
     pub client: Arc<str>,
     /// The client's uploads that may hold a body at once: as many as it may have sandboxes
-    /// (`workspaces_max`). A ceiling only: see the upload's own turn in `files_put`.
+    /// (`workspaces_max`). A ceiling only: see the upload's own turn in `files::put`.
     pub uploads: Arc<tokio::sync::Semaphore>,
 }
 
@@ -1821,6 +1826,112 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
+/// A call on one sandbox, by its method and what its path has after the name. A command's id is
+/// the path's text, not judged yet.
+enum SandboxOp<'a> {
+    Get,
+    Delete,
+    Stop,
+    Resume,
+    Extend,
+    Profile,
+    Grants,
+    OwnKeys,
+    Protected,
+    FilesPut,
+    FilesGet,
+    Cmd,
+    CmdList,
+    CmdGet(&'a str),
+    Logs(&'a str),
+    Kill(&'a str),
+    Stream,
+    Console,
+    Network,
+}
+
+impl<'a> SandboxOp<'a> {
+    /// `None` for a path there is not, and for a method its path does not take.
+    fn parse(method: &Method, rest: &[&'a str]) -> Option<Self> {
+        Some(match (method, rest) {
+            (&Method::GET, []) => Self::Get,
+            (&Method::DELETE, []) => Self::Delete,
+            (&Method::POST, ["stop"]) => Self::Stop,
+            (&Method::POST, ["resume"]) => Self::Resume,
+            (&Method::POST, ["extend"]) => Self::Extend,
+            (&Method::PUT, ["profile"]) => Self::Profile,
+            (&Method::PUT, ["grants"]) => Self::Grants,
+            (&Method::PUT, ["own", "keys"]) => Self::OwnKeys,
+            (&Method::PUT, ["protected"]) => Self::Protected,
+            (&Method::PUT, ["files"]) => Self::FilesPut,
+            (&Method::GET, ["files"]) => Self::FilesGet,
+            (&Method::POST, ["commands"]) => Self::Cmd,
+            (&Method::GET, ["commands"]) => Self::CmdList,
+            (&Method::GET, ["commands", c]) => Self::CmdGet(c),
+            (&Method::GET, ["commands", c, "logs"]) => Self::Logs(c),
+            (&Method::POST, ["commands", c, "kill"]) => Self::Kill(c),
+            (&Method::POST, ["stream"]) => Self::Stream,
+            (&Method::GET, ["console"]) => Self::Console,
+            (&Method::GET, ["network"]) => Self::Network,
+            _ => return None,
+        })
+    }
+
+    /// The call's word in the log, the metrics and the events (`Meta::op`).
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Delete => "delete",
+            Self::Stop => "stop",
+            Self::Resume => "resume",
+            Self::Extend => "extend",
+            Self::Profile => "profile",
+            Self::Grants => "grants",
+            Self::OwnKeys => "own_keys",
+            Self::Protected => "protected",
+            Self::FilesPut => "files_put",
+            Self::FilesGet => "files_get",
+            Self::Cmd => "cmd",
+            Self::CmdList => "cmd_list",
+            Self::CmdGet(_) => "cmd_get",
+            Self::Logs(_) => "logs",
+            Self::Kill(_) => "kill",
+            Self::Stream => "stream",
+            Self::Console => "console",
+            Self::Network => "network",
+        }
+    }
+}
+
+/// The caller's sandbox a call names, which is a use of it.
+fn own_row(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Row, BrokerError> {
+    let row = ctx.app.own(&ctx.client, name)?;
+    meta.sandbox = Some(row.name.clone());
+    ctx.app.touch(row.id);
+    Ok(row)
+}
+
+/// As [`own_row`], for a call that needs a running guest: logs and files live in it.
+fn running_row(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Row, BrokerError> {
+    let row = own_row(ctx, meta, name)?;
+    session(&row)?;
+    Ok(row)
+}
+
+/// A command's id, valid and the sandbox's own.
+fn command_id(app: &App, row: &Row, c: &str) -> Result<String, BrokerError> {
+    if !rules::valid_id(c) {
+        return Err(BrokerError::bad("command IDs must match ^[A-Za-z0-9_-]+$"));
+    }
+    if app.db().command_on(c, row.id)?.is_none() {
+        return Err(BrokerError::not_found("command"));
+    }
+    Ok(c.to_string())
+}
+
+/// Each call says here which row it needs, and is refused in that order: the row, its session,
+/// the command's id, and then what the call itself judges. `own_keys` and a resume judge their
+/// body before the row; the console and the network look a deleted sandbox up too.
 #[allow(clippy::too_many_arguments)]
 async fn sandbox_op(
     ctx: &Ctx,
@@ -1833,671 +1944,81 @@ async fn sandbox_op(
     body: Body,
     on_upgrade: Option<OnUpgrade>,
 ) -> Result<Response, BrokerError> {
-    meta.op = match (method, rest) {
-        (&Method::GET, []) => "get",
-        (&Method::DELETE, []) => "delete",
-        (&Method::POST, ["stop"]) => "stop",
-        (&Method::POST, ["resume"]) => "resume",
-        (&Method::POST, ["extend"]) => "extend",
-        (&Method::PUT, ["profile"]) => "profile",
-        (&Method::PUT, ["grants"]) => "grants",
-        (&Method::PUT, ["own", "keys"]) => "own_keys",
-        (&Method::PUT, ["protected"]) => "protected",
-        (&Method::PUT, ["files"]) => "files_put",
-        (&Method::GET, ["files"]) => "files_get",
-        (&Method::POST, ["commands"]) => "cmd",
-        (&Method::GET, ["commands"]) => "cmd_list",
-        (&Method::GET, ["commands", _]) => "cmd_get",
-        (&Method::GET, ["commands", _, "logs"]) => "logs",
-        (&Method::POST, ["commands", _, "kill"]) => "kill",
-        (&Method::POST, ["stream"]) => "stream",
-        (&Method::GET, ["console"]) => "console",
-        (&Method::GET, ["network"]) => "network",
-        _ => return Err(BrokerError::not_allowed()),
-    };
-    // Reads of a deleted sandbox too, within its retention: their own lookup.
-    if meta.op == "console" {
-        return console(ctx, meta, name, q).await;
-    }
-    if meta.op == "network" {
-        return network(ctx, meta, name).await;
-    }
+    let op = SandboxOp::parse(method, rest).ok_or_else(BrokerError::not_allowed)?;
+    meta.op = op.word();
     let app = &ctx.app;
-    if meta.op == "own_keys" {
-        let (body, n) = read_json(body, false).await?;
-        meta.bytes_in = n;
-        // Who may, first, in the create's exact sentence, before the body's shape is judged (`H-62`).
-        let mut permission = Map::new();
-        permission.insert("own".into(), json!({}));
-        rules::take_own(app.client(&ctx.client), &mut permission)?;
-        // The body is the sandbox's own part as its client sends it now (proposal 0016,
-        // `R-112`): every table, the keys fresh. A body that leaves one out (HS-197's `keys`
-        // alone among them) is refused, naming what it lacks.
-        let missing: Vec<&str> = ["upstreams", "capabilities", "keys"].into_iter().filter(|k| !body.contains_key(*k)).collect();
-        if !missing.is_empty() {
-            return Err(BrokerError::bad(format!(
-                "a renewal's body is the sandbox's own part with fresh keys: upstreams, capabilities and keys; it has no {}",
-                missing.join(" and no ")
-            )));
+    match op {
+        SandboxOp::Console => console(ctx, meta, name, q).await,
+        SandboxOp::Network => network(ctx, meta, name).await,
+        SandboxOp::OwnKeys => own_keys::own_keys(ctx, meta, name, body).await,
+        SandboxOp::Resume => resume(ctx, meta, name, body).await,
+        SandboxOp::Get => {
+            let row = own_row(ctx, meta, name)?;
+            reply(app, row.id).await
         }
-        if !body.get("keys").and_then(Value::as_object).is_some_and(|m| m.values().all(Value::is_string)) {
-            return Err(BrokerError::bad("a renewal's keys must be an object of strings"));
-        }
-        // The create's rules for a part.
-        let mut given = Map::new();
-        given.insert("own".into(), Value::Object(body));
-        let part = rules::take_own(app.client(&ctx.client), &mut given)?.expect("own given");
-        let row = app.own(&ctx.client, name)?;
-        meta.sandbox = Some(row.name.clone());
-        app.touch(row.id);
-        let (_held, row) = locked(ctx, &row).await?;
-        // A revoked sandbox takes no fresh keys of its client's: a revoke takes them back, and
-        // where its call failed, the guest is to stop.
-        if row.revoked {
-            return Err(BrokerError::refused("this sandbox was revoked by an operator: its client's keys are not renewed"));
-        }
-        let not_running = || BrokerError::new(StatusCode::CONFLICT, "broker_not_running", format!("{} is not running; a resume carries own capabilities", row.name));
-        session(&row).map_err(|_| not_running())?;
-        if row.runner.is_none() {
-            return Err(not_running());
-        }
-        let runner = app.runner_of(&row)?;
-        let result = meta.timings.timed("runner", runner.own_keys(row.vm_id.as_deref().unwrap_or(""), &part)).await;
-        if let Err(e) = result {
-            if matches!(e, RunnerError::TooBig(_)) {
-                return Err(BrokerError::bad("this request is too big for the host's runner once its keys are written out"));
-            }
-            if let RunnerError::Refused { status, code, .. } = &e {
-                if *status >= 500 {
-                    return Err(BrokerError::runner_failed(*status, code, "a key renewal"));
-                }
-            }
-            if matches!(&e, RunnerError::Refused { code, .. } if code == "no_own") {
-                return Err(BrokerError::refused("this sandbox has no own capabilities to renew"));
-            }
-            if matches!(&e, RunnerError::Refused { code, .. } if code == "conflict") {
-                return Err(not_running());
-            }
-            if matches!(&e, RunnerError::Refused { code, .. } if code == "not_found") {
-                return Err(app.runner_err(&row, e, "a key renewal"));
-            }
-            if matches!(e, RunnerError::BeforeOwn) {
-                // The runner's words are not logged here: a runner from before key renewals
-                // answered with its router's 404, and a taken one could say anything.
-                error!(client = %ctx.client, sandbox = %row.name, runner = %runner.name, "this host's runner is from before key renewals and has no such call");
-                return Err(BrokerError::runner_old_renewal());
-            }
-            if let Some(refused) = runner::own_refusal(&e, &ctx.client, &row.name, &runner.name, "a key renewal") {
-                return Err(refused);
-            }
-            return Err(match e {
-                RunnerError::Refused { status, code, .. } => BrokerError::runner_failed(status, &code, "a key renewal"),
-                _ => BrokerError::upstream("the runner did not answer a key renewal"),
-            });
-        }
-        let names = part.key_names();
-        audit(ctx, meta, kind::OWN_KEYS, None, json!({"upstreams": names}));
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    if meta.op == "resume" {
-        // Validate wait_ms with the request body before looking up or touching
-        // the sandbox, and re-read that row for every later attempt.
-        let (mut m, n) = read_json(body, true).await?;
-        meta.bytes_in = n;
-        let wait_ms = parse_wait_ms(&m)?;
-        m.remove("wait_ms");
-        // The client's own capabilities (proposal 0013): taken out of the body here and judged
-        // once for the whole call, as a create's is; held in memory alone, per attempt (H-56).
-        let own_part = rules::take_own(app.client(&ctx.client), &mut m)?;
-        let row = app.own(&ctx.client, name)?;
-        meta.sandbox = Some(row.name.clone());
-        app.touch(row.id);
-        return resume_wait(ctx, meta, row, m, wait_ms, own_part.as_ref()).await;
-    }
-    let row = app.own(&ctx.client, name)?;
-    meta.sandbox = Some(row.name.clone());
-    app.touch(row.id);
-    // A command's id, valid and the sandbox's own. `daemon` is no command's: it is the
-    // boot daemon's output, which `logs` alone reads (HS-58), and the table's ids are
-    // `c-<n>`, so it is never a command's id either.
-    let op = meta.op;
-    let cmd_id = || -> Result<String, BrokerError> {
-        let Some(c) = (match rest {
-            ["commands", c, ..] => Some(*c),
-            _ => None,
-        }) else {
-            return Err(BrokerError::internal());
-        };
-        if !rules::valid_id(c) {
-            return Err(BrokerError::bad("command IDs must match ^[A-Za-z0-9_-]+$"));
-        }
-        if op == "logs" && c == proto::DAEMON_ID {
-            return Ok(c.to_string());
-        }
-        if app.db().command_on(c, row.id)?.is_none() {
-            return Err(BrokerError::not_found("command"));
-        }
-        Ok(c.to_string())
-    };
-    match meta.op {
-        "get" => return reply(app, row.id).await,
         // The table's record, whatever the sandbox's state: a stopped
         // sandbox's commands are read as they ended.
-        "cmd_list" => return command_list(app, &row),
-        "cmd_get" => {
-            let c = cmd_id()?;
-            return command_get(ctx, meta, &row, c, q).await;
+        SandboxOp::CmdList => {
+            let row = own_row(ctx, meta, name)?;
+            command_list(app, &row)
         }
-        "delete" => {
-            let (_held, row) = locked(ctx, &row).await?;
-            if row.held {
-                return Err(BrokerError::held());
-            }
-            if row.protected {
-                return Err(BrokerError::protected(&row.name));
-            }
-            meta.timings
-                .timed("runner", app.delete_row(&row, crate::end::DELETE))
-                .await?;
-            audit(ctx, meta, kind::DELETE, None, json!({"was": row.status}));
-            return Ok(StatusCode::NO_CONTENT.into_response());
+        SandboxOp::CmdGet(c) => {
+            let row = own_row(ctx, meta, name)?;
+            let cid = command_id(app, &row, c)?;
+            command_get(ctx, meta, &row, cid, q).await
         }
-        "stop" => {
-            let (_held, row) = locked(ctx, &row).await?;
-            // The sandbox object, plus the stopped session's usage (null
-            // fields if it wasn't running).
-            let mut usage = json!({"active_cpu_ms": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
-            let mut live = None;
-            if row.status == "running" {
-                let (u, reason, guest) = meta.timings.timed("runner", app.stop_session(&row, crate::end::STOP)).await?;
-                usage = u;
-                live = Some(Live::of(&guest));
-                // A guest that had already ended on its own (its deadline, a
-                // crash) is told of as the sweep would.
-                if let Some(r) = reason.filter(|r| r != "halt") {
-                    app.notice_ended(&row, &r);
-                }
-                app.spawn_after_stop(app.row(row.id)?);
-            } else if row.status == "stopped" {
-                live = Some(live_of(app, &row).await);
-            }
-            let session = row.session_id.as_deref().filter(|_| row.status == "running");
-            audit(ctx, meta, kind::STOP, None, json!({"was": row.status, "session": session}));
-            let stopped_row = app.row(row.id)?;
-            let show_grants = app.client(&ctx.client).has_caps() || !stopped_row.grant_names().is_empty();
-            let mut o = object(&stopped_row, live.as_ref(), show_grants);
-            o["usage"] = usage;
-            return Ok(Json(o).into_response());
+        SandboxOp::Delete => {
+            let row = own_row(ctx, meta, name)?;
+            lifecycle::delete(ctx, meta, row).await
         }
-        "protected" => {
-            let (m, n) = read_json(body, false).await?;
-            meta.bytes_in = n;
-            let on = match (m.len(), m.get("protected")) {
-                (1, Some(Value::Bool(b))) => *b,
-                _ => return Err(BrokerError::bad("body must be {\"protected\": true} or {\"protected\": false}")),
-            };
-            // Judged on the row as it stands once this call's turn comes.
-            let (_held, row) = locked(ctx, &row).await?;
-            if row.protected != on {
-                if on {
-                    if !row.persistent {
-                        return Err(BrokerError::refused("only a persistent sandbox can be protected"));
-                    }
-                    if row.status != "stopped" || row.vm_id.is_none() {
-                        return Err(BrokerError::refused("only a stopped sandbox can be protected: stop it first"));
-                    }
-                }
-                // Checked and written under one guard: two calls on different sandboxes of the
-                // client cannot both take the last place.
-                let db = app.db();
-                if on {
-                    app.check_protect_cap(&db, &row.client)?;
-                } else {
-                    app.check_unprotect_cap(&db, &row.client)?;
-                }
-                db.set_protected(row.id, on)?;
-            }
-            audit(ctx, meta, kind::PROTECT, None, json!({"protected": on, "was": row.protected}));
-            return reply(app, row.id).await;
+        SandboxOp::Stop => {
+            let row = own_row(ctx, meta, name)?;
+            lifecycle::stop(ctx, meta, row).await
         }
-        _ => {}
-    }
-    // Everything else needs a running guest: logs and files live in it.
-    let sid = session(&row)?;
-    let a = app.client(&ctx.client);
-    let cmd = match rest {
-        ["commands", _, ..] => Some(cmd_id()?),
-        _ => None,
-    };
-    match meta.op {
-        "extend" => {
-            let (m, n) = read_json(body, false).await?;
-            meta.bytes_in = n;
-            let asked = m.get("ms").and_then(Value::as_u64);
-            let ms = match (m.len(), asked) {
-                (1, Some(ms)) if ms > 0 => match a.extend_max_ms() {
-                    Some(max) => ms.min(max),
-                    // A trusted client with no extend limit: not clamped, and refused only past
-                    // the broker's ceiling; the runner's `too_long` judges the session's end.
-                    None if ms > rules::TIME_CEILING_MS => {
-                        return Err(rules::past_ceiling("ms", ms, rules::TIME_CEILING_MS))
-                    }
-                    None => ms,
-                },
-                _ => {
-                    return Err(BrokerError::bad(
-                        "body must be {\"ms\": <positive integer>}",
-                    ))
-                }
-            };
-            let (_held, row) = locked(ctx, &row).await?;
-            // The body was read before the turn came: a stop may have landed meanwhile.
-            session(&row)?;
-            fill_legacy_times(app, &row).await?;
-            // The refresh above may have filled in the expiry from the guest (a row from before
-            // the broker kept it): build the deadline from the stored one, not the stale read.
-            let expires = app.row(row.id)?.expires_ms.ok_or_else(|| {
-                BrokerError::upstream("the runner didn't say when the session started or times out")
-            })?;
-            // The guest's deadline passed before the sweep marked the row: the session has
-            // ended, or is ending, whatever the runner has done about it yet, and an extend does
-            // not bring it back. Ask the runner nothing.
-            if expires <= now_ms() {
-                return Err(BrokerError::not_running(&row));
-            }
-            // Only now the lifetime cap: a session past its end is not running, whatever room it had.
-            // At the cap, a guest that has ended or is ending (the sweep has not marked it) is also
-            // not running, which comes first: the runner is asked, on this path only.
-            let left = match lifetime_left(app, &row).await {
-                Ok(left) => left,
-                Err(e) => {
-                    // The read fails as any runner call does (a guest the runner no longer has is
-                    // broker_not_found, and its row is marked), so a quota is never said in its place.
-                    if let Some(id) = row.vm_id.as_deref() {
-                        let g = app
-                            .runner_of(&row)?
-                            .get(id)
-                            .await
-                            .map_err(|re| app.runner_err(&row, re, "a read of the session"))?;
-                        if g.state != "running" {
-                            return Err(BrokerError::not_running(&row));
-                        }
-                    }
-                    return Err(e);
-                }
-            };
-            // `left` is `None` for a trusted client with no `timeout_max_ms`.
-            let ms = left.map_or(ms, |left| ms.min(left));
-            let deadline = expires + ms as i64;
-            let r = meta
-                .timings
-                .timed("runner", app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), deadline))
-                .await;
-            match r {
-                Ok(g) => {
-                    app.db().extended(row.id, g.deadline_ms)?;
-                    audit(ctx, meta, kind::EXTEND, None, json!({"asked_ms": asked, "ms": ms, "expires_ms": g.deadline_ms}));
-                }
-                // The runner moves only a running guest's deadline (docs/runner.md): a guest that
-                // has ended, or is ending, is not running.
-                Err(RunnerError::Refused { code, .. }) if code == "conflict" => {
-                    return Err(BrokerError::not_running(&row))
-                }
-                Err(e) => return Err(app.runner_err(&row, e, "an extend")),
-            }
-            reply(app, row.id).await
+        SandboxOp::Protected => {
+            let row = own_row(ctx, meta, name)?;
+            lifecycle::protected(ctx, meta, row, body).await
         }
-        "profile" => {
-            let (m, n) = read_json(body, false).await?;
-            meta.bytes_in = n;
-            // Checks 1 and 2 on the body, before the turn (SPEC.md, *Profiles that compose*):
-            // one of the two keys and nothing else.
-            // `allow` beside them (SPEC.md, *A client's own hosts*): a change states the whole
-            // network, profiles and names together.
-            let named = profiles::parse(&m, "")?;
-            let new_names = profiles::parse_allow(a, &m, "")?;
-            let named = match named {
-                None if !new_names.is_empty() => vec!["deny-all".to_string()],
-                Some(named) => named,
-                None => Vec::new(),
-            };
-            if named.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "profile" | "profiles" | profiles::ALLOW)) {
-                // A client that may not name its own hosts is told what it always was.
-                return Err(BrokerError::bad(match a.may_name_own() {
-                    true => "body must be {\"profile\": \"<name>\"} or {\"profiles\": [\"<name>\", ...]}, or {\"allow\": [\"<host>\", ...]}, or a profile key and allow",
-                    false => "body must be {\"profile\": \"<name>\"} or {\"profiles\": [\"<name>\", ...]}",
-                }));
-            }
-            // Checked against the list as it stands once this call's turn comes.
-            let (_held, row) = locked(ctx, &row).await?;
-            session(&row)?;
-            let (list, new) = profiles::judge(a, &named, &new_names)?;
-            // An upload under way on this sandbox (SEC-NET-07): the upload read the row's
-            // profile under this lock and is writing to the guest outside it, so the network
-            // cannot be made `allow-all` under it until that ends.
-            if new == Profile::AllowAll && app.upload_in_flight(row.id) {
-                return Err(BrokerError::new(
-                    StatusCode::CONFLICT,
-                    "broker_conflict",
-                    "files are being written to this sandbox; its network cannot be allow-all until that ends",
-                ));
-            }
-            let cur = profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref());
-            let widened = profiles::judge_switch(a, &cur, &list, &new_names, &new, row.revoked)?;
-            let (names, any_name) = new.runner_names();
-            let res = meta
-                .timings
-                .timed("runner", app.runner_of(&row)?.names(row.vm_id.as_deref().unwrap_or(""), &names, any_name))
-                .await;
-            if let Err(e) = res {
-                // The runner's `conflict` to a swap of names is a guest that is not running:
-                // its session ended and the sweep has not recorded it (HS-97).
-                if conflict(&e) {
-                    return Err(BrokerError::not_running(&row));
-                }
-                // The runner refuses a swap it will not make (4xx) before it touches the
-                // proxy. Its own failure, or an answer that never came whole, may be a swap
-                // the proxy took all the same (its `ok` came late): the row would then say
-                // less than the proxy allows, and nothing compares the two afterwards. Fail
-                // closed, as a grants change does: the guest is stopped, so no list the row
-                // does not record stays in force.
-                let applied_maybe = match &e {
-                    RunnerError::Refused { status, .. } => *status >= 500,
-                    RunnerError::Unreachable(_) => true,
-                    // A names swap builds no body over the runner's limit, and carries no part.
-                    RunnerError::TooBig(_) | RunnerError::BeforeOwn => false,
-                };
-                if applied_maybe {
-                    warn!(sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");
-                    if app.stop_fail_closed(&row, "sweep").await {
-                        // Stopped, and the client told.
-                    } else if let Some(state) = app.runner_of(&row)?.get(row.vm_id.as_deref().unwrap_or("")).await.ok().map(|g| g.state).filter(|s| s != "running") {
-                        // The runner ends a guest whose proxy did not confirm a swap itself (its
-                        // proxy killed, the guest with it): the stop found it ended or ending,
-                        // and its end comes to the row as any end of its own does.
-                        warn!(sandbox = %row.name, state = runner::closed_state(&state), "a profile change failed at the runner, which ended the guest itself");
-                    } else {
-                        // Neither the swap nor the stop is known to have been made: the guest
-                        // may run on with the list that was asked for while its row names
-                        // the one before. Nothing in the row can say so; the operator is told.
-                        error!(sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
-                               "a profile change failed at the runner and the guest could not be stopped: its proxy may allow what the asked profile does while its row says the other; stop or revoke it by hand");
-                    }
-                }
-                return Err(app.runner_err(&row, e, "a profile change"));
-            }
-            // The clock runs from when the network last left deny-all. The limit it is
-            // held against is the sweep's to read from the new list (the smallest of its
-            // profiles', `open_secs` else the sweep's), and the warning stays as it was
-            // while the network is open: the sweep gives it again when the limit it was
-            // given under is not the one in force. Deny-all clears it.
-            let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
-            let written = app.db().network_changed(row.id, &profiles::encode(&list), profiles::encode_names(&new_names).as_deref(), since);
-            // The proxy has the new list and the row the one before, whose clock may not run, so
-            // the sweep would never close it: fail closed, as a grants change's write does.
-            if let Err(e) = written {
-                if !app.stop_fail_closed(&row, "sweep").await {
-                    error!(sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
-                           "a profile change's row was not written and the guest could not be stopped: its proxy allows what the asked profile does while its row says the other; stop or revoke it by hand");
-                }
-                return Err(e.into());
-            }
-            if row.tainted && !cur.off_deny_all() && since.is_some() {
-                app.tainted_open(&ctx.client, &row.name, &list, &new_names, "moved off deny-all");
-            }
-            let mut details = profiles::change_keys(&cur.list, &cur.names, &list, &new_names);
-            if widened {
-                details.insert("widened".into(), json!(true));
-            }
-            audit(ctx, meta, kind::PROFILE, None, Value::Object(details));
-            reply(app, row.id).await
+        SandboxOp::Extend => {
+            let row = running_row(ctx, meta, name)?;
+            lifecycle::extend(ctx, meta, row, body).await
         }
-        "grants" => {
-            let (m, n) = read_json(body, false).await?;
-            meta.bytes_in = n;
-            if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until")) {
-                return Err(BrokerError::bad(
-                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}, and may carry \"narrow\", \"limits\", \"for_ms\" and \"until\"",
-                ));
-            }
-            grant_end_times(&m, now_ms())?;
-            // In this sandbox a name its session's own part has is the client's capability
-            // (proposal 0016, `R-88`): taken as the client's, never the menu's. Judged on the row
-            // as it is now, and again once its turn is held, on the row as it then stands.
-            if rules::parse_grant_selection(a, &m, &row.own_names())?.is_none() {
-                return Err(BrokerError::bad(
-                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}",
-                ));
-            }
-            let (_held, row) = locked(ctx, &row).await?;
-            session(&row)?;
-            let at = now_ms();
-            let until = grant_end_times(&m, at)?;
-            let own = row.own_names();
-            let Some((req, req_set)) = rules::parse_grant_selection(a, &m, &own)? else {
-                return Err(BrokerError::bad(
-                    "body must be {\"grants\": [...]} or {\"grant_set\": \"<name>\"}",
-                ));
-            };
-            // The menu's are judged as ever; the client's it names are granted, the rest of the
-            // part held (proposal 0016, `R-91`).
-            let req_own = rules::own_granted(&m, &own);
-            rules::own_regrant_after_revoke(row.revoked, &req_own, &row.own_granted())?;
-            let cur = row.menu_grants();
-            let cur_scopes = row.grant_scopes()?;
-            let scopes = narrow::effective(a, &cur, &req, narrow::parse(&m, &own)?, &cur_scopes)?;
-            let cur_limits = row.grant_limits()?;
-            let limits = sandbox_limits::effective(a, &cur, &req, sandbox_limits::parse(&m, &own)?, &cur_limits)?;
-            let widens = narrow::widens(a, &cur, &cur_scopes, &req, &scopes);
-            let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
-            session_takes_grants(&row, &next, &req_own)?;
-            let change = GrantChange { next, own_granted: req_own, scopes, limits, until, widened, timed_out: false };
-            change_grants(app, &row, change, Some(&mut meta.timings)).await?;
-            meta.audited = true;
-            reply(app, row.id).await
+        SandboxOp::Profile => {
+            let row = running_row(ctx, meta, name)?;
+            switch::profile(ctx, meta, row, body).await
         }
-        "files_put" => {
-            if profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref()).union == Profile::AllowAll {
-                return Err(BrokerError::refused(
-                    "files can't be written while the network is allow-all",
-                ));
-            }
-            let cwd = q.text("cwd")?.map(String::from);
-            let dest = rules::resolve_path(cwd.as_deref().or(row.cwd.as_deref()), "");
-            if under_sb_dir(&dest) {
-                return Err(BrokerError::bad("the agent refused the request (not_under_work)"));
-            }
-            // In flight from here (SEC-NET-07): while an upload is under way, `PUT /profile` on
-            // this sandbox refuses a switch to `allow-all` under the row's lock, and the row's
-            // profile is read under that lock below, before the guest is written to.
-            let _active = app.upload_active(row.id);
-            let max = app.cfg.limits.upload_max_bytes;
-            // Uploads to one sandbox take turns among themselves (`upload_turn`), and a body
-            // is read only by the one whose turn it is: a body is kept in memory until the
-            // guest has it, and the guest sets that pace, so each sandbox holds one body at
-            // most and an upload waits (its body unread) on nothing but its own sandbox's.
-            // The client's count after it is a ceiling, as many as it may have sandboxes: its
-            // guests cannot take it all, since each holds one place at most and they are
-            // fewer than that with another sandbox to upload to. It holds only against a
-            // client that keeps sending bodies for sandboxes it has since stopped or deleted.
-            let _upload = app.upload_turn(row.id).await;
-            let _room = ctx.uploads.clone().acquire_owned().await.map_err(|_| BrokerError::internal())?;
-            let data = body_bytes(body, max, &format!("uploads are capped at {max} bytes")).await?;
-            meta.bytes_in = data.len() as u64;
-            let (app2, d, cap) = (
-                app.clone(),
-                data.clone(),
-                app.cfg.limits.upload_unpacked_max_bytes,
-            );
-            // By default an upload is taken with a secret shape in it, and its audit row names
-            // the first one found; a client with `uploads_secret_check` on is refused. The
-            // other checks are the same for both.
-            let check = a.uploads_secret_check;
-            let found: Option<rules::FoundShape> = tokio::task::spawn_blocking(move || {
-                if check {
-                    app2.secrets.check_targz(&d, cap).map(|()| None)
-                } else {
-                    app2.secrets.scan_targz(&d, cap)
-                }
-            })
-            .await
-            .map_err(|_| BrokerError::internal())??;
-            // The body is in and checked. The sandbox's own turn is held only to judge the row
-            // and record the taint. The exchange with the guest's agent, whose pace the guest
-            // sets, is outside it: a stop, a delete, a revoke or the sweep's cut never waits
-            // on it, and an upload whose guest is taken away meanwhile fails as any call on a
-            // guest that went. (A sandbox that is not allow-all here cannot become it: no
-            // switch widens to allow-all, `profiles::check_switch`.)
-            let row = {
-                let (_held, row) = locked(ctx, &row).await?;
-                session(&row)?;
-                if profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref()).union == Profile::AllowAll {
-                    return Err(BrokerError::refused(
-                        "files can't be written while the network is allow-all",
-                    ));
-                }
-                // Recorded before the write, so one that fails part-way still counts.
-                if a.uploads_taint && app.db().taint(row.id)? {
-                    info!(client = %ctx.client, sandbox = %row.name, "tainted: an upload from its client");
-                    let off_deny = app.off_deny_all(&ctx.client, &row.profile, row.allow.as_deref());
-                    // The menu's grants alone: a granted name of the client's is no menu grant, egress or not
-                    // (proposal 0016, `R-88`).
-                    if off_deny || a.has_egress_grant(&row.menu_grants()) {
-                        let how = if off_deny {
-                            "an upload while off deny-all"
-                        } else {
-                            "an upload while holding an egress grant"
-                        };
-                        app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), how);
-                    }
-                }
-                row
-            };
-            // In use while the client has it, as a file read is: the sandbox is not idle.
-            let _in_use = InUse::begin(app, row.id);
-            let put = proto::FilesPut {
-                path: dest.trim_end_matches('/').to_string(),
-                format: proto::Format::TarGz,
-                size: Some(data.len() as u64),
-            };
-            let r = meta.timings.timed("files", async {
-                let mut ag = open_agent(app, &row).await?;
-                // The sends and the `ok` under one end: a guest that stops reading holds the
-                // request no longer than one that stops answering.
-                crate::agent::within(crate::agent::UPLOAD_TIMEOUT, "an upload", async {
-                    ag.send_json(ty::FILES_PUT, &put).await?;
-                    for chunk in data.chunks(hostside_proto::frame::DATA_MAX) {
-                        ag.send(ty::DATA, chunk).await?;
-                    }
-                    ag.send(ty::END, b"{}").await?;
-                    ag.expect_json::<proto::Ok>(ty::OK).await
-                })
-                .await
-                .map_err(|e| agent::map_refusal(e, "an upload"))
-            }).await;
-            match r {
-                Ok(_) => {
-                    let mut d = serde_json::Map::new();
-                    crate::audit::put(&mut d, "path", &put.path);
-                    d.insert("size".into(), json!(data.len()));
-                    if let Some(f) = &found {
-                        crate::audit::put(&mut d, "secret_shape", &f.shape);
-                        if let Some(file) = &f.file {
-                            crate::audit::put(&mut d, "secret_shape_file", file);
-                        }
-                    }
-                    audit(ctx, meta, kind::FILES_PUT, None, Value::Object(d));
-                    Ok(StatusCode::NO_CONTENT.into_response())
-                }
-                Err(e) => Err(e),
-            }
+        SandboxOp::Grants => {
+            let row = running_row(ctx, meta, name)?;
+            switch::grants(ctx, meta, row, body).await
         }
-        "files_get" => {
-            let path = q
-                .text("path")?
-                .ok_or_else(|| BrokerError::bad("path is required"))?;
-            let full = rules::resolve_path(q.text("cwd")?.or(row.cwd.as_deref()), path);
-            // The agent's own directory under `/work` (SEC-BOUND-02): never read through the
-            // broker, whatever `cwd` and `path` are written as.
-            if under_sb_dir(&full) {
-                return Err(BrokerError::bad("the agent refused the request (not_under_work)"));
-            }
-            // Streamed for as long as the client reads: a long call. It only
-            // reads, so a hang-up before the client answers drops it.
-            let slot = app.long_call(&ctx.client)?;
-            let app2 = app.clone();
-            let row2 = row.clone();
-            let path = full.clone();
-            let opened = async move {
-                let mut ag = open_agent(&app2, &row2).await?;
-                let get = proto::FilesGet { path: full };
-                ag.send_json(ty::FILES_GET, &get).await.map_err(|e| agent::map_refusal(e, "a download"))?;
-                let file: proto::File = ag
-                    .expect_json_prompt(ty::FILE)
-                    .await
-                    .map_err(|e| agent::map_refusal(e, "a download"))?;
-                Ok::<_, BrokerError>((ag, file.size))
-            };
-            let (ag, size) = meta
-                .timings
-                .timed("files", async { unless_gone(&meta.hangup, opened).await })
-                .await
-                .unwrap_or_else(|| Err(BrokerError::client_gone()))?;
-            let cap = app.cfg.limits.stream_byte_cap;
-            if size > cap {
-                return Err(BrokerError::too_large(format!("the file is over the broker's limit of {cap} bytes")));
-            }
-            // The body may end later or be dropped by its client. Its finish guard audits
-            // the bytes actually forwarded and whether the guest's END was complete.
-            meta.audited = true;
-            Ok(raw_stream(ctx, &row, ag, slot, size, path))
+        SandboxOp::FilesPut => {
+            let row = running_row(ctx, meta, name)?;
+            files::put(ctx, meta, row, q, body).await
         }
-        "cmd" => return command(ctx, meta, &row, &sid, body).await,
-        "logs" => return logs(ctx, meta, &row, cmd.unwrap_or_default(), q).await,
-        "kill" => {
-            let (m, n) = read_json(body, true).await?;
-            meta.bytes_in = n;
-            let signal = match m.get("signal") {
-                None => 15,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|s| (1..=64).contains(s))
-                    .ok_or_else(|| BrokerError::bad("signal must be 1..=64"))? as i64,
-            };
-            let name = crate::signal_name(signal).map(str::to_string).unwrap_or_else(|| signal.to_string());
-            let cid = cmd.unwrap_or_default();
-            app.start_settled(row.id, &cid).await.map_err(|e| on_guest(app, e, &row, "a kill"))?;
-            if app.db().command_on(&cid, row.id)?.is_some_and(|c| c.kind == "plain") {
-                let r = meta.timings.timed("exec", app.kill_plain(&row, &cid, &name)).await;
-                return r.map(|()| StatusCode::NO_CONTENT.into_response()).map_err(|e| on_guest(app, e, &row, "a kill"));
-            }
-            let r = meta.timings.timed("exec", async {
-                let opened = crate::agent::within(crate::agent::ANSWER_TIMEOUT, "a kill", async {
-                    let mut ag = open_agent_raw(app, &row).await?;
-                    let k = proto::CmdKill { id: cid.clone(), signal: name };
-                    ag.send_json(ty::CMD_KILL, &k).await?;
-                    Ok::<_, AgentError>(ag)
-                }).await;
-                if signal == 9 {
-                    // A failed open or send still leaves the command's end due.
-                    app.kill_sent(&row, &cid, false);
-                }
-                match opened {
-                    Ok(mut ag) => ag.expect_json_prompt::<proto::Ok>(ty::OK).await,
-                    Err(e) => Err(e),
-                }
-            }).await;
-            match r {
-                // A command the agent no longer has is nothing left to kill.
-                Ok(_) => Ok(StatusCode::NO_CONTENT.into_response()),
-                Err(AgentError::Refused { code, .. }) if code == proto::code::NO_SUCH_COMMAND => {
-                    Ok(StatusCode::NO_CONTENT.into_response())
-                }
-                Err(e) => Err(on_guest(app, e, &row, "a kill")),
-            }
+        SandboxOp::FilesGet => {
+            let row = running_row(ctx, meta, name)?;
+            files::get(ctx, meta, row, q).await
         }
-        "stream" => return stream(ctx, meta, &row, headers, q, body, on_upgrade).await,
-        _ => Err(BrokerError::not_allowed()),
+        SandboxOp::Cmd => {
+            let row = running_row(ctx, meta, name)?;
+            command(ctx, meta, &row, body).await
+        }
+        SandboxOp::Logs(c) => {
+            let row = running_row(ctx, meta, name)?;
+            // `daemon` is no command's: it is the boot daemon's output, read here alone (HS-58),
+            // and the table's ids are `c-<n>`, so it is never a command's id either.
+            let cid = if c == proto::DAEMON_ID { c.to_string() } else { command_id(app, &row, c)? };
+            logs(ctx, meta, &row, cid, q).await
+        }
+        SandboxOp::Kill(c) => {
+            let row = running_row(ctx, meta, name)?;
+            let cid = command_id(app, &row, c)?;
+            kill::kill(ctx, meta, row, cid, body).await
+        }
+        SandboxOp::Stream => {
+            let row = running_row(ctx, meta, name)?;
+            stream(ctx, meta, &row, headers, q, body, on_upgrade).await
+        }
     }
 }
 
@@ -2999,7 +2520,6 @@ async fn command(
     ctx: &Ctx,
     meta: &mut Meta,
     row: &Row,
-    _sid: &str,
     body: Body,
 ) -> Result<Response, BrokerError> {
     let app = &ctx.app;
@@ -3379,6 +2899,20 @@ async fn command_get(
     Ok(Json(command_object(&c)).into_response())
 }
 
+/// `POST …/resume`. The body, `wait_ms` in it, is judged before the sandbox is looked up or
+/// touched, and every later attempt reads the row again.
+async fn resume(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> Result<Response, BrokerError> {
+    let (mut m, n) = read_json(body, true).await?;
+    meta.bytes_in = n;
+    let wait_ms = parse_wait_ms(&m)?;
+    m.remove("wait_ms");
+    // The client's own capabilities (proposal 0013): taken out of the body here and judged
+    // once for the whole call, as a create's is; held in memory alone, per attempt (H-56).
+    let own_part = rules::take_own(ctx.app.client(&ctx.client), &mut m)?;
+    let row = own_row(ctx, meta, name)?;
+    resume_wait(ctx, meta, row, m, wait_ms, own_part.as_ref()).await
+}
+
 async fn resume_wait(
     ctx: &Ctx,
     meta: &mut Meta,
@@ -3612,7 +3146,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
             db.resuming.insert(row.id, (row.client.clone(), row.vcpus));
             drop(db);
             meta.admit(app, 1);
-            Some(Resuming(app, row.id, arrival, row.runner.clone(), false, true))
+            Some(Resuming { app, id: row.id, arrival, runner: row.runner.clone(), written: false, frees_capacity: true })
         }
     };
     if let Some(mb) = grow_to {
@@ -3620,7 +3154,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         if let Err(e) = grown {
             if waiting && matches!(&e, RunnerError::Refused { code, .. } if code == "limit") {
                 if let Some(slot) = slot.as_mut() {
-                    slot.5 = false;
+                    slot.frees_capacity = false;
                 }
             }
             return Err(resume_refused(app, meta, &row, runner, &vm_id, e, "a growth of its disk", None).await);
@@ -3743,7 +3277,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
             Err(e) => {
                 if waiting && matches!(&e, RunnerError::Refused { code, .. } if code == "limit") {
                         if let Some(slot) = slot.as_mut() {
-                        slot.5 = false;
+                        slot.frees_capacity = false;
                     }
                 }
                 // HS-251: a start refused before it booted anything needs no mark: cleared here,
@@ -3829,7 +3363,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
     if !until.is_empty() { app.grant_due.notify_one(); }
     meta.admit(app, 2);
     if let Some(slot) = slot.as_mut() {
-        slot.4 = true;
+        slot.written = true;
     }
     drop(slot);
     if row.tainted && !same && (profile != Profile::DenyAll || a.has_egress_grant(&active_grants)) {
@@ -3915,20 +3449,30 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
 
 /// A resume's place in `Db::resuming`, given up when this is dropped, however
 /// the resume ends (an error, a panic, or its row written).
-struct Resuming<'a>(&'a App, i64, u64, Option<String>, bool, bool);
+struct Resuming<'a> {
+    app: &'a App,
+    id: i64,
+    /// The call's arrival number: its own end does not wake it.
+    arrival: u64,
+    runner: Option<String>,
+    /// The row says `running`: the place was taken up, and frees no room.
+    written: bool,
+    /// Its end frees room on the runner too: not when the runner refused it for having none.
+    frees_capacity: bool,
+}
 
 impl Drop for Resuming<'_> {
     fn drop(&mut self) {
         let client = {
-            let mut db = self.0.db();
-            db.resuming.remove(&self.1).map(|(client, _)| client)
+            let mut db = self.app.db();
+            db.resuming.remove(&self.id).map(|(client, _)| client)
         };
-        if let (Some(client), false) = (client, self.4) {
-            if self.5 {
-                self.0.room_freed_by(&client, self.3.as_deref(), Some(self.2));
-            } else if self.0.cfg.clients.contains_key(&client) {
-                let budget = self.0.cfg.budget_name(&client);
-                self.0.waiting.wake_head(&crate::waiting::WaitFor::Running(budget.to_string()), Some(self.2));
+        if let (Some(client), false) = (client, self.written) {
+            if self.frees_capacity {
+                self.app.room_freed_by(&client, self.runner.as_deref(), Some(self.arrival));
+            } else if self.app.cfg.clients.contains_key(&client) {
+                let budget = self.app.cfg.budget_name(&client);
+                self.app.waiting.wake_head(&crate::waiting::WaitFor::Running(budget.to_string()), Some(self.arrival));
             }
         }
     }
@@ -5127,8 +4671,47 @@ fn waiting_calls(app: &App, client: &str) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pct, shown_status, take_text, until_ms, Live};
+    use super::{pct, shown_status, take_text, until_ms, Live, SandboxOp};
     use crate::db::Row;
+    use axum::http::Method;
+
+    /// HS-278: every call on a sandbox, its method, its path and its word; and no other method
+    /// on one of those paths, nor a longer path, is a call.
+    #[test]
+    fn a_sandbox_call_is_its_method_and_path() {
+        let calls: [(Method, &[&str], &str); 19] = [
+            (Method::GET, &[], "get"),
+            (Method::DELETE, &[], "delete"),
+            (Method::POST, &["stop"], "stop"),
+            (Method::POST, &["resume"], "resume"),
+            (Method::POST, &["extend"], "extend"),
+            (Method::PUT, &["profile"], "profile"),
+            (Method::PUT, &["grants"], "grants"),
+            (Method::PUT, &["own", "keys"], "own_keys"),
+            (Method::PUT, &["protected"], "protected"),
+            (Method::PUT, &["files"], "files_put"),
+            (Method::GET, &["files"], "files_get"),
+            (Method::POST, &["commands"], "cmd"),
+            (Method::GET, &["commands"], "cmd_list"),
+            (Method::GET, &["commands", "c-1"], "cmd_get"),
+            (Method::GET, &["commands", "c-1", "logs"], "logs"),
+            (Method::POST, &["commands", "c-1", "kill"], "kill"),
+            (Method::POST, &["stream"], "stream"),
+            (Method::GET, &["console"], "console"),
+            (Method::GET, &["network"], "network"),
+        ];
+        let word = |m: &Method, path: &[&str]| SandboxOp::parse(m, path).map(|op| op.word());
+        for (_, path, _) in &calls {
+            for m in [Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::HEAD, Method::PATCH] {
+                let want = calls.iter().find(|(cm, cp, _)| *cm == m && cp == path).map(|(_, _, w)| *w);
+                assert_eq!(word(&m, path), want, "{m} {path:?}");
+                let longer = [path, &["more", "still"][..]].concat();
+                assert_eq!(word(&m, &longer), None, "{m} {longer:?}");
+            }
+        }
+        assert_eq!(word(&Method::GET, &[""]), None);
+        assert_eq!(word(&Method::PUT, &["own"]), None);
+    }
 
     /// Proposal 0016, `R-92`: an `until` in a request is the object's form, and only real times.
     #[test]

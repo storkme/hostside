@@ -1,0 +1,20 @@
+(version 1)
+(deny default)
+(allow signal (target self))
+(deny process-info*)
+(allow process-info-pidinfo process-info-setcontrol process-info-dirtycontrol (target self))
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null"))
+; the way out, by its nature: the one port the policy has (proxy.rs, PORTS), never the Mac itself,
+; and names by the system's resolver (which also browses and registers on the local network: not held back)
+; Seatbelt names no address but "localhost": the local network's port 443 is within reach of a taken-over proxy
+(allow network-outbound (remote tcp "*:443"))
+(deny network-outbound (remote ip "localhost:*"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow file-read-metadata (literal "/etc") (literal "/var"))
+; The system calls and Mach traps by number, as far as they were seen (macOS 27.3); each new macOS needs them checked.
+(deny syscall-unix)
+(allow syscall-unix (syscall-number 1) (syscall-number 3) (syscall-number 4) (syscall-number 6) (syscall-number 24) (syscall-number 25) (syscall-number 29) (syscall-number 30) (syscall-number 32) (syscall-number 46) (syscall-number 48) (syscall-number 53) (syscall-number 54) (syscall-number 73) (syscall-number 74) (syscall-number 75) (syscall-number 92) (syscall-number 97) (syscall-number 98) (syscall-number 105) (syscall-number 106) (syscall-number 116) (syscall-number 118) (syscall-number 133) (syscall-number 134) (syscall-number 135) (syscall-number 184) (syscall-number 197) (syscall-number 202) (syscall-number 230) (syscall-number 286) (syscall-number 301) (syscall-number 302) (syscall-number 304) (syscall-number 305) (syscall-number 327) (syscall-number 328) (syscall-number 329) (syscall-number 331) (syscall-number 336) (syscall-number 338) (syscall-number 339) (syscall-number 360) (syscall-number 361) (syscall-number 362) (syscall-number 363) (syscall-number 367) (syscall-number 368) (syscall-number 372) (syscall-number 374) (syscall-number 375) (syscall-number 396) (syscall-number 397) (syscall-number 399) (syscall-number 402) (syscall-number 403) (syscall-number 404) (syscall-number 406) (syscall-number 407) (syscall-number 409) (syscall-number 413) (syscall-number 500) (syscall-number 502) (syscall-number 515) (syscall-number 516) (syscall-number 521) (syscall-number 544))
+; No mach_msg (31, 32, 47): a send-once message is held by no port's queue limit, so a process that may send one can
+; fill the Mac's kernel memory. Names are looked up over mDNSResponder's socket (crates/proxy/src/dnssd.rs).
+(deny syscall-mach)
+(allow syscall-mach (machtrap-number 10) (machtrap-number 12) (machtrap-number 14) (machtrap-number 15) (machtrap-number 18) (machtrap-number 19) (machtrap-number 24) (machtrap-number 25) (machtrap-number 26) (machtrap-number 59) (machtrap-number 70))

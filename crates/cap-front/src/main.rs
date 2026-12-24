@@ -18,6 +18,10 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdin};
 
+#[cfg(target_os = "macos")]
+#[path = "../../seatbelt.rs"]
+mod seatbelt;
+
 use hostside_gateway_front::CapFront;
 
 const LINE_MAX: usize = 256 << 10;
@@ -38,6 +42,9 @@ async fn run() -> i32 {
     }
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
+        // On a Mac a log that cannot be written (to a file, past the limit of 0) loses its lines, not the
+        // process: the library would say so with eprintln, which panics on the same stderr.
+        .log_internal_errors(!cfg!(target_os = "macos"))
         .without_time()
         .with_level(false)
         .with_target(false)
@@ -65,6 +72,14 @@ async fn run() -> i32 {
             return 1;
         }
     };
+
+    // Before anything of a guest's is read: the listener is open, nothing is accepted yet.
+    #[cfg(target_os = "macos")]
+    if let Err(why) = shut_in(&front_path) {
+        tracing::error!("its walls: {why}");
+        // A code of its own: the runner keeps this process's exit, not its words.
+        return 8;
+    }
 
     let front = match CapFront::from_listener(listener, front_path) {
         Ok(f) => f,
@@ -126,6 +141,15 @@ enum Op {
     Revoke,
     Counters,
     Shutdown,
+}
+
+/// The profile names the gateway's socket by its real place, which may not be there yet.
+#[cfg(target_os = "macos")]
+fn shut_in(front: &std::path::Path) -> std::io::Result<()> {
+    let (dir, name) = front.parent().zip(front.file_name()).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let real = std::fs::canonicalize(dir)?.join(name);
+    seatbelt::limits(0)?;
+    seatbelt::shut_in(include_str!("profile.sb"), &[("FRONT", &real)])
 }
 
 fn check_non_root(uid: u32) -> Result<(), ()> {

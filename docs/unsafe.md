@@ -18,7 +18,9 @@ tests of the build's status (HS-221) need a real pseudo-terminal for stderr, and
 wrapped once); 364 on 2026-12-23, when a workspace's export and import came in
 with one site of their own; 361 the same day, when four tests that make a FIFO
 came to share one helper; and 366 on 2026-12-24, five more for what the proxy and
-the gateway front ask of a socket on macOS, where Linux's options for it are not there.*
+the gateway front ask of a socket on macOS, where Linux's options for it are not there;
+381 the same day, for the proxy's lookup of names over mDNSResponder's socket on a Mac;
+386 with the Seatbelt profile and the limits that the proxy and the gateway front put round themselves there.*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

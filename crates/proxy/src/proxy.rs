@@ -28,7 +28,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(not(target_os = "macos"))]
+use std::net::ToSocketAddrs;
 #[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 #[cfg(target_os = "linux")]
@@ -51,6 +53,17 @@ use crate::refusal::{Refusal, REFUSAL_WORDS};
 use crate::socks::Step;
 use crate::tls::TlsNameCheck;
 use crate::tunnel;
+
+/// The system's resolver, on a thread that may block.
+#[cfg(not(target_os = "macos"))]
+fn system_lookup(dotted: &str, _deadline: Instant) -> io::Result<Vec<IpAddr>> {
+    (dotted, 0u16).to_socket_addrs().map(|addrs| addrs.map(|a| a.ip()).collect())
+}
+
+#[cfg(target_os = "macos")]
+fn system_lookup(dotted: &str, deadline: Instant) -> io::Result<Vec<IpAddr>> {
+    crate::dnssd::lookup(dotted, deadline.into_std())
+}
 
 /// The grant: `VER=5 REP=0 RSV=0 ATYP=1 BND.ADDR=0.0.0.0 BND.PORT=0`. The
 /// host's address is never the guest's.
@@ -424,9 +437,7 @@ impl Shared {
             if let Some(resolve) = resolve {
                 return resolve(&dotted);
             }
-            (dotted.as_str(), 0u16)
-                .to_socket_addrs()
-                .map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<IpAddr>>())
+            system_lookup(&dotted, deadline)
         });
         match timeout_at(deadline, answers).await {
             Ok(Ok(Ok(mut answers))) => {

@@ -40,6 +40,10 @@ use std::os::unix::net::UnixListener;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdin};
 
+#[cfg(target_os = "macos")]
+#[path = "../../seatbelt.rs"]
+mod seatbelt;
+
 use hostside_proxy::{Policy, Prefix, Proxy, Rules, TlsNameCheck, interface_prefixes};
 
 /// The most bytes of one control line.
@@ -62,6 +66,9 @@ async fn run() -> i32 {
     // The log: words and counts on stderr, nothing else.
     let _ = tracing_subscriber::fmt()
         .with_writer(io::stderr)
+        // On a Mac a log that cannot be written (to a file, past the limit of 0) loses its lines, not the
+        // process: the library would say so with eprintln, which panics on the same stderr.
+        .log_internal_errors(!cfg!(target_os = "macos"))
         .without_time()
         .with_level(false)
         .with_target(false)
@@ -86,6 +93,13 @@ async fn run() -> i32 {
             return 1;
         }
     };
+    // Before anything of a guest's is read: the listener is open, nothing is accepted yet.
+    #[cfg(target_os = "macos")]
+    if let Err(why) = seatbelt::limits(0).and_then(|()| seatbelt::shut_in(include_str!("profile.sb"), &[])) {
+        tracing::error!("its walls: {why}");
+        // A code of its own: the runner keeps this process's exit, not its words.
+        return 8;
+    }
     let mut lines = Lines::new(tokio::io::stdin());
     let control = Control;
     // The first line is the start policy.

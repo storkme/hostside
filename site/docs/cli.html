@@ -330,7 +330,7 @@ hostside show sw-dev-1
 <p><code>show</code>'s <code>base image</code> line is the image the sandbox last booted on, which
 can be another than the host's now; it is left out when the broker has none.</p>
 <p><strong><code>new</code></strong>: creates a sandbox, waits until it runs, and prints its name, so
-<code>box=$(hostside new)</code> works. Unless <code>--json</code> is given, it prints one line on stderr: whether the
+<code>box=$(hostside new)</code> works. Unless <code>--json</code> is given, it prints one line on stderr: when the
 session ends, whether the workspace is kept, and its effective expiry after stopping. <code>--task TEXT</code> (a label of yours: 1 to 64 of <code>a-z</code>,
 <code>0-9</code> and <code>-</code>, the broker's rule; hostside checks it, so any other is a usage
 error), <code>--profile NAME</code> (repeated: a sandbox on several profiles reaches
@@ -449,7 +449,9 @@ checkout's top directory, when that is an environment's name (1 to 40 of
 <p>Then <code>HEAD</code> must have a commit, as step 5's push needs one: in a repository
 with no commit, or on a branch that has none yet (<code>git switch --orphan</code>),
 <code>up</code> ends with exit 2, with nothing asked of the host (<code>hostside: HEAD in /home/you/src/app has no commit yet, so there is nothing to push; make a first commit on this branch, then run hostside up again</code>). A detached <code>HEAD</code>
-has one.</p></li>
+has one. What else step 5's push would refuse of <code>HEAD</code> is refused here too,
+in the push's words and with exit 2: a <code>HEAD</code> that means more than one ref
+(<code>hostside: `HEAD` matches more than one ref (refs/tags/HEAD, refs/remotes/HEAD/HEAD)</code>).</p></li>
 <li><p><code>hostside environment build NAME &lt;top&gt;/.hostside/env --if-changed</code>, with the
 top of the checkout as the recipe's source (<code>--source</code>, <em>environment
 build</em>), so an environment that is current is not built again. Its

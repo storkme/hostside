@@ -383,10 +383,10 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
         }
         // After a failure the row is closed already: what it was on is in the failure's row, and
         // where that row was not stored, or does not know, the client is not told (HS-300).
-        if prev != "deny-all" || prev_allow.is_some() || failure.is_some_and(|f| had_network(&f)) {
+        if prev != "deny-all" || prev_allow.is_some() || failure.as_ref().is_some_and(had_network) {
             let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name, "by": "control"});
             app.notice(&row.client, deny_all_keys(body));
-        } else if !prev_grants.is_empty() || !prev_own.is_empty() {
+        } else if !prev_grants.is_empty() || !prev_own.is_empty() || failure.as_ref().is_some_and(had_grants) {
             let body = json!({"type": "done", "action": "cut_grants", "sandbox": row.name, "by": "control"});
             app.notice(&row.client, deny_all_keys(body));
         }
@@ -561,6 +561,12 @@ fn had_network(failure: &Value) -> bool {
     let has = |k: &str| failure.get(k).is_some();
     (has("from_profiles") || has("from_profiles_truncated"))
         && (failure["from"] != "deny-all" || has("from_allow") || has("from_allow_truncated"))
+}
+
+/// Whether a [`revoke_failed`] row says the sandbox held grants, the menu's or its client's own
+/// (these dropped from the row for their size or not; `grants` never is).
+fn had_grants(failure: &Value) -> bool {
+    failure["grants"].as_array().is_some_and(|g| !g.is_empty()) || failure.get("own").is_some() || failure.get("own_truncated").is_some()
 }
 
 /// The audit of a revoke applied after one that failed: its row is what says when the access

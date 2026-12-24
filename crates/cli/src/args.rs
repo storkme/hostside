@@ -538,8 +538,9 @@ pub enum Commands {
         about = "Create a sandbox and print its name",
         long_about = "Creates a sandbox, waits until it runs, and prints its name, so \
                       `box=$(hostside new)` works. Unless --json is given, it also \
-                      says on stderr whether its workspace is kept and for how long after it \
-                      stops, then when its session ends. `--json` suppresses these lines. \
+                      says on stderr, in one line, when its session ends, then whether its \
+                      workspace is kept and for how long after it stops. `--json` \
+                      suppresses this line. \
                       What you leave out (sizes, the session's \
                       time, the profile, the grants) comes from the broker's config for your \
                       client, and what you give, the broker may clamp to your caps (`hostside \
@@ -586,7 +587,7 @@ pub enum Commands {
                       \n\
                       The sandbox's name is the only thing on stdout, so `box=$(hostside up)` \
                       works. Each step says what it did on stderr, and the last line is \
-                      `hostside: BOX is up; hostside shell BOX`. The push sends the \
+                      `hostside shell BOX`. The push sends the \
                       commit: when changes are not committed, one line says how many paths \
                       differ and that the sandbox has the commit without them. The build, \
                       though, reads the recipe directory and the included files as they are \
@@ -607,7 +608,8 @@ pub enum Commands {
         after_long_help = "Exit status: 0, the name on stdout; 1 a step was refused by the \
                           broker or could not reach it; 2 a usage error, or a recipe or checkout \
                           that cannot be used (no .hostside/env/recipe.toml, not a git \
-                          checkout, no name for the environment, no commit at HEAD, another \
+                          checkout, no name for the environment, no commit at HEAD, a \
+                          HEAD that means more than one ref, another \
                           project's environment of that name, a refused recipe); 3 a command \
                           of the build, or git, ended without success; 4 not known whether \
                           something was made (the step says which); 130 Ctrl-C, SIGTERM or \

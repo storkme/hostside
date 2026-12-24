@@ -121,13 +121,13 @@ const TABLE: &[(&str, Io)] = &[
     (
         "up",
         Io {
-            human: "stdout: the sandbox's name, one line (so `box=$(hostside up)` works); stderr: a line for each step done (the environment, the sandbox, the push), and last `hostside: BOX is up; hostside shell BOX`; when the checkout has changes that are not committed, one line says how many paths differ and that the sandbox has the commit without them",
+            human: "stdout: the sandbox's name, one line (so `box=$(hostside up)` works); stderr: a line for each step done (the environment, the sandbox, the push), and last `hostside shell BOX`; when the checkout has changes that are not committed, one line says how many paths differ and that the sandbox has the commit without them",
             json: "refused: --json with up is a usage error (the steps' answers are different objects; run environment build, new and git push for them)",
             ends: &[
                 (Code(0), "up: the name is on stdout"),
                 (Code(EXIT_REFUSED), "a step was refused by the broker, or the broker could not be reached; if the sandbox was made it is left as it is and named on stderr"),
                 USAGE,
-                (Code(2), "also: not in a git checkout, no .hostside/env/recipe.toml there, no name for the environment, or a refused recipe (nothing was asked of the broker)"),
+                (Code(2), "also: not in a git checkout, no .hostside/env/recipe.toml there, no name for the environment, no commit at HEAD, a HEAD that means more than one ref, or a refused recipe (nothing was asked of the broker)"),
                 (Code(3), "a command of the build, or git in the push, ended without success"),
                 (Code(4), "not known whether a sandbox or the environment was made, or a push call was not answered"),
                 (Code(EXIT_INTERRUPTED), "Ctrl-C, SIGTERM or SIGHUP"),
@@ -178,7 +178,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "network",
         Io {
-            human: "whose session the counts are (running, read now; or the last) and that they are every count since it started, across any profile changes, then a table of names (name, granted, refused by word) and one of capabilities when any were called",
+            human: "a table of names (name, granted, refused by word) and one of capabilities when any were called, then whose session the counts are (running, read now; or the last) and that they are every count since it started, across any profile changes",
             json: "GET …/network: the broker's JSON as it came",
             ends: ORDINARY,
         },
@@ -208,7 +208,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "capabilities",
         Io {
-            human: "your capabilities file's table: each capability with its methods, paths, host and key source (a helper's name, not its command); on stderr one line when it has none",
+            human: "your capabilities file's table: each capability with its methods, paths, host and key source, a helper's command, and every field of its definition; on stderr one line when it has none",
             json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
             ends: ORDINARY,
         },

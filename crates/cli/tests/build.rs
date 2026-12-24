@@ -4059,6 +4059,22 @@ async fn up_goes_on_where_the_record_does_not_tell() {
     assert_eq!(up_saying(&h, &sock, &one, &xdg, "one").await.code, 2);
 }
 
+/// A `HEAD` that names more than one ref, which the push refuses: `up` refuses it with the push's
+/// own line, before the broker is asked for anything (HS-303).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_refuses_a_head_the_push_would_refuse() {
+    let h = several().await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let Some(top) = pushable(&h, "app") else { return };
+    let xdg = state_of(&h, "ambiguous");
+    git_ok(&top, &["update-ref", "refs/tags/HEAD", "HEAD"]);
+    git_ok(&top, &["update-ref", "refs/remotes/HEAD/HEAD", "HEAD"]);
+    let o = hs_in_with(&sock, &top, &["up"], Some(&xdg)).await;
+    let line = "hostside: `HEAD` matches more than one ref (refs/tags/HEAD, refs/remotes/HEAD/HEAD)\n";
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (2, "", line), "{o:?}");
+    assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+}
+
 /// `up` where `HEAD` has no commit has nothing to push: it is refused before the broker is asked
 /// for anything (HS-301). A detached `HEAD` has one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

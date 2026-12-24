@@ -2265,6 +2265,17 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         eprintln!("hostside: HEAD in {} has no commit yet, so there is nothing to push; make a first commit on this branch, then run hostside up again", own::escaped_path(&top));
         return Ok(2);
     }
+    // The rest of what the push asks of its refspec, by its own functions and in its own words
+    // (HS-303). A failure of git itself (`GitError`'s line, `git ...`) is left to the push.
+    let refspec = format!("HEAD:{}", branch.as_deref().unwrap_or("main"));
+    if let Ok(repo) = hostside_client::git::local::LocalRepo::discover(&top) {
+        use hostside_client::git::refspec::{parse_push, resolve_push};
+        let asked = parse_push(&repo, Some(&refspec), false).and_then(|spec| resolve_push(&repo, &spec));
+        if let Some(why) = asked.err().filter(|e| !e.starts_with("git ")) {
+            eprintln!("hostside: {}", hostside_frame::escape_terminal(&why));
+            return Ok(2);
+        }
+    }
     // 3. The environment.
     let supply = BuildSupply { grant, hold, ..BuildSupply::new(supply::Whose::Checkout(std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone())), approval_host(g), trust, allow_open_key_file, Some(name.clone())) };
     // Not over another project's of the same name (HS-295), where that is known.
@@ -2316,7 +2327,6 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         m.record(&boxn, &created_at);
     }
     // 5. The commit.
-    let refspec = format!("HEAD:{}", branch.as_deref().unwrap_or("main"));
     let push = GitPush { name: boxn.clone(), dir: top.clone(), refspec: Some(refspec), history: None, force: false };
     let code = match git_push(g, &push, false, true).await {
         Ok(code) => code,

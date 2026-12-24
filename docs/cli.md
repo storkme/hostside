@@ -303,7 +303,7 @@ hostside show sw-dev-1
 can be another than the host's now; it is left out when the broker has none.
 
 **`new`**: creates a sandbox, waits until it runs, and prints its name, so
-`box=$(hostside new)` works. Unless `--json` is given, it prints one line on stderr: whether the
+`box=$(hostside new)` works. Unless `--json` is given, it prints one line on stderr: when the
 session ends, whether the workspace is kept, and its effective expiry after stopping. `--task TEXT` (a label of yours: 1 to 64 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
 error), `--profile NAME` (repeated: a sandbox on several profiles reaches
@@ -455,7 +455,10 @@ order, each step the command of that name, by the same code:
    `up` ends with exit 2, with nothing asked of the host (`hostside: HEAD in
    /home/you/src/app has no commit yet, so there is nothing to push; make a
    first commit on this branch, then run hostside up again`). A detached `HEAD`
-   has one.
+   has one. What else step 5's push would refuse of `HEAD` is refused here too,
+   in the push's words and with exit 2: a `HEAD` that means more than one ref
+   (``hostside: `HEAD` matches more than one ref (refs/tags/HEAD,
+   refs/remotes/HEAD/HEAD)``).
 3. `hostside environment build NAME <top>/.hostside/env --if-changed`, with the
    top of the checkout as the recipe's source (`--source`, *environment
    build*), so an environment that is current is not built again. Its

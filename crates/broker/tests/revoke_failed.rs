@@ -139,17 +139,20 @@ async fn a_failed_revoke_whose_later_try_stops_the_guest_ends_with_the_stop_s_ro
 
 /// What the client is told goes by what the sandbox was on before the revoke that failed: a
 /// network, or its own hosts on deny-all, is `cut_network` alone, own capabilities or not; no
-/// network is `cut_grants` where its own capabilities went, and else nothing.
+/// network is `cut_grants` where it held grants, the menu's or its own (HS-302), and else nothing.
 #[tokio::test]
 async fn the_later_cut_is_told_by_what_the_sandbox_was_on_before_the_failure() {
     let h = started().await;
-    for (profile, hosts, own, want) in [
-        ("deps-npm", false, true, vec!["cut_network"]),
-        ("deny-all", true, false, vec!["cut_network"]),
-        ("deny-all", false, true, vec!["cut_grants"]),
-        ("deny-all", false, false, vec![]),
+    for (profile, menu, hosts, own, want) in [
+        ("deps-npm", true, false, true, vec!["cut_network"]),
+        ("deny-all", true, true, false, vec!["cut_network"]),
+        ("deny-all", true, false, true, vec!["cut_grants"]),
+        ("deny-all", false, false, true, vec!["cut_grants"]),
+        ("deny-all", true, false, false, vec!["cut_grants"]),
+        ("deny-all", false, false, false, vec![]),
     ] {
-        let name = h.create("assistant", json!({"profile": profile, "grants": ["gh.read"]})).await;
+        let grants = if menu { json!(["gh.read"]) } else { json!([]) };
+        let name = h.create("assistant", json!({"profile": profile, "grants": grants})).await;
         if hosts {
             h.sql_exec("UPDATE sandboxes SET names = '[\"x.example.com\"]' WHERE name = ?1", [&name]);
         }
@@ -161,7 +164,12 @@ async fn the_later_cut_is_told_by_what_the_sandbox_was_on_before_the_failure() {
         assert!(told(&h, &name).await.is_empty());
         h.sweep(0).await;
         assert_eq!(by_control(&h, &name)[1], applied(&session(&h, &name)));
-        assert_eq!(told(&h, &name).await, want, "{profile}, hosts {hosts}, own {own}");
+        assert_eq!(told(&h, &name).await, want, "{profile}, menu {menu}, hosts {hosts}, own {own}");
+        // Asked once more, failed from the closed row and applied: nothing was left to cut.
+        refuse_all(&h);
+        assert_eq!(revoke(&h, &name).await.status, 502);
+        h.sweep(0).await;
+        assert_eq!(told(&h, &name).await, want, "{profile}, menu {menu}, hosts {hosts}, own {own}: told once");
         assert_eq!(h.stop("assistant", &name).await.status, 200);
     }
 }
@@ -181,6 +189,26 @@ async fn a_restart_between_adds_no_second_failure_and_records_the_revoke_applied
     sweep_on(&again, 0).await;
     assert_eq!(by_control(&h, &name), [failed(&sid), applied(&sid)]);
     assert_eq!(told(&h, &name).await, ["cut_network"], "the row says what it was on, to the next broker too");
+}
+
+/// Menu grants alone, with a restart between and an operator's second failure, whose row says only
+/// `already_revoked`: the first failure's row still has them, and the client is told once (HS-302).
+#[tokio::test]
+async fn grants_alone_are_told_as_cut_after_a_restart_and_a_second_failure() {
+    let h = started().await;
+    let name = h.create("assistant", json!({"profile": "deny-all", "grants": ["gh.read"], "persistent": true})).await;
+    for _ in 0..2 {
+        refuse_all(&h);
+        assert_eq!(revoke(&h, &name).await.status, 502);
+    }
+    assert_eq!(by_control(&h, &name)[1].1["already_revoked"], true);
+    refuse_all(&h);
+    let again = restart(&h, |s| s.split("\n[control]").next().unwrap().to_string()).await;
+    assert!(h.notices("assistant").await.is_empty());
+    for _ in 0..2 {
+        sweep_on(&again, 0).await;
+        assert_eq!(told(&h, &name).await, ["cut_grants"]);
+    }
 }
 
 /// The runner no longer has the guest: nothing holds the access, so the record is a revoke's of a

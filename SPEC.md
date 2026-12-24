@@ -4797,11 +4797,12 @@ is applied or the session ends. The audit has:
 The client is told nothing of the failure. When a later revoke, the sweep's
 or the operator's, cuts the access, it is sent the notice a first one that
 worked would have sent (HS-300): `done` with action `cut_network`, once, if
-the sandbox had a network before the revoke that failed. That is read from
-the `revoke_failed` row, so it holds across a restart of the broker; where
-the row was not stored, or says only `already_revoked`, no `cut_network` is
-sent. Without one, `cut_grants` is sent if the client's own capabilities went
-with the cut. A later revoke that stops the guest sends `stopped`, as any
+the sandbox had a network before the revoke that failed, or else
+`cut_grants`, once, if it held grants, the menu's or the client's own
+(HS-302). What it had is read from the `revoke_failed` row, so it holds
+across a restart of the broker; where the row was not stored, or says only
+`already_revoked`, neither is sent, but for a `cut_grants` when the client's
+own capabilities went with the cut. A later revoke that stops the guest sends `stopped`, as any
 does.
 
 `hostsided audit` prints the first as `revoke FAILED (by control), the guest

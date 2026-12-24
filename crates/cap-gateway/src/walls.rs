@@ -28,13 +28,15 @@ const CALLS: &[(u32, u32)] = &[
 ];
 
 /// What the config names: directories the gateway writes in (its database's, and each listener's), files that it reads
-/// again on `SIGHUP`, and the sockets of its tools. The profile leaves the most of these alone; a config may name one in a
-/// home or a temporary directory, which it does not.
+/// again on `SIGHUP`, the sockets of its tools, and the directory of its clients' own. The profile leaves the most of these
+/// alone; a config may name one in a home or a temporary directory, which it does not. There the Mac is wider than
+/// `ProtectHome` and `PrivateTmp`: they hide such a path from the gateway though the config names it.
 #[derive(Default)]
 struct Named {
     written: Vec<PathBuf>,
     read: Vec<PathBuf>,
     tools: Vec<PathBuf>,
+    own: Option<PathBuf>,
 }
 
 fn named(cfg: &Config) -> Named {
@@ -48,10 +50,7 @@ fn named(cfg: &Config) -> Named {
             Upstream::GithubApp { private_key_file, ca_file, .. } => n.read.extend([Some(private_key_file), ca_file.as_ref()].into_iter().flatten().cloned()),
         }
     }
-    if let Some(dir) = &cfg.own.sockets {
-        n.read.push(dir.clone());
-        n.tools.push(dir.clone());
-    }
+    n.own = cfg.own.sockets.clone();
     for all in [&mut n.written, &mut n.read, &mut n.tools] {
         all.sort();
         all.dedup();
@@ -59,19 +58,26 @@ fn named(cfg: &Config) -> Named {
     n
 }
 
+/// To read what `profile.sb` refuses in a home. Its refusal names two operations, and a rule on an operation goes before one on
+/// all of its kind (`file-read*`), wherever each stands: so these are named here too.
+const READ: &str = "file-read* file-read-data file-read-xattr";
+
 /// The profile's lines for these, each path as a word of [`seatbelt::shut_in`]'s. `real` gives the path as the kernel compares it.
 fn lines(n: &Named, real: &dyn Fn(&Path) -> io::Result<PathBuf>) -> io::Result<(String, Vec<(String, PathBuf)>)> {
     let (mut text, mut words) = (String::new(), Vec::new());
     let mut line = |rule: &str, path: PathBuf| {
         let word = format!("P{}", words.len());
-        text += &rule.replace("PATH", &format!("(subpath \"%{word}%\")"));
+        text += &rule.replace("READ", READ).replace("PATH", &format!("\"%{word}%\""));
         words.push((word, path));
     };
     for dir in &n.written {
-        line("(allow file-read* file-write* network-bind network-inbound network-outbound PATH)\n", real(dir)?);
+        line("(allow READ file-write* network-bind network-inbound network-outbound (subpath PATH))\n", real(dir)?);
     }
     for file in &n.read {
-        line("(allow file-read* PATH)\n", real(file)?);
+        line("(allow READ (literal PATH))\n", real(file)?);
+    }
+    if let Some(dir) = &n.own {
+        line("(allow READ network-outbound (subpath PATH))\n", real(dir)?);
     }
     for socket in &n.tools {
         // A tool may come up after the gateway: its directory is what has to be there, or its path is taken as written.
@@ -79,7 +85,7 @@ fn lines(n: &Named, real: &dyn Fn(&Path) -> io::Result<PathBuf>) -> io::Result<(
             (Some(Ok(dir)), Some(name)) => dir.join(name),
             _ => socket.clone(),
         }))?;
-        line("(allow network-outbound PATH)\n", at);
+        line("(allow network-outbound (literal PATH))\n", at);
     }
     text += "(allow syscall-unix";
     for n in CALLS.iter().flat_map(|(first, last)| *first..=*last) {
@@ -89,6 +95,52 @@ fn lines(n: &Named, real: &dyn Fn(&Path) -> io::Result<PathBuf>) -> io::Result<(
     // RestrictSUIDSGID, in the directories it writes in too.
     text += "(deny file-write-setugid)\n";
     Ok((text, words))
+}
+
+/// What is wrong with the directories that the profile opens whole, the database's and the sockets': one that is a home, or a
+/// temporary directory's top, or above these, would open all that is in it. Each needs one of its own.
+pub fn shared_directories(cfg: &Config) -> Vec<String> {
+    let above = |key: String, path: &Path| path.parent().map(|dir| (key, dir.to_path_buf()));
+    let mut dirs: Vec<_> = [("db_path", &cfg.db_path), ("listen.front_sock", &cfg.listen.front_sock), ("listen.register_sock", &cfg.listen.register_sock)]
+        .into_iter()
+        .filter_map(|(key, path)| above(key.into(), path))
+        .collect();
+    dirs.extend(cfg.host_callers.iter().filter_map(|(name, c)| above(format!("host_callers.{name}.listen.path"), &c.listen.path)));
+    dirs.extend(cfg.own.sockets.iter().map(|dir| ("own.sockets".into(), dir.clone())));
+    let wrong = |(key, dir): (String, PathBuf)| {
+        let what = shared(&real_as_far(&dir))?;
+        Some(format!("{key}: {} is {what}, and on a Mac the gateway may read and write all that is in this directory: use one of its own, such as {}", dir.display(), dir.join("hostside-gateway").display()))
+    };
+    dirs.into_iter().filter_map(wrong).collect()
+}
+
+/// The real path, of as much of it as is there. The rest holds no link, so a `..` in it is what it says.
+fn real_as_far(path: &Path) -> PathBuf {
+    let real = |a: &Path| Some((std::fs::canonicalize(a).ok()?, path.strip_prefix(a).ok()?));
+    let (mut at, rest) = path.ancestors().find_map(real).unwrap_or((PathBuf::new(), path));
+    for part in rest.components() {
+        match part {
+            std::path::Component::ParentDir => drop(at.pop()),
+            part => at.push(part),
+        }
+    }
+    at
+}
+
+/// What a real path is, when it is no directory of one program's own. A Mac's disk does not tell capitals from small letters, and
+/// shows its homes under `/System/Volumes/Data` too.
+fn shared(real: &Path) -> Option<&'static str> {
+    let path = real.to_string_lossy().to_lowercase();
+    let parts: Vec<&str> = path.strip_prefix("/system/volumes/data").unwrap_or(&path).split('/').filter(|p| !p.is_empty()).collect();
+    match parts[..] {
+        [] | ["private"] | ["private", "var"] | ["system"] | ["system", "volumes"] => Some("above the homes and the temporary directories"),
+        ["users"] => Some("where the homes are"),
+        ["users", _] | ["private", "var", "root"] => Some("a home"),
+        ["private", "tmp"] | ["private", "var", "tmp"] => Some("a temporary directory's top"),
+        // A user's temporary directory is /private/var/folders/xx/yyyy/T.
+        ["private", "var", "folders", ref below @ ..] if below.len() < 4 => Some("a temporary directory's top"),
+        _ => None,
+    }
 }
 
 /// The log, when launchd or a shell gave a file: `log_cap` cuts it by its descriptor.
@@ -138,51 +190,158 @@ mod tests {
         // A tool that is not up yet is named by its directory's real path.
         let real = |p: &Path| if p.ends_with("notes.sock") { Err(io::ErrorKind::NotFound.into()) } else { Ok(Path::new("/private").join(p.strip_prefix("/").unwrap())) };
         let (text, words) = lines(&n, &real).unwrap();
-        assert!(text.contains("(allow network-outbound (subpath \"%P3%\"))"), "{text}");
+        assert!(text.contains("(allow network-outbound (literal \"%P3%\"))"), "{text}");
         assert_eq!(words[3].1, Path::new("/private/x/tools/notes.sock"));
+        // A key is that file alone, and the operations that the profile refuses in a home are named.
+        assert!(text.contains("(allow file-read* file-read-data file-read-xattr (literal \"%P2%\"))"), "{text}");
+        assert_eq!(words[2].1, Path::new("/private/x/keys/token"));
     }
 
-    /// Of a child, this same test again, for the walls never come down.
+    #[test]
+    fn a_directory_that_is_not_its_own_is_told_apart() {
+        for p in [
+            "/", "/private", "/private/var", "/Users", "/users", "/Users/x", "/USERS/x", "/private/var/root", "/private/tmp", "/private/var/tmp",
+            "/private/var/folders", "/private/var/folders/xx", "/private/var/folders/xx/yyyy", "/private/var/folders/xx/yyyy/T",
+            "/System", "/System/Volumes", "/System/Volumes/Data", "/System/Volumes/Data/Users/x",
+        ] {
+            assert!(shared(Path::new(p)).is_some(), "{p}");
+        }
+        for p in [
+            "/Users/x/gw", "/private/var/root/gw", "/private/tmp/gw", "/private/var/tmp/gw", "/private/var/folders/xx/yyyy/T/gw",
+            "/private/var/db/hostside/gateway", "/private/var/db/hostside/run/gateway", "/usersx/y", "/System/Volumes/Data/Users/x/gw",
+        ] {
+            assert_eq!(shared(Path::new(p)), None, "{p}");
+        }
+    }
+
+    /// Each key is named, and a link is followed (`/tmp` is one).
+    #[test]
+    fn a_config_s_shared_directories_are_said_by_their_keys() {
+        assert_eq!(shared_directories(&config(tempfile::tempdir().unwrap().path())), [""; 0]);
+        let text = "db_path = \"/tmp/audit.db\"\n[listen]\nfront_sock = \"/Users/nobody-here/front.sock\"\nregister_sock = \"/Users/nobody-here/gw/r.sock\"\n\
+                    [host_callers.me]\nlisten = { path = \"/private/var/tmp/me.sock\", uid = 501 }\n[own]\nsockets = \"/Users\"\n";
+        let said = shared_directories(&toml::from_str(text).unwrap());
+        let keys: Vec<&str> = said.iter().map(|s| s.split(": ").next().unwrap()).collect();
+        assert_eq!(keys, ["db_path", "listen.front_sock", "host_callers.me.listen.path", "own.sockets"], "{said:?}");
+        assert_eq!(real_as_far(Path::new("/Users/nobody-here/a/../..")), Path::new("/Users"));
+        assert!(said[0].starts_with("db_path: /tmp is a temporary directory's top, ") && said[0].ends_with(" such as /tmp/hostside-gateway"), "{said:?}");
+    }
+
+    /// The arguments of another process of this user, which macOS gives to any that asks.
+    fn arguments_of(pid: u32) -> io::Result<()> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let (mut buf, mut len) = (vec![0u8; 1 << 20], 1 << 20);
+        // SAFETY: a name of three numbers, and a buffer of `len` bytes; nothing is set.
+        match unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Of a child, this same test again, for the walls never come down. It goes on after what is wrong and says all of it at the
+    /// end: a Mac to run it on is not at hand each time.
     #[test]
     fn the_walls_hold_and_leave_the_gateway_its_own() {
+        use std::io::{Error, Read};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::{Duration, Instant};
         let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
-            let dir = tempfile::tempdir().unwrap();
+            // Where the profile refuses all that no line names, wherever $TMPDIR is.
+            let dir = tempfile::tempdir_in("/private/var/tmp").unwrap();
             for d in ["state", "run", "keys", "tools", "other"] {
                 std::fs::create_dir(dir.path().join(d)).unwrap();
             }
-            std::fs::write(dir.path().join("keys/token"), "k").unwrap();
-            std::fs::write(dir.path().join("other/file"), "o").unwrap();
-            let out = Command::new(std::env::current_exe().unwrap())
+            for f in ["keys/token", "keys/beside", "other/file"] {
+                std::fs::write(dir.path().join(f), "k").unwrap();
+            }
+            let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "walls::tests::the_walls_hold_and_leave_the_gateway_its_own", "--nocapture"])
                 .env(CHILD, dir.path())
-                .output()
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .unwrap();
+            // One that hangs has said by then what it found before.
+            let until = Instant::now() + Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "{:?}\n{}{}", out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         };
-        let outside = std::os::unix::net::UnixListener::bind(dir.join("other/s.sock")).unwrap();
+        let _others: Vec<_> = ["other/s.sock", "tools/up.sock"].map(|s| UnixListener::bind(dir.join(s)).unwrap()).into();
+        let parent = std::os::unix::process::parent_id();
+        // What is refused below is there to be had before.
+        arguments_of(parent).unwrap();
+        std::fs::read(dir.join("keys/beside")).unwrap();
         shut_in(&config(&dir)).unwrap();
-        // Its own: the database's directory, its sockets, a key read again, a tool that comes up later, IP, its addresses.
-        std::fs::write(dir.join("state/audit.db"), "x").unwrap();
-        std::fs::rename(dir.join("state/audit.db"), dir.join("state/b")).unwrap();
-        std::fs::remove_file(dir.join("state/b")).unwrap();
-        let front = std::os::unix::net::UnixListener::bind(dir.join("run/front.sock")).unwrap();
-        std::os::unix::net::UnixStream::connect(dir.join("run/front.sock")).unwrap();
-        front.accept().unwrap();
-        assert_eq!(std::fs::read(dir.join("keys/token")).unwrap(), b"k");
-        assert_ne!(std::os::unix::net::UnixStream::connect(dir.join("tools/notes.sock")).unwrap_err().kind(), PermissionDenied);
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
-        assert!(!hostside_addr::interface_prefixes().unwrap().is_empty());
-        std::thread::spawn(|| ()).join().unwrap();
-        std::fs::read("/etc/hosts").unwrap();
-        // Not its own.
-        let refused = |what: &str, r: io::Result<()>| assert_eq!(r.map_err(|e| e.kind()), Err(PermissionDenied), "{what}");
+
+        let wrong = std::cell::Cell::new(0);
+        let say = |what: String| {
+            eprintln!("{what}");
+            wrong.set(wrong.get() + 1);
+        };
+        let may = |what: &str, r: &mut dyn FnMut() -> io::Result<()>| {
+            if let Err(e) = r() {
+                say(format!("refused, and is its own: {what}: {e}"));
+            }
+        };
+        may("a file in its state, written, renamed, read and removed", &mut || {
+            let (a, b) = (dir.join("state/a"), dir.join("state/b"));
+            std::fs::write(&a, "x")?;
+            std::fs::rename(&a, &b)?;
+            std::fs::read(&b)?;
+            std::fs::remove_file(&b)
+        });
+        may("its database", &mut || crate::store::Store::open(&dir.join("state/audit.db"), 30).map(drop));
+        may("its own socket", &mut || {
+            let front = UnixListener::bind(dir.join("run/front.sock"))?;
+            UnixStream::connect(dir.join("run/front.sock"))?;
+            front.accept().map(drop)
+        });
+        may("a key read again", &mut || std::fs::read(dir.join("keys/token")).map(drop));
+        may("a tool that is not up yet", &mut || match UnixStream::connect(dir.join("tools/notes.sock")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map(drop),
+        });
+        may("TCP on loopback", &mut || {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+            std::net::TcpStream::connect(tcp.local_addr()?).map(drop)
+        });
+        may("a runtime with its threads and timers", &mut || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(async { tokio::spawn(tokio::time::sleep(Duration::from_millis(1))).await }).map_err(Error::other)
+        });
+        may("this Mac's addresses", &mut || match hostside_addr::interface_prefixes() {
+            Ok(p) if p.is_empty() => Err(Error::other("none")),
+            r => r.map(drop).map_err(|e| Error::other(format!("{e:?}"))),
+        });
+        may("/etc/hosts", &mut || std::fs::read("/etc/hosts").map(drop));
+        may("/dev/urandom", &mut || std::fs::File::open("/dev/urandom")?.read_exact(&mut [0; 8]));
+
+        let refused = |what: &str, r: io::Result<()>| match r {
+            Err(e) if e.kind() == PermissionDenied => {}
+            r => say(format!("not refused: {what}: {r:?}")),
+        };
+        // The key is named and what is beside it is not: the line that lets the one through lets nothing else.
+        refused("a file beside its key", std::fs::read(dir.join("keys/beside")).map(drop));
+        refused("the names beside its key", std::fs::read_dir(dir.join("keys")).map(drop));
         refused("a write in its keys", std::fs::write(dir.join("keys/new"), ""));
+        refused("its key written", std::fs::write(dir.join("keys/token"), ""));
         refused("a file it was not given", std::fs::read(dir.join("other/file")).map(drop));
-        refused("a socket it was not given", std::os::unix::net::UnixStream::connect(dir.join("other/s.sock")).map(drop));
+        refused("a socket it was not given", UnixStream::connect(dir.join("other/s.sock")).map(drop));
+        refused("a socket beside its tool's", UnixStream::connect(dir.join("tools/up.sock")).map(drop));
         refused("the homes", std::fs::read_dir("/Users").map(drop));
+        refused("the devices", std::fs::read_dir("/dev").map(drop));
+        refused("another process's arguments", arguments_of(parent));
+        std::fs::write(dir.join("state/c"), "").ok();
+        refused("a set-user-ID file, in its state too", std::fs::set_permissions(dir.join("state/c"), PermissionsExt::from_mode(0o4700)));
         refused("a program", Command::new("/usr/bin/true").status().map(drop));
-        drop(outside);
+        // Last: a daemon that stalls in the middle of its answer holds the thread.
+        may("a name looked up", &mut || crate::dnssd::lookup("localhost.", Instant::now() + Duration::from_secs(5)).map(drop));
+        assert_eq!(wrong.get(), 0, "wrong, each as said above");
     }
 }

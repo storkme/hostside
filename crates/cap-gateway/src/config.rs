@@ -1135,6 +1135,11 @@ impl Config {
         }
         let cfg = Self::from_table(root, path, &host_user)?;
         if let Some(dir) = &cfg.own.sockets { open_own_root(dir, owner_uid).map_err(one)?; }
+        #[cfg(target_os = "macos")]
+        {
+            let shared = crate::walls::shared_directories(&cfg);
+            if !shared.is_empty() { return Err(shared); }
+        }
         Ok(cfg)
     }
 

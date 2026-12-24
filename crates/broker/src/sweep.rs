@@ -529,6 +529,11 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             }
             continue;
         };
+        // A disk only grows, so the runner's size is the row's where it is larger: a resume's
+        // growth whose own write failed (HS-286).
+        if row.disk_mb.is_some_and(|mb| mb < seen.guest.disk_size_bytes >> 20) {
+            log_failed(app.db().disk_grown(row.id, seen.guest.disk_size_bytes >> 20));
+        }
         // A kept workspace's size is the runner's, read while it is there.
         if row.status == "stopped" && row.persistent {
             log_failed(app.db().set_workspace_size(row.id, seen.guest.disk_used_bytes));
@@ -1016,7 +1021,12 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             }
             let cut = matches!(swap, Some(Ok(_)));
             if cut {
-                log_failed(app.db().network_closed(row.id));
+                // Told once the row says it (HS-286): a row not written still says the network is
+                // open, and the next pass cuts it again and tells the client then.
+                if let Err(e) = app.db().network_closed(row.id) {
+                    error!(sandbox = %row.name, error = %e, "sweep: a network was cut to deny-all and its row not written; the next pass does it again");
+                    continue;
+                }
                 act(app, "cut_network");
                 let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
                                   "open_min": open / 60});

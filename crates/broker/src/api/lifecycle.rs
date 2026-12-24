@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use tracing::{error, warn};
 
 /// `DELETE …/{name}`.
 pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Response, BrokerError> {
@@ -161,7 +162,20 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
         .await;
     match r {
         Ok(g) => {
-            app.db().extended(row.id, g.deadline_ms)?;
+            let written = app.db().extended(row.id, g.deadline_ms);
+            if let Err(e) = written {
+                // Taken back, so the session ends when its row says (HS-286). Where the runner
+                // will not (that time has passed meanwhile, say), the guest is stopped, as
+                // wherever a running guest holds what its row does not say (HS-270).
+                if let Err(back) = app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), expires).await {
+                    let (category, status) = back.shape();
+                    warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "an extend's row was not written and its deadline not put back; stopping the guest instead");
+                    if !app.stop_fail_closed(&row, "sweep").await {
+                        error!(sandbox = %row.name, "an extend's row was not written and its guest could not be stopped: it may run past the expiry its row has");
+                    }
+                }
+                return Err(e.into());
+            }
             audit(ctx, meta, kind::EXTEND, None, json!({"asked_ms": asked, "ms": ms, "expires_ms": g.deadline_ms}));
         }
         // The runner moves only a running guest's deadline (docs/runner.md): a guest that

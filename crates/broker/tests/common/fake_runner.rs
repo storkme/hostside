@@ -522,6 +522,8 @@ pub struct Fake {
     pub refuse_next_connect: bool,
     /// Set: the next `PUT /v1/vms/{id}/grants` fails with 500 `internal`.
     pub fail_grants: bool,
+    /// A deadline earlier than the guest's own is refused, as one that has passed is.
+    pub deadline_only_later: bool,
     /// Set: a `PUT /v1/vms/{id}/grants` carrying `revoke` is refused as a runner from before the
     /// field is (proposal 0013; `deny_unknown_fields`): 400 `bad_request`, in serde's words, before
     /// anything else of the body is read. A call without the field is served as ever.
@@ -668,6 +670,7 @@ impl Default for Fake {
             plain: BTreeMap::new(),
             unix_targets: BTreeMap::new(),
             refuse_next_connect: false,
+            deadline_only_later: false,
             fail_grants: false,
             older_grants: false,
             fail_start_after_boot: false,
@@ -1618,12 +1621,14 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let t = now_ms();
             let max = g.limits.max_lifetime_secs * 1000;
             let deadline_ms = want_i64(&jb, "deadline_ms")?;
+            let only_later = g.deadline_only_later;
             let Some(vm) = g.vms.get_mut(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
             // As the real runner (runtime.rs `set_deadline`): a deadline in the past first, then
             // only a running guest's deadline moves, and nothing is kept on any other.
-            if deadline_ms <= t {
+            let earlier = only_later && vm.deadline_ms.is_some_and(|d| deadline_ms < d);
+            if deadline_ms <= t || earlier {
                 return Err(deadline_in_the_past());
             }
             if vm.state != "running" {

@@ -19,7 +19,7 @@ use crate::error::BrokerError;
 use crate::profiles;
 use crate::rules;
 use crate::runner::RunnerError;
-use crate::{rfc3339, App, Row};
+use crate::{rfc3339, App, Db, Row};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri};
@@ -337,7 +337,10 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         "grants": [], "changed": false, "stopped": false,
     });
     if cut_net && cut_caps {
-        app.db().set_own(row.id, &[])?;
+        // Its failure is answered only once the revoke is recorded and told (HS-286): the row is
+        // closed already, so a revoke asked again could not say what it was on. Names left on the
+        // row grant nothing, and that next revoke, or the session's end, clears them.
+        let names_cleared = app.db().set_own(row.id, &[]);
         let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
         if changed {
             app.audit(
@@ -366,13 +369,14 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         app.metrics.inc("hostside_control_actions_total", &[("action", "revoke")]);
         info!(client = %row.client, sandbox = %row.name, "revoked (network to deny-all)");
+        names_cleared?;
         answer["changed"] = json!(changed);
         Ok(with_own_removed(answer, &prev_own))
     } else if ended && crate::sweep::reconcile_ended(app, row.id).await {
         // The runner's `conflict`, and the guest reads ended: its session was over before this
         // call and the sweep had not recorded it (HS-97). Its end is recorded now, as its own,
-        // and the revoke is a stopped sandbox's: the revoked state is already written.
-        app.db().set_own(row.id, &[])?;
+        // and the revoke is a stopped sandbox's: the revoked state is already written, and the
+        // end's own transaction cleared the names (`Db::forget_own_if_revoked`).
         let changed = audit_revoked(app, row);
         info!(client = %row.client, sandbox = %row.name, "revoked (the guest had ended before the sweep saw it)");
         answer["status"] = json!("stopped");
@@ -388,9 +392,8 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
                 row.name
             )));
         }
-        // Stopped, the guest holds nothing; a stop keeps a row's own names (proposal 0016,
-        // `R-111`), and a revoke's are gone with it.
-        app.db().set_own(row.id, &[])?;
+        // Stopped, the guest holds nothing, and the row names nothing of its client's: the stop's
+        // own transaction cleared the names of a revoked row (`Db::forget_own_if_revoked`).
         // `own_revoked`: the client's names the stop took (a record's `own` is what is held
         // after, proposal 0016 `R-104`, and after a revoke nothing is).
         let mut details = json!({"by": "control", "reason": "revoke_fallback"});
@@ -659,8 +662,7 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
     }
     let changed = row.held;
     if changed {
-        app.db().set_held(row.id, false)?;
-        warn_after_hold(app, &row);
+        under_limits_again(app, &Row { held: false, ..row.clone() }, |db| db.set_held(row.id, false))?;
         app.audit(&row.client, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "release")]);
         info!(client = %row.client, sandbox = %row.name, "released (control)");
@@ -686,12 +688,9 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
     }
     let changed = row.protected;
     if changed {
-        app.db().set_protected(row.id, false)?;
         // A protected sandbox was skipped by the time limits, as a held one was: one that is
         // past its unused days now is given a full warning period first, not deleted unwarned.
-        if !row.held {
-            warn_after_hold(app, &Row { protected: false, ..row.clone() });
-        }
+        under_limits_again(app, &Row { protected: false, ..row.clone() }, |db| db.set_protected(row.id, false))?;
         app.audit(&row.client, Some(&row.name), kind::PROTECT, None, json!({"protected": false, "was": true, "by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "unprotect")]);
         info!(client = %row.client, sandbox = %row.name, "unprotected (control)");
@@ -703,26 +702,31 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
     .into_response())
 }
 
-/// A held sandbox was skipped by the time limits, so on release one that is due
-/// (or within its warning window) is given a full warning period first: its
-/// limits are moved to that far from now, the flag is set and the `warning` goes
-/// out, as the sweep's would have a day before.
-fn warn_after_hold(app: &App, row: &Row) {
-    if !row.persistent || !matches!(row.status.as_str(), "running" | "stopped") {
-        return;
-    }
-    let Some(due) = crate::sweep::delete_due(app, row) else { return };
+/// Puts a sandbox back under the time limits, which skipped it while it was held or protected:
+/// `lift` clears that mark, and `row` is the row as it is then. One that is due (or within its
+/// warning window) is given a full warning period first: its limits are moved to that far from
+/// now, the flag is set and the `warning` goes out, as the sweep's would have a day before. The
+/// mark and the limits are one transaction (HS-286): where either is not written nothing is, the
+/// sandbox stays kept, and its client is not told of a time it would not have.
+fn under_limits_again(app: &App, row: &Row, lift: impl FnOnce(&Db) -> rusqlite::Result<()>) -> rusqlite::Result<()> {
     let warn = app.cfg.sweep.persistent_warn_secs;
     let floor = crate::now() + warn;
-    if due > floor {
-        return;
+    let limited = !row.held && row.persistent && matches!(row.status.as_str(), "running" | "stopped");
+    let grace = limited && crate::sweep::delete_due(app, row).is_some_and(|due| due <= floor);
+    {
+        let db = app.db();
+        let tx = db.conn.unchecked_transaction()?;
+        lift(&db)?;
+        if grace {
+            db.delete_warned_until(row.id, floor, crate::sweep::eff_unused(app, row))?;
+        }
+        tx.commit()?;
     }
-    let db = app.db();
-    let eff = crate::sweep::eff_unused(app, row);
-    let _ = db.delete_warned_until(row.id, floor, eff);
-    drop(db);
-    let in_min = (warn + 59) / 60;
-    app.notice(&row.client, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
+    if grace {
+        let in_min = (warn + 59) / 60;
+        app.notice(&row.client, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
+    }
+    Ok(())
 }
 
 /// The body a Part A call takes: empty, or `{}` — nothing else, so a field

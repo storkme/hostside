@@ -1081,9 +1081,10 @@ impl Db {
         Ok(())
     }
 
-    /// The runner grew the sandbox's disk.
+    /// The runner grew the sandbox's disk. Never to a smaller size than the row's: the sweep's
+    /// may be from a list read before a growth.
     pub fn disk_grown(&self, id: i64, mb: i64) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2", params![mb, id])?;
+        self.conn.execute("UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2 AND (disk_mb IS NULL OR disk_mb < ?1)", params![mb, id])?;
         Ok(())
     }
 

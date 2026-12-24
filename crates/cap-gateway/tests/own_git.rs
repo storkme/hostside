@@ -1,4 +1,5 @@
 //! A sandbox's own GitHub App and Git capabilities.
+#![allow(clippy::disallowed_types)] // the tests are not behind the walls
 mod common;
 
 use hostside_gateway::own::{self, Setting};

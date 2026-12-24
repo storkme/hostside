@@ -13,6 +13,7 @@
 //! land is built here too, from a pack that the real `git pack-objects`
 //! made; one test drives the real `git push` through `git-remote-cap`, if
 //! that helper has been built.
+#![allow(clippy::disallowed_types)] // the tests are not behind the walls
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

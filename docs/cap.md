@@ -2397,7 +2397,7 @@ was is in the audit, by the time.
 
 ### On a Mac
 
-*Not released, and this service has not run on a Mac yet; the profile has a test that runs on one.*
+*Not released. The service and its profile have tests that run on a hosted Mac (macOS 27); no guest's call has gone through the service yet.*
 `scripts/mac/install.sh` runs the gateway as the launchd service `dev.hostside.gateway`, as the hidden
 user `_hostside-gateway`. There is no unit to confine it, so launchd's file says some of it and the gateway
 does the rest: before it serves, it shuts itself in a Seatbelt profile
@@ -2412,7 +2412,7 @@ does the rest: before it serves, it shuts itself in a Seatbelt profile
 | `StateDirectory`, mode 0700 | the same: made by the installer |
 | `UMask=0007`, `LimitNOFILE=16384` | the same: `Umask`, `HardResourceLimits` |
 | `MemoryMax=256M` | `taskpolicy -m 256`: past it the kernel kills the gateway, and launchd starts it again. What the kernel itself holds for it is not counted: see `SystemCallFilter` |
-| `TasksMax=256` | **not matched**: macOS has one limit on a process's threads for the whole Mac (`kern.num_taskthreads`, in the thousands by its source; not read on a Mac), and none to set for one service. The gateway starts far fewer: one for each core and at most 32 for lookups, besides a few of its own. Another process it cannot make at all |
+| `TasksMax=256` | **not matched**: macOS has one limit on a process's threads for the whole Mac (`kern.num_taskthreads`: 2048 on the hosted Mac), and none to set for one service. The gateway starts far fewer: one for each core and at most 32 for lookups, besides a few of its own. Another process it cannot make at all |
 | `NoNewPrivileges`, `CapabilityBoundingSet=`, `AmbientCapabilities=` | it may start no program and fork no process, so it can gain nothing through one; it is no root, and macOS has no capabilities |
 | `ProtectSystem=strict`, `ReadWritePaths`, `ReadOnlyPaths` | the same: it writes in the directories of its database and its sockets, and in its log |
 | `ProtectHome`, `PrivateTmp` | what is in `/Users`, root's home and the temporary directories cannot be read, nor a socket there used, but for a path that the config names: a key, a CA file or a tool's socket, that path alone; the database, a listener's socket and `[own] sockets`, its directory. **Wider than the unit there**, which hides such a path though the config names it: a profile has no directory of its own to put in a home's place, and whoever writes the config chooses the paths (`install.sh` names none of these). A directory must be the gateway's own: `--check-config` and the start refuse a database or a socket straight in a home, `/Users` or a temporary directory's top. That a file is there still shows; and there is no temporary directory of its own in their place |
@@ -2422,7 +2422,7 @@ does the rest: before it serves, it shuts itself in a Seatbelt profile
 | `ProtectProc=invisible` | the same: no other process is seen |
 | `ProtectControlGroups`, `RestrictNamespaces`, `LockPersonality` | nothing to hold: macOS has none of these |
 | `RestrictRealtime` | none of its own. A thread's policy is asked for with a Mach message, and it sends none |
-| `RestrictSUIDSGID` | in the profile, and not seen to hold: on its first run on a Mac a `chmod` to such a mode in the gateway's own directory gave no error. No other account but root can enter that directory |
+| `RestrictSUIDSGID` | the same in effect: a file does not get such a mode, though `chmod` gives no error |
 | `MemoryDenyWriteExecute` | the same, by the signature it is packed with (the hardened runtime) and the profile |
 | `SystemCallArchitectures=native` | nothing to hold: another architecture's program would have to be started |
 | `SystemCallFilter=@system-service` | as broad: every call macOS has, less what Linux's group leaves out (debugging, mounts, the clock, a restart, swap, accounting) and what starts a program. Any other number is refused, as there. The numbers are from Apple's source for macOS 26 (xnu-12377.121.6, `bsd/kern/syscalls.master`), for 27's was not published when this was written: a number that is new in 27 is refused, and whether the gateway ever needs one shows only on a Mac. Should 27 have given one of these numbers to another call, the list has the wrong one. And no Mach message, which Linux does not have: a process that may send them can fill the kernel's memory, which no limit of its own holds |

@@ -176,7 +176,7 @@ and run the update. It makes the account, the directories and the service.
 
 **What it does not do**
 
-- The capability gateway as a service has not run on a Mac yet. By hand, a guest's call through it has.
+- The capability gateway as a service has run on a hosted Mac alone, without a guest. By hand, a guest's call through it has.
 - It installs for one person. An update refuses a config with more than one client.
 - A package that a browser fetched is refused: macOS runs no program so marked unless a paid Apple account signed it. Fetch it with `curl`.
 - It installs and updates on macOS 27 only, and refuses any other major version: what confines a sandbox lists the

@@ -3,6 +3,7 @@
 //! it leaves out, and the check prints, per capability, the ceiling in force
 //! and which keys came from the default; and `[host_callers.<name>]` is the
 //! name of what was `[agents.<name>]`, which is refused by name.
+#![allow(clippy::disallowed_methods)] // the tests are not behind the walls
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;

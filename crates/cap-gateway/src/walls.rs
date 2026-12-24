@@ -5,8 +5,19 @@
 //! **No thread may park behind them.** `std::thread::park` on a Mac waits on a dispatch semaphore, which libdispatch asks the kernel
 //! for with a Mach message; the profile refuses that, and libdispatch ends the process without a word. What parks when it has to
 //! wait: the receivers of `std::sync::mpsc`, `RwLock`, `Once`, `OnceLock`, `LazyLock` and `thread::scope`. `Mutex`, `Condvar`, a join
-//! and tokio's own channels and threads do not. So the gateway's own code has none of the first behind its walls; a library's
-//! `Once` that two threads come to at one moment is what is left, and launchd starts the gateway again.
+//! and tokio's own channels and threads do not. So the gateway's own code has none of the first behind its walls (clippy.toml). The
+//! VM helper, whose libraries do park, has waits of its own for it (crates/vm/src/waits.rs). `std::thread::sleep` panics
+//! here: it asks `nanosleep` for the time left, which reads the clock by a Mach message.
+//!
+//! What is made once, by the first thread that asks (a second at that moment would park), in the gateway and in its libraries:
+//! - the config for the public roots (`outbound::public_config`): made in [`shut_in`], before the walls;
+//! - tracing's list of subscribers: made when the log starts, before the walls. With one subscriber its lock is not taken again;
+//! - tokio's table of signals: made with the runtime, before that has a thread. Each signal's own `Once`, and signal-hook's: only
+//!   the main thread asks for a signal;
+//! - rustls's default provider: never asked for, `outbound` names its own.
+//!
+//! The lock in tokio's `watch`, which every call has, is parking_lot's, which does not park this way: that is with tokio's feature
+//! `parking_lot` (in `full`), and without it the lock is std's `RwLock`.
 
 use std::io;
 use std::path::{Path, PathBuf};

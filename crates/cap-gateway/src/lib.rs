@@ -17,6 +17,8 @@
 //! repository, a push judged ref by ref before a byte of it is sent on
 //! (`plan`, `gitpkt`). For these the gateway enforces the grant's scope
 //! itself (`scope`).
+// Its tests are not behind the walls (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types))]
 
 /// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
 #[path = "../../build_stamp.rs"]

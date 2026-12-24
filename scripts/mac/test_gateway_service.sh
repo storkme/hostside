@@ -112,6 +112,13 @@ pid=$(pid_of $GATEWAY); kill -9 "$pid"
 again() { local now; now=$(pid_of $GATEWAY); [ -n "$now" ] && [ "$now" != "$pid" ] && gateway_listens; }
 wait_for "killed, launchd starts it again" again
 
+# It cuts its own log, on a look once a minute: its thread has to live through the wait between two, behind the profile.
+{ yes "a line of the test's" || true; } | head -c 68000000 >> $LOGS/gateway.log
+cut_down() { [ "$(stat -f %z $LOGS/gateway.log)" -lt 20000000 ]; }
+for _ in $(seq 75); do if cut_down; then break; fi; sleep 1; done
+cut_down; ok "a log past 64 MiB is cut to its last 16"
+if grep -a panicked $LOGS/gateway.log; then exit 1; fi
+
 # The memory limit as the plist has it, on a program that takes 100 MB and then 400: without the limit it holds both, with it the first alone.
 cat > "$lib/eat" << 'T'
 #!/usr/bin/perl

@@ -7,6 +7,7 @@
 //!
 //! What is asserted is what that API was sent: which key, under which header, on which path,
 //! and "nothing was sent" is a count of zero.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)] // the tests are not behind the walls
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;

@@ -217,7 +217,7 @@ To have one, make the directory (<code>sudo mkdir -m 755 /etc/hostside-gateway</
 <p>and run the update. It makes the account, the directories and the service.</p>
 <p><strong>What it does not do</strong></p>
 <ul>
-<li>The capability gateway as a service has not run on a Mac yet. By hand, a guest's call through it has.</li>
+<li>The capability gateway as a service has run on a hosted Mac alone, without a guest. By hand, a guest's call through it has.</li>
 <li>It installs for one person. An update refuses a config with more than one client.</li>
 <li>A package that a browser fetched is refused: macOS runs no program so marked unless a paid Apple account signed it. Fetch it with <code>curl</code>.</li>
 <li>It installs and updates on macOS 27 only, and refuses any other major version: what confines a sandbox lists the

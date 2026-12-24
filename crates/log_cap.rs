@@ -27,7 +27,10 @@ pub fn start() -> io::Result<()> {
         if let Err(e) = cut(&log, MOST, KEEP) {
             tracing::warn!(error = %e, "the log could not be cut");
         }
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        // No `sleep`: std's asks nanosleep for the time left, which Apple's reads by a Mach message. Behind the gateway's walls
+        // that fails, and this thread would end by a panic, the log uncut from then on.
+        let minute = std::time::Duration::from_secs(60);
+        drop(std::sync::Condvar::new().wait_timeout(std::sync::Mutex::new(()).lock().unwrap(), minute));
     })?;
     Ok(())
 }

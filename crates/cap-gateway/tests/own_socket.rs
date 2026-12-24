@@ -1,4 +1,5 @@
 //! Own Unix backends through the slot table and the real gateway call path.
+#![allow(clippy::disallowed_types)] // the tests are not behind the walls
 use std::collections::BTreeMap;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

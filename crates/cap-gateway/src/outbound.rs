@@ -30,7 +30,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(not(target_os = "macos"))]
 use std::net::ToSocketAddrs;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -222,7 +222,8 @@ fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
 /// The config every target without roots of its own shares: the public
 /// (webpki) roots.
 pub(crate) fn public_config() -> Result<Arc<ClientConfig>, String> {
-    static PUBLIC: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    #[allow(clippy::disallowed_types)] // walls::shut_in makes it, before there are two threads
+    static PUBLIC: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
     PUBLIC
         .get_or_init(|| {
             let mut roots = RootCertStore::empty();

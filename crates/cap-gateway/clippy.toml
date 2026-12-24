@@ -1,0 +1,16 @@
+# On a Mac a thread that waits in one of these ends the gateway: its walls refuse what std's parker asks the kernel for (src/walls.rs).
+disallowed-types = [
+    { path = "std::sync::RwLock", reason = "it parks, which ends the gateway behind its walls on a Mac: use Mutex" },
+    { path = "std::sync::mpsc::Receiver", reason = "it parks, which ends the gateway behind its walls on a Mac: use tokio::sync::mpsc" },
+    { path = "std::sync::Once", reason = "it parks, which ends the gateway behind its walls on a Mac: make it in walls::shut_in, and say so there" },
+    { path = "std::sync::OnceLock", reason = "it parks, which ends the gateway behind its walls on a Mac: make it in walls::shut_in, and say so there" },
+    { path = "std::sync::LazyLock", reason = "it parks, which ends the gateway behind its walls on a Mac: make it in walls::shut_in, and say so there" },
+]
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "it panics behind the gateway's walls on a Mac: use tokio's, or a Condvar's wait" },
+    { path = "std::sync::mpsc::channel", reason = "its receiver parks, which ends the gateway behind its walls on a Mac: use tokio::sync::mpsc" },
+    { path = "std::sync::mpsc::sync_channel", reason = "it parks, which ends the gateway behind its walls on a Mac: use tokio::sync::mpsc" },
+    { path = "std::thread::park", reason = "it ends the gateway behind its walls on a Mac" },
+    { path = "std::thread::park_timeout", reason = "it ends the gateway behind its walls on a Mac" },
+    { path = "std::thread::scope", reason = "it parks, which ends the gateway behind its walls on a Mac: join the threads" },
+]

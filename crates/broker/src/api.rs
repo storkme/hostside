@@ -4,7 +4,7 @@
 use crate::agent::{Agent, AgentError};
 use crate::audit::kind;
 use crate::config::Profile;
-use crate::db::{CmdRow, CommandEnd, Row, LIVE, VISIBLE};
+use crate::db::{CmdRow, CommandEnd, Resumed, Row, LIVE, VISIBLE};
 use crate::error::{cap, BrokerError};
 use crate::narrow;
 use crate::sandbox_limits;
@@ -1586,13 +1586,7 @@ async fn create_attempt(ctx: &Ctx, meta: &mut Meta, body: Body, arrival: u64, wa
     let row_write: rusqlite::Result<bool> = (|| {
         let db = app.db();
         let tx = db.conn.unchecked_transaction()?;
-        let promoted = db.conn.execute(
-            "UPDATE sandboxes SET status = 'running', session_id = ?1, last_used = ?2, net_since = ?3, reminded = ?2,
-             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7, base = ?9 WHERE id = ?8 AND status = 'starting'",
-            params![sid, t, (plan.profile != Profile::DenyAll).then_some(t), started_ms,
-                    guest.deadline_ms, guest.work, rules::SANDBOX_CWD, id, guest.image],
-        )? == 1;
-        if !promoted {
+        if !db.create_running(id, &sid, t, (plan.profile != Profile::DenyAll).then_some(t), started_ms, &guest)? {
             // Rolled back with the transaction: nothing of this session is written to a row
             // that is no longer the create's `starting` one.
             return Ok(false);
@@ -2141,10 +2135,7 @@ async fn sandbox_op(
                 .await;
             match r {
                 Ok(g) => {
-                    app.db().conn.execute(
-                        "UPDATE sandboxes SET expires_ms = ?1 WHERE id = ?2",
-                        params![g.deadline_ms, row.id],
-                    )?;
+                    app.db().extended(row.id, g.deadline_ms)?;
                     audit(ctx, meta, kind::EXTEND, None, json!({"asked_ms": asked, "ms": ms, "expires_ms": g.deadline_ms}));
                 }
                 // The runner moves only a running guest's deadline (docs/runner.md): a guest that
@@ -2241,12 +2232,7 @@ async fn sandbox_op(
             // while the network is open: the sweep gives it again when the limit it was
             // given under is not the one in force. Deny-all clears it.
             let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
-            let written = app.db().conn.execute(
-                "UPDATE sandboxes SET profile = ?1, names = ?4, net_since = ?2,
-                 net_warned = CASE WHEN ?2 IS NULL THEN 0 ELSE net_warned END
-                 WHERE id = ?3",
-                params![profiles::encode(&list), since, row.id, profiles::encode_names(&new_names)],
-            );
+            let written = app.db().network_changed(row.id, &profiles::encode(&list), profiles::encode_names(&new_names).as_deref(), since);
             // The proxy has the new list and the row the one before, whose clock may not run, so
             // the sweep would never close it: fail closed, as a grants change's write does.
             if let Err(e) = written {
@@ -3639,10 +3625,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
             }
             return Err(resume_refused(app, meta, &row, runner, &vm_id, e, "a growth of its disk", None).await);
         }
-        app.db().conn.execute(
-            "UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2",
-            params![mb, row.id],
-        )?;
+        app.db().disk_grown(row.id, mb)?;
         *grew_disk = Some(mb);
     }
     let t = now();
@@ -3679,10 +3662,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         // the sweep, the next resume and a delete settle the mark; a start the runner refused
         // leaves it, to be cleared as one that never ran.
         let boot_asked = now_ms();
-        app.db().conn.execute(
-            "UPDATE sandboxes SET session_id = ?1, cap_enabled = ?2, audit_asked = ?4, boot_asked_ms = ?5 WHERE id = ?3",
-            params![&s, cap_enabled, row.id, audit_asked, boot_asked],
-        )?;
+        app.db().boot_asked(row.id, &s, cap_enabled, audit_asked, boot_asked)?;
         Some(s)
     };
     let started = if already_running {
@@ -3779,10 +3759,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
                     RunnerError::Unreachable(_) => false,
                 };
                 if refused_before_boot {
-                    if let Err(db) = app.db().conn.execute(
-                        "UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1",
-                        params![row.id],
-                    ) {
+                    if let Err(db) = app.db().boot_settled(row.id) {
                         error!(error = %db, sandbox = %row.name, "a refused start's boot mark was not cleared; the sweep settles it");
                     }
                 }
@@ -3808,12 +3785,19 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
     let row_write: rusqlite::Result<()> = (|| {
         let mut db = app.db();
         let tx = db.conn.unchecked_transaction()?;
-        db.conn.execute(
-            "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
-             net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
-             timeout_ms = COALESCE(?12, timeout_ms), boot_asked_ms = NULL WHERE id = ?9",
-            params![sid, profiles::encode(&list), t, since, warned, started_ms.or(started.started_ms), started.deadline_ms, started.work, row.id, profiles::encode_names(&own), audit_asked, new_timeout.map(|t| t as i64)],
-        )?;
+        db.resumed(row.id, &Resumed {
+            sid: sid.as_deref(),
+            profile: &profiles::encode(&list),
+            names: profiles::encode_names(&own).as_deref(),
+            now: t,
+            net_since: since,
+            net_warned: warned,
+            started_ms: started_ms.or(started.started_ms),
+            expires_ms: started.deadline_ms,
+            work: started.work.as_deref(),
+            audit_asked,
+            timeout_ms: new_timeout.map(|t| t as i64),
+        })?;
         db.set_grants_scoped(row.id, &with_own(&active_grants, &own_active), &scopes, &limits, &until)?;
         // A resume that booted keeps the own capability names it gave the session, or none when it
         // gave none: the part replaces the stored names whole (proposal 0016, `R-111`); a resume
@@ -3821,7 +3805,7 @@ async fn resume_attempt(ctx: &Ctx, meta: &mut Meta, mut row: Row, m: Map<String,
         if !already_running {
             db.set_own(row.id, &own_caps)?;
             // The image this boot ran on (HS-257); a running sandbox's resume boots nothing.
-            db.conn.execute("UPDATE sandboxes SET base = ?1 WHERE id = ?2", params![started.image, row.id])?;
+            db.set_base(row.id, started.image.as_deref())?;
         }
         tx.commit()?;
         db.resuming.remove(&row.id);
@@ -3918,7 +3902,7 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
         if let Ok(g) = meta.timings.timed("runner", runner.get(vm_id)).await {
             if g.sealed {
                 // Never started again: no boot to settle (HS-251).
-                let _ = app.db().conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![row.id]);
+                let _ = app.db().boot_settled(row.id);
                 return BrokerError::refused(format!(
                     "{}'s guest was sealed by an environment PUT that did not finish; send the PUT again, or delete the sandbox",
                     row.name
@@ -3998,10 +3982,7 @@ async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
     if g.state != "running" {
         return Err(BrokerError::not_running(row));
     }
-    app.db().conn.execute(
-        "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
-        params![g.started_ms, g.deadline_ms, row.id],
-    )?;
+    app.db().set_session_times(row.id, g.started_ms, g.deadline_ms)?;
     Ok(())
 }
 

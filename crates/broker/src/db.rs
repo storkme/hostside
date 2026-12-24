@@ -660,6 +660,24 @@ fn cmd_row(r: &SqlRow) -> rusqlite::Result<CmdRow> {
     })
 }
 
+/// What a resume writes to its row ([`Db::resumed`]).
+pub struct Resumed<'a> {
+    /// The new session, when the resume booted one; else the row keeps the one it runs.
+    pub sid: Option<&'a str>,
+    /// The profiles and the client's own hosts, as their columns hold them.
+    pub profile: &'a str,
+    pub names: Option<&'a str>,
+    pub now: i64,
+    pub net_since: Option<i64>,
+    pub net_warned: i64,
+    pub started_ms: Option<i64>,
+    pub expires_ms: Option<i64>,
+    pub work: Option<&'a str>,
+    pub audit_asked: bool,
+    /// The resume's own timeout, else the row's stays.
+    pub timeout_ms: Option<i64>,
+}
+
 pub struct Db {
     pub conn: Connection,
     /// Resumes in flight: row id -> (client, vcpus). They count against caps.
@@ -937,6 +955,182 @@ impl Db {
     pub fn set_describe(&self, id: i64, lines: &serde_json::Map<String, serde_json::Value>) -> rusqlite::Result<()> {
         let kept = (!lines.is_empty()).then(|| serde_json::Value::Object(lines.clone()).to_string());
         self.conn.execute("UPDATE sandboxes SET describe = ?1 WHERE id = ?2", params![kept, id])?;
+        Ok(())
+    }
+
+    /// `starting` -> `running`, the guest made: what the row says of its first session. Whether
+    /// this call moved the row (HS-224): one no longer `starting` is left as it stands. Its
+    /// caller's transaction holds the session's names and grants too (HS-206).
+    pub fn create_running(&self, id: i64, sid: &str, now: i64, net_since: Option<i64>, started_ms: i64, guest: &crate::runner::Guest) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sandboxes SET status = 'running', session_id = ?1, last_used = ?2, net_since = ?3, reminded = ?2,
+             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7, base = ?9 WHERE id = ?8 AND status = 'starting'",
+            params![sid, now, net_since, started_ms, guest.deadline_ms, guest.work, crate::rules::SANDBOX_CWD, id, guest.image],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// `starting` -> `failed`: a create the broker never heard back from. How many rows moved: 0
+    /// for one no longer `starting`. The env is cleared; the caller truncates the log after its
+    /// last one ([`Db::wipe_wal_if`]).
+    pub fn create_abandoned(&self, id: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE sandboxes SET status = 'failed', env = NULL WHERE id = ?1 AND status = 'starting'",
+            params![id],
+        )
+    }
+
+    /// A resume is about to ask the runner to boot session `sid`: the session, what its boot is
+    /// asked with, and the mark that it was asked at `at` and is not settled (HS-251).
+    pub fn boot_asked(&self, id: i64, sid: &str, cap_enabled: bool, audit_asked: bool, at: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET session_id = ?1, cap_enabled = ?2, audit_asked = ?4, boot_asked_ms = ?5 WHERE id = ?3",
+            params![sid, cap_enabled, id, audit_asked, at],
+        )?;
+        Ok(())
+    }
+
+    /// The boot asked for never ran, or never will: its mark goes and nothing else changes
+    /// (HS-251). One that ran is settled by [`Db::resumed`] or [`Db::stray_boot_settled`].
+    pub fn boot_settled(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// A stray guest's end is recorded in the caller's transaction: the row has the image the
+    /// guest names (HS-257), and a boot's mark, if there is one, goes (HS-251).
+    pub fn stray_boot_settled(&self, id: i64, image: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL, base = ?2 WHERE id = ?1", params![id, image])?;
+        Ok(())
+    }
+
+    /// A resume's guest runs, booted or running already: the row says so, and a boot's mark is
+    /// settled (HS-251). Its caller's transaction holds the names and grants too (HS-206).
+    pub fn resumed(&self, id: i64, r: &Resumed) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
+             net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
+             timeout_ms = COALESCE(?12, timeout_ms), boot_asked_ms = NULL WHERE id = ?9",
+            params![r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked, r.timeout_ms],
+        )?;
+        Ok(())
+    }
+
+    /// The image the row's session booted on (HS-257).
+    pub fn set_base(&self, id: i64, image: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET base = ?1 WHERE id = ?2", params![image, id])?;
+        Ok(())
+    }
+
+    /// The runner grew the sandbox's disk.
+    pub fn disk_grown(&self, id: i64, mb: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET disk_mb = ?1 WHERE id = ?2", params![mb, id])?;
+        Ok(())
+    }
+
+    /// The runner moved the session's deadline.
+    pub fn extended(&self, id: i64, expires_ms: Option<i64>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET expires_ms = ?1 WHERE id = ?2", params![expires_ms, id])?;
+        Ok(())
+    }
+
+    /// The start and expiry of a session from before the broker kept them, as its guest has them.
+    pub fn set_session_times(&self, id: i64, started_ms: Option<i64>, expires_ms: Option<i64>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
+            params![started_ms, expires_ms, id],
+        )?;
+        Ok(())
+    }
+
+    /// The runner took a client's change of the network: the profiles, the client's own hosts
+    /// (as their columns hold them) and the clock, `None` on deny-all, which also clears the
+    /// warning.
+    pub fn network_changed(&self, id: i64, profile: &str, names: Option<&str>, net_since: Option<i64>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET profile = ?1, names = ?4, net_since = ?2,
+             net_warned = CASE WHEN ?2 IS NULL THEN 0 ELSE net_warned END
+             WHERE id = ?3",
+            params![profile, net_since, id, names],
+        )?;
+        Ok(())
+    }
+
+    /// The sweep cut the network at its time limit: deny-all, the clock and the warning cleared.
+    /// An operator's revoke is [`Db::revoked`].
+    pub fn network_closed(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// The client was warned that its network will be cut; `limit` is the one it was warned under.
+    pub fn network_warned(&self, id: i64, limit: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET net_warned = ?2 WHERE id = ?1", params![id, limit])?;
+        Ok(())
+    }
+
+    /// The stored profile to deny-all, open-network bookkeeping cleared, stored grants cleared to `[]`,
+    /// and the sticky `revoked` mark set (`F-7`), in one statement (HS-206). Own names go in the
+    /// same statement with `own_too` (a stopped sandbox: nothing to confirm), and otherwise remain
+    /// until the runner confirms the removal or the guest stops.
+    pub fn revoked(&self, id: i64, own_too: bool) -> rusqlite::Result<()> {
+        let own = if own_too { ", own = NULL" } else { "" };
+        self.conn.execute(
+            &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL{own} WHERE id = ?1"),
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// The operator's hold, set or released.
+    pub fn set_held(&self, id: i64, held: bool) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET held = ?1 WHERE id = ?2", params![held, id])?;
+        Ok(())
+    }
+
+    /// The client was warned that its sandbox will be deleted.
+    pub fn delete_warned(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET delete_warned = 1 WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// As [`Db::delete_warned`], and neither of the sandbox's limits falls before `floor` (unix
+    /// s): its last use is moved for `unused_secs` (0: no such limit), and a stopped one's expiry.
+    pub fn delete_warned_until(&self, id: i64, floor: i64, unused_secs: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET delete_warned = 1,
+                    last_used = CASE WHEN ?2 > 0 AND last_used + ?2 < ?1 THEN ?1 - ?2 ELSE last_used END,
+                    snapshot_expires = CASE WHEN status = 'stopped' AND snapshot_expires > 0 AND snapshot_expires < ?1 * 1000
+                                            THEN ?1 * 1000 ELSE snapshot_expires END
+             WHERE id = ?3",
+            params![floor, unused_secs, id],
+        )?;
+        Ok(())
+    }
+
+    /// The client was reminded of its kept sandbox.
+    pub fn reminded(&self, id: i64, now: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET reminded = ?1 WHERE id = ?2", params![now, id])?;
+        Ok(())
+    }
+
+    /// What a session's end leaves of the workspace: its size (`None` keeps the one stored) and
+    /// its expiry. In the end's transaction, after [`Db::mark_stopped`].
+    pub fn workspace_left(&self, id: i64, size: Option<i64>, expires: Option<i64>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size),
+             snapshot_expires = ?2 WHERE id = ?3",
+            params![size, expires, id],
+        )?;
+        Ok(())
+    }
+
+    /// A kept workspace's size, as its runner reads it now.
+    pub fn set_workspace_size(&self, id: i64, size: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET snapshot_size = ?1 WHERE id = ?2", params![size, id])?;
         Ok(())
     }
 

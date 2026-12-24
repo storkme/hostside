@@ -1298,11 +1298,7 @@ impl App {
                         // stands.
                         _ => (None, row.snapshot_expires),
                     };
-                    db.conn.execute(
-                        "UPDATE sandboxes SET snapshot_size = COALESCE(?1, snapshot_size),
-                         snapshot_expires = ?2 WHERE id = ?3",
-                        params![size, expires, row.id],
-                    )?;
+                    db.workspace_left(row.id, size, expires)?;
                     tx.commit()?;
                     Ok(Some(ended))
                 }
@@ -1347,7 +1343,7 @@ impl App {
             let recorded = db.session_end_recorded(&row.name, sid)?;
             // HS-251: the mark goes with the end, in this one transaction, whichever arm runs.
             // A boot whose answer was lost ran on the image the guest now names (HS-257).
-            db.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL, base = ?2 WHERE id = ?1", params![row.id, guest.image])?;
+            db.stray_boot_settled(row.id, guest.image.as_deref())?;
             let ended = match recorded {
                 true => None,
                 false => Some(self.session_ended(&db, row, sid, cause, Some(guest), connections)?),

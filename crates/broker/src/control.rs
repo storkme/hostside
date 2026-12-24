@@ -28,7 +28,6 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use rusqlite::params;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{error, info, warn};
@@ -304,7 +303,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     // stay until the runner confirms (or the guest stops), so a retry still names what it
     // removes; meanwhile they grant nothing: the grants are empty, and a revoked sandbox is
     // granted none of its client's it was not granted already (`own_regrant_after_revoke`).
-    set_revoked(app, row, false)?;
+    app.db().revoked(row.id, false)?;
     let vm_id = row.vm_id.as_deref().unwrap_or("");
     let runner = row.runner.as_deref().and_then(|r| app.runners_map().get(r));
     // The proxy's list is the policy: swapped to deny-all, no readback — as
@@ -338,7 +337,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         "grants": [], "changed": false, "stopped": false,
     });
     if cut_net && cut_caps {
-        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
+        app.db().set_own(row.id, &[])?;
         let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
         if changed {
             app.audit(
@@ -373,7 +372,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         // The runner's `conflict`, and the guest reads ended: its session was over before this
         // call and the sweep had not recorded it (HS-97). Its end is recorded now, as its own,
         // and the revoke is a stopped sandbox's: the revoked state is already written.
-        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
+        app.db().set_own(row.id, &[])?;
         let changed = audit_revoked(app, row);
         info!(client = %row.client, sandbox = %row.name, "revoked (the guest had ended before the sweep saw it)");
         answer["status"] = json!("stopped");
@@ -391,7 +390,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }
         // Stopped, the guest holds nothing; a stop keeps a row's own names (proposal 0016,
         // `R-111`), and a revoke's are gone with it.
-        app.db().conn.execute("UPDATE sandboxes SET own = NULL WHERE id = ?1", params![row.id])?;
+        app.db().set_own(row.id, &[])?;
         // `own_revoked`: the client's names the stop took (a record's `own` is what is held
         // after, proposal 0016 `R-104`, and after a revoke nothing is).
         let mut details = json!({"by": "control", "reason": "revoke_fallback"});
@@ -442,7 +441,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     // them with its grants, and its row names them as a running one's does.
     let prev_own = row.own_names();
     if !already_revoked(row) {
-        set_revoked(app, row, true)?;
+        app.db().revoked(row.id, true)?;
     }
     let changed = audit_revoked(app, row);
     // The names it cleared from the row, as a running sandbox's revoke names what it took.
@@ -522,7 +521,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
         _ => {
             let hold = holds && row.persistent && matches!(row.status.as_str(), "stopped" | "gone");
             if hold && !row.held {
-                set_held(app, row.id, true)?;
+                app.db().set_held(row.id, true)?;
                 app.audit(
                     &row.client,
                     Some(&row.name),
@@ -547,7 +546,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
     // stop's own write keeps it: a stop the runner answers with "no such guest"
     // (the row goes `gone`) or not at all still leaves the sandbox held.
     if hold {
-        set_held(app, row.id, true)?;
+        app.db().set_held(row.id, true)?;
     }
     // The stop's failure: if the guest still runs, nothing was stopped, so this stop's hold is
     // taken back (one an earlier stop left stays): the operator retries. Any other state (gone,
@@ -557,7 +556,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
             let now = app.row(row.id)?;
             if now.status == "running" {
                 if !row.held {
-                    set_held(app, row.id, false)?;
+                    app.db().set_held(row.id, false)?;
                 }
             } else {
                 app.audit(
@@ -660,7 +659,7 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
     }
     let changed = row.held;
     if changed {
-        set_held(app, row.id, false)?;
+        app.db().set_held(row.id, false)?;
         warn_after_hold(app, &row);
         app.audit(&row.client, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "release")]);
@@ -720,25 +719,10 @@ fn warn_after_hold(app: &App, row: &Row) {
     }
     let db = app.db();
     let eff = crate::sweep::eff_unused(app, row);
-    let _ = db.conn.execute(
-        "UPDATE sandboxes SET delete_warned = 1,
-                last_used = CASE WHEN ?2 > 0 AND last_used + ?2 < ?1 THEN ?1 - ?2 ELSE last_used END,
-                snapshot_expires = CASE WHEN status = 'stopped' AND snapshot_expires > 0 AND snapshot_expires < ?1 * 1000
-                                        THEN ?1 * 1000 ELSE snapshot_expires END
-         WHERE id = ?3",
-        params![floor, eff, row.id],
-    );
+    let _ = db.delete_warned_until(row.id, floor, eff);
     drop(db);
     let in_min = (warn + 59) / 60;
     app.notice(&row.client, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
-}
-
-/// The hold's mark on the row.
-fn set_held(app: &App, id: i64, held: bool) -> Result<(), BrokerError> {
-    app.db()
-        .conn
-        .execute("UPDATE sandboxes SET held = ?1 WHERE id = ?2", params![held, id])?;
-    Ok(())
 }
 
 /// The body a Part A call takes: empty, or `{}` — nothing else, so a field
@@ -774,20 +758,6 @@ fn is_deleted(row: &Row) -> BrokerError {
         "broker_conflict",
         format!("{} is deleted", row.name),
     )
-}
-
-/// The stored profile to deny-all, open-network bookkeeping cleared, stored grants cleared to `[]`,
-/// and the sticky `revoked` mark set (`F-7`), in one statement (HS-206). Own names go in the
-/// same statement with `own_too` (a stopped sandbox: nothing to confirm), and otherwise remain
-/// until the runner confirms the removal or the guest stops.
-fn set_revoked(app: &App, row: &Row, own_too: bool) -> Result<(), BrokerError> {
-    let db = app.db();
-    let own = if own_too { ", own = NULL" } else { "" };
-    db.conn.execute(
-        &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL{own} WHERE id = ?1"),
-        params![row.id],
-    )?;
-    Ok(())
 }
 
 // -------------------------------------------------------------- the client

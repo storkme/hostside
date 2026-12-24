@@ -277,7 +277,7 @@ pub(crate) async fn settle_boot_asked(app: &App, row: &Row) -> Result<(), Unsett
             if g.started_ms.is_some_and(|started| started >= mark) {
                 stray_end(app, row, r, &g).await
             } else {
-                app.db().conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL WHERE id = ?1", params![row.id]).is_ok()
+                app.db().boot_settled(row.id).is_ok()
             }
         }
         Err(e) => return Err(failed(e)),
@@ -302,8 +302,9 @@ fn rows(app: &App, cond: &str, p: impl rusqlite::Params) -> Vec<Row> {
     })
 }
 
-fn exec(app: &App, sql: &str, p: impl rusqlite::Params) {
-    if let Err(e) = app.db().conn.execute(sql, p) {
+/// A write the pass goes on without: its failure is logged.
+fn log_failed(written: rusqlite::Result<()>) {
+    if let Err(e) = written {
         error!(error = %e, "sweep: writing the table");
     }
 }
@@ -360,10 +361,7 @@ async fn pass(app: &Arc<App>, now: i64) {
             info!(sandbox = %app.row(id).map(|r| r.name).unwrap_or_default(), "sweep: a create is in flight on a starting row past the stale time; left alone");
             continue;
         }
-        match app.db().conn.execute(
-            "UPDATE sandboxes SET status = 'failed', env = NULL WHERE id = ?1 AND status = 'starting'",
-            params![id],
-        ) {
+        match app.db().create_abandoned(id) {
             Ok(n) => stale += n,
             Err(e) => {
                 error!(error = %e, "sweep: writing the table");
@@ -533,11 +531,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         };
         // A kept workspace's size is the runner's, read while it is there.
         if row.status == "stopped" && row.persistent {
-            exec(
-                app,
-                "UPDATE sandboxes SET snapshot_size = ?1 WHERE id = ?2",
-                params![seen.guest.disk_used_bytes, row.id],
-            );
+            log_failed(app.db().set_workspace_size(row.id, seen.guest.disk_used_bytes));
         }
         let ended = row.status == "running" && !seen.guest.running();
         let stray = row.status != "running" && seen.guest.running();
@@ -1022,11 +1016,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             }
             let cut = matches!(swap, Some(Ok(_)));
             if cut {
-                exec(
-                    app,
-                    "UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0 WHERE id = ?1",
-                    params![row.id],
-                );
+                log_failed(app.db().network_closed(row.id));
                 act(app, "cut_network");
                 let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
                                   "open_min": open / 60});
@@ -1041,11 +1031,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
         } else if open >= limit - s.network_warn_secs && row.net_warned != limit {
             // The limit this warning is given under is stored: a warning given under another
             // limit (the profile's changed, or its list's) is not this one.
-            exec(
-                app,
-                "UPDATE sandboxes SET net_warned = ?2 WHERE id = ?1",
-                params![row.id, limit],
-            );
+            log_failed(app.db().network_warned(row.id, limit));
             let in_min = (limit - open + 59) / 60;
             let body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
                               "open_min": open / 60, "in_min": in_min});
@@ -1143,11 +1129,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
                         .then(|| delete_due(app, &fresh))
                         .flatten();
                     if let Some(due) = fresh_due.filter(|due| now >= due - s.persistent_warn_secs) {
-                        exec(
-                            app,
-                            "UPDATE sandboxes SET delete_warned = 1 WHERE id = ?1",
-                            params![row.id],
-                        );
+                        log_failed(app.db().delete_warned(row.id));
                         let in_min = (due - now + 59) / 60;
                         let body = json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min});
                         app.notice(&row.client, body);
@@ -1156,11 +1138,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
             }
         }
         if now - row.reminded >= s.reminder_secs {
-            exec(
-                app,
-                "UPDATE sandboxes SET reminded = ?1 WHERE id = ?2",
-                params![now, row.id],
-            );
+            log_failed(app.db().reminded(row.id, now));
             let body = json!({"type": "reminder", "sandbox": row.name, "status": row.status,
                               "persistent": true,
                               "unused_days": unused / 86_400, "age_days": (now - row.created) / 86_400});

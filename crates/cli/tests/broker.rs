@@ -2994,3 +2994,79 @@ async fn a_resume_that_writes_grants_out_carries_the_kept_limits() {
     );
     assert_eq!(body[0]["until"], json!({"tracker.write": "2100-01-01T00:00:00.123Z"}), "{body:?}");
 }
+
+/// What each command that is more than one call asks of the broker and in which order, what it
+/// prints where, and its exit status, also when the broker refuses everything (HS-292).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_of_several_calls_ask_in_their_order() {
+    let dir = std::env::temp_dir().join(format!("hostside-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("no")).unwrap();
+    std::fs::write(dir.join("in"), b"x").unwrap();
+    let object = r#"{"name":"box","status":"running","profiles":["deps"],"allow":["old.example.com"],"grants":["a","b"]}"#;
+    let refusals = std::sync::atomic::AtomicU64::new(0);
+    let (sock, sent) = scripted(&dir, move |method, path| {
+        let body = match (method, path) {
+            ("GET", "/v1/status") => r#"{"caps":{"extend_max_ms":90000}}"#.to_string(),
+            ("GET", "/v1/sandboxes/box/commands") => r#"{"commands":[{"id":"c-2"},{"id":"c-1"}]}"#.into(),
+            ("GET", "/v1/sandboxes/box/network") => {
+                let n = refusals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!(r#"{{"names":{{"x.example.com":{{"refused":{{"not_allowed":{n}}}}}}}}}"#)
+            }
+            // Both kinds of answer: a detached run's object is the stream's last line too.
+            ("POST", "/v1/sandboxes/box/commands") => r#"{"id":"c-3","exit_code":3,"duration_ms":1}"#.into(),
+            ("GET", p) if p.contains("/logs") => "{\"stream\":\"stdout\",\"data\":\"hi\\n\"}\n{\"exit_code\":0,\"duration_ms\":1}\n".into(),
+            ("PUT", "/v1/environments/env") => r#"{"name":"env"}"#.into(),
+            _ => object.to_string(),
+        };
+        (200, body)
+    });
+    let (no, _) = scripted(&dir.join("no"), |_, _| (500, r#"{"error":{"code":"broker_test","message":"no"}}"#.into()));
+    let (show, status, net, cmds) = ("GET /v1/sandboxes/box", "GET /v1/status", "GET /v1/sandboxes/box/network", "/v1/sandboxes/box/commands");
+    let (profile, grants) = ("PUT /v1/sandboxes/box/profile", "PUT /v1/sandboxes/box/grants");
+    let post = format!("POST {cmds}");
+    let changed = "box running, profile deps+old.example.com, grants a (host), b (host)\n";
+    type Case<'a> = (&'a [&'a str], Vec<String>, i32, &'a str, &'a str, i32);
+    let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // The arguments; the requests; the exit, stdout and stderr; the exit when all is refused.
+    let cases: Vec<Case> = vec![
+        (&["extend", "box"], v(&[status, "POST /v1/sandboxes/box/extend"]), 0, changed, "", 1),
+        (&["extend", "box", "1m"], v(&["POST /v1/sandboxes/box/extend"]), 0, changed, "", 1),
+        (&["profile", "box", "deps"], v(&[show, profile]), 0, changed, "hostside: box: taken from its own hosts: old.example.com; --add-allow puts them back\n", 1),
+        (
+            &["profile", "box", "--add-allow", "New.example.com", "--add-allow", "old.example.com"],
+            v(&[show, profile]),
+            0,
+            changed,
+            "hostside: box: added to its own hosts: new.example.com\nhostside: box: already among its own hosts: old.example.com\n",
+            1,
+        ),
+        (&["grants", "box", "--add", "c", "--remove", "d"], v(&[show, grants]), 0, changed, "hostside: d is not granted\n", 1),
+        (&["grants", "box", "--add", "a", "--remove", "d"], v(&[show]), 0, "", "hostside: d is not granted\nhostside: a is already granted\n", 1),
+        (&["resume", "box"], v(&[show, "POST /v1/sandboxes/box/resume"]), 0, changed, "", 1),
+        (&["logs", "box"], v(&[&format!("GET {cmds}"), &format!("GET {cmds}/c-2/logs")]), 0, "hi\n", "hostside: the newest command is c-2\n", 255),
+        (&["logs", "box", "c-1"], v(&[&format!("GET {cmds}/c-1/logs")]), 0, "hi\n", "", 255),
+        (&["run", "box", "--detach", "x"], v(&[&post]), 0, "c-3\n", "hostside: c-3 runs detached; follow it with: hostside logs box c-3\n", 1),
+        (&["run", "box", "x"], v(&[net, &post, net]), 3, "", "hostside: 1 connection was refused while this ran; hostside network box lists them\n", 255),
+        (&["--json", "run", "box", "x"], v(&[&post]), 3, "{\"id\":\"c-3\",\"exit_code\":3,\"duration_ms\":1}\n", "", 255),
+        (&["rm", "box"], v(&["DELETE /v1/sandboxes/box"]), 0, "", "deleted box\n", 1),
+        (&["notices", "ack", "2", "1"], v(&["POST /v1/notices/2/ack", "POST /v1/notices/1/ack"]), 0, "", "", 1),
+    ];
+    for (args, asked, code, stdout, stderr, refused) in cases {
+        let from = sent.lock().unwrap().len();
+        let o = hs(&sock, args).await;
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (code, stdout, stderr), "{args:?}");
+        let got: Vec<String> = sent.lock().unwrap()[from..].iter().map(|(m, p, _)| format!("{m} {}", p.split('?').next().unwrap())).collect();
+        assert_eq!(got, asked, "{args:?}");
+        let o = hs(&no, args).await;
+        assert_eq!(o.code, refused, "{args:?}: {o:?}");
+        assert!(o.stderr.contains("hostside: broker_test: no [HTTP 500]\n"), "{args:?}: {o:?}");
+    }
+    let o = hs(&sock, &["--json", "grants", "box", "--add", "a"]).await;
+    assert_eq!((o.code, o.stdout.trim_end(), o.stderr.as_str()), (0, object, "hostside: a is already granted\n"));
+    let o = hs(&sock, &["environment", "save", "env", "box"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
+    let o = hs(&no, &["--json", "environment", "save", "env", "box"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (1, "hostside: broker_test: no [HTTP 500]\n"), "nothing is said of a save that was refused");
+}

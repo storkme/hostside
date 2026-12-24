@@ -916,12 +916,100 @@ fn hex_sha256(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What an export records and allows, from the broker's answers before the resume.
+struct ExportPlan {
+    manifest: Value,
+    max_size: u64,
+}
+
+/// A bundle that is whole in FILE.part, and what the helper said of it.
+struct Packed {
+    report: PackReport,
+    bytes: u64,
+    sha256: String,
+}
+
 /// `hostside export BOX FILE ...`
 pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result<i32, Error> {
     let shown_box = escape_display(&opts.name);
-    let shown_file = escaped_path(&opts.file);
 
     // 1. Local pre-flight checks before touching the broker.
+    check_destination(opts)?;
+
+    // 2. Broker pre-flight checks before resuming anything.
+    let plan = plan_export(c, opts).await?;
+
+    // 3. Create FILE.part (0600, O_EXCL; replaces an old one of ours) before resuming.
+    let signals = Signals::start()?;
+    let part = part_path(&opts.file);
+    let (mut part_file, mut part_guard) = create_part_file(&part)?;
+
+    if signals.count() >= 1 {
+        part_guard.remove_now();
+        say("hostside: interrupted");
+        return Ok(EXIT_INTERRUPTED);
+    }
+
+    // 4. Resume the sandbox (no `own`, no `timeout_ms` change).
+    let Some(resumed) = resume_for_export(c, opts, &signals, &mut part_guard).await? else {
+        return Ok(EXIT_INTERRUPTED);
+    };
+
+    // From here on, the sandbox is running: any failure or Ctrl-C removes FILE.part AND stops it.
+    let limit_hit = Arc::new(Mutex::new(None));
+    let extender = spawn_extender(
+        c.clone(),
+        opts.name.clone(),
+        resumed.get("expires_at").and_then(Value::as_str).map(String::from),
+        limit_hit.clone(),
+    );
+    let mut prog = TransferProgress::new(json_out);
+
+    let work_result = pack_into_part(c, opts, &plan, &signals, &part, &mut part_file, &mut prog).await;
+
+    extender.abort();
+    prog.clear();
+    drop(part_file);
+
+    let packed = match work_result {
+        Ok(Some(packed)) => packed,
+        Ok(None) => {
+            // Ctrl-C / signal: remove FILE.part and stop the sandbox.
+            part_guard.remove_now();
+            stop_interrupted_export(c, opts, &signals).await;
+            return Ok(EXIT_INTERRUPTED);
+        }
+        Err(e) => {
+            part_guard.remove_now();
+            let err = attach_extend_limit(e, &limit_hit);
+            stop_failed_export(c, opts, &signals).await;
+            return Err(err);
+        }
+    };
+
+    // 5. Rename FILE.part -> FILE and fsync the parent directory.
+    if let Err(e) = rename_bundle(&part, &opts.file, opts.force) {
+        part_guard.remove_now();
+        stop_failed_export(c, opts, &signals).await;
+        return Err(e);
+    }
+    part_guard.disarm();
+    if let Ok(d) = File::open(parent_dir(&opts.file)) {
+        let _ = d.sync_all();
+    }
+
+    // 6. Stop the sandbox (a failure after rename is a warning, since the file is whole).
+    if let Err(e) = c.call(Method::POST, &sb(&opts.name, "/stop"), None).await {
+        say(&format!("hostside: warning: could not stop {shown_box} after export: {e} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
+    }
+
+    print_export_done(opts, plan.manifest, &packed, json_out);
+    Ok(0)
+}
+
+/// FILE names a file that may be written, in a directory that can be. The broker is not asked.
+fn check_destination(opts: &ExportOpts) -> Result<(), Error> {
+    let shown_file = escaped_path(&opts.file);
     if opts.file.as_os_str().is_empty() || opts.file.as_os_str().as_bytes().ends_with(b"/") {
         return Err(Error::Usage(format!("{shown_file}: must name a file, not a directory")));
     }
@@ -933,14 +1021,63 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
             return Err(Error::other(format!("{shown_file}: already exists (pass --force to replace)")));
         }
     }
-    let dir = parent_dir(&opts.file);
-    check_dir_writable(dir)?;
+    check_dir_writable(parent_dir(&opts.file))
+}
 
-    // 2. Broker pre-flight checks before resuming anything.
+/// The status and the sandbox as the broker has them: whether it can be exported, the manifest to
+/// record, and the largest bundle taken. Reads only.
+async fn plan_export(c: &Client, opts: &ExportOpts) -> Result<ExportPlan, Error> {
+    let shown_box = escape_display(&opts.name);
     let (status, _) = c.json(Method::GET, "/v1/status", None).await?;
     let (host_arch, _host_base) = require_host_arch_and_base(&status)?;
 
     let (sb_obj, _) = c.json(Method::GET, &sb(&opts.name, ""), None).await?;
+    check_exportable(&shown_box, &sb_obj)?;
+    // Read the sandbox's own base image BEFORE resuming: the image it was last used on.
+    let Some(sandbox_base) = sb_obj.get("base").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Err(Error::other(format!(
+            "{shown_box}: it has not run since the host was upgraded; run it once, stop it, and export again"
+        )));
+    };
+    let disk_mib = fields::read(&sb_obj, fields::DISK_READ)
+        .filter(|&d| d > 0)
+        .ok_or_else(|| Error::other(format!("{shown_box}: broker did not report disk size")))?;
+    let default_max_bytes = {
+        let disk_bytes = disk_mib.saturating_mul(units::MIB);
+        disk_bytes.saturating_add(disk_bytes / 10)
+    };
+    let max_size = opts.max_size.unwrap_or(default_max_bytes);
+
+    let used_profiles = sandbox_profiles(&sb_obj);
+    let used_allow = sandbox_strings(&sb_obj, "allow");
+    let used_grants = sandbox_strings(&sb_obj, "grants");
+    let mut labels_map = Map::new();
+    for (k, v) in &opts.labels {
+        labels_map.insert(k.clone(), json!(v));
+    }
+    let manifest = json!({
+        "format": 1,
+        "recorded": {
+            "exported_at": units::rfc3339_now(),
+            "sandbox": opts.name,
+            "hostside": hostside_client::build_stamp::VERSION,
+            "arch": host_arch,
+            "base": sandbox_base,
+            "disk_mib": disk_mib,
+            "contents": if opts.with_caches { "with-caches" } else { "no-caches" },
+            "used": {
+                "profiles": used_profiles,
+                "allow": used_allow,
+                "grants": used_grants,
+            },
+        },
+        "labels": Value::Object(labels_map),
+    });
+    Ok(ExportPlan { manifest, max_size })
+}
+
+/// Only a kept, stopped sandbox that is neither protected nor held.
+fn check_exportable(shown_box: &str, sb_obj: &Value) -> Result<(), Error> {
     let persistent = sb_obj.get("persistent").and_then(Value::as_bool).unwrap_or(false);
     if !persistent {
         return Err(Error::other(format!(
@@ -969,60 +1106,13 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
             "{shown_box} is held by an operator and cannot be exported"
         )));
     }
-    // Read the sandbox's own base image BEFORE resuming: the image it was last used on.
-    let Some(sandbox_base) = sb_obj.get("base").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-        return Err(Error::other(format!(
-            "{shown_box}: it has not run since the host was upgraded; run it once, stop it, and export again"
-        )));
-    };
-    let disk_mib = fields::read(&sb_obj, fields::DISK_READ)
-        .filter(|&d| d > 0)
-        .ok_or_else(|| Error::other(format!("{shown_box}: broker did not report disk size")))?;
-    let default_max_bytes = {
-        let disk_bytes = disk_mib.saturating_mul(units::MIB);
-        disk_bytes.saturating_add(disk_bytes / 10)
-    };
-    let max_size = opts.max_size.unwrap_or(default_max_bytes);
+    Ok(())
+}
 
-    let used_profiles = sandbox_profiles(&sb_obj);
-    let used_allow = sandbox_strings(&sb_obj, "allow");
-    let used_grants = sandbox_strings(&sb_obj, "grants");
-    let mut labels_map = Map::new();
-    for (k, v) in &opts.labels {
-        labels_map.insert(k.clone(), json!(v));
-    }
-    let mut manifest = json!({
-        "format": 1,
-        "recorded": {
-            "exported_at": units::rfc3339_now(),
-            "sandbox": opts.name,
-            "hostside": hostside_client::build_stamp::VERSION,
-            "arch": host_arch,
-            "base": sandbox_base,
-            "disk_mib": disk_mib,
-            "contents": if opts.with_caches { "with-caches" } else { "no-caches" },
-            "used": {
-                "profiles": used_profiles,
-                "allow": used_allow,
-                "grants": used_grants,
-            },
-        },
-        "labels": Value::Object(labels_map),
-    });
-    let manifest_str = manifest.to_string();
-
-    // 3. Create FILE.part (0600, O_EXCL; replaces an old one of ours) before resuming.
-    let signals = Signals::start()?;
-    let part = part_path(&opts.file);
-    let (mut part_file, mut part_guard) = create_part_file(&part)?;
-
-    if signals.count() >= 1 {
-        part_guard.remove_now();
-        say("hostside: interrupted");
-        return Ok(EXIT_INTERRUPTED);
-    }
-
-    // 4. Resume the sandbox (no `own`, no `timeout_ms` change).
+/// Resumes the sandbox and returns the broker's answer. With no answer after a Ctrl-C (`None`) or a
+/// refusal FILE.part is removed here, and what is to be said of an interrupt has been said.
+async fn resume_for_export(c: &Client, opts: &ExportOpts, signals: &Signals, part_guard: &mut PartGuard) -> Result<Option<Value>, Error> {
+    let shown_box = escape_display(&opts.name);
     let resume_path = sb(&opts.name, "/resume");
     let empty_body = json!({});
     // After a Ctrl-C with an answer, the steps below see the signal first: they stop the sandbox.
@@ -1033,33 +1123,25 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
             // Its name is known, so it is asked to stop, unless a second Ctrl-C said to leave now.
             // The resume is still unanswered: a stop that comes first is answered as done, and
             // the sandbox starts after it. So this never says that it is stopped.
-            if stop_after_export_abort(c, &opts.name, &signals).await.is_ok() {
+            if stop_after_export_abort(c, &opts.name, signals).await.is_ok() {
                 say(&format!("hostside: interrupted; asked {shown_box} to stop (check with hostside show {shown_box})"));
-                return Ok(EXIT_INTERRUPTED);
+                return Ok(None);
             }
             say(&format!("hostside: interrupted; {shown_box} may have started (check with hostside show {shown_box})"));
-            return Ok(EXIT_INTERRUPTED);
+            return Ok(None);
         }
     };
-    let (resumed, _) = match resumed {
-        Ok(r) => r,
+    match resumed {
+        Ok((v, _)) => Ok(Some(v)),
         Err(e) => {
             part_guard.remove_now();
-            return Err(e);
+            Err(e)
         }
-    };
+    }
+}
 
-    // From here on, the sandbox is running: any failure or Ctrl-C removes FILE.part AND stops it.
-    let limit_hit = Arc::new(Mutex::new(None));
-    let extender = spawn_extender(
-        c.clone(),
-        opts.name.clone(),
-        resumed.get("expires_at").and_then(Value::as_str).map(String::from),
-        limit_hit.clone(),
-    );
-    let mut prog = TransferProgress::new(json_out);
-
-    let sock = random_socket_path();
+/// The guest helper's arguments.
+fn pack_args(opts: &ExportOpts, sock: &str, manifest: &Value) -> Vec<String> {
     let mut helper_args = vec![
         "pack".to_string(),
         "--upper".to_string(),
@@ -1067,9 +1149,9 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
         "--work".to_string(),
         "/work".to_string(),
         "--socket".to_string(),
-        sock.clone(),
+        sock.to_string(),
         "--manifest".to_string(),
-        manifest_str,
+        manifest.to_string(),
     ];
     if opts.with_caches {
         helper_args.push("--with-caches".to_string());
@@ -1078,153 +1160,147 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
         helper_args.push("--exclude".to_string());
         helper_args.push(ex.clone());
     }
+    helper_args
+}
 
-    let work_result: Result<Option<(PackReport, u64, String)>, Error> = async {
-        let (_cmd_id, mut helper) = tokio::select! {
+/// Runs the helper in the sandbox and writes what it sends to FILE.part, checked against the
+/// helper's own count and hash and synced. `None`: a Ctrl-C. Removing FILE.part and stopping the
+/// sandbox are the caller's, whatever this returns.
+async fn pack_into_part(
+    c: &Client,
+    opts: &ExportOpts,
+    plan: &ExportPlan,
+    signals: &Signals,
+    part: &Path,
+    part_file: &mut File,
+    prog: &mut TransferProgress,
+) -> Result<Option<Packed>, Error> {
+    let sock = random_socket_path();
+    let helper_args = pack_args(opts, &sock, &plan.manifest);
+    let (_cmd_id, mut helper) = tokio::select! {
+        biased;
+        _ = signals.wait_first() => return Ok(None),
+        r = start_root_cmd(c, &opts.name, HELPER_BIN, &helper_args) => r?,
+    };
+    let (stream, ahead, helper_done) = match connect_helper_socket(c, &opts.name, &sock, "export", &mut helper, signals).await? {
+        ConnectOutcome::Connected(s, a, done) => (s, a, done),
+        ConnectOutcome::Interrupted => {
+            helper.abort();
+            return Ok(None);
+        }
+    };
+    // Keep the write half open until the helper command finishes (proposal 0018, §3).
+    let (mut rd, _wr) = tokio::io::split(stream);
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+
+    let mut take_chunk = |chunk: &[u8], file: &mut File, prog: &mut TransferProgress| -> Result<(), Error> {
+        received = received.saturating_add(chunk.len() as u64);
+        if received > plan.max_size {
+            return Err(Error::other(format!(
+                "bundle exceeds the size limit of {} ({} bytes); pass --max-size SIZE to raise it",
+                fmt_bytes(plan.max_size),
+                plan.max_size
+            )));
+        }
+        hasher.update(chunk);
+        file.write_all(chunk).map_err(|e| Error::other(format!("{}: {e}", escaped_path(part))))?;
+        prog.update_export(&opts.name, received);
+        Ok(())
+    };
+
+    if !ahead.is_empty() {
+        take_chunk(&ahead, part_file, prog)?;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = tokio::select! {
             biased;
-            _ = signals.wait_first() => return Ok(None),
-            r = start_root_cmd(c, &opts.name, HELPER_BIN, &helper_args) => r?,
-        };
-        let (stream, ahead, helper_done) = match connect_helper_socket(c, &opts.name, &sock, "export", &mut helper, &signals).await? {
-            ConnectOutcome::Connected(s, a, done) => (s, a, done),
-            ConnectOutcome::Interrupted => {
+            _ = signals.wait_first() => {
                 helper.abort();
                 return Ok(None);
             }
-        };
-        // Keep the write half open until the helper command finishes (proposal 0018, §3).
-        let (mut rd, _wr) = tokio::io::split(stream);
-        let mut hasher = Sha256::new();
-        let mut received: u64 = 0;
-
-        let mut take_chunk = |chunk: &[u8], file: &mut File, prog: &mut TransferProgress| -> Result<(), Error> {
-            received = received.saturating_add(chunk.len() as u64);
-            if received > max_size {
-                return Err(Error::other(format!(
-                    "bundle exceeds the size limit of {} ({} bytes); pass --max-size SIZE to raise it",
-                    fmt_bytes(max_size),
-                    max_size
-                )));
-            }
-            hasher.update(chunk);
-            file.write_all(chunk).map_err(|e| Error::other(format!("{}: {e}", escaped_path(&part))))?;
-            prog.update_export(&opts.name, received);
-            Ok(())
-        };
-
-        if !ahead.is_empty() {
-            take_chunk(&ahead, &mut part_file, &mut prog)?;
-        }
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = tokio::select! {
-                biased;
-                _ = signals.wait_first() => {
-                    helper.abort();
-                    return Ok(None);
-                }
-                r = rd.read(&mut buf) => match r {
-                    Ok(n) => n,
-                    Err(e) => {
-                        drop(_wr);
-                        drop(rd);
-                        if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(5), &mut helper).await {
-                            if !matches!(res.end, End::Exit { code: Some(0), timed_out: false, .. }) {
-                                return Err(helper_failure(&res, "export"));
-                            }
+            r = rd.read(&mut buf) => match r {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(_wr);
+                    drop(rd);
+                    if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(5), &mut helper).await {
+                        if !matches!(res.end, End::Exit { code: Some(0), timed_out: false, .. }) {
+                            return Err(helper_failure(&res, "export"));
                         }
-                        return Err(Error::other(format!("the bundle stream broke: {e}")));
                     }
-                },
-            };
-            if n == 0 {
-                break;
-            }
-            take_chunk(&buf[..n], &mut part_file, &mut prog)?;
-        }
-        part_file.flush().map_err(|e| Error::other(format!("{}: {e}", escaped_path(&part))))?;
-
-        // Wait for the helper command to exit while keeping `_wr` open.
-        let helper_res = match helper_done {
-            Some(res) => res,
-            None => tokio::select! {
-                biased;
-                _ = signals.wait_first() => {
-                    helper.abort();
-                    return Ok(None);
+                    return Err(Error::other(format!("the bundle stream broke: {e}")));
                 }
-                r = &mut helper => r.map_err(|e| Error::other(format!("bundle helper task failed: {e}")))?,
             },
         };
-        drop(_wr);
-        drop(rd);
-
-        if !matches!(helper_res.end, End::Exit { code: Some(0), timed_out: false, .. }) {
-            return Err(helper_failure(&helper_res, "export"));
+        if n == 0 {
+            break;
         }
-        let report = parse_pack_report(&helper_res.stdout)?;
-        let digest = hex_sha256(&hasher.finalize());
-        if received != report.bytes {
-            return Err(Error::other(format!(
-                "bundle transfer was cut short or changed size: received {} bytes, helper sent {} bytes",
-                received, report.bytes
-            )));
-        }
-        if digest != report.sha256 {
-            return Err(Error::other(format!(
-                "bundle SHA-256 mismatch: received {}, helper sent {}",
-                digest, report.sha256
-            )));
-        }
-        hostside_client::cp::sync_file(&part_file).map_err(|e| Error::other(format!("{}: {e}", escaped_path(&part))))?;
-        Ok(Some((report, received, digest)))
+        take_chunk(&buf[..n], part_file, prog)?;
     }
-    .await;
+    part_file.flush().map_err(|e| Error::other(format!("{}: {e}", escaped_path(part))))?;
 
-    extender.abort();
-    prog.clear();
-    drop(part_file);
-
-    let (report, received, digest) = match work_result {
-        Ok(Some(ok)) => ok,
-        Ok(None) => {
-            // Ctrl-C / signal: remove FILE.part and stop the sandbox.
-            part_guard.remove_now();
-            match stop_after_export_abort(c, &opts.name, &signals).await {
-                Ok(()) => say(&format!("hostside: interrupted; removed partial file and stopped {shown_box}")),
-                Err(e) => say(&format!(
-                    "hostside: interrupted; removed partial file, but could not stop {shown_box}: {e} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"
-                )),
+    // Wait for the helper command to exit while keeping `_wr` open.
+    let helper_res = match helper_done {
+        Some(res) => res,
+        None => tokio::select! {
+            biased;
+            _ = signals.wait_first() => {
+                helper.abort();
+                return Ok(None);
             }
-            return Ok(EXIT_INTERRUPTED);
-        }
-        Err(e) => {
-            part_guard.remove_now();
-            let err = attach_extend_limit(e, &limit_hit);
-            if let Err(stop_err) = stop_after_export_abort(c, &opts.name, &signals).await {
-                say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
-            }
-            return Err(err);
-        }
+            r = &mut helper => r.map_err(|e| Error::other(format!("bundle helper task failed: {e}")))?,
+        },
     };
+    drop(_wr);
+    drop(rd);
 
-    // 5. Rename FILE.part -> FILE and fsync the parent directory.
-    if let Err(e) = rename_bundle(&part, &opts.file, opts.force) {
-        part_guard.remove_now();
-        if let Err(stop_err) = stop_after_export_abort(c, &opts.name, &signals).await {
-            say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
-        }
-        return Err(e);
+    if !matches!(helper_res.end, End::Exit { code: Some(0), timed_out: false, .. }) {
+        return Err(helper_failure(&helper_res, "export"));
     }
-    part_guard.disarm();
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+    let report = parse_pack_report(&helper_res.stdout)?;
+    let digest = hex_sha256(&hasher.finalize());
+    if received != report.bytes {
+        return Err(Error::other(format!(
+            "bundle transfer was cut short or changed size: received {} bytes, helper sent {} bytes",
+            received, report.bytes
+        )));
     }
+    if digest != report.sha256 {
+        return Err(Error::other(format!(
+            "bundle SHA-256 mismatch: received {}, helper sent {}",
+            digest, report.sha256
+        )));
+    }
+    hostside_client::cp::sync_file(part_file).map_err(|e| Error::other(format!("{}: {e}", escaped_path(part))))?;
+    Ok(Some(Packed { report, bytes: received, sha256: digest }))
+}
 
-    // 6. Stop the sandbox (a failure after rename is a warning, since the file is whole).
-    if let Err(e) = c.call(Method::POST, &sb(&opts.name, "/stop"), None).await {
-        say(&format!("hostside: warning: could not stop {shown_box} after export: {e} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
+/// Stops the sandbox of an interrupted export and says how that went.
+async fn stop_interrupted_export(c: &Client, opts: &ExportOpts, signals: &Signals) {
+    let shown_box = escape_display(&opts.name);
+    match stop_after_export_abort(c, &opts.name, signals).await {
+        Ok(()) => say(&format!("hostside: interrupted; removed partial file and stopped {shown_box}")),
+        Err(e) => say(&format!(
+            "hostside: interrupted; removed partial file, but could not stop {shown_box}: {e} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"
+        )),
     }
+}
+
+/// Stops the sandbox of a failed export; only a stop that fails is said.
+async fn stop_failed_export(c: &Client, opts: &ExportOpts, signals: &Signals) {
+    let shown_box = escape_display(&opts.name);
+    if let Err(stop_err) = stop_after_export_abort(c, &opts.name, signals).await {
+        say(&format!("hostside: warning: could not stop {shown_box} after failed export: {stop_err} (it stops by itself once idle, or when its session ends; to stop it now: hostside stop {shown_box})"));
+    }
+}
+
+/// What the export wrote, on stdout.
+fn print_export_done(opts: &ExportOpts, mut manifest: Value, packed: &Packed, json_out: bool) {
+    let shown_box = escape_display(&opts.name);
+    let shown_file = escaped_path(&opts.file);
+    let report = &packed.report;
 
     // Populate left_out on manifest for --json output.
     if let Some(rec) = manifest.get_mut("recorded").and_then(Value::as_object_mut) {
@@ -1240,8 +1316,8 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
         let obj = json!({
             "file": opts.file.to_string_lossy(),
             "sandbox": opts.name,
-            "bytes": received,
-            "sha256": digest,
+            "bytes": packed.bytes,
+            "sha256": packed.sha256,
             "entries": report.entries,
             "unpacked_bytes": report.unpacked_bytes,
             "sockets": report.sockets,
@@ -1289,10 +1365,9 @@ pub async fn run_export(c: &Client, opts: &ExportOpts, json_out: bool) -> Result
         out(&format!(
             "wrote {}, {}. It holds this sandbox's files and agent logs: keep it private.\n",
             shown_file,
-            fmt_bytes(received)
+            fmt_bytes(packed.bytes)
         ));
     }
-    Ok(0)
 }
 
 /// Whether a rename that must not replace failed because the file system has no such rename.

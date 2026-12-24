@@ -1153,3 +1153,391 @@ async fn import_onto_an_image_that_changes_meanwhile_and_json_broker_refusal() {
     assert_eq!(o.stderr.matches("base image").count(), 1, "{o:?}");
     assert!(o.stderr.contains(&IMG_B[..12]), "{o:?}");
 }
+
+// ------------------------------------------------------------------ every way an export ends (HS-292)
+
+/// What [`watched`] does with a request.
+enum Act {
+    /// The real broker answers it, this many ms later.
+    Pass(u64),
+    /// This status and body, and the broker never hears of it.
+    Answer(u16, String),
+    /// No answer ever comes.
+    Hold,
+}
+
+/// One request as it arrived: `METHOD /path` (`BOX` for the sandbox, no query), whether `FILE.part`
+/// and FILE were there at that moment.
+type Arrived = (String, bool, bool);
+
+/// A socket in front of the real broker that keeps every request of an export to `file`.
+fn watched(upstream: PathBuf, file: &Path, kept: &str, act: impl Fn(&str) -> Act + Send + Sync + 'static) -> (PathBuf, Arc<std::sync::Mutex<Vec<Arrived>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sock = file.with_extension("w");
+    let _ = std::fs::remove_file(&sock);
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let seen: Arc<std::sync::Mutex<Vec<Arrived>>> = Default::default();
+    let (kept_seen, act, file, kept) = (seen.clone(), Arc::new(act), file.to_path_buf(), kept.to_string());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let (upstream, seen, act, file, kept) = (upstream.clone(), kept_seen.clone(), act.clone(), file.clone(), kept.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if s.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let line = text.lines().next().unwrap().rsplit_once(' ').unwrap().0.split('?').next().unwrap().replace(&kept, "BOX");
+                let what = act(&line);
+                let mut part = file.clone().into_os_string();
+                part.push(".part");
+                let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+                seen.lock().unwrap().push((line, there(Path::new(&part)), there(&file)));
+                match what {
+                    Act::Pass(ms) => {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        let Ok(mut up) = tokio::net::UnixStream::connect(&upstream).await else { return };
+                        if up.write_all(&head).await.is_ok() {
+                            let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                        }
+                    }
+                    Act::Answer(status, body) => {
+                        let _ = s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    }
+                    Act::Hold => std::future::pending().await,
+                }
+            });
+        }
+    });
+    (sock, seen)
+}
+
+/// The requests seen, a repeated one (the tries for the helper's socket) once, and without the
+/// extender's: it asks beside the others, at no fixed place among them.
+fn asked(seen: &Arc<std::sync::Mutex<Vec<Arrived>>>) -> Vec<String> {
+    let mut lines: Vec<String> = seen.lock().unwrap().iter().map(|(l, ..)| l.clone()).filter(|l| !l.ends_with("/extend")).collect();
+    lines.dedup();
+    lines
+}
+
+const READS: [&str; 2] = ["GET /v1/status", "GET /v1/sandboxes/BOX"];
+const RESUME: &str = "POST /v1/sandboxes/BOX/resume";
+const STOP: &str = "POST /v1/sandboxes/BOX/stop";
+const TO_THE_END: [&str; 6] = [READS[0], READS[1], RESUME, "POST /v1/sandboxes/BOX/commands", "POST /v1/sandboxes/BOX/stream", STOP];
+const BY_ITSELF: &str = "it stops by itself once idle, or when its session ends; to stop it now";
+
+fn refused() -> Act {
+    Act::Answer(500, json!({"error": {"code": "broker_test", "message": "no"}}).to_string())
+}
+
+/// The fake helper: it sends `send`, ends its half if `ends`, and exits with `stdout` and `exit` if
+/// that is given. Otherwise it stays.
+async fn helper_sends(fake: FakeRef, sock: PathBuf, send: Vec<u8>, ends: bool, exit: Option<(String, i64)>) {
+    let (vm_id, cid, argv, _) = wait_bundle_cmd(fake.clone(), "pack").await;
+    let listener = UnixListener::bind(&sock).unwrap();
+    fake.lock().unwrap().unix_targets.insert(arg_value(&argv, "--socket").unwrap(), sock);
+    tokio::task::spawn_blocking(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.write_all(&send).unwrap();
+        if ends {
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        if let Some((stdout, code)) = exit {
+            // The fake drops what it has not forwarded when the command ends; a guest does not.
+            std::thread::sleep(Duration::from_millis(200));
+            finish_cmd(&fake, &vm_id, &cid, Some(&stdout), None, code);
+        }
+        // Until the client goes: `s` closed sooner would end the stream.
+        let _ = s.read(&mut [0u8; 1]);
+    })
+    .await
+    .unwrap();
+}
+
+fn summary(sent: &[u8]) -> String {
+    let sha: String = Sha256::digest(sent).iter().map(|b| format!("{b:02x}")).collect();
+    let line = json!({
+        "bytes": sent.len(), "sha256": sha, "entries": 1234, "unpacked_bytes": 2048, "sockets": 1, "changed": 2,
+        "left_out": [{"path": "/work/a\u{1b}", "bytes": 1024}, {"path": "/work/b", "bytes": 1024}],
+        "largest": [{"path": "/work/big", "bytes": 700}, {"path": "/work/c\u{1b}", "bytes": 1024}]
+    });
+    format!("{line}\n")
+}
+
+async fn ended(child: tokio::process::Child) -> Out {
+    let o = tokio::time::timeout(Duration::from_secs(40), child.wait_with_output()).await.expect("the export ended").unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(20), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Up to the resume nothing is started: each refusal's exit, its line, how much the broker was asked,
+/// and what is on the disk after it. Where several refusals hold, the first of the order here is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_ends_before_the_resume_with_nothing_asked_but_reads() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    let file = h.dir.join("e.hsb");
+    let part = h.dir.join("e.hsb.part");
+    let shown = file.display().to_string();
+
+    // The arguments and the disk: the broker is asked nothing.
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, |_| Act::Pass(0));
+    let slash = format!("{}/new/", h.dir.display());
+    let lost = format!("{}/lost/e.hsb", h.dir.display());
+    let under = h.dir.join("plain");
+    std::fs::write(&under, b"").unwrap();
+    let under_file = format!("{}/e.hsb", under.display());
+    for (path, code, line) in [
+        (slash.as_str(), 2, format!("{slash}: must name a file, not a directory")),
+        (h.dir.to_str().unwrap(), 1, format!("{}: is a directory", h.dir.display())),
+        (lost.as_str(), 1, format!("{}/lost: No such file or directory (os error 2)", h.dir.display())),
+        (under_file.as_str(), 1, format!("{}: not a directory", under.display())),
+    ] {
+        let o = hs(&sock, &["export", &kept, path, "--force"]).await;
+        assert_eq!((o.code, o.stdout.as_str()), (code, ""), "{path}: {o:?}");
+        assert!(o.stderr.contains(&line), "{path}: {o:?}");
+    }
+    assert_eq!(asked(&seen), Vec::<String>::new());
+
+    // The status, then the sandbox: what each answer alone refuses, in this order.
+    let whole = |more: Value| {
+        let mut v = json!({"persistent": true, "status": "stopped", "base": IMG_A, "disk_mib": 1024});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        Act::Answer(200, v.to_string())
+    };
+    type Case = (&'static str, fn(&dyn Fn(Value) -> Act) -> Act, usize, &'static str);
+    let cases: [Case; 9] = [
+        ("GET /v1/status", |_| refused(), 1, "hostside: broker_test: no [HTTP 500]\n"),
+        ("GET /v1/sandboxes/BOX", |_| refused(), 2, "hostside: broker_test: no [HTTP 500]\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"persistent": false, "status": "running"})), 2, "hostside: BOX is not a kept sandbox: only a kept sandbox can be exported\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"status": "running", "protected": true, "held": true})), 2, "hostside: BOX is running; stop it first (hostside stop BOX)\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"status": "lo\u{1b}st", "protected": true})), 2, "hostside: BOX is lo\\x1Bst (must be stopped to export)\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"protected": true, "held": true})), 2, "hostside: BOX is protected; unprotect it first (hostside unprotect BOX)\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"held": true, "base": null})), 2, "hostside: BOX is held by an operator and cannot be exported\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"base": "", "disk_mib": 0})), 2, "hostside: BOX: it has not run since the host was upgraded; run it once, stop it, and export again\n"),
+        ("GET /v1/sandboxes/BOX", |w| w(json!({"disk_mib": 0})), 2, "hostside: BOX: broker did not report disk size\n"),
+    ];
+    for (at, answer, reads, line) in cases {
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| if l == at { answer(&whole) } else { Act::Pass(0) });
+        let o = hs(&sock, &["export", &kept, &shown]).await;
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.replace(&kept, "BOX").as_str()), (1, "", line), "{o:?}");
+        assert_eq!(asked(&seen), READS[..reads], "{line}");
+        assert!(!file.exists() && !part.exists(), "{line}");
+    }
+
+    // A FILE.part another could read is not an old one of ours: refused after the reads, and kept.
+    std::fs::write(&part, b"theirs").unwrap();
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, |_| Act::Pass(0));
+    let o = hs(&sock, &["export", &kept, &shown]).await;
+    assert_eq!((o.code, o.stderr), (1, format!("hostside: {shown}.part: partial file already exists and is not an old partial file of ours\n")));
+    assert_eq!(asked(&seen), READS);
+    assert_eq!(std::fs::read(&part).unwrap(), b"theirs");
+}
+
+/// The resume refused, and the resume unanswered at a Ctrl-C: FILE.part is gone each time, and only
+/// a resume that may still start the sandbox is followed by a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_ends_at_the_resume() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    let all = |more: &[&str]| READS.iter().chain([&RESUME]).chain(more).map(|s| s.to_string()).collect::<Vec<_>>();
+
+    let file = h.dir.join("refused.hsb");
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, |l| if l == RESUME { refused() } else { Act::Pass(0) });
+    let o = hs(&sock, &["--json", "export", &kept, file.to_str().unwrap()]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (1, "hostside: broker_test: no [HTTP 500]\n"), "{o:?}");
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap()["error"]["code"], "broker_test");
+    assert_eq!(asked(&seen), all(&[]), "nothing runs, so nothing is stopped");
+    let at_resume = seen.lock().unwrap()[2].clone();
+    assert_eq!(at_resume, (RESUME.to_string(), true, false), "FILE.part is made before the resume is asked");
+    assert!(!file.exists() && !h.dir.join("refused.hsb.part").exists());
+
+    // One Ctrl-C: the answer is waited for 20 s, then the sandbox is asked to stop, or cannot be.
+    // Two: it leaves at once. All three wait at the same time.
+    let waiting = "hostside: interrupted; waiting for the broker's answer, to undo it (Ctrl-C again leaves now)\n";
+    let one = |tag: &'static str, twice: bool, stop: fn() -> Act| {
+        let file = h.dir.join(format!("{tag}.hsb"));
+        let part = h.dir.join(format!("{tag}.hsb.part"));
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| match l {
+            RESUME => Act::Hold,
+            STOP => stop(),
+            _ => Act::Pass(0),
+        });
+        let child = hostside_cmd(&sock, &["export", &kept, file.to_str().unwrap()]).spawn().unwrap();
+        async move {
+            until("the resume", || asked(&seen).iter().any(|l| l == RESUME)).await;
+            ctrl_c(&child);
+            if twice {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                ctrl_c(&child);
+            }
+            let t = Instant::now();
+            let o = ended(child).await;
+            assert!(!file.exists() && !part.exists(), "{o:?}");
+            (o, t.elapsed(), seen)
+        }
+    };
+    let ((stopped, waited, seen_stopped), (unstopped, _, seen_unstopped), (left, soon, _)) =
+        tokio::join!(one("once", false, || Act::Pass(0)), one("deaf", false, refused), one("twice", true, || Act::Hold));
+    let may = format!("{waiting}hostside: interrupted; {kept} may have started (check with hostside show {kept})\n");
+    assert_eq!((stopped.code, stopped.stdout.as_str()), (130, ""), "{stopped:?}");
+    assert_eq!(stopped.stderr, format!("{waiting}hostside: interrupted; asked {kept} to stop (check with hostside show {kept})\n"));
+    assert!(waited >= Duration::from_secs(18), "{waited:?}");
+    assert_eq!((unstopped.code, unstopped.stderr.as_str()), (130, may.as_str()));
+    for seen in [seen_stopped, seen_unstopped] {
+        assert_eq!(asked(&seen), all(&[STOP]));
+        assert_eq!(seen.lock().unwrap()[3], (STOP.to_string(), false, false), "FILE.part goes before the stop is asked");
+    }
+    assert_eq!((left.code, left.stderr.as_str()), (130, may.as_str()));
+    assert!(soon < Duration::from_secs(5), "{soon:?}");
+}
+
+/// Once the sandbox runs, a Ctrl-C at each wait of the transfer: FILE.part goes first, then the stop
+/// is asked, and the line says whether it was done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_interrupted_while_the_sandbox_runs() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    h.fake.lock().unwrap().programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+    let gone = |why: &str| format!("hostside: interrupted; removed partial file, but could not stop {kept}: {why} ({BY_ITSELF}: hostside stop {kept})\n");
+    let done = format!("hostside: interrupted; removed partial file and stopped {kept}\n");
+    type Case = (&'static str, bool, fn() -> Act, String);
+    let cases: [Case; 4] = [
+        // In the middle of the stream, and after its end while the helper has not exited.
+        ("read", false, || Act::Pass(0), done.clone()),
+        ("exit", true, || Act::Pass(0), done),
+        ("deaf", false, refused, gone("broker_test: no [HTTP 500]")),
+        // A second Ctrl-C while the stop is unanswered.
+        ("twice", false, || Act::Hold, gone("interrupted again while stopping the sandbox")),
+    ];
+    for (tag, ends, stop, line) in cases {
+        let file = h.dir.join(format!("{tag}.hsb"));
+        let part = h.dir.join(format!("{tag}.hsb.part"));
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| if l == STOP { stop() } else { Act::Pass(0) });
+        let helper = tokio::spawn(helper_sends(h.fake.clone(), h.dir.join(format!("{tag}.s")), vec![b'q'; 3000], ends, None));
+        let child = hostside_cmd(&sock, &["export", &kept, file.to_str().unwrap()]).spawn().unwrap();
+        until("the bytes", || std::fs::metadata(&part).is_ok_and(|m| m.len() == 3000)).await;
+        // The end of the stream leaves no trace here: time for it to be read.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ctrl_c(&child);
+        if tag == "twice" {
+            until("the stop", || asked(&seen).iter().any(|l| l == STOP)).await;
+            ctrl_c(&child);
+        }
+        let o = ended(child).await;
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (130, "", line.as_str()), "{tag}");
+        assert_eq!(asked(&seen), TO_THE_END, "{tag}");
+        assert_eq!(seen.lock().unwrap().last().unwrap(), &(STOP.to_string(), false, false), "{tag}: FILE.part goes before the stop is asked");
+        assert!(!file.exists() && !part.exists(), "{tag}");
+        // Where the stop never reached the broker, the next case needs it stopped.
+        assert_eq!(hs(&h.sock("assistant"), &["stop", &kept]).await.code, 0, "{tag}");
+        helper.await.unwrap();
+    }
+}
+
+/// The transfer's failures, the rename's, and the good end, each with the stop done and refused: what
+/// is said and in which order, what is on the disk, and when the stop is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_ends_after_the_transfer() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    h.fake.lock().unwrap().programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+    let sent = vec![b'q'; 3000];
+    let failed = "the bundle helper failed (exit 1)";
+    let silent = "the bundle helper printed no summary line";
+    for (tag, exit, why) in [("exit1", (summary(&sent), 1), failed), ("mute", (String::new(), 0), silent), ("late", (summary(&sent), 0), "already exists (pass --force to replace)")] {
+        for deaf in [false, true] {
+            let file = h.dir.join(format!("{tag}{deaf}.hsb"));
+            let late = tag == "late";
+            let to = file.clone();
+            let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| match l {
+                STOP if deaf => refused(),
+                // A file of that name appears during the transfer.
+                l if late && l.ends_with("/stream") => {
+                    std::fs::write(&to, b"another's").unwrap();
+                    Act::Pass(0)
+                }
+                _ => Act::Pass(0),
+            });
+            let helper = tokio::spawn(helper_sends(h.fake.clone(), h.dir.join(format!("{tag}{deaf}.s")), sent.clone(), true, Some(exit.clone())));
+            let o = hs(&sock, &["export", &kept, file.to_str().unwrap()]).await;
+            helper.await.unwrap();
+            let why = if late { format!("{}: {why}", file.display()) } else { why.to_string() };
+            let warning = if deaf { format!("hostside: warning: could not stop {kept} after failed export: broker_test: no [HTTP 500] ({BY_ITSELF}: hostside stop {kept})\n") } else { String::new() };
+            assert_eq!((o.code, o.stdout.as_str(), o.stderr), (1, "", format!("{warning}hostside: {why}\n")), "{tag}");
+            assert_eq!(asked(&seen), TO_THE_END, "{tag}");
+            assert_eq!(seen.lock().unwrap().last().unwrap(), &(STOP.to_string(), false, late), "{tag}: FILE.part goes before the stop is asked");
+            assert!(!h.dir.join(format!("{tag}{deaf}.hsb.part")).exists(), "{tag}");
+            assert_eq!(std::fs::read(&file).ok(), late.then(|| b"another's".to_vec()), "{tag}");
+            assert_eq!(hs(&h.sock("assistant"), &["stop", &kept]).await.code, 0, "{tag}");
+        }
+    }
+
+    // Good: the stop done, refused, and a Ctrl-C while it is asked. The file is whole, so it is 0.
+    type Case = (&'static str, bool, fn() -> Act);
+    let cases: [Case; 4] = [("good", false, || Act::Pass(0)), ("json", true, || Act::Pass(0)), ("unstopped", false, refused), ("slow", false, || Act::Pass(1000))];
+    for (tag, json_out, stop) in cases {
+        let file = h.dir.join(format!("{tag}.hsb"));
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| if l == STOP { stop() } else { Act::Pass(0) });
+        let helper = tokio::spawn(helper_sends(h.fake.clone(), h.dir.join(format!("{tag}.s")), sent.clone(), true, Some((summary(&sent), 0))));
+        let mut args = vec!["export", &kept, file.to_str().unwrap(), "--label", "why=trip", "--exclude", "/work/b"];
+        if json_out {
+            args.push("--json");
+        }
+        let child = hostside_cmd(&sock, &args).spawn().unwrap();
+        if tag == "slow" {
+            until("the stop", || asked(&seen).iter().any(|l| l == STOP)).await;
+            ctrl_c(&child);
+        }
+        let o = ended(child).await;
+        helper.await.unwrap();
+        let warning = if tag == "unstopped" { format!("hostside: warning: could not stop {kept} after export: broker_test: no [HTTP 500] ({BY_ITSELF}: hostside stop {kept})\n") } else { String::new() };
+        assert_eq!((o.code, o.stderr.as_str()), (0, warning.as_str()), "{tag}: {o:?}");
+        assert_eq!(asked(&seen), TO_THE_END, "{tag}");
+        assert_eq!(seen.lock().unwrap().last().unwrap(), &(STOP.to_string(), false, true), "{tag}: the file has its name before the stop is asked");
+        assert_eq!(std::fs::read(&file).unwrap(), sent, "{tag}");
+        assert!(!h.dir.join(format!("{tag}.hsb.part")).exists(), "{tag}");
+        if json_out {
+            let mut v: Value = serde_json::from_str(&o.stdout).unwrap();
+            let left = json!([{"path": "/work/a\u{1b}", "bytes": 1024}, {"path": "/work/b", "bytes": 1024}]);
+            let recorded = v["manifest"]["recorded"].take();
+            let report: Value = serde_json::from_str(&summary(&sent)).unwrap();
+            assert_eq!(
+                v,
+                json!({
+                    "file": file.to_str().unwrap(), "sandbox": kept, "bytes": 3000, "sha256": report["sha256"], "entries": 1234,
+                    "unpacked_bytes": 2048, "sockets": 1, "changed": 2, "left_out": left, "largest": report["largest"],
+                    "manifest": {"format": 1, "recorded": null, "labels": {"why": "trip"}},
+                })
+            );
+            assert_eq!((&recorded["left_out"], &recorded["base"], &recorded["contents"]), (&left, &json!(IMG_A), &json!("no-caches")));
+            assert_eq!(recorded["used"], json!({"profiles": ["deps-npm"], "allow": [], "grants": []}));
+        } else {
+            assert_eq!(
+                o.stdout,
+                format!(
+                    "{kept}: 2 KiB in 1,234 files; left out 2 KiB (/work/a\\x1B, /work/b); skipped 1 socket; 2 files changed while packing\n\
+                     largest: /work/big 700 B, /work/c\\x1B 1 KiB\n\
+                     wrote {}, 2.9 KiB. It holds this sandbox's files and agent logs: keep it private.\n",
+                    file.display()
+                ),
+                "{tag}"
+            );
+        }
+        assert_eq!(hs(&h.sock("assistant"), &["stop", &kept]).await.code, 0, "{tag}");
+    }
+}

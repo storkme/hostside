@@ -20,7 +20,7 @@ mod term;
 use hostside_client::{api, cp, ndjson, units};
 
 use api::{fields, pct, sb, Client, Error};
-use args::{Cmd, CompletionShell, EnvSave, GitFetch, GitPush, GrantSel, Global, Loc, New, Source};
+use args::{Cmd, CompletionShell, EnvSave, GitFetch, GitPush, GrantSel, Global, Loc, New, Run, Source};
 use hyper::Method;
 use ndjson::{Line, EXIT_FAILED};
 use serde_json::{json, Map, Value};
@@ -1075,6 +1075,339 @@ async fn git_fetch(g: &Global, f: &GitFetch, json_out: bool) -> Result<i32, Erro
     fetch::run(&c, &req, json_out, stop, again).await
 }
 
+/// The commands on the caller's own capabilities file: no broker is asked (proposal 0016, `R-109`).
+/// `None` for any other command.
+fn on_the_callers_file(cmd: &Cmd, json_out: bool) -> Result<Option<i32>, Error> {
+    match cmd {
+        Cmd::Capabilities => {
+            let path = own::caller_path().map_err(Error::other)?;
+            match own::load_caller().map_err(Error::other)? {
+                Some((mine, _)) if !mine.names().is_empty() => {
+                    let text = if json_out { mine.table(false) } else { mine.capabilities_table(style::enabled(style::Stream::Stdout)) };
+                    out(&text.map_err(Error::other)?);
+                },
+                _ => eprintln!("hostside: {} has no capabilities; hostside capabilities import FILE adds some", own::escaped_path(&path)),
+            }
+            Ok(Some(0))
+        }
+        Cmd::CapabilitiesImport { file, trust } => {
+            let added = own::import(file, trust.as_deref()).map_err(Error::other)?;
+            eprintln!("hostside: added {} to {}", added.iter().map(|n| hostside_client::display::escape_display(n)).collect::<Vec<_>>().join(", "), own::caller_path().map(|p| own::escaped_path(&p)).unwrap_or_default());
+            Ok(Some(0))
+        }
+        Cmd::CapabilitiesReview { file } => {
+            out(&own::review(file).map_err(Error::other)?);
+            Ok(Some(0))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `environment save`: the save, and that no capability goes with it.
+async fn environment_save(c: &Client, e: &EnvSave, json_out: bool) -> Result<i32, Error> {
+    // 201 when the name was new, 200 when it replaced one.
+    let body = environment_body(e);
+    let resp = c.send(Method::PUT, &env_path(&e.name), Some((bytes::Bytes::from(body.to_string()), "application/json"))).await?;
+    let status = resp.status();
+    let bytes = api::read_all(resp.into_body()).await?;
+    if !status.is_success() {
+        return Err(api::refusal(status.as_u16(), bytes));
+    }
+    // Proposal 0016, `R-106`: an environment saved from a sandbox keeps no capability.
+    eprintln!("hostside: {SAVE_CARRIES_NO_CAPABILITIES}");
+    if json_out {
+        raw(&bytes);
+    } else {
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| Error::other(format!("the broker's answer is not JSON: {e}")))?;
+        out(&show::environment_saved(&v, status.as_u16() == 201));
+    }
+    Ok(0)
+}
+
+/// `profile BOX NAMES`: the network stated whole, and which own hosts that took away.
+async fn profile_set(c: &Client, name: &str, profiles: &[String], allow: &[String], json_out: bool) -> Result<i32, Error> {
+    let body = profile_body(profiles, allow);
+    // A change states the whole network: it takes away the host names of the sandbox's
+    // own that it does not repeat. Say which, when it did (advisory: read before the
+    // change, and nothing is said if that read does not answer).
+    let mut taken = own_hosts_of(c, name).await;
+    taken.retain(|h| !allow.iter().any(|a| a.eq_ignore_ascii_case(h)));
+    let (v, bytes) = c.json(Method::PUT, &sb(name, "/profile"), Some(&body)).await?;
+    if json_out {
+        raw(&bytes);
+    } else {
+        out(&show::changed(&v));
+    }
+    if !taken.is_empty() {
+        eprintln!("hostside: {name}: taken from its own hosts: {}; --add-allow puts them back", taken.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
+    }
+    Ok(0)
+}
+
+/// `profile BOX --add-allow HOST`: the hosts added to its own, the rest as it is.
+async fn profile_add(c: &Client, name: &str, hosts: &[String], json_out: bool) -> Result<i32, Error> {
+    // The sandbox's profiles and own hosts as it says them, with these added, stated
+    // whole; the broker judges it as any profile change. Names compare as it keeps
+    // them, in lower case.
+    let (v, _) = c.json(Method::GET, &sb(name, ""), None).await?;
+    let profiles = strings(v.get("profiles"));
+    if profiles.is_empty() {
+        // Sending the hosts alone would put the sandbox on deny-all.
+        return Err(Error::other(format!("the broker names no profiles for {}: nothing was changed", hostside_client::display::escape_display(name))));
+    }
+    let mut own = strings(v.get("allow"));
+    let asked: std::collections::BTreeSet<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+    let (already, added): (Vec<String>, Vec<String>) = asked.into_iter().partition(|h| own.contains(h));
+    own.extend(added.iter().cloned());
+    let (v, bytes) = c.json(Method::PUT, &sb(name, "/profile"), Some(&profile_body(&profiles, &own))).await?;
+    if json_out {
+        raw(&bytes);
+    } else {
+        out(&show::changed(&v));
+    }
+    for (what, names) in [("added to its own hosts", added), ("already among its own hosts", already)] {
+        if !names.is_empty() {
+            eprintln!("hostside: {name}: {what}: {}", names.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
+        }
+    }
+    Ok(0)
+}
+
+/// `grants BOX --add NAME --remove NAME`.
+async fn grants_edit(c: &Client, name: &str, add: &[String], remove: &[String], for_ms: Option<u64>, json_out: bool) -> Result<i32, Error> {
+    // The sandbox's granted names, as it says them, with these added and taken out; the
+    // broker judges each name as a grants change does (proposal 0016, `R-110`).
+    // A name already as asked changes nothing and says so (the owner's word, 2026-12-18);
+    // the others are changed.
+    let esc = hostside_client::display::escape_display;
+    let (v, got) = c.json(Method::GET, &sb(name, ""), None).await?;
+    let mut names = strings(v.get("grants"));
+    let mut same = Vec::new();
+    // With `--for`, an added name already granted is written again with its new limit: a change.
+    for n in remove {
+        match names.iter().position(|g| g == n) {
+            Some(i) => {
+                names.remove(i);
+            }
+            None => same.push(format!("{} is not granted", esc(n))),
+        }
+    }
+    for n in add {
+        if !names.contains(n) {
+            names.push(n.clone());
+        } else if for_ms.is_none() {
+            same.push(format!("{} is already granted", esc(n)));
+        }
+    }
+    let changed = same.len() < add.len() + remove.len();
+    if changed {
+        names.sort();
+        // The list is written whole: the kept names carry what is left of their limits, the
+        // added ones get `--for` (proposal 0016, `R-101`).
+        let mut body = json!({"grants": names});
+        limit_grants(&mut body, &v.get("until").cloned().unwrap_or(Value::Null), add, for_ms);
+        let (v, bytes) = c.json(Method::PUT, &sb(name, "/grants"), Some(&body)).await?;
+        if json_out {
+            raw(&bytes);
+        } else {
+            out(&show::changed(&v));
+        }
+    } else if json_out {
+        // Nothing asked of the broker but the read: its answer, as it came.
+        raw(&got);
+    }
+    for l in &same {
+        eprintln!("hostside: {l}");
+    }
+    Ok(0)
+}
+
+/// `renew`: fresh keys for what the sandbox holds from its client.
+async fn renew(c: &Client, name: &str, allow_open_key_file: bool, json_out: bool) -> Result<i32, Error> {
+    // The names the sandbox holds from its client, looked up in the caller's own file
+    // alone, and sent as they are now with the keys their sources give now (proposal
+    // 0016, `R-112`): the host takes the keys only if the definitions are the ones the
+    // sandbox holds. Nothing is asked: what it holds was approved at its start.
+    let esc = hostside_client::display::escape_display;
+    let shown = esc(name);
+    let (v, _) = c.json(Method::GET, &sb(name, ""), None).await?;
+    let held = strings(v.get("own"));
+    let listed = || held.iter().map(|n| esc(n)).collect::<Vec<_>>().join(", ");
+    if held.is_empty() {
+        return Err(Error::other(format!("{shown} holds no capability of yours, so it has no keys to renew")));
+    }
+    // Before the file is read and any key source runs: a client the host does not let
+    // send capabilities of its own renews none.
+    let st = c.json(Method::GET, "/v1/status", None).await?.0;
+    if !hostside_client::preflight::may_own(&st) {
+        return Err(Error::other(format!("{shown} holds {} of yours, and this client may not send capabilities of its own: nothing was renewed", listed())));
+    }
+    let Some((mine, path)) = own::load_caller().map_err(Error::other)? else {
+        return Err(Error::other(format!("{shown} holds {} of yours, and you have no capabilities file ({}): nothing was renewed; hostside stop {shown}, then hostside resume {shown}, starts it without them", listed(), own::caller_path().map(|p| own::escaped_path(&p)).unwrap_or_default())));
+    };
+    // Before any key source runs: a held name the file no longer has.
+    if let Some(gone) = held.iter().find(|n| !mine.has(n)) {
+        return Err(Error::other(format!(
+            "{}: {shown} holds it from you, and your capabilities file ({}) no longer has it: nothing was renewed; hostside stop {shown}, then hostside resume {shown}, starts it without it",
+            esc(gone),
+            own::escaped_path(&path)
+        )));
+    }
+    let chosen = mine.select(&held).map_err(Error::other)?;
+    let part = chosen.resolve(allow_open_key_file, std::time::Duration::from_secs(30)).map_err(Error::other)?;
+    let names: Vec<String> = part.0.get("keys").and_then(Value::as_object).map(|o| o.keys().map(|n| esc(n)).collect()).unwrap_or_default();
+    if names.is_empty() {
+        return Err(Error::other(format!("none of what {shown} holds from you takes a key ({})", listed())));
+    }
+    match c.json(Method::PUT, &sb(name, "/own/keys"), Some(&part.0)).await {
+        Ok(_) => {}
+        Err(Error::Broker { code, extra, .. }) if code == "broker_own_refused" && extra.iter().any(|(k, v)| k == "word" && v == "changed") => {
+            let place = extra.iter().find(|(k, _)| k == "where").map(|(_, v)| esc(v)).unwrap_or_default();
+            return Err(Error::other(format!(
+                "{place} in your capabilities file is not the one {shown} holds, so its keys were not renewed ({shown} keeps the keys it had): a renewal takes fresh keys for the same definitions; hostside stop {shown}, then hostside resume {shown}, starts it with what your file has now"
+            )));
+        }
+        Err(e) => return Err(e),
+    }
+    if !json_out {
+        out(&format!("{shown} keys renewed: {}\n", names.join(", ")));
+    }
+    Ok(0)
+}
+
+/// `resume`: what each name is supplied by, the limits it keeps, and the start.
+#[allow(clippy::too_many_arguments)]
+async fn resume(c: &Client, name: &str, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<&GrantSel>, for_ms: Option<u64>, own: &args::OwnArgs, json_out: bool) -> Result<i32, Error> {
+    let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants);
+    let (fields, read, pending) = supply_resume(c, name, grants, own).await?;
+    // `--grant-set` and `--no-grants` replace the stored names, and keep no limit: nothing
+    // is carried (a body that still writes `grants` out, for a `--hold`, included).
+    let until = match grants {
+        Some(GrantSel::Set(_)) | Some(GrantSel::None) => Value::Null,
+        _ => read.get("until").cloned().unwrap_or(Value::Null),
+    };
+    if let Some(fields) = fields {
+        if let Some(o) = body.as_object_mut() {
+            o.remove("grant_set");
+            o.extend(fields);
+        }
+    }
+    let stated = match grants {
+        Some(GrantSel::Grants(g)) => g.clone(),
+        _ => Vec::new(),
+    };
+    limit_grants(&mut body, &until, &stated, for_ms);
+    let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(name, "/resume"), Some(&body))).await;
+    let (v, bytes) = answer?;
+    remember_approval(pending);
+    if json_out {
+        raw(&bytes);
+    } else {
+        out(&show::changed(&v));
+    }
+    Ok(0)
+}
+
+/// `logs`: a command's output, the newest command's when none is named.
+async fn logs(c: &Client, name: &str, id: Option<String>, tail: Option<u64>, no_follow: bool, json_out: bool) -> Result<i32, Error> {
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let (v, _) = c.json(Method::GET, &sb(name, "/commands"), None).await?;
+            let id = newest_command(&v).ok_or_else(|| Error::other(format!("{name} has run no command")))?;
+            say(&format!("hostside: the newest command is {}", hostside_frame::escape_terminal(&id)));
+            id
+        }
+    };
+    let mut path = sb(name, &format!("/commands/{}/logs", pct(&id, false)));
+    path.push_str(&logs_query(tail, no_follow));
+    let resp = c.open(Method::GET, &path, None).await?;
+    Ok(stream_out(c, resp, json_out).await)
+}
+
+/// `run`: the command, attached or detached, and what is said when it failed.
+async fn run_command(c: &Client, r: &Run, json_out: bool) -> Result<i32, Error> {
+    let mut body = json!({"command": r.argv[0], "args": r.argv[1..]});
+    if let Some(cwd) = &r.cwd {
+        body["cwd"] = json!(cwd);
+    }
+    if !r.env.is_empty() {
+        body["env"] = env_map(&r.env);
+    }
+    if r.sudo {
+        body["sudo"] = json!(true);
+    }
+    if let Some(t) = r.timeout_ms {
+        body["timeout_ms"] = json!(t);
+    }
+    if r.detach {
+        body["detach"] = json!(true);
+        let (v, bytes) = c.json(Method::POST, &sb(&r.name, "/commands"), Some(&body)).await?;
+        if json_out {
+            raw(&bytes);
+        } else {
+            let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+            out(&format!("{id}\n"));
+            say(&detached_hint(&r.name, id));
+        }
+        return Ok(0);
+    }
+    // The hint reads the sandbox's refused connections before the command and after a
+    // failed one; with --json nothing is read or said.
+    let before = if json_out { None } else { refused_connections(c, &r.name).await };
+    // Kept across the second read: tokio's handler is installed, so without a receiver a
+    // Ctrl-C there would be swallowed.
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
+    let mut end = RunEnd::default();
+    let code = run_attached(c, &r.name, &body, json_out, &mut end).await?;
+    if !json_out && end.program_not_found(&r.argv[0]) {
+        say(&format!("hostside: {} was not found in the sandbox", r.argv[0]));
+    }
+    if end.failed {
+        if let Some(before) = before {
+            let after = tokio::select! {
+                biased;
+                a = refused_connections(c, &r.name) => a,
+                _ = int.recv() => None,
+            };
+            if let Some(n) = after.filter(|a| *a > before).map(|a| a - before) {
+                // The command's last stderr byte may not end a line.
+                let glue = if end.stderr_open { "\n" } else { "" };
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{glue}hostside: {n} connection{} {} refused while this ran; hostside network {} lists them",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "was" } else { "were" },
+                    r.name
+                );
+            }
+        }
+    }
+    Ok(code)
+}
+
+/// `cp`: one side is in a sandbox, the other here.
+async fn copy(c: &Client, from: Loc, to: Loc, json_out: bool) -> Result<i32, Error> {
+    match (from, to) {
+        (Loc::Local(l), Loc::Remote { name, path }) => {
+            if let Some(line) = cp::upload(c, &l, &name, &path).await? {
+                if !json_out {
+                    say(&line);
+                }
+            }
+        }
+        (Loc::Remote { name, path }, Loc::Local(l)) => {
+            if let Some(line) = cp::download(c, &name, &path, &l).await? {
+                if !json_out {
+                    say(&line);
+                }
+            }
+        }
+        _ => unreachable!("the parser takes one side of each"),
+    }
+    Ok(0)
+}
+
 async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     // One name two ways on one command line is a contradiction: a usage error naming it, before
     // anything is asked of the broker.
@@ -1096,28 +1429,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, source.as_deref().map(hostside_client::recipe::Source::Given), g.json, &supply).await);
     }
     // The caller's own file: no broker is asked (proposal 0016, `R-109`).
-    match &cmd {
-        Cmd::Capabilities => {
-            let path = own::caller_path().map_err(Error::other)?;
-            match own::load_caller().map_err(Error::other)? {
-                Some((mine, _)) if !mine.names().is_empty() => {
-                    let text = if g.json { mine.table(false) } else { mine.capabilities_table(style::enabled(style::Stream::Stdout)) };
-                    out(&text.map_err(Error::other)?);
-                },
-                _ => eprintln!("hostside: {} has no capabilities; hostside capabilities import FILE adds some", own::escaped_path(&path)),
-            }
-            return Ok(0);
-        }
-        Cmd::CapabilitiesImport { file, trust } => {
-            let added = own::import(file, trust.as_deref()).map_err(Error::other)?;
-            eprintln!("hostside: added {} to {}", added.iter().map(|n| hostside_client::display::escape_display(n)).collect::<Vec<_>>().join(", "), own::caller_path().map(|p| own::escaped_path(&p)).unwrap_or_default());
-            return Ok(0);
-        }
-        Cmd::CapabilitiesReview { file } => {
-            out(&own::review(file).map_err(Error::other)?);
-            return Ok(0);
-        }
-        _ => {}
+    if let Some(code) = on_the_callers_file(&cmd, g.json)? {
+        return Ok(code);
     }
     if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } = &cmd {
         return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, *for_ms, hold).await;
@@ -1180,25 +1493,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             }
             Ok(0)
         }
-        Cmd::EnvironmentSave(e) => {
-            // 201 when the name was new, 200 when it replaced one.
-            let body = environment_body(&e);
-            let resp = c.send(Method::PUT, &env_path(&e.name), Some((bytes::Bytes::from(body.to_string()), "application/json"))).await?;
-            let status = resp.status();
-            let bytes = api::read_all(resp.into_body()).await?;
-            if !status.is_success() {
-                return Err(api::refusal(status.as_u16(), bytes));
-            }
-            // Proposal 0016, `R-106`: an environment saved from a sandbox keeps no capability.
-            eprintln!("hostside: {SAVE_CARRIES_NO_CAPABILITIES}");
-            if json_out {
-                raw(&bytes);
-            } else {
-                let v: Value = serde_json::from_slice(&bytes).map_err(|e| Error::other(format!("the broker's answer is not JSON: {e}")))?;
-                out(&show::environment_saved(&v, status.as_u16() == 201));
-            }
-            Ok(0)
-        }
+        Cmd::EnvironmentSave(e) => environment_save(&c, &e, json_out).await,
         Cmd::EnvironmentLs => show!(Method::GET, "/v1/environments", None, show::environments),
         Cmd::EnvironmentShow { name } => show!(Method::GET, env_path(&name), None, show::environment),
         Cmd::EnvironmentBuild { .. } | Cmd::Up { .. } | Cmd::GitPush(_) | Cmd::GitFetch(_) => unreachable!("run's first lines take them"),
@@ -1220,51 +1515,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             };
             show!(Method::POST, sb(&name, "/extend"), Some(&json!({"ms": ms})), show::changed)
         }
-        Cmd::Profile { name, profiles, allow } => {
-            let body = profile_body(&profiles, &allow);
-            // A change states the whole network: it takes away the host names of the sandbox's
-            // own that it does not repeat. Say which, when it did (advisory: read before the
-            // change, and nothing is said if that read does not answer).
-            let mut taken = own_hosts_of(&c, &name).await;
-            taken.retain(|h| !allow.iter().any(|a| a.eq_ignore_ascii_case(h)));
-            let (v, bytes) = c.json(Method::PUT, &sb(&name, "/profile"), Some(&body)).await?;
-            if json_out {
-                raw(&bytes);
-            } else {
-                out(&show::changed(&v));
-            }
-            if !taken.is_empty() {
-                eprintln!("hostside: {name}: taken from its own hosts: {}; --add-allow puts them back", taken.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
-            }
-            Ok(0)
-        }
-        Cmd::ProfileAdd { name, hosts } => {
-            // The sandbox's profiles and own hosts as it says them, with these added, stated
-            // whole; the broker judges it as any profile change. Names compare as it keeps
-            // them, in lower case.
-            let (v, _) = c.json(Method::GET, &sb(&name, ""), None).await?;
-            let profiles = strings(v.get("profiles"));
-            if profiles.is_empty() {
-                // Sending the hosts alone would put the sandbox on deny-all.
-                return Err(Error::other(format!("the broker names no profiles for {}: nothing was changed", hostside_client::display::escape_display(&name))));
-            }
-            let mut own = strings(v.get("allow"));
-            let asked: std::collections::BTreeSet<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
-            let (already, added): (Vec<String>, Vec<String>) = asked.into_iter().partition(|h| own.contains(h));
-            own.extend(added.iter().cloned());
-            let (v, bytes) = c.json(Method::PUT, &sb(&name, "/profile"), Some(&profile_body(&profiles, &own))).await?;
-            if json_out {
-                raw(&bytes);
-            } else {
-                out(&show::changed(&v));
-            }
-            for (what, names) in [("added to its own hosts", added), ("already among its own hosts", already)] {
-                if !names.is_empty() {
-                    eprintln!("hostside: {name}: {what}: {}", names.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
-                }
-            }
-            Ok(0)
-        }
+        Cmd::Profile { name, profiles, allow } => profile_set(&c, &name, &profiles, &allow, json_out).await,
+        Cmd::ProfileAdd { name, hosts } => profile_add(&c, &name, &hosts, json_out).await,
         Cmd::Grants { name, sel, for_ms } => {
             let mut body = json!({});
             grants_into(&mut body, &sel);
@@ -1276,133 +1528,10 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             limit_grants(&mut body, &Value::Null, &stated, for_ms);
             show!(Method::PUT, sb(&name, "/grants"), Some(&body), show::changed)
         }
-        Cmd::GrantsEdit { name, add, remove, for_ms } => {
-            // The sandbox's granted names, as it says them, with these added and taken out; the
-            // broker judges each name as a grants change does (proposal 0016, `R-110`).
-            // A name already as asked changes nothing and says so (the owner's word, 2026-12-18);
-            // the others are changed.
-            let esc = hostside_client::display::escape_display;
-            let (v, got) = c.json(Method::GET, &sb(&name, ""), None).await?;
-            let mut names = strings(v.get("grants"));
-            let mut same = Vec::new();
-            // With `--for`, an added name already granted is written again with its new limit: a change.
-            for n in &remove {
-                match names.iter().position(|g| g == n) {
-                    Some(i) => {
-                        names.remove(i);
-                    }
-                    None => same.push(format!("{} is not granted", esc(n))),
-                }
-            }
-            for n in &add {
-                if !names.contains(n) {
-                    names.push(n.clone());
-                } else if for_ms.is_none() {
-                    same.push(format!("{} is already granted", esc(n)));
-                }
-            }
-            let changed = same.len() < add.len() + remove.len();
-            if changed {
-                names.sort();
-                // The list is written whole: the kept names carry what is left of their limits, the
-                // added ones get `--for` (proposal 0016, `R-101`).
-                let mut body = json!({"grants": names});
-                limit_grants(&mut body, &v.get("until").cloned().unwrap_or(Value::Null), &add, for_ms);
-                let (v, bytes) = c.json(Method::PUT, &sb(&name, "/grants"), Some(&body)).await?;
-                if json_out {
-                    raw(&bytes);
-                } else {
-                    out(&show::changed(&v));
-                }
-            } else if json_out {
-                // Nothing asked of the broker but the read: its answer, as it came.
-                raw(&got);
-            }
-            for l in &same {
-                eprintln!("hostside: {l}");
-            }
-            Ok(0)
-        }
-        Cmd::Renew { name, allow_open_key_file } => {
-            // The names the sandbox holds from its client, looked up in the caller's own file
-            // alone, and sent as they are now with the keys their sources give now (proposal
-            // 0016, `R-112`): the host takes the keys only if the definitions are the ones the
-            // sandbox holds. Nothing is asked: what it holds was approved at its start.
-            let esc = hostside_client::display::escape_display;
-            let shown = esc(&name);
-            let (v, _) = c.json(Method::GET, &sb(&name, ""), None).await?;
-            let held = strings(v.get("own"));
-            let listed = || held.iter().map(|n| esc(n)).collect::<Vec<_>>().join(", ");
-            if held.is_empty() {
-                return Err(Error::other(format!("{shown} holds no capability of yours, so it has no keys to renew")));
-            }
-            // Before the file is read and any key source runs: a client the host does not let
-            // send capabilities of its own renews none.
-            let st = c.json(Method::GET, "/v1/status", None).await?.0;
-            if !hostside_client::preflight::may_own(&st) {
-                return Err(Error::other(format!("{shown} holds {} of yours, and this client may not send capabilities of its own: nothing was renewed", listed())));
-            }
-            let Some((mine, path)) = own::load_caller().map_err(Error::other)? else {
-                return Err(Error::other(format!("{shown} holds {} of yours, and you have no capabilities file ({}): nothing was renewed; hostside stop {shown}, then hostside resume {shown}, starts it without them", listed(), own::caller_path().map(|p| own::escaped_path(&p)).unwrap_or_default())));
-            };
-            // Before any key source runs: a held name the file no longer has.
-            if let Some(gone) = held.iter().find(|n| !mine.has(n)) {
-                return Err(Error::other(format!(
-                    "{}: {shown} holds it from you, and your capabilities file ({}) no longer has it: nothing was renewed; hostside stop {shown}, then hostside resume {shown}, starts it without it",
-                    esc(gone),
-                    own::escaped_path(&path)
-                )));
-            }
-            let chosen = mine.select(&held).map_err(Error::other)?;
-            let part = chosen.resolve(allow_open_key_file, std::time::Duration::from_secs(30)).map_err(Error::other)?;
-            let names: Vec<String> = part.0.get("keys").and_then(Value::as_object).map(|o| o.keys().map(|n| esc(n)).collect()).unwrap_or_default();
-            if names.is_empty() {
-                return Err(Error::other(format!("none of what {shown} holds from you takes a key ({})", listed())));
-            }
-            match c.json(Method::PUT, &sb(&name, "/own/keys"), Some(&part.0)).await {
-                Ok(_) => {}
-                Err(Error::Broker { code, extra, .. }) if code == "broker_own_refused" && extra.iter().any(|(k, v)| k == "word" && v == "changed") => {
-                    let place = extra.iter().find(|(k, _)| k == "where").map(|(_, v)| esc(v)).unwrap_or_default();
-                    return Err(Error::other(format!(
-                        "{place} in your capabilities file is not the one {shown} holds, so its keys were not renewed ({shown} keeps the keys it had): a renewal takes fresh keys for the same definitions; hostside stop {shown}, then hostside resume {shown}, starts it with what your file has now"
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
-            if !json_out {
-                out(&format!("{shown} keys renewed: {}\n", names.join(", ")));
-            }
-            Ok(0)
-        }
+        Cmd::GrantsEdit { name, add, remove, for_ms } => grants_edit(&c, &name, &add, &remove, for_ms, json_out).await,
+        Cmd::Renew { name, allow_open_key_file } => renew(&c, &name, allow_open_key_file, json_out).await,
         Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants, for_ms, own } => {
-            let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants.as_ref());
-            let (fields, read, pending) = supply_resume(&c, &name, grants.as_ref(), &own).await?;
-            // `--grant-set` and `--no-grants` replace the stored names, and keep no limit: nothing
-            // is carried (a body that still writes `grants` out, for a `--hold`, included).
-            let until = match &grants {
-                Some(GrantSel::Set(_)) | Some(GrantSel::None) => Value::Null,
-                _ => read.get("until").cloned().unwrap_or(Value::Null),
-            };
-            if let Some(fields) = fields {
-                if let Some(o) = body.as_object_mut() {
-                    o.remove("grant_set");
-                    o.extend(fields);
-                }
-            }
-            let stated = match &grants {
-                Some(GrantSel::Grants(g)) => g.clone(),
-                _ => Vec::new(),
-            };
-            limit_grants(&mut body, &until, &stated, for_ms);
-            let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(&name, "/resume"), Some(&body))).await;
-            let (v, bytes) = answer?;
-            remember_approval(pending);
-            if json_out {
-                raw(&bytes);
-            } else {
-                out(&show::changed(&v));
-            }
-            Ok(0)
+            resume(&c, &name, disk_mib, timeout_ms, wait_ms, grants.as_ref(), for_ms, &own, json_out).await
         }
         Cmd::Notices { wait_ms, name: Some(name) } => {
             let v = notices_of(&c, &name, wait_ms).await?;
@@ -1438,21 +1567,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             c.call(Method::POST, &sb(&name, &format!("/commands/{}/kill", pct(&id, false))), body.as_ref()).await?;
             Ok(0)
         }
-        Cmd::Logs { name, id, tail, no_follow } => {
-            let id = match id {
-                Some(id) => id,
-                None => {
-                    let (v, _) = c.json(Method::GET, &sb(&name, "/commands"), None).await?;
-                    let id = newest_command(&v).ok_or_else(|| Error::other(format!("{name} has run no command")))?;
-                    say(&format!("hostside: the newest command is {}", hostside_frame::escape_terminal(&id)));
-                    id
-                }
-            };
-            let mut path = sb(&name, &format!("/commands/{}/logs", pct(&id, false)));
-            path.push_str(&logs_query(tail, no_follow));
-            let resp = c.open(Method::GET, &path, None).await?;
-            Ok(stream_out(&c, resp, json_out).await)
-        }
+        Cmd::Logs { name, id, tail, no_follow } => logs(&c, &name, id, tail, no_follow, json_out).await,
         Cmd::Console { name, tail } => {
             let mut path = sb(&name, "/console");
             if let Some(t) = tail {
@@ -1461,85 +1576,8 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             let resp = c.open(Method::GET, &path, None).await?;
             Ok(console_out(resp, json_out).await)
         }
-        Cmd::Run(r) => {
-            let mut body = json!({"command": r.argv[0], "args": r.argv[1..]});
-            if let Some(cwd) = &r.cwd {
-                body["cwd"] = json!(cwd);
-            }
-            if !r.env.is_empty() {
-                body["env"] = env_map(&r.env);
-            }
-            if r.sudo {
-                body["sudo"] = json!(true);
-            }
-            if let Some(t) = r.timeout_ms {
-                body["timeout_ms"] = json!(t);
-            }
-            if r.detach {
-                body["detach"] = json!(true);
-                let (v, bytes) = c.json(Method::POST, &sb(&r.name, "/commands"), Some(&body)).await?;
-                if json_out {
-                    raw(&bytes);
-                } else {
-                    let id = v.get("id").and_then(Value::as_str).unwrap_or("");
-                    out(&format!("{id}\n"));
-                    say(&detached_hint(&r.name, id));
-                }
-                return Ok(0);
-            }
-            // The hint reads the sandbox's refused connections before the command and after a
-            // failed one; with --json nothing is read or said.
-            let before = if json_out { None } else { refused_connections(&c, &r.name).await };
-            // Kept across the second read: tokio's handler is installed, so without a receiver a
-            // Ctrl-C there would be swallowed.
-            let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| Error::other(format!("signals: {e}")))?;
-            let mut end = RunEnd::default();
-            let code = run_attached(&c, &r.name, &body, json_out, &mut end).await?;
-            if !json_out && end.program_not_found(&r.argv[0]) {
-                say(&format!("hostside: {} was not found in the sandbox", r.argv[0]));
-            }
-            if end.failed {
-                if let Some(before) = before {
-                    let after = tokio::select! {
-                        biased;
-                        a = refused_connections(&c, &r.name) => a,
-                        _ = int.recv() => None,
-                    };
-                    if let Some(n) = after.filter(|a| *a > before).map(|a| a - before) {
-                        // The command's last stderr byte may not end a line.
-                        let glue = if end.stderr_open { "\n" } else { "" };
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "{glue}hostside: {n} connection{} {} refused while this ran; hostside network {} lists them",
-                            if n == 1 { "" } else { "s" },
-                            if n == 1 { "was" } else { "were" },
-                            r.name
-                        );
-                    }
-                }
-            }
-            Ok(code)
-        }
-        Cmd::Cp { from, to } => {
-            match (from, to) {
-                (Loc::Local(l), Loc::Remote { name, path }) => {
-                    if let Some(line) = cp::upload(&c, &l, &name, &path).await? {
-                        if !json_out {
-                            say(&line);
-                        }
-                    }
-                }
-                (Loc::Remote { name, path }, Loc::Local(l)) => {
-                    if let Some(line) = cp::download(&c, &name, &path, &l).await? {
-                        if !json_out {
-                            say(&line);
-                        }
-                    }
-                }
-                _ => unreachable!("the parser takes one side of each"),
-            }
-            Ok(0)
-        }
+        Cmd::Run(r) => run_command(&c, &r, json_out).await,
+        Cmd::Cp { from, to } => copy(&c, from, to, json_out).await,
         Cmd::Forward { name, target, listen } => {
             forward::run(c, &name, &target, &listen).await?;
             Ok(0)

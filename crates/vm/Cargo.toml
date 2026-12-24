@@ -1,0 +1,18 @@
+[package]
+name = "hostside-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "One guest of a Mac's runner: the whole VMM, on libkrun and Hypervisor.framework, in a Seatbelt profile of its own (crates/vm/CONTRACT.md)"
+publish.workspace = true
+
+[features]
+# A helper that turns on its host when told, for the proof of the walls. Never for use.
+hostile = []
+
+# A Mac's alone: on another system the program says so and ends.
+[target.'cfg(target_os = "macos")'.dependencies]
+env_logger = "0.11"
+libc.workspace = true
+libkrun = { version = "=2.0.0", features = ["blk"] }

@@ -1,0 +1,43 @@
+; libkrun's process: the VMM itself is in here, so this is the wall behind the guest's.
+(version 1)
+(deny default)
+(allow signal (target self))
+; said outright, because (deny default) does not cover it (macOS 27.3): without this line it reads the arguments and
+; environment of every process of its uid
+(deny process-info*)
+(allow process-info-pidinfo process-info-setcontrol process-info-dirtycontrol (target self))
+; sysctls by name alone
+; (libkrun reads none that it needs)
+(allow file-read-metadata (literal "/") (literal "/private") (literal "/private/tmp"))
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null") (subpath "/usr/lib") (subpath "/System/Library"))
+(allow file-read* (literal "%KERNEL%") (literal "%ROOT%") (literal "%BUNDLE%") (subpath "%DIR%") (literal "%WORK%"))
+; its disk's bytes and no more: a name it could remove and make again would be a second full file, and a third
+(allow file-write-data (literal "%WORK%"))
+(allow file-write-create (require-all (literal "%DIR%/agent.sock") (vnode-type SOCKET)))
+; F_PREALLOCATE takes space past a file's end, which no limit on its length sees; not covered by (deny default)
+(deny system-fcntl (fcntl-command 42))
+; a Unix socket is a network operation to Seatbelt: these three paths and no IP
+(allow network-bind network-inbound (literal "%DIR%/agent.sock"))
+(allow network-outbound (literal "%DIR%/proxy.sock") (literal "%DIR%/cap.sock"))
+; The seccomp of a Mac, as Apple's own VMM service uses it: only what the helper was seen to call on
+; macOS 27.3 in every drive.py command. By number, so each new macOS needs the list checked; paths seen
+; only on errors (a panic) may miss a call.
+(deny syscall-unix)
+(allow syscall-unix (syscall-number 3) (syscall-number 29) (syscall-number 30) (syscall-number 41) (syscall-number 42) (syscall-number 53) (syscall-number 73) (syscall-number 74) (syscall-number 92) (syscall-number 95) (syscall-number 97) (syscall-number 105) (syscall-number 106) (syscall-number 116) (syscall-number 133) (syscall-number 134) (syscall-number 197) (syscall-number 202) (syscall-number 301) (syscall-number 302) (syscall-number 304) (syscall-number 305) (syscall-number 312) (syscall-number 331) (syscall-number 334) (syscall-number 339) (syscall-number 340) (syscall-number 346) (syscall-number 360) (syscall-number 361) (syscall-number 362) (syscall-number 363) (syscall-number 367) (syscall-number 368) (syscall-number 372) (syscall-number 374) (syscall-number 375) (syscall-number 500) (syscall-number 515) (syscall-number 516) (syscall-number 540) (syscall-number 544))
+(deny syscall-mach)
+(allow syscall-mach (machtrap-number 12) (machtrap-number 14) (machtrap-number 15) (machtrap-number 18) (machtrap-number 19) (machtrap-number 24) (machtrap-number 25) (machtrap-number 33) (machtrap-number 36) (machtrap-number 38) (machtrap-number 50) (machtrap-number 59))
+
+; mach_msg (trap 47) only UNTIL the helper consumes the boot extension, which it does before the guest's first read of a disk (boot.rs):
+; a send-once message is held by no queue's limit, so a process that may send one can fill the Mac's kernel memory
+; (4 GiB in 0.3 s). Until then this is NOT BOUNDED.
+; HOLDING the extension takes rights away, so no token is a secret: with it held, the mac syscall (381: consume,
+; release) is refused too, and it cannot be given up again, by this token or any other. The other way round (a right
+; while held, then released) let any token of the class give it back.
+; libsandbox's own wrappers segfault on these refusals rather than return them: a crash there is the refusal.
+(allow syscall-mach (machtrap-number 47))
+(deny syscall-mach (require-all (machtrap-number 47) (extension "com.hostside.boot")))
+(allow syscall-unix (syscall-number 381))
+(deny syscall-unix (require-all (syscall-number 381) (extension "com.hostside.boot")))
+; the same again by the operation, should the number's rule ever not hold
+(allow system-mac-syscall)
+(deny system-mac-syscall (extension "com.hostside.boot"))

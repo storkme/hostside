@@ -187,12 +187,13 @@ mod tests {
         }
     }
 
-    /// The child of the child test: sleeps a moment and ends, so the test can drop the lock
-    /// and take it again while this process still runs. It must not hold the lock for it.
+    /// The child of the child test: lives until its stdin ends, which is the test's to do, so
+    /// that it still runs when the test drops the lock and takes it again. It must not hold the
+    /// lock for it.
     #[test]
     #[ignore]
-    fn the_child_lives_a_moment_and_ends() {
-        std::thread::sleep(Duration::from_millis(1500));
+    fn the_child_lives_until_its_stdin_ends() {
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("stdin is read");
     }
 
     #[test]
@@ -253,18 +254,29 @@ mod tests {
         let first = lock_range(dir.path(), 400, 4).unwrap();
         // A child of this test's own binary, exec'd the way the spawner's children are: with
         // the descriptor closed on the exec (std opens O_CLOEXEC), it holds nothing of the
-        // lock. It stays alive past the drop, so a kept descriptor would show.
+        // lock. It stays alive until the test ends it, so a kept descriptor would show.
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "uids_lock::tests::the_child_lives_a_moment_and_ends", "--ignored", "--test-threads", "1"])
+            .args(["--exact", "uids_lock::tests::the_child_lives_until_its_stdin_ends", "--ignored", "--test-threads", "1"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("the child starts");
         drop(first);
         // While the child still runs: a fresh open file description takes the whole range.
-        // Had the child inherited the descriptor, its copy would hold the lock for it.
-        let second = lock_range(dir.path(), 400, 4).unwrap();
+        // Had the child inherited the descriptor, its copy would hold the lock for it, to its
+        // end. Asked again for a while: a child that another test of this process spawns holds
+        // a copy from its fork to its exec (HS-266).
+        let until = Instant::now() + Duration::from_secs(10);
+        let second = loop {
+            match lock_range(dir.path(), 400, 4) {
+                Err(TakeError::Held { .. }) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                r => break r.expect("the range is free while the child runs"),
+            }
+        };
+        assert!(child.try_wait().expect("the child is asked").is_none(), "the child ended before the range was taken: nothing was shown");
         drop(second);
+        drop(child.stdin.take());
         let gone_at = Instant::now();
         loop {
             match child.try_wait().expect("the child is asked") {

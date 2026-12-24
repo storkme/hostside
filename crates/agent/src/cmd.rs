@@ -2396,20 +2396,43 @@ mod tests {
     #[test]
     fn a_frame_from_the_host_is_dropped_and_the_following_goes_on() {
         let (conn, reader, mut host) = pair();
+        // A host read that waits for ever fails the test, it does not hang it.
+        let limit = std::time::Duration::from_secs(10);
+        std::os::unix::net::UnixStream::from(host.as_fd().try_clone_to_owned().unwrap()).set_read_timeout(Some(limit)).unwrap();
+        // The follower's end, to see what it has not yet read.
+        let unread = reader.try_clone().unwrap();
         let reg = Registry::new();
         let cmd = reg.reserve("t", 1).unwrap();
         let file = temp();
-        let writer = written(Arc::clone(&cmd), &file, vec![(STDOUT, b"a"), (STDOUT, b"b")], 0, std::time::Duration::from_millis(120));
+        let mut w = Writer::new(file.try_clone().unwrap());
+        let mut write = |b: &[u8]| {
+            w.write(STDOUT, b).unwrap();
+            cmd.progress(w.out_bytes(), w.file_len());
+            cmd.notify();
+        };
+        write(b"a");
         let rd = LogReader::new(file.try_clone().unwrap());
+        let followed = Arc::clone(&cmd);
         let follower = std::thread::spawn(move || {
             let (mut reader, mut rd) = (reader, rd);
-            follow(&conn, &mut reader, &cmd, &mut rd).unwrap();
+            follow(&conn, &mut reader, &followed, &mut rd).unwrap();
         });
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        // "b" is written only after the host has "a" and has sent its frame: the two are
+        // never read together, however late the follower runs (HS-266).
+        assert!(matches!(frame::read(&mut host).unwrap(), Ok(Found::Frame(ty::STDOUT, p)) if p == b"a"));
         frame::write(&mut host, ty::STDIN, b"ignored").unwrap();
-        assert_eq!(frames(host), vec![(ty::STDOUT, b"a".to_vec()), (ty::STDOUT, b"b".to_vec()), (ty::EXIT, br#"{"exit_code":0,"code":0,"ended_ms":7}"#.to_vec())]);
+        // "b" comes after the follower has taken that frame.
+        let until = std::time::Instant::now() + limit;
+        while rustix::io::ioctl_fionread(unread.as_fd()).unwrap() > 0 {
+            assert!(std::time::Instant::now() < until, "the follower did not read the host's frame in {limit:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Closed here, so a follower that ends is seen by the host as an end.
+        drop(unread);
+        write(b"b");
+        cmd.finish(Exit::from_status(0, false, false, 7), false);
+        assert_eq!(frames(host), vec![(ty::STDOUT, b"b".to_vec()), (ty::EXIT, br#"{"exit_code":0,"code":0,"ended_ms":7}"#.to_vec())]);
         joined(follower);
-        joined(writer);
     }
 
     #[test]

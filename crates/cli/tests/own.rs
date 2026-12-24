@@ -91,7 +91,9 @@ impl Rig {
         fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&failing, fs::Permissions::from_mode(0o700)).unwrap();
         let helpers = dir.join("config/hostside/helpers.toml");
-        fs::write(&helpers, format!("[helpers.test]\ncommand = ['{}']\n[helpers.marker2]\ncommand = ['{}']\n[helpers.failing]\ncommand = ['{}']\n", helper.display(), other.display(), failing.display())).unwrap();
+        // By the shell, which reads them: a program another test starts just now may hold a file written
+        // here open a moment longer, and a file open for writing cannot be executed ("Text file busy").
+        fs::write(&helpers, format!("[helpers.test]\ncommand = ['/bin/sh', '{}']\n[helpers.marker2]\ncommand = ['/bin/sh', '{}']\n[helpers.failing]\ncommand = ['/bin/sh', '{}']\n", helper.display(), other.display(), failing.display())).unwrap();
         fs::set_permissions(&helpers, fs::Permissions::from_mode(0o600)).unwrap();
         Rig { dir, sock, seen }
     }
@@ -708,7 +710,7 @@ fn a_change_to_a_helper_s_command_or_the_environment_s_describe_asks_again() {
     let d1 = digest_in(&first);
     // The helper's command changes (a key source, as helpers.toml has it): another digest.
     let helpers = rig.dir.join("config/hostside/helpers.toml");
-    fs::write(&helpers, format!("[helpers.test]\ncommand = ['{}', 'with-arg']\n", rig.dir.join("helper").display())).unwrap();
+    fs::write(&helpers, format!("[helpers.test]\ncommand = ['/bin/sh', '{}', 'with-arg']\n", rig.dir.join("helper").display())).unwrap();
     fs::set_permissions(&helpers, fs::Permissions::from_mode(0o600)).unwrap();
     let second = rig.run(&["new", "--environment", "e"]);
     assert_eq!(second.status.code(), Some(1), "{}", err(&second));
@@ -1069,7 +1071,7 @@ fn a_renewal_carries_the_definitions_the_file_has_now() {
         let out = rig.run(&["renew", "moved"]);
         assert_eq!(out.status.code(), Some(1), "the fake host finds it changed: {}", err(&out));
         let mut put: Vec<_> = rig.since(n).into_iter().filter(|(m, _, _)| m == "PUT").collect();
-        assert_eq!(put.len(), 1, "{:?}", rig.since(n));
+        assert_eq!(put.len(), 1, "{:?}; the client said: {}", rig.since(n), err(&out));
         assert_eq!(put[0].1, "/v1/sandboxes/moved/own/keys");
         put.remove(0).2
     };

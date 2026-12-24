@@ -402,10 +402,7 @@ async fn a_guest_is_resumed_whatever_the_age_of_its_create() {
 }
 
 /// What stays refused: a session asked to run for more than `max_lifetime_secs`, at a create, a
-/// start or an extend. It is `too_long`, a code of its own, and nothing moves. The words are
-/// asserted whole, for the hour's limit: the broker's `map_err` (crates/broker/src/runner.rs)
-/// reads the number out of them (`lifetime_secs_in`) to answer the client, and its test says
-/// this same text, so a change of them is a change there.
+/// start or an extend. It is `too_long`, a code of its own, and nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_past_max_lifetime_is_too_long() {
     let mut limits = Limits::default();
@@ -5356,5 +5353,119 @@ async fn a_policy_change_waiting_on_its_proxy_does_not_keep_its_guest_from_its_h
     assert!(t0.elapsed() < Duration::from_secs(9), "{:?}", t0.elapsed());
     let answer = change.join().unwrap();
     assert_stopping(answer.0, &answer.2);
+    server.abort();
+}
+
+/// HS-272: each row of tests/refusals.json is this runner's own body, whole. The broker's fake
+/// runner answers from the same rows, so what the broker's tests read is what this runner says. A
+/// state no call can leave a guest in for long is written into a stopped guest's record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_listed_refusal_is_the_runners() {
+    let (_dir, rt, fake, server, sock) = setup("listed", Limits::default(), Some(4));
+    let later = now_ms() + 60_000;
+    for id in ["v-runs", "v-stopped", "v-sealed"] {
+        let (status, v) = create(&sock, id, later);
+        assert_eq!(status, 201, "{v}");
+    }
+    for call in ["/v1/vms/v-stopped/stop", "/v1/vms/v-sealed/stop", "/v1/vms/v-sealed/seal"] {
+        assert_eq!(http(&sock, "POST", call, None, &[]).0, 200, "{call}");
+    }
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("refusals.json")).unwrap();
+    for row in rows.into_iter().filter(|r| r["code"] == "conflict") {
+        let (call, guest) = (row["call"].as_str().unwrap(), row["guest"].as_str().unwrap());
+        let (id, state) = match guest {
+            "running" | "no_capabilities" => ("v-runs", None),
+            "sealed" => ("v-sealed", None),
+            "stopped" => ("v-stopped", None),
+            "starting" | "unfinished_start" => ("v-stopped", Some(State::Starting)),
+            "stopping" => ("v-stopped", Some(State::Stopping)),
+            other => panic!("no such guest: {other}"),
+        };
+        if let Some(state) = state {
+            rt.get(id).unwrap().update(|m| m.state = state);
+        }
+        fake.set(|b| b.ignore_kill = guest == "unfinished_start");
+        let at = |rest: &str| format!("/v1/vms/{id}{rest}");
+        let upgrade = [("Connection", "upgrade, close"), ("Upgrade", "hostside-agent")];
+        let (method, path, body, headers): (&str, String, Option<String>, &[(&str, &str)]) = match call {
+            "create" => ("POST", "/v1/vms".into(), Some(format!(r#"{{"id":"v-copy","vcpus":1,"mem_mib":512,"disk":{{"copy_of":"{id}"}},"deadline_ms":{later}}}"#)), &[]),
+            "start" => ("POST", at("/start"), Some(format!(r#"{{"vcpus":1,"mem_mib":512,"deadline_ms":{later}}}"#)), &[]),
+            "stop" => ("POST", at("/stop"), None, &[]),
+            "delete" => ("DELETE", at(""), None, &[]),
+            "connections" => ("GET", at("/connections"), None, &[]),
+            "deadline" => ("POST", at("/deadline"), Some(format!(r#"{{"deadline_ms":{later}}}"#)), &[]),
+            "seal" => ("POST", at("/seal"), None, &[]),
+            "disk" => ("POST", at("/disk"), Some(r#"{"new_mib":128}"#.into()), &[]),
+            "names" => ("PUT", at("/names"), Some(r#"{"names":[],"any_name":false}"#.into()), &[]),
+            "grants" => ("PUT", at("/grants"), Some(r#"{"grants":{},"own_grants":[]}"#.into()), &[]),
+            "own_keys" => ("PUT", at("/own/keys"), Some(r#"{"own":{"upstreams":{},"capabilities":{},"keys":{}}}"#.into()), &[]),
+            "open" => ("POST", at("/open"), None, &upgrade),
+            other => panic!("no such call: {other}"),
+        };
+        let (status, _, answer) = http(&sock, method, &path, body.as_deref(), headers);
+        let want = serde_json::json!({"error": {"code": row["code"], "message": row["message"], "reason": row["reason"]}});
+        assert_eq!((status as u64, json(&answer)), (row["status"].as_u64().unwrap(), want), "{call} at {guest}");
+        if state.is_some() {
+            rt.get(id).unwrap().update(|m| m.state = State::Stopped);
+        }
+    }
+    server.abort();
+}
+
+/// HS-272: each limit's row of tests/refusals.json, at each call it lists: the whole body, with the
+/// limit's key and number, and a disk's own size where the disk itself is what is too big.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_listed_limit_is_the_runners() {
+    let mut limits = Limits::default();
+    limits.vcpus_max = 2;
+    limits.mem_mib_max = 2048;
+    limits.mem_budget_mib = 1500;
+    limits.disk_mib_max = 256;
+    limits.disks_max_bytes = 200 << 20;
+    limits.max_lifetime_secs = 3600;
+    let (dir, _rt, _fake, server, sock) = setup("over", limits, None);
+    let (status, v) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("refusals.json")).unwrap();
+    let mut stopped = false;
+    // The calls on the running guest first, then those on the stopped one, its disk grown last.
+    let mut calls: Vec<(String, serde_json::Value)> = rows.iter().filter(|r| !r["limit"].is_null()).flat_map(|r| r["calls"].as_array().unwrap().iter().map(|c| (c.as_str().unwrap().to_string(), r.clone()))).collect();
+    calls.sort_by_key(|(call, row)| (call != "deadline", row["code"] == "disk_too_big"));
+    for (call, row) in calls {
+        let limit = row["limit"].as_str().unwrap();
+        if call != "deadline" && !stopped {
+            assert_eq!(http(&sock, "POST", "/v1/vms/g/stop", None, &[]).0, 200);
+            stopped = true;
+        }
+        let (mut vcpus, mut mem, mut disk, mut deadline) = (1, 512, 80, now_ms() + 60_000);
+        let (max, actual) = match (row["code"].as_str().unwrap(), limit) {
+            ("disk_too_big", _) => {
+                std::fs::OpenOptions::new().write(true).open(dir.path().join("state/vms/g/work.ext4")).unwrap().set_len(300 << 20).unwrap();
+                (256, 300)
+            }
+            (_, "vcpus_max") => { vcpus = 3; (2, 0) }
+            (_, "mem_mib_max") => { mem = 4096; (2048, 0) }
+            (_, "mem_budget_mib") => { mem = 1400; (1500, 1400 + u64::from(limits.vmm_overhead_mib) + u64::from(limits.proxy_mem_mib)) }
+            (_, "disk_mib_max") => { disk = 257; (256, 0) }
+            (_, "disks_max_bytes") => { disk = 220; (200 << 20, 220 << 20) }
+            (_, "max_lifetime_secs") => { deadline += 3_600_000; (3600, 0) }
+            other => panic!("no such limit: {other:?}"),
+        };
+        let boot = format!(r#""vcpus":{vcpus},"mem_mib":{mem},"deadline_ms":{deadline}"#);
+        let (path, body) = match call.as_str() {
+            "create" => ("/v1/vms", format!(r#"{{"id":"v-over","disk":{{"new_mib":{disk}}},{boot}}}"#)),
+            "start" => ("/v1/vms/g/start", format!("{{{boot}}}")),
+            "disk" => ("/v1/vms/g/disk", format!(r#"{{"new_mib":{disk}}}"#)),
+            "deadline" => ("/v1/vms/g/deadline", format!(r#"{{"deadline_ms":{deadline}}}"#)),
+            other => panic!("no such call: {other}"),
+        };
+        let (status, _, answer) = http(&sock, "POST", path, Some(&body), &[]);
+        let message = row["message"].as_str().unwrap().replace("{max}", &max.to_string()).replace("{actual}", &actual.to_string()).replace("{asked}", &mem.to_string());
+        let mut want = serde_json::json!({"error": {"code": row["code"], "message": message, "limit": limit, "max": max}});
+        if row["code"] == "disk_too_big" {
+            want["error"]["actual"] = serde_json::json!(actual);
+        }
+        assert_eq!((status as u64, json(&answer)), (row["status"].as_u64().unwrap(), want), "{call} over {limit}");
+    }
     server.abort();
 }

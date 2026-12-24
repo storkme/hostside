@@ -1050,7 +1050,7 @@ change) and the room for the growth (`too_big` if the resulting disk exceeds
 `disks_max_bytes`, else `limit`); at `start`, a deadline that
 passed while the call waited for the turn (`bad_request`), the lifetime
 (`too_long`), a slot kept for a survivor (`slot_kept`), the disk's actual
-length (`disk_too_big`, its message saying the disk's MiB and the maximum),
+length (`disk_too_big`, with the disk's MiB and the maximum),
 and a free slot and
 memory budget (`too_big` if the guest's own cost exceeds `mem_budget_mib`,
 else `limit`). So a sealed guest
@@ -1438,13 +1438,12 @@ unit kills what is left of its subtree).
 
 Errors are `{"error":{"code","message"}}`, with a closed `code`:
 `bad_request` (400; a deadline already past adds `"reason": "deadline_in_the_past"`: on a boot, including a start that waited for the guest's turn, and on `POST /v1/vms/:id/deadline`), `not_found` (404), `exists` (409), `conflict` (409: the
-guest is in the wrong state), `slot_kept` (409: a slot is kept for a process
+guest is in the wrong state; its `"reason"` says which, below), `slot_kept` (409: a slot is kept for a process
 of a last session that survived SIGKILL, so a start, a growth of the disk, a
 copy of it, a create of the id, a delete of the guest and a seal of it are
 refused until the runner restarts),
 `disk_too_big` (409: the guest's disk as it lies on the runner is over
-`disk_mib_max`, so it cannot boot on this host; the message says the disk's
-MiB and the maximum), `deadline_passed` (400: the deadline passed while the
+`disk_mib_max`, so it cannot boot on this host), `deadline_passed` (400: the deadline passed while the
 call's work was under way — today, a create's, while its disk was made — so
 the call failed and made nothing), `too_long` (400: a deadline further than
 `max_lifetime_secs` after the session's start), `too_big` (400: the guest
@@ -1470,10 +1469,29 @@ on. The runner's log keeps the word alone; the gateway also logs the requested a
 a path that is not the API's, or a method it does not take there, is
 `not_found`.
 
+Every `conflict` carries a `reason`, one word of a closed list (HS-272): the
+guest's state, `starting`, `running`, `stopping` or `stopped`; `sealed` (a
+start or a growth of a sealed guest); `unfinished_start` (a delete, while a
+process of a start that never finished is still there); `source_not_stopped`
+(a create's `copy_of`); and `no_capabilities` (a change of grants on a
+session booted without them; the *code* `no_capabilities` is another thing, a
+runner without a capability setup). A broker reads the word, never the
+message, and a word it does not know as none (a runner from before the
+reasons gives none).
+
+A `too_big`, a `too_long` and a `disk_too_big` each say the limit that the call
+is over (HS-272): `limit`, its key in `[limits]` (`vcpus_max`, `mem_mib_max`,
+`disk_mib_max`, `mem_budget_mib`, `disks_max_bytes` or `max_lifetime_secs`),
+and `max`, the number it is set to, in the key's own unit. A `disk_too_big`
+adds `actual`, the disk's MiB as it lies. A broker reads these fields, never the
+message; without them, or with a `limit` it does not know, the client's
+sentence names no number (a runner from before the fields gives none, until it
+is restarted as this one).
+
 `too_big` is used for vCPUs over `vcpus_max`, memory over `mem_mib_max`, a
 new, copied-grown or grown disk over `disk_mib_max`, a guest whose own memory
 cost is over the whole memory budget, and a disk over `disks_max_bytes`.
-The answer names the maximum it exceeds. `limit` means the same request
+`limit` means the same request
 could fit if this host ran nothing else. The state filesystem below its
 reserve stays `limit`. A `limit` whose room was the sum of the disks held
 (stopped and kept guests and environments included) carries

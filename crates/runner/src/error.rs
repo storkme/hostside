@@ -1,27 +1,31 @@
 //! The API's errors: `{"error":{"code","message"}}` with a closed `code`
 //! (docs/runner.md, *The API*). A message says the cause in the host's
-//! words: never a name a guest asked for, never a byte of a body. Two codes
-//! add fields: `grant_refused`, with `grant` and `word`, and `own_refused`,
-//! with `where` and `word` ([`Refused`], one of the two and never both), and
+//! words: never a name a guest asked for, never a byte of a body. Some
+//! codes add fields: `grant_refused`, with `grant` and `word`; `own_refused`,
+//! with `where` and `word`; and `too_big`, `too_long` and `disk_too_big`, with
+//! `limit` and `max` ([`Refused`], one of these and never two); and
 //! one `limit` refusal adds a word of its own: the aggregate-disk case
 //! carries `reason: "disks_full"` ([`ApiError::limit_disks_full`]); an expired
-//! boot deadline carries `reason: "deadline_in_the_past"`.
+//! boot deadline carries `reason: "deadline_in_the_past"`; and every `conflict`
+//! carries the word that says why ([`Conflict`]).
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+
+use crate::meta::State;
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
-    /// What a refused registration adds to the body: the grant refused, with
-    /// its word, or the own part refused, with where and its word.
+    /// What the code adds to the body: a refused registration's grant, with its
+    /// word, or own part, with where and its word; or the limit a call is over.
     pub refused: Option<Refused>,
-    /// A closed reason word one refusal adds to the body, beside `code` and
-    /// `message`: the aggregate-disk limit or an expired boot deadline.
-    /// `None` adds nothing.
+    /// A closed reason word a refusal adds to the body, beside `code` and
+    /// `message`: every `conflict`'s ([`Conflict`]), the aggregate-disk limit or an
+    /// expired boot deadline. `None` adds nothing.
     pub reason: Option<&'static str>,
 }
 
@@ -45,11 +49,87 @@ pub struct RefusedOwn {
     pub word: &'static str,
 }
 
-/// The fields of the two refusal codes: one of the two, never both.
+/// The fields a refusal's code adds to the body: one of the three, never two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     Grant(RefusedGrant),
     Own(RefusedOwn),
+    Over(OverLimit),
+}
+
+/// The host limit a `too_big`, a `too_long` or a `disk_too_big` is over (HS-272): its key in
+/// runner.toml's `[limits]`, what it is set to in the key's own unit, and, for a disk as it lies,
+/// what the disk has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverLimit {
+    pub limit: Limit,
+    pub max: u64,
+    pub actual: Option<u64>,
+}
+
+/// A closed enum of words: each variant with its word, and `ALL` of them, so that none is left out.
+macro_rules! closed_words {
+    ($(#[$doc:meta])* $name:ident { $($(#[$vdoc:meta])* $variant:ident => $word:literal,)+ }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($(#[$vdoc])* $variant,)+ }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant,)+];
+
+            pub fn word(self) -> &'static str {
+                match self { $($name::$variant => $word,)+ }
+            }
+        }
+    };
+}
+
+closed_words! {
+    /// The limits a call can be over: a refusal's `limit`, which the broker matches (`HostLimit`,
+    /// crates/broker/src/runner.rs). A new one is a line here, its rows in tests/refusals.json and
+    /// the broker's sentence for it (a test on each side fails without them), and docs/runner.md.
+    Limit {
+        VcpusMax => "vcpus_max",
+        MemMibMax => "mem_mib_max",
+        DiskMibMax => "disk_mib_max",
+        MemBudgetMib => "mem_budget_mib",
+        DisksMaxBytes => "disks_max_bytes",
+        MaxLifetimeSecs => "max_lifetime_secs",
+    }
+}
+
+closed_words! {
+    /// Why a call is a `conflict` (HS-272): the `reason` of its body, a closed list of words that the
+    /// broker matches (`RefusalReason`, crates/broker/src/runner.rs; a word it does not know it reads
+    /// as none, and asks for the guest). A new word is a line here, its row in tests/refusals.json and
+    /// its line in the broker's list (a test on each side fails without them), and docs/runner.md.
+    Conflict {
+        /// The guest's state, which is not one the call takes.
+        Starting => "starting",
+        Running => "running",
+        Stopping => "stopping",
+        Stopped => "stopped",
+        /// The guest is sealed: it never starts again and its disk does not grow.
+        Sealed => "sealed",
+        /// A process of a start that never finished is still there.
+        UnfinishedStart => "unfinished_start",
+        /// The guest a create copies the disk of is not stopped.
+        SourceNotStopped => "source_not_stopped",
+        /// The session was booted without capabilities. (The *code* `no_capabilities` is a runner
+        /// without a capability setup.)
+        NoCapabilities => "no_capabilities",
+    }
+}
+
+impl From<State> for Conflict {
+    fn from(state: State) -> Conflict {
+        match state {
+            State::Starting => Conflict::Starting,
+            State::Running => Conflict::Running,
+            State::Stopping => Conflict::Stopping,
+            State::Stopped => Conflict::Stopped,
+        }
+    }
 }
 
 impl ApiError {
@@ -60,14 +140,17 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
     }
     /// A deadline further than `max_lifetime_secs` after the session's start: the call asks for
-    /// a longer session than the host gives one. The message is "no deadline further than N s
-    /// after the session's start", and the broker answers from its N (`lifetime_secs_in`,
-    /// crates/broker/src/runner.rs): the words keep that shape.
-    pub fn too_long(message: impl Into<String>) -> ApiError {
-        Self::new(StatusCode::BAD_REQUEST, "too_long", message)
+    /// a longer session than the host gives one.
+    pub fn too_long(max_lifetime_secs: u64) -> ApiError {
+        let mut e = Self::new(StatusCode::BAD_REQUEST, "too_long", format!("no deadline further than {max_lifetime_secs} s after the session's start"));
+        e.refused = Some(Refused::Over(OverLimit { limit: Limit::MaxLifetimeSecs, max: max_lifetime_secs, actual: None }));
+        e
     }
-    pub fn too_big(message: impl Into<String>) -> ApiError {
-        Self::new(StatusCode::BAD_REQUEST, "too_big", message)
+    /// A request over a host maximum: which one, and what it is set to.
+    pub fn too_big(limit: Limit, max: impl Into<u64>, message: impl Into<String>) -> ApiError {
+        let mut e = Self::new(StatusCode::BAD_REQUEST, "too_big", message);
+        e.refused = Some(Refused::Over(OverLimit { limit, max: max.into(), actual: None }));
+        e
     }
     pub fn not_found(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
@@ -75,8 +158,17 @@ impl ApiError {
     pub fn exists(message: impl Into<String>) -> ApiError {
         Self::new(StatusCode::CONFLICT, "exists", message)
     }
-    pub fn conflict(message: impl Into<String>) -> ApiError {
-        Self::new(StatusCode::CONFLICT, "conflict", message)
+    /// The guest's state refuses the call, or what it is: `why`, one closed word, is the body's
+    /// `reason` (HS-272).
+    pub fn conflict(why: impl Into<Conflict>, message: impl Into<String>) -> ApiError {
+        let mut e = Self::new(StatusCode::CONFLICT, "conflict", message);
+        e.reason = Some(why.into().word());
+        e
+    }
+    /// A call for a running guest that found no live session (`Guest::session`): why is the
+    /// reason, and the message says the same.
+    pub fn no_session(why: Conflict) -> ApiError {
+        Self::conflict(why, format!("the guest is {}", why.word()))
     }
     /// A slot is kept for a process of the guest's (or of a copy's source's) last session that
     /// survived SIGKILL: the runner refuses the call until it restarts, and only the operator's
@@ -87,10 +179,12 @@ impl ApiError {
     }
     /// The guest's disk as it lies is over the host's `disk_mib_max` (grown outside the runner,
     /// or under a higher limit before): the guest cannot boot on this host. Not a request over a
-    /// maximum (`too_big` judges the request): a `start` of what is already there. The message
-    /// carries both numbers, the disk's MiB and the maximum, for the broker's sentence.
-    pub fn disk_too_big(message: impl Into<String>) -> ApiError {
-        Self::new(StatusCode::CONFLICT, "disk_too_big", message)
+    /// maximum (`too_big` judges the request): a `start` of what is already there. Both
+    /// numbers are fields, the disk's MiB and the maximum, for the broker's sentence.
+    pub fn disk_too_big(disk_mib: u64, disk_mib_max: u32) -> ApiError {
+        let mut e = Self::new(StatusCode::CONFLICT, "disk_too_big", format!("the disk is {disk_mib} MiB, over disk_mib_max ({disk_mib_max})"));
+        e.refused = Some(Refused::Over(OverLimit { limit: Limit::DiskMibMax, max: disk_mib_max.into(), actual: Some(disk_mib) }));
+        e
     }
     /// The call's deadline passed while its work was under way (today: a create's, while its
     /// disk was being made), so the call failed and made nothing. The time was the caller's to
@@ -180,6 +274,13 @@ impl IntoResponse for ApiError {
                 error["where"] = serde_json::json!(r#where);
                 error["word"] = serde_json::json!(word);
             }
+            Some(Refused::Over(OverLimit { limit, max, actual })) => {
+                error["limit"] = serde_json::json!(limit.word());
+                error["max"] = serde_json::json!(max);
+                if let Some(actual) = actual {
+                    error["actual"] = serde_json::json!(actual);
+                }
+            }
             None => {}
         }
         let body = serde_json::json!({"error": error});
@@ -201,10 +302,10 @@ mod tests {
 
     #[tokio::test]
     async fn too_big_is_a_bad_request_with_its_code() {
-        let r = ApiError::too_big("vcpus over vcpus_max (2)").into_response();
+        let r = ApiError::too_big(Limit::VcpusMax, 2u32, "vcpus over vcpus_max (2)").into_response();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"error": {"code": "too_big", "message": "vcpus over vcpus_max (2)"}}));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"error": {"code": "too_big", "message": "vcpus over vcpus_max (2)", "limit": "vcpus_max", "max": 2}}));
     }
 
     #[tokio::test]
@@ -251,6 +352,18 @@ mod tests {
         );
         // Small enough that no caller's `Result` grows a clippy lint for it.
         assert_eq!(std::mem::size_of::<ApiError>(), 112, "one refusal and a reason word beside the rest, and no clippy lint for a large Err");
+    }
+
+    /// Every reason word and every limit has its row in tests/refusals.json, which the broker's own list is held to.
+    #[test]
+    fn every_reason_and_limit_is_listed() {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("../tests/refusals.json")).unwrap();
+        for why in Conflict::ALL {
+            assert!(rows.iter().any(|r| r["code"] == "conflict" && r["reason"] == why.word()), "{why:?} has no row");
+        }
+        for limit in Limit::ALL {
+            assert!(rows.iter().any(|r| r["limit"] == limit.word()), "{limit:?} has no row");
+        }
     }
 
     #[tokio::test]

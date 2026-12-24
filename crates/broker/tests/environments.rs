@@ -1430,7 +1430,7 @@ async fn resume_of_a_disk_over_the_hosts_limit_is_refused() {
     h.fake.lock().unwrap().fail_on = Some((
         format!("POST /v1/vms/{vm}/start"),
         409,
-        json!({"error": {"code": "disk_too_big", "message": "the disk is 4097 MiB, over disk_mib_max (4096)"}}),
+        common::fake_runner::disk_too_big(4097, 4096),
     ));
     let r = resume(&h, "assistant", &s).await;
     assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
@@ -1439,11 +1439,11 @@ async fn resume_of_a_disk_over_the_hosts_limit_is_refused() {
         format!("{s}'s disk is 4097 MiB, over this host's limit of 4096 MiB a disk: it cannot be started here; delete it (hostside rm {s})")
     );
     assert_eq!(h.status_of(&s), "stopped");
-    // A runner of another wording keeps the code's answer, without the numbers.
+    // A runner that gives no numbers (one from before the fields) keeps the code's answer.
     h.fake.lock().unwrap().fail_on = Some((
         format!("POST /v1/vms/{vm}/start"),
         409,
-        json!({"error": {"code": "disk_too_big", "message": "odd words"}}),
+        json!({"error": {"code": "disk_too_big", "message": "the disk is 4097 MiB, over disk_mib_max (4096)"}}),
     ));
     let r = resume(&h, "assistant", &s).await;
     assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));

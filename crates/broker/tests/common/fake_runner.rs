@@ -558,6 +558,9 @@ pub struct Fake {
     /// Guests with a start still waiting for their turn: a `GET` shows them `stopped`, and a stop,
     /// which waits for the same turn, comes after that start (runtime.rs `turn_of`).
     pub start_queued: std::collections::HashSet<String>,
+    /// Set: every `conflict` says this reason instead of its own (HS-272); null leaves the field
+    /// out, as a runner from before the reasons does.
+    pub conflict_reason: Option<Value>,
     /// The `GET /v1/vms/{id}` of these guests answers this status and code instead.
     pub get_fails: BTreeMap<String, (u16, &'static str)>,
     /// Set: every `POST /v1/vms` waits for a notification on it before it does anything;
@@ -681,6 +684,7 @@ impl Default for Fake {
             listed_stopped: Default::default(),
             end_interrupted: Default::default(),
             start_queued: Default::default(),
+            conflict_reason: None,
             get_fails: BTreeMap::new(),
             hold_create: None,
             creates_held: 0,
@@ -791,14 +795,14 @@ impl Fake {
         let t = now_ms();
         let lim = self.limits.clone();
         if vcpus > lim.vcpus_max {
-            return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({})", lim.vcpus_max)));
+            return Err(over_limit("start", "vcpus_max", lim.vcpus_max, 0, 0));
         }
         if mem_mib > lim.mem_mib_max {
-            return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({})", lim.mem_mib_max)));
+            return Err(over_limit("start", "mem_mib_max", lim.mem_mib_max, 0, 0));
         }
         let cost = mem_mib + 192;
         if cost > 3584 {
-            return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("a guest of {mem_mib} MiB takes {cost} MiB with its overheads, over mem_budget_mib (3584)")));
+            return Err(over_limit("start", "mem_budget_mib", 3584, cost, mem_mib));
         }
         if self.vms.values().filter(|v| v.running()).count() >= lim.slots {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "no slot free"));
@@ -809,7 +813,7 @@ impl Fake {
             return Err(deadline_in_the_past());
         }
         if deadline_ms > t + max {
-            return Err(error(StatusCode::BAD_REQUEST, "too_long", &too_far(lim.max_lifetime_secs)));
+            return Err(over_limit("start", "max_lifetime_secs", lim.max_lifetime_secs, 0, 0));
         }
         let image = self.image.clone();
         let vm = self.vms.get_mut(id).unwrap();
@@ -940,13 +944,6 @@ pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
     }
 }
 
-/// The runner's own words for a `too_long` (`Runtime::check_lifetime`): the broker's `map_err`
-/// reads the limit out of them, and the runner's `a_session_past_max_lifetime_is_too_long`
-/// (crates/runner/tests/api.rs) holds it to the text.
-fn too_far(max_lifetime_secs: i64) -> String {
-    format!("no deadline further than {max_lifetime_secs} s after the session's start")
-}
-
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({"error": {"code": code, "message": message}}))).into_response()
 }
@@ -959,6 +956,50 @@ fn deadline_in_the_past() -> Response {
 /// body the real runner sends, which the broker reads to answer in the disks' words.
 fn disks_full(status: StatusCode, sum: i64, max: i64) -> Response {
     (status, Json(json!({"error": {"code": "limit", "message": format!("the disks would hold {} bytes, over disks_max_bytes ({max})", sum), "reason": "disks_full"}}))).into_response()
+}
+
+/// The runner's refusals, one row each: the call, the guest's state or what else is refused of it,
+/// and the answer. The runner's own test (`every_listed_refusal_is_the_runners`,
+/// crates/runner/tests/api.rs) holds each row to the real one's body; the fake answers from the
+/// rows, and tests/refusals.rs holds it to choosing the right one.
+pub fn refusals() -> &'static [Value] {
+    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| serde_json::from_str(include_str!("../../../runner/tests/refusals.json")).unwrap())
+}
+
+/// The listed refusal of `call` over `limit`, but a disk's as it lies ([`disk_too_big`]): `actual`
+/// and `asked` are for the message alone.
+fn over_limit(call: &str, limit: &str, max: i64, actual: i64, asked: i64) -> Response {
+    let row = refusals().iter().find(|r| r["code"] != "disk_too_big" && r["limit"] == limit && r["calls"].as_array().is_some_and(|c| c.iter().any(|c| c == call))).unwrap_or_else(|| panic!("no refusal listed for {call} over {limit}"));
+    (StatusCode::from_u16(row["status"].as_u64().unwrap() as u16).unwrap(), Json(over_body(row, max, actual, asked))).into_response()
+}
+
+/// A listed refusal over a limit, its numbers filled in: the runner's test holds the same to the
+/// real one's.
+fn over_body(row: &Value, max: i64, actual: i64, asked: i64) -> Value {
+    let message = row["message"].as_str().unwrap().replace("{max}", &max.to_string()).replace("{actual}", &actual.to_string()).replace("{asked}", &asked.to_string());
+    let mut e = json!({"code": row["code"], "message": message, "limit": row["limit"], "max": max});
+    if row["code"] == "disk_too_big" {
+        e["actual"] = json!(actual);
+    }
+    json!({"error": e})
+}
+
+/// The body of a start's `disk_too_big`, for a test to answer with (`Fake::fail_on`): the fake
+/// grows no disk outside its own calls.
+pub fn disk_too_big(actual_mib: i64, max_mib: i64) -> Value {
+    over_body(refusals().iter().find(|r| r["code"] == "disk_too_big").unwrap(), max_mib, actual_mib, 0)
+}
+
+/// The listed `conflict` of `call` at this guest, its reason as `said` has it
+/// ([`Fake::conflict_reason`]).
+fn conflict(said: &Option<Value>, call: &str, guest: &str) -> Response {
+    let row = refusals().iter().find(|r| r["call"] == call && r["guest"] == guest).unwrap_or_else(|| panic!("no refusal listed for {call} at {guest}"));
+    let mut e = json!({"code": row["code"], "message": row["message"], "reason": said.as_ref().unwrap_or(&row["reason"])});
+    if e["reason"].is_null() {
+        e.as_object_mut().unwrap().remove("reason");
+    }
+    (StatusCode::from_u16(row["status"].as_u64().unwrap() as u16).unwrap(), Json(json!({"error": e}))).into_response()
 }
 
 /// A refusal, as a handler's answer.
@@ -1258,7 +1299,7 @@ fn record(f: &mut Fake, method: &Method, uri: &Uri, headers: &HeaderMap, body: &
 }
 
 async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Result<Response, Response> {
-    {
+    let said = {
         let mut g = f.lock().unwrap();
         g.tick();
         record(&mut g, &method, &uri, &headers, &body);
@@ -1277,7 +1318,8 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             r.headers_mut().insert("content-type", "text/plain".parse().unwrap());
             return Ok(r);
         }
-    }
+        g.conflict_reason.clone()
+    };
     if body.len() > 64 << 10 {
         return refuse(StatusCode::BAD_REQUEST, "bad_request", "bodies are at most 64 KiB");
     }
@@ -1320,7 +1362,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let g = f.lock().unwrap();
             match g.vms.get(*id) {
                 Some(vm) if vm.state == "stopped" => ok(vm.connections.clone()),
-                Some(_) => refuse(StatusCode::CONFLICT, "conflict", "the guest is running"),
+                Some(vm) => Err(conflict(&said, "connections", &vm.state)),
                 None => refuse(StatusCode::NOT_FOUND, "not_found", "no such guest"),
             }
         }
@@ -1352,11 +1394,11 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             }
             if vcpus > f.lock().unwrap().limits.vcpus_max {
                 let max = f.lock().unwrap().limits.vcpus_max;
-                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({max})"));
+                return Err(over_limit("create", "vcpus_max", max, 0, 0));
             }
             if mem_mib > f.lock().unwrap().limits.mem_mib_max {
                 let max = f.lock().unwrap().limits.mem_mib_max;
-                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({max})"));
+                return Err(over_limit("create", "mem_mib_max", max, 0, 0));
             }
             // Everything under the lock, and no await while it is held: the
             // guest is made (its disk new or a copy), then booted.
@@ -1397,7 +1439,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 let disk_mib = match (new_mib, &copy_of) {
                     (Some(0), _) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "disk.new_mib is at least 1")),
                     (Some(n), _) if over_max(n) => {
-                        return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("disk.new_mib over disk_mib_max ({})", g.limits.disk_mib_max)));
+                        return Err(over_limit("create", "disk_mib_max", g.limits.disk_mib_max, 0, 0));
                     }
                     (n, Some(src)) => {
                         if !valid_id(src) {
@@ -1412,7 +1454,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     (None, None) => return Err(shape()),
                 };
                 if (disk_mib << 20) > g.limits.disks_max_bytes {
-                    return Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("a disk of {} bytes is over disks_max_bytes ({})", disk_mib << 20, g.limits.disks_max_bytes)));
+                    return Err(over_limit("create", "disks_max_bytes", g.limits.disks_max_bytes, disk_mib << 20, 0));
                 }
                 if g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
                     return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, g.disks_bytes() + (disk_mib << 20), g.limits.disks_max_bytes));
@@ -1426,7 +1468,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                         // runner's `cp` does; a sealed one copies.
                         let src = &g.vms[src];
                         if src.state != "stopped" {
-                            return Err(error(StatusCode::CONFLICT, "conflict", "copy_of must name a stopped guest"));
+                            return Err(conflict(&said, "create", &src.state));
                         }
                         if disk_mib < src.disk_mib {
                             return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the copy is smaller than its source"));
@@ -1492,7 +1534,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
             if vm.state != "stopped" {
-                return refuse(StatusCode::CONFLICT, "conflict", "a stopped guest alone is sealed");
+                return Err(conflict(&said, "seal", &vm.state));
             }
             vm.sealed = true;
             if lost {
@@ -1516,11 +1558,11 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 match g.vms.get(*id) {
                     None => Err(error(StatusCode::NOT_FOUND, "not_found", "no such guest")),
                     Some(_) if vcpus <= 0 || mem_mib <= 0 => Err(error(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1")),
-                    Some(_) if vcpus > lim.vcpus_max => Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("vcpus over vcpus_max ({})", lim.vcpus_max))),
-                    Some(_) if mem_mib > lim.mem_mib_max => Err(error(StatusCode::BAD_REQUEST, "too_big", &format!("mem_mib over mem_mib_max ({})", lim.mem_mib_max))),
+                    Some(_) if vcpus > lim.vcpus_max => Err(over_limit("start", "vcpus_max", lim.vcpus_max, 0, 0)),
+                    Some(_) if mem_mib > lim.mem_mib_max => Err(over_limit("start", "mem_mib_max", lim.mem_mib_max, 0, 0)),
                     Some(_) if deadline_ms <= now_ms() => Err(deadline_in_the_past()),
-                    Some(vm) if vm.state != "stopped" => Err(error(StatusCode::CONFLICT, "conflict", "the guest is not stopped")),
-                    Some(vm) if vm.sealed => Err(error(StatusCode::CONFLICT, "conflict", "the guest is sealed")),
+                    Some(vm) if vm.state != "stopped" => Err(conflict(&said, "start", &vm.state)),
+                    Some(vm) if vm.sealed => Err(conflict(&said, "start", "sealed")),
                     Some(_) => Ok(()),
                 }
             };
@@ -1559,7 +1601,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                         g.stop_vm(id);
                         Ok(g.boot_ms as i64)
                     } else {
-                        Err(error(StatusCode::CONFLICT, "conflict", &format!("the guest is {}", g.vms[*id].state)))
+                        Err(conflict(&said, "stop", &g.vms[*id].state))
                     }
                 }
             };
@@ -1585,13 +1627,13 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return Err(deadline_in_the_past());
             }
             if vm.state != "running" {
-                return refuse(StatusCode::CONFLICT, "conflict", &format!("the guest is {}", vm.state));
+                return Err(conflict(&said, "deadline", &vm.state));
             }
             // From the session's own start, as the runner's `check_lifetime`
             // (`session_start_ms`, falling back to the boot's end).
             let start = vm.session_start_ms.or(vm.started_ms);
             if deadline_ms > t + max || start.is_some_and(|s| deadline_ms > s + max) {
-                return refuse(StatusCode::BAD_REQUEST, "too_long", &too_far(g.limits.max_lifetime_secs));
+                return Err(over_limit("deadline", "max_lifetime_secs", g.limits.max_lifetime_secs, 0, 0));
             }
             vm.deadline_ms = Some(deadline_ms);
             ok(vm.obj(id))
@@ -1603,7 +1645,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
             if !vm.running() {
-                return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
+                return Err(conflict(&said, "names", &vm.state));
             }
             vm.names = names;
             vm.any_name = any_name;
@@ -1630,14 +1672,10 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
             if !vm.running() {
-                return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running");
+                return Err(conflict(&said, "grants", &vm.state));
             }
             if !vm.cap_enabled {
-                return refuse(
-                    StatusCode::CONFLICT,
-                    "conflict",
-                    "capabilities are not enabled on this guest",
-                );
+                return Err(conflict(&said, "grants", "no_capabilities"));
             }
             vm.grants = Some(grants);
             if jb.get("revoke") == Some(&json!(true)) { vm.own = None; }
@@ -1649,7 +1687,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return Err((StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "own_refused", "where": r#where, "word": word}}))).into_response());
             }
             let Some(vm) = g.vms.get_mut(*id) else { return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest") };
-            if !vm.running() { return refuse(StatusCode::CONFLICT, "conflict", "the guest is not running"); }
+            if !vm.running() { return Err(conflict(&said, "own_keys", &vm.state)); }
             let Some(own) = vm.own.as_mut() else { return refuse(StatusCode::CONFLICT, "no_own", "the guest has no own capabilities") };
             own["keys"] = jb["keys"].clone();
             ok(vm.obj(id))
@@ -1673,13 +1711,13 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "new_mib is at least 1");
             }
             if new_mib > lim.disk_mib_max {
-                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("new_mib over disk_mib_max ({})", lim.disk_mib_max));
+                return Err(over_limit("disk", "disk_mib_max", lim.disk_mib_max, 0, 0));
             }
             if vm.state != "stopped" {
-                return refuse(StatusCode::CONFLICT, "conflict", "a stopped guest's disk alone grows");
+                return Err(conflict(&said, "disk", &vm.state));
             }
             if vm.sealed {
-                return refuse(StatusCode::CONFLICT, "conflict", "the guest is sealed");
+                return Err(conflict(&said, "disk", "sealed"));
             }
             if new_mib < vm.disk_mib {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "a disk only grows");
@@ -1688,7 +1726,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return ok(vm.obj(id));
             }
             if (new_mib << 20) > lim.disks_max_bytes {
-                return refuse(StatusCode::BAD_REQUEST, "too_big", &format!("a disk of {} bytes is over disks_max_bytes ({})", new_mib << 20, lim.disks_max_bytes));
+                return Err(over_limit("disk", "disks_max_bytes", lim.disks_max_bytes, new_mib << 20, 0));
             }
             if disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
                 return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, disks - (vm.disk_mib << 20) + (new_mib << 20), lim.disks_max_bytes));
@@ -1859,11 +1897,11 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
     if !upgrade {
         return error(StatusCode::BAD_REQUEST, "bad_request", "open is an upgrade: Connection: upgrade, Upgrade: hostside-agent");
     }
-    let running = f.lock().unwrap().vms.get(&id).map(|v| v.running());
-    match running {
+    let (state, said) = { let g = f.lock().unwrap(); (g.vms.get(&id).map(|v| v.state.clone()), g.conflict_reason.clone()) };
+    match state.as_deref() {
         None => return error(StatusCode::NOT_FOUND, "not_found", "no such guest"),
-        Some(false) => return error(StatusCode::CONFLICT, "conflict", "the guest is not running"),
-        Some(true) => {}
+        Some("running") => {}
+        Some(state) => return conflict(&said, "open", state),
     }
     let on = hyper::upgrade::on(&mut req);
     let (host, agent_side) = std::os::unix::net::UnixStream::pair().unwrap();

@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::cap::{CapRegistry, OwnArg, OwnPart, Principal, SetError};
 use crate::cgroup::Cgroups;
 use crate::config::{Config, Slot};
-use crate::error::ApiError;
+use crate::error::{ApiError, Conflict, Limit};
 use crate::id::{name_fault, valid_id};
 use crate::jail::Jail;
 use crate::launcher::{BootRequest, Final, Launcher};
@@ -284,6 +284,40 @@ impl Guest {
         self.live.lock().unwrap().clone()
     }
 
+    /// The live session, or the `conflict` that says why there is none. `open` asks without the
+    /// guest's turn, so it can look in the middle of a boot or an end. A boot writes `running` a
+    /// moment before it sets `live`: that guest is `starting`. An end moves the session from `live`
+    /// to `ending` in one step, a moment before it writes `stopping`: that one is `stopping`. A
+    /// session that a boot has set since the first look is the answer.
+    fn session(&self) -> Result<Arc<Live>, ApiError> {
+        if let Some(live) = self.live() {
+            return Ok(live);
+        }
+        self.session_on_second_look(self.state())
+    }
+
+    /// The rest of [`Guest::session`], once the first look has found no live session and then
+    /// read `state`: a function of its own so that a test can put a step between the two.
+    fn session_on_second_look(&self, mut state: State) -> Result<Arc<Live>, ApiError> {
+        if state == State::Running {
+            // `ending` held, as an end holds it: the session is in one of the two or in neither.
+            let ending = self.ending.lock().unwrap();
+            if ending.is_some() {
+                return Err(ApiError::no_session(Conflict::Stopping));
+            }
+            if let Some(live) = self.live() {
+                return Ok(live);
+            }
+            drop(ending);
+            // In neither: a boot's moment, or an end that was whole since the state was read.
+            state = match self.state() {
+                State::Running => State::Starting,
+                state => state,
+            };
+        }
+        Err(ApiError::no_session(state.into()))
+    }
+
     /// The session an end took and did not finish, if there is one (see `ending`).
     fn ending(&self) -> Option<Arc<Live>> {
         self.ending.lock().unwrap().as_ref().map(|(live, _)| live.clone())
@@ -487,8 +521,7 @@ impl Runtime {
         let budget = self.cfg.limits.mem_budget_mib as u64;
         let used: u64 = slots.cost.iter().sum();
         if cost > budget {
-            // The broker reads `over <key> (<N>)` from the message; keep that shape.
-            return Err(ApiError::too_big(format!("a guest of {mem_mib} MiB takes {cost} MiB with its overheads, over mem_budget_mib ({budget})")));
+            return Err(ApiError::too_big(Limit::MemBudgetMib, budget, format!("a guest of {mem_mib} MiB takes {cost} MiB with its overheads, over mem_budget_mib ({budget})")));
         }
         if used + cost > budget {
             return Err(ApiError::limit(format!(
@@ -610,15 +643,11 @@ impl Runtime {
     /// extend included, a session runs at most that long. The start is the create's or the last
     /// one's (`session_start_ms`), and every start that succeeds sets it anew, so a kept guest
     /// is resumed however old its create is. Past it is `too_long`, a refusal of its own, which
-    /// the broker answers as the client's to fix: it reads the limit from the number in these
-    /// words, so they keep their shape.
+    /// the broker answers as the client's to fix, with the limit.
     fn check_lifetime(&self, deadline_ms: i64, session_start_ms: i64) -> Result<(), ApiError> {
         let max = self.cfg.limits.max_lifetime_secs.saturating_mul(1000);
         if deadline_ms > session_start_ms.saturating_add(max as i64) {
-            // The broker's `map_err` parses these words for the number (`lifetime_secs_in`,
-            // crates/broker/src/runner.rs), so their shape is the two's.
-            // `a_session_past_max_lifetime_is_too_long` (tests/api.rs) holds the whole text.
-            return Err(ApiError::too_long(format!("no deadline further than {} s after the session's start", self.cfg.limits.max_lifetime_secs)));
+            return Err(ApiError::too_long(self.cfg.limits.max_lifetime_secs));
         }
         Ok(())
     }
@@ -628,12 +657,10 @@ impl Runtime {
             return Err(ApiError::bad_request("vcpus and mem_mib are at least 1"));
         }
         if vcpus > self.cfg.limits.vcpus_max {
-            // The broker reads `over <key> (<N>)` from the message; keep that shape.
-            return Err(ApiError::too_big(format!("vcpus over vcpus_max ({})", self.cfg.limits.vcpus_max)));
+            return Err(ApiError::too_big(Limit::VcpusMax, self.cfg.limits.vcpus_max, format!("vcpus over vcpus_max ({})", self.cfg.limits.vcpus_max)));
         }
         if mem_mib > self.cfg.limits.mem_mib_max {
-            // The broker reads `over <key> (<N>)` from the message; keep that shape.
-            return Err(ApiError::too_big(format!("mem_mib over mem_mib_max ({})", self.cfg.limits.mem_mib_max)));
+            return Err(ApiError::too_big(Limit::MemMibMax, self.cfg.limits.mem_mib_max, format!("mem_mib over mem_mib_max ({})", self.cfg.limits.mem_mib_max)));
         }
         Ok(())
     }
@@ -651,8 +678,7 @@ impl Runtime {
     /// map (`unreserve`) or the create is undone, and `disk_size` is the whole disk being judged.
     fn check_space(&self, delta: u64, disk_size: u64) -> Result<(), ApiError> {
         if disk_size > self.cfg.limits.disks_max_bytes {
-            // The broker reads `over <key> (<N>)` from the message; keep that shape.
-            return Err(ApiError::too_big(format!("a disk of {disk_size} bytes is over disks_max_bytes ({})", self.cfg.limits.disks_max_bytes)));
+            return Err(ApiError::too_big(Limit::DisksMaxBytes, self.cfg.limits.disks_max_bytes, format!("a disk of {disk_size} bytes is over disks_max_bytes ({})", self.cfg.limits.disks_max_bytes)));
         }
         let free = crate::linux::statfs_available(&self.cfg.state_dir).map_err(|e| ApiError::internal(format!("the state filesystem: {e}")))?;
         if free < self.cfg.limits.state_reserve_bytes {
@@ -699,7 +725,7 @@ impl Runtime {
         let src = self.get(source_id)?;
         let _turn = self.turn_of(&src).await?;
         if src.state() != State::Stopped {
-            return Err(ApiError::conflict("copy_of needs a stopped guest"));
+            return Err(ApiError::conflict(Conflict::SourceNotStopped, "copy_of needs a stopped guest"));
         }
         if self.slot_kept_by(source_id) {
             // Stopped in the record, but a process of its last session lives and may still write the disk.
@@ -992,8 +1018,7 @@ impl Runtime {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
                 }
                 if *mib > self.cfg.limits.disk_mib_max {
-                    // The broker reads `over <key> (<N>)` from the message; keep that shape.
-                    return Err(ApiError::too_big(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                    return Err(ApiError::too_big(Limit::DiskMibMax, self.cfg.limits.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
                 }
                 *mib as u64 * 1024 * 1024
             }
@@ -1008,8 +1033,7 @@ impl Runtime {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
                 }
                 if *mib > self.cfg.limits.disk_mib_max {
-                    // The broker reads `over <key> (<N>)` from the message; keep that shape.
-                    return Err(ApiError::too_big(format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                    return Err(ApiError::too_big(Limit::DiskMibMax, self.cfg.limits.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
                 }
                 if !valid_id(src) {
                     return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
@@ -1224,12 +1248,12 @@ impl Runtime {
         }
         match guest.state() {
             State::Stopped => {}
-            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
         }
         // Before anything judged against the guest (a deadline that passed in the wait, the
         // lifetime, the slots): a sealed guest never starts again.
         if guest.meta().sealed {
-            return Err(ApiError::conflict("the guest is sealed: it never starts again"));
+            return Err(ApiError::conflict(Conflict::Sealed, "the guest is sealed: it never starts again"));
         }
         if Instant::now() >= deadline {
             return Err(ApiError::deadline_in_the_past());
@@ -1247,12 +1271,7 @@ impl Runtime {
         let disk_size = guest.refresh_disk_size().map_err(|e| ApiError::internal(format!("the disk: {e}")))?;
         guest.persist();
         if disk_size > u64::from(self.cfg.limits.disk_mib_max) * 1024 * 1024 {
-            // Both numbers, for the broker's sentence to the client.
-            return Err(ApiError::disk_too_big(format!(
-                "the disk is {} MiB, over disk_mib_max ({})",
-                disk_size.div_ceil(1 << 20),
-                self.cfg.limits.disk_mib_max
-            )));
+            return Err(ApiError::disk_too_big(disk_size.div_ceil(1 << 20), self.cfg.limits.disk_mib_max));
         }
         let slot = self.take_slot(id, req.mem_mib, req.cap_enabled)?;
         // The record says `starting` and which slot before the first wait: a start that ends
@@ -1593,8 +1612,8 @@ impl Runtime {
                 self.end(&guest, Trigger::Stop).await;
                 Ok(guest.view())
             }
-            State::Starting | State::Stopping => Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
-            State::Stopped => Err(ApiError::conflict("the guest is stopped")),
+            State::Starting | State::Stopping => Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
+            State::Stopped => Err(ApiError::conflict(Conflict::Stopped, "the guest is stopped")),
         }
     }
 
@@ -1655,7 +1674,7 @@ impl Runtime {
         tracing::warn!(id, "a start that never finished and that nothing undid: what it left is cleared");
         if !self.launcher.clear(id).await {
             tracing::error!(id, "what an unfinished start left could not be cleared: the slot stays taken, the jail stays");
-            return Err(ApiError::conflict("a process of this guest's unfinished start is still there: the guest stays until the runner restarts"));
+            return Err(ApiError::conflict(Conflict::UnfinishedStart, "a process of this guest's unfinished start is still there: the guest stays until the runner restarts"));
         }
         if let Err(error) = Jail::park_disk(&guest.disk) {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -1732,7 +1751,7 @@ impl Runtime {
         let _turn = self.turn_of(&guest).await?;
         match guest.state() {
             State::Stopped => {}
-            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
         }
         let m = guest.meta();
         Ok(records::answer(&guest.dir, m.session.unwrap_or(0), m.audit_connections))
@@ -1814,7 +1833,7 @@ impl Runtime {
         // crash) holds the turn, so the state cannot change under this call; any other state is
         // refused and nothing is kept: a start sends its own deadline.
         if guest.state() != State::Running {
-            return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state()))));
+            return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state()))));
         }
         self.check_lifetime(deadline_ms, guest.meta().session_start_ms)?;
         guest.update(|m| m.deadline_ms = Some(deadline_ms));
@@ -1838,7 +1857,7 @@ impl Runtime {
         let _turn = self.turn_of(&guest).await?;
         match guest.state() {
             State::Stopped => {}
-            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
         }
         if self.slot_kept_by(id) {
             return Err(ApiError::slot_kept("a process of this guest's last session survived SIGKILL: it is not sealed until the runner restarts"));
@@ -1869,16 +1888,15 @@ impl Runtime {
             return Err(ApiError::bad_request("new_mib is at least 1"));
         }
         if new_mib > self.cfg.limits.disk_mib_max {
-            // The broker reads `over <key> (<N>)` from the message; keep that shape.
-            return Err(ApiError::too_big(format!("new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+            return Err(ApiError::too_big(Limit::DiskMibMax, self.cfg.limits.disk_mib_max, format!("new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
         }
         let _turn = self.turn_of(&guest).await?;
         match guest.state() {
             State::Stopped => {}
-            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(format!("the guest is {}", state_word(guest.state())))),
+            State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
         }
         if guest.meta().sealed {
-            return Err(ApiError::conflict("the guest is sealed: its disk is not grown"));
+            return Err(ApiError::conflict(Conflict::Sealed, "the guest is sealed: its disk is not grown"));
         }
         if self.slot_kept_by(id) {
             // Stopped in the record, but a process of its last session lives and has the disk open.
@@ -1920,7 +1938,7 @@ impl Runtime {
         if self.is_stopping() {
             return Err(ApiError::internal(STOPPING));
         }
-        let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
+        let live = guest.session()?;
         // As a grants change: not waited for past the runner's stop, whose halt ends every
         // process of the guest whatever policy the proxy holds by then.
         self.while_not_stopping_for_long(live.handle.set_policy(&policy))
@@ -1959,9 +1977,9 @@ impl Runtime {
         if self.is_stopping() {
             return Err(ApiError::internal(STOPPING));
         }
-        let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
+        let live = guest.session()?;
         if !live.cap_enabled {
-            return Err(ApiError::conflict("capabilities are not enabled on this guest"));
+            return Err(ApiError::conflict(Conflict::NoCapabilities, "capabilities are not enabled on this guest"));
         }
         let reg = self
             .cap_registry
@@ -2010,7 +2028,7 @@ impl Runtime {
         if self.is_stopping() {
             return Err(ApiError::internal(STOPPING));
         }
-        let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
+        let live = guest.session()?;
         if !live.cap_enabled {
             return Err(ApiError::no_own());
         }
@@ -2037,7 +2055,7 @@ impl Runtime {
     /// planted one) is closed unwritten, and the guest is ended: it is not trusted again.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<tokio::net::UnixStream, ApiError> {
         let guest = self.get(id)?;
-        let live = guest.live().ok_or_else(|| ApiError::conflict("the guest is stopped"))?;
+        let live = guest.session()?;
         let ep = live.handle.agent_endpoint().ok_or_else(|| ApiError::internal("the guest has no agent socket"))?;
         match crate::agent::connect(&ep, Duration::from_secs(5)).await {
             Ok(conn) => Ok(conn.stream),
@@ -2712,6 +2730,37 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(15), "the end that stopped half-way was left until the moved deadline");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// HS-272: `open` asks for the session without the guest's turn, so it can look between two
+    /// steps of a boot or of an end. Each moment is held here: the word is the true one, and a
+    /// session that is there by the second look is used.
+    #[tokio::test]
+    async fn a_look_in_the_middle_of_a_boot_or_an_end_says_which() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
+        let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()), None);
+        rt.reconcile();
+        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None }).await.unwrap();
+        let guest = rt.get("g").unwrap();
+        let _held = guest.turn.lock().await;
+        let said = |r: Result<Arc<Live>, ApiError>| r.err().map(|e| (e.reason.unwrap(), e.message));
+        let is = |word: &'static str| Some((word, format!("the guest is {word}")));
+        assert_eq!(said(guest.session()), None);
+        // An end has the session and has not written `stopping`.
+        let live = guest.live.lock().unwrap().take().unwrap();
+        *guest.ending.lock().unwrap() = Some((live.clone(), None));
+        assert_eq!((guest.state(), said(guest.session())), (State::Running, is("stopping")));
+        // A boot has written `running` and has not set the session.
+        *guest.ending.lock().unwrap() = None;
+        assert_eq!((guest.state(), said(guest.session())), (State::Running, is("starting")));
+        // The first look found no session and read `running`; then the boot set the session.
+        *guest.live.lock().unwrap() = Some(live.clone());
+        assert!(guest.session_on_second_look(State::Running).is_ok_and(|l| Arc::ptr_eq(&l, &live)));
+        // The same first look; then an end was whole.
+        guest.live.lock().unwrap().take();
+        guest.update(|m| m.state = State::Stopped);
+        assert_eq!(said(guest.session_on_second_look(State::Running)), is("stopped"));
     }
 
     #[tokio::test]

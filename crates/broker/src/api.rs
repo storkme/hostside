@@ -3420,12 +3420,12 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
             return e;
         }
     }
-    if let RunnerError::Refused { status, code, message, .. } = &e {
+    if let RunnerError::Refused { status, code, over, .. } = &e {
         // A disk grown past the host's limit outside the runner (or under a higher limit
         // before): the guest cannot boot here. The broker's own refusal, with the numbers.
         if code == "disk_too_big" {
             warn!(runner_status = status, code = "disk_too_big", what, "the runner refused a start whose disk is over the host's limit for a disk");
-            return runner::disk_too_big_refusal(&row.name, message);
+            return runner::disk_too_big_refusal(&row.name, over.as_deref());
         }
         // A process of the last session survived SIGKILL and holds the slot: only the
         // operator's restart lifts it. The sentence says which act was refused.

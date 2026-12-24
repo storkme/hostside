@@ -182,7 +182,7 @@ async fn a_disk_over_the_hosts_limit_keeps_its_numbers_when_the_resume_carries_o
     h.fake.lock().unwrap().fail_on = Some((
         format!("POST /v1/vms/{vm}/start"),
         409,
-        json!({"error": {"code": "disk_too_big", "message": "the disk is 4097 MiB, over disk_mib_max (4096)"}}),
+        common::fake_runner::disk_too_big(4097, 4096),
     ));
     let r = resume(&h, ME, &name, json!({"own": own(None)})).await;
     assert_eq!((r.status, r.code()), (403, "broker_refused".into()), "{}", text(&r));

@@ -376,9 +376,12 @@ pub enum RunnerError {
     /// keeps none of the message, and a `code` only when it is one of the runner API's
     /// ([`closed_for_own`](Self::closed_for_own)).
     Refused { status: u16, code: String, message: String, grant: Option<(String, String)>, own: Option<Box<RefusedOwn>>,
-        /// A closed refusal reason ([`LimitReason`]). Unknown words are dropped.
+        /// A closed refusal reason ([`RefusalReason`]). Unknown words are dropped.
         /// Matched by name, never printed.
-        reason: Option<LimitReason> },
+        reason: Option<RefusalReason>,
+        /// The host limit the call is over ([`OverLimit`]): a `too_big`'s, a `too_long`'s or a
+        /// `disk_too_big`'s.
+        over: Option<Box<OverLimit>> },
     /// Not reached, or an answer that broke off or would not read.
     Unreachable(String),
     /// The body the broker built for a create or a start is over the runner's [`BODY_MAX`], by
@@ -436,6 +439,18 @@ impl RunnerError {
         }
     }
 
+    /// Why the runner answered `conflict`, in its own closed word (HS-272). `None` for any other
+    /// refusal, and for a `conflict` with no word or with one that is not a conflict's here (a
+    /// runner from before the words, or with more of them).
+    /// Only a final word can answer for the guest, `stopped` or `sealed`: a guest refused for any
+    /// other may have ended since, so the caller asks for it, as it does with no word.
+    pub fn conflict_reason(&self) -> Option<RefusalReason> {
+        match self {
+            RunnerError::Refused { code, reason, .. } if code == "conflict" => reason.filter(|r| !matches!(r, RefusalReason::DisksFull | RefusalReason::DeadlineInThePast)),
+            _ => None,
+        }
+    }
+
     /// A failed create or start that carried a client's own capabilities, as the broker keeps it
     /// from here on (proposal 0013; SPEC.md, *A client's own capabilities*): the runner's closed
     /// `code` and its status, and nothing else it said. A wrong or a taken runner could put
@@ -468,23 +483,17 @@ impl RunnerError {
 
     pub fn closed_for_own(self, grants: &[String]) -> Self {
         match self {
-            RunnerError::Refused { status, code, message, grant, own, reason } => {
+            RunnerError::Refused { status, code, message, grant, own, reason, over } => {
                 if code == "bad_request" && (message.contains("unknown field `own`") || message.contains(UNKNOWN_OWN_GRANTS)) {
                     return RunnerError::BeforeOwn;
                 }
-                // A disk over the host's limit keeps its message: it is the runner's two
-                // numbers alone (the disk's MiB and `disk_mib_max`), nothing of the own part,
-                // and the broker's refusal reads them — the sentence is the same with and
-                // without an own part. Any other wording is the own call's fixed sentence.
-                let message = if code == "disk_too_big" && disk_over_limit_in(&message).is_some() {
-                    message
-                } else {
-                    OWN_CALL_MESSAGE.into()
-                };
                 RunnerError::Refused {
                     status,
+                    // A disk over the host's limit keeps its two numbers: the sentence is the same
+                    // with and without an own part. A `too_big` and a `too_long` are said without.
+                    over: over.filter(|_| code == "disk_too_big"),
                     code: if CODES.contains(&code.as_str()) { code } else { OTHER_CODE.to_string() },
-                    message,
+                    message: OWN_CALL_MESSAGE.into(),
                     grant: grant.filter(|(g, w)| grants.iter().any(|sent| sent == g) && grant_word::closed(w).is_some()),
                     own: own.filter(|o| crate::rules::own_place_ok(&o.0) && crate::error::own_word::closed(&o.1).is_some()),
                     reason,
@@ -591,6 +600,7 @@ impl Runner {
                 grant: refused_grant(&v),
                 own: refused_own(&v),
                 reason: refused_reason(&v),
+                over: refused_over(&v),
             },
             _ => RunnerError::Unreachable(format!("an error that does not read ({} bytes)", bytes.len())),
         }
@@ -930,35 +940,105 @@ fn refused_own(v: &Value) -> Option<Box<RefusedOwn>> {
     Some(Box::new(RefusedOwn(text("where", 80, b" ._()-")?, text("word", 64, b"_")?)))
 }
 
-/// A refusal's reason word (HS-232), closed as the grant words are: the runner and
+/// A refusal's reason word (HS-232, HS-272), closed as the grant words are: the runner and
 /// the broker ship together, and a word off the list is dropped (`None`), so a runner of
 /// another wording maps as it always did. One byte, so [`RunnerError`] stays as small as
 /// every caller's `Result` clippy allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LimitReason {
+pub enum RefusalReason {
     /// `"disks_full"`: the host's total-disk cap (`disks_max_bytes`) is what has no room —
     /// stopped and kept guests and environments count — and only deleting a sandbox or an
     /// environment frees it.
     DisksFull,
     /// The boot deadline has already expired.
     DeadlineInThePast,
+    // The words of a `conflict` (HS-272; the runner's `Conflict`, crates/runner/src/error.rs).
+    /// The guest's state, which the call does not take.
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    /// The guest is sealed for an environment.
+    Sealed,
+    /// A process of a start that never finished is still there.
+    UnfinishedStart,
+    /// The guest a create copies the disk of is not stopped.
+    SourceNotStopped,
+    /// The session was booted without capabilities.
+    NoCapabilities,
 }
 
-impl LimitReason {
+impl RefusalReason {
+    /// Every word the broker reads, and what it is. A `conflict`'s are held to the runner's list
+    /// (crates/runner/tests/refusals.json) both ways.
+    const WORDS: &'static [(&'static str, Self)] = &[
+        ("disks_full", Self::DisksFull),
+        ("deadline_in_the_past", Self::DeadlineInThePast),
+        ("starting", Self::Starting),
+        ("running", Self::Running),
+        ("stopping", Self::Stopping),
+        ("stopped", Self::Stopped),
+        ("sealed", Self::Sealed),
+        ("unfinished_start", Self::UnfinishedStart),
+        ("source_not_stopped", Self::SourceNotStopped),
+        ("no_capabilities", Self::NoCapabilities),
+    ];
+
     /// The word itself when it is one of these.
     pub fn closed(word: &str) -> Option<Self> {
-        match word {
-            "disks_full" => Some(Self::DisksFull),
-            "deadline_in_the_past" => Some(Self::DeadlineInThePast),
-            _ => None,
-        }
+        Self::WORDS.iter().find(|(w, _)| *w == word).map(|(_, reason)| *reason)
     }
 }
 
-/// A refusal's reason word ([`LimitReason`]), kept only in the closed form: today
-/// `disks_full` and `deadline_in_the_past`, which [`map_err`] matches by name.
-fn refused_reason(v: &Value) -> Option<LimitReason> {
-    v.pointer("/error/reason").and_then(Value::as_str).and_then(LimitReason::closed)
+/// A refusal's reason word ([`RefusalReason`]), kept only in the closed form: [`map_err`] matches
+/// the `limit`'s and the deadline's by name, and the readers of a `conflict` its own.
+fn refused_reason(v: &Value) -> Option<RefusalReason> {
+    v.pointer("/error/reason").and_then(Value::as_str).and_then(RefusalReason::closed)
+}
+
+/// The host limit a refused call is over (HS-272), as the runner's `limit`, `max` and `actual` say
+/// it: numbers and a closed word, so nothing else of the runner's can be in it. Boxed in the error,
+/// as [`RefusedOwn`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverLimit {
+    pub limit: HostLimit,
+    /// What it is set to, in its key's own unit.
+    pub max: u64,
+    /// What the call has instead: a `disk_too_big`'s disk, in MiB.
+    pub actual: Option<u64>,
+}
+
+/// The runner's limits a call can be over (the runner's `Limit`, crates/runner/src/error.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLimit {
+    VcpusMax,
+    MemMibMax,
+    DiskMibMax,
+    MemBudgetMib,
+    DisksMaxBytes,
+    MaxLifetimeSecs,
+}
+
+impl HostLimit {
+    /// Every key the broker reads, held to the runner's list (crates/runner/tests/refusals.json)
+    /// both ways.
+    const WORDS: &'static [(&'static str, Self)] = &[
+        ("vcpus_max", Self::VcpusMax),
+        ("mem_mib_max", Self::MemMibMax),
+        ("disk_mib_max", Self::DiskMibMax),
+        ("mem_budget_mib", Self::MemBudgetMib),
+        ("disks_max_bytes", Self::DisksMaxBytes),
+        ("max_lifetime_secs", Self::MaxLifetimeSecs),
+    ];
+}
+
+/// A refusal's [`OverLimit`]: `None` without a known `limit` and a whole number as its `max` (a
+/// runner from before the fields has neither), and the client's sentence then has no number.
+fn refused_over(v: &Value) -> Option<Box<OverLimit>> {
+    let field = |k: &str| v.pointer(&format!("/error/{k}"));
+    let word = field("limit")?.as_str()?;
+    let limit = HostLimit::WORDS.iter().find(|(w, _)| *w == word)?.1;
+    Some(Box::new(OverLimit { limit, max: field("max")?.as_u64()?, actual: field("actual").and_then(Value::as_u64) }))
 }
 
 /// `fut`, or `Unreachable` once `by` has passed: one deadline over a whole exchange.
@@ -1017,7 +1097,7 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             warn!(what, "this host's runner is from before a client's own capabilities: it refused the call at the own field");
             BrokerError::runner_old(what)
         }
-        RunnerError::Refused { status, code, message, grant, own: _, reason } => match code.as_str() {
+        RunnerError::Refused { status, code, message, grant, own: _, reason, over } => match code.as_str() {
             "deadline_passed" => {
                 // The create ran past the deadline the request set while its disk was still
                 // being made: the runner made nothing, and the time was the client's to give.
@@ -1034,7 +1114,7 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 // spent before the boot is even asked (HS-248). A resume that boots, whose
                 // deadline passed in its wait, is the same shape. The runner sends the word on a past
                 // deadline's extend too, but only a boot's refusal is mapped here.
-                if code == "bad_request" && reason == Some(LimitReason::DeadlineInThePast) && matches!(what, "a create" | "a resume") {
+                if code == "bad_request" && reason == Some(RefusalReason::DeadlineInThePast) && matches!(what, "a create" | "a resume") {
                     warn!(runner_status = status, code = %closed_code(&code), what, "the deadline had run out when the runner read the call; it made nothing");
                     return BrokerError::upstream("the host could not make the sandbox in the time given; ask a longer --timeout");
                 }
@@ -1055,7 +1135,7 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 // `limit`s (HS-232): a sandbox ending frees no disk, so the general sentence's
                 // advice would be false. The same code and cap either way; the disks' sentence
                 // has no numbers of the host's (they hold other clients' disks).
-                if reason == Some(LimitReason::DisksFull) {
+                if reason == Some(RefusalReason::DisksFull) {
                     let mut e = BrokerError::quota_cap(
                         "this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room",
                         cap::CAPACITY,
@@ -1072,13 +1152,13 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
                 }
             }
             "too_long" => {
-                // Only a numeric limit in the expected shape reaches the client.
+                // Only the number of a known limit reaches the client.
                 warn!(runner_status = status, code = %closed_code(&code), what, "the runner refused a deadline past its max_lifetime_secs");
-                BrokerError::bad(too_long_message(&message))
+                BrokerError::bad(too_long_message(over.as_deref()))
             }
             "too_big" => {
                 warn!(runner_status = status, code = %closed_code(&code), what, "the runner refused a guest over a host maximum");
-                BrokerError::bad(too_big_message(&message))
+                BrokerError::bad(too_big_message(over.as_deref()))
             }
             "grant_refused" => {
                 // Only a create's client learns of a refused grant (`map_create_err`). At any
@@ -1098,60 +1178,36 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
     }
 }
 
-/// The `max_lifetime_secs` in the runner's `too_long` message ("no deadline further than N s
-/// after the session's start"), when the words are those: a number alone reaches a client,
-/// and a runner of another wording changes the message, never the code.
-fn lifetime_secs_in(message: &str) -> Option<u64> {
-    let digits = message.strip_prefix("no deadline further than ")?.strip_suffix(" s after the session's start")?;
-    digits.parse().ok()
-}
-
-fn too_big_message(message: &str) -> String {
-    for (key, template) in [
-        ("vcpus_max", "this host allows at most {max} vCPUs (the runner's vcpus_max)"),
-        ("mem_mib_max", "this host allows at most {max} MiB of guest memory (the runner's mem_mib_max)"),
-        ("disk_mib_max", "this host allows at most {max} MiB per disk (the runner's disk_mib_max)"),
-        ("mem_budget_mib", "this host allows at most {max} MiB of memory including overheads (the runner's mem_budget_mib)"),
-        ("disks_max_bytes", "this host allows at most {max} bytes of disk in total (the runner's disks_max_bytes)"),
-    ] {
-        let marker = format!("over {key} (");
-        if let Some(max) = message.rsplit_once(&marker)
-            .and_then(|(_, tail)| tail.strip_suffix(')'))
-            .and_then(|n| n.parse::<u64>().ok()) {
-            return template.replace("{max}", &max.to_string());
-        }
+/// The client's sentence for a `too_big`: the host's maximum, when the runner named one.
+fn too_big_message(over: Option<&OverLimit>) -> String {
+    match over {
+        Some(OverLimit { limit: HostLimit::VcpusMax, max, .. }) => format!("this host allows at most {max} vCPUs (the runner's vcpus_max)"),
+        Some(OverLimit { limit: HostLimit::MemMibMax, max, .. }) => format!("this host allows at most {max} MiB of guest memory (the runner's mem_mib_max)"),
+        Some(OverLimit { limit: HostLimit::DiskMibMax, max, .. }) => format!("this host allows at most {max} MiB per disk (the runner's disk_mib_max)"),
+        Some(OverLimit { limit: HostLimit::MemBudgetMib, max, .. }) => format!("this host allows at most {max} MiB of memory including overheads (the runner's mem_budget_mib)"),
+        Some(OverLimit { limit: HostLimit::DisksMaxBytes, max, .. }) => format!("this host allows at most {max} bytes of disk in total (the runner's disks_max_bytes)"),
+        Some(OverLimit { limit: HostLimit::MaxLifetimeSecs, .. }) | None => "this host has a maximum lower than the request (the runner's limits)".into(),
     }
-    "this host has a maximum lower than the request (the runner's limits)".into()
 }
 
 /// What a client can do about a `too_long`: ask for a shorter session. The host's most is said
 /// in whole minutes when it has them, else in seconds.
-fn too_long_message(runner_message: &str) -> String {
-    let allowed = match lifetime_secs_in(runner_message) {
-        Some(secs) if secs % 60 == 0 => format!("at most {} min per session", secs / 60),
-        Some(secs) => format!("at most {secs} s per session"),
-        None => "less per session than was asked for".to_string(),
+fn too_long_message(over: Option<&OverLimit>) -> String {
+    let allowed = match over {
+        Some(OverLimit { limit: HostLimit::MaxLifetimeSecs, max, .. }) if max % 60 == 0 => format!("at most {} min per session", max / 60),
+        Some(OverLimit { limit: HostLimit::MaxLifetimeSecs, max, .. }) => format!("at most {max} s per session"),
+        _ => "less per session than was asked for".to_string(),
     };
     format!("this host allows {allowed} (the runner's max_lifetime_secs); ask a shorter --timeout or extend less")
 }
 
-/// The two numbers of the runner's `disk_too_big` message ("the disk is N MiB, over
-/// disk_mib_max (M)"), read for the client's sentence. Of the runner's words only numbers are
-/// ever read; another wording changes the sentence, never the code.
-fn disk_over_limit_in(message: &str) -> Option<(u64, u64)> {
-    let rest = message.strip_prefix("the disk is ")?.strip_suffix(')')?;
-    let (disk, max) = rest.split_once(" MiB, over disk_mib_max (")?;
-    Some((disk.parse().ok()?, max.parse().ok()?))
-}
-
 /// A resume the runner refused because the sandbox's disk is over the host's limit for a disk
-/// (`disk_too_big`, 403): it cannot be started on this host, and the client deletes it. The
-/// numbers come from the runner's message when they are in its own shape, else the sentence
-/// says the over-running alone.
-pub fn disk_too_big_refusal(sandbox: &str, runner_message: &str) -> BrokerError {
-    let over = match disk_over_limit_in(runner_message) {
-        Some((mib, max)) => format!(" is {mib} MiB, over this host's limit of {max} MiB a disk"),
-        None => " is over this host's limit of a disk".to_string(),
+/// (`disk_too_big`, 403): it cannot be started on this host, and the client deletes it. Without
+/// the runner's two numbers the sentence says the over-running alone.
+pub fn disk_too_big_refusal(sandbox: &str, over: Option<&OverLimit>) -> BrokerError {
+    let over = match over {
+        Some(OverLimit { limit: HostLimit::DiskMibMax, max, actual: Some(mib) }) => format!(" is {mib} MiB, over this host's limit of {max} MiB a disk"),
+        _ => " is over this host's limit of a disk".to_string(),
     };
     BrokerError::refused(format!("{sandbox}'s disk{over}: it cannot be started here; delete it (hostside rm {sandbox})"))
 }
@@ -1362,6 +1418,7 @@ mod map_err_tests {
             grant: grant.map(|(g, w)| (g.to_string(), w.to_string())),
             own: None,
             reason: None,
+            over: None,
         }
     }
 
@@ -1541,7 +1598,7 @@ mod map_err_tests {
         for code in ["limit", "too_big", "too_long", "bad_request", "no_capabilities", "grant_refused", marker] {
             let (out, _) = logged(|| map_err(RunnerError::Refused {
                 status: 500, code: code.into(), message: marker.into(),
-                grant: Some(("hidden_grant".into(), marker.into())), own: None, reason: None,
+                grant: Some(("hidden_grant".into(), marker.into())), own: None, reason: None, over: None,
             }, "a test"));
             assert!(!out.contains(marker) && !out.contains("hidden_grant"), "{code}: {out}");
             if code == marker { assert!(out.contains("code=other"), "{out}"); }
@@ -1559,7 +1616,7 @@ mod map_err_tests {
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(log, || {
             let _ = map_err(
-                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None, own: None, reason: None },
+                RunnerError::Refused { status: 429, code: "limit".into(), message: "no slot free: 8 of 8 taken".into(), grant: None, own: None, reason: None, over: None },
                 "a create",
             );
         });
@@ -1570,20 +1627,43 @@ mod map_err_tests {
         assert!(out.contains("runner_status=429") && out.contains("code=limit") && out.contains("a create"), "{out}");
     }
 
+    /// HS-272: every reason the runner's list has is one the broker reads, on a `conflict` alone; an
+    /// unknown word, none, and another refusal's word are no reason, so the guest is asked for.
+    #[test]
+    fn a_conflicts_reason_is_the_runners_word_or_none() {
+        let parse = |code: &str, reason: Value| Runner::refusal(StatusCode::CONFLICT, json!({"error": {"code": code, "message": "x", "reason": reason}}).to_string().as_bytes());
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../../runner/tests/refusals.json")).unwrap();
+        for (word, _) in RefusalReason::WORDS.iter().filter(|(w, _)| parse("conflict", json!(w)).conflict_reason().is_some()) {
+            assert!(rows.iter().any(|r| r["reason"] == *word), "{word} is not a word of the runner's");
+        }
+        for row in rows.into_iter().filter(|r| r["code"] == "conflict") {
+            let e = parse("conflict", row["reason"].clone());
+            assert!(e.conflict_reason().is_some(), "{row}");
+            assert_eq!(e.closed_for_own(&[]).conflict_reason(), parse("conflict", row["reason"].clone()).conflict_reason(), "kept for a call with an own part: {row}");
+        }
+        for reason in [json!("paused"), json!("Stopped"), json!(""), json!(7), Value::Null, json!("disks_full"), json!("deadline_in_the_past")] {
+            let e = parse("conflict", reason.clone());
+            assert!(e.conflict_reason().is_none(), "{reason}");
+        }
+        let e = parse("slot_kept", json!("stopped"));
+        assert!(e.conflict_reason().is_none(), "not a conflict");
+    }
+
     /// HS-232: the runner's total-disk `limit` (its `reason` word) is answered in the disks'
     /// words, since waiting for a sandbox to end frees no disk. The same code and cap as the
     /// general `limit`; the marker is the disk label the wait loops set on the waiting entry.
     #[test]
     fn a_limit_saying_the_disks_are_full_is_answered_in_the_disks_words() {
-        let refused = |reason: Option<LimitReason>| RunnerError::Refused {
+        let refused = |reason: Option<RefusalReason>| RunnerError::Refused {
             status: 429,
             code: "limit".into(),
             message: "the disks would hold 1000 bytes, over disks_max_bytes".into(),
             grant: None,
             own: None,
             reason,
+            over: None,
         };
-        let (out, e) = map_err_logged(refused(Some(LimitReason::DisksFull)), "a create");
+        let (out, e) = map_err_logged(refused(Some(RefusalReason::DisksFull)), "a create");
         assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_quota"));
         assert_eq!(
             e.body(),
@@ -1604,7 +1684,7 @@ mod map_err_tests {
         // is not one, and a runner from before the word are all `None`.
         let parse = |body: &str| Runner::refusal(StatusCode::TOO_MANY_REQUESTS, body.as_bytes());
         let RunnerError::Refused { reason, code, .. } = parse(r#"{"error":{"code":"limit","message":"x","reason":"disks_full"}}"#) else { panic!("refused") };
-        assert_eq!((reason, code.as_str()), (Some(LimitReason::DisksFull), "limit"));
+        assert_eq!((reason, code.as_str()), (Some(RefusalReason::DisksFull), "limit"));
         for said in ["no_slot", "Not_A_Word", "disks_full ", "", &format!("x{}", "y".repeat(64))] {
             let body = serde_json::json!({"error": {"code": "limit", "message": "x", "reason": said}}).to_string();
             let RunnerError::Refused { reason, .. } = parse(&body) else { panic!("refused") };
@@ -1612,7 +1692,37 @@ mod map_err_tests {
         }
         // The word is kept on other codes as it came, and matched only at `limit`.
         let RunnerError::Refused { reason, code, .. } = Runner::refusal(StatusCode::BAD_REQUEST, r#"{"error":{"code":"too_big","message":"x","reason":"disks_full"}}"#.as_bytes()) else { panic!("refused") };
-        assert_eq!((reason, code.as_str()), (Some(LimitReason::DisksFull), "too_big"));
+        assert_eq!((reason, code.as_str()), (Some(RefusalReason::DisksFull), "too_big"));
+    }
+
+    /// The runner's refusal with these fields beside its code and message, as it is read.
+    fn over_limit(status: u16, code: &str, message: &str, mut fields: Value) -> RunnerError {
+        fields["code"] = json!(code);
+        fields["message"] = json!(message);
+        Runner::refusal(StatusCode::from_u16(status).unwrap(), json!({"error": fields}).to_string().as_bytes())
+    }
+
+    /// HS-272: the limits the broker reads are the runner's, both ways, and only a known one with a
+    /// whole number is read. With neither (a runner from before the fields) the message is not
+    /// read for them.
+    #[test]
+    fn a_limit_is_the_runners_key_and_a_number_or_nothing() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../../runner/tests/refusals.json")).unwrap();
+        for (word, _) in HostLimit::WORDS {
+            assert!(rows.iter().any(|r| r["limit"] == *word), "{word} is not a limit of the runner's");
+        }
+        let over = |fields: Value| {
+            let RunnerError::Refused { over, .. } = over_limit(400, "too_big", "vcpus over vcpus_max (2)", fields) else { panic!("refused") };
+            over.map(|o| (o.max, o.actual))
+        };
+        for limit in rows.iter().map(|r| &r["limit"]).filter(|l| !l.is_null()) {
+            assert_eq!(over(json!({"limit": limit, "max": 7})), Some((7, None)), "{limit}");
+        }
+        for fields in [json!({}), json!({"limit": "vcpus_max"}), json!({"max": 2}), json!({"limit": "gpus_max", "max": 2}), json!({"limit": "vcpus_max", "max": "2"}), json!({"limit": "vcpus_max", "max": -2}), json!({"limit": "vcpus_max", "max": 2.5}), json!({"limit": 2, "max": 2})] {
+            assert_eq!(over(fields.clone()), None, "{fields}");
+        }
+        let e = map_err(over_limit(400, "too_big", "vcpus over vcpus_max (2)", json!({})), "a create");
+        assert_eq!((e.code, e.message.as_str()), ("broker_bad_request", "this host has a maximum lower than the request (the runner's limits)"));
     }
 
     #[test]
@@ -1624,19 +1734,19 @@ mod map_err_tests {
             ("mem_budget_mib", "a guest takes more than the budget, over mem_budget_mib (3584)", "this host allows at most 3584 MiB of memory including overheads (the runner's mem_budget_mib)"),
             ("disks_max_bytes", "a disk of 209715200 bytes is over disks_max_bytes (104857600)", "this host allows at most 104857600 bytes of disk in total (the runner's disks_max_bytes)"),
         ] {
-            let said = said.to_string();
-            let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.clone(), grant: None, own: None, reason: None }, "a create");
+            let max: u64 = expected.split_whitespace().nth(5).unwrap().parse().unwrap();
+            let e = map_err(over_limit(400, "too_big", said, json!({"limit": key, "max": max})), "a create");
             assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"), "{key}");
             assert_eq!(e.message, expected, "{key}");
             assert!(e.message.contains(expected.split_whitespace().nth(5).unwrap()), "the host maximum appears: {key}");
-            assert!(!e.message.contains(&said), "runner words must not reach the client: {key}");
+            assert!(!e.message.contains(said), "runner words must not reach the client: {key}");
         }
     }
 
     #[test]
     fn an_unknown_runner_too_big_message_does_not_leak_a_host_path() {
         let said = "the host path /run/private is over a limit that this broker does not know";
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None, own: None, reason: None }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_big".into(), message: said.into(), grant: None, own: None, reason: None, over: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host has a maximum lower than the request (the runner's limits)");
         assert!(!e.message.contains("/run/private") && !e.message.contains("host path"));
@@ -1644,14 +1754,12 @@ mod map_err_tests {
 
     #[test]
     fn a_deadline_past_the_host_s_max_lifetime_is_the_caller_s_to_shorten() {
-        // The runner's words, whole: `a_session_past_max_lifetime_is_too_long`
-        // (crates/runner/tests/api.rs) has the runner say this text for an hour's limit.
         let said = "no deadline further than 3600 s after the session's start";
         let sink = Sink::default();
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         let e = tracing::subscriber::with_default(log, || {
-            map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: said.into(), grant: None, own: None, reason: None }, "an extend")
+            map_err(over_limit(400, "too_long", said, json!({"limit": "max_lifetime_secs", "max": 3600})), "an extend")
         });
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.upstream, None, "nothing of the runner's travels as fields");
@@ -1663,7 +1771,7 @@ mod map_err_tests {
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("WARN") && !out.contains(said) && out.contains("runner_status=400") && out.contains("code=too_long") && out.contains("an extend"), "{out}");
         // The deploy's limit, said as the docs say it.
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 691200 s after the session's start".into(), grant: None, own: None, reason: None }, "an extend");
+        let e = map_err(over_limit(400, "too_long", "x", json!({"limit": "max_lifetime_secs", "max": 691200})), "an extend");
         assert_eq!(
             e.message,
             "this host allows at most 11520 min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"
@@ -1672,12 +1780,7 @@ mod map_err_tests {
 
     #[test]
     fn a_max_lifetime_without_whole_minutes_is_said_in_seconds() {
-        assert_eq!(lifetime_secs_in("no deadline further than 90 s after the session's start"), Some(90));
-        assert_eq!(lifetime_secs_in("no deadline further than 691200 s after the session's start"), Some(691200));
-        for other in ["", "no deadline further than s after the session's start", "no deadline further than 12x s after the session's start", "no deadline further than -5 s after the session's start", "no deadline further than 99999999999999999999 s after the session's start", "no deadline further than 12 s after the session's starts", "no deadline further than 12", "a disk's path, private"] {
-            assert_eq!(lifetime_secs_in(other), None, "{other:?}");
-        }
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "no deadline further than 90 s after the session's start".into(), grant: None, own: None, reason: None }, "a resume");
+        let e = map_err(over_limit(400, "too_long", "x", json!({"limit": "max_lifetime_secs", "max": 90})), "a resume");
         assert_eq!(e.code, "broker_bad_request");
         assert_eq!(e.message, "this host allows at most 90 s per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
     }
@@ -1686,7 +1789,7 @@ mod map_err_tests {
     /// its text reaches the client.
     #[test]
     fn a_too_long_of_other_words_is_still_bad_request_and_names_no_number() {
-        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None, own: None, reason: None }, "a create");
+        let e = map_err(RunnerError::Refused { status: 400, code: "too_long".into(), message: "a disk's path, private".into(), grant: None, own: None, reason: None, over: None }, "a create");
         assert_eq!((e.status, e.code), (StatusCode::BAD_REQUEST, "broker_bad_request"));
         assert_eq!(e.message, "this host allows less per session than was asked for (the runner's max_lifetime_secs); ask a shorter --timeout or extend less");
         assert!(!e.message.contains("private"));
@@ -1700,7 +1803,7 @@ mod map_err_tests {
         let parsed = Runner::refusal(StatusCode::BAD_REQUEST, br#"{"error":{"code":"bad_request","message":"the deadline is in the past"}}"#);
         let e = map_err(parsed, "a create");
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
-        let refused = |reason| RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None, reason };
+        let refused = |reason| RunnerError::Refused { status: 400, code: "bad_request".into(), message: "the deadline is in the past".into(), grant: None, own: None, reason, over: None };
         // A boot whose deadline — the request's own `timeout_ms` — had run out when the runner
         // read the call (HS-248): the `deadline_passed` case one step earlier, answered as that
         // one is, at a resume that boots as at a create.
@@ -1708,10 +1811,10 @@ mod map_err_tests {
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(log, || {
-            let e = map_err(refused(Some(LimitReason::DeadlineInThePast)), "a resume");
+            let e = map_err(refused(Some(RefusalReason::DeadlineInThePast)), "a resume");
             assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
             assert_eq!(e.message, "the host could not make the sandbox in the time given; ask a longer --timeout");
-            let e = map_err(refused(Some(LimitReason::DeadlineInThePast)), "a create");
+            let e = map_err(refused(Some(RefusalReason::DeadlineInThePast)), "a create");
             assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "broker_upstream"));
         });
         // The log says what happened, and never that the broker built a bad call.
@@ -1723,7 +1826,7 @@ mod map_err_tests {
         let sink = Sink::default();
         let w = sink.clone();
         let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
-        let e = tracing::subscriber::with_default(log, || map_err(refused(Some(LimitReason::DeadlineInThePast)), "an extend"));
+        let e = tracing::subscriber::with_default(log, || map_err(refused(Some(RefusalReason::DeadlineInThePast)), "an extend"));
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"));
         let sink = Sink::default();
         let w = sink.clone();
@@ -1888,13 +1991,12 @@ mod map_err_tests {
         ] {
             assert!(!out.contains(secret) && !out.contains("api.ownsandbox.example"), "{out}");
         }
-        // A `too_big` or a `too_long` is not read for its maximum on such a call: the runner's
-        // message is not the broker's to parse any more.
-        let e = parse(StatusCode::BAD_REQUEST, r#"{"error":{"code":"too_big","message":"mem_mib over mem_mib_max (2048)"}}"#).closed_for_own(&[]);
+        // A `too_big` or a `too_long` is said without its maximum on such a call.
+        let e = parse(StatusCode::BAD_REQUEST, r#"{"error":{"code":"too_big","message":"mem_mib over mem_mib_max (2048)","limit":"mem_mib_max","max":2048}}"#).closed_for_own(&[]);
         let e = map_err(e, "a create");
         assert_eq!((e.status, e.code, e.message.as_str()), (StatusCode::BAD_REQUEST, "broker_bad_request", "this host has a maximum lower than the request (the runner's limits)"));
         // A call that carried no part: as it was.
-        let raw = parse(StatusCode::BAD_REQUEST, &format!(r#"{{"error":{{"code":"too_big","message":"{secret}: mem_mib over mem_mib_max (2048)"}}}}"#));
+        let raw = parse(StatusCode::BAD_REQUEST, &format!(r#"{{"error":{{"code":"too_big","message":"{secret}: mem_mib over mem_mib_max (2048)","limit":"mem_mib_max","max":2048}}}}"#));
         let e = map_err(raw, "a create");
         assert_eq!(e.message, "this host allows at most 2048 MiB of guest memory (the runner's mem_mib_max)");
         let RunnerError::Refused { grant, own, message, .. } = parse(StatusCode::BAD_REQUEST, &format!(r#"{{"error":{{"code":"grant_refused","message":"{secret}","grant":"{low}","word":"{low}"}}}}"#)) else { panic!("refused") };
@@ -2036,7 +2138,7 @@ mod map_err_tests {
     }
 
     fn said(status: u16, code: &str, message: &str) -> RunnerError {
-        RunnerError::Refused { status, code: code.into(), message: message.into(), grant: None, own: None, reason: None }
+        RunnerError::Refused { status, code: code.into(), message: message.into(), grant: None, own: None, reason: None, over: None }
     }
 
     /// A create that ran past its deadline while its disk was made: the same answer a create
@@ -2053,19 +2155,23 @@ mod map_err_tests {
         assert_eq!((e.status, e.code), (StatusCode::INTERNAL_SERVER_ERROR, "broker_internal"), "the neighbour stays the broker's fault");
     }
 
-    /// A resume of a disk over the host's limit: the numbers are read from the runner's
-    /// message when it is in its own shape, and the sentence names the way out.
+    /// A resume of a disk over the host's limit: the runner's two numbers, and the way out. A call
+    /// that carried a client's own capabilities keeps them too.
     #[test]
     fn a_disk_over_the_hosts_limit_is_refused_with_both_numbers() {
-        let e = disk_too_big_refusal("sw-1", "the disk is 4097 MiB, over disk_mib_max (4096)");
+        let e = disk_too_big_refusal("sw-1", Some(&OverLimit { limit: HostLimit::DiskMibMax, max: 4096, actual: Some(4097) }));
         assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_refused"));
         assert_eq!(
             e.message,
             "sw-1's disk is 4097 MiB, over this host's limit of 4096 MiB a disk: it cannot be started here; delete it (hostside rm sw-1)"
         );
-        // Another wording: the code and the way out stay, the numbers do not.
-        let e = disk_too_big_refusal("sw-1", "some other wording (42)");
-        assert_eq!(e.message, "sw-1's disk is over this host's limit of a disk: it cannot be started here; delete it (hostside rm sw-1)");
+        // Without both, or of another limit: the code and the way out stay, the numbers do not.
+        for over in [None, Some(OverLimit { limit: HostLimit::DiskMibMax, max: 4096, actual: None }), Some(OverLimit { limit: HostLimit::MemMibMax, max: 4096, actual: Some(4097) })] {
+            let e = disk_too_big_refusal("sw-1", over.as_ref());
+            assert_eq!(e.message, "sw-1's disk is over this host's limit of a disk: it cannot be started here; delete it (hostside rm sw-1)");
+        }
+        let RunnerError::Refused { over, .. } = over_limit(409, "disk_too_big", "x", json!({"limit": "disk_mib_max", "max": 4096, "actual": 4097})).closed_for_own(&[]) else { panic!("refused") };
+        assert_eq!(over.as_deref(), Some(&OverLimit { limit: HostLimit::DiskMibMax, max: 4096, actual: Some(4097) }));
     }
 
     /// A slot kept for a process that survived SIGKILL: one sentence per call, each saying

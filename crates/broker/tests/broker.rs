@@ -326,7 +326,7 @@ async fn runner_errors_are_wrapped_never_raw() {
     assert_eq!((r.status, r.code().as_str()), (403, "broker_quota"));
     assert_eq!(r.json()["error"]["cap"], "capacity");
 
-    h.fake.lock().unwrap().fail_next = Some((400, json!({"error": {"code": "too_big", "message": "vcpus over vcpus_max (2)"}})));
+    h.fake.lock().unwrap().fail_next = Some((400, json!({"error": {"code": "too_big", "message": "vcpus over vcpus_max (2)", "limit": "vcpus_max", "max": 2}})));
     let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
     assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"));
     assert_eq!(r.json()["error"]["message"], "this host allows at most 2 vCPUs (the runner's vcpus_max)");

@@ -1034,7 +1034,7 @@ change) and the room for the growth (<code>too_big</code> if the resulting disk 
 <code>disks_max_bytes</code>, else <code>limit</code>); at <code>start</code>, a deadline that
 passed while the call waited for the turn (<code>bad_request</code>), the lifetime
 (<code>too_long</code>), a slot kept for a survivor (<code>slot_kept</code>), the disk's actual
-length (<code>disk_too_big</code>, its message saying the disk's MiB and the maximum),
+length (<code>disk_too_big</code>, with the disk's MiB and the maximum),
 and a free slot and
 memory budget (<code>too_big</code> if the guest's own cost exceeds <code>mem_budget_mib</code>,
 else <code>limit</code>). So a sealed guest
@@ -1397,13 +1397,12 @@ itself (the parent-death signal holds until the jailer's <code>setuid</code>, an
 unit kills what is left of its subtree).</p>
 <p>Errors are <code>{"error":{"code","message"}}</code>, with a closed <code>code</code>:
 <code>bad_request</code> (400; a deadline already past adds <code>"reason": "deadline_in_the_past"</code>: on a boot, including a start that waited for the guest's turn, and on <code>POST /v1/vms/:id/deadline</code>), <code>not_found</code> (404), <code>exists</code> (409), <code>conflict</code> (409: the
-guest is in the wrong state), <code>slot_kept</code> (409: a slot is kept for a process
+guest is in the wrong state; its <code>"reason"</code> says which, below), <code>slot_kept</code> (409: a slot is kept for a process
 of a last session that survived SIGKILL, so a start, a growth of the disk, a
 copy of it, a create of the id, a delete of the guest and a seal of it are
 refused until the runner restarts),
 <code>disk_too_big</code> (409: the guest's disk as it lies on the runner is over
-<code>disk_mib_max</code>, so it cannot boot on this host; the message says the disk's
-MiB and the maximum), <code>deadline_passed</code> (400: the deadline passed while the
+<code>disk_mib_max</code>, so it cannot boot on this host), <code>deadline_passed</code> (400: the deadline passed while the
 call's work was under way — today, a create's, while its disk was made — so
 the call failed and made nothing), <code>too_long</code> (400: a deadline further than
 <code>max_lifetime_secs</code> after the session's start), <code>too_big</code> (400: the guest
@@ -1428,10 +1427,27 @@ its cause in the log alone, and the gateway's own sentence is never passed
 on. The runner's log keeps the word alone; the gateway also logs the requested and host numbers for an over-limit own definition;
 a path that is not the API's, or a method it does not take there, is
 <code>not_found</code>.</p>
+<p>Every <code>conflict</code> carries a <code>reason</code>, one word of a closed list (HS-272): the
+guest's state, <code>starting</code>, <code>running</code>, <code>stopping</code> or <code>stopped</code>; <code>sealed</code> (a
+start or a growth of a sealed guest); <code>unfinished_start</code> (a delete, while a
+process of a start that never finished is still there); <code>source_not_stopped</code>
+(a create's <code>copy_of</code>); and <code>no_capabilities</code> (a change of grants on a
+session booted without them; the <em>code</em> <code>no_capabilities</code> is another thing, a
+runner without a capability setup). A broker reads the word, never the
+message, and a word it does not know as none (a runner from before the
+reasons gives none).</p>
+<p>A <code>too_big</code>, a <code>too_long</code> and a <code>disk_too_big</code> each say the limit that the call
+is over (HS-272): <code>limit</code>, its key in <code>[limits]</code> (<code>vcpus_max</code>, <code>mem_mib_max</code>,
+<code>disk_mib_max</code>, <code>mem_budget_mib</code>, <code>disks_max_bytes</code> or <code>max_lifetime_secs</code>),
+and <code>max</code>, the number it is set to, in the key's own unit. A <code>disk_too_big</code>
+adds <code>actual</code>, the disk's MiB as it lies. A broker reads these fields, never the
+message; without them, or with a <code>limit</code> it does not know, the client's
+sentence names no number (a runner from before the fields gives none, until it
+is restarted as this one).</p>
 <p><code>too_big</code> is used for vCPUs over <code>vcpus_max</code>, memory over <code>mem_mib_max</code>, a
 new, copied-grown or grown disk over <code>disk_mib_max</code>, a guest whose own memory
 cost is over the whole memory budget, and a disk over <code>disks_max_bytes</code>.
-The answer names the maximum it exceeds. <code>limit</code> means the same request
+<code>limit</code> means the same request
 could fit if this host ran nothing else. The state filesystem below its
 reserve stays <code>limit</code>. A <code>limit</code> whose room was the sum of the disks held
 (stopped and kept guests and environments included) carries

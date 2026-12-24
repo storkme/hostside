@@ -128,7 +128,8 @@ async fn binary_control_protocol_revoke_counters_and_shutdown() {
             break;
         }
     }
-    assert!(String::from_utf8(resp).unwrap().ends_with("ok"));
+    let resp = String::from_utf8(resp).unwrap();
+    assert!(resp.ends_with("ok"), "{resp:?}");
 
     // 2. Counters op after g1 closed: tunnels_open returned to 0, requests == 1.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

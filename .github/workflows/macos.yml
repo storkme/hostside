@@ -3,8 +3,9 @@
 # is skipped. It is not test.yml's: that runs on Linux, and scripts/ci_local.sh compares
 # itself with it. No secret, and read access alone.
 #
-# The client and its tests, not the workspace: the runner, the agent, the proxy and the
-# gateways are Linux programs. The tests run the real broker on the fake runner of
+# And the tests of the proxy and the gateway front, whose macOS halves nothing else runs. Not
+# the workspace: the runner and the agent are Linux programs, and the gateway's tests need the
+# runner. The client's tests run the real broker on the fake runner of
 # crates/broker/tests/common, both of which build on a Mac. What is not run here is marked
 # `cfg(target_os = "linux")` in crates/cli: the sandbox's own `hostside-pty`, and tests that
 # read /proc. No guest is booted.
@@ -18,6 +19,9 @@ on:
       - 'crates/proto/**'
       - 'crates/frame/**'
       - 'crates/agent/**'
+      - 'crates/addr/**'
+      - 'crates/proxy/**'
+      - 'crates/cap-front/**'
       - 'crates/build_stamp.rs'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
@@ -29,6 +33,9 @@ on:
       - 'crates/proto/**'
       - 'crates/frame/**'
       - 'crates/agent/**'
+      - 'crates/addr/**'
+      - 'crates/proxy/**'
+      - 'crates/cap-front/**'
       - 'crates/build_stamp.rs'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
@@ -58,9 +65,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # $TMPDIR on a Mac is long, and a socket's path is at most 103 bytes there.
       - run: mkdir "$HOME/t" && echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
-      - run: cargo clippy -p hostside --locked --all-targets -- -D warnings
+      - run: cargo clippy -p hostside -p hostside-proxy -p hostside-gateway-front --locked --all-targets -- -D warnings
       # A Mac gives a process 256 open files, and the tests run side by side in one.
       - run: ulimit -n 4096 && cargo test -p hostside --locked --profile ci
+      - run: ulimit -n 4096 && cargo test -p hostside-proxy -p hostside-gateway-front --locked --profile ci
       - run: cargo build -p hostside --bin hostside --release --locked
       # Apple silicon runs no unsigned program: the linker's own (ad hoc) signature must be whole.
       - run: codesign --verify --verbose target/release/hostside && target/release/hostside --version

@@ -4340,6 +4340,15 @@ the access. If that one stops the guest instead, its <code>stop</code> row
 its own end does (its <code>session</code> row, where
 it has one).</li>
 </ul>
+<p>The client is told nothing of the failure. When a later revoke, the sweep's
+or the operator's, cuts the access, it is sent the notice a first one that
+worked would have sent (HS-300): <code>done</code> with action <code>cut_network</code>, once, if
+the sandbox had a network before the revoke that failed. That is read from
+the <code>revoke_failed</code> row, so it holds across a restart of the broker; where
+the row was not stored, or says only <code>already_revoked</code>, no <code>cut_network</code> is
+sent. Without one, <code>cut_grants</code> is sent if the client's own capabilities went
+with the cut. A later revoke that stops the guest sends <code>stopped</code>, as any
+does.</p>
 <p><code>hostsided audit</code> prints the first as <code>revoke FAILED (by control), the guest may still hold: profile deps-npm, grants gh.read</code> and the last as <code>revoke applied after it had failed (by control), now deny-all</code>. A guest the runner
 no longer has holds nothing: that revoke is <code>502</code> too, but is recorded as a
 stopped sandbox's is.</p>

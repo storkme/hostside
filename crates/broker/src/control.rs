@@ -335,10 +335,10 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
         true
     };
     // A revoke of this session the audit says failed, and none since that it says was applied.
-    let recorded = row.session_id.as_deref().is_some_and(|sid| {
+    let failure = row.session_id.as_deref().and_then(|sid| {
         app.db().revoke_failure_open(&row.name, sid).unwrap_or_else(|e| {
             error!(sandbox = %row.name, error = %e, "the audit was not read for an earlier failed revoke");
-            false
+            None
         })
     });
     let mut answer = json!({
@@ -361,7 +361,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
             failed
         };
         let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
-        if recorded || failed {
+        if failure.is_some() || failed {
             app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_applied(row));
         } else if changed {
             app.audit(
@@ -381,7 +381,9 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
                 revoked_grants(&prev_grants, &prev_own),
             );
         }
-        if prev != "deny-all" || prev_allow.is_some() {
+        // After a failure the row is closed already: what it was on is in the failure's row, and
+        // where that row was not stored, or does not know, the client is not told (HS-300).
+        if prev != "deny-all" || prev_allow.is_some() || failure.is_some_and(|f| had_network(&f)) {
             let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name, "by": "control"});
             app.notice(&row.client, deny_all_keys(body));
         } else if !prev_grants.is_empty() || !prev_own.is_empty() {
@@ -415,7 +417,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
             } else {
                 // Still owed, to the sweep: the guest may hold what the row says is gone (HS-294).
                 app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id, true);
-                if !(retry && recorded) {
+                if !(retry && failure.is_some()) {
                     app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(row));
                 }
             }
@@ -551,6 +553,14 @@ fn revoke_failed(row: &Row) -> Value {
         d["own"] = json!(own);
     }
     d
+}
+
+/// Whether a [`revoke_failed`] row says the sandbox had a network: as a first revoke judges it,
+/// any list but deny-all alone, or hosts of its own, dropped from the row for their size or not.
+fn had_network(failure: &Value) -> bool {
+    let has = |k: &str| failure.get(k).is_some();
+    (has("from_profiles") || has("from_profiles_truncated"))
+        && (failure["from"] != "deny-all" || has("from_allow") || has("from_allow_truncated"))
 }
 
 /// The audit of a revoke applied after one that failed: its row is what says when the access

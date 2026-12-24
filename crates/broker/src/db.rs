@@ -1859,18 +1859,19 @@ impl Db {
         )
     }
 
-    /// Whether the audit's last word on revoking this session is that it failed (HS-294).
-    pub fn revoke_failure_open(&self, sandbox: &str, sid: &str) -> rusqlite::Result<bool> {
-        let last: Option<String> = self
+    /// The audit's first failed revoke of this session with none applied after it (HS-294): its
+    /// details, or none when the audit's last word is not a failure.
+    pub fn revoke_failure_open(&self, sandbox: &str, sid: &str) -> rusqlite::Result<Option<Value>> {
+        let of = "FROM audit WHERE sandbox = ?1 AND kind = 'profile' AND json_extract(details, '$.session') = ?2 AND json_extract(details, '$.reason')";
+        let first: Option<String> = self
             .conn
             .query_row(
-                "SELECT json_extract(details, '$.reason') FROM audit WHERE sandbox = ?1 AND kind = 'profile'
-                 AND json_extract(details, '$.session') = ?2 AND json_extract(details, '$.reason') IN (?3, ?4) ORDER BY id DESC LIMIT 1",
+                &format!("SELECT details {of} = ?3 AND id > (SELECT COALESCE(MAX(id), 0) {of} = ?4) ORDER BY id LIMIT 1"),
                 params![sandbox, sid, crate::audit::REVOKE_FAILED, crate::audit::REVOKE_APPLIED],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(last.as_deref() == Some(crate::audit::REVOKE_FAILED))
+        Ok(first.map(|d| serde_json::from_str(&d).unwrap_or_default()))
     }
 
     /// A command's row, its end merged into its details.

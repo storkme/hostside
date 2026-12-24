@@ -1,6 +1,7 @@
 //! HS-294: a revoke whose runner takes neither the cut nor the stop. The audit says that it
 //! failed and what the guest may still hold, says once that a later try was applied, and the
-//! broker tries again while it runs.
+//! broker tries again while it runs. HS-300: the client is told of the cut when a later try makes
+//! it, as it is of a first try's, and of the failure never.
 
 mod common;
 
@@ -51,6 +52,15 @@ fn applied(sid: &str) -> (String, Value) {
     ("profile".into(), json!({"by": "control", "reason": "revoke_applied", "session": sid, "to_profiles": ["deny-all"], "to": "deny-all"}))
 }
 
+/// The actions of the client's `done` notices for one sandbox, in order; each is by control and
+/// names deny-all.
+async fn told(h: &H, name: &str) -> Vec<String> {
+    let all = h.notices("assistant").await;
+    let done: Vec<_> = all.iter().filter(|n| n["sandbox"] == name && n["type"] == "done").collect();
+    assert!(done.iter().all(|n| n["by"] == "control" && n["profile"] == "deny-all"), "{done:?}");
+    done.iter().map(|n| n["action"].as_str().unwrap().to_string()).collect()
+}
+
 /// Failed, tried again by the sweeps, applied: one row for each end of it, none for the tries.
 #[tokio::test]
 async fn a_failed_revoke_is_recorded_once_tried_again_by_the_sweep_and_recorded_when_applied() {
@@ -69,7 +79,9 @@ async fn a_failed_revoke_is_recorded_once_tried_again_by_the_sweep_and_recorded_
     }
     assert_eq!(h.reqs_to("POST", "/stop").len(), stops + 2, "each sweep tries again");
     assert_eq!(by_control(&h, &name), [failed(&sid)], "a try that fails adds no row");
+    assert!(h.notices("assistant").await.is_empty(), "the client is told of no failure");
     h.sweep(0).await;
+    assert_eq!(told(&h, &name).await, ["cut_network"]);
     assert!(!holds_grants(&h, &name));
     assert_eq!(h.status_of(&name), "running");
     assert_eq!(by_control(&h, &name), [failed(&sid), applied(&sid)]);
@@ -78,6 +90,7 @@ async fn a_failed_revoke_is_recorded_once_tried_again_by_the_sweep_and_recorded_
     assert_eq!(h.reqs_to("PUT", "/grants").len(), calls, "nothing is owed any more");
     assert_eq!(revoke(&h, &name).await.status, 200);
     assert_eq!(by_control(&h, &name).len(), 2, "a revoke of what is revoked records nothing");
+    assert_eq!(told(&h, &name).await, ["cut_network"], "one cut, told once");
 }
 
 /// The operator's own second revoke: one that fails is recorded, without a before it cannot know;
@@ -93,11 +106,19 @@ async fn an_operator_s_second_revoke_is_recorded_whether_it_fails_or_works() {
     assert_eq!(revoke(&h, &name).await.status, 502);
     let again = ("profile".to_string(), json!({"by": "control", "reason": "revoke_failed", "session": sid, "already_revoked": true}));
     assert_eq!(by_control(&h, &name), [failed(&sid), again.clone()]);
+    assert!(h.notices("assistant").await.is_empty());
     assert_eq!(revoke(&h, &name).await.status, 200);
-    assert_eq!(by_control(&h, &name), [failed(&sid), again, applied(&sid)]);
+    assert_eq!(by_control(&h, &name), [failed(&sid), again.clone(), applied(&sid)]);
+    assert_eq!(told(&h, &name).await, ["cut_network"], "the first failure's row still says what it was on");
     let calls = h.reqs_to("PUT", "/grants").len();
     h.sweep(0).await;
     assert_eq!(h.reqs_to("PUT", "/grants").len(), calls, "the sweep does not revoke it once more");
+    // Failed once more, from deny-all this time, and applied: there was no network left to cut.
+    refuse_all(&h);
+    assert_eq!(revoke(&h, &name).await.status, 502);
+    h.sweep(0).await;
+    assert_eq!(by_control(&h, &name)[3..], [again, applied(&sid)]);
+    assert_eq!(told(&h, &name).await, ["cut_network"]);
 }
 
 /// A later try that ends in the fallback stop is that stop's row, as any revoke's is.
@@ -112,6 +133,37 @@ async fn a_failed_revoke_whose_later_try_stops_the_guest_ends_with_the_stop_s_ro
     h.sweep(0).await;
     assert_eq!(h.status_of(&name), "stopped");
     assert_eq!(by_control(&h, &name), [failed(&sid), ("stop".into(), json!({"by": "control", "reason": "revoke_fallback"}))]);
+    let all = h.notices("assistant").await;
+    assert_eq!(all.iter().map(|n| (n["type"].as_str().unwrap(), n["reason"].as_str())).collect::<Vec<_>>(), [("stopped", Some("control"))], "{all:?}");
+}
+
+/// What the client is told goes by what the sandbox was on before the revoke that failed: a
+/// network, or its own hosts on deny-all, is `cut_network` alone, own capabilities or not; no
+/// network is `cut_grants` where its own capabilities went, and else nothing.
+#[tokio::test]
+async fn the_later_cut_is_told_by_what_the_sandbox_was_on_before_the_failure() {
+    let h = started().await;
+    for (profile, hosts, own, want) in [
+        ("deps-npm", false, true, vec!["cut_network"]),
+        ("deny-all", true, false, vec!["cut_network"]),
+        ("deny-all", false, true, vec!["cut_grants"]),
+        ("deny-all", false, false, vec![]),
+    ] {
+        let name = h.create("assistant", json!({"profile": profile, "grants": ["gh.read"]})).await;
+        if hosts {
+            h.sql_exec("UPDATE sandboxes SET names = '[\"x.example.com\"]' WHERE name = ?1", [&name]);
+        }
+        if own {
+            h.sql_exec("UPDATE sandboxes SET own = '[\"search.items\"]' WHERE name = ?1", [&name]);
+        }
+        refuse_all(&h);
+        assert_eq!(revoke(&h, &name).await.status, 502);
+        assert!(told(&h, &name).await.is_empty());
+        h.sweep(0).await;
+        assert_eq!(by_control(&h, &name)[1], applied(&session(&h, &name)));
+        assert_eq!(told(&h, &name).await, want, "{profile}, hosts {hosts}, own {own}");
+        assert_eq!(h.stop("assistant", &name).await.status, 200);
+    }
 }
 
 /// The broker restarts between: the next one's tries know of the row the first one wrote.
@@ -125,8 +177,10 @@ async fn a_restart_between_adds_no_second_failure_and_records_the_revoke_applied
     refuse_all(&h);
     let again = restart(&h, |s| s.split("\n[control]").next().unwrap().to_string()).await;
     assert_eq!(by_control(&h, &name), [failed(&sid)], "the start's try failed, and adds none");
+    assert!(h.notices("assistant").await.is_empty());
     sweep_on(&again, 0).await;
     assert_eq!(by_control(&h, &name), [failed(&sid), applied(&sid)]);
+    assert_eq!(told(&h, &name).await, ["cut_network"], "the row says what it was on, to the next broker too");
 }
 
 /// The runner no longer has the guest: nothing holds the access, so the record is a revoke's of a
@@ -145,7 +199,8 @@ async fn a_revoke_of_a_guest_the_runner_lost_is_not_recorded_as_failed() {
 }
 
 /// A row the database does not take changes nothing of the answer; the sweep still tries, and
-/// the revoke it applies is recorded.
+/// the revoke it applies is recorded. The client is not told of that cut: what the sandbox was on
+/// was in the lost row alone.
 #[tokio::test]
 async fn an_audit_row_that_is_not_stored_does_not_hide_the_runner_s_error() {
     let h = started().await;
@@ -160,4 +215,5 @@ async fn an_audit_row_that_is_not_stored_does_not_hide_the_runner_s_error() {
     h.sweep(0).await;
     assert!(!holds_grants(&h, &name));
     assert_eq!(by_control(&h, &name), [applied(&sid)]);
+    assert!(h.notices("assistant").await.is_empty());
 }

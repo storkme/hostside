@@ -124,9 +124,10 @@ pub struct App {
     plain_kills: Mutex<HashMap<(i64, String), agent::WeakPlainKill>>,
     /// The commands whose start is under way, by sandbox and id ([`StartUnderWay`]).
     starting: Mutex<HashSet<(i64, String)>>,
-    /// Rows whose revoke the start owes its runner again (HS-208), each until it is applied: the
-    /// sweep retries what is left.
-    revoke_owed: Mutex<HashSet<i64>>,
+    /// Rows whose revoke is still owed, each until it is applied, the sweep retrying what is left:
+    /// those the start owes its runner again (HS-208, `false`), and those that failed since with
+    /// none applied after (HS-294, `true`).
+    revoke_owed: Mutex<HashMap<i64, bool>>,
     /// The creates in flight (a `starting` row whose guest the runner is being asked for), by
     /// row: [`Creating`] holds a place from `insert_starting` until the row is promoted or
     /// failed, and the sweep never fails such a row as stale or deletes its guest (HS-224).
@@ -300,7 +301,7 @@ impl App {
             ends_due: Mutex::new(HashSet::new()),
             plain_kills: Default::default(),
             starting: Default::default(),
-            revoke_owed: Mutex::new(HashSet::new()),
+            revoke_owed: Mutex::new(HashMap::new()),
             creating: Mutex::new(HashSet::new()),
             uploads_active: Mutex::new(HashMap::new()),
             long,

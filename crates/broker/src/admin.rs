@@ -6,7 +6,7 @@
 //! string of a client's or a guest's is printed with its control characters
 //! escaped.
 
-use crate::audit::kind;
+use crate::audit::{kind, REVOKE_APPLIED, REVOKE_FAILED};
 use crate::config::Config;
 use crate::{rfc3339, rfc3339_ms, runner};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -329,6 +329,25 @@ fn what_base(r: &AuditRow) -> String {
                 format!("stream port {}", text(&d["port"]))
             }
         }
+        // A revoke that failed, and the later try that was applied (HS-294).
+        kind::PROFILE if d["reason"] == REVOKE_FAILED => {
+            let mut out = "revoke FAILED (by control), the guest may still hold: ".to_string();
+            if d["already_revoked"] == true {
+                out += "what it had before an earlier revoke";
+            } else {
+                out += &format!("profile {}", listed_net(d, "from_profiles", "from", "from_allow"));
+                let grants = names(&d["grants"]);
+                if !grants.is_empty() {
+                    out += &format!(", grants {grants}");
+                }
+            }
+            let own = names(&d["own"]);
+            if !own.is_empty() {
+                out += &format!(", own capabilities {own}");
+            }
+            out
+        }
+        kind::PROFILE if d["reason"] == REVOKE_APPLIED => format!("revoke applied after it had failed (by control), now {}", listed_net(d, "to_profiles", "to", "to_allow")),
         kind::PROFILE => format!("{} -> {}", listed_net(d, "from_profiles", "from", "from_allow"), listed_net(d, "to_profiles", "to", "to_allow")),
         kind::OWN_KEYS => format!("renewed keys for {}", names(&d["upstreams"])),
         kind::GRANTS => {
@@ -962,6 +981,24 @@ mod tests {
         // None: nothing is said.
         assert_eq!(what(&mk(kind::CREATE, json!({"persistent": true, "vcpus": 1, "mem_mb": 512, "disk_mb": 1024, "profiles": ["github"]}))), "profile github, persistent, 1 vcpu, 512 MiB, disk 1024 MiB");
         assert_eq!(what(&mk(kind::RESUME, json!({"was": "stopped", "profiles": ["github"]}))), "was stopped, profile github");
+    }
+
+    /// A revoke that failed never reads as one that worked, and the later one says it was applied.
+    #[test]
+    fn what_says_a_revoke_failed_and_was_applied_later() {
+        let mk = |details: Value| AuditRow { id: 1, at: 0, client: "maker".into(), sandbox: Some("sw-maker-1".into()), kind: kind::PROFILE.into(), details };
+        assert_eq!(
+            what(&mk(json!({"by": "control", "reason": "revoke_failed", "session": "s-1", "from_profiles": ["a", "b"], "from_allow": ["x.example.com"], "grants": ["g.read"], "own": ["own.search"]}))),
+            "revoke FAILED (by control), the guest may still hold: profile a+b+x.example.com, grants g.read, own capabilities own.search"
+        );
+        assert_eq!(
+            what(&mk(json!({"by": "control", "reason": "revoke_failed", "session": "s-1", "already_revoked": true}))),
+            "revoke FAILED (by control), the guest may still hold: what it had before an earlier revoke"
+        );
+        assert_eq!(
+            what(&mk(json!({"by": "control", "reason": "revoke_applied", "session": "s-1", "to_profiles": ["deny-all"], "to": "deny-all"}))),
+            "revoke applied after it had failed (by control), now deny-all"
+        );
     }
 
     /// A session's capabilities, each with who supplied it after its name, and a grants change

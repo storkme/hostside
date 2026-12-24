@@ -12,7 +12,7 @@
 //! HTTP/1.1 over that one socket, one call one connection, as the runner
 //! client does.
 
-use crate::audit::kind;
+use crate::audit::{kind, REVOKE_APPLIED, REVOKE_FAILED};
 use crate::config::Config;
 use crate::end;
 use crate::error::BrokerError;
@@ -207,7 +207,7 @@ async fn revoke(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Brok
             "broker_conflict",
             "sandbox is still starting; retry",
         )),
-        "running" => revoke_running(app, &row).await,
+        "running" => revoke_running(app, &row, false).await,
         // stopped, gone, failed: no guest to swap; the stored profile closes.
         _ => revoke_stopped(app, &row).await,
     }
@@ -226,14 +226,15 @@ pub(crate) async fn revoke_at_start(app: &Arc<App>) -> rusqlite::Result<()> {
         .prepare("SELECT id FROM sandboxes WHERE status = 'running' AND revoked = 1 ORDER BY id")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(&ids);
+    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(ids.iter().map(|id| (*id, false)));
     revoke_owed(app, ids).await;
     Ok(())
 }
 
 /// Applies owed revokes, all at once, and waits [`OWED_WAIT`] for them at most: what is not
 /// done by then goes on by itself, each under its sandbox's lock, to the runner client's own
-/// limits. An id leaves `App::revoke_owed` only once its revoke is applied (or its row owes
+/// limits. An operator's revoke that fails while the broker runs is owed the same way
+/// ([`revoke_running`]). An id leaves `App::revoke_owed` only once its revoke is applied (or its row owes
 /// none), so one that fails, or whose task ends any other way, is there for the next sweep.
 pub(crate) async fn revoke_owed(app: &Arc<App>, ids: Vec<i64>) {
     let mut calls = tokio::task::JoinSet::new();
@@ -246,7 +247,7 @@ pub(crate) async fn revoke_owed(app: &Arc<App>, ids: Vec<i64>) {
                 return;
             };
             // Applied by that earlier try, meanwhile.
-            if !app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
+            if !app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
                 return;
             }
             if revoke_again(&app, id).await {
@@ -280,7 +281,7 @@ async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
     if row.status != "running" || !row.revoked {
         return true;
     }
-    match revoke_running(app, &row).await {
+    match revoke_running(app, &row, true).await {
         Ok(_) => true,
         Err(e) => {
             warn!(client = %row.client, sandbox = %row.name, code = e.code, error = %e.message, "a revoke was not applied again; the sandbox may still hold what was revoked");
@@ -289,8 +290,9 @@ async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
     }
 }
 
-/// The running half of a revoke.
-async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerError> {
+/// The running half of a revoke. `retry`: the broker's own later try of one that is owed, whose
+/// failure is in the audit already and adds no row; an operator's failed revoke always has one.
+async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Response, BrokerError> {
     let prev = row.profile.clone();
     let prev_allow = row.allow.clone();
     let prev_grants = row.grant_names();
@@ -332,6 +334,13 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     } else {
         true
     };
+    // A revoke of this session the audit says failed, and none since that it says was applied.
+    let recorded = row.session_id.as_deref().is_some_and(|sid| {
+        app.db().revoke_failure_open(&row.name, sid).unwrap_or_else(|e| {
+            error!(sandbox = %row.name, error = %e, "the audit was not read for an earlier failed revoke");
+            false
+        })
+    });
     let mut answer = json!({
         "sandbox": row.name, "client": row.client, "status": "running",
         "grants": [], "changed": false, "stopped": false,
@@ -341,8 +350,20 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         // closed already, so a revoke asked again could not say what it was on. Names left on the
         // row grant nothing, and that next revoke, or the session's end, clears them.
         let names_cleared = app.db().set_own(row.id, &[]);
+        // A failure whose row was not stored is known by the owed revoke alone.
+        // Names left on the row keep an owed revoke owed, its failure told by this one's row.
+        let failed = {
+            let mut owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner());
+            let failed = owed.get_mut(&row.id).is_some_and(std::mem::take);
+            if names_cleared.is_ok() {
+                owed.remove(&row.id);
+            }
+            failed
+        };
         let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
-        if changed {
+        if recorded || failed {
+            app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_applied(row));
+        } else if changed {
             app.audit(
                 &row.client,
                 Some(&row.name),
@@ -387,6 +408,17 @@ async fn revoke_running(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         // already written (F-12); bring the guest down, its own capabilities with it.
         warn!(sandbox = %row.name, "could not cut network/grants on revoke; stopping the guest instead");
         if !app.stop_fail_closed(row, "control").await {
+            if app.row(row.id).is_ok_and(|now| now.status != "running") {
+                // The runner no longer has the guest (the stop marked it `gone`): nothing holds
+                // the access, and the row is closed, as a stopped sandbox's revoke leaves it.
+                audit_revoked(app, row);
+            } else {
+                // Still owed, to the sweep: the guest may hold what the row says is gone (HS-294).
+                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id, true);
+                if !(retry && recorded) {
+                    app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(row));
+                }
+            }
             return Err(BrokerError::upstream(format!(
                 "the runner would not take the swap, and {} could not be stopped",
                 row.name
@@ -497,6 +529,34 @@ fn revoked_to_deny_all(prev: &str, prev_allow: Option<&str>) -> Value {
     let mut d = profiles::change_keys(&profiles::decode(prev), &profiles::decode_names(prev_allow), &["deny-all".to_string()], &[]);
     d.insert("by".into(), json!("control"));
     Value::Object(d)
+}
+
+/// The audit of a revoke the runner took neither as a cut nor as a stop (HS-294), from the row as
+/// it was before: what the guest may still hold, under `from*`, `grants` and `own`, and never a
+/// `to`, which would read as a change made. A row an earlier revoke closed says nothing of what
+/// the sandbox was on before that one, so its record says `already_revoked` in place of it.
+fn revoke_failed(row: &Row) -> Value {
+    let mut d = json!({"by": "control", "reason": REVOKE_FAILED, "session": row.session_id});
+    if row.revoked {
+        d["already_revoked"] = json!(true);
+    } else {
+        let from = profiles::change_keys(&profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), &[], &[]);
+        for (k, v) in from.into_iter().filter(|(k, _)| k.starts_with("from")) {
+            d[k] = v;
+        }
+        d["grants"] = json!(row.grant_names());
+    }
+    let own = row.own_names();
+    if !own.is_empty() {
+        d["own"] = json!(own);
+    }
+    d
+}
+
+/// The audit of a revoke applied after one that failed: its row is what says when the access
+/// [`revoke_failed`] named ended. What it was is in that row alone.
+fn revoke_applied(row: &Row) -> Value {
+    json!({"by": "control", "reason": REVOKE_APPLIED, "session": row.session_id, "to_profiles": ["deny-all"], "to": "deny-all"})
 }
 
 /// An emergency stop: any running sandbox, from outside the client. A

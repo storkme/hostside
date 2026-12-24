@@ -447,10 +447,14 @@ async fn failed_stop_keeps_own_names_until_revoke_succeeds() {
     assert!(kept(&h, &name).is_some());
     let count: i64 = h.db().query_row("SELECT count(*) FROM audit WHERE sandbox = ?1 AND kind IN ('grants', 'stop') AND json_extract(details, '$.own') IS NOT NULL", [&name], |r| r.get(0)).unwrap();
     assert_eq!(count, 0);
+    // The audit says that it failed and what the guest may still hold (HS-294).
+    let row = last_audit(&h, "profile", &name);
+    assert_eq!((row["reason"].clone(), row["from"].clone(), row["grants"].clone(), row["own"].clone(), row.get("to")), (json!("revoke_failed"), json!("github"), json!(["git.push"]), names(), None), "{row}");
     h.fake.lock().unwrap().fail_on = None;
     let r = revoke(&h, &name).await;
     assert_eq!(r.status, 200, "{}", text(&r));
     assert_eq!(r.json()["own_removed"], names());
+    assert_eq!(last_audit(&h, "profile", &name)["reason"], "revoke_applied");
     assert_eq!(last_audit(&h, "grants", &name)["own_revoked"], names());
     assert!(last_audit(&h, "grants", &name).get("own").is_none());
     assert_eq!(kept(&h, &name), None);

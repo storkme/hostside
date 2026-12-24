@@ -66,6 +66,12 @@ pub mod kind {
     ];
 }
 
+/// The `reason` of a `profile` row for a revoke that was neither cut nor stopped (HS-294): the
+/// guest may still hold the access.
+pub const REVOKE_FAILED: &str = "revoke_failed";
+/// The `reason` of the one for that session's revoke, applied by a later try.
+pub const REVOKE_APPLIED: &str = "revoke_applied";
+
 /// The kind of row a `/v1` call is kept under, by the broker's op: the
 /// calls that ask something of a sandbox. Reads of the table (a sandbox's
 /// GET, the lists, a command's status, its logs) and the notices are not.

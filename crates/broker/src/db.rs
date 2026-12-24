@@ -1859,6 +1859,20 @@ impl Db {
         )
     }
 
+    /// Whether the audit's last word on revoking this session is that it failed (HS-294).
+    pub fn revoke_failure_open(&self, sandbox: &str, sid: &str) -> rusqlite::Result<bool> {
+        let last: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(details, '$.reason') FROM audit WHERE sandbox = ?1 AND kind = 'profile'
+                 AND json_extract(details, '$.session') = ?2 AND json_extract(details, '$.reason') IN (?3, ?4) ORDER BY id DESC LIMIT 1",
+                params![sandbox, sid, crate::audit::REVOKE_FAILED, crate::audit::REVOKE_APPLIED],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(last.as_deref() == Some(crate::audit::REVOKE_FAILED))
+    }
+
     /// A command's row, its end merged into its details.
     pub fn audit_end(&self, cmd: &str, end: &serde_json::Map<String, Value>) -> rusqlite::Result<()> {
         let row: Option<(i64, String)> = self

@@ -392,11 +392,11 @@ async fn pass(app: &Arc<App>, now: i64) {
     notices(app, now);
 }
 
-/// The revokes still owed from the start (`control::revoke_at_start`), once their runner
-/// answers. One whose runner the config no longer has is tried too: that fails, and its log
+/// The revokes still owed, from the start (`control::revoke_at_start`) or an operator's that
+/// failed since, once their runner answers. One whose runner the config no longer has is tried too: that fails, and its log
 /// line is how the operator learns of it.
 async fn revokes_owed(app: &Arc<App>, answered: &HashSet<String>) {
-    let mut owed: Vec<i64> = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    let mut owed: Vec<i64> = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     owed.retain(|id| {
         app.row(*id).is_ok_and(|row| {
             let away = |r: &String| app.runners_map().contains_key(r) && !answered.contains(r);

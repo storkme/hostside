@@ -261,6 +261,67 @@ impl Ended {
 }
 
 impl App {
+    /// The one place an `App` is built, by [`start`] and by the unit tests: from the config and
+    /// its opened database, with nothing in flight. It opens, binds and asks nothing; `start`
+    /// does that with it.
+    fn new(cfg: Config, db: Db) -> Result<App, String> {
+        let secrets = rules::Secrets::new(&cfg.secret_patterns_extra)?;
+        let runners: BTreeMap<String, runner::Runner> = cfg
+            .runners
+            .iter()
+            .map(|(n, r)| (n.clone(), runner::Runner::new(n, &r.socket)))
+            .collect();
+        let notify = cfg
+            .clients
+            .keys()
+            .map(|a| (a.clone(), Notify::new()))
+            .collect();
+        let long = cfg
+            .clients
+            .iter()
+            .map(|(n, a)| {
+                let sem = Arc::new(tokio::sync::Semaphore::new(a.long_calls_max));
+                (n.clone(), sem)
+            })
+            .collect();
+        Ok(App {
+            cfg,
+            db: Mutex::new(db),
+            runners,
+            secrets,
+            metrics: Default::default(),
+            notify,
+            foreign_seen: Default::default(),
+            locks: Default::default(),
+            uploads: Default::default(),
+            watchers: Default::default(),
+            cmd_ended: Notify::new(),
+            grant_due: Notify::new(),
+            ends_due: Mutex::new(HashSet::new()),
+            plain_kills: Default::default(),
+            starting: Default::default(),
+            revoke_owed: Mutex::new(HashSet::new()),
+            creating: Mutex::new(HashSet::new()),
+            uploads_active: Mutex::new(HashMap::new()),
+            long,
+            stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
+            waiting: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            wait_recheck_ms: std::sync::atomic::AtomicU64::new(30_000),
+            #[cfg(feature = "test-hooks")]
+            network_read_ms: std::sync::atomic::AtomicU64::new(sweep::NETWORK_READ_WAIT.as_millis() as u64),
+            #[cfg(feature = "test-hooks")]
+            wait_join_gate: Default::default(),
+            env_locks: Default::default(),
+            healths: Default::default(),
+            counts_seen: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            env_reclaim_gate: Default::default(),
+        })
+    }
+
     pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -2424,61 +2485,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     }
     let db =
         Db::open(&cfg.db_path).map_err(|e| format!("opening {}: {e}", cfg.db_path.display()))?;
-    let secrets = rules::Secrets::new(&cfg.secret_patterns_extra)?;
-    let runners: BTreeMap<String, runner::Runner> = cfg
-        .runners
-        .iter()
-        .map(|(n, r)| (n.clone(), runner::Runner::new(n, &r.socket)))
-        .collect();
-    let notify = cfg
-        .clients
-        .keys()
-        .map(|a| (a.clone(), Notify::new()))
-        .collect();
-    let long = cfg
-        .clients
-        .iter()
-        .map(|(n, a)| {
-            let sem = Arc::new(tokio::sync::Semaphore::new(a.long_calls_max));
-            (n.clone(), sem)
-        })
-        .collect();
-    let app = Arc::new(App {
-        cfg,
-        db: Mutex::new(db),
-        runners,
-        secrets,
-        metrics: Default::default(),
-        notify,
-        foreign_seen: Default::default(),
-        locks: Default::default(),
-        uploads: Default::default(),
-        watchers: Default::default(),
-        cmd_ended: Notify::new(),
-        grant_due: Notify::new(),
-        ends_due: Mutex::new(HashSet::new()),
-        plain_kills: Default::default(),
-        starting: Default::default(),
-        revoke_owed: Mutex::new(HashSet::new()),
-        creating: Mutex::new(HashSet::new()),
-        uploads_active: Mutex::new(HashMap::new()),
-        long,
-        stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
-        waiting: Default::default(),
-        #[cfg(feature = "test-hooks")]
-        resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
-        #[cfg(feature = "test-hooks")]
-        wait_recheck_ms: std::sync::atomic::AtomicU64::new(30_000),
-        #[cfg(feature = "test-hooks")]
-        network_read_ms: std::sync::atomic::AtomicU64::new(sweep::NETWORK_READ_WAIT.as_millis() as u64),
-        #[cfg(feature = "test-hooks")]
-        wait_join_gate: Default::default(),
-        env_locks: Default::default(),
-        healths: Default::default(),
-        counts_seen: Default::default(),
-        #[cfg(feature = "test-hooks")]
-        env_reclaim_gate: Default::default(),
-    });
+    let app = Arc::new(App::new(cfg, db)?);
     app.metrics.add("hostside_orphans_total", &[], 0);
     app.metrics.add("hostside_usage_lost_total", &[], 0);
     app.metrics.set("hostside_foreign_sandboxes", &[], 0);
@@ -2622,9 +2629,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap, HashSet};
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
+    use std::sync::Arc;
 
     use super::App;
     use crate::db::CommandEnd;
@@ -2757,44 +2762,7 @@ mod tests {
             .unwrap();
         let sbx = db.conn.last_insert_rowid();
         db.insert_command("cmd_cs", sbx, "sbx_cs", 1, 1, None, "detached").unwrap();
-        let app = Arc::new(App {
-            cfg,
-            db: Mutex::new(db),
-            runners: BTreeMap::new(),
-            secrets: super::rules::Secrets::new(&[]).unwrap(),
-            metrics: Default::default(),
-            notify: HashMap::new(),
-            foreign_seen: Default::default(),
-            locks: Default::default(),
-            uploads: Default::default(),
-            watchers: Default::default(),
-            cmd_ended: Notify::new(),
-            grant_due: Notify::new(),
-            ends_due: Mutex::new(HashSet::new()),
-            plain_kills: Default::default(),
-            starting: Default::default(),
-            revoke_owed: Mutex::new(HashSet::new()),
-            creating: Mutex::new(HashSet::new()),
-            uploads_active: Mutex::new(HashMap::new()),
-            long: HashMap::new(),
-            stream_linger_ms: std::sync::atomic::AtomicU64::new(super::api::STREAM_LINGER_MS),
-            waiting: Default::default(),
-            #[cfg(feature = "test-hooks")]
-            resume_pause_ms: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(feature = "test-hooks")]
-            wait_recheck_ms: std::sync::atomic::AtomicU64::new(30_000),
-            #[cfg(feature = "test-hooks")]
-            network_read_ms: std::sync::atomic::AtomicU64::new(
-                super::sweep::NETWORK_READ_WAIT.as_millis() as u64,
-            ),
-            #[cfg(feature = "test-hooks")]
-            wait_join_gate: Default::default(),
-            env_locks: Default::default(),
-            healths: Default::default(),
-            counts_seen: Default::default(),
-            #[cfg(feature = "test-hooks")]
-            env_reclaim_gate: Default::default(),
-        });
+        let app = Arc::new(App::new(cfg, db).unwrap());
         (app, sbx)
     }
 

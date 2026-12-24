@@ -682,15 +682,33 @@ pub(crate) mod testing {
     }
 
     /// A port of this host's loopback where nothing listens, for as long as
-    /// this lives: the near end of a connection, held open at both ends, whose
-    /// listener is gone. A connection to it is refused, and no other test can
-    /// be given the port meanwhile. (A listener bound to port 0 and dropped frees its port at
-    /// once for the next binder, which under `cargo test` is now and then
-    /// another test's server. A socket bound and never listening would do on
-    /// Linux; macOS drops what is sent to one, and says nothing.)
+    /// this lives. A connection to it is refused, and no socket that takes
+    /// any port is given this one meanwhile. (A listener bound to port 0 and dropped frees
+    /// its port at once for the next binder, which under `cargo test` is now
+    /// and then another test's server.)
+    ///
+    /// On Linux it is a socket bound and never listening. The near end of a
+    /// connection will not do there: Linux gives its port to a connection to
+    /// elsewhere too, so one to the port itself is now and then (1 in 14,000)
+    /// given that port as its own, and is connected to itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct ClosedPort(tokio::net::TcpSocket);
+    /// On a Mac it is the near end of a connection, held open at both ends,
+    /// whose listener is gone: macOS drops what is sent to a socket that is
+    /// bound and does not listen, and says nothing. It gives a port in use to
+    /// no connection as its own.
+    #[cfg(not(target_os = "linux"))]
     pub(crate) struct ClosedPort(std::net::TcpStream, #[allow(dead_code)] std::net::TcpStream);
 
     impl ClosedPort {
+        #[cfg(target_os = "linux")]
+        pub(crate) fn new() -> ClosedPort {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            ClosedPort(socket)
+        }
+
+        #[cfg(not(target_os = "linux"))]
         pub(crate) fn new() -> ClosedPort {
             let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -995,8 +1013,10 @@ mod tests {
         // (xnu-12377.121.6, bsd/netinet/in_pcb.c, in_pcbbind: "we always use an unused port").
         #[cfg(target_os = "linux")]
         assert!(TcpListener::bind(addr).await.is_err());
-        // And a connection to it is refused.
-        assert_eq!(tokio::net::TcpStream::connect(addr).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        // And a connection to it is refused, each time: none is given the port as its own, and so connected to itself.
+        for _ in 0..20_000 {
+            assert_eq!(std::net::TcpStream::connect(addr).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        }
     }
 
     #[tokio::test]

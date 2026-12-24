@@ -62,20 +62,38 @@ fn short_limits() -> Limits {
 
 const NAMES: [&str; 9] = ["echo.com", "err.com", "none.com", "slow.com", "private.com", "loop.com", "closed.com", "far.com", "hold.com"];
 
-/// A loopback port nothing listens on, for as long as the value lives: the
-/// near end of a connection held open. A connection to it is refused, and no
-/// other test in this binary can be given the port meanwhile. (A listener
-/// bound to port 0 and dropped frees its port at once for the next binder,
-/// which under `cargo test` is now and then another test's server, and the
-/// connection meant to be refused is answered by it. A socket bound and never
-/// listening is refused on Linux, but on a Mac its caller is not answered at
-/// all.) So a test keeps its `ClosedPort` for as long as it uses the port.
+/// A loopback port nothing listens on, for as long as the value lives. A
+/// connection to it is refused, and no socket that takes any port is given
+/// this one meanwhile. (A listener bound to port 0 and dropped frees its port at once
+/// for the next binder, which under `cargo test` is now and then another
+/// test's server, and the connection meant to be refused is answered by it.)
+/// So a test keeps its `ClosedPort` for as long as it uses the port.
+///
+/// On Linux it is a socket bound and never listening: the port of a
+/// connection's near end is given to other connections too, and one to that
+/// very port is now and then connected to itself. On a Mac it is the near end
+/// of a connection: what is sent to a socket that is bound and does not listen
+/// is not answered at all there. (`outbound.rs` of the gateway has the same
+/// two, and a test of them.)
+#[cfg(target_os = "linux")]
+struct ClosedPort {
+    near: tokio::net::TcpSocket,
+}
+#[cfg(not(target_os = "linux"))]
 struct ClosedPort {
     near: std::net::TcpStream,
     _far: std::net::TcpListener,
 }
 
 impl ClosedPort {
+    #[cfg(target_os = "linux")]
+    fn new() -> ClosedPort {
+        let near = tokio::net::TcpSocket::new_v4().unwrap();
+        near.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        ClosedPort { near }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn new() -> ClosedPort {
         let far = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let near = std::net::TcpStream::connect(far.local_addr().unwrap()).unwrap();

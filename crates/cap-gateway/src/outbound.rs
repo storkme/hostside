@@ -987,10 +987,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_closed_port_refuses_a_connection_and_cannot_be_taken() {
+    async fn a_closed_port_refuses_a_connection_and_is_kept() {
         let closed = ClosedPort::new();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, closed.port()));
-        // Another listener, bound as another test's server binds one, cannot have the port.
+        // Another listener cannot have the port. A Mac gives it to one that asks for it by number, with the `SO_REUSEADDR` that
+        // tokio sets; no test does. One that takes any port is given an unused one there, and a connection's counts as used
+        // (xnu-12377.121.6, bsd/netinet/in_pcb.c, in_pcbbind: "we always use an unused port").
+        #[cfg(target_os = "linux")]
         assert!(TcpListener::bind(addr).await.is_err());
         // And a connection to it is refused.
         assert_eq!(tokio::net::TcpStream::connect(addr).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);

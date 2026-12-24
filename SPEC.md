@@ -146,6 +146,9 @@ optional since 2026-12-06, and `"unix"`, the only kind, is its default),
   inherits the client's group, so the broker needs no `CAP_CHOWN`, and the
   socket is mode 0660. The broker reads `SO_PEERCRED` and refuses a peer
   whose uid isn't the configured one.
+  - At its start the broker opens every client's socket, the control socket
+    and the metrics port before it serves any of them. If one cannot be
+    opened it exits with an error that names it, and has taken no call.
   - This uid check is what keeps out **other uids in the client's group**.
   - The uid check does **not** guard against processes that run as the
     client's own uid, such as its children. Against those, the only guard is

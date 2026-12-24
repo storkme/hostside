@@ -2479,8 +2479,9 @@ pub struct Running {
     pub metrics_addr: Option<SocketAddr>,
 }
 
-/// Open the DB, bind every client's listener and the metrics port, re-arm what
-/// the last broker left, start the sweep.
+/// Open the DB, open every listener, then serve them, re-arm what the last broker
+/// left, start the sweep. A listener that cannot be opened is the start's error, and
+/// no call has been taken by then.
 pub async fn start(cfg: Config) -> Result<Running, String> {
     // Before anything is opened or bound: a control socket on a client's uid,
     // unless the config allows it (HS-38).
@@ -2540,22 +2541,41 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     let grant_wait = grant_timer.pass(&app).await;
     tokio::spawn(grant_timer.run(app.clone(), grant_wait));
 
+    // Every listener is opened before one is served. Else a broker about to exit over the
+    // second client's socket has already taken calls from the first, and does so again at each
+    // restart.
+    let mut clients = Vec::new();
     for (name, a) in &app.cfg.clients {
-        let ctx = api::Ctx {
-            app: app.clone(),
-            client: name.as_str().into(),
-            uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.upload_places_basis(name)))),
-        };
         let path = &a.listen.path;
         let uid = a.listen.uid.resolve().map_err(|e| format!("client {name}: {e}"))?;
         let inner = bind_socket(path).map_err(|e| format!("client {name}: {}: {e}", path.display()))?;
-        let listener = PeerChecked {
-            inner,
-            uid,
-            client: name.clone(),
+        clients.push((path, PeerChecked { inner, uid, client: name.clone() }));
+    }
+    let mut control_socket = None;
+    if let Some(c) = &app.cfg.control {
+        let path = &c.listen.path;
+        let uid = c.listen.uid.resolve().map_err(|e| format!("control: {e}"))?;
+        let inner = bind_socket(path).map_err(|e| format!("control: {}: {e}", path.display()))?;
+        control_socket = Some((path, PeerChecked { inner, uid, client: "control".into() }));
+    }
+    let mut metrics = None;
+    if let Some(addr) = app.cfg.metrics_listen {
+        let l = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("metrics {addr}: {e}"))?;
+        let addr = l.local_addr().map_err(|e| e.to_string())?;
+        metrics = Some((addr, l));
+    }
+
+    for (path, listener) in clients {
+        let name = listener.client.clone();
+        let ctx = api::Ctx {
+            app: app.clone(),
+            client: name.as_str().into(),
+            uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.upload_places_basis(&name)))),
         };
         let router = Router::new().fallback(api::handle).with_state(ctx);
-        info!(client = %name, socket = %path.display(), uid, runner = %app.cfg.runner(name), "listening (unix)");
+        info!(client = %name, socket = %path.display(), uid = listener.uid, runner = %app.cfg.runner(&name), "listening (unix)");
         tokio::spawn(serve(listener, router));
     }
 
@@ -2564,15 +2584,8 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     // a client's socket keeps api::handle, and `/control/v1/*` there is a
     // 404. The wall between the two is the bind and the peer's uid, not a
     // check in a handler (H-10).
-    if let Some(c) = &app.cfg.control {
-        let path = &c.listen.path;
-        let uid = c.listen.uid.resolve().map_err(|e| format!("control: {e}"))?;
-        let inner = bind_socket(path).map_err(|e| format!("control: {}: {e}", path.display()))?;
-        let listener = PeerChecked {
-            inner,
-            uid,
-            client: "control".into(),
-        };
+    if let Some((path, listener)) = control_socket {
+        let uid = listener.uid;
         let (_, sharing) = app.cfg.clients_on_control_uid();
         if !sharing.is_empty() {
             // Only with `share_client_uid` (the check at the top of `start`
@@ -2591,11 +2604,8 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     }
 
     let mut metrics_addr = None;
-    if let Some(addr) = app.cfg.metrics_listen {
-        let l = TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("metrics {addr}: {e}"))?;
-        metrics_addr = Some(l.local_addr().map_err(|e| e.to_string())?);
+    if let Some((addr, l)) = metrics {
+        metrics_addr = Some(addr);
         info!(addr = ?metrics_addr, "metrics");
         let m = app.clone();
         let router = Router::new().route(

@@ -216,6 +216,27 @@ async fn a_resume_reads_the_sandboxs_state_before_the_body() {
     refused(&h, TRUSTED, &path, bad(), 400, "broker_bad_request", "body may only contain").await;
 }
 
+/// A guest that ended by itself, before a sweep pass has said so: a resume of a held or a
+/// protected sandbox is refused with its row still `running`; once neither, one records the end.
+#[tokio::test]
+async fn a_resume_of_a_held_or_protected_sandbox_does_not_record_its_guests_end() {
+    let h = start_with(config).await;
+    let s = h.create(TRUSTED, json!({"persistent": true, "grants": []})).await;
+    let path = sb(&s, "/resume");
+    let vm = h.vm_id(&s);
+    h.fake.lock().unwrap().vms.get_mut(&vm).unwrap().state = "stopped".into();
+    for (state, code, says) in [("held = 1", "broker_held", "holds it"), ("held = 0, protected = 1", "broker_protected", "is protected")] {
+        set(&h, &s, state);
+        refused(&h, TRUSTED, &path, json!({}), 409, code, says).await;
+        assert_eq!(h.status_of(&s), "running", "{code}: the end is not recorded");
+    }
+    set(&h, &s, "protected = 0");
+    // Refused for its body, after the end is recorded.
+    let r = h.call(TRUSTED, "POST", &path, Some(json!({"x": 1}))).await;
+    assert_eq!((r.status, r.code().as_str()), BAD, "{}", text(&r));
+    assert_eq!(h.status_of(&s), "stopped", "the end is recorded before the body is judged");
+}
+
 #[tokio::test]
 async fn a_resume_of_a_running_sandbox_is_judged_in_order() {
     let h = start_with(config).await;

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -359,7 +359,7 @@ impl ProxyProcess {
     /// Starts the proxy with the first policy line, from the spawner's thread.
     pub async fn start(spawner: &Spawner, spec: ProxySpec, policy: &Policy) -> Result<ProxyProcess, ProxyError> {
         let ProxySpec { path, own, tls_name_check, uid, gid, listener, bounds } = spec;
-        let mut cmd = Command::new(&path);
+        let mut cmd = bounds.command(&path);
         for prefix in &own {
             cmd.arg("--own").arg(prefix);
         }
@@ -462,6 +462,11 @@ impl ProxyProcess {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pidfd(&self) -> Arc<Pidfd> {
+        self.pidfd.clone()
     }
 
     /// The proxy's end, as a watch: `Some` once it has exited.

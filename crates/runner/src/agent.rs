@@ -1,6 +1,6 @@
-//! The runner's own two connections to the agent (docs/engine.md, *What the
+//! The runner's own connections to the agent (docs/engine.md, *What the
 //! host does with this*): the readiness probe, which reads the `ready`
-//! frame, and `halt`, which awaits `halting`. The runner links no parser of
+//! frame, `halt`, which awaits `halting`, and on a Mac the guest's clock, set by a command. The runner links no parser of
 //! a guest's bytes (H-8): what is parsed here is the agent's own small JSON,
 //! bounded at [`PROBE_FRAME_MAX`] and read from connections the runner opens
 //! itself; `open` relays without reading. The frame's header and the type
@@ -72,12 +72,16 @@ pub struct Endpoint {
     /// The process's descriptor, when the runner holds one: the peer's pid is checked to be
     /// still that process's (not reaped, so not reused) after `SO_PEERCRED` named it.
     pub pidfd: Option<Arc<os::Pidfd>>,
+    /// Whether the socket is one door to every vsock port, which is asked for one by `CONNECT`
+    /// (Firecracker's), or the agent's own already.
+    pub handshake: bool,
 }
 
 impl Endpoint {
     /// A socket served by this very process, as this process's uid: the fake guests' and the tests'.
     pub fn own(path: PathBuf) -> Endpoint {
-        Endpoint { path, pid: std::process::id(), uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() }, pidfd: None }
+        // SAFETY: `getuid` and `getgid` take nothing, touch no memory and cannot fail.
+        Endpoint { path, pid: std::process::id(), uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() }, pidfd: None, handshake: true }
     }
 }
 
@@ -179,6 +183,9 @@ pub async fn connect(ep: &Endpoint, limit: Duration) -> Result<Conn, AgentError>
     .await?;
     let stream = UnixStream::from_std(std_stream)?;
     let mut conn = Conn { stream };
+    if !ep.handshake {
+        return Ok(conn);
+    }
     let line = format!("CONNECT {AGENT_PORT}\n");
     bounded(limit, "the CONNECT handshake", async {
         conn.stream.write_all(line.as_bytes()).await?;
@@ -255,6 +262,35 @@ pub async fn halt(ep: &Endpoint, connect_limit: Duration, ack: Duration) -> Resu
         return Err(AgentError::Bad("a frame other than halting answered halt"));
     }
     Ok(())
+}
+
+/// Its line, its exit, and room to spare.
+#[cfg(target_os = "macos")]
+const DATE_FRAMES: usize = 16;
+
+/// The guest's clock set to the host's, by the image's `date` as root: a command like any other, so
+/// the agent needs no message for it. Its exit is awaited, and that it was 0 is all that is read of it.
+/// A guest's root may have put a program of its own in the agent's place: it gets [`DATE_FRAMES`] frames, no more.
+#[cfg(target_os = "macos")]
+pub async fn set_clock(ep: &Endpoint, limit: Duration) -> Result<(), AgentError> {
+    let mut conn = connect(ep, limit).await?;
+    read_ready(&mut conn.stream, limit).await?;
+    bounded(limit, "date's exit", async {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| AgentError::Bad("the host's clock is before 1970"))?;
+        let body = format!(r#"{{"argv":["date","-s","@{}.{:03}"],"cwd":"/","uid":0}}"#, now.as_secs(), now.subsec_millis());
+        let mut exec = Vec::new();
+        frame::write(&mut exec, ty::EXEC, body.as_bytes())?;
+        conn.stream.write_all(&exec).await?;
+        for _ in 0..DATE_FRAMES {
+            match read_frame(&mut conn.stream, limit).await? {
+                (ty::EXIT, said) if said.windows(7).any(|w| w == br#"code":0"#) => return Ok(()),
+                (ty::EXIT, _) | (ty::ERROR, _) => return Err(AgentError::Bad("the guest's date did not set it")),
+                _ => {}
+            }
+        }
+        Err(AgentError::Bad("more frames than the guest's date has"))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -338,6 +374,24 @@ mod tests {
         assert_eq!(ready.boot_ms, Some(12));
         drop(conn);
         assert_eq!(h.await.unwrap(), b"CONNECT 2500\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_guest_that_answers_the_clock_without_end_is_left_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = async |n: usize, rest: Vec<u8>| {
+            let vsock = dir.path().join(format!("v{n}.sock"));
+            let h = fake(&vsock, [b"OK 2500\n".to_vec(), ready_frame("rw"), framed(ty::STDOUT, b"x").repeat(n), rest].concat());
+            let since = std::time::Instant::now();
+            let r = set_clock(&Endpoint::own(vsock.clone()), Duration::from_secs(20)).await;
+            assert!(since.elapsed() < Duration::from_secs(10), "at once, not at the limit");
+            h.abort();
+            r
+        };
+        clock(1, framed(ty::EXIT, br#"{"code":0}"#)).await.unwrap();
+        let e = clock(1000, Vec::new()).await.unwrap_err();
+        assert!(matches!(e, AgentError::Bad("more frames than the guest's date has")), "{e}");
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@
 //! `halt`), [`proxy`] (the proxy's process), [`console`] (the serial port),
 //! [`kept`] (what a delete keeps: the console, for the broker's retention),
 //! [`spawner`] (the one thread that forks), [`meta`] (the record),
-//! [`launcher`] (what boots a guest, and the fake), [`firecracker`] (the real one), [`runtime`] (turns,
+//! [`launcher`] (what boots a guest, and the fake), [`firecracker`] (the real one; `helper` on a Mac), [`runtime`] (turns,
 //! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface),
 //! [`uids_lock`] (the range of capability uids, held from the start to the exit).
 
@@ -22,18 +22,25 @@ pub mod build_stamp;
 pub mod agent;
 pub mod api;
 pub mod cap;
+#[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod config;
 pub mod console;
 pub mod error;
+#[cfg(target_os = "linux")]
 pub mod firecracker;
+#[cfg(target_os = "macos")]
+pub mod helper;
 pub mod id;
 pub mod image;
 pub mod jail;
 pub mod kept;
 pub mod launcher;
+#[cfg(target_os = "linux")]
 pub mod linux;
 pub mod os;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod meta;
 pub mod proxy;
 pub mod records;

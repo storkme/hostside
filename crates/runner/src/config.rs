@@ -89,7 +89,7 @@ fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf,
             continue;
         }
         if st.uid != 0 {
-            problems.push(format!("state_dir: {} is owned by uid {}, not root; run: chown root:root {}", dir.display(), st.uid, dir.display()));
+            problems.push(format!("state_dir: {} is owned by uid {}, not root; run: chown {ROOT} {}", dir.display(), st.uid, dir.display()));
         }
         if dir == resolved {
             if st.mode & 0o077 != 0 {
@@ -111,6 +111,9 @@ fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf,
     }
     Some((resolved, state))
 }
+
+/// Root and its group, as `chown` takes them.
+const ROOT: &str = if cfg!(target_os = "macos") { "root:wheel" } else { "root:root" };
 
 /// The most vCPUs `limits.vcpus_max` may be. hostsided's budgets may ask for
 /// as many (`hostsided::config::MAX_VCPUS`); hostside-check's test holds the
@@ -287,9 +290,14 @@ pub struct Config {
     pub listen: Listen,
     /// `/var/lib/hostside-runner`: the records and disks (`vms/<id>/`), the jails (`jail/`).
     pub state_dir: PathBuf,
+    #[cfg(target_os = "linux")]
     pub jailer: PathBuf,
     /// The Firecracker binary, at a file named `firecracker`: the jailer names the jail after it.
+    #[cfg(target_os = "linux")]
     pub firecracker: PathBuf,
+    /// `hostside-vm`, one process of which runs each guest: a Mac's place of the two above.
+    #[cfg(target_os = "macos")]
+    pub vm_helper: PathBuf,
     pub proxy: PathBuf,
     pub kernel: PathBuf,
     pub image: PathBuf,
@@ -457,8 +465,12 @@ impl Config {
         Config {
             listen: Listen { path: listen_path, uid: "0".into() },
             state_dir,
+            #[cfg(target_os = "linux")]
             jailer: "/nonexistent/jailer".into(),
+            #[cfg(target_os = "linux")]
             firecracker: "/nonexistent/firecracker".into(),
+            #[cfg(target_os = "macos")]
+            vm_helper: "/nonexistent/hostside-vm".into(),
             proxy: "/nonexistent/hostside-proxy".into(),
             kernel: "/nonexistent/vmlinux".into(),
             image: "/nonexistent/sandbox-base.ext4".into(),
@@ -747,15 +759,13 @@ impl Config {
                 problems.push(format!("own_addresses: {p:?} is not a prefix like 10.0.0.0/8"));
             }
         }
-        for (name, path) in [
-            ("jailer", &self.jailer),
-            ("firecracker", &self.firecracker),
+        for (name, path) in self.vmm_programs().into_iter().chain([
             ("proxy", &self.proxy),
             ("kernel", &self.kernel),
             ("image", &self.image),
             ("state_dir", &self.state_dir),
             ("listen.path", &self.listen.path),
-        ] {
+        ]) {
             if !path.is_absolute() {
                 problems.push(format!("{name}: {} is not an absolute path", path.display()));
             }
@@ -794,8 +804,25 @@ impl Config {
         }
     }
 
+    /// What runs a guest on this system, by its keys.
+    #[cfg(target_os = "linux")]
+    fn vmm_programs(&self) -> Vec<(&'static str, &PathBuf)> {
+        vec![("jailer", &self.jailer), ("firecracker", &self.firecracker)]
+    }
+    #[cfg(target_os = "macos")]
+    fn vmm_programs(&self) -> Vec<(&'static str, &PathBuf)> {
+        vec![("vm_helper", &self.vm_helper)]
+    }
+
+    /// No rule of a Mac's.
+    #[cfg(target_os = "macos")]
+    fn firecracker_name_problem(&self) -> Option<String> {
+        None
+    }
+
     /// The jailer names the jail after the firecracker binary's file name: a rule of the path as
     /// written, which needs no host.
+    #[cfg(target_os = "linux")]
     fn firecracker_name_problem(&self) -> Option<String> {
         self.firecracker.file_name().map(|n| n != "firecracker").unwrap_or(true).then(|| {
             format!(
@@ -805,8 +832,17 @@ impl Config {
         })
     }
 
+    /// The sockets' paths are bounded by sockaddr_un (104 bytes with its NUL on a Mac), and are
+    /// beside the state directory there.
+    #[cfg(target_os = "macos")]
+    fn socket_path_problem(&self) -> Option<String> {
+        let longest = crate::helper::jail_of(&self.state_dir, &"x".repeat(40)).vsock;
+        (longest.as_os_str().len() > 103).then(|| format!("state_dir: {} is too long: a guest's socket path would exceed 103 bytes", self.state_dir.display()))
+    }
+
     /// The vsock socket's path is bounded by sockaddr_un (108 bytes with its NUL): a rule of the
     /// path as written, which needs no host.
+    #[cfg(target_os = "linux")]
     fn socket_path_problem(&self) -> Option<String> {
         let longest = self
             .state_dir
@@ -825,7 +861,7 @@ impl Config {
     /// hold, and every path is passed over, said to `off` by its key, with no look at what is
     /// there (whether it is, whose, its mode, its filesystem and what is free on it).
     fn check_files_off_host(&self, off: &OffHost, problems: &mut Vec<String>, report: &mut Vec<String>) {
-        for key in ["jailer", "firecracker", "proxy", "kernel", "image"] {
+        for key in self.vmm_programs().iter().map(|(key, _)| *key).chain(["proxy", "kernel", "image"]) {
             off.skip(key);
         }
         if self.cap_front.is_some() {
@@ -836,13 +872,9 @@ impl Config {
         }
         off.skip("state_dir");
         // What the host's stat refuses from the path's bytes alone (a NUL) is refused here too.
-        let mut paths: Vec<(String, &PathBuf)> = vec![
-            ("jailer".into(), &self.jailer),
-            ("firecracker".into(), &self.firecracker),
-            ("proxy".into(), &self.proxy),
-            ("kernel".into(), &self.kernel),
-            ("image".into(), &self.image),
-        ];
+        let mut paths: Vec<(String, &PathBuf)> = self.vmm_programs().into_iter().chain([("proxy", &self.proxy), ("kernel", &self.kernel), ("image", &self.image)])
+            .map(|(key, path)| (key.into(), path))
+            .collect();
         paths.extend(self.cap_front.iter().map(|p| ("cap_front".to_string(), p)));
         paths.extend(self.bundles.iter().map(|(n, p)| (format!("bundles.{n}"), p)));
         paths.push(("state_dir".into(), &self.state_dir));
@@ -857,13 +889,13 @@ impl Config {
     }
 
     fn check_files(&self, defaulted: &[&'static str], problems: &mut Vec<String>, report: &mut Vec<String>) {
-        let mut file_checks: Vec<(String, &PathBuf, bool, bool, Option<u32>)> = vec![
-            ("jailer".into(), &self.jailer, true, true, None),
-            ("firecracker".into(), &self.firecracker, true, true, None),
+        let mut file_checks: Vec<(String, &PathBuf, bool, bool, Option<u32>)> =
+            self.vmm_programs().into_iter().map(|(key, path)| (key.into(), path, true, true, None)).collect();
+        file_checks.extend([
             ("proxy".into(), &self.proxy, true, true, None),
             ("kernel".into(), &self.kernel, false, false, None),
             ("image".into(), &self.image, false, false, None),
-        ];
+        ]);
         if let Some(cap_front) = &self.cap_front {
             file_checks.push(("cap_front".into(), cap_front, true, true, None));
         }
@@ -912,6 +944,21 @@ impl Config {
         problems.extend(self.firecracker_name_problem());
         let Some((resolved_state, state)) = check_state_path(&self.state_dir, problems) else { return };
         report.push(format!("state_dir: {} (mode {:o})", self.state_dir.display(), state.mode));
+        #[cfg(target_os = "macos")]
+        {
+            let helper = crate::helper::real(&self.vm_helper);
+            problems.extend(not_walkable("state_dir", &resolved_state));
+            problems.extend(not_walkable("vm_helper", &helper));
+            if resolved_state.to_str().is_none_or(|p| p.contains(['"', '\\'])) {
+                problems.push(format!("state_dir: {} has a character the helper's Seatbelt profile cannot hold", resolved_state.display()));
+            }
+            if !resolved_state.parent().is_some_and(|above| os::stat(above).is_ok_and(|st| st.dev == state.dev)) {
+                problems.push(format!("state_dir: {} is a volume's top: the guests' directories are beside it and hard-link its disks, so give a directory in the volume", resolved_state.display()));
+            }
+            if os::stat(&helper).is_ok_and(|st| st.mode & 0o011 != 0o011) {
+                problems.push(format!("vm_helper: {} must be everybody's to execute (chmod go+x): it runs as each guest's uid", helper.display()));
+            }
+        }
         let mut same_fs: Vec<(String, &PathBuf)> = vec![
             ("kernel".into(), &self.kernel),
             ("image".into(), &self.image),
@@ -955,6 +1002,15 @@ impl Config {
         }
         report.extend(self.warnings().into_iter().map(|w| format!("warning: {w}")));
     }
+}
+
+/// The first directory above `path` that a guest's uid may not walk through: it reaches the helper
+/// and its own files, which are beside the state directory (`helper::jail_of`), under its own uid.
+/// The group's bit too: a slot's gid may be the directory's.
+#[cfg(target_os = "macos")]
+fn not_walkable(key: &str, path: &Path) -> Option<String> {
+    let shut = path.ancestors().skip(1).find(|d| !os::stat(d).is_ok_and(|st| st.mode & 0o011 == 0o011))?;
+    Some(format!("{key}: {} must be everybody's to walk through (chmod go+x): each guest's uid passes it", shut.display()))
 }
 
 fn valid_prefix(p: &str) -> bool {
@@ -1053,11 +1109,21 @@ mod tests {
 
     // Root's positive checks need trusted ancestors; /tmp is deliberately not trusted.
     fn test_dir() -> tempfile::TempDir {
-        if os::is_root() { tempfile::tempdir_in("/root").unwrap() } else { tempfile::tempdir().unwrap() }
+        // (On a Mac these run as a user, as in CI: there is no such place for root's there.)
+        // Its real path, as the checks say it: a Mac's $TMPDIR is behind a symlink.
+        tempfile::tempdir_in(if os::is_root() { "/root".into() } else { std::env::temp_dir().canonicalize().unwrap() }).unwrap()
+    }
+
+    /// A config with Linux's two programs as this system's: on a Mac one, of the second's path.
+    fn here(linux: String) -> String {
+        if !cfg!(target_os = "macos") {
+            return linux;
+        }
+        linux.lines().filter(|l| !l.starts_with("jailer = ")).map(|l| l.replace("firecracker = ", "vm_helper = ") + "\n").collect()
     }
 
     fn text() -> String {
-        String::from(
+        here(String::from(
             r#"
 listen = { path = "/run/hostside-runner/api.sock", uid = "hostsided" }
 state_dir = "/var/lib/hostside-runner"
@@ -1070,7 +1136,7 @@ vm_uid_base = 900000
 proxy_uid_base = 910000
 slots = 8
 "#
-        )
+        ))
     }
 
     #[test]
@@ -1203,10 +1269,10 @@ slots = 8
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let t = format!(
+        let t = here(format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
-        );
+        ));
         let cfg: Config = toml::from_str(&t).unwrap();
         let report = cfg.check();
         // The check tried its link in the state directory and removed it: nothing is there.
@@ -1217,6 +1283,9 @@ slots = 8
             // Not root, the five files and state directory are ours.
             let problems = report.unwrap_err();
             assert!(problems.iter().filter(|p| p.contains("not root")).count() >= 6, "{problems:?}");
+        }
+        if cfg!(target_os = "macos") {
+            return; // no jail there is named after a program
         }
         std::fs::write(bin.join("fc"), b"#!").unwrap();
         let t2 = t.replace("bin/firecracker\"", "bin/fc\"");
@@ -1359,10 +1428,10 @@ slots = 8
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let base = format!(
+        let base = here(format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
-        );
+        ));
 
         let seven_days = format!("{base}\n[limits]\nmax_lifetime_secs = 604800\n");
         let cfg: Config = toml::from_str(&seven_days).unwrap();
@@ -1411,10 +1480,10 @@ slots = 8
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let base = format!(
+        let base = here(format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
-        );
+        ));
 
         // Bad bundle id and relative path refused before stat.
         let bad_id: Config = toml::from_str(&format!("{base}\n[bundles]\nBad_Id = {:?}\n", bundle)).unwrap();
@@ -1484,10 +1553,10 @@ slots = 8
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let base = format!(
+        let base = here(format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
-        );
+        ));
 
         // Partial cap config (including missing cap_service_uid) is refused.
         let partial: Config = toml::from_str(&format!("{base}\ncap_front = {:?}\n", bin.join("hostside-gateway-front"))).unwrap();
@@ -1561,7 +1630,7 @@ slots = 8
         }
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         if os::is_root() { os::chown(&state, 12345, 12345).unwrap(); }
-        assert!(cfg.check().unwrap_err().iter().any(|p| p.contains(&format!("chown root:root {}", state.display()))));
+        assert!(cfg.check().unwrap_err().iter().any(|p| p.contains(&format!("chown {ROOT} {}", state.display()))));
         if os::is_root() { os::chown(&state, 0, 0).unwrap(); }
         let link = dir.path().join("state-link");
         symlink("state", &link).unwrap();
@@ -1627,10 +1696,10 @@ slots = 8
         let state = dir.join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        format!(
+        here(format!(
             "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
             state, bin.join("jailer"), bin.join("firecracker"), bin.join("hostside-proxy"), kernel, image
-        )
+        ))
     }
 
     /// `[limits]` too small for the state filesystem to be warned about: appended after the keys a

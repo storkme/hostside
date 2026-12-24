@@ -701,6 +701,47 @@ unit's subtree, and where that is not there (a runner killed
 outright, the proof's docker), the next runner's start kills whatever still
 runs in the stale cgroups (`cgroup.kill`) before it removes them.
 
+### On a Mac
+
+*Not released: nothing installs it yet.* The same runner, API and state, with another way to run a guest. macOS has no
+Firecracker, no jailer and no cgroups, so each guest is one process of `hostside-vm` (`crates/vm`, libkrun on
+Hypervisor.framework), and [its contract](../crates/vm/CONTRACT.md) says what the two hold each other to. There is one
+way on each system and so no setting for it: a Mac's `runner.toml` has `vm_helper`, the path of `hostside-vm`, where
+Linux's has `jailer` and `firecracker`, and each refuses the other's.
+
+| what holds it | on Linux | on a Mac |
+|---|---|---|
+| who a guest's VMM is | a uid of its own, in the jailer's chroot | a uid of its own, in a Seatbelt profile that names its disks and its three sockets |
+| the proxy and the front | a uid of its own, no capabilities, `no_new_privs` | a uid of its own, in a Seatbelt profile |
+| memory | `memory.max` | `taskpolicy -m`: the kernel kills what passes it. A page that the guest and a device both touched counts twice, so the VMM's limit there is twice the guest's memory and overhead; the runner's look (below) counts each page once, and holds it to the guest's memory and overhead |
+| CPU, tasks | `cpu.max`, `pids.max` | the runner looks four times a second and kills what over ten seconds used more than its guest's CPUs and two for the devices (two in all for the proxy and the front), or, for a VMM, has more threads than its guest's CPUs and 32 (64 in all for the proxy and the front): it bounds how long, not how much at once. |
+| the disk's size | Firecracker, in its jail | `RLIMIT_FSIZE`, set before the VMM starts, and the same look |
+| the runner's end | the parent-death signal, the unit's cgroup | the VMM holds a pipe of the runner's, and ends with it |
+| what a dead runner left | its cgroups are killed | every process of the slots' uids is |
+
+The guests' directories are in `<state_dir>.vm`, beside the state directory and on its volume, and each guest's uid must be
+able to walk there and to `vm_helper`; `--check-config` says which directory is shut. The state directory stays `0700`.
+
+**One runner for its uids.** A starting runner ends whatever runs under its slots' uids, so it first takes a lock on all of
+them (the guests', the proxies', the fronts') in `/private/var/run/runner-uids.lock`; a second runner over any of them is refused.
+
+**Mach messages.** One that a process queues to itself is the kernel's memory, which no limit counts: gigabytes in under a second.
+The proxy and the front may send none. The VMM needs them to start its VM, and gives them up for good before the guest's first read of a disk, when
+our kernel alone has run. No command is sent before it has said so, and a boot without that word fails.
+
+**The guest's clock.** It stands still while the Mac sleeps. The runner compares the Mac's clock with one that also stops in sleep, once
+a second, and where they have moved half a second apart it sets the guest's, by the image's `date` as root.
+
+**Not held on a Mac.** A VMM that has been taken over can hold up to twice its guest's memory and `vmm_overhead_mib` until the runner's next
+look, a quarter of a second at most on a Mac that is not overloaded. The runner's count leaves out what the kernel holds for a process's pipes,
+sockets and event queues: about 150 MiB was seen left out, in a trial outside the profile, and the system's own limits are what bounds it. The
+buffers of sockets come from one pool for the whole Mac, so a VMM that takes many can slow the network of the Mac and of the other guests
+until it ends. A runner that is killed outright: a VMM, a proxy or a front ends with the runner's pipe, but one that has been taken over can stay,
+with no look at what it uses, until the next runner starts and ends whatever runs under its uids. The local network: a taken-over proxy can reach its port 443, which the
+runner's own address rules refuse only while the proxy is honest. The profiles list system calls by number, as they were seen on
+macOS 27.3, the one version they were tried on: on another the runner says so when it starts, and in the error of a boot that fails.
+There the VMM's refuses 334 of the 423 calls tried, and lets 36 through.
+
 ### Config (`/etc/hostside/runner.toml`)
 
 ```toml

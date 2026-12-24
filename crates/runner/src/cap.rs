@@ -33,7 +33,7 @@ use std::io;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -147,7 +147,7 @@ pub struct CapFrontProcess {
 impl CapFrontProcess {
     pub async fn start(spawner: &Spawner, spec: CapFrontSpec) -> Result<CapFrontProcess, CapFrontError> {
         let CapFrontSpec { path, front_sock, uid, gid, listener, bounds } = spec;
-        let mut cmd = Command::new(&path);
+        let mut cmd = bounds.command(&path);
         cmd.arg("--front").arg(&front_sock);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // No environment: nothing of the runner's own reaches the front.
@@ -223,6 +223,11 @@ impl CapFrontProcess {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pidfd(&self) -> Arc<Pidfd> {
+        self.pidfd.clone()
     }
 
     pub fn exit_watch(&self) -> watch::Receiver<Option<Option<ExitStatus>>> {

@@ -716,7 +716,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// `cp --reflink=auto --sparse=always` of a stopped guest's disk, holding its turn for the copy.
+    /// `cp --reflink=auto --sparse=always` (on a Mac `cp -c`) of a stopped guest's disk, holding its turn for the copy.
     async fn copy_disk(&self, source_id: &str, to: &Path, grow_to: Option<u64>) -> Result<u64, ApiError> {
         let src = self.get(source_id)?;
         let _turn = self.turn_of(&src).await?;
@@ -737,8 +737,12 @@ impl Runtime {
                 return Err(ApiError::bad_request(format!("the copy is smaller than its source: the source is {} MiB", size.div_ceil(1 << 20))));
             }
         }
-        let mut cmd = tokio::process::Command::new("cp");
-        cmd.arg("--reflink=auto").arg("--sparse=always").arg(&from).arg(to);
+        #[cfg(target_os = "linux")]
+        let (cp, how): (_, &[&str]) = ("cp", &["--reflink=auto", "--sparse=always"]);
+        #[cfg(target_os = "macos")]
+        let (cp, how): (_, &[&str]) = ("/bin/cp", &["-c"]); // a clone, on APFS: at once, and no space until one of the two is written; elsewhere cp copies
+        let mut cmd = tokio::process::Command::new(cp);
+        cmd.args(how).arg(&from).arg(to);
         cmd.kill_on_drop(true); // a copy that outlives its limit is killed, not left to fill the disk
         let copy = tokio::time::timeout(Duration::from_secs(600), cmd.output());
         match copy.await {

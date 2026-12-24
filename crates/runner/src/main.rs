@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use hostside_runner::api;
 use hostside_runner::config::Config;
+#[cfg(target_os = "linux")]
 use hostside_runner::firecracker::RealLauncher;
+#[cfg(target_os = "macos")]
+use hostside_runner::helper::HelperLauncher;
 use hostside_runner::launcher::Launcher;
 use hostside_runner::runtime::{Runtime, STOP_BOUND};
 
@@ -92,6 +95,14 @@ fn main() {
             std::process::exit(1);
         }
     }
+    #[cfg(target_os = "macos")]
+    match hostside_runner::uids_lock::take_slots(&cfg) {
+        Ok(locks) => std::mem::forget(locks),
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hostside-runner").build().expect("the tokio runtime");
     runtime.block_on(serve(cfg));
     // Not waited for without end: a blocking task still at work would hold the exit past the
@@ -106,6 +117,7 @@ fn usage(msg: &str) -> ! {
 
 async fn serve(cfg: Config) {
     let cfg = Arc::new(cfg);
+    #[cfg(target_os = "linux")]
     let cg = match hostside_runner::cgroup::Cgroups::setup() {
         Ok(cg) => cg,
         Err(e) => {
@@ -122,6 +134,9 @@ async fn serve(cfg: Config) {
     };
     let refused = listener.refused.clone();
     let (spawner, _spawner_thread) = hostside_runner::spawner::Spawner::new();
+    #[cfg(target_os = "macos")]
+    let launcher: Arc<dyn Launcher> = Arc::new(HelperLauncher::new(cfg.clone(), spawner));
+    #[cfg(target_os = "linux")]
     let launcher: Arc<dyn Launcher> = Arc::new(RealLauncher { cfg: cfg.clone(), cg, spawner });
     let rt = Runtime::new(cfg.clone(), launcher);
     rt.reconcile();

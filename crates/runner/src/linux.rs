@@ -76,6 +76,10 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    pub fn command(&self, program: &Path) -> std::process::Command {
+        std::process::Command::new(program)
+    }
+
     /// # Safety
     ///
     /// Called from `ProxyDrop::apply`, in the forked child before its exec alone, where

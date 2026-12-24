@@ -6,6 +6,7 @@
 use std::path::Path;
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "the examples are configs of a Linux host, whose keys a Mac's runner refuses")]
 fn every_example_is_a_config_the_runner_reads() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut seen = 0;

@@ -60,7 +60,7 @@ STEPS=(
   "python3 scripts/unsafe_ratchet.py"
   "scripts/tests_in_memory.sh cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
-  "cargo check -p hostside -p hostside-proxy -p hostside-gateway-front -p hostside-vm --target aarch64-apple-darwin --locked"
+  "cargo check -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway-front -p hostside-vm --target aarch64-apple-darwin --locked"
   "cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp"
   "cargo check --locked --target aarch64-unknown-linux-musl -p hostside --bin hostside-pty"
 )

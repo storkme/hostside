@@ -444,7 +444,7 @@ pub struct RealGuest {
 impl RealGuest {
     /// The agent's socket and who must be listening there: the guest's Firecracker, as its slot's uid.
     fn endpoint(&self) -> agent::Endpoint {
-        agent::Endpoint { path: self.jail.vsock.clone(), pid: self.pid, uid: self.slot.vm_uid, gid: self.slot.vm_uid, pidfd: Some(self.pidfd.clone()) }
+        agent::Endpoint { path: self.jail.vsock.clone(), pid: self.pid, uid: self.slot.vm_uid, gid: self.slot.vm_uid, pidfd: Some(self.pidfd.clone()), handshake: true }
     }
 
     /// A boot that failed after the process started: SIGKILL (through the pidfd: a process that

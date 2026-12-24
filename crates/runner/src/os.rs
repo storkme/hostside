@@ -2,7 +2,8 @@
 //! filesystem's free space, a user's uid, and the drop to a side process's uid in a forked child
 //! before its exec (where nothing may allocate or take a lock: everything the child needs is
 //! prepared here, in the parent, as plain bytes). What is the same on every Unix is here; what
-//! only Linux has is in [`crate::linux`], and is reached by the same name through this module.
+//! differs is in [`crate::linux`] and [`crate::macos`], under the same names, and is reached
+//! through this module.
 
 use std::ffi::CString;
 use std::io;
@@ -11,7 +12,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 
-pub use crate::linux::{bind_unix_private, connect_unix_as, fsuid_now, hypervisor_present, mem_available, peer_cred, proc_uid, Bounds, Pidfd, Privileges};
+#[cfg(target_os = "linux")]
+use crate::linux as system;
+#[cfg(target_os = "macos")]
+use crate::macos as system;
+
+pub use system::{bind_unix_private, connect_unix_as, fsuid_now, hypervisor_present, mem_available, peer_cred, proc_uid, Bounds, Pidfd, Privileges};
 
 pub fn cstr(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_encoded_bytes())
@@ -101,7 +107,8 @@ fn stat_inner(path: &Path, follow: bool) -> io::Result<Stat> {
         dev: st.st_dev as u64,
         uid: st.st_uid,
         gid: st.st_gid,
-        mode: st.st_mode & 0o7777,
+        #[allow(clippy::unnecessary_cast)] // u16 on a Mac
+        mode: st.st_mode as u32 & 0o7777,
         size: st.st_size as u64,
         blocks: st.st_blocks as u64,
         kind: if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
@@ -216,7 +223,7 @@ pub struct ProxyDrop {
     pub gid: u32,
     /// The listener, already bound by the runner: it becomes fd 3.
     pub fd3: RawFd,
-    /// What holds its memory, CPU and tasks.
+    /// What holds its memory, and on Linux its CPU and tasks.
     pub bounds: Bounds,
     /// The runner's pid: the child checks the parent is still this.
     pub parent_pid: libc::pid_t,
@@ -381,7 +388,7 @@ impl Dir {
 
     /// The mode and the owner of the entry `name`, never through a symlink.
     pub fn set_entry(&self, name: &str, mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
-        crate::linux::set_entry(self.fd(), &cname(name)?, mode, owner)
+        system::set_entry(self.fd(), &cname(name)?, mode, owner)
     }
 
     /// A new file at `name` (`O_CREAT | O_EXCL | O_NOFOLLOW`: nothing may be there), written whole.

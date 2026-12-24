@@ -36,7 +36,7 @@ fn base_with_files(dir: &Path) -> String {
     let state = dir.join("state");
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    format!(
+    let linux = format!(
         "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 8\n",
         state,
         bin.join("jailer"),
@@ -44,7 +44,12 @@ fn base_with_files(dir: &Path) -> String {
         bin.join("hostside-proxy"),
         kernel,
         image
-    )
+    );
+    if !cfg!(target_os = "macos") {
+        return linux;
+    }
+    // One program in the place of two.
+    linux.lines().filter(|l| !l.starts_with("jailer = ")).map(|l| l.replace("firecracker = ", "vm_helper = ") + "\n").collect()
 }
 
 /// `[limits]` too small for the state filesystem to be warned about: no `warning:` line.

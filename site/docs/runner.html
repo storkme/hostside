@@ -710,6 +710,31 @@ What ends a guest whose runner died is its cgroup: systemd's SIGKILL of the
 unit's subtree, and where that is not there (a runner killed
 outright, the proof's docker), the next runner's start kills whatever still
 runs in the stale cgroups (<code>cgroup.kill</code>) before it removes them.</p>
+<h3 id="on-a-mac">On a Mac</h3>
+<p><em>Not released: nothing installs it yet.</em> The same runner, API and state, with another way to run a guest. macOS has no
+Firecracker, no jailer and no cgroups, so each guest is one process of <code>hostside-vm</code> (<code>crates/vm</code>, libkrun on
+Hypervisor.framework), and <a href="https://github.com/storkme/hostside/blob/main/crates/vm/CONTRACT.md">its contract</a> says what the two hold each other to. There is one
+way on each system and so no setting for it: a Mac's <code>runner.toml</code> has <code>vm_helper</code>, the path of <code>hostside-vm</code>, where
+Linux's has <code>jailer</code> and <code>firecracker</code>, and each refuses the other's.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>what holds it</th><th>on Linux</th><th>on a Mac</th></tr></thead><tbody><tr><td>who a guest's VMM is</td><td>a uid of its own, in the jailer's chroot</td><td>a uid of its own, in a Seatbelt profile that names its disks and its three sockets</td></tr><tr><td>the proxy and the front</td><td>a uid of its own, no capabilities, <code>no_new_privs</code></td><td>a uid of its own, in a Seatbelt profile</td></tr><tr><td>memory</td><td><code>memory.max</code></td><td><code>taskpolicy -m</code>: the kernel kills what passes it. A page that the guest and a device both touched counts twice, so the VMM's limit there is twice the guest's memory and overhead; the runner's look (below) counts each page once, and holds it to the guest's memory and overhead</td></tr><tr><td>CPU, tasks</td><td><code>cpu.max</code>, <code>pids.max</code></td><td>the runner looks four times a second and kills what over ten seconds used more than its guest's CPUs and two for the devices (two in all for the proxy and the front), or, for a VMM, has more threads than its guest's CPUs and 32 (64 in all for the proxy and the front): it bounds how long, not how much at once.</td></tr><tr><td>the disk's size</td><td>Firecracker, in its jail</td><td><code>RLIMIT_FSIZE</code>, set before the VMM starts, and the same look</td></tr><tr><td>the runner's end</td><td>the parent-death signal, the unit's cgroup</td><td>the VMM holds a pipe of the runner's, and ends with it</td></tr><tr><td>what a dead runner left</td><td>its cgroups are killed</td><td>every process of the slots' uids is</td></tr></tbody></table></div>
+<p>The guests' directories are in <code>&lt;state_dir&gt;.vm</code>, beside the state directory and on its volume, and each guest's uid must be
+able to walk there and to <code>vm_helper</code>; <code>--check-config</code> says which directory is shut. The state directory stays <code>0700</code>.</p>
+<p><strong>One runner for its uids.</strong> A starting runner ends whatever runs under its slots' uids, so it first takes a lock on all of
+them (the guests', the proxies', the fronts') in <code>/private/var/run/runner-uids.lock</code>; a second runner over any of them is refused.</p>
+<p><strong>Mach messages.</strong> One that a process queues to itself is the kernel's memory, which no limit counts: gigabytes in under a second.
+The proxy and the front may send none. The VMM needs them to start its VM, and gives them up for good before the guest's first read of a disk, when
+our kernel alone has run. No command is sent before it has said so, and a boot without that word fails.</p>
+<p><strong>The guest's clock.</strong> It stands still while the Mac sleeps. The runner compares the Mac's clock with one that also stops in sleep, once
+a second, and where they have moved half a second apart it sets the guest's, by the image's <code>date</code> as root.</p>
+<p><strong>Not held on a Mac.</strong> A VMM that has been taken over can hold up to twice its guest's memory and <code>vmm_overhead_mib</code> until the runner's next
+look, a quarter of a second at most on a Mac that is not overloaded. The runner's count leaves out what the kernel holds for a process's pipes,
+sockets and event queues: about 150 MiB was seen left out, in a trial outside the profile, and the system's own limits are what bounds it. The
+buffers of sockets come from one pool for the whole Mac, so a VMM that takes many can slow the network of the Mac and of the other guests
+until it ends. A runner that is killed outright: a VMM, a proxy or a front ends with the runner's pipe, but one that has been taken over can stay,
+with no look at what it uses, until the next runner starts and ends whatever runs under its uids. The local network: a taken-over proxy can reach its port 443, which the
+runner's own address rules refuse only while the proxy is honest. The profiles list system calls by number, as they were seen on
+macOS 27.3, the one version they were tried on: on another the runner says so when it starts, and in the error of a boot that fails.
+There the VMM's refuses 334 of the 423 calls tried, and lets 36 through.</p>
 <h3 id="config-etchostsiderunnertoml">Config (<code>/etc/hostside/runner.toml</code>)</h3>
 <pre tabindex="0"><code class="language-toml"><span class="hl-key">listen</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">path</span> <span class="hl-punct">=</span> <span class="hl-string">"/run/hostside-runner/api.sock"</span><span class="hl-punct">,</span> <span class="hl-key">uid</span> <span class="hl-punct">=</span> <span class="hl-string">"hostside"</span> <span class="hl-punct">}</span>  <span class="hl-comment"># the broker's uid, alone: a number or a user's name</span>
 <span class="hl-key">state_dir</span> <span class="hl-punct">=</span> <span class="hl-string">"/var/lib/hostside-runner"</span>
@@ -1885,6 +1910,7 @@ be) are folded in.</em></p>
 <li class="toc-2"><a href="#the-capability-front-hostside-gateway-front">The capability front (hostside-gateway-front)</a></li>
 <li class="toc-2"><a href="#the-runner-hostside-runner">The runner (hostside-runner)</a></li>
 <li class="toc-3"><a href="#where-it-runs-and-as-whom">Where it runs, and as whom</a></li>
+<li class="toc-3"><a href="#on-a-mac">On a Mac</a></li>
 <li class="toc-3"><a href="#config-etchostsiderunnertoml">Config (/etc/hostside/runner.toml)</a></li>
 <li class="toc-3"><a href="#state-and-the-jail">State, and the jail</a></li>
 <li class="toc-3"><a href="#the-api">The API</a></li>

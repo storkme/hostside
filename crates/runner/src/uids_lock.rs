@@ -113,14 +113,40 @@ pub fn take(config: &Config) -> Result<Option<UidsLock>, TakeError> {
     let sock = config.cap_register_sock.as_ref().expect("checked: set");
     let base = config.cap_uid_base.expect("checked: set");
     let dir = sock.parent().unwrap_or_else(|| Path::new("."));
+    asked_again(dir, base, config.slots).map(Some)
+}
+
+/// Where a Mac's runners meet, whatever their configs say. Emptied at each start of the Mac.
+#[cfg(target_os = "macos")]
+const HOST_DIR: &str = "/private/var/run";
+
+/// macOS: the lock on every uid a slot has (the guest's, the proxy's, the front's), over the whole
+/// Mac. There is no cgroup there to say whose a process is: the launcher ends whatever runs under its
+/// slots' uids, so a second runner over any of them would end the first one's guests. Taken before
+/// anything is swept, and held to the exit.
+#[cfg(target_os = "macos")]
+pub fn take_slots(config: &Config) -> Result<Vec<UidsLock>, String> {
+    let bases = [("vm_uid_base", Some(config.vm_uid_base)), ("proxy_uid_base", Some(config.proxy_uid_base)), ("cap_uid_base", config.cap_uid_base)];
+    let lock = |(key, base): (&str, u32)| {
+        asked_again(Path::new(HOST_DIR), base, config.slots).map_err(|e| match e {
+            TakeError::Held { path, base, slots } => {
+                format!("refusing to start: another runner holds uids of {} ({key}, {}): each runner needs uids of its own", TakeError::range(base, slots), path.display())
+            }
+            TakeError::Failed { path, cause } => format!("refusing to start: {} cannot be made or locked ({cause})", path.display()),
+        })
+    };
+    bases.into_iter().filter_map(|(key, base)| Some((key, base?))).map(lock).collect()
+}
+
+fn asked_again(dir: &Path, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
     // A child of a runner that was killed carries a copy of the descriptor from its fork to its
     // exec, and the lock with it: a range held is asked for again for a moment before the refusal,
     // so a restart is not refused by the last of its own predecessor.
     let until = Instant::now() + HELD_WAIT;
     loop {
-        match lock_range(dir, base, config.slots) {
+        match lock_range(dir, base, slots) {
             Err(TakeError::Held { .. }) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-            r => return r.map(Some),
+            r => return r,
         }
     }
 }

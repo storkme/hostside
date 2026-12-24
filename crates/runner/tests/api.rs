@@ -155,6 +155,9 @@ async fn health_and_the_refusals() {
     assert_eq!(h["slots_free"], 2);
     assert!(h["version"].is_string() && h["state_free_bytes"].is_u64());
     // Computed here the same way the runner computes it: a character device at /dev/kvm.
+    #[cfg(target_os = "macos")] // or, on a Mac, what the system says of its hypervisor
+    let kvm = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.hv_support"]).output().unwrap().stdout == b"1\n";
+    #[cfg(target_os = "linux")]
     let kvm = std::fs::metadata("/dev/kvm").map(|m| std::os::unix::fs::FileTypeExt::is_char_device(&m.file_type())).unwrap_or(false);
     assert!(h["kvm"].is_boolean(), "{h}");
     assert_eq!(h["arch"], std::env::consts::ARCH, "{h}");
@@ -660,7 +663,9 @@ async fn another_uid_is_closed_before_a_byte_is_read() {
         return; // root is the configured peer here; nothing to show
     }
     let mut s = std::os::unix::net::UnixStream::connect(dir.path().join("api2.sock")).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // A Mac refuses this once the other end has closed, and then the read below waits for nothing.
+    let limited = s.set_read_timeout(Some(Duration::from_secs(5)));
+    assert!(limited.is_ok() || cfg!(target_os = "macos"), "{limited:?}");
     // The runner may close the connection before this write lands (that is the point): a broken
     // pipe here is the same refusal seen sooner, not a failure.
     match s.write_all(b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n") {
@@ -669,7 +674,9 @@ async fn another_uid_is_closed_before_a_byte_is_read() {
         Err(e) => panic!("{e}"),
     }
     let mut buf = [0u8; 16];
-    match retry::read(&mut s, &mut buf) {
+    // The helper wants a time limit, which a Mac may just have refused.
+    let answer = if cfg!(target_os = "macos") { s.read(&mut buf) } else { retry::read(&mut s, &mut buf) };
+    match answer {
         Ok(0) => {}
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
         answer => panic!("not closed before a byte was read: {answer:?}"),
@@ -771,7 +778,8 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     // The names, as the fake counts its policies: one grant for the start's, and its drop.
     let example = hostside_runner::meta::NameCounts { granted: 1, refused: [("policy_changed".to_string(), 1)].into_iter().collect(), warned: Default::default() };
     assert_eq!(c.names, [("example.com".to_string(), example.clone())].into_iter().collect());
-    assert_eq!(std::fs::read_to_string(&cgroup).unwrap_or_default(), "0\n", "the proxy joined its cgroup before exec");
+    let joined = if cfg!(target_os = "linux") { "0\n" } else { "" }; // a Mac has no cgroups
+    assert_eq!(std::fs::read_to_string(&cgroup).unwrap_or_default(), joined, "the proxy joined its cgroup before exec");
     // Two questions at once: the counters asked, their answer not yet waited for, then a policy
     // swapped. Each answer goes to its own question (HS-59: a read holds the client for its
     // question alone).
@@ -867,8 +875,14 @@ async fn a_proxy_killed_for_its_lines_answers_the_question_waiting_gone_at_once(
 }
 
 /// The file a side process writes itself into, in the place of its cgroup's.
+#[cfg(target_os = "linux")]
 fn bounds(cgroup: &Path) -> hostside_runner::os::Bounds {
     hostside_runner::os::Bounds { cgroup_procs: std::ffi::CString::new(cgroup.as_os_str().as_encoded_bytes()).unwrap() }
+}
+
+#[cfg(target_os = "macos")]
+fn bounds(_: &Path) -> hostside_runner::os::Bounds {
+    hostside_runner::os::Bounds { mem_mib: 128 }
 }
 
 /// The fake proxy started under the name `hostside-fake-proxy-<as>` (a symlink in `dir`), with

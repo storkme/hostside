@@ -2,7 +2,7 @@
 # check (no real host, address, email or secret lands in the repository; see
 # scrub/README.md), the changelog check, the site build's check and tests,
 # then the workspace's tests, the guest agent's static (musl) build, as
-# image/build.sh builds it, and a compile check of the `hostside` CLI, the proxy, the gateway front and the VM helper for macOS
+# image/build.sh builds it, and a compile check of the `hostside` CLI, the runner, the proxy, the gateway front and the VM helper for macOS
 # (aarch64-apple-darwin; type-checks only, nothing links or runs there) and of the
 # guest binaries for aarch64 musl (also type-checks only: no cross linker). One job, because each job is billed as at least a
 # whole minute and the scrub steps take seconds. The runner is an unprivileged
@@ -106,7 +106,7 @@ jobs:
       - if: steps.changes.outputs.rust == 'true'
         run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl
       - if: steps.changes.outputs.rust == 'true'
-        run: cargo check -p hostside -p hostside-proxy -p hostside-gateway-front -p hostside-vm --target aarch64-apple-darwin --locked
+        run: cargo check -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway-front -p hostside-vm --target aarch64-apple-darwin --locked
       - if: steps.changes.outputs.rust == 'true'
         run: cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp
       - if: steps.changes.outputs.rust == 'true'

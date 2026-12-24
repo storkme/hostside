@@ -2029,7 +2029,7 @@ request body, a cookie session):
 - **A client that keeps a session in a cookie.** No cookie goes either way: a
   caller's `Cookie` can't be on `allow_headers`, and a provider's `Set-Cookie`
   is taken off every answer before the caller sees it
-  (`stripped_from_response` in `crates/cap-gateway/src/backend.rs`, applied to every call by `response_headers`, which `crates/cap-gateway/src/serve.rs` calls on each relayed answer). An API that logs a client in and
+  (`stripped_from_response` in `crates/cap-gateway/src/backend.rs`, applied to every call by `response_headers`, which `crates/cap-gateway/src/serve/call.rs` calls on each relayed answer). An API that logs a client in and
   then wants the cookie back does not work this way; one that takes the key
   on every call does.
 - **A client that refuses a plain `http://` base URL**: none was found. The
@@ -2063,7 +2063,7 @@ set to `hostside-gateway`; the names `--check-config` refuses are
 that is not on the list is left behind, and the call is made without it if
 the rest of the checks pass. Leaving it behind is not a refusal and is not
 logged as one. (A `Capability-*` header is not ordinary: the gateway refuses
-a call that carries one before anything else, the "No claim to be the gateway" check in `handle`, `crates/cap-gateway/src/serve.rs`.) A client's own `Authorization` is never on the list, so it
+a call that carries one before anything else, the "No claim to be the gateway" check in `crates/cap-gateway/src/serve/call.rs`.) A client's own `Authorization` is never on the list, so it
 is dropped the same way, and the gateway's `auth` is what the provider sees.
 Only a name `--check-config` refuses (`authorization`, `cookie`, `host`,
 `user-agent`, hop-by-hop headers, and the rest of *Upstreams*' list) is an

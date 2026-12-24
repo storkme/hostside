@@ -1,41 +1,8 @@
-//! One call, judged (docs/cap.md, *A call*; proposal 0005, `R-16`).
+//! The gateway's calls (docs/cap.md, *A call*; proposal 0005, `R-16`).
 //!
-//! The order is fixed, and each step refuses before the next is looked at:
-//!
-//! 1. **Who.** On `front.sock`, the uid the kernel reports for the
-//!    connection, looked up in the slot table for this request. On an
-//!    client's socket, the client that socket was bound for. Nothing the
-//!    caller sent is read for this.
-//! 2. **No claim to be the gateway.** A `Capability-*` header from a caller
-//!    is refused, not ignored: a guest's front strips them, so one that
-//!    arrives means something upstream of here is not what it should be.
-//! 3. **The path**, in the one plain form (`crate::path`).
-//! 4. **The grant**, then **what its supplier defines**. Every grant says
-//!    who supplied its capability, as the `set` that made it said (HS-206):
-//!    a name of the slot's `own_grants` is the client's capability in that
-//!    sandbox, looked up in the slot's own set alone (proposal 0013,
-//!    `crate::own`), and nothing of the menu's of that name is looked at
-//!    (proposal 0016, `R-88`); a key of its `grants` is looked up in the menu
-//!    alone. Neither is worked out from the name. A client's capability goes
-//!    by its own set's upstreams and keys. A host caller's grants are the
-//!    menu's.
-//! 5. **What this kind of capability takes**: method, path, query, and for
-//!    the kinds whose scope the gateway enforces, the scope (`crate::plan`).
-//!    Then the size.
-//! 6. **The limits**: in flight and this minute.
-//! 7. **The body**, where it must be read whole: a push is judged ref by
-//!    ref before anything is connected to (`crate::gitpkt`), and a route's
-//!    body against its rules (`crate::body`).
-//! 8. **Today's count.**
-//! 9. **Whose pull request**, for a route under the ownership rule: the one
-//!    question the gateway asks of an upstream on its own account
-//!    (`crate::pull`). It comes after the day's count because it costs the
-//!    upstream a request, and a request the gateway makes for a caller is a
-//!    call of that caller's. A read that is judged on what is remembered,
-//!    with nobody asked, is judged here too, after the day's count: what a
-//!    refusal costs must not say which kind of pull request it was.
-//! 10. Only then what is behind the capability, with the gateway's
-//!     credential where it has one.
+//! What a call goes through, in its order, is `serve/call.rs`. Here: the gateway's own state and
+//! rooms, who a caller is, a refusal as it is counted, written and answered, `GET /_grants`, the
+//! answer on its way to its caller, and one connection served.
 //!
 //! Every refusal the gateway makes itself carries `Capability-Refusal:
 //! <word>` and a small JSON body, so a caller can tell the gateway's no
@@ -46,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -55,25 +22,27 @@ use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
-use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode, Version};
+use hyper::{Method, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
 
-use crate::backend::{self, AbortOnDrop, BoxError, Refusal};
+use crate::backend::{AbortOnDrop, BoxError, Refusal};
 use crate::config::{Capability, Upstream};
-use crate::gitpkt::{self, PushError};
 use crate::metrics::Metrics;
 use crate::net::Net;
 use crate::own::{self, OwnSet, Supplier};
-use crate::path::{self, PathError};
-use crate::plan::{self, Asked, Payload};
+use crate::path;
 use crate::pull;
-use crate::quota::{Denied, Permit, Quotas};
+use crate::quota::{Permit, Quotas};
 use crate::store::{self, AuditRow, Store};
-use crate::table::{cancelled, Held, Holds, Menu, Principal, SlotTable, OTHERS};
+use crate::table::{cancelled, Held, Menu, Principal, SlotTable};
+
+mod call;
+mod whose_pull;
+pub use call::handle;
 
 pub type RespBody = BoxBody<Bytes, BoxError>;
 
@@ -146,23 +115,6 @@ fn audit_method(method: &Method) -> String {
     let m = method.as_str();
     if AUDIT_METHODS.contains(&m) { m.to_string() } else { "(other)".to_string() }
 }
-/// Forgets what is remembered of a pull request when a lookup for it ends in
-/// anything but "its own", including its future being dropped.
-struct ForgetUnlessLearned<'a> {
-    gw: &'a Gateway,
-    pull: &'a pull::Pull,
-    ticket: pull::Ticket,
-    armed: bool,
-}
-
-impl Drop for ForgetUnlessLearned<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.gw.pulls.forget_at(self.pull, self.ticket);
-        }
-    }
-}
-
 /// The most memory held for request bodies that are read whole before they
 /// are sent on (those with no `Content-Length`): each takes its
 /// capability's `body_max_bytes` of this for as long as its call lasts.
@@ -378,7 +330,7 @@ impl Gateway {
         Some((permit, ConnGuard { conns: Arc::clone(&self.conns), uid }))
     }
 
-    /// Counts one call under `key`, with who supplied it (none for [`OTHERS`]).
+    /// Counts one call under `key`, with who supplied it (none for [`crate::table::OTHERS`]).
     fn count(&self, who: &Who, key: &str, supplier: Option<Supplier>, refused: Option<&'static str>) {
         if let Who::Vm { uid, principal, .. } = &who {
             self.table.count(*uid, principal, key, supplier, refused);
@@ -532,545 +484,6 @@ fn capability_json(entry: &Capability, name: &str, held: &Held, supplier: Suppli
         }
     }
     cap
-}
-
-/// Judges one request and answers it.
-pub async fn handle(gw: Arc<Gateway>, caller: Caller, req: Request<Incoming>, kill: Arc<tokio::sync::watch::Sender<bool>>) -> Response<RespBody> {
-    let started = Instant::now();
-    let started_tokio = tokio::time::Instant::now();
-    let method = req.method().clone();
-
-    // 1. Who.
-    let (who, holds): (Who, Holds) = match caller {
-        Caller::Front(uid) => match gw.table.held_by(uid) {
-            Some(held) => (Who::Vm { uid, principal: held.principal, own: held.own }, held.grants),
-            None => {
-                gw.metrics.unknown_callers.fetch_add(1, Ordering::Relaxed);
-                return refuse(refusal("not_granted", StatusCode::FORBIDDEN, "no sandbox is registered for this connection"));
-            }
-        },
-        Caller::Host(client) => {
-            let holds = client.grants.iter().map(|(n, h)| (n.clone(), Arc::clone(h))).collect();
-            (Who::Host(client), holds)
-        }
-    };
-    let early = |r: Refusal| gw.refused(&who, OTHERS, None, &method, "", r, started, 0, false);
-
-    if req.version() != Version::HTTP_11 {
-        return early(refusal("bad_request", StatusCode::BAD_REQUEST, "HTTP/1.1 only"));
-    }
-    // 2. No claim to be the gateway.
-    if req.headers().keys().any(backend::is_capability_header) {
-        return early(match who {
-            Who::Vm { .. } => refusal("other", StatusCode::INTERNAL_SERVER_ERROR, "a Capability-* header reached the gateway from a guest's front"),
-            Who::Host(_) => refusal("bad_request", StatusCode::BAD_REQUEST, "Capability-* headers are the gateway's to set"),
-        });
-    }
-
-    // 3. The path.
-    let uri = req.uri().clone();
-    if uri.path() == "/_grants" {
-        if method != Method::GET {
-            return early(refusal("bad_request", StatusCode::METHOD_NOT_ALLOWED, "GET /_grants"));
-        }
-        return gw.grants_page(&who, &holds).await;
-    }
-    let call = match path::parse_call(uri.path()) {
-        Ok(call) => call,
-        Err(PathError::Bad) => {
-            return early(refusal("bad_request", StatusCode::BAD_REQUEST, "the path is not plain: no %, no \\, no empty, . or .. segment"));
-        }
-        Err(PathError::NotACall) => return early(refusal("bad_request", StatusCode::NOT_FOUND, "calls are /call/<capability>/…; GET /_grants lists what you hold")),
-    };
-
-    // 4. The grant, then what its supplier defines. The caller's grant of the name says who
-    // supplied the capability (HS-206): the slot's own part for a name its `set` sent in
-    // `own_grants`, the menu for a key of its `grants`; a host caller's grants are the menu's.
-    // The capability is looked up with that supplier alone, never by its name in the other
-    // (proposal 0016, `R-88`), and that supplier is the one every count and row of the call
-    // carries (`R-103`, `R-104`). A name not granted is refused, counted against the part's
-    // capability where the part has the name (held and not granted, `R-90`), else the menu's.
-    // What the set holds is behind wrappers that print nothing of it (a client's
-    // definition, `H-60`): the menu's types are taken here, by the deref, at the
-    // point of use, and are stored and formatted nowhere.
-    let cap = call.cap;
-    let host_caller = matches!(who, Who::Host(_));
-    let own_set = match &who {
-        Who::Vm { own, .. } => own.as_deref(),
-        Who::Host(_) => None,
-    };
-    let granted = holds.iter().find(|(n, _)| n == cap).map(|(_, h)| Arc::clone(h));
-    let (entry, held, net, upstreams, supplier): (&Capability, Arc<Held>, &Net, &BTreeMap<String, Upstream>, Supplier) = match granted {
-        Some(held) if held.supplier == Supplier::Client => {
-            // The `set` that made the grant found the name in this part; a part without it
-            // grants nothing of the menu's in its place.
-            let Some((entry, set)) = own_set.and_then(|set| set.lookup(cap).map(|(entry, _)| (entry, set))) else {
-                return gw.refused(&who, cap, Some(Supplier::Client), &method, "", not_granted(cap, host_caller), started, 0, false);
-            };
-            (entry, held, &set.net, &set.upstreams, Supplier::Client)
-        }
-        Some(held) => {
-            let Some(entry) = gw.menu.get(cap) else { return early(not_granted(cap, host_caller)) };
-            (entry, held, &gw.net, &gw.upstreams, Supplier::Host)
-        }
-        None => {
-            let supplier = if own_set.is_some_and(|set| set.lookup(cap).is_some()) {
-                Supplier::Client
-            } else if gw.menu.contains_key(cap) {
-                Supplier::Host
-            } else {
-                return early(not_granted(cap, host_caller));
-            };
-            return gw.refused(&who, cap, Some(supplier), &method, "", not_granted(cap, host_caller), started, 0, false);
-        }
-    };
-    let is_own = supplier == Supplier::Client;
-
-    // 5. What this kind of capability takes, then the size.
-    let mut stamps: Vec<(&'static str, String)> = vec![
-        ("capability-client", who.client().to_string()),
-        ("capability-caller", who.kind().to_string()),
-        ("capability-name", cap.to_string()),
-    ];
-    if let Who::Vm { principal, .. } = &who {
-        stamps.push(("capability-sandbox", principal.sandbox.clone()));
-        stamps.push(("capability-session", principal.session.clone()));
-    }
-    if let Some(scope) = &held.grant.scope_header {
-        stamps.push(("capability-scope", scope.clone()));
-    }
-    let asked = Asked { method: &method, rest: call.rest, query: uri.query(), headers: req.headers() };
-    let mut planned = match plan::plan(net, upstreams, entry, &held.grant, &asked, &stamps) {
-        Ok(p) => p,
-        Err(r) => {
-            // A query the capability does not take: one line for the operator's
-            // log, naming the client, the capability and the setting, and never
-            // the key — the guest chose the key, so it is the caller's to know.
-            // Only a kind that has the setting (a git capability's query has
-            // none to mend); a client's capability has its definition from the
-            // client, and the line says so.
-            if plan::is_query_refusal(&r)
-                && matches!(entry, Capability::Backend { .. } | Capability::HttpApi { .. } | Capability::HttpRoute { .. })
-            {
-                gw.query_refusals.one(&who, supplier, cap);
-            }
-            return gw.refused(&who, cap, Some(supplier), &method, call.rest, r, started, 0, false);
-        }
-    };
-    if is_own {
-        if let plan::Dest::Unix { socket, timeout } = &planned.dest {
-            let Who::Vm { principal, own: Some(set), .. } = &who else {
-                return gw.refused(&who, cap, Some(supplier), &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
-            };
-            let Some((directory, gateway_uid)) = &set.socket_dir else {
-                return gw.refused(&who, cap, Some(supplier), &method, call.rest, backend::UPSTREAM_ERROR, started, 0, false);
-            };
-            planned.dest = plan::Dest::OwnUnix {
-                directory: directory.clone(), gateway_uid: *gateway_uid, socket: socket.clone(), timeout: *timeout,
-                capability: cap.to_string(), sandbox: principal.sandbox.clone(),
-            };
-        }
-    }
-    // From here the audit's target is the plan's: a path, or a repository.
-    let target = planned.target.clone();
-    let no = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, 0, false);
-    let limits = held.grant.limits;
-    let sources = held.grant.sources;
-    let with_limit = |mut r: Refusal, n: u64, unit: &str, source: crate::config::LimitSource| {
-        r.message = format!("{} ({n} {unit}: {})", r.message, source.words()).into();
-        r
-    };
-    if req.body().size_hint().lower() > limits.body_max_bytes {
-        return no(with_limit(backend::TOO_LARGE, limits.body_max_bytes, "bytes", sources.body));
-    }
-
-    // 6. The limits: in flight and this minute. (Today's is taken last of
-    // all, below: the day counts calls that were sent on, so a caller's
-    // refused requests cannot spend what its client's other sandboxes share.)
-    // The windows are kept by caller and capability across a stop and a resume. A client's
-    // capability is another than the menu's of its name (`R-88`), so it has windows of its
-    // own: when a name changes supplier at a resume, one's calls never count against the other's.
-    // (`:` is in no name.)
-    let window = if is_own { format!("client:{cap}") } else { cap.to_string() };
-    let permit = match gw.quotas.admit(&who.quota_key(), &window, limits.concurrent, limits.per_minute, started) {
-        Ok(p) => p,
-        Err(Denied::Concurrency) => return no(with_limit(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "too many of this capability's calls are in flight"), u64::from(limits.concurrent), "at once", sources.concurrent)),
-        Err(Denied::RateLimit) => return no(with_limit(refusal("rate_limit", StatusCode::TOO_MANY_REQUESTS, "this capability's calls per minute are used up"), limits.per_minute.unwrap_or_default(), "a minute", sources.per_minute)),
-    };
-
-    // 7. The body.
-    let mut cancel = held.cancel.subscribe();
-    // The ceiling's `max_secs`, as the grant was judged: the menu's table for the menu's
-    // capability, the own table's for a client's (`config.rs`), so the deadline and every
-    // other limit come from one judgement, not two tables.
-    let deadline = started_tokio + Duration::from_secs(limits.max_secs);
-    let (_, incoming) = req.into_parts();
-    let sent = Arc::new(AtomicU64::new(0));
-
-    // A body that says its length, on its way to a tool, is passed on as it
-    // arrives: it was judged against the limit above, and can be no longer
-    // than it said. Every other body is read whole first: one that does not
-    // say its length (chunked), so that a body over the limit is refused
-    // before a tool has seen a byte of it; and every body that leaves with a
-    // credential of the gateway's, so that a push is judged before its
-    // upstream is connected to, and a call can be made again with a fresh token.
-    let mut budget = None;
-    let payload = match incoming.size_hint().exact() {
-        Some(n) if !planned.whole => {
-            let exceeded = Arc::new(AtomicBool::new(false));
-            Payload::Stream { body: backend::limited(incoming, limits.body_max_bytes, Arc::clone(&sent), Arc::clone(&exceeded)), length: n, exceeded }
-        }
-        Some(0) => Payload::Whole(Bytes::new()),
-        _ => {
-            // The room it takes: what it says it is, or all it may be.
-            let room = incoming.size_hint().exact().unwrap_or(limits.body_max_bytes).min(limits.body_max_bytes);
-            let kib = u32::try_from(room.div_ceil(1024)).unwrap_or(u32::MAX).max(1);
-            let held_budget = match BodyRoom::take(&gw, who.quota_key(), kib) {
-                Ok(room) => room,
-                Err(NoRoom::Caller) => {
-                    return no(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "this caller is holding too many request bodies; try again"));
-                }
-                Err(NoRoom::Gateway) => {
-                    return no(refusal("concurrency", StatusCode::TOO_MANY_REQUESTS, "the gateway is holding too many request bodies; try again"));
-                }
-            };
-            budget = Some(held_budget);
-            let mut incoming = incoming;
-            // Held as it arrives, and joined once at its exact size: a buffer
-            // grown by doubling would hold up to twice what it is charged.
-            let mut chunks: Vec<Bytes> = Vec::new();
-            let mut got: u64 = 0;
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    _ = cancelled(&mut cancel) => return no(backend::REVOKED),
-                    f = tokio::time::timeout_at(deadline, incoming.frame()) => f,
-                };
-                match frame {
-                    Err(_) => return no(with_limit(refusal("bad_request", StatusCode::REQUEST_TIMEOUT, "the request body did not arrive in time"), limits.max_secs, "seconds", sources.time)),
-                    Ok(None) => break,
-                    Ok(Some(Err(_))) => return no(refusal("bad_request", StatusCode::BAD_REQUEST, "the request body did not arrive whole")),
-                    Ok(Some(Ok(frame))) => {
-                        let Ok(data) = frame.into_data() else { continue };
-                        got += data.len() as u64;
-                        if got > limits.body_max_bytes {
-                            return no(with_limit(backend::TOO_LARGE, limits.body_max_bytes, "bytes", sources.body));
-                        }
-                        chunks.push(data);
-                    }
-                }
-            }
-            let whole = match chunks.len() {
-                0 => Bytes::new(),
-                1 => chunks.pop().unwrap_or_default(),
-                _ => {
-                    let mut joined = bytes::BytesMut::with_capacity(got as usize);
-                    for c in chunks.drain(..) {
-                        joined.extend_from_slice(&c);
-                    }
-                    joined.freeze()
-                }
-            };
-            // What it turned out to be is what it holds from here on: a small body
-            // that did not say its length gives the rest of its room back.
-            let unused = kib.saturating_sub(u32::try_from((whole.len() as u64).div_ceil(1024)).unwrap_or(u32::MAX).max(1));
-            if let Some(room) = budget.as_mut() {
-                room.give_back(unused);
-            }
-            sent.store(whole.len() as u64, Ordering::Relaxed);
-            Payload::Whole(whole)
-        }
-    };
-    let refused_after = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, sent.load(Ordering::Relaxed), false);
-    // A refusal of a call that has taken a unit of its day: its row is kept
-    // whatever its caller's other refusals this minute.
-    let refused_counted = |r: Refusal| gw.refused(&who, cap, Some(supplier), &method, &target, r, started, sent.load(Ordering::Relaxed), true);
-
-    // A push: every ref it names, judged before its upstream hears of it.
-    if let Some(policy) = &planned.push {
-        // A push is read whole, always (`Plan::whole`). One that was not could
-        // not be judged, and what is not judged is not sent.
-        let Payload::Whole(body) = &payload else {
-            return refused_after(refusal("other", StatusCode::INTERNAL_SERVER_ERROR, "a push was not read whole"));
-        };
-        let judged = gitpkt::parse_push(body).and_then(|commands| gitpkt::judge_push(&commands, policy));
-        match judged {
-            Ok(()) => {}
-            Err(PushError::Malformed(reason)) => {
-                let mut r = refusal("bad_request", StatusCode::BAD_REQUEST, "");
-                r.message = gitpkt::malformed_advice(reason).into();
-                return refused_after(r);
-            }
-            Err(PushError::Refused(why)) => {
-                let mut r = refusal("scope", StatusCode::FORBIDDEN, "");
-                r.message = gitpkt::advice(why, policy, matches!(who, Who::Host(_))).into();
-                return refused_after(r);
-            }
-        }
-    }
-
-    // A route's body, against what the menu says one may say: as a push is,
-    // before its upstream hears of it, and sent on as it came or not at all.
-    if planned.body.any() {
-        let Payload::Whole(body) = &payload else {
-            return refused_after(refusal("other", StatusCode::INTERNAL_SERVER_ERROR, "a body under rules was not read whole"));
-        };
-        if let Err(r) = planned.body.judge(body) {
-            return refused_after(r);
-        }
-    }
-
-    // Today's count, taken once everything the gateway can judge without
-    // asking anyone has passed, but for one thing: whose pull request a call
-    // names is judged after it (below), also where the head branch is
-    // remembered and nobody is asked. A refusal for a pull request that is
-    // not the caller's spends a unit whichever kind it was, so the day's count
-    // cannot tell one the gateway remembers (the repository's own, from
-    // another branch) from one it does not (a fork's, a plain issue, nothing).
-    let writes = method != Method::GET && method != Method::HEAD;
-    // A capability of the sandbox's own takes no unit of a day (proposal 0013, `NG-71`): the
-    // store is not asked, and nothing of it is written there.
-    if !is_own && !gw.store.take(&who.account(), cap, limits.per_day.unwrap_or(u64::MAX)).await {
-        return refused_after(refusal("quota", StatusCode::TOO_MANY_REQUESTS, "this capability's calls for today are used up (the count starts again at 00:00 UTC) or could not be counted just now"));
-    }
-
-    // From here the call is one the gateway set out to send: however it ends,
-    // even with its caller gone before an answer came, it is counted and kept
-    // in the audit. The guard does that if nothing after it does.
-    let mut pending = Pending {
-        gw: Arc::clone(&gw),
-        who: who.clone(),
-        cap: cap.to_string(),
-        supplier,
-        row: Some(AuditRow {
-            ts_ms: store::now_ms(),
-            caller: who.kind(),
-            client: who.client().to_string(),
-            sandbox: who.sandbox().to_string(),
-            session: who.session().to_string(),
-            capability: cap.to_string(),
-            supplier: Some(supplier),
-            method: audit_method(&method),
-            target: target.clone(),
-            outcome: "granted".into(),
-            end: "error",
-            status: 0,
-            duration_ms: 0,
-            req_bytes: 0,
-            resp_bytes: 0,
-        }),
-        started,
-        sent: Arc::clone(&sent),
-    };
-
-    // 9 and 10. Whose pull request, where the capability asks; then what is
-    // behind the capability. Both within the exchange's time: the wait for an
-    // answer's head (and a second one after a 401, and each wait and answer
-    // more for a token minted a moment ago) is inside it too. The
-    // question is part of this call and no call of its own: it has no row in
-    // the audit and no count but this call's, and if it ends the call, the
-    // call's own row says so (`refused:scope` for a pull request that is not
-    // the caller's).
-    let asked_and_sent = async {
-        if let Some(pull) = &planned.pull {
-            // The head branch is a fact, asked once an hour for a read; a call that
-            // writes always asks, and what it learns replaces what was remembered
-            // (or is forgotten, if the pull request is no longer the repository's
-            // own). Whether it is this caller's is judged every time, against this
-            // grant's own prefix. A pull request another grant was admitted to is
-            // not thereby this one's.
-            let remembered = if writes { None } else { gw.pulls.head(pull, std::time::Instant::now()) };
-            let head = match remembered {
-                Some(head) => head,
-                None => {
-                    // The lookup that started last wins (`Memo`). Unless it ends in "its
-                    // own", whatever way it ends (not its own, unreadable, failed, timed
-                    // out, revoked: the guard is dropped with this future), what was
-                    // remembered of the pull request is forgotten.
-                    let ticket = gw.pulls.begin(std::time::Instant::now());
-                    let mut guard = ForgetUnlessLearned { gw: &gw, pull, ticket, armed: true };
-                    let head = plan::pull_head(net, &planned, &mut cancel).await?.ok_or(plan::NOT_OWN)?;
-                    gw.pulls.learn(pull, &head, ticket);
-                    guard.armed = false;
-                    head
-                }
-            };
-            if !pull.admits(&head) {
-                return Err(plan::NOT_OWN);
-            }
-        }
-        plan::send(net, &planned, &method, payload, &mut cancel).await
-    };
-    let fwd = match tokio::time::timeout_at(deadline, asked_and_sent).await {
-        Ok(Ok(f)) => f,
-        Ok(Err(r)) => {
-            pending.disarm();
-            let r = if r == backend::TOO_LARGE { with_limit(r, limits.body_max_bytes, "bytes", sources.body) } else { r };
-            return refused_counted(r);
-        }
-        Err(_) => {
-            pending.disarm();
-            return refused_counted(with_limit(refusal("upstream_timeout", StatusCode::GATEWAY_TIMEOUT, "no answer within the exchange's time"), limits.max_secs, "seconds", sources.time));
-        }
-    };
-    // The request's body has been sent: the room it was read into is free.
-    drop(budget);
-    // A HEAD, a 204 and a 304 carry no body, whatever their length says.
-    let bodiless = method == Method::HEAD || fwd.response.status() == StatusCode::NO_CONTENT || fwd.response.status() == StatusCode::NOT_MODIFIED;
-    let declared = fwd.response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
-    // The answer's size is its head's and its body's together: the headers
-    // that go back to the caller are counted first, and the body has what is
-    // left. A head over the limit by itself is no answer at all.
-    // The gateway's own credential to an `http` upstream may go out under any header
-    // name (`header_file`): an upstream that echoes its request must not hand it back.
-    let credential = match &planned.dest {
-        plan::Dest::Http(up) => up.credential().map(|c| c.name.clone()),
-        _ => None,
-    };
-    let headers = backend::response_headers(fwd.response.headers(), credential.as_ref());
-    let room = limits.response_max_bytes.checked_sub(backend::head_bytes(&headers));
-    if room.is_none() || (!bodiless && declared.is_some_and(|n| Some(n) > room)) {
-        pending.disarm();
-        return refused_counted(with_limit(backend::ANSWER_TOO_LARGE, limits.response_max_bytes, "bytes", sources.response));
-    }
-    let room = room.unwrap_or(0);
-
-    gw.count(&who, cap, Some(supplier), None);
-    let (parts, body) = fwd.response.into_parts();
-    let mut row = pending.take_row();
-    row.end = "ok";
-    row.status = parts.status.as_u16();
-    // The answer is cut when the grant goes and at the exchange's end even if
-    // its caller has stopped reading (and so stopped polling the body): the
-    // watchdog ends the connection itself.
-    let reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
-    let watchdog = {
-        let mut cancel = held.cancel.subscribe();
-        let reason = Arc::clone(&reason);
-        WatchDog(tokio::spawn(async move {
-            let why = tokio::select! {
-                biased;
-                _ = cancelled(&mut cancel) => "revoked",
-                _ = tokio::time::sleep_until(deadline) => "timeout",
-            };
-            *reason.lock().unwrap() = Some(why);
-            let _ = kill.send(true);
-        }))
-    };
-    let tracked = Tracked {
-        inner: body,
-        cancel: Box::pin(async move { cancelled(&mut cancel).await }),
-        deadline: Box::pin(tokio::time::sleep_until(deadline)),
-        left: room,
-        sent: 0,
-        end: None,
-        done: Some(Done { gw: Arc::clone(&gw), row, started, req_bytes: sent }),
-        reason,
-        limit_details: (limits.response_max_bytes, sources.response, limits.max_secs, sources.time),
-        _watchdog: watchdog,
-        _conn: fwd.conn,
-        _permit: permit,
-    };
-    let mut resp = Response::new(tracked.boxed());
-    *resp.status_mut() = parts.status;
-    *resp.headers_mut() = headers;
-    resp
-}
-
-/// Why a body that is read whole has no room to be read into.
-enum NoRoom {
-    /// This caller holds its share already.
-    Caller,
-    /// All callers together hold the whole of it.
-    Gateway,
-}
-
-/// Room for one request body read whole: a part of the gateway's
-/// [`BUFFER_BUDGET`], counted against its caller's [`BUFFER_PER_CALLER`] for
-/// as long as it is held. Its drop frees both.
-struct BodyRoom {
-    gw: Arc<Gateway>,
-    key: String,
-    kib: u32,
-    permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl BodyRoom {
-    fn take(gw: &Arc<Gateway>, key: String, kib: u32) -> Result<BodyRoom, NoRoom> {
-        let mut held = gw.buffers_held.lock().unwrap();
-        let mine = held.get(&key).copied().unwrap_or(0);
-        if u64::from(mine) + u64::from(kib) > BUFFER_PER_CALLER >> 10 {
-            return Err(NoRoom::Caller);
-        }
-        let permit = Arc::clone(&gw.buffers).try_acquire_many_owned(kib).map_err(|_| NoRoom::Gateway)?;
-        held.insert(key.clone(), mine + kib);
-        drop(held);
-        Ok(BodyRoom { gw: Arc::clone(gw), key, kib, permit })
-    }
-
-    /// Frees `kib` of it: what a body that did not say its length turned out
-    /// not to need.
-    fn give_back(&mut self, kib: u32) {
-        let kib = kib.min(self.kib);
-        if kib == 0 {
-            return;
-        }
-        if let Some(part) = self.permit.split(kib as usize) {
-            drop(part);
-        }
-        self.kib -= kib;
-        self.uncount(kib);
-    }
-
-    fn uncount(&self, kib: u32) {
-        let mut held = self.gw.buffers_held.lock().unwrap();
-        if let Some(n) = held.get_mut(&self.key) {
-            *n = n.saturating_sub(kib);
-            if *n == 0 {
-                held.remove(&self.key);
-            }
-        }
-    }
-}
-
-impl Drop for BodyRoom {
-    fn drop(&mut self) {
-        self.uncount(self.kib);
-    }
-}
-
-/// A call the gateway has set out to send and not yet answered. Dropped
-/// armed, it was cut short (the caller hung up while the upstream was being
-/// asked): counted as granted, and its row written with `end = "error"`.
-struct Pending {
-    gw: Arc<Gateway>,
-    who: Who,
-    cap: String,
-    supplier: Supplier,
-    row: Option<AuditRow>,
-    started: Instant,
-    sent: Arc<AtomicU64>,
-}
-
-impl Pending {
-    /// The call was refused after all: its refusal does the counting.
-    fn disarm(&mut self) {
-        self.row = None;
-    }
-
-    fn take_row(&mut self) -> AuditRow {
-        self.row.take().expect("a pending call's row is taken once")
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        let Some(mut row) = self.row.take() else { return };
-        self.gw.count(&self.who, &self.cap, Some(self.supplier), None);
-        row.duration_ms = self.started.elapsed().as_millis() as u64;
-        row.req_bytes = self.sent.load(Ordering::Relaxed);
-        self.gw.store.audit(row);
-    }
 }
 
 /// Aborts the call's watchdog with the call.

@@ -1792,7 +1792,7 @@ the narrow one. Nothing groups capabilities under one base URL.</li>
 <li><strong>A client that keeps a session in a cookie.</strong> No cookie goes either way: a
 caller's <code>Cookie</code> can't be on <code>allow_headers</code>, and a provider's <code>Set-Cookie</code>
 is taken off every answer before the caller sees it
-(<code>stripped_from_response</code> in <code>crates/cap-gateway/src/backend.rs</code>, applied to every call by <code>response_headers</code>, which <code>crates/cap-gateway/src/serve.rs</code> calls on each relayed answer). An API that logs a client in and
+(<code>stripped_from_response</code> in <code>crates/cap-gateway/src/backend.rs</code>, applied to every call by <code>response_headers</code>, which <code>crates/cap-gateway/src/serve/call.rs</code> calls on each relayed answer). An API that logs a client in and
 then wants the cookie back does not work this way; one that takes the key
 on every call does.</li>
 <li><strong>A client that refuses a plain <code>http://</code> base URL</strong>: none was found. The
@@ -1825,7 +1825,7 @@ set to <code>hostside-gateway</code>; the names <code>--check-config</code> refu
 that is not on the list is left behind, and the call is made without it if
 the rest of the checks pass. Leaving it behind is not a refusal and is not
 logged as one. (A <code>Capability-*</code> header is not ordinary: the gateway refuses
-a call that carries one before anything else, the "No claim to be the gateway" check in <code>handle</code>, <code>crates/cap-gateway/src/serve.rs</code>.) A client's own <code>Authorization</code> is never on the list, so it
+a call that carries one before anything else, the "No claim to be the gateway" check in <code>crates/cap-gateway/src/serve/call.rs</code>.) A client's own <code>Authorization</code> is never on the list, so it
 is dropped the same way, and the gateway's <code>auth</code> is what the provider sees.
 Only a name <code>--check-config</code> refuses (<code>authorization</code>, <code>cookie</code>, <code>host</code>,
 <code>user-agent</code>, hop-by-hop headers, and the rest of <em>Upstreams</em>' list) is an

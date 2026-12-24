@@ -880,14 +880,47 @@ mod tests {
         assert_eq!(right.off(right.wall - minute, right.awake), minute);
     }
 
+    /// Of a child, this same test again, that does nothing else: beside this one other tests take and free memory.
     #[test]
     fn a_processs_memory_is_counted_by_its_regions() {
-        let me = std::process::id();
-        let before = crate::macos::memory_of(me, 0).unwrap();
-        let held = std::hint::black_box(vec![1u8; 64 << 20]);
-        let more = crate::macos::memory_of(me, 0).unwrap() - before;
+        use std::io::{BufRead, BufReader, Write};
+        const CHILD: &str = "HOSTSIDE_TEST_HOLDS_MEMORY";
+        const HELD: usize = 64 << 20;
+        if std::env::var_os(CHILD).is_some() {
+            // Whatever stalls, the child ends, and with it the test's every wait for it.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(60));
+                std::process::exit(9);
+            });
+            let mut lines = std::io::stdin().lines();
+            println!("\nempty");
+            lines.next();
+            let held = std::hint::black_box(vec![1u8; HELD]);
+            println!("\nholds");
+            lines.next();
+            drop(held);
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "helper::tests::a_processs_memory_is_counted_by_its_regions", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut until = |word: &str| assert!(said.any(|l| l.unwrap() == word), "the child ended before it said {word}");
+        until("empty");
+        let before = crate::macos::memory_of(child.id(), 0).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"\n").unwrap();
+        until("holds");
+        let more = crate::macos::memory_of(child.id(), 0).unwrap().saturating_sub(before);
+        let quick = crate::macos::memory_of(child.id(), u64::MAX).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
         assert!((60 << 20..90 << 20).contains(&more), "{more}");
-        assert!(crate::macos::memory_of(me, u64::MAX).unwrap() >= held.len() as u64);
+        assert!(quick >= HELD as u64, "{quick}");
         assert!(crate::macos::memory_of(4_000_000, 0).is_err());
     }
 

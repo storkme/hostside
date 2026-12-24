@@ -1,10 +1,10 @@
 # The `hostside` client on a Mac: lint, its tests, and a build that runs. In the public
-# repository only, where GitHub's standard arm64 macOS runners are free; in any other the job
-# is skipped. It is not test.yml's: that runs on Linux, and scripts/ci_local.sh compares
+# repository only, where GitHub's standard arm64 macOS runners are free; in any other both jobs
+# are skipped. It is not test.yml's: that runs on Linux, and scripts/ci_local.sh compares
 # itself with it. No secret, and read access alone.
 #
-# And the tests of what runs guests on a Mac: the runner, its VM helper, the proxy, the gateway
-# front, and part of the gateway's. Not the workspace: the agent is a Linux program. The client's tests run
+# And, in a job of its own on macOS 27, the tests of what runs guests on a Mac: the runner, its VM
+# helper, the proxy, the gateway front, and part of the gateway's. Not the workspace: the agent is a Linux program. The client's tests run
 # the real broker on the fake runner of
 # crates/broker/tests/common, both of which build on a Mac. What is not run here is marked
 # `cfg(target_os = "linux")` in crates/cli: the sandbox's own `hostside-pty`, and tests that
@@ -77,14 +77,32 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # $TMPDIR on a Mac is long, and a socket's path is at most 103 bytes there.
       - run: mkdir "$HOME/t" && echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
-      - run: cargo clippy -p hostside -p hostside-proxy -p hostside-gateway-front -p hostside-gateway -p hostside-runner -p hostside-vm -p hostside-image-build --locked --all-targets -- -D warnings
+      - run: cargo clippy -p hostside --locked --all-targets -- -D warnings
       # A Mac gives a process 256 open files, and the tests run side by side in one.
-      # Two of the runner's tests skip here and say so: they want root.
       - run: ulimit -n 4096 && cargo test -p hostside --locked --profile ci
+      - run: cargo build -p hostside --bin hostside --release --locked
+      # Apple silicon runs no unsigned program: the linker's own (ad hoc) signature must be whole.
+      - run: codesign --verify --verbose target/release/hostside && target/release/hostside --version
+
+  guests:
+    if: github.repository == 'storkme/hostside'
+    # macOS 27 alone is supported for guests: 15 cannot even start the proxy, for its `taskpolicy` has no
+    # `-m`. GitHub's image with this label has 27.0.1; what the docs measured is 27.3.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # $TMPDIR on a Mac is long, and a socket's path is at most 103 bytes there.
+      - run: mkdir "$HOME/t" && echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
+      - run: cargo clippy -p hostside-proxy -p hostside-gateway-front -p hostside-gateway -p hostside-runner -p hostside-vm -p hostside-image-build --locked --all-targets -- -D warnings
+      # As above for the open files. Two of the runner's tests skip here and say so: they want root.
       - run: ulimit -n 4096 && cargo test -p hostside-proxy -p hostside-gateway-front -p hostside-runner -p hostside-vm -p hostside-image-build --locked --profile ci
       # Not the gateway's unit tests, nor its credentials, gitpkt_differential, hardening and own_git: some of
       # each count on Linux (a bound port that refuses, names that differ in case, the openssl program).
       - run: ulimit -n 4096 && cargo test -p hostside-gateway --test check_config --test examples --test gateway --test grant_words --test own --test own_socket --test pulls --test version --locked --profile ci
-      - run: cargo build -p hostside --bin hostside --release --locked
-      # Apple silicon runs no unsigned program: the linker's own (ad hoc) signature must be whole.
-      - run: codesign --verify --verbose target/release/hostside && target/release/hostside --version

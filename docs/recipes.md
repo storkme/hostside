@@ -239,6 +239,9 @@ environment*).
   `0-9` and `-`, starting with a letter or a digit), and is refused
   otherwise. That command still takes its `NAME`, and where the two differ
   `NAME` is the one used: the recipe's `name` is not read.
+  Two projects that `hostside up` builds under one name are in each other's way:
+  the second is refused, where hostside knows of the first ([cli.md](cli.md),
+  *up*, step 3). A `name` of its own in one of them ends that.
 - **`include`** puts files of the repository into the build directory
   ([Files of the repository](#files-of-the-repository-include), below).
 - **Sizes** are as `--mem` and `--disk` take them ([cli.md](cli.md),

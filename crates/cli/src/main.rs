@@ -7,6 +7,7 @@ mod args;
 mod bundle;
 mod dial;
 mod forward;
+mod built;
 mod made;
 mod own;
 mod progress;
@@ -908,7 +909,7 @@ impl hostside_client::build::Progress for Say {
 /// Ctrl-C, SIGTERM and SIGHUP stop it once; a second ends it at once, left as it is.
 #[allow(clippy::too_many_arguments)]
 async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool, supply: &BuildSupply<'_>) -> i32 {
-    match build_environment(g, name, dir, if_changed, wait_ms, source, json_out, supply).await {
+    match build_environment(g, name, dir, if_changed, wait_ms, source, json_out, supply, None).await {
         Ok(done) => {
             if json_out {
                 // The environment as the broker sent it.
@@ -925,7 +926,7 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
 /// The build itself: what a failure prints (its lines, and with `--json` its object) is printed,
 /// and the exit status is the `Err`. The success is the caller's to print.
 #[allow(clippy::too_many_arguments)]
-async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool, supply: &BuildSupply<'_>) -> Result<hostside_client::build::Done, i32> {
+async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool, supply: &BuildSupply<'_>, replaces: Option<&hostside_client::build::Replaces<'_>>) -> Result<hostside_client::build::Done, i32> {
     use hostside_client::build::{self, Failed, Outcome, Step};
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
@@ -961,7 +962,7 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
         }
         Ok(())
     };
-    let req = build::Request { name, dir, if_changed, wait_ms, source, supply: Some(&hook), on_created: Some(&on_created) };
+    let req = build::Request { name, dir, if_changed, wait_ms, source, replaces, supply: Some(&hook), on_created: Some(&on_created) };
     let mut say = Say::new(name, json_out);
     let stop = async move {
         let _ = stop_rx.wait_for(|n| *n >= 1).await;
@@ -2259,8 +2260,19 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     let branch = git_in(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty());
     // 3. The environment.
     let supply = BuildSupply { grant, hold, ..BuildSupply::new(supply::Whose::Checkout(std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone())), approval_host(g), trust, allow_open_key_file, Some(name.clone())) };
-    match build_environment(g, &name, &env_dir, true, wait_ms, Some(recipe::Source::Implicit(&top)), false, &supply).await {
-        Ok(done) => eprintln!("hostside: environment {}", done.line()),
+    // Not over another project's of the same name (HS-295), where that is known.
+    let project = approval_host(g).map(|h| built::Project::new(&top, &h, |args| git_in(&top, args)));
+    let replaces = |env: &Value| match project.as_ref().and_then(|p| p.other(env)) {
+        Some(other) => Err(other_project_line(&name, &other, replace_command(g, &name, &env_dir))),
+        None => Ok(()),
+    };
+    match build_environment(g, &name, &env_dir, true, wait_ms, Some(recipe::Source::Implicit(&top)), false, &supply, Some(&replaces)).await {
+        Ok(done) => {
+            eprintln!("hostside: environment {}", done.line());
+            if let Some(p) = &project {
+                p.record(done.environment());
+            }
+        }
         Err(code) => return Ok(code),
     }
     // 4. The sandbox.
@@ -2348,12 +2360,31 @@ fn command_of(g: &Global) -> Option<String> {
         Some(_) => s.clone(),
         None => std::path::absolute(s).ok()?.into_os_string().into_string().ok()?,
     };
+    Some(format!("hostside --sock {}", shell_word(&s)?))
+}
+
+/// `s` as one word of a printed command, quoted for a shell where it must be; `None` when it
+/// has a character a terminal does not show as itself.
+fn shell_word(s: &str) -> Option<String> {
     let unsafe_to_print = |c: char| c.is_control() || (!c.is_ascii() && hostside_frame::escape_terminal(c.encode_utf8(&mut [0; 4])) != c.to_string());
     if s.chars().any(unsafe_to_print) {
         return None;
     }
     let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@-".contains(c));
-    Some(if plain { format!("hostside --sock {s}") } else { format!("hostside --sock '{}'", s.replace('\'', r"'\''")) })
+    Some(if plain { s.into() } else { format!("'{}'", s.replace('\'', r"'\''")) })
+}
+
+/// The command that builds the environment `name` from `dir` whoever built it before; `None`
+/// when it cannot be printed as itself.
+fn replace_command(g: &Global, name: &str, dir: &std::path::Path) -> Option<String> {
+    Some(format!("{} environment build {name} {}", command_of(g)?, shell_word(dir.to_str()?)?))
+}
+
+/// What `up` says when the environment `name` is the project's at `other` (escaped).
+fn other_project_line(name: &str, other: &str, replace: Option<String>) -> String {
+    // With no command to print, what it does is said.
+    let replace = replace.map_or_else(|| " with hostside environment build, given this checkout's .hostside/env".into(), |c| format!(": {c}"));
+    format!("the environment {name} was built by another project, {other}: nothing was replaced; give this project's a name of its own (name = \"...\" in .hostside/env/recipe.toml), or replace that one on purpose{replace}")
 }
 
 /// The commands whose own failures are 255, since their success is the
@@ -2477,6 +2508,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_project_s_line_has_a_command_that_works_or_none() {
+        let g = Global { sock: Some("/run/a b.sock".into()), ..Global::default() };
+        let line = |dir: &str| other_project_line("dev", "/src/other", replace_command(&g, "dev", std::path::Path::new(dir)));
+        assert!(line("/src/it's").ends_with(r"or replace that one on purpose: hostside --sock '/run/a b.sock' environment build dev '/src/it'\''s'"), "{}", line("/src/it's"));
+        assert!(line("/src/a\nb").ends_with("or replace that one on purpose with hostside environment build, given this checkout's .hostside/env"), "{}", line("/src/a\nb"));
+    }
+
     #[test]
     fn detached_hint_escapes_broker_id() {
         assert_eq!(detached_hint("box", "x\u{1b}\u{9b}\u{202e}\ny"), "hostside: x\\x1B\\x9B\\u{202e}\\x0Ay runs detached; follow it with: hostside logs box x\\x1B\\x9B\\u{202e}\\x0Ay");

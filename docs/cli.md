@@ -129,7 +129,7 @@ that socket, answered.
 |---|---|
 | 0 | done |
 | 1 | the broker refused, or could not be reached: every command but an attached `run`, `logs` and `shell`, which exit 255 for it (`forward`: its listener could not be set up; `console`: also a stream that broke; `environment build`: 4 where what a create or the save did is not known, below; `git push` and `git fetch`: also a refusal of hostside's own, *git push*, below) |
-| 2 | a usage error (`environment build`: also the recipe refused; `up`: also not in a git checkout, no recipe, no name for the environment, or the recipe refused; `git push`: `--history` out of range) |
+| 2 | a usage error (`environment build`: also the recipe refused; `up`: also not in a git checkout, no recipe, no name for the environment, another project's environment of that name, or the recipe refused; `git push`: `--history` out of range) |
 | the command's own | `run`, `logs` and `shell` exit with the command's exit status (`shell`: 128 + n for a command ended by signal n); `logs --no-follow` of a command that still runs exits 0 |
 | 124 | `run` or `logs`: the command reached its timeout and was killed |
 | 127 | `run` or `logs`: the command could not be started (no exit code); `shell`: the image has no `/usr/local/bin/hostside-pty` |
@@ -461,6 +461,35 @@ order, each step the command of that name, by the same code:
    sandbox's (`[sandbox]`'s `grants` and `wants`), are looked up and printed,
    and approved together where they draw on your own file (*Your own
    capabilities*, above); `--trust` is for that list.
+
+   The host keeps environments by name, so two projects can have one name. An
+   environment that the `up` of another project built is not built over: `up`
+   ends with exit 2, with nothing asked of the host but that environment, and
+   says `hostside: the environment dev was built by another project,
+   /home/you/src/other: nothing was replaced; give this project's a name of its
+   own (name = "..." in .hostside/env/recipe.toml), or replace that one on
+   purpose: hostside environment build dev /home/you/src/app/.hostside/env`.
+   After that command, `up` goes on here, and is refused in the other project.
+   Where nothing would be built (the two recipes are the same, files included),
+   `up` goes on, and the environment stays the other project's.
+
+   One project is every worktree of a repository, and every clone, wherever it
+   is: the same git directory, or a root commit in common. So a fork, and a
+   project begun as a copy of another with its history, count as the same
+   project, and are not refused. Nor is anything refused where a shallow clone
+   is on either side, whose root commit is not known, or a repository with more
+   than 16 root commits. A repository with no commit that was moved, or got its
+   first commit since, is not refused either.
+
+   `up` knows only what it recorded itself, in `environments-built`, beside the
+   trusted-capabilities file: digests of the host and of the git directory, the
+   environment's name, build and time, the checkout's path and the root commits.
+   **With no such line, `up` builds over the environment as it is**: one built
+   before hostside kept this record, by `environment build` or `save`, on
+   another machine or through another socket, or where the file cannot be read
+   or written. `up` then records its own build, also when it found the
+   environment `unchanged`. Two projects' `up`s at the same time can still
+   replace one another's.
 4. `hostside new --environment NAME`, with the environment's own defaults
    and nothing else added: its sandbox, session and keeping information on one line on stderr, as `new` prints them. `--task TEXT` is
    `new`'s; left out, the task is the current branch's name with each run of
@@ -509,8 +538,8 @@ left as it is and the line says so: `hostside: the push did not end well;
 sw-dev-12 was made and is left as it is (hostside show sw-dev-12; hostside rm
 sw-dev-12 deletes it)`. `up` deletes nothing. The exit statuses are the
 steps': 0 up; 1 the broker refused a step or could not be reached, or a check
-of the build failed; 2 a usage error, or what step 1 and 2 refuse, or a recipe
-the build refuses; 3 a command of the build, or git, ended without success;
+of the build failed; 2 a usage error, or what step 1 and 2 refuse, another project's
+environment (step 3), or a recipe the build refuses; 3 a command of the build, or git, ended without success;
 4 not known whether something was made (the build's, or the push's); 130
 Ctrl-C, SIGTERM or SIGHUP. `--json` is a usage error (exit 2): the
 steps' answers are different objects, and `up` prints a name; run the three

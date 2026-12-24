@@ -30,8 +30,20 @@ struct Entry {
     created_at: String,
 }
 
-impl Entry {
-    /// A line: a JSON array of the four, in the struct's order.
+/// A line of a record of this kind: a JSON array, and `None` for one that is not.
+pub trait Line: Sized {
+    fn parse(line: &[u8]) -> Option<Self>;
+    /// With its line feed.
+    fn written(&self) -> String;
+}
+
+/// A path as a record names it when only its sameness matters.
+pub fn digest(p: &Path) -> String {
+    hostside_client::recipe::hex(&Sha256::digest(p.as_os_str().as_encoded_bytes()).into())
+}
+
+impl Line for Entry {
+    /// The four, in the struct's order.
     fn parse(line: &[u8]) -> Option<Entry> {
         let [host, top, name, created_at] = serde_json::from_slice::<[String; 4]>(line).ok()?;
         Some(Entry { host, top, name, created_at })
@@ -52,7 +64,6 @@ pub struct Key {
 impl Key {
     /// `top` with links resolved, and `host` as the trusted-capabilities digest takes it.
     pub fn new(top: &Path, host: &Path) -> Key {
-        let digest = |p: &Path| hostside_client::recipe::hex(&Sha256::digest(p.as_os_str().as_encoded_bytes()).into());
         Key { record: own::state_file("sandboxes-made").ok(), host: digest(host), top: digest(top) }
     }
 
@@ -63,7 +74,7 @@ impl Key {
         }
         let new = Entry { host: self.host.clone(), top: self.top.clone(), name: name.into(), created_at: created_at.into() };
         if let Some(path) = &self.record {
-            let _ = change(path, |all| all.push(new));
+            let _ = change::<Entry>(path, |all| all.push(new));
         }
     }
 
@@ -72,7 +83,7 @@ impl Key {
     pub async fn note(&self, c: &Client, new: &str, run: &str) -> Option<String> {
         // Read before the list: a line another `up` writes meanwhile is not judged by it.
         let path = self.record.as_deref()?;
-        let before = read(path)?;
+        let before = read::<Entry>(path)?;
         if !before.iter().any(|e| e.host == self.host) {
             return None;
         }
@@ -82,7 +93,7 @@ impl Key {
         // Lines of this host that its list no longer has are dropped.
         let gone: Vec<&Entry> = before.iter().filter(|e| e.host == self.host && !listed(e)).collect();
         if !gone.is_empty() {
-            let _ = change(path, |all| all.retain(|e| !gone.contains(&e)));
+            let _ = change::<Entry>(path, |all| all.retain(|e| !gone.contains(&e)));
         }
         let mine: Vec<&Entry> = before.iter().filter(|e| e.host == self.host && e.top == self.top && e.name != new).collect();
         // The record is in the order they were made (the list's `created_at` is to the second).
@@ -125,15 +136,15 @@ fn line(back: &[(&str, bool)], run: &str) -> Option<String> {
 }
 
 /// The record's lines, a bad one left out; `None` when it cannot be read as the caller's own.
-fn read(path: &Path) -> Option<Vec<Entry>> {
+pub fn read<T: Line>(path: &Path) -> Option<Vec<T>> {
     let mut text = Vec::new();
     own::trust_file(path).ok()?.take(MOST_BYTES).read_to_end(&mut text).ok()?;
-    Some(text.split(|b| *b == b'\n').filter_map(Entry::parse).collect())
+    Some(text.split(|b| *b == b'\n').filter_map(T::parse).collect())
 }
 
 /// Reads, changes and replaces the record, under a lock of its own (the record is renamed
 /// over, so a lock on it would not hold the next writer).
-fn change(path: &Path, f: impl FnOnce(&mut Vec<Entry>)) -> Option<()> {
+pub fn change<T: Line>(path: &Path, f: impl FnOnce(&mut Vec<T>)) -> Option<()> {
     let lock = own::trust_file(&path.with_extension("lock")).ok()?;
     let until = std::time::Instant::now() + LOCK_WAIT;
     while lock.try_lock().is_err() {
@@ -145,10 +156,12 @@ fn change(path: &Path, f: impl FnOnce(&mut Vec<Entry>)) -> Option<()> {
     let mut all = read(path)?;
     f(&mut all);
     all.drain(..all.len().saturating_sub(MOST));
-    let mut text = String::new();
-    for e in &all {
-        text.push_str(&e.written());
+    let mut lines: Vec<String> = all.iter().map(Line::written).collect();
+    // No more than the next read takes: the oldest go.
+    while lines.iter().map(String::len).sum::<usize>() as u64 > MOST_BYTES {
+        lines.remove(0);
     }
+    let text = lines.concat();
     own::write_whole(path, text.as_bytes()).ok()
 }
 
@@ -202,31 +215,37 @@ mod tests {
         std::thread::scope(|s| {
             for i in 0..16 {
                 let path = &path;
-                s.spawn(move || change(path, |all| all.push(entry(&format!("sw-{i}")))).unwrap());
+                s.spawn(move || change::<Entry>(path, |all| all.push(entry(&format!("sw-{i}")))).unwrap());
             }
         });
-        assert_eq!(read(&path).unwrap().len(), 16);
+        assert_eq!(read::<Entry>(&path).unwrap().len(), 16);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        change(&path, |all| all.extend((0..MOST + 3).map(|i| entry(&format!("n-{i}"))))).unwrap();
-        let all = read(&path).unwrap();
+        change::<Entry>(&path, |all| all.extend((0..MOST + 3).map(|i| entry(&format!("n-{i}"))))).unwrap();
+        let all = read::<Entry>(&path).unwrap();
         assert_eq!((all.len(), all.last().unwrap().name.as_str()), (MOST, format!("n-{}", MOST + 2).as_str()));
+        // Long lines: fewer are kept, the newest whole.
+        let long = "x".repeat(4000);
+        change::<Entry>(&path, |all| all.extend((0..100).map(|i| entry(&format!("{long}-{i}"))))).unwrap();
+        let all = read::<Entry>(&path).unwrap();
+        assert!(all.len() > 50 && all.len() < 100, "{}", all.len());
+        assert_eq!(all.last().unwrap().name, format!("{long}-99"));
     }
 
     #[test]
     fn a_bad_record_says_nothing_and_a_held_lock_is_not_waited_for_long() {
         let d = dir("bad");
         let path = d.join("sandboxes-made");
-        change(&path, |all| all.push(entry("a"))).unwrap();
+        change::<Entry>(&path, |all| all.push(entry("a"))).unwrap();
         std::fs::write(&path, b"\xff not json\n{\"host\": 1}\n").unwrap();
-        assert_eq!(read(&path).unwrap(), []);
+        assert_eq!(read::<Entry>(&path).unwrap(), []);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert_eq!(read(&path), None);
-        assert_eq!(change(&path, |all| all.push(entry("b"))), None);
+        assert_eq!(read::<Entry>(&path), None);
+        assert_eq!(change::<Entry>(&path, |all| all.push(entry("b"))), None);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let held = own::trust_file(&path.with_extension("lock")).unwrap();
         held.lock().unwrap();
         let t = std::time::Instant::now();
-        assert_eq!(change(&path, |all| all.push(entry("c"))), None);
+        assert_eq!(change::<Entry>(&path, |all| all.push(entry("c"))), None);
         assert!(t.elapsed() < LOCK_WAIT * 3);
     }
 }

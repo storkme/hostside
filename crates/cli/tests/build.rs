@@ -1802,7 +1802,7 @@ async fn both_signals_while_the_recipe_is_read_reach_the_second_signals_arm() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     };
-    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None, supply: None, on_created: None };
+    let req = build::Request { name: "rust-web", dir: &d, if_changed: false, wait_ms: None, source: None, replaces: None, supply: None, on_created: None };
     let mut p = Lines(vec![]);
     let t0 = std::time::Instant::now();
     let r = build::build(|| Ok(hostside_client::api::Client::new("/nonexistent/api.sock")), &req, &mut p, std::future::pending(), past(8)).await;
@@ -1920,7 +1920,7 @@ async fn a_signal_at_the_end_of_the_checks_ends_there_and_creates_nothing() {
     }
     let (relay_sock, seen) = relay_rec(&h, vec![]);
     let top = recipe("setup = \"setup.sh\"\nprofile = \"deps-npm\"\nfrom = \"mid\"\n", &[]);
-    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None, supply: None, on_created: None };
+    let req = build::Request { name: "top", dir: &top, if_changed: false, wait_ms: None, source: None, replaces: None, supply: None, on_created: None };
     let mut p = Lines(vec![]);
     let stop = std::future::poll_fn(|_| if NOTE.load(Ordering::SeqCst) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending });
     let r = build::build(|| Ok(hostside_client::api::Client::new(&relay_sock)), &req, &mut p, stop, std::future::pending::<()>()).await;
@@ -3942,4 +3942,119 @@ async fn two_ups_at_once_are_both_remembered() {
     let ((a, _), (b, _)) = tokio::join!(up_in(&sock, &top, &xdg), up_in(&sock, &top, &xdg));
     let record = record_of(&xdg);
     assert!(record.contains(&format!("\"{a}\"")) && record.contains(&format!("\"{b}\"")), "{record}");
+}
+
+// HS-295: `up` does not build over the environment of another project that took its name.
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let o = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=dev", "-c", "user.email=dev@example.com"]).args(args).output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).trim_end().to_string()
+}
+
+/// `up` in `top`, whose recipe's script first becomes one that prints `says`: the fake guest
+/// answers for this checkout's commit.
+async fn up_saying(h: &H, sock: &Path, top: &Path, xdg: &Path, says: &str) -> Out {
+    std::fs::write(top.join(".hostside/env/setup.sh"), format!("#!/bin/sh\necho {says}\n")).unwrap();
+    program(h, "git --no-optional-locks -c core.hooksPath=/dev/null -C /work/sandbox rev-parse", Program::Instant { stderr: vec![], stdout: vec![format!("{}\n", git_ok(top, &["rev-parse", "HEAD"])).into_bytes()], exit: 0 });
+    let o = hs_in_with(sock, top, &["up"], Some(xdg)).await;
+    println!("{}", o.stderr);
+    o
+}
+
+/// The environment `dev`: its build.
+async fn dev_build(h: &H) -> u64 {
+    json_of(&hs(&h.sock("assistant"), &["--json", "environment", "show", "dev"]).await)["build"].as_u64().unwrap()
+}
+
+/// A project of its own history (two checkouts made in one second have the same commit).
+fn project(h: &H, dir_name: &str, readme: &str) -> Option<PathBuf> {
+    let top = pushable(h, dir_name)?;
+    std::fs::write(top.join("README"), readme).unwrap();
+    git_ok(&top, &["add", "-A"]);
+    git_ok(&top, &["commit", "-q", "--amend", "-m", readme]);
+    Some(std::fs::canonicalize(top).unwrap())
+}
+
+fn built_line(o: &Out, how: &str) -> bool {
+    o.code == 0 && o.stderr.lines().any(|l| l.starts_with("hostside: environment dev  build ") && l.ends_with(how))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_refuses_to_build_over_another_project_s_environment() {
+    let h = several().await;
+    let (sock, seen) = relay_rec(&h, vec![]);
+    let (Some(one), Some(two)) = (project(&h, "app", "one"), project(&h, "app", "two")) else { return };
+    let xdg = state_of(&h, "other");
+    assert!(built_line(&up_saying(&h, &sock, &one, &xdg, "one").await, "made"));
+    let build = dev_build(&h).await;
+    seen.lock().unwrap().clear();
+    let o = up_saying(&h, &sock, &two, &xdg, "two").await;
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
+    let replace = format!("hostside --sock {} environment build dev {}/.hostside/env", sock.display(), two.display());
+    let line = format!("hostside: the environment dev was built by another project, {}: nothing was replaced; give this project's a name of its own (name = \"...\" in .hostside/env/recipe.toml), or replace that one on purpose: {replace}", one.display());
+    assert_eq!(o.stderr.lines().last().unwrap(), line, "{o:?}");
+    let sent: Vec<String> = seen.lock().unwrap().iter().map(|(m, t, _)| format!("{m} {t}")).collect();
+    assert_eq!(sent, ["GET /v1/environments/dev"]);
+    assert_eq!(dev_build(&h).await, build);
+    // Its own project still builds it again.
+    assert!(built_line(&up_saying(&h, &sock, &one, &xdg, "one-more").await, "replaced"));
+    // The printed command replaces it; `up` then goes on there, and it is that project's.
+    let words: Vec<&str> = replace.split(' ').collect();
+    let o = hostside_cmd().args(&words[1..]).env_remove("HOSTSIDE_SOCK").output().await.unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(built_line(&up_saying(&h, &sock, &two, &xdg, "two").await, "unchanged"));
+    let o = up_saying(&h, &sock, &one, &xdg, "one").await;
+    assert!(o.code == 2 && o.stderr.contains(&format!("another project, {}: ", two.display())), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_takes_worktrees_clones_and_a_moved_checkout_for_one_project() {
+    let h = several().await;
+    let sock = h.sock("assistant");
+    let Some(one) = project(&h, "app", "one") else { return };
+    let xdg = state_of(&h, "same");
+    let beside = |n: &str| one.with_file_name(n);
+    git_ok(&one, &["worktree", "add", "-q", "-b", "side", path(&beside("tree"))]);
+    git_ok(&one, &["clone", "-q", ".", path(&beside("clone"))]);
+    git_ok(&beside("clone"), &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git_ok(&beside("clone"), &["clone", "-q", "--depth", "1", &format!("file://{}", beside("clone").display()), path(&beside("shallow"))]);
+    for (i, dir) in ["app", "tree", "clone", "shallow"].iter().enumerate() {
+        let o = up_saying(&h, &sock, &beside(dir), &xdg, dir).await;
+        assert!(built_line(&o, if i == 0 { "made" } else { "replaced" }), "{dir}: {o:?}");
+        for b in json_of(&hs(&sock, &["--json", "ls"]).await)["sandboxes"].as_array().unwrap() {
+            let _ = hs(&sock, &["rm", b["name"].as_str().unwrap()]).await;
+        }
+    }
+    assert!(built_line(&up_saying(&h, &sock, &one, &xdg, "again").await, "replaced"));
+    std::fs::rename(&one, beside("moved")).unwrap();
+    assert!(built_line(&up_saying(&h, &sock, &beside("moved"), &xdg, "moved").await, "replaced"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_goes_on_where_the_record_does_not_tell() {
+    let h = several().await;
+    let sock = h.sock("assistant");
+    let (Some(one), Some(two)) = (project(&h, "app", "one"), project(&h, "app", "two")) else { return };
+    let xdg = state_of(&h, "stale");
+    let record = xdg.join("state/hostside/environments-built");
+    assert!(built_line(&up_saying(&h, &sock, &one, &xdg, "one").await, "made"));
+    // Deleted since: the record is of an environment that is no more.
+    assert_eq!(hs(&sock, &["environment", "rm", "dev"]).await.code, 0);
+    assert!(built_line(&up_saying(&h, &sock, &two, &xdg, "two").await, "made"));
+    // No record: as before, and recorded.
+    std::fs::remove_file(&record).unwrap();
+    assert!(built_line(&up_saying(&h, &sock, &one, &xdg, "one").await, "replaced"));
+    assert_eq!(up_saying(&h, &sock, &two, &xdg, "two").await.code, 2);
+    // One that is not a record.
+    std::fs::write(&record, "nonsense\n").unwrap();
+    assert!(built_line(&up_saying(&h, &sock, &two, &xdg, "two").await, "replaced"));
+    // The same recipe in another project replaces nothing: it goes on, and the environment
+    // stays its builder's.
+    assert!(built_line(&up_saying(&h, &sock, &one, &xdg, "two").await, "unchanged"));
+    assert_eq!(up_saying(&h, &sock, &one, &xdg, "one").await.code, 2);
+    // Unchanged with no record: it is recorded.
+    std::fs::remove_file(&record).unwrap();
+    assert!(built_line(&up_saying(&h, &sock, &two, &xdg, "two").await, "unchanged"));
+    assert_eq!(up_saying(&h, &sock, &one, &xdg, "one").await.code, 2);
 }

@@ -26,6 +26,10 @@ pub struct Request<'a> {
     /// `--source`: where the recipe's `include` files are read from (none: the checkout that
     /// holds `dir`).
     pub source: Option<recipe::Source<'a>>,
+    /// Asked when an environment `name` exists (given as the broker has it) and is not left
+    /// unchanged, before anything else is asked or sent: an `Err` is the line, escaped, that
+    /// refuses to replace it (HS-295; exit 2).
+    pub replaces: Option<&'a Replaces<'a>>,
     /// Who supplies the names of the build's `grants` (proposal 0016, `R-105`): given the recipe
     /// and the client's status, the fields the build's create carries for them (`grants` written
     /// out, and an own part when the caller's own file supplies some), or the line that refuses
@@ -37,6 +41,9 @@ pub struct Request<'a> {
     /// accepted it). An `Err` is printed as a warning without failing the build.
     pub on_created: Option<&'a OnCreated<'a>>,
 }
+
+/// [`Request::replaces`].
+pub type Replaces<'a> = dyn Fn(&Value) -> Result<(), String> + 'a;
 
 /// [`Request::supply`].
 /// Its third argument says the build was skipped as unchanged: nothing is built or sent, and
@@ -603,6 +610,13 @@ impl<'a> Ctx<'a> {
             }
         }
         let existing = existing.map(|(v, _)| v);
+        if let (Some(replaces), Some(e)) = (req.replaces, &existing) {
+            if let Err(line) = replaces(e) {
+                self.p.line(&line);
+                self.st.lines = vec![line];
+                return Err(self.done(Outcome::Recipe, Step::Read));
+            }
+        }
         // A first build says so (HS-221), once the build goes past this read.
         self.p.env_existed(existing.is_some());
 

@@ -292,7 +292,10 @@ one: <code>hostside up</code> builds and starts from it. It follows the same rul
 the <code>NAME</code> of <code>hostside environment build NAME DIR</code> (1 to 40 of <code>a-z</code>,
 <code>0-9</code> and <code>-</code>, starting with a letter or a digit), and is refused
 otherwise. That command still takes its <code>NAME</code>, and where the two differ
-<code>NAME</code> is the one used: the recipe's <code>name</code> is not read.</li>
+<code>NAME</code> is the one used: the recipe's <code>name</code> is not read.
+Two projects that <code>hostside up</code> builds under one name are in each other's way:
+the second is refused, where hostside knows of the first (<a href="cli.html">cli.md</a>,
+<em>up</em>, step 3). A <code>name</code> of its own in one of them ends that.</li>
 <li><strong><code>include</code></strong> puts files of the repository into the build directory
 (<a href="#files-of-the-repository-include">Files of the repository</a>, below).</li>
 <li><strong>Sizes</strong> are as <code>--mem</code> and <code>--disk</code> take them (<a href="cli.html">cli.md</a>,

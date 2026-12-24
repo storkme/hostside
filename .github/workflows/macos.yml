@@ -25,6 +25,7 @@ on:
       - 'crates/cap-gateway/**'
       - 'crates/runner/**'
       - 'crates/vm/**'
+      - 'crates/image-build/**'
       - 'crates/log_cap.rs'
       - 'crates/seatbelt.rs'
       - 'crates/build_stamp.rs'
@@ -44,6 +45,7 @@ on:
       - 'crates/cap-gateway/**'
       - 'crates/runner/**'
       - 'crates/vm/**'
+      - 'crates/image-build/**'
       - 'crates/log_cap.rs'
       - 'crates/seatbelt.rs'
       - 'crates/build_stamp.rs'
@@ -75,11 +77,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # $TMPDIR on a Mac is long, and a socket's path is at most 103 bytes there.
       - run: mkdir "$HOME/t" && echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
-      - run: cargo clippy -p hostside -p hostside-proxy -p hostside-gateway-front -p hostside-gateway -p hostside-runner -p hostside-vm --locked --all-targets -- -D warnings
+      - run: cargo clippy -p hostside -p hostside-proxy -p hostside-gateway-front -p hostside-gateway -p hostside-runner -p hostside-vm -p hostside-image-build --locked --all-targets -- -D warnings
       # A Mac gives a process 256 open files, and the tests run side by side in one.
       # Two of the runner's tests skip here and say so: they want root.
       - run: ulimit -n 4096 && cargo test -p hostside --locked --profile ci
-      - run: ulimit -n 4096 && cargo test -p hostside-proxy -p hostside-gateway-front -p hostside-runner -p hostside-vm --locked --profile ci
+      - run: ulimit -n 4096 && cargo test -p hostside-proxy -p hostside-gateway-front -p hostside-runner -p hostside-vm -p hostside-image-build --locked --profile ci
       # Not the gateway's unit tests, nor its credentials, gitpkt_differential, hardening and own_git: some of
       # each count on Linux (a bound port that refuses, names that differ in case, the openssl program).
       - run: ulimit -n 4096 && cargo test -p hostside-gateway --test check_config --test examples --test gateway --test grant_words --test own --test own_socket --test pulls --test version --locked --profile ci

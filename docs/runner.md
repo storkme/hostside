@@ -703,7 +703,7 @@ runs in the stale cgroups (`cgroup.kill`) before it removes them.
 
 ### On a Mac
 
-*Not released: nothing installs it yet.* The same runner, API and state, with another way to run a guest. macOS has no
+*Not released.* [mac.md](mac.md#sandboxes-on-the-mac-itself) says how it is installed from a package you make yourself. The same runner, API and state, with another way to run a guest. macOS has no
 Firecracker, no jailer and no cgroups, so each guest is one process of `hostside-vm` (`crates/vm`, libkrun on
 Hypervisor.framework), and [its contract](../crates/vm/CONTRACT.md) says what the two hold each other to. There is one
 way on each system and so no setting for it: a Mac's `runner.toml` has `vm_helper`, the path of `hostside-vm`, where

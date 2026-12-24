@@ -25,7 +25,8 @@ the gateway front ask of a socket on macOS, where Linux's options for it are not
 ends it makes of itself;
 454 with the runner on a Mac (`runner/src/macos.rs`, `helper.rs`): its system calls there, as `linux.rs` has Linux's;
 456 with `launchd_socket` in the broker, on a Mac: the call that hands over launchd's socket, and the ownership of
-what it returns.*
+what it returns; 460 with `crates/image-build`, which builds the guest image on a Mac: `geteuid`, the uids and the
+descriptor given to the two programs it starts, and the `kill` of a build that hangs.*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

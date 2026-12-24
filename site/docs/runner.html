@@ -711,7 +711,7 @@ unit's subtree, and where that is not there (a runner killed
 outright, the proof's docker), the next runner's start kills whatever still
 runs in the stale cgroups (<code>cgroup.kill</code>) before it removes them.</p>
 <h3 id="on-a-mac">On a Mac</h3>
-<p><em>Not released: nothing installs it yet.</em> The same runner, API and state, with another way to run a guest. macOS has no
+<p><em>Not released.</em> <a href="mac.html#sandboxes-on-the-mac-itself">mac.md</a> says how it is installed from a package you make yourself. The same runner, API and state, with another way to run a guest. macOS has no
 Firecracker, no jailer and no cgroups, so each guest is one process of <code>hostside-vm</code> (<code>crates/vm</code>, libkrun on
 Hypervisor.framework), and <a href="https://github.com/storkme/hostside/blob/main/crates/vm/CONTRACT.md">its contract</a> says what the two hold each other to. There is one
 way on each system and so no setting for it: a Mac's <code>runner.toml</code> has <code>vm_helper</code>, the path of <code>hostside-vm</code>, where

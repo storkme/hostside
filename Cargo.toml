@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/cap-mcp", "crates/runner", "crates/vm", "crates/cli", "crates/check"]
-# All but crates/vm, which is a Mac's alone: `-p hostside-vm` builds it.
+members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/cap-mcp", "crates/runner", "crates/vm", "crates/image-build", "crates/cli", "crates/check"]
+# All but crates/vm and crates/image-build, which are a Mac's alone: `-p hostside-vm` and `-p hostside-image-build` build them.
 default-members = ["crates/broker", "crates/agent", "crates/proto", "crates/frame", "crates/addr", "crates/proxy", "crates/cap-front", "crates/cap-gateway", "crates/cap-mcp", "crates/runner", "crates/cli", "crates/check"]
 # A virtual manifest has no edition to take the resolver from: 2, as the
 # 2021 root package gave it before.

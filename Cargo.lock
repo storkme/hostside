@@ -690,6 +690,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostside-image-build"
+version = "0.4.0"
+dependencies = [
+ "hostside-proto",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hostside-proto"
 version = "0.4.0"
 dependencies = [

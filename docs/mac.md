@@ -87,3 +87,70 @@ sandbox stops at the end of its session, so ask for one as long as the work.
   through a socket forwarded to `~/.hostside/api.sock`: `new`, `run`, `shell`, `cp`, `git
   push` and `git fetch`, `up`, `stop`, `resume`, `export`, `import`, `forward` and `rm`.
 - **Not run:** from a Mac to a host on another machine.
+
+## Sandboxes on the Mac itself
+
+*Not released: there is no Mac download, and what is here may still change. It has run on one Mac, an M4
+with macOS 27.3.*
+
+The broker, the runner and the sandboxes can also run on a Mac with Apple silicon, with no Linux host
+([runner.md](runner.md#on-a-mac) says how a guest is held there). `scripts/mac/install.sh` installs them
+from a package, which you make yourself.
+
+**Make the package.** The host programs are built on the Mac, the guest's six and `guest_net` on any machine
+with the pinned Rust and its `aarch64-unknown-linux-musl` target. Build all of them from one
+commit. `package.sh` checks that of the host programs and the agent; `image_build`, `guest_net` and the
+guest's other programs do not say what they were built from, so nothing notices an old one.
+
+```sh
+c=$(git rev-parse --short=7 HEAD)
+# the guest's programs
+export RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" T=aarch64-unknown-linux-musl
+HOSTSIDE_AGENT_BUILD=$c cargo build --release --locked -p hostside-agent -p hostside-cap-mcp --target $T
+cargo build --release --locked -p hostside --bin hostside-pty --target $T
+cargo build --release --locked -p hostside-image-build --bin guest_net --target $T
+unset RUSTFLAGS
+# on the Mac
+HOSTSIDE_BUILD_COMMIT=$c cargo build --release --locked -p hostsided -p hostside -p hostside-runner -p hostside-proxy -p hostside-vm
+cargo build --release --locked -p hostside-image-build --bin image_build
+```
+
+`scripts/mac/package.sh OUTDIR` then packs them; its first lines name what it takes from the environment.
+
+**Install.** Unpack the package in a directory of your own, under no directory that another user can write in
+(they could swap it while it is read, and what it holds runs as root), and in it:
+
+| | |
+|---|---|
+| `sudo ./scripts/install.sh --starter` | installs, writes a small config for the user who ran `sudo`, and starts it. It fetches about 500 MB and took about 100 s |
+| `sudo ./scripts/install.sh` | from a newer package: updates the programs, and the guest image when its recipe changed. It refuses while sandboxes run, unless `--yes`. If the new version does not start, the one before is put back; if the new one cannot be stopped either, the one before stays in `/opt/hostside.stage` and the installer says so |
+| `sudo ./scripts/install.sh --uninstall` | removes the programs, the services and the image; config and workspaces stay |
+| `sudo ./scripts/install.sh --uninstall --purge` | those too, after a typed `yes` |
+
+`--without rust` leaves the Rust toolchain out of the guest image (about 570 MB), and `--verbose` shows all
+the output. `/opt/hostside/install.sh` is a copy, for `--uninstall` without the package.
+
+**What it puts on the Mac**
+
+| | |
+|---|---|
+| `/opt/hostside`, and the link `/usr/local/bin/hostside` | the programs. Something else at `/opt/hostside` is refused; something else at the link's place is left alone, and the installer says so |
+| `/etc/hostside` | `config.toml` and `runner.toml`, yours once written |
+| `/private/var/db/hostside` | the broker's database, the guest image, the sandboxes' disks. Kept out of Time Machine, so **a kept workspace is in no backup** |
+| `/private/var/log/hostside`, `/private/var/log/hostside-install.*` | the services' logs; and one log for each run of the installer, root's alone, which `--purge` leaves |
+| `/Library/LaunchDaemons/dev.hostside.runner.plist`, `dev.hostside.broker.plist` | the two services: the runner is root, the broker `_hostside`. They start with the Mac |
+| the user and group `_hostside` | hidden, with no login. An account of that name which the installer did not make is refused, and never deleted |
+| `~/.hostside/api.sock` | a link to your socket, which is yours alone (0600). If something else is there, it is left alone and the installer prints the `HOSTSIDE_SOCK` to set |
+
+Guests and their proxies run under uids from 900000 and 910000, which are no accounts.
+
+**What it does not do**
+
+- It sets up no capability gateway, which `--starter` does on Linux: a sandbox has the network you allow, and no
+  service or key of yours beside it.
+- It installs for one person. An update refuses a config with more than one client.
+- A package that a browser fetched is refused: macOS runs no program so marked unless a paid Apple account signed it. Fetch it with `curl`.
+- It installs and updates on macOS 27 only, and refuses any other major version: what confines a sandbox lists the
+  system calls that macOS makes, as seen on 27.3. On another 27 it says that this one was not tried. After a macOS
+  update, sandboxes may not start until hostside is changed for it; `--uninstall` works on any version.
+- Not tried: a start with FileVault on, sleep, a logout, two people on one Mac.

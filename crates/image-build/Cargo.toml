@@ -1,0 +1,24 @@
+[package]
+name = "hostside-image-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Builds the guest image on a Mac, in a guest, from image/Dockerfile: image_build runs on the Mac, guest_net in the builder guest (image/mac)"
+publish.workspace = true
+
+[[bin]]
+name = "image_build"
+
+# It holds the agent's own bridge by path, whose tests are run with the agent.
+[[bin]]
+name = "guest_net"
+test = false
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hostside-proto.workspace = true
+serde = { workspace = true, features = ["derive"] }

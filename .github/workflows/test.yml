@@ -106,7 +106,7 @@ jobs:
       - if: steps.changes.outputs.rust == 'true'
         run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl
       - if: steps.changes.outputs.rust == 'true'
-        run: cargo check -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway-front -p hostside-vm --target aarch64-apple-darwin --locked
+        run: cargo check -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway-front -p hostside-vm -p hostside-image-build --target aarch64-apple-darwin --locked
       - if: steps.changes.outputs.rust == 'true'
         run: cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp
       - if: steps.changes.outputs.rust == 'true'

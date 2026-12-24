@@ -2724,7 +2724,7 @@ if [ -n "${HOSTSIDE_PROOF_STATE_DIR:-}" ]; then
     state_args=(-v "$state_run:/var/lib/hostside-runner")
 fi
 
-exec docker run --rm \
+container() { "$@" --rm \
     --cgroupns=private \
     --security-opt seccomp=unconfined \
     --security-opt apparmor=unconfined \
@@ -2758,3 +2758,30 @@ exec docker run --rm \
     --entrypoint bash \
     "$TAG" \
     /host/scripts/kvm_proof.sh --inner
+}
+[ -z "${HOSTSIDE_HOLD:-}" ] || container exec docker run
+
+# The proof's container goes with this script, however it ends but by SIGKILL. The signal alone would not do it: docker passes
+# it to the container's bash, which as process 1 ignores one it has no trap for yet, and a client that dies leaves the container running.
+# Made first and started after, so that what is removed is this run's own, by the id docker gave it. A held stack keeps its own ways
+# to stop (the header).
+id=
+client=
+container_goes() {
+    trap '' HUP INT TERM
+    [ -z "$client" ] || kill -KILL "$client" 2>/dev/null || true
+    [ -z "$id" ] || docker rm -f "$id" >/dev/null 2>&1 || true
+}
+trap container_goes EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# bash runs a trap once this is over, with the id known; `setsid` keeps a Ctrl-C at a terminal from ending it half-way.
+id=$(container setsid -w docker create)
+# In the background, for bash runs a trap only between commands and in `wait`.
+docker start --attach "$id" &
+client=$!
+status=0
+wait "$client" || status=$?
+client=
+exit "$status"

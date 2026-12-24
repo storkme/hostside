@@ -1,12 +1,12 @@
 //! The Mac's lookup: mDNSResponder asked over its Unix socket (`dns_sd.h`), in place of `getaddrinfo`, which there
-//! also speaks Mach messages. The proxy's profile refuses those (`profile.sb`): a taken-over
-//! process could queue kernel memory without bound with them.
+//! also speaks Mach messages. The proxy's and the gateway's profiles refuse those (their `profile.sb`): a taken-over
+//! process could queue kernel memory without bound with them. One file for both, which include it by `#[path]`.
 //!
 //! What it shares with `getaddrinfo`: it is the same daemon, so `/etc/hosts`, the system's and a VPN's resolvers,
 //! and `.local` by multicast are answered as before. The name is asked with its root's dot, so no search domain
 //! is tried. What differs: the answers are in the order they came, not sorted by RFC 6724; and the wait for
 //! an answer ends at the caller's deadline. A daemon that stalls in the middle of a message still holds the thread,
-//! as a stalled `getaddrinfo` does: `Shared::lookup` bounds how many.
+//! as a stalled `getaddrinfo` does: each caller bounds how many (`LOOKUPS_AT_ONCE`).
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::io;

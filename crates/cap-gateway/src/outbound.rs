@@ -26,7 +26,9 @@
 //! holds a name, an address or a byte of a secret.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(not(target_os = "macos"))]
+use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -402,6 +404,17 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LOOKUPS_AT_ONCE: usize = 32;
 static LOOKUPS: Semaphore = Semaphore::const_new(LOOKUPS_AT_ONCE);
 
+/// The system's resolver, on a thread that may block.
+#[cfg(not(target_os = "macos"))]
+fn system_lookup(dotted: &str, _deadline: Instant) -> std::io::Result<Vec<IpAddr>> {
+    (dotted, 0u16).to_socket_addrs().map(|addrs| addrs.map(|a| a.ip()).collect())
+}
+
+#[cfg(target_os = "macos")]
+fn system_lookup(dotted: &str, deadline: Instant) -> std::io::Result<Vec<IpAddr>> {
+    crate::dnssd::lookup(dotted, deadline.into_std())
+}
+
 /// The one lookup of a connection: `name.` through the system's resolver,
 /// or through the target's seam.
 async fn lookup(target: &Target, deadline: Instant) -> Result<Vec<IpAddr>, ConnectError> {
@@ -415,7 +428,7 @@ async fn lookup(target: &Target, deadline: Instant) -> Result<Vec<IpAddr>, Conne
         let _permit = permit;
         match seam {
             Some(resolve) => resolve(&dotted),
-            None => (dotted.as_str(), 0u16).to_socket_addrs().map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<IpAddr>>()),
+            None => system_lookup(&dotted, deadline),
         }
     });
     match timeout_at(deadline, answers).await {

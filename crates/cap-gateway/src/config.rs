@@ -1138,6 +1138,16 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Every user the config names, looked up now and kept as a number: on a Mac the gateway asks for no
+    /// user once its walls are up (`walls`).
+    #[cfg(target_os = "macos")]
+    pub fn settle_users(&mut self) -> Result<(), String> {
+        for uid in std::iter::once(&mut self.listen.runner_uid).chain(self.host_callers.values_mut().map(|c| &mut c.listen.uid)) {
+            *uid = UidSpec::Num(uid.resolve()?);
+        }
+        Ok(())
+    }
+
     /// [`Config::load_for`]  for a machine that is not the gateway's (`hostside-check --off-host`),
     /// for a file with no `conf_dir` (its menu is then whole): the file is read as it is, nobody's
     /// owner or mode is judged, and `user` looks a name up (the host's users are not asked). Every

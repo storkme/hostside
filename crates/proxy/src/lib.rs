@@ -24,6 +24,7 @@
 #[path = "../../build_stamp.rs"]
 pub mod build_stamp;
 #[cfg(target_os = "macos")]
+#[path = "../../dnssd.rs"]
 mod dnssd;
 mod name;
 mod proxy;

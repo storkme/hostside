@@ -111,7 +111,7 @@ cargo build --release --locked -p hostside --bin hostside-pty --target $T
 cargo build --release --locked -p hostside-image-build --bin guest_net --target $T
 unset RUSTFLAGS
 # on the Mac
-HOSTSIDE_BUILD_COMMIT=$c cargo build --release --locked -p hostsided -p hostside -p hostside-runner -p hostside-proxy -p hostside-vm
+HOSTSIDE_BUILD_COMMIT=$c cargo build --release --locked -p hostsided -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway -p hostside-gateway-front -p hostside-vm
 cargo build --release --locked -p hostside-image-build --bin image_build
 ```
 
@@ -137,17 +137,46 @@ the output. `/opt/hostside/install.sh` is a copy, for `--uninstall` without the 
 | `/opt/hostside`, and the link `/usr/local/bin/hostside` | the programs. Something else at `/opt/hostside` is refused; something else at the link's place is left alone, and the installer says so |
 | `/etc/hostside` | `config.toml` and `runner.toml`, yours once written |
 | `/private/var/db/hostside` | the broker's database, the guest image, the sandboxes' disks. Kept out of Time Machine, so **a kept workspace is in no backup** |
+| `/etc/hostside-gateway` | the capability gateway's `config.toml`, yours once written, and `keys/`, for a key that every sandbox may use through it. It is the gateway's account's alone: the installer makes it empty and reads nothing in it, `--uninstall` keeps it, and `--purge` lists it and deletes it |
 | `/private/var/log/hostside`, `/private/var/log/hostside-install.*` | the services' logs; and one log for each run of the installer, root's alone, which `--purge` leaves |
-| `/Library/LaunchDaemons/dev.hostside.runner.plist`, `dev.hostside.broker.plist` | the two services: the runner is root, the broker `_hostside`. They start with the Mac |
-| the user and group `_hostside` | hidden, with no login. An account of that name which the installer did not make is refused, and never deleted |
+| `/Library/LaunchDaemons/dev.hostside.runner.plist`, `dev.hostside.broker.plist`, `dev.hostside.gateway.plist` | the three services: the runner is root, the broker `_hostside`, the gateway `_hostside-gateway` ([cap.md](cap.md#on-a-mac) says what holds it). They start with the Mac |
+| the users and groups `_hostside` and `_hostside-gateway` | hidden, with no login. An account of either name which the installer did not make is refused, and never deleted |
 | `~/.hostside/api.sock` | a link to your socket, which is yours alone (0600). If something else is there, it is left alone and the installer prints the `HOSTSIDE_SOCK` to set |
 
-Guests and their proxies run under uids from 900000 and 910000, which are no accounts.
+Guests, their proxies and their capability fronts run under uids from 900000, 910000 and 920000, which are no
+accounts.
+
+**A key a sandbox may use and never sees.** As on Linux, list the service in
+`~/.config/hostside/capabilities.toml` ([capabilities-file.md](capabilities-file.md)). It is reached through the
+gateway, over https and at public addresses alone.
+
+**An install from before the gateway** has none, and an update adds none by itself, for it never edits a config.
+To have one, make the directory (`sudo mkdir -m 755 /etc/hostside-gateway`) and write `config.toml` in it, as root:
+
+```toml
+db_path = "/private/var/db/hostside/gateway/audit.db"
+conf_dir = "/etc/hostside-gateway/conf.d"
+
+[listen]
+front_sock = "/private/var/db/hostside/run/gateway/front.sock"
+register_sock = "/private/var/db/hostside/run/gateway/register.sock"
+runner_uid = "root"
+```
+
+put these lines in `/etc/hostside/runner.toml`, above its `[limits]`:
+
+```toml
+cap_service_uid = "_hostside-gateway"
+cap_uid_base = 920000
+cap_front_sock = "/private/var/db/hostside/run/gateway/front.sock"
+cap_register_sock = "/private/var/db/hostside/run/gateway/register.sock"
+```
+
+and run the update. It makes the account, the directories and the service.
 
 **What it does not do**
 
-- It sets up no capability gateway, which `--starter` does on Linux: a sandbox has the network you allow, and no
-  service or key of yours beside it.
+- The capability gateway as a service has not run on a Mac yet. By hand, a guest's call through it has.
 - It installs for one person. An update refuses a config with more than one client.
 - A package that a browser fetched is refused: macOS runs no program so marked unless a paid Apple account signed it. Fetch it with `curl`.
 - It installs and updates on macOS 27 only, and refuses any other major version: what confines a sandbox lists the

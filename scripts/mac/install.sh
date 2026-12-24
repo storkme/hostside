@@ -16,10 +16,12 @@ unset BASH_ENV ENV CDPATH CURL_HOME
 
 OPT=/opt/hostside; STAGE=/opt/hostside.stage; ETC=/etc/hostside; DB=/private/var/db/hostside; LOGS=/private/var/log/hostside
 IMAGES=$DB/runner/images; STEP_LOG=""   # a new one each run, as on Linux; they stay, --purge included
-CLI=/usr/local/bin/hostside; DAEMONS=/Library/LaunchDaemons; ACCOUNT=_hostside
+CLI=/usr/local/bin/hostside; DAEMONS=/Library/LaunchDaemons; ACCOUNT=_hostside; ROLE='hostside broker'
 RUNNER=dev.hostside.runner; BROKER=dev.hostside.broker
-# The first uid of the guests and of their proxies, as on Linux. The two variables are for a Mac that runs other runners (tests).
-VM_BASE=${HOSTSIDE_TEST_VM_UID_BASE:-900000}; PROXY_BASE=${HOSTSIDE_TEST_PROXY_UID_BASE:-910000}
+# The capability gateway: an account of its own, as on Linux. An install has one if this config is there (--starter writes it).
+GATEWAY=dev.hostside.gateway; GW_ACCOUNT=_hostside-gateway; GW_ETC=/etc/hostside-gateway; HAS_GW=0
+# The first uid of the guests, of their proxies and of their capability fronts, as on Linux. The three variables are for a Mac that runs other runners (tests).
+VM_BASE=${HOSTSIDE_TEST_VM_UID_BASE:-900000}; PROXY_BASE=${HOSTSIDE_TEST_PROXY_UID_BASE:-910000}; CAP_BASE=${HOSTSIDE_TEST_CAP_UID_BASE:-920000}
 SPAN=100; SLOTS=0   # of each range: the uids that are ours, the last one the image builder's; and the first ones, the runner's own (config_bases)
 TRIED=27.3   # as TRIED_ON in crates/runner/src/macos.rs
 KERNEL=vmlinux-6.18.62
@@ -47,10 +49,10 @@ at_end() {
     tick_stop
     [ $DOWN = 0 ] || roll_back
     # A config that this run wrote goes with a run that failed, or --starter would refuse the next one.
-    [ $CONFIGS = 0 ] || rm -f /etc/hostside/config.toml /etc/hostside/runner.toml
+    [ $CONFIGS = 0 ] || rm -f /etc/hostside/config.toml /etc/hostside/runner.toml /etc/hostside-gateway/config.toml
     [ $STAGED = 0 ] || rm -rf /opt/hostside.stage
     if [ $rc != 0 ] && [ $LOGGING = 1 ]; then
-        [ $MODE != starter ] || [ $RUNS = 1 ] || printf '\nNothing of hostside runs. The account %s and %s stay for another try; --uninstall --purge removes them.\n' $ACCOUNT $DB >&2
+        [ $MODE != starter ] || [ $RUNS = 1 ] || printf '\nNothing of hostside runs. The accounts %s and %s, and %s, stay for another try; --uninstall --purge removes them.\n' $ACCOUNT $GW_ACCOUNT $DB >&2
         printf '\nThe run stopped. The last lines of its output:\n' >&2; tail -n 30 $STEP_LOG >&2
         printf 'The whole of it: %s\n' $STEP_LOG >&2
     fi
@@ -100,7 +102,7 @@ opt_is_ours() {
 }
 loaded() { launchctl print "system/$1" > /dev/null 2>&1; }
 # The processes under the uids that sandboxes run as.
-guests() { ps -axo uid=,stat= | awk -v a="$VM_BASE" -v b="$PROXY_BASE" -v s=$SPAN '$2 !~ /^Z/ && (($1 >= a && $1 < a + s) || ($1 >= b && $1 < b + s)) { n++ } END { print n + 0 }'; }
+guests() { ps -axo uid=,stat= | awk -v a="$VM_BASE" -v b="$PROXY_BASE" -v c="$CAP_BASE" -v s=$SPAN '$2 !~ /^Z/ && (($1 >= a && $1 < a + s) || ($1 >= b && $1 < b + s) || ($1 >= c && $1 < c + s)) { n++ } END { print n + 0 }'; }
 # Every runner of this Mac locks its uids in one file, a byte a uid (crates/runner/src/uids_lock.rs). uids_held FIRST COUNT: which of
 # these are held, first-last, or nothing. It asks and takes nothing. Without an answer it says nothing: the runner refuses for itself.
 UIDS_LOCK=/private/var/run/runner-uids.lock
@@ -109,7 +111,7 @@ uids_held() {
         fcntl($f, F_GETLK, $l) or exit; my ($at, $n, $pid, $type) = unpack("q q i s s", $l);
         printf("%d-%d\n", $at, $at + $n - 1) if $type != F_UNLCK' $UIDS_LOCK "$1" "$2" 2> /dev/null || true
 }
-all_held() { { uids_held $((VM_BASE + $1)) $((SPAN - $1)); uids_held $((PROXY_BASE + $1)) $((SPAN - $1)); } | paste -sd, -; }   # SKIP: how many of the first ones
+all_held() { { uids_held $((VM_BASE + $1)) $((SPAN - $1)); uids_held $((PROXY_BASE + $1)) $((SPAN - $1)); [ $HAS_GW = 0 ] || uids_held $((CAP_BASE + $1)) $((SPAN - $1)); } | paste -sd, -; }   # SKIP: how many of the first ones
 # Is it our own runner that has the file open? By its pid from launchd.
 ours_holds() {
     local pid
@@ -129,6 +131,7 @@ config_bases() { # an install keeps the ranges its config names
     local v
     v=$(sed -n 's/^vm_uid_base = \([0-9]*\).*/\1/p' $ETC/runner.toml); VM_BASE=${v:-$VM_BASE}
     v=$(sed -n 's/^proxy_uid_base = \([0-9]*\).*/\1/p' $ETC/runner.toml); PROXY_BASE=${v:-$PROXY_BASE}
+    v=$(sed -n 's/^cap_uid_base = \([0-9]*\).*/\1/p' $ETC/runner.toml); CAP_BASE=${v:-$CAP_BASE}
     v=$(sed -n 's/^slots = \([0-9]*\).*/\1/p' $ETC/runner.toml); SLOTS=${v:-0}
     if [ "$SLOTS" -ge $SPAN ]; then SPAN=$((SLOTS + 1)); fi
 }
@@ -156,11 +159,18 @@ whose() { # Users or Groups
 no_foreign_account() {
     local k
     for k in Users Groups; do
-        [ "$(whose $k)" != foreign ] || die "this Mac has an account or group $ACCOUNT that this installer did not make (dscl . -read /$k/$ACCOUNT). hostside's broker would run as it, so nothing was changed. If it is left from an earlier try of hostside, remove it by hand and run this again: sudo dscl . -delete /$k/$ACCOUNT"
+        [ "$(whose $k)" != foreign ] || die "this Mac has an account or group $ACCOUNT that this installer did not make (dscl . -read /$k/$ACCOUNT). A service of hostside would run as it, so nothing was changed. If it is left from an earlier try of hostside, remove it by hand and run this again: sudo dscl . -delete /$k/$ACCOUNT"
     done
 }
 workspaces() { [ ! -d $DB/runner/vms ] || find $DB/runner/vms -name work.ext4; }
 answers() { sudo -u "$2" /usr/bin/curl -s -o /dev/null --max-time 5 --unix-socket "$1" http://hostside/v1/status; }   # SOCKET USER
+
+# Does the gateway answer at all? It closes the connection of a uid it has no sandbox for, unread, and that is an answer.
+gateway_listens() {
+    local rc=0
+    /usr/bin/curl -s -o /dev/null --max-time 5 --unix-socket $DB/run/gateway/front.sock http://hostside/ || rc=$?
+    [ $rc != 7 ] && [ $rc != 28 ]
+}
 
 # --- stop and start ---
 stop_one() {
@@ -170,9 +180,9 @@ stop_one() {
     while loaded "$1"; do n=$((n + 1)); [ $n -lt 600 ] || die "$1 did not stop in a minute"; sleep 0.1; done
 }
 stop_both() {
-    stop_one $BROKER; stop_one $RUNNER
+    stop_one $BROKER; stop_one $RUNNER; stop_one $GATEWAY
     local n=0
-    while [ "$(guests)" != 0 ]; do n=$((n + 1)); [ $n -lt 300 ] || die "processes of sandboxes still run under uids $VM_BASE and $PROXY_BASE onward"; sleep 0.1; done
+    while [ "$(guests)" != 0 ]; do n=$((n + 1)); [ $n -lt 300 ] || die "processes of sandboxes still run under uids $VM_BASE, $PROXY_BASE and $CAP_BASE onward"; sleep 0.1; done
 }
 # An update's: the old runner lets go of its uids as it ends. If they stay held, the holder is another one, which is left alone.
 stop_and_free() {
@@ -186,6 +196,14 @@ start_both() { # USER
     $OPT/bin/hostside-runner --check-config $ETC/runner.toml || return 1
     # As the account it runs as: what that one cannot read stops here.
     (cd / && sudo -u $ACCOUNT $OPT/bin/hostsided --check-config $ETC/config.toml) || return 1
+    # The gateway first, as on Linux. launchd itself knows no order: at the Mac's start a runner that is first tries again until the gateway is there.
+    if [ -f $DAEMONS/$GATEWAY.plist ]; then
+        (cd / && sudo -u $GW_ACCOUNT $OPT/bin/hostside-gateway --check-config $GW_ETC/config.toml) || return 1
+        launchctl enable system/$GATEWAY || return 1
+        loaded $GATEWAY || launchctl bootstrap system $DAEMONS/$GATEWAY.plist || return 1
+        until gateway_listens; do n=$((n + 1)); [ $n -lt 100 ] || { tail -n 5 $LOGS/gateway.log >&2; die "the capability gateway did not answer in 20 s"; }; sleep 0.2; done
+        n=0
+    fi
     for s in $RUNNER $BROKER; do
         launchctl enable "system/$s" || return 1
         loaded "$s" || launchctl bootstrap system "$DAEMONS/$s.plist" || return 1
@@ -211,13 +229,16 @@ make_account() {
     fi
     [ "$id" -ge 450 ] && [ "$id" -lt 500 ] || die "no free number for the account $ACCOUNT between 450 and 499 (or it has another: $id)"
     dscl . -create /Groups/$ACCOUNT Comment "$MARK"; dscl . -create /Groups/$ACCOUNT PrimaryGroupID "$id"; dscl . -create /Groups/$ACCOUNT Password '*'
-    dscl . -create /Groups/$ACCOUNT RealName 'hostside broker'
+    dscl . -create /Groups/$ACCOUNT RealName "$ROLE"
     dscl . -create /Users/$ACCOUNT Comment "$MARK"; dscl . -create /Users/$ACCOUNT UniqueID "$id"; dscl . -create /Users/$ACCOUNT PrimaryGroupID "$id"
     dscl . -create /Users/$ACCOUNT UserShell /usr/bin/false; dscl . -create /Users/$ACCOUNT NFSHomeDirectory /var/empty
-    dscl . -create /Users/$ACCOUNT RealName 'hostside broker'; dscl . -create /Users/$ACCOUNT Password '*'; dscl . -create /Users/$ACCOUNT IsHidden 1
+    dscl . -create /Users/$ACCOUNT RealName "$ROLE"; dscl . -create /Users/$ACCOUNT Password '*'; dscl . -create /Users/$ACCOUNT IsHidden 1
     dscacheutil -flushcache
     until id $ACCOUNT > /dev/null 2>&1; do n=$((n + 1)); [ $n -lt 50 ] || die "the account $ACCOUNT was made and is not seen"; sleep 0.1; done
 }
+# as_gateway CMD...: a function that asks about, or makes, $ACCOUNT, for the gateway's.
+as_gateway() { local ACCOUNT=$GW_ACCOUNT ROLE='hostside gateway'; "$@"; }
+make_accounts() { make_account; [ $HAS_GW = 0 ] || as_gateway make_account; }
 # The accounts and groups, of this Mac and of a directory it is bound to, that have one of COUNT numbers from FIRST on.
 taken() { # FIRST COUNT
     { dscl /Search -list /Users UniqueID; dscl /Search -list /Groups PrimaryGroupID; } | awk -v a="$1" -v n="$2" '$NF >= a && $NF < a + n { print $1 " (" $NF ")" }' | paste -sd, -
@@ -233,6 +254,14 @@ make_dirs() {
     tmutil addexclusion $DB
     for f in runner broker; do [ -f $LOGS/$f.log ] || install -o root -g wheel -m 600 /dev/null $LOGS/$f.log; done
     chown $ACCOUNT $LOGS/broker.log
+    if [ $HAS_GW = 1 ]; then
+        # As on Linux. The keys are that account's alone: whoever puts one there gives it to it, and nothing here reads one.
+        install -d -o root -g $GW_ACCOUNT -m 750 $GW_ETC $GW_ETC/conf.d
+        [ ! -f $GW_ETC/config.toml ] || { chown root:$GW_ACCOUNT $GW_ETC/config.toml; chmod 640 $GW_ETC/config.toml; }
+        install -d -o $GW_ACCOUNT -g $GW_ACCOUNT -m 700 $GW_ETC/keys $DB/gateway
+        install -d -o $GW_ACCOUNT -g $GW_ACCOUNT -m 755 $DB/run/gateway
+        [ -f $LOGS/gateway.log ] || install -o $GW_ACCOUNT -g wheel -m 600 /dev/null $LOGS/gateway.log
+    fi
     # Where launchd makes that person's socket (write_plists).
     install -d -o root -g wheel -m 755 "$DB/run/$PERSON"
 }
@@ -250,47 +279,61 @@ make_link() {
         *) say "note: ~/.hostside/api.sock could not be made. Use: export HOSTSIDE_SOCK=$to" ;;
     esac
 }
-plist() { # LABEL USER PROGRAM CONFIG LOG MORE_ENVIRONMENT MORE_KEYS
+plist() { # LABEL USER LOG UMASK FILES MORE_ENVIRONMENT MORE_KEYS PROGRAM...
+    local label=$1 user=$2 log=$3 umask=$4 files=$5 env=$6 keys=$7 words=""
+    shift 7; while [ $# -gt 0 ]; do words="$words<string>$1</string>"; shift; done
     cat <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>$1</string>
-  <key>UserName</key><string>$2</string>
-  <key>ProgramArguments</key><array><string>$3</string><string>--config</string><string>$4</string></array>
-  <key>EnvironmentVariables</key><dict><key>RUST_LOG</key><string>info</string>$6</dict>
+  <key>Label</key><string>$label</string>
+  <key>UserName</key><string>$user</string>
+  <key>ProgramArguments</key><array>$words</array>
+  <key>EnvironmentVariables</key><dict><key>RUST_LOG</key><string>info</string>$env</dict>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
   <key>ExitTimeOut</key><integer>45</integer>
-  <key>Umask</key><integer>63</integer>
+  <key>Umask</key><integer>$umask</integer>
   <key>ProcessType</key><string>Interactive</string>
-  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer></dict>
-  <key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer></dict>
-  <key>StandardErrorPath</key><string>$5</string>$7
+  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>$files</integer></dict>
+  <key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>$files</integer></dict>
+  <key>StandardErrorPath</key><string>$log</string>$keys
 </dict></plist>
 P
 }
 write_plists() {
     # ProcessType: without it launchd slows a daemon's CPU and disk, and a guest is the runner's child.
-    plist $RUNNER root $OPT/bin/hostside-runner $ETC/runner.toml $LOGS/runner.log "" "" > $STAGE/runner.plist
+    plist $RUNNER root $LOGS/runner.log 63 65536 "" "" $OPT/bin/hostside-runner --config $ETC/runner.toml > $STAGE/runner.plist
     # The person's socket is launchd's: theirs alone (0600), root's as their client sees it, and there while the broker restarts.
-    plist $BROKER $ACCOUNT $OPT/bin/hostsided $ETC/config.toml $LOGS/broker.log "" "
+    plist $BROKER $ACCOUNT $LOGS/broker.log 63 65536 "" "
   <key>Sockets</key><dict><key>$PERSON</key><dict>
     <key>SockPathName</key><string>$DB/run/$PERSON/api.sock</string>
-    <key>SockPathOwner</key><integer>$(id -u "$PERSON")</integer><key>SockPathMode</key><integer>384</integer></dict></dict>" > $STAGE/broker.plist
+    <key>SockPathOwner</key><integer>$(id -u "$PERSON")</integer><key>SockPathMode</key><integer>384</integer></dict></dict>" $OPT/bin/hostsided --config $ETC/config.toml > $STAGE/broker.plist
     plutil -lint -s $STAGE/runner.plist $STAGE/broker.plist
     install -o root -g wheel -m 644 $STAGE/runner.plist $DAEMONS/$RUNNER.plist
     install -o root -g wheel -m 644 $STAGE/broker.plist $DAEMONS/$BROKER.plist
+    if [ $HAS_GW = 1 ]; then
+        # deploy/hostside-gateway.service's UMask, LimitNOFILE and MemoryMax: past its limit the kernel kills it (taskpolicy becomes the
+        # program), and launchd starts it again. The rest of that file is the profile it shuts itself in (docs/cap.md, "On a Mac").
+        plist $GATEWAY $GW_ACCOUNT $LOGS/gateway.log 7 16384 "" "" /usr/sbin/taskpolicy -m 256 $OPT/bin/hostside-gateway --config $GW_ETC/config.toml > $STAGE/gateway.plist
+        plutil -lint -s $STAGE/gateway.plist
+        install -o root -g wheel -m 644 $STAGE/gateway.plist $DAEMONS/$GATEWAY.plist
+    fi
 }
 # Sized and checked aside, before anything slow; put in place at the end (place_configs).
 draft_configs() {
     local free
     free=$(($(df -k /private/var/db | awk 'NR == 2 { print $4 }') * 1024))
     . $STAGE/new/share/starter.sh
-    STARTER_VM_UID_BASE=$VM_BASE; STARTER_PROXY_UID_BASE=$PROXY_BASE
+    STARTER_VM_UID_BASE=$VM_BASE; STARTER_PROXY_UID_BASE=$PROXY_BASE; STARTER_CAP_UID_BASE=$CAP_BASE
     SIZED=$(starter_sizing $(($(sysctl -n hw.memsize) / 1048576)) "$(sysctl -n hw.ncpu)" "$free") \
-        && starter_runner_config $KERNEL sandbox-base.ext4 $(($(sysctl -n hw.memsize) / 1048576)) "$(sysctl -n hw.ncpu)" "$free" > $STAGE/runner.raw \
+        && starter_runner_config $KERNEL sandbox-base.ext4 $(($(sysctl -n hw.memsize) / 1048576)) "$(sysctl -n hw.ncpu)" "$free" gateway > $STAGE/runner.raw \
         || die "too little free disk or memory (about 8 GiB of disk and 2 GiB of memory are the least)"
-    sed -e "s|/run/hostside-runner/|$DB/run/runner/|; s|uid = \"hostside\"|uid = \"$ACCOUNT\"|; s|/var/lib/hostside-runner|$DB/runner|; s|/opt/hostside-runner/|$OPT/bin/|; /^firecracker = /d; s|^jailer = .*|vm_helper = \"$OPT/bin/hostside-vm\"|" $STAGE/runner.raw > $STAGE/runner.toml
+    sed -e "s|/run/hostside-runner/|$DB/run/runner/|; s|uid = \"hostside\"|uid = \"$ACCOUNT\"|; s|/var/lib/hostside-runner|$DB/runner|; s|/opt/hostside-runner/|$OPT/bin/|; /^firecracker = /d; s|^jailer = .*|vm_helper = \"$OPT/bin/hostside-vm\"|
+        s|^cap_service_uid = .*|cap_service_uid = \"$GW_ACCOUNT\"\\
+cap_uid_base = $CAP_BASE\\
+cap_front_sock = \"$DB/run/gateway/front.sock\"\\
+cap_register_sock = \"$DB/run/gateway/register.sock\"|" $STAGE/runner.raw > $STAGE/runner.toml
+    starter_gateway_config | sed -e "s|/run/hostside-gateway/|$DB/run/gateway/|; s|/var/lib/hostside-gateway/|$DB/gateway/|" > $STAGE/gateway.toml
     starter_broker_config "$PERSON" | sed -e "s|/run/hostside-runner/|$DB/run/runner/|; s|/var/lib/hostside/|$DB/broker/|; s|listen = { uid|listen = { path = \"$DB/run/$PERSON/api.sock\", uid|" > $STAGE/config.toml
     $STAGE/new/bin/hostsided --check-config $STAGE/config.toml
 }
@@ -298,6 +341,7 @@ place_configs() {
     CONFIGS=1
     install -o root -g wheel -m 600 $STAGE/runner.toml $ETC/runner.toml   # the runner is root, and the broker has no use for it
     install -o root -g $ACCOUNT -m 640 $STAGE/config.toml $ETC/config.toml
+    install -o root -g $GW_ACCOUNT -m 640 $STAGE/gateway.toml $GW_ETC/config.toml
 }
 get_kernel() {
     if [ -f $IMAGES/$KERNEL ] && [ "$(sha $IMAGES/$KERNEL)" = $KERNEL_SHA ]; then return 0; fi
@@ -335,7 +379,7 @@ stage() { # OWNER: who besides root may own the download
 # Before the services stop: what a failure from there on needs (roll_back).
 keep_old() {
     local f
-    for f in runner broker; do [ ! -f $DAEMONS/dev.hostside.$f.plist ] || cp -p $DAEMONS/dev.hostside.$f.plist $STAGE/old.$f.plist; done
+    for f in gateway runner broker; do [ ! -f $DAEMONS/dev.hostside.$f.plist ] || cp -p $DAEMONS/dev.hostside.$f.plist $STAGE/old.$f.plist; done
 }
 swap_in() {
     [ ! -d $OPT ] || mv $OPT $STAGE/old
@@ -366,12 +410,12 @@ roll_back() {
     if [ -f $STAGE/old.ext4 ]; then rm -f /private/var/db/hostside/runner/images/key; mv -f $STAGE/old.ext4 $IMAGES/sandbox-base.ext4; fi
     [ ! -f $STAGE/old.key ] || mv -f $STAGE/old.key $IMAGES/key
     if [ $had = 1 ]; then
-        rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist
-        for f in runner broker; do [ ! -f $STAGE/old.$f.plist ] || install -o root -g wheel -m 644 $STAGE/old.$f.plist $DAEMONS/dev.hostside.$f.plist; done
+        rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist /Library/LaunchDaemons/dev.hostside.gateway.plist
+        for f in gateway runner broker; do [ ! -f $STAGE/old.$f.plist ] || install -o root -g wheel -m 644 $STAGE/old.$f.plist $DAEMONS/dev.hostside.$f.plist; done
         if (start_both "$PERSON") > /dev/null; then printf 'The version before runs again.\n' >&2; else printf 'The version before is back and did NOT start: see %s\n' $LOGS >&2; fi
     else
         rm -rf /opt/hostside
-        rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist
+        rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist /Library/LaunchDaemons/dev.hostside.gateway.plist
         printf 'No version was installed before: the programs and services are gone again.\n' >&2
     fi
 }
@@ -388,19 +432,21 @@ install_or_update() {
     [ "$(uname -m)" = arm64 ] || die "a Mac with Apple silicon is needed"
     [ "$(sysctl -n kern.hv_support)" = 1 ] || die "this Mac does not run virtual machines (kern.hv_support)"
     macos_was_tried
-    for d in $OPT $ETC $DB $LOGS $DAEMONS; do only_roots $d; done
+    [ $MODE != starter ] && [ ! -f $GW_ETC/config.toml ] || HAS_GW=1
+    for d in $OPT $ETC $GW_ETC $DB $LOGS $DAEMONS; do only_roots $d; done
     # Before anything is touched. The first ones are our own runner's, if it has them: it lets go as it ends (stop_and_free).
     if ours_holds; then own=$SLOTS; fi
     held=$(all_held $own); [ -z "$held" ] || die "$HELD: $held. Stop that one first; nothing was changed"
-    no_foreign_account; opt_is_ours
+    no_foreign_account; [ $HAS_GW = 0 ] || as_gateway no_foreign_account; opt_is_ours
     if [ $MODE = starter ]; then
-        for d in $ETC/config.toml $ETC/runner.toml; do [ ! -e $d ] || die "--starter: $d is there, and --starter never edits a config: run install.sh without --starter"; done
-        for d in $VM_BASE $PROXY_BASE; do d=$(taken $d $SPAN); [ -z "$d" ] || die "--starter: an id that a sandbox would run as is a user's or a group's of this Mac: $d"; done
-        [ "$(guests)" = 0 ] || die "processes already run under uids from $VM_BASE or $PROXY_BASE on, which sandboxes would have"
+        for d in $ETC/config.toml $ETC/runner.toml $GW_ETC/config.toml; do [ ! -e $d ] || die "--starter: $d is there, and --starter never edits a config: run install.sh without --starter"; done
+        for d in $VM_BASE $PROXY_BASE $CAP_BASE; do d=$(taken $d $SPAN); [ -z "$d" ] || die "--starter: an id that a sandbox would run as is a user's or a group's of this Mac: $d"; done
+        [ "$(guests)" = 0 ] || die "processes already run under uids from $VM_BASE, $PROXY_BASE or $CAP_BASE on, which sandboxes would have"
         stage "$PERSON"
     else
         [ -f $ETC/config.toml ] && [ -f $ETC/runner.toml ] || die "no config in $ETC: install with --starter, which writes one"
         has Users && has Groups || die "the account or the group $ACCOUNT is gone"
+        [ $HAS_GW = 1 ] || [ ! -f $DAEMONS/$GATEWAY.plist ] || die "the gateway's service is there and its config, $GW_ETC/config.toml, is gone: put it back; nothing was changed. To go on without a gateway, take the cap_ lines out of $ETC/runner.toml, then: sudo launchctl bootout system/$GATEWAY; sudo rm $DAEMONS/$GATEWAY.plist"
         # launchd is given one client's socket (write_plists): of a config with more, the others would lose theirs.
         [ "$(clients_named $ETC/config.toml)" = 1 ] || die "$ETC/config.toml is not of one client in a [clients.NAME] table, and this installer updates no other; nothing was changed"
         [ "$(guests)" = 0 ] || [ $YES = 1 ] || die "sandboxes are running, and an update ends them (kept workspaces stay): stop them first, or add --yes"
@@ -411,7 +457,7 @@ install_or_update() {
     if [ $VERBOSE = 0 ]; then STEP_LOG=$(mktemp /private/var/log/hostside-install.XXXXXXXXXX); LOGGING=1; say "Full output: $STEP_LOG (root only; --verbose shows it here)."; fi
     if [ $SET_WITHOUT = 0 ] && [ -f $IMAGES/key ]; then WITHOUT=$(cut -d' ' -f2 $IMAGES/key); fi
     KEY=$(image_key)
-    step "Making the account $ACCOUNT, which the broker runs as." make_account
+    step "Making the accounts that the broker and the gateway run as." make_accounts
     [ $MODE != starter ] || step "Writing the config, and checking it." draft_configs
     make_dirs
     step "Fetching the guest's kernel." get_kernel
@@ -424,7 +470,7 @@ install_or_update() {
     [ $MODE != starter ] || place_configs
     [ ! -d $OPT ] || heading="Upgraded an existing install, and started"
     swap_in; write_plists; sync
-    step "Starting hostside-runner and hostsided; the runner first reads the whole guest image, as at every start." start_both "$PERSON"
+    step "Starting the services; the runner first reads the whole guest image, as at every start." start_both "$PERSON"
     DOWN=0 CONFIGS=0 LOGGING=0   # one command, so that no signal falls between
     link_cli; make_link
     say ""
@@ -433,38 +479,41 @@ install_or_update() {
 Installed hostside $(cut -d' ' -f1 $OPT/VERSION) and started it for user $PERSON. It starts with the Mac.
   sandboxes at once: $(starter_value slots "$SIZED") of 512 MiB     guest disks: $(starter_value disks_gib "$SIZED") GiB in all
   network in a sandbox: none, unless you name a host: hostside new --allow api.example.com
+  keys: list a service in ~/.config/hostside/capabilities.toml, and its key stays out of
+  the sandbox (docs/capabilities-file.md)
   $PERSON may open any host and change a running sandbox: do not hand this
   socket to an agent that takes instructions from strangers.
 Written (yours; never replaced):
-  $ETC/config.toml  $ETC/runner.toml
+  $ETC/config.toml  $ETC/runner.toml  $GW_ETC/config.toml
 Try:    box=\$(hostside new) && hostside run "\$box" -- uname -a
 Remove: sudo ./scripts/install.sh --uninstall --purge   (deletes these files and every workspace)
 EOF
 }
 # What --purge deletes and --uninstall keeps, a line each.
 kept_things() {
-    local p k
+    local p
+    [ ! -e $GW_ETC ] || echo "$GW_ETC   (its config, and $(find $GW_ETC/keys -type f 2> /dev/null | wc -l | tr -d ' ') files in keys/)"
     for p in $ETC $LOGS; do [ ! -e $p ] || echo "$p"; done
     [ ! -d $DB ] || echo "$DB   ($(workspaces | wc -l | tr -d ' ') workspaces, $(du -sh $DB | cut -f1 | tr -d ' '))"
-    [ "$USERS" != ours ] || echo "user: $ACCOUNT"
-    [ "$GROUPS_" != ours ] || echo "group: $ACCOUNT"
+    printf '%s\n' "$RECORDS" | awk '$3 == "ours" { print ($1 == "Users" ? "user: " : "group: ") $2 }'
 }
-not_marked() { say "Kept: the $1 $ACCOUNT. It looks like an earlier version's, but has no mark that says so. If it is: sudo dscl . -delete /$2/$ACCOUNT"; }
+# Each account and group that an install has: Users or Groups, its name, whose it is.
+records() { local k; for k in Users Groups; do echo "$k $ACCOUNT $(whose $k)"; echo "$k $GW_ACCOUNT $(as_gateway whose $k)"; done; }
 uninstall() {
-    local u p word="" USERS GROUPS_   # whose the account is: asked first, for what is deleted below is part of the answer
+    local u p k a word="" RECORDS   # whose the account is: asked first, for what is deleted below is part of the answer
     opt_is_ours
-    USERS=$(whose Users); GROUPS_=$(whose Groups)
-    [ -d $OPT ] || [ -n "$(kept_things)" ] || loaded $RUNNER || loaded $BROKER || { say "hostside is not installed."; return 0; }
+    RECORDS=$(records)
+    [ -d $OPT ] || [ -n "$(kept_things)" ] || loaded $RUNNER || loaded $BROKER || loaded $GATEWAY || { say "hostside is not installed."; return 0; }
     if [ $PURGE = 1 ] && [ $YES = 0 ]; then
         say "The following will be permanently deleted:"; { [ ! -d $OPT ] || echo $OPT; kept_things; } | sed 's/^/  /'
         printf "Type 'yes' to permanently delete everything listed above: "; read -r word || true
         [ "$word" = yes ] || { say "Aborted; nothing was deleted."; exit 1; }
     fi
     stop_both
-    rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist
+    rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist /Library/LaunchDaemons/dev.hostside.gateway.plist
     if [ "$(readlink $CLI)" = $OPT/bin/hostside ]; then rm -f /usr/local/bin/hostside; fi
     for p in $DB/run/*/; do
-        u=$(basename "$p"); [ "$u" != runner ] && id "$u" > /dev/null 2>&1 || continue
+        u=$(basename "$p"); [ "$u" != runner ] && [ "$u" != gateway ] && id "$u" > /dev/null 2>&1 || continue
         sudo -u "$u" -H /bin/sh -c 'cd "$HOME/.hostside" 2> /dev/null || exit 0; [ "$(readlink api.sock)" != "$1" ] || rm -f ./api.sock; cd / && rmdir "$HOME/.hostside" 2> /dev/null || true' sh "$DB/run/$u/api.sock" || true
     done
     rm -rf /opt/hostside /private/var/db/hostside/run /private/var/db/hostside/runner/images
@@ -473,10 +522,13 @@ uninstall() {
         say "Kept (re-run with --uninstall --purge to remove):"; kept_things | sed 's/^/  /'
         return 0
     fi
-    rm -rf /private/var/db/hostside /etc/hostside /private/var/log/hostside
+    rm -rf /private/var/db/hostside /etc/hostside /etc/hostside-gateway /private/var/log/hostside
     # Only what bears the mark. One without it, an earlier version's among them, is the administrator's to delete.
-    case $USERS in ours) dscl . -delete /Users/$ACCOUNT ;; before) not_marked user Users ;; foreign) say "Kept: the user $ACCOUNT, which this installer did not make." ;; esac
-    case $GROUPS_ in ours) dscl . -delete /Groups/$ACCOUNT ;; before) not_marked group Groups ;; foreign) say "Kept: the group $ACCOUNT, which this installer did not make." ;; esac
+    while read -r k a p; do case $p in
+        ours) dscl . -delete "/$k/$a" ;;
+        before) say "Kept: /$k/$a. It looks like an earlier version's, but has no mark that says so. If it is: sudo dscl . -delete /$k/$a" ;;
+        foreign) say "Kept: /$k/$a, which this installer did not make." ;;
+    esac; done <<< "$RECORDS"
     say "Removed hostside, its config and every workspace."
 }
 config_bases
@@ -484,6 +536,6 @@ PERSON=${SUDO_USER:-}
 if [ $MODE = uninstall ]; then uninstall; exit 0; fi
 if [ $MODE = starter ]; then
     [ -n "$PERSON" ] && [ "$PERSON" != root ] || die "--starter: run it with sudo from your own user (SUDO_USER is unset or root): there is no user to give the socket to"
-    case $PERSON in *[!A-Za-z0-9_-]*) die "--starter: the user name $PERSON cannot be a client name (letters, digits, _ and - only)" ;; runner) die "the user name runner is a directory's of ours" ;; esac
+    case $PERSON in *[!A-Za-z0-9_-]*) die "--starter: the user name $PERSON cannot be a client name (letters, digits, _ and - only)" ;; runner | gateway) die "the user name $PERSON is a directory's of ours" ;; esac
 fi
 install_or_update

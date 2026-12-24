@@ -20,6 +20,11 @@
 
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "../../log_cap.rs"]
+mod log_cap;
+
 use hostside_gateway::config::Config;
 use hostside_gateway::store;
 
@@ -94,12 +99,32 @@ fn run(args: Vec<String>) -> i32 {
 /// the audit's queue is written without them (`Store::flush_after`).
 const RUNTIME_END: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A Mac's: the walls that the unit puts up on Linux, and the log's length, which nothing there cuts.
+#[cfg(target_os = "macos")]
+fn walled(mut cfg: Config) -> std::io::Result<Config> {
+    cfg.settle_users().map_err(std::io::Error::other)?;
+    hostside_gateway::walls::shut_in(&cfg)?;
+    if let Err(e) = log_cap::start() {
+        tracing::warn!(error = %e, "the log will not be cut as it grows");
+    }
+    Ok(cfg)
+}
+
 fn serve(cfg: Config) -> i32 {
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("hostside-gateway: refusing to run as root");
         return 1;
     }
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).without_time().with_target(false).with_ansi(false).compact().try_init();
+    // Before anything is served, and before the runtime has a thread.
+    #[cfg(target_os = "macos")]
+    let cfg = match walled(cfg) {
+        Ok(cfg) => cfg,
+        Err(why) => {
+            tracing::error!("its walls: {why}");
+            return 1;
+        }
+    };
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {

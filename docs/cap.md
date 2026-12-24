@@ -2395,6 +2395,41 @@ was is in the audit, by the time.
   tenth of a second, claims its slots and sets them again, and running
   guests have their grants again, their counters starting from nothing.
 
+### On a Mac
+
+*Not released, and this service has not run on a Mac yet; the profile has a test that runs on one.*
+`scripts/mac/install.sh` runs the gateway as the launchd service `dev.hostside.gateway`, as the hidden
+user `_hostside-gateway`. There is no unit to confine it, so launchd's file says some of it and the gateway
+does the rest: before it serves, it shuts itself in a Seatbelt profile
+([profile.sb](../crates/cap-gateway/src/profile.sb), `walls.rs`). A profile that cannot be put up ends it.
+
+| hostside-gateway.service | on a Mac |
+|---|---|
+| `User=`, `Group=` | the same: `UserName` |
+| `Restart=always`, `RestartSec=2` | `KeepAlive`; launchd waits 10 s between two starts |
+| `StartLimitBurst=10` in 120 s | **not matched**: launchd has no such count. One that cannot start is tried every 10 s, and its log says why |
+| `Before=hostside-runner.service` | none: launchd has no order. The installer starts the gateway first; at the Mac's start a runner that is first tries again until the gateway is there |
+| `StateDirectory`, mode 0700 | the same: made by the installer |
+| `UMask=0007`, `LimitNOFILE=16384` | the same: `Umask`, `HardResourceLimits` |
+| `MemoryMax=256M` | `taskpolicy -m 256`: past it the kernel kills the gateway, and launchd starts it again. What the kernel itself holds for it is not counted: see `SystemCallFilter` |
+| `TasksMax=256` | **not matched**: macOS has one limit on a process's threads for the whole Mac (`kern.num_taskthreads`, in the thousands by its source; not read on a Mac), and none to set for one service. The gateway starts far fewer: one for each core and at most 32 for lookups, besides a few of its own. Another process it cannot make at all |
+| `NoNewPrivileges`, `CapabilityBoundingSet=`, `AmbientCapabilities=` | it may start no program and fork no process, so it can gain nothing through one; it is no root, and macOS has no capabilities |
+| `ProtectSystem=strict`, `ReadWritePaths`, `ReadOnlyPaths` | the same: it writes in the directories of its database and its sockets, and in its log |
+| `ProtectHome`, `PrivateTmp` | what is in `/Users`, root's home and the temporary directories cannot be read, nor a socket there used, but for a path that the config names. That a file is there still shows; and there is no temporary directory of its own in their place |
+| `PrivateDevices` | `null`, `zero`, `random` and `urandom` alone |
+| `ProtectKernelTunables`, `ProtectHostname` | the same: no sysctl is written |
+| `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectClock` | the same: refused |
+| `ProtectProc=invisible` | the same: no other process is seen |
+| `ProtectControlGroups`, `RestrictNamespaces`, `LockPersonality` | nothing to hold: macOS has none of these |
+| `RestrictRealtime` | none of its own. A thread's policy is asked for with a Mach message, and it sends none |
+| `RestrictSUIDSGID` | the same |
+| `MemoryDenyWriteExecute` | the same, by the signature it is packed with (the hardened runtime) and the profile |
+| `SystemCallArchitectures=native` | nothing to hold: another architecture's program would have to be started |
+| `SystemCallFilter=@system-service` | as broad: every call macOS has, less what Linux's group leaves out (debugging, mounts, the clock, a restart, swap, accounting) and what starts a program. Any other number is refused, as there. The numbers are from Apple's source for macOS 26 (xnu-12377.121.6, `bsd/kern/syscalls.master`), for 27's was not published when this was written: a number that is new in 27 is refused, and whether the gateway ever needs one shows only on a Mac. Should 27 have given one of these numbers to another call, the list has the wrong one. And no Mach message, which Linux does not have: a process that may send them can fill the kernel's memory, which no limit of its own holds |
+| `RestrictAddressFamilies` | the same: IP and Unix sockets |
+
+`sudo launchctl kill HUP system/dev.hostside.gateway` reads the credentials again.
+
 ## What was proven
 
 - **`cargo test -p hostside-gateway`** (326 tests):

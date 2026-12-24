@@ -182,7 +182,7 @@ cargo build --release --locked -p hostside --bin hostside-pty --target <span cla
 cargo build --release --locked -p hostside-image-build --bin guest_net --target <span class="hl-var">$T</span>
 <span class="hl-keyword">unset</span> RUSTFLAGS
 <span class="hl-comment"># on the Mac</span>
-<span class="hl-var">HOSTSIDE_BUILD_COMMIT</span><span class="hl-punct">=</span><span class="hl-var">$c</span> cargo build --release --locked -p hostsided -p hostside -p hostside-runner -p hostside-proxy -p hostside-vm
+<span class="hl-var">HOSTSIDE_BUILD_COMMIT</span><span class="hl-punct">=</span><span class="hl-var">$c</span> cargo build --release --locked -p hostsided -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway -p hostside-gateway-front -p hostside-vm
 cargo build --release --locked -p hostside-image-build --bin image_build
 </code></pre>
 <p><code>scripts/mac/package.sh OUTDIR</code> then packs them; its first lines name what it takes from the environment.</p>
@@ -192,12 +192,32 @@ cargo build --release --locked -p hostside-image-build --bin image_build
 <p><code>--without rust</code> leaves the Rust toolchain out of the guest image (about 570 MB), and <code>--verbose</code> shows all
 the output. <code>/opt/hostside/install.sh</code> is a copy, for <code>--uninstall</code> without the package.</p>
 <p><strong>What it puts on the Mac</strong></p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td><code>/opt/hostside</code>, and the link <code>/usr/local/bin/hostside</code></td><td>the programs. Something else at <code>/opt/hostside</code> is refused; something else at the link's place is left alone, and the installer says so</td></tr><tr><td><code>/etc/hostside</code></td><td><code>config.toml</code> and <code>runner.toml</code>, yours once written</td></tr><tr><td><code>/private/var/db/hostside</code></td><td>the broker's database, the guest image, the sandboxes' disks. Kept out of Time Machine, so <strong>a kept workspace is in no backup</strong></td></tr><tr><td><code>/private/var/log/hostside</code>, <code>/private/var/log/hostside-install.*</code></td><td>the services' logs; and one log for each run of the installer, root's alone, which <code>--purge</code> leaves</td></tr><tr><td><code>/Library/LaunchDaemons/dev.hostside.runner.plist</code>, <code>dev.hostside.broker.plist</code></td><td>the two services: the runner is root, the broker <code>_hostside</code>. They start with the Mac</td></tr><tr><td>the user and group <code>_hostside</code></td><td>hidden, with no login. An account of that name which the installer did not make is refused, and never deleted</td></tr><tr><td><code>~/.hostside/api.sock</code></td><td>a link to your socket, which is yours alone (0600). If something else is there, it is left alone and the installer prints the <code>HOSTSIDE_SOCK</code> to set</td></tr></tbody></table></div>
-<p>Guests and their proxies run under uids from 900000 and 910000, which are no accounts.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td><code>/opt/hostside</code>, and the link <code>/usr/local/bin/hostside</code></td><td>the programs. Something else at <code>/opt/hostside</code> is refused; something else at the link's place is left alone, and the installer says so</td></tr><tr><td><code>/etc/hostside</code></td><td><code>config.toml</code> and <code>runner.toml</code>, yours once written</td></tr><tr><td><code>/private/var/db/hostside</code></td><td>the broker's database, the guest image, the sandboxes' disks. Kept out of Time Machine, so <strong>a kept workspace is in no backup</strong></td></tr><tr><td><code>/etc/hostside-gateway</code></td><td>the capability gateway's <code>config.toml</code>, yours once written, and <code>keys/</code>, for a key that every sandbox may use through it. It is the gateway's account's alone: the installer makes it empty and reads nothing in it, <code>--uninstall</code> keeps it, and <code>--purge</code> lists it and deletes it</td></tr><tr><td><code>/private/var/log/hostside</code>, <code>/private/var/log/hostside-install.*</code></td><td>the services' logs; and one log for each run of the installer, root's alone, which <code>--purge</code> leaves</td></tr><tr><td><code>/Library/LaunchDaemons/dev.hostside.runner.plist</code>, <code>dev.hostside.broker.plist</code>, <code>dev.hostside.gateway.plist</code></td><td>the three services: the runner is root, the broker <code>_hostside</code>, the gateway <code>_hostside-gateway</code> (<a href="cap.html#on-a-mac">cap.md</a> says what holds it). They start with the Mac</td></tr><tr><td>the users and groups <code>_hostside</code> and <code>_hostside-gateway</code></td><td>hidden, with no login. An account of either name which the installer did not make is refused, and never deleted</td></tr><tr><td><code>~/.hostside/api.sock</code></td><td>a link to your socket, which is yours alone (0600). If something else is there, it is left alone and the installer prints the <code>HOSTSIDE_SOCK</code> to set</td></tr></tbody></table></div>
+<p>Guests, their proxies and their capability fronts run under uids from 900000, 910000 and 920000, which are no
+accounts.</p>
+<p><strong>A key a sandbox may use and never sees.</strong> As on Linux, list the service in
+<code>~/.config/hostside/capabilities.toml</code> (<a href="capabilities-file.html">capabilities-file.md</a>). It is reached through the
+gateway, over https and at public addresses alone.</p>
+<p><strong>An install from before the gateway</strong> has none, and an update adds none by itself, for it never edits a config.
+To have one, make the directory (<code>sudo mkdir -m 755 /etc/hostside-gateway</code>) and write <code>config.toml</code> in it, as root:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">db_path</span> <span class="hl-punct">=</span> <span class="hl-string">"/private/var/db/hostside/gateway/audit.db"</span>
+<span class="hl-key">conf_dir</span> <span class="hl-punct">=</span> <span class="hl-string">"/etc/hostside-gateway/conf.d"</span>
+
+<span class="hl-section">[listen]</span>
+<span class="hl-key">front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/private/var/db/hostside/run/gateway/front.sock"</span>
+<span class="hl-key">register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/private/var/db/hostside/run/gateway/register.sock"</span>
+<span class="hl-key">runner_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"root"</span>
+</code></pre>
+<p>put these lines in <code>/etc/hostside/runner.toml</code>, above its <code>[limits]</code>:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-key">cap_service_uid</span> <span class="hl-punct">=</span> <span class="hl-string">"_hostside-gateway"</span>
+<span class="hl-key">cap_uid_base</span> <span class="hl-punct">=</span> <span class="hl-number">920000</span>
+<span class="hl-key">cap_front_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/private/var/db/hostside/run/gateway/front.sock"</span>
+<span class="hl-key">cap_register_sock</span> <span class="hl-punct">=</span> <span class="hl-string">"/private/var/db/hostside/run/gateway/register.sock"</span>
+</code></pre>
+<p>and run the update. It makes the account, the directories and the service.</p>
 <p><strong>What it does not do</strong></p>
 <ul>
-<li>It sets up no capability gateway, which <code>--starter</code> does on Linux: a sandbox has the network you allow, and no
-service or key of yours beside it.</li>
+<li>The capability gateway as a service has not run on a Mac yet. By hand, a guest's call through it has.</li>
 <li>It installs for one person. An update refuses a config with more than one client.</li>
 <li>A package that a browser fetched is refused: macOS runs no program so marked unless a paid Apple account signed it. Fetch it with <code>curl</code>.</li>
 <li>It installs and updates on macOS 27 only, and refuses any other major version: what confines a sandbox lists the

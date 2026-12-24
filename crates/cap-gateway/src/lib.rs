@@ -24,6 +24,9 @@ pub mod build_stamp;
 pub mod backend;
 pub mod body;
 pub mod config;
+#[cfg(target_os = "macos")]
+#[path = "../../dnssd.rs"]
+mod dnssd;
 pub mod github;
 pub mod gitpkt;
 pub mod metrics;
@@ -41,6 +44,8 @@ pub mod secret;
 pub mod serve;
 pub mod store;
 pub mod table;
+#[cfg(target_os = "macos")]
+pub mod walls;
 
 use std::collections::BTreeMap;
 use std::io;

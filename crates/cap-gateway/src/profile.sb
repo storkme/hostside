@@ -1,0 +1,32 @@
+; deploy/hostside-gateway.service on a Mac, as near as Seatbelt comes; docs/cap.md, "On a Mac", has the two side by side.
+; A later line wins over an earlier one. walls.rs adds the paths that the config names, after these.
+(version 1)
+(deny default)
+; it starts no program (nothing here allows process-exec or process-fork), and sees no other process
+(allow signal (target self))
+(deny process-info*)
+(allow process-info-pidinfo process-info-setcontrol process-info-dirtycontrol (target self))
+; ProtectSystem=strict: the disk is there to read, as far as its account may, and not to write
+(allow file-read*)
+; ProtectHome, PrivateTmp: that a path is there still shows, what is in it does not
+(deny file-read-data file-read-xattr (subpath "/Users") (subpath "/private/var/root") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/folders"))
+; PrivateDevices
+(deny file-read-data file-read-xattr (subpath "/dev"))
+(allow file-read-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-write-data (literal "/dev/null"))
+(allow file-map-executable (subpath "/usr/lib") (subpath "/System/Library"))
+; the kernel's settings to read (this Mac's own addresses among them), and no process's arguments
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))
+; RestrictAddressFamilies: IP and Unix sockets. Which address is the gateway's own rule, as on Linux
+(allow network-outbound (remote ip) (remote unix-socket))
+(deny network-outbound (subpath "/Users") (subpath "/private/var/root") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/folders"))
+; the metrics listener, which the config takes on loopback alone
+(allow network-bind network-inbound (local ip "localhost:*"))
+; SystemCallFilter=@system-service: walls.rs adds the calls that are allowed, by number, and any other is refused
+(deny syscall-unix)
+; Linux has no Mach. No message (31, 32, 47): one sent once is held by no queue's limit, so a process that may send them can
+; fill the Mac's kernel memory, which MemoryMax would hold on Linux. Names are looked up over a socket (crates/dnssd.rs).
+; And no other process's task (44, 45, 46).
+(allow syscall-mach)
+(deny syscall-mach (machtrap-number 31) (machtrap-number 32) (machtrap-number 47) (machtrap-number 44) (machtrap-number 45) (machtrap-number 46))

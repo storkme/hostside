@@ -11,7 +11,8 @@
 #
 # scripts/ci_local.sh runs the same `run:` steps on a machine of your own, all
 # of them, every time; it checks first that its list is still this file's.
-# Three steps are CI's alone and only make a run do less, or mark it:
+# Four steps are CI's alone. One cleans up after a cancelled run
+# (scripts/tests_in_memory.sh --clean); three only make a run do less, or mark it:
 #   - scripts/ci_changes.sh: a change to docs alone (docs/, site/, scrub/,
 #     scripts/site/, Markdown; not docs/quickstart.md, which
 #     crates/broker/tests/examples.rs reads, nor examples/) runs the scrub
@@ -94,8 +95,14 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - if: steps.changes.outputs.rust == 'true'
         run: python3 scripts/unsafe_ratchet.py
-      - if: steps.changes.outputs.rust == 'true'
-        run: cargo test --workspace --locked --profile ci
+      # The tests' own temporary files are in memory where there is room (the script says which);
+      # nothing else in the job uses that directory. The name is the one the step had: see above.
+      - name: Run cargo test --workspace --locked --profile ci
+        if: steps.changes.outputs.rust == 'true'
+        run: scripts/tests_in_memory.sh cargo test --workspace --locked --profile ci
+      # After a failure or a cancel too: the directory of a run that was killed.
+      - if: always() && steps.changes.outputs.rust == 'true'
+        run: scripts/tests_in_memory.sh --clean
       - if: steps.changes.outputs.rust == 'true'
         run: cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl
       - if: steps.changes.outputs.rust == 'true'

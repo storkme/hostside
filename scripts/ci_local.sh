@@ -14,10 +14,11 @@
 # Before anything runs, the workflow's own `run:` steps are compared with
 # the list below, word for word, so this script cannot drift from CI
 # unnoticed: a step that CI runs and this script does not (or the reverse)
-# stops it. Four steps are not repeated, each matched exactly: the toolchain
+# stops it. Five steps are not repeated, each matched exactly: the toolchain
 # set-up (SETUP below; this script does not change your toolchain, it checks
-# that the musl and macOS targets are installed and says how to add it if not), and the
-# three steps that only make a CI run do less or mark it (CI_ONLY below:
+# that the musl and macOS targets are installed and says how to add it if not), the
+# clean-up after a cancelled CI run, and the three steps that only make a CI run do
+# less or mark it (CI_ONLY below:
 # reusing a merged pull request's passed run, skipping the Rust steps for a
 # docs-only change, and the `reusable` mark). This script runs every step, every time. Only `run:` lines are
 # compared: keep `env:`, `container:` and the like off the steps this script
@@ -32,7 +33,8 @@
 # tests make Unix sockets and jail paths under the temporary directory, and
 # those paths have a short limit (a few tests fail with a temporary directory
 # only eight bytes longer than /tmp's), so the script sets TMPDIR=/tmp, which
-# is what CI's runner has. It honours CARGO_TARGET_DIR and CARGO_BUILD_JOBS.
+# is what CI's runner has; scripts/tests_in_memory.sh then gives most of the tests a
+# directory in memory, here as in CI. It honours CARGO_TARGET_DIR and CARGO_BUILD_JOBS.
 # It boots no guest and needs no network once dependencies are fetched; the
 # live proof (scripts/kvm_proof.sh) is separate and not part of CI.
 #
@@ -45,6 +47,7 @@ SETUP="rustup toolchain install && rustup target add x86_64-unknown-linux-musl a
 CI_ONLY=(
   "python3 scripts/ci_reuse.py"
   "scripts/ci_changes.sh"
+  "scripts/tests_in_memory.sh --clean"
   "git rev-parse HEAD^{tree}"
 )
 STEPS=(
@@ -55,7 +58,7 @@ STEPS=(
   "python3 -m unittest scripts/site/test_build.py"
   "cargo clippy --workspace --locked --all-targets -- -D warnings"
   "python3 scripts/unsafe_ratchet.py"
-  "cargo test --workspace --locked --profile ci"
+  "scripts/tests_in_memory.sh cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
   "cargo check -p hostside --target aarch64-apple-darwin --locked"
   "cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp"
@@ -118,7 +121,7 @@ failed=0
 for step in "${STEPS[@]}"; do
   echo "ci_local: running: $step"
   case "$step" in
-    "cargo test "*)
+    *" cargo test "*)
       # Kept and read for its counts; still printed as it runs.
       $step 2>&1 | tee "$log"
       rc=${PIPESTATUS[0]}
@@ -132,7 +135,8 @@ for step in "${STEPS[@]}"; do
       counts=""
       ;;
   esac
-  name=${step%% --*}
+  name=${step#scripts/tests_in_memory.sh }
+  name=${name%% --*}
   if [ "$rc" = 0 ]; then
     results+=("$name: ok$counts")
   else

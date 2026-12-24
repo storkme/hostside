@@ -792,7 +792,8 @@ impl Dir {
 
 /// For the tests of hard links across filesystems: an empty directory on another filesystem than
 /// the temporary one's (`TMPDIR`), where `link(2)` says `EXDEV` for real: `/dev/shm`, or
-/// `/run/user/<uid>` when that is not, whichever is a directory on another filesystem than
+/// `/tmp` when that is not (`TMPDIR` is in `/dev/shm`: scripts/tests_in_memory.sh), or
+/// `/run/user/<uid>`, whichever is a directory on another filesystem than
 /// `tempfile::tempdir()`'s, as the device numbers `stat(2)` reports say of two directories (on an
 /// overlay filesystem a directory reports the overlay's own, never its layers'). `None`, after
 /// saying why, where neither is: the refusal across filesystems cannot be had on such a host.
@@ -800,7 +801,8 @@ impl Dir {
 pub fn a_directory_on_another_filesystem() -> Option<tempfile::TempDir> {
     let here = tempfile::tempdir().unwrap();
     let dev = stat(here.path()).unwrap().dev;
-    for base in ["/dev/shm".to_owned(), format!("/run/user/{}", unsafe { libc::getuid() })] {
+    // SAFETY: getuid takes no arguments, touches no memory of ours and cannot fail.
+    for base in ["/dev/shm".to_owned(), "/tmp".to_owned(), format!("/run/user/{}", unsafe { libc::getuid() })] {
         let Ok(other) = stat(Path::new(&base)) else { continue };
         if other.dev == dev || other.kind != Kind::Dir {
             continue;
@@ -809,7 +811,7 @@ pub fn a_directory_on_another_filesystem() -> Option<tempfile::TempDir> {
             return Some(dir);
         }
     }
-    eprintln!("skipping: neither /dev/shm nor /run/user/<uid> is a directory on another filesystem than the temporary directory's (device number {dev}): a hard link across filesystems cannot be tried on this host");
+    eprintln!("skipping: none of /dev/shm, /tmp and /run/user/<uid> is a directory on another filesystem than the temporary directory's (device number {dev}): a hard link across filesystems cannot be tried on this host");
     None
 }
 

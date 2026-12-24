@@ -17,6 +17,10 @@ use hostside_runner::helper::HelperLauncher;
 use hostside_runner::launcher::Launcher;
 use hostside_runner::runtime::{Runtime, STOP_BOUND};
 
+#[cfg(target_os = "macos")]
+#[path = "../../log_cap.rs"]
+mod log_cap;
+
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,6 +106,11 @@ fn main() {
             tracing::error!("{e}");
             std::process::exit(1);
         }
+    }
+    // After the lock, for it starts a thread. launchd never cuts the file that it gives as stderr.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = log_cap::start() {
+        tracing::warn!(error = %e, "the log will not be cut as it grows");
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hostside-runner").build().expect("the tokio runtime");
     runtime.block_on(serve(cfg));

@@ -2455,6 +2455,66 @@ impl Accepts for PeerChecked {
     }
 }
 
+/// A client's socket: launchd's, if this broker is a job of launchd's, or one made here. A job without one for the
+/// client does not start: the one it would make is its own account's, and wider than the client.
+fn client_socket(name: &str, path: &Path) -> std::io::Result<UnixListener> {
+    #[cfg(target_os = "macos")]
+    if let Some(l) = launchd_socket(name)? {
+        info!(client = %name, "launchd listens for this client");
+        return Ok(l);
+    }
+    let _ = name;
+    bind_socket(path)
+}
+
+/// The socket `name` of the launchd job this process is. launchd, which is root, made it and listens: so a client that
+/// asks who does is told root, whatever account the broker runs as; the file is the client's own, mode 0600, from its
+/// first moment; and it outlives this process, so a call made while the broker restarts waits for it.
+#[cfg(target_os = "macos")]
+fn launchd_socket(name: &str) -> std::io::Result<Option<UnixListener>> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    extern "C" {
+        fn launch_activate_socket(name: *const libc::c_char, fds: *mut *mut libc::c_int, cnt: *mut libc::size_t) -> libc::c_int;
+    }
+    let c = std::ffi::CString::new(name)?;
+    let (mut fds, mut n) = (std::ptr::null_mut(), 0);
+    // SAFETY: a C string and two places for the answer, all alive over the call.
+    let answer = unsafe { launch_activate_socket(c.as_ptr(), &mut fds, &mut n) };
+    // As log_cap.rs sees it: launchd's child, with a service's name from it (a login session's is "0").
+    // Two cases it gets wrong: a job whose wrapper took the name away binds its own socket, and a process that has a
+    // service's name from its parent and has outlived it is refused.
+    let service = std::env::var("XPC_SERVICE_NAME").is_ok_and(|name| !name.is_empty() && name != "0");
+    if !launchd_has_it(answer, std::os::unix::process::parent_id() == 1 && service, name)? {
+        return Ok(None);
+    }
+    // None may come as a null pointer, which is no slice's, not even an empty one's.
+    let n = if fds.is_null() { 0 } else { n };
+    // SAFETY: on success `fds` is null or an array of `n` descriptors that are ours from here on, and ours to free.
+    let all: Vec<OwnedFd> = unsafe {
+        let all = (0..n).map(|i| OwnedFd::from_raw_fd(*fds.add(i))).collect();
+        libc::free(fds.cast());
+        all
+    };
+    let [fd] = <[OwnedFd; 1]>::try_from(all).map_err(|v| std::io::Error::other(format!("launchd has {} sockets for it, not one", v.len())))?;
+    // A copy that is closed over an exec, for launchd's need not be.
+    let l = std::os::unix::net::UnixListener::from(fd.try_clone()?);
+    l.set_nonblocking(true)?;
+    UnixListener::from_std(l).map(Some)
+}
+
+/// What `launch_activate_socket` answered for the client `name`: true, it gave the socket; false, this process is no
+/// `job` of launchd's, and makes its own. The answer alone does not tell: launch.h has ENOENT for a job without a
+/// socket of that name, and macOS 27.3 says ESRCH to it too, as to a process that launchd did not start.
+#[cfg(any(target_os = "macos", test))]
+fn launchd_has_it(answer: libc::c_int, job: bool, name: &str) -> std::io::Result<bool> {
+    match answer {
+        0 => Ok(true),
+        libc::ESRCH if !job => Ok(false),
+        libc::ESRCH | libc::ENOENT => Err(std::io::Error::other(format!("launchd started this broker and has no socket for client {name}: its plist needs an entry {name} under Sockets"))),
+        e => Err(std::io::Error::from_raw_os_error(e)),
+    }
+}
+
 fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -2548,7 +2608,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     for (name, a) in &app.cfg.clients {
         let path = &a.listen.path;
         let uid = a.listen.uid.resolve().map_err(|e| format!("client {name}: {e}"))?;
-        let inner = bind_socket(path).map_err(|e| format!("client {name}: {}: {e}", path.display()))?;
+        let inner = client_socket(name, path).map_err(|e| format!("client {name}: {}: {e}", path.display()))?;
         clients.push((path, PeerChecked { inner, uid, client: name.clone() }));
     }
     let mut control_socket = None;
@@ -2647,6 +2707,20 @@ mod tests {
 
     use super::App;
     use crate::db::CommandEnd;
+
+    #[test]
+    fn a_job_of_launchds_without_the_clients_socket_is_refused_and_no_job_makes_its_own() {
+        use super::launchd_has_it;
+        assert!(launchd_has_it(0, true, "ada").unwrap());
+        assert!(!launchd_has_it(libc::ESRCH, false, "ada").unwrap());
+        for answer in [libc::ESRCH, libc::ENOENT] {
+            let e = launchd_has_it(answer, true, "ada").unwrap_err().to_string();
+            assert!(e.contains("client ada") && e.contains("under Sockets"), "{e}");
+        }
+        for job in [false, true] {
+            assert_eq!(launchd_has_it(libc::EALREADY, job, "ada").unwrap_err().raw_os_error(), Some(libc::EALREADY));
+        }
+    }
 
     #[test]
     fn a_signal_the_table_has_no_name_for_is_not_kept() {

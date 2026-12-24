@@ -3,6 +3,10 @@ use tracing::warn;
 use std::io::IsTerminal;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "../../log_cap.rs"]
+mod log_cap;
 
 #[tokio::main]
 async fn main() {
@@ -134,6 +138,10 @@ async fn main() {
     }
     for line in &old_names {
         warn!("{line}");
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = log_cap::start() {
+        warn!(error = %e, "the log will not be cut as it grows");
     }
     if let Err(e) = hostsided::start(cfg).await {
         fail(&e);

@@ -648,6 +648,8 @@ dependencies = [
  "base64",
  "bytes",
  "hostside-addr",
+ "hostside-frame",
+ "hostside-gateway-front",
  "hostside-runner",
  "hostsided",
  "http-body-util",

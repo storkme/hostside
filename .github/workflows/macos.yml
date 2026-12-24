@@ -4,7 +4,7 @@
 # itself with it. No secret, and read access alone.
 #
 # And, in a job of its own on macOS 27, the tests of what runs guests on a Mac: the runner, its VM
-# helper, the proxy, the gateway front, and part of the gateway's. Not the workspace: the agent is a Linux program. The client's tests run
+# helper, the proxy, the gateway front and the gateway. Not the workspace: the agent is a Linux program. The client's tests run
 # the real broker on the fake runner of
 # crates/broker/tests/common, both of which build on a Mac. What is not run here is marked
 # `cfg(target_os = "linux")` in crates/cli: the sandbox's own `hostside-pty`, and tests that
@@ -103,6 +103,4 @@ jobs:
       - run: cargo clippy -p hostside-proxy -p hostside-gateway-front -p hostside-gateway -p hostside-runner -p hostside-vm -p hostside-image-build --locked --all-targets -- -D warnings
       # As above for the open files. Two of the runner's tests skip here and say so: they want root.
       - run: ulimit -n 4096 && cargo test -p hostside-proxy -p hostside-gateway-front -p hostside-runner -p hostside-vm -p hostside-image-build --locked --profile ci
-      # Not the gateway's unit tests, nor its credentials, gitpkt_differential, hardening and own_git: some of
-      # each count on Linux (a bound port that refuses, names that differ in case, the openssl program).
-      - run: ulimit -n 4096 && cargo test -p hostside-gateway --test check_config --test examples --test gateway --test grant_words --test own --test own_socket --test pulls --test version --locked --profile ci
+      - run: ulimit -n 4096 && cargo test -p hostside-gateway --locked --profile ci

@@ -38,6 +38,8 @@ struct Rig {
     c1: String,
     c2: String,
     pack_c2: Vec<u8>,
+    /// The host keeps each ref in a file of its name, and this disk (a Mac's) takes `Main` for `main`.
+    folds_case: bool,
 }
 
 fn rig(symref: bool) -> Rig {
@@ -102,7 +104,8 @@ fn rig(symref: bool) -> Rig {
     let pack_c2 = child.wait_with_output().unwrap().stdout;
     assert!(pack_c2.starts_with(b"PACK"));
     let scratch = dir.path().join("scratch.git");
-    Rig { _dir: dir, template, scratch, c1, c2, pack_c2 }
+    let folds_case = template.join("refs/heads/MAIN").exists();
+    Rig { _dir: dir, template, scratch, c1, c2, pack_c2, folds_case }
 }
 
 /// Refs of a repository: name -> (oid, symref target if any).
@@ -208,7 +211,13 @@ fn generate(r: &mut Rng, rig: &Rig) -> Vec<u8> {
         if r.next(20) == 0 {
             new = new.to_uppercase();
         }
-        let name = r.pick(&names);
+        let mut name = *r.pick(&names);
+        // On such a disk git itself moves `main` for a push to `Main`, which is the host's doing
+        // and no difference in what the two read. That a rule for `main` holds for `Main`
+        // too is `gitpkt`'s own test.
+        if rig.folds_case && name == "refs/heads/Main" {
+            name = "refs/heads/bot/Main";
+        }
         let mut line = format!("{old} {new} {name}").into_bytes();
         if i == 0 || r.next(10) == 0 {
             line.push(0);

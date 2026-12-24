@@ -1899,6 +1899,64 @@ async fn a_push_the_policy_forbids_costs_the_code_host_nothing() {
     assert_eq!(repo.refs().await, before);
 }
 
+/// The refusals as a guest gets them, through the front: each says its reason, not that the gateway is
+/// gone, and nothing reaches the code host. One over the pack's limit is refused from its head, and the
+/// gateway closes with the rest still to come. How much of a forbidden push is read first is not asked here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_push_says_why_through_the_front() {
+    if !git_ready() {
+        return;
+    }
+    let rig = Rig::new().await;
+    let repo = rig.repo("example-org", "one").await;
+    rig.grant(json!({"git.push": repos(&["example-org/one"])})).await.unwrap();
+    let new = repo.commit("two").await;
+    let guest = rig.dir.path().join("guest.sock");
+    let front = hostside_gateway_front::CapFront::from_listener(std::os::unix::net::UnixListener::bind(&guest).unwrap(), rig.front()).unwrap();
+    // Both are far over what the sockets between them hold; the limit is 1 MiB.
+    for (name, size, want, why) in [
+        ("refs/heads/main", 900 << 10, (403, "scope"), "the ref is outside the allowed prefix"),
+        ("refs/heads/bot/big", 8 << 20, (413, "too_large"), "1048576 bytes"),
+    ] {
+        let mut pack = stub_pack();
+        pack.resize(size, 0);
+        let ask = request("POST", "/call/git.push/example-org/one/git-receive-pack", &[("Content-Type", PUSH_TYPE)], &push_body(&[(ZERO, &new, name)], "report-status", &pack));
+        for round in 0..40 {
+            let r = parse(&through_the_front(&guest, &ask).await);
+            assert_eq!(r.refusal(), want, "{name}, round {round}: {}", r.text());
+            assert!(r.text().contains(why), "{name}, round {round}: {}", r.text());
+        }
+    }
+    assert_eq!(rig.hub.conns(), 0, "a refused push reached the code host");
+    front.shutdown().await;
+}
+
+/// One request as a guest's agent sends it to the front, in frames; the answer's bytes, which must
+/// end as an answer does. The front may hang up on a request it needs no more of.
+async fn through_the_front(sock: &Path, request: &[u8]) -> Vec<u8> {
+    use hostside_frame::ty;
+    let mut s = UnixStream::connect(sock).await.unwrap();
+    let frame = |kind: u8, payload: &[u8]| [&hostside_frame::head(payload.len() + 1)[..], &[kind], payload].concat();
+    let mut sent = true;
+    for chunk in request.chunks(16 << 10) {
+        sent = sent && s.write_all(&frame(ty::TUNNEL_DATA, chunk)).await.is_ok();
+        tokio::task::yield_now().await;
+    }
+    let _ = s.write_all(&frame(ty::TUNNEL_FIN, &[])).await;
+    let mut out = Vec::new();
+    loop {
+        let mut head = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut head)).await.expect("the front did not answer").expect("the answer was cut");
+        let mut payload = vec![0; hostside_frame::length(head[..4].try_into().unwrap()).unwrap() - 1];
+        s.read_exact(&mut payload).await.unwrap();
+        match head[4] {
+            ty::TUNNEL_DATA => out.extend_from_slice(&payload),
+            ty::TUNNEL_FIN => return out,
+            other => panic!("frame {other}, after {}", String::from_utf8_lossy(&out)),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grants_tightening_of_the_push_policy_holds() {
     if !git_ready() {

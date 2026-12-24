@@ -36,10 +36,39 @@ pub const KEY: &[&str] = &[
     "kfnMnoDOUJUWLJwQlSt0WrMsrGtUPE+VHkwPWE1KALqfpV03gyS3zSRHeSCetD6PS41rxK0KBsI6n+RJaLBRa1ls",
 ];
 
+/// The second of `src/github.rs`'s two, for an App that is not the first one's. Written down
+/// and not made in the test: the `openssl` of macOS (LibreSSL) has other options.
+const KEY_TWO: &[&str] = &[
+    "MIIEowIBAAKCAQEAsqzzm/1KlLfOuy5Sd7Es6T/ivGL31uKojXmWASC2Mrp4y7c/Q7pEW3S9p7w1w8dNlkrza+G9IiAxtwIImsro",
+    "TvJHpbvYjcsSWAOOBqUdaJFdZB/Fvfcj6daGzrRjKBPM7ewO3dh8LMEOS5N1S66Yeds0QbJOGaH7KtsvxG86jBosnG3VqN+svy6h",
+    "D+xZMqPjbyC3lBGFuUn/LxwhEOmW9x8tA/WcF/aoAGuOTyjReLYiLq23x86ECArO22xQfr5cvbqK7M+1Ck+p27aBOs6xSAIxZsxq",
+    "egRQYAOE0hOjJqwSvqlvYbVlAILsNc/y1/MSfYh19f89ZIg4S+iYhY9gtwIDAQABAoIBAAr8WlAdfz/smz/kBbsJQD8pJ+o4VY+3",
+    "SPDF6ISyO7GbyICSCEhERB6xa1XMWyvp7anPeu8HpqbZ/uSHMfs+fZEZEXGtvo9dTIfv1AQxk8DRq0HUOEbJUsJ2Z7x+19fne8Kn",
+    "MHTQcjYYOqZH7z7TgdmAMlLVwTqPPI+ygVndEub5PJ4Tf2nY8oR/O1CXZvdZJbPtTr3oGpXKzR0j7fk1sEii8DmJmFhMXib3Uif4",
+    "ZwtvWjqPmmu/I5Dn6Tx3O85dwpvIQdjbCpuKUm9pvYYAsDRtdqnq2eyksHX0urqTMLITAkiseimVzltUViquj6idHkPTvves2NYG",
+    "/V5peujDSKECgYEA6SfMthOMVtPYxa1Dfr76gWK3UwhfBLEx71+irQtbGorPWA6NAPlcj60s8FhYXgUyitZC8cdTSgfkstWHoLIv",
+    "6ylsLF0R9jFdmKt9ChZajnxmp3OIWGLX9gHxqiTnRdW4OiR1aj0hFDlXWgsF/pU5RCW5MvWU0Dkm7SEVphsnt6ECgYEAxC6kZVnG",
+    "DNyUiu8dJNztEpDfxdy90CqpjgT3FFWgsC46PXAJKEsPePeSBq1eQJKmpnCJtuQUOOLMfUQHa9BlVyXFGfjcbvuzpiea1NX6lknF",
+    "Na7v1oe2Re7QZ7Jrd0CEQxnqptOUKQ/u5g8rhE6e0Bf1thgHif0sB3LxGp2ZWVcCgYEAsLFKwEl8N2kAhH5UAj+1FEy9ZZ2YdLPc",
+    "he3SGJXcivbbP353eV+AuBmjTtmEzmvd672IqjZGdnoY5TZRPIUNL4gKxGwb6plqtwJvFi/unMDGAuzZTTJLO9IpVKn24sOeg+GR",
+    "YdvFr8/s1P45or9v0KdN/MKD7nEBgP9rqqA1r0ECgYBvNPlfsloAJHHXp9/fa5S/t3wBzzWR8P0YUlw1HKzv8eR1uzKVsqbcrYoL",
+    "Wu9Yr0jkhFqsX/HOpVHBmHSUexdXJUPrixR5nRijEURFbd6UntC5s6ak910tm0hr38nnWZ0f5GsNklYkSLHlm6fRYjfIQiy4wjpT",
+    "0D3LIy7lJX0uFQKBgG9TUnLbVp7SwsfkSRKu6ehRy9+4yfQLDwk65DQ0/aMrY3OaWws21AgbD/poeWjht1Yuv3v35R89PvP76rVp",
+    "1UcZz4H23FLisKS789337dqIwQ9etVX+jUIqtMUNJdqkmTn4miptCquSzq3r8eFsuUhHP/FB2XuANLlGE4Fxe0lh",
+];
+
+fn pem(key: &[&str]) -> String {
+    let label = "RSA PRIVATE KEY";
+    format!("-----{} {label}-----\n{}\n-----{} {label}-----\n", "BEGIN", key.join("\n"), "END")
+}
+
 /// The App's private key for a code host of the tests' own.
 pub fn app_pem() -> String {
-    let label = "RSA PRIVATE KEY";
-    format!("-----{} {label}-----\n{}\n-----{} {label}-----\n", "BEGIN", KEY.join("\n"), "END")
+    pem(KEY)
+}
+
+pub fn second_app_pem() -> String {
+    pem(KEY_TWO)
 }
 
 pub fn uid() -> u32 {
@@ -130,10 +159,15 @@ pub fn parse(raw: &[u8]) -> Reply {
     Reply { status, headers, body, whole }
 }
 
-/// One request on a connection of its own, read to the connection's end.
+/// One request on a connection of its own, read to the connection's end. The gateway may refuse
+/// from the head and close with the rest unread, and a write then fails with the answer already
+/// there to read (always on macOS, whose socket buffers are small): so it is read, as the
+/// front reads it.
 pub async fn call(sock: &Path, request: &[u8]) -> Reply {
     let mut stream = UnixStream::connect(sock).await.unwrap();
-    stream.write_all(request).await.unwrap();
+    if let Err(e) = stream.write_all(request).await {
+        assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{e}");
+    }
     let mut raw = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw)).await.expect("the gateway did not finish its answer");
     parse(&raw)

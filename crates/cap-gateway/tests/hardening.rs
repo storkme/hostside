@@ -261,18 +261,33 @@ async fn one_caller_cannot_hold_all_the_room_for_request_bodies() {
 /// `TcpListener::bind` makes one), may bind the very address while this one
 /// is bound and not listening. Once the gateway listens there nothing else
 /// can bind it, so the holder is dropped then.
-fn metrics_port() -> (u16, tokio::net::TcpSocket) {
+#[cfg(target_os = "linux")]
+fn metrics_port() -> (u16, Option<tokio::net::TcpSocket>) {
     let held = tokio::net::TcpSocket::new_v4().unwrap();
     held.set_reuseaddr(true).unwrap();
     held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    (held.local_addr().unwrap().port(), held)
+    (held.local_addr().unwrap().port(), Some(held))
+}
+
+/// macOS gives an address that a socket holds to no other, whatever its `SO_REUSEADDR`, so
+/// nothing can hold the port for the gateway there. Instead it is one below those that the
+/// system gives to a `bind(0)` (49152 and up), where the other tests' servers are; each
+/// call starts after the last one's.
+#[cfg(not(target_os = "linux"))]
+fn metrics_port() -> (u16, Option<tokio::net::TcpSocket>) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 20_000) as u16;
+    let free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    let port = (0..1000).map(|_| first + NEXT.fetch_add(1, Ordering::Relaxed)).find(free).expect("no free port");
+    (port, None)
 }
 
 /// What `metrics_port` counts on, so that a kernel that does not honour it
 /// fails here, not as an `AddrInUse` out of the gateway: while the holder
 /// lives, a listener that sets `SO_REUSEADDR`, as the gateway's does, binds
 /// the very address; and once it listens, no second listener has the port,
-/// holder or no holder.
+/// holder or no holder. (On macOS there is no holder, and the second half is what is tested.)
 #[tokio::test]
 async fn a_held_metrics_port_is_still_the_gateway_s_to_bind() {
     use std::net::{Ipv4Addr, SocketAddr};

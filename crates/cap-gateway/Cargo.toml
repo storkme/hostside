@@ -45,6 +45,9 @@ tempfile = "3"
 # The runner's own registration client, so the tests speak register.sock as the runner does.
 # The other direction never holds: the runner links nothing of this crate (H-8).
 hostside-runner = { path = "../runner" }
+# The capability front itself, for what a guest sees of a refusal. It links nothing of this crate.
+hostside-gateway-front = { path = "../cap-front" }
+hostside-frame.workspace = true
 # The broker's own check of what a session's capability counters may hold, so a test can
 # show that everything the gateway counts is something the broker keeps.
 hostsided = { path = "../broker" }

@@ -281,10 +281,6 @@ fn push_body(old: &str, new: &str, name: &str, pack: &[u8]) -> Vec<u8> {
     let mut out = pkt(format!("{old} {new} {name}\0{caps}\n").as_bytes());
     out.extend_from_slice(b"0000"); if new != ZERO { out.extend_from_slice(pack); } out
 }
-fn second_key() -> String {
-    let out = Command::new("openssl").args(["genrsa", "-traditional", "2048"]).output().unwrap();
-    assert!(out.status.success()); String::from_utf8(out.stdout).unwrap()
-}
 fn verify_jwt(jwt: &str, pem: &str, issuer: u64) {
     let parts: Vec<_> = jwt.split('.').collect();
     assert_eq!(parts.len(), 3);
@@ -301,7 +297,7 @@ fn verify_jwt(jwt: &str, pem: &str, issuer: u64) {
 async fn own_git_calls_push_policy_and_token_isolation() {
     let rig = Rig::new().await;
     let key_a = common::app_pem();
-    let key_b = second_key();
+    let key_b = common::second_app_pem();
     rig.set(0, 201, &key_a);
     rig.set(1, 202, &key_b);
     let own_fetch = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
@@ -373,7 +369,7 @@ async fn own_git_calls_push_policy_and_token_isolation() {
 async fn a_keys_only_swap_serves_no_token_minted_under_the_old_key() {
     let rig = Rig::new().await;
     let key_a = common::app_pem();
-    let key_b = second_key();
+    let key_b = common::second_app_pem();
     rig.set(0, 100, &key_a);
     let own_fetch = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
     assert_eq!(rig.send(0, "GET", own_fetch, b"").await.status, 200);
@@ -423,7 +419,7 @@ fn capture_logs() {
 async fn grants_debug_logs_and_clear_keep_app_secrets_private() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let rig = Rig::with_installation(987654321).await;
-    let key = second_key();
+    let key = common::second_app_pem();
     rig.set_custom(0, 74129873, &key, "unique-app-upstream", 987654321, false);
     let result = rig.send(0, "GET", "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack", b"").await;
     assert_eq!(result.status, 200);
@@ -504,7 +500,7 @@ async fn replace_or_clear_cancels_a_call_waiting_for_a_token() {
     for clear in [false, true] {
         let rig = Rig::new().await;
         let old_key = common::app_pem();
-        let new_key = second_key();
+        let new_key = common::second_app_pem();
         rig.set(0, 301, &old_key);
         let gate = Arc::new(tokio::sync::Notify::new());
         rig.hub.knob(|k| k.mint_gate = Some(Arc::clone(&gate)));
@@ -552,7 +548,7 @@ async fn replace_or_clear_cancels_a_call_holding_a_cached_token() {
     for clear in [false, true] {
         let rig = Rig::new().await;
         let old_key = common::app_pem();
-        let new_key = second_key();
+        let new_key = common::second_app_pem();
         rig.set(0, 301, &old_key);
         let advertisement = "/call/repo.fetch/example-org/one/info/refs?service=git-upload-pack";
         assert_eq!(tokio::time::timeout(limit, rig.send(0, "GET", advertisement, b"")).await.unwrap().status, 200);

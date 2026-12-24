@@ -20,6 +20,17 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_hostside-proxy");
 const POLICY: &str = r#"{"op":"policy","names":["example.com"],"ports":[443],"any_name":false}"#;
 
+/// Held over every fork in this file, and by [`spawn`] from its listener's making to the drop of
+/// this process's copy. A child holds all of its parent's descriptors until it execs, so one
+/// forked for another test could keep a listener open after its proxy closed it, and "nothing
+/// listens any more" then fails under load.
+static FORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn forking() -> std::sync::MutexGuard<'static, ()> {
+    // It guards no data: a test that failed while holding it leaves nothing broken.
+    FORK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hostside-proxy-bin-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -39,6 +50,7 @@ struct Binary {
 /// Spawns the binary with `fd3`: a listener at `path`, or nothing on fd 3
 /// (`None`), and the arguments given.
 fn spawn(path: &Path, with_fd3: bool, args: &[&str]) -> Binary {
+    let forking = forking();
     let listener = with_fd3.then(|| UnixListener::bind(path).unwrap());
     let fd = listener.as_ref().map_or(-1, |l| l.as_raw_fd());
     let mut command = Command::new(BIN);
@@ -66,6 +78,7 @@ fn spawn(path: &Path, with_fd3: bool, args: &[&str]) -> Binary {
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     drop(listener);
+    drop(forking);
     Binary { child, stdin: Some(stdin), stdout }
 }
 
@@ -367,7 +380,9 @@ fn fd3_must_be_a_listening_unix_socket() {
             Ok(())
         });
     }
+    let forking = forking();
     let mut child = command.spawn().unwrap();
+    drop(forking);
     let mut stdin = child.stdin.take().unwrap();
     // The proxy may be gone already: the write's failure is nothing here.
     let _ = stdin.write_all(format!("{POLICY}\n").as_bytes());
@@ -480,18 +495,26 @@ fn connection_records_are_kept_once_the_policy_line_says_so_and_drain_after_the_
     assert_eq!(ask(&path, "example", 443), 0x02, "no dot: no name, its port");
     assert_eq!(ask(&path, "example.com", 0), 0x02, "a port of zero is kept as asked");
     drop(UnixStream::connect(&path).unwrap());
-    // Each attempt ends in its own task: a reply is seen before its record is written, and a
-    // connection dropped before its task has seen it go. The pages are taken until all six
-    // records are answered (each page drains what it answers; the runner's polls see the same).
-    let mut rows = Vec::new();
-    while rows.len() < 6 {
+    // Each attempt ends in its own task, and a connection dropped before that task has seen
+    // it go is open yet: a page answers it with no outcome, and a later page its final
+    // version, under the same `seq` (the runner's polls see the same). So the pages are taken
+    // until all six records have ended, and the last version of each is the one looked at.
+    let mut by_seq = std::collections::BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while by_seq.len() < 6 || by_seq.values().any(|r: &serde_json::Value| r["outcome"].is_null()) {
+        assert!(Instant::now() < deadline, "not all six attempts ended: {by_seq:?}");
         proxy.send(r#"{"op":"connections"}"#);
         let page = proxy.json(Duration::from_secs(10));
         assert_eq!(page["more"], false, "{page}");
         assert!(page.get("total").is_none(), "not final: no total");
         assert!(page.get("dropped").is_none());
-        rows.extend(page["connections"].as_array().unwrap().iter().cloned());
+        for row in page["connections"].as_array().unwrap() {
+            if let Some(earlier) = by_seq.insert(row["seq"].as_u64().unwrap(), row.clone()) {
+                assert!(earlier["outcome"].is_null(), "only an open record is answered again: {earlier} then {row}");
+            }
+        }
     }
+    let rows: Vec<_> = by_seq.into_values().collect();
     assert_eq!(rows.len(), 6, "{rows:?}");
     let row = |i: usize| rows[i].clone();
     assert_eq!(row(0)["seq"], 1);

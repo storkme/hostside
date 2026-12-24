@@ -738,10 +738,12 @@ look, a quarter of a second at most on a Mac that is not overloaded. The runner'
 sockets and event queues: about 150 MiB was seen left out, in a trial outside the profile, and the system's own limits are what bounds it. The
 buffers of sockets come from one pool for the whole Mac, so a VMM that takes many can slow the network of the Mac and of the other guests
 until it ends. A runner that is killed outright: a VMM, a proxy or a front ends with the runner's pipe, but one that has been taken over can stay,
-with no look at what it uses. While it is in the runner's process group, launchd ends it with the runner. If it has left the group, it runs
-until the next runner's start, which ends whatever runs under its uids once it has hashed the image. That took 6.9 s after the kill with an image
-of 4 GiB (five runs on an M4), and 9.9 s where launchd held the new runner back because the killed one had run for under 10 s
-(three runs). The local network: a taken-over proxy can reach its port 443, which the
+with no look at what it uses. While it stays in the runner's process
+group it was gone 0.01 s after the kill, in 8 runs of 8. No runner did that, so it is taken to be launchd, ending the group of a dead job. The
+VMM's profile keeps it there: inside it <code>setsid</code>, <code>setpgid</code>, <code>posix_spawn</code> and <code>fork</code> were each refused (one try of each, by a small program, on
+macOS 27.3). One that had left the group, which takes a way out of the profile too, ran until the next runner's start, which ends whatever runs under
+its uids once it has hashed the image: 6.9 s after the kill in 5 runs, and 9.9 s in 3 where launchd held the new runner back, for the killed one had
+run for under 10 s. Those are with an image of 4 GiB on an M4; a larger image takes longer. The local network: a taken-over proxy can reach its port 443, which the
 runner's own address rules refuse only while the proxy is honest. The profiles list system calls by number, as they were seen on
 macOS 27.3, the one version they were tried on: on another the runner says so when it starts, and in the error of a boot that fails.
 There the VMM's refuses 334 of the 423 calls tried, and lets 36 through.</p>

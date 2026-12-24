@@ -320,7 +320,8 @@ async fn socket_name_must_be_a_socket_not_a_link_or_file() {
     std::fs::write(&socket, b"file").unwrap();
     assert_eq!(rig.get(0, "/call/own.notes/notes/x", &[]).await.refusal(), (502, "upstream_error"));
     std::fs::remove_file(&socket).unwrap();
-    rustix::fs::mkfifoat(rustix::fs::CWD, &socket, rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+    // By the program: rustix has no call for it on a Mac.
+    assert!(std::process::Command::new("mkfifo").arg("-m").arg("600").arg(&socket).status().unwrap().success());
     assert_eq!(rig.get(0, "/call/own.notes/notes/x", &[]).await.refusal(), (502, "upstream_error"));
 }
 

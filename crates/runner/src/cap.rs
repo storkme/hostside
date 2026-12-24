@@ -2361,6 +2361,7 @@ mod tests {
         let holders = Arc::new(Mutex::new(BTreeMap::<usize, u64>::new()));
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
             loop {
                 let accepted = tokio::select! {
                     _ = stop_rx.changed() => break,
@@ -2370,7 +2371,7 @@ mod tests {
                 let st = Arc::clone(&st);
                 let holders = Arc::clone(&holders);
                 let mut stop = stop_rx.clone();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     let conn = {
                         let mut s = st.lock().unwrap();
                         s.conns.push(Vec::new());
@@ -2433,6 +2434,10 @@ mod tests {
                     s.slots.retain(|_, e| e.owner != conn);
                 });
             }
+            // Stopped: no new connection, and the ones there are end before this task does. One may have been
+            // accepted as the stop came, and would write its `claim` down after a restart has cleared the state.
+            drop(listener);
+            while conns.join_next().await.is_some() {}
         });
         (stop_tx, task)
     }

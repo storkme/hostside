@@ -792,7 +792,8 @@ async fn logs_without_following_end_at_what_there_is() {
         tokio::time::timeout(Duration::from_secs(20), hr.call("assistant", "GET", &path, None)).await.expect("the snapshot ended without the command")
     };
     let id = start_one("held").await;
-    h.until("the output is kept", |h| h.sql::<i64>(&format!("SELECT COUNT(*) FROM commands WHERE id = '{id}' AND status = 'running'")) == 1).await;
+    // The agent's own log, not the command's row: the output comes after that.
+    h.until("the output is kept", |h| h.fake.lock().unwrap().vms.values().any(|v| v.ws.cmds.get(&id).is_some_and(|c| c.bytes > 0))).await;
     // Output so far, then `running`: and the command is still running after it.
     let r = read(id.clone(), "?follow=false").await;
     assert_eq!(r.status, 200);

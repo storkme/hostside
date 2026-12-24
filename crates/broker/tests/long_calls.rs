@@ -338,8 +338,10 @@ async fn a_command_runs_on_after_its_client_hangs_up() {
         Program::Sleep { ms: 1500, stdout: b"detached\n".to_vec(), exit: 7 },
     );
     let body = json!({"command": "sleep", "args": ["1"]}).to_string();
+    // The sandbox's own start sent an exec already.
+    let before = h.frames_to("exec").len();
     let s = held(&h, "POST", &sb(&name, "/commands"), &body).await;
-    h.until("the command at the agent", |h| !h.frames_to("exec").is_empty())
+    h.until("the command at the agent", |h| h.frames_to("exec").len() > before)
         .await;
     drop(s);
     // Freed at once, with the client.

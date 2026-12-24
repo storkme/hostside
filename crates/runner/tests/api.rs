@@ -804,10 +804,16 @@ async fn the_proxy_process_speaks_the_control_protocol() {
     let pid = p3.pid();
     drop(p3);
     let t0 = Instant::now();
-    while Path::new(&format!("/proc/{pid}")).exists() && t0.elapsed() < Duration::from_secs(5) {
+    while is_there(pid as i32) && t0.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the proxy ended with stdin");
+    assert!(!is_there(pid as i32), "the proxy ended with stdin");
+}
+
+/// Whether a process of this user's is there, one not reaped yet included. Not by `/proc`: a Mac has none.
+fn is_there(pid: i32) -> bool {
+    let kill = std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status();
+    kill.expect("kill runs").success()
 }
 
 /// A question that gave up keeps its place: its answer, when it comes late, is dropped, and
@@ -1106,7 +1112,7 @@ async fn a_proxy_whose_start_fails_is_killed_and_reaped_before_the_error() {
     assert!(started.is_err(), "a proxy that closed its control channel did not start");
     assert!(t0.elapsed() < Duration::from_secs(8), "it failed at once, not at the ready's limit: {:?}", t0.elapsed());
     let pid: i32 = std::fs::read_to_string(dir.path().join("hostside-fake-proxy-deaf.pid")).unwrap().trim().parse().unwrap();
-    let left = Path::new(&format!("/proc/{pid}")).exists();
+    let left = is_there(pid);
     if left {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
@@ -1955,6 +1961,7 @@ fn spawn_standin_cap_server(
     let listener = tokio::net::UnixListener::bind(reg_sock).unwrap();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
         loop {
             let accepted = tokio::select! {
                 _ = stop_rx.changed() => break,
@@ -1963,7 +1970,7 @@ fn spawn_standin_cap_server(
             let Ok((stream, _)) = accepted else { break };
             let st = Arc::clone(&state);
             let mut stop = stop_rx.clone();
-            tokio::spawn(async move {
+            conns.spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
                 let mut line = String::new();
@@ -2066,6 +2073,10 @@ fn spawn_standin_cap_server(
                 }
             });
         }
+        // Stopped: no new connection, and the ones there are end before this task does. One may have been
+        // accepted as the stop came, and would write its `claim` down after a restart has cleared the state.
+        drop(listener);
+        while conns.join_next().await.is_some() {}
     });
     (stop_tx, task)
 }

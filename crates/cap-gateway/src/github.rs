@@ -1464,10 +1464,20 @@ pub(crate) mod tests {
         let held = Arc::clone(&hold);
         let github = mock(move |n, _| Reply { hold: (n == 0).then(|| Arc::clone(&held)), ..granted(&format!("tok-{n}"), IN_AN_HOUR) }).await;
         let (minter, _) = minter_at(T0);
-        let (gh, own) = (app(github.port), nothing_own());
-        // The first caller is dropped mid-ask (its grant was withdrawn, say).
-        assert!(tokio::time::timeout(Duration::from_millis(100), minter.token(&gh, &own, 987, "widgets", &write())).await.is_err());
-        assert_eq!(minter.token(&gh, &own, 987, "widgets", &write()).await.unwrap().as_str(), "tok-1");
+        let (gh, own, write) = (app(github.port), nothing_own(), write());
+        // The first caller is dropped mid-ask (its grant was withdrawn, say): once its ask is at GitHub, not
+        // after a set time. Dropped before that, it would leave the held answer to the next caller.
+        let asked = async {
+            while github.hits() < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            answer = minter.token(&gh, &own, 987, "widgets", &write) => panic!("the held ask ended: {:?}", answer.err()),
+            () = asked => {}
+        }
+        let next = tokio::time::timeout(Duration::from_secs(10), minter.token(&gh, &own, 987, "widgets", &write)).await;
+        assert_eq!(next.expect("the key was left taken").unwrap().as_str(), "tok-1");
         assert_eq!(minter.counts(), (1, 0));
     }
 

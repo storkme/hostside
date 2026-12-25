@@ -2040,6 +2040,8 @@ async fn logs_no_follow_ends_at_what_there_is() {
     let o = hs(&sock, &["run", &name, "--detach", "held"]).await;
     let id = o.stdout.trim().to_string();
     assert!(id.starts_with("c-"), "{o:?}");
+    // `--detach` returns once the command has started: its output comes after that.
+    h.until("the output is kept", |h| h.fake.lock().unwrap().vms.values().any(|v| v.ws.cmds.get(&id).is_some_and(|c| c.bytes > 0))).await;
     // Running: its output so far, exit 0, nothing on stderr; the command runs on.
     let o = hs(&sock, &["logs", &name, &id, "--no-follow"]).await;
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "hello\n", ""), "{o:?}");

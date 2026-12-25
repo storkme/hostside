@@ -53,3 +53,7 @@ hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
 tracing-subscriber = { workspace = true, default-features = true, features = ["env-filter"] }
+
+# `fuzzing` is set by cargo-fuzz alone (fuzz/README.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

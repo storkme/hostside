@@ -463,6 +463,22 @@ async fn uplink(mut guest_r: UnixStream, mut outside_w: TcpStream, counts: Arc<c
     (end, guest_r, sent)
 }
 
+/// The uplink alone, for the fuzz targets (`crate::fuzz`): how it ended, in a word, and the
+/// bytes it says it sent.
+#[cfg(fuzzing)]
+pub(crate) async fn uplink_alone(guest: UnixStream, outside: TcpStream, first: Option<First>) -> (&'static str, u64) {
+    let (end, _guest, sent) = uplink(guest, outside, Arc::default(), None, first).await;
+    let word = match end {
+        UpEnd::FinSent => "fin",
+        UpEnd::Rst => "rst",
+        UpEnd::Closed => "closed",
+        UpEnd::BadFrame => "bad_frame",
+        UpEnd::OutsideFailed => "outside_failed",
+        UpEnd::Tls(refusal) => refusal.word(),
+    };
+    (word, sent)
+}
+
 /// After the guest's fin: it may still send an `rst` (the outside is
 /// dropped) or close (the same); anything else is a frame it said it would
 /// not send, a bad one.

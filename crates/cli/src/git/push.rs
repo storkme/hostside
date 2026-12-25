@@ -1031,6 +1031,18 @@ fn note_interrupt(f: &mut Failed, p: &mut Printer) {
     f.lines.push(line.to_string());
 }
 
+/// The readers of what a sandbox's git says, for the fuzz targets alone (`fuzz/`, built with
+/// `--cfg fuzzing`): no other build has this module.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz {
+    /// Every object id taken from the facts.
+    pub fn facts(out: &str) -> Result<Vec<String>, String> {
+        let f = super::parse_facts(out, std::path::Path::new("/work/sandbox"))?;
+        Ok(f.tips.into_iter().map(|(sha, _)| sha).chain(f.shallow).chain(f.dst).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

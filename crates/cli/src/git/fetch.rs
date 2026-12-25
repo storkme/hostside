@@ -1120,6 +1120,24 @@ fn note_interrupt(f: &mut Failed, p: &mut Printer) {
     f.lines.push(line.to_string());
 }
 
+/// The readers of what a sandbox's git says, for the fuzz targets alone (`fuzz/`, built with
+/// `--cfg fuzzing`): no other build has this module.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz {
+    use std::path::Path;
+
+    /// The commit the probe's answer names, its refusal, or its failure.
+    pub fn probe(out: &str) -> Result<Result<String, String>, String> {
+        super::parse_probe(out, Path::new("/work/sandbox"), "box", "/work/tmp".into()).map(|r| r.map(|f| f.commit))
+    }
+
+    /// The commits of a history, each with its parents.
+    pub fn history(out: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+        super::parse_history(out).map(|h| h.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -19,3 +19,7 @@ tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 libc.workspace = true
+
+# `fuzzing` is set by cargo-fuzz alone (fuzz/README.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

@@ -9,6 +9,7 @@ mod dial;
 mod forward;
 mod built;
 mod made;
+mod manifest;
 mod own;
 mod progress;
 mod schema;

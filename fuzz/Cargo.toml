@@ -1,0 +1,193 @@
+# The fuzz targets (README.md here). A workspace of its own, with its own lock file and the
+# nightly toolchain: the root workspace, its CI, its lints and its release never build this.
+[workspace]
+
+[package]
+name = "hostside-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hostside-proxy = { path = "../crates/proxy" }
+hostside-gateway = { path = "../crates/cap-gateway" }
+hostside-gateway-front = { path = "../crates/cap-front" }
+hostside-frame = { path = "../crates/frame" }
+hostside-proto = { path = "../crates/proto" }
+hostside-runner = { path = "../crates/runner" }
+hostsided = { path = "../crates/broker" }
+hostside-agent = { path = "../crates/agent" }
+hostside = { path = "../crates/cli" }
+bytes = "1"
+flate2 = "1"
+libc = "0.2"
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["full"] }
+# Second readers of the same formats, for the targets that compare.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+tls-parser = "0.12"
+url = "2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "proxy_hello"
+path = "targets/proxy_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_name"
+path = "targets/proxy_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_socks"
+path = "targets/proxy_socks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_tunnel"
+path = "targets/proxy_tunnel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_record"
+path = "targets/proxy_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_push"
+path = "targets/gateway_push.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_path"
+path = "targets/gateway_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_body"
+path = "targets/gateway_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "front_call"
+path = "targets/front_call.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_frames"
+path = "targets/broker_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "runner_ready"
+path = "targets/runner_ready.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_read"
+path = "targets/bundle_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_roundtrip"
+path = "targets/bundle_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_unpack"
+path = "targets/bundle_unpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_pax"
+path = "targets/bundle_pax.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_manifest"
+path = "targets/bundle_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_tarput"
+path = "targets/agent_tarput.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_cmdlog"
+path = "targets/agent_cmdlog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upload_names"
+path = "targets/upload_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_from_guest"
+path = "targets/git_from_guest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_shown"
+path = "targets/text_shown.rs"
+test = false
+doc = false
+bench = false
+

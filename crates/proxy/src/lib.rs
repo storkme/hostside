@@ -26,6 +26,9 @@ pub mod build_stamp;
 #[cfg(target_os = "macos")]
 #[path = "../../dnssd.rs"]
 mod dnssd;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz;
 mod name;
 mod proxy;
 mod record;

@@ -1806,7 +1806,9 @@ A call in flight under it ends, and calls under the other capabilities go
 on (<em>Capabilities</em>). It writes the <code>grants</code> audit row itself, with <code>"by": "time_limit"</code>. The time holds while the sandbox is stopped: a stopped
 sandbox's stored grant is removed from its row at that time (nothing is
 sent to a runner), and a resume never boots a grant whose time had passed
-when it began. The removal waits for any other change to the sandbox under
+when it began. A create from the sandbox (<code>source.from</code>) is judged without
+such a grant, and an environment never keeps a grant that has a limit
+(<em>Environments</em>). The removal waits for any other change to the sandbox under
 way (a resume, a create, a stop, a grants change), which waits only on the
 broker's and the runner's own bounded steps, never on the guest: a time
 that passes during such a change is applied as soon as it ends, and that
@@ -2768,6 +2770,14 @@ and so is one the runner will not seal because its guest runs (the seal,
 below); one an operator revoked is <code>broker_refused</code> too: the <code>revoked</code>
 mark is sticky, and a new sandbox is the way to have grants again
 (<em>Narrowing a grant's scope</em>);</li>
+<li>one with a grant whose time limit is still to come (<em>A grant with a time
+limit</em>) that the defaults name, in <code>grants</code> or by a <code>grant_set</code>, is
+<code>broker_refused</code>, naming the grant and its end: an environment keeps no
+time limit, so the grant would outlive its own. Where the defaults do not
+name it the call goes on, and the environment does not record that the
+sandbox had it: a later create that names it is judged, under the
+client's <code>widen</code>, as if the sandbox never had (so one that may switch to a
+grant set of its own still may). A limit already passed is applied first;</li>
 <li>one made from the environment <code>{name}</code> itself (its <code>environment.name</code>) is
 <code>broker_bad_request</code>: an environment is not built on itself;</li>
 <li>making a new name past <code>environments_max</code> is <code>broker_quota</code> with
@@ -2794,7 +2804,8 @@ client's own hosts</em>). Profile names are not judged here.</li>
 not one of the caller's kept sandboxes with a guest (<code>broker_not_owner</code>);
 held (<code>broker_held</code>); protected (<code>broker_protected</code>); <code>starting</code> or
 <code>running</code> (<code>broker_refused</code>); revoked (<code>broker_refused</code>); made from the
-environment <code>{name}</code> (<code>broker_bad_request</code>).</li>
+environment <code>{name}</code> (<code>broker_bad_request</code>); with a time limit still to
+come on a grant the defaults name (<code>broker_refused</code>).</li>
 <li>The defaults: a profile the client does not have, alone or in a list
 (<code>broker_unknown_profile</code>); a profile that stands alone in a list with
 another, or one that allows every host beside <code>allow</code>, then a union,
@@ -2888,8 +2899,8 @@ when it replaced one.</p>
 the commit: its last profiles' names (not the hosts they held then; one
 name, or a list, <em>Profiles that compose</em>), its own hosts (<code>allow</code>, <em>A
 client's own hosts</em>: the hosts themselves, since they are their own
-record), the names of the host's menu it was granted, with their scopes
-(narrowed ones included; never a name of its client's own capabilities,
+record), the names of the host's menu it was granted with no time limit,
+with their scopes (narrowed ones included; never a name of its client's own capabilities,
 <em>A client's own capabilities</em>), its taint, <code>from</code> (its
 <code>environment</code>), <code>made_from</code>, and its <code>logs_until</code>; and from the seal's
 answer, <code>base</code>, <code>disk_mib</code> and <code>disk_used_bytes</code>. The profiles, the names,

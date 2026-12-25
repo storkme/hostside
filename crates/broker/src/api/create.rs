@@ -235,7 +235,12 @@ impl Asked {
         self.widened |= profiles::judge_switch(a, &now, &self.plan.profiles, &self.plan.names, &self.plan.profile, revoked)?;
         let (grants, scopes) = match record {
             Record::Environment(env) => (env.grant_names(), env.grant_scopes()?),
-            Record::Sandbox(src) => (src.menu_grants(), src.grant_scopes()?),
+            // Without a grant whose time has passed (HS-319): the timer may not have been at the
+            // source yet.
+            Record::Sandbox(src) => {
+                let over = src.overdue_grants(now_ms())?;
+                (src.menu_grants().into_iter().filter(|g| !over.contains(g)).collect(), src.grant_scopes()?)
+            }
         };
         self.judge_wanted(a, &grants, &scopes, revoked)?;
         let plan = &self.plan;

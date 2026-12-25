@@ -91,6 +91,14 @@ pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Res
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Whether an environment's defaults ask for the grant `name`: in `grants`, or by a `grant_set`
+/// that has it. `wants` does not: each create judges its names alone.
+fn names_grant(a: &crate::config::ClientCfg, defaults: &Map<String, Value>, name: &str) -> bool {
+    let listed = defaults.get("grants").and_then(Value::as_array).is_some_and(|l| l.iter().any(|g| g.as_str() == Some(name)));
+    let set = defaults.get("grant_set").and_then(Value::as_str).and_then(|s| a.grant_sets.get(s));
+    listed || set.is_some_and(|l| l.iter().any(|g| g == name))
+}
+
 /// `PUT /v1/environments/{name}` (SPEC.md, *Making one*): the checks in their order, then
 /// the owed disks, the seal, one transaction, and the replaced disk's delete, all under the
 /// client's environments lock whole.
@@ -118,7 +126,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     let not_owner = || BrokerError::not_owner("source.sandbox is not one of this client's kept sandboxes");
     let found = app.db().one("agent = ?1 AND name = ?2", params![client, req.sandbox])?.filter(kept).ok_or_else(not_owner)?;
     let turn = app.lock(found.id).await;
-    let row = app.row(found.id)?;
+    let mut row = app.row(found.id)?;
     if !kept(&row) {
         return Err(not_owner());
     }
@@ -141,8 +149,27 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         )));
     }
 
+    // A grant whose time has passed goes first, as before a resume: the timer may not have been
+    // here yet. One whose time is still to come would lose its limit in an environment, which
+    // keeps none (HS-319): defaults that name it are refused, and with none that do it is left
+    // out of what later creates are judged by, as if the sandbox had never had it.
+    if super::expire_grants(app, &row).await? {
+        row = app.row(row.id)?;
+    }
+    let limited = row.grant_until()?;
+    if let Some((grant, end)) = limited.iter().find(|(name, _)| names_grant(app.client(client), &req.defaults, name)) {
+        return Err(BrokerError::refused(format!(
+            "{}'s grant {grant} has a time limit ({}), and an environment would keep the grant without it: leave {grant} out of the environment's grants, or send the PUT again once the limit has passed",
+            row.name,
+            crate::rfc3339_ms(*end)
+        )));
+    }
+    let menu: Vec<String> = row.menu_grants().into_iter().filter(|g| !limited.contains_key(g)).collect();
+    let mut scopes = row.grant_scopes()?;
+    scopes.retain(|name, _| !limited.contains_key(name));
+
     // Check 3, the defaults.
-    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &row.menu_grants(), &row.grant_scopes()?)?;
+    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &menu, &scopes)?;
 
     // Check 4, the quota: a new name only.
     let replacing = app.db().env(client, name)?;
@@ -233,8 +260,8 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         // The host's alone: a client's granted name is the client's in that sandbox, and never a
         // menu grant of the environment's (proposal 0016, `R-90`), against which a create from
         // it is judged.
-        grants: row.grants.as_ref().map(|_| serde_json::to_string(&row.menu_grants()).expect("a list of strings")),
-        grant_scopes: row.grant_scopes.clone(),
+        grants: row.grants.as_ref().map(|_| serde_json::to_string(&menu).expect("a list of strings")),
+        grant_scopes: (!scopes.is_empty()).then(|| Value::Object(scopes).to_string()),
         tainted: row.tainted,
     };
     let logs_at = now().saturating_add(i64::try_from(app.cfg.logs.retention_secs).unwrap_or(i64::MAX));

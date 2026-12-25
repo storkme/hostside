@@ -1100,8 +1100,7 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
 // Caller owns the turn and has reread the row. This is also used before a resume.
 pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerError> {
     let mut until = row.grant_until()?;
-    let at = now_ms();
-    let expired: Vec<String> = until.iter().filter(|(_, end)| **end <= at).map(|(name, _)| name.clone()).collect();
+    let expired = row.overdue_grants(now_ms())?;
     if expired.is_empty() { return Ok(false); }
     until.retain(|name, _| !expired.contains(name));
     let next: Vec<String> = row.menu_grants().into_iter().filter(|g| !expired.contains(g)).collect();

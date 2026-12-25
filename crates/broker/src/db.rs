@@ -380,6 +380,12 @@ impl Row {
         self.grant_names().into_iter().filter(|g| !own.contains(g)).collect()
     }
 
+    /// The names among `grants` whose time limit (*A grant with a time limit*) had passed at `at`,
+    /// unix ms: over, whether or not the timer has taken them from the row yet.
+    pub fn overdue_grants(&self, at: i64) -> Result<Vec<String>, crate::error::BrokerError> {
+        Ok(self.grant_until()?.into_iter().filter(|(_, end)| *end <= at).map(|(name, _)| name).collect())
+    }
+
     /// The stored grants that are the client's: every granted name its `own` has.
     pub fn own_granted(&self) -> Vec<String> {
         let own = self.own_names();

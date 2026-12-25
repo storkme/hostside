@@ -827,7 +827,10 @@ broker has made the environment, <code>save</code> says so on stderr in one line
 <code>hostside: capabilities are not carried into a saved environment: a sandbox made from it gets what its start names (--grant NAME, a recipe's lists), or your client's default grant set</code>.
 It prints one line, the name, its build and whether it was made or
 replaced (<code>rust-base  build 7  made</code>); with <code>--json</code>, the environment as it
-came. A refusal seals nothing and leaves the sandbox as it was, unless it
+came. A grant of the sandbox's whose time limit is still to come is not kept: a
+sandbox made from the environment may not have it, unless your client may
+widen. (<code>save</code> names no grants. A recipe or an API call whose environment
+does name such a grant is refused, <code>broker_refused</code>.) A refusal seals nothing and leaves the sandbox as it was, unless it
 is <code>broker_upstream</code> or <code>broker_internal</code>: then the broker may have sealed
 the sandbox's disk and not made the environment, and such a sandbox will
 not resume (<code>broker_refused</code>). Run <code>save</code> again to finish it, or delete

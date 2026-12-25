@@ -906,7 +906,10 @@ is the same, and what hostside prints keeps the word `environment`.
   lists), or your client's default grant set`.
   It prints one line, the name, its build and whether it was made or
   replaced (`rust-base  build 7  made`); with `--json`, the environment as it
-  came. A refusal seals nothing and leaves the sandbox as it was, unless it
+  came. A grant of the sandbox's whose time limit is still to come is not kept: a
+  sandbox made from the environment may not have it, unless your client may
+  widen. (`save` names no grants. A recipe or an API call whose environment
+  does name such a grant is refused, `broker_refused`.) A refusal seals nothing and leaves the sandbox as it was, unless it
   is `broker_upstream` or `broker_internal`: then the broker may have sealed
   the sandbox's disk and not made the environment, and such a sandbox will
   not resume (`broker_refused`). Run `save` again to finish it, or delete

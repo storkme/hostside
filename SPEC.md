@@ -1947,7 +1947,9 @@ the millisecond.
   "time_limit"`. The time holds while the sandbox is stopped: a stopped
   sandbox's stored grant is removed from its row at that time (nothing is
   sent to a runner), and a resume never boots a grant whose time had passed
-  when it began. The removal waits for any other change to the sandbox under
+  when it began. A create from the sandbox (`source.from`) is judged without
+  such a grant, and an environment never keeps a grant that has a limit
+  (*Environments*). The removal waits for any other change to the sandbox under
   way (a resume, a create, a stop, a grants change), which waits only on the
   broker's and the runner's own bounded steps, never on the guest: a time
   that passes during such a change is applied as soon as it ends, and that
@@ -3047,6 +3049,14 @@ sandboxes, as a `source.from` must:
   below); one an operator revoked is `broker_refused` too: the `revoked`
   mark is sticky, and a new sandbox is the way to have grants again
   (*Narrowing a grant's scope*);
+- one with a grant whose time limit is still to come (*A grant with a time
+  limit*) that the defaults name, in `grants` or by a `grant_set`, is
+  `broker_refused`, naming the grant and its end: an environment keeps no
+  time limit, so the grant would outlive its own. Where the defaults do not
+  name it the call goes on, and the environment does not record that the
+  sandbox had it: a later create that names it is judged, under the
+  client's `widen`, as if the sandbox never had (so one that may switch to a
+  grant set of its own still may). A limit already passed is applied first;
 - one made from the environment `{name}` itself (its `environment.name`) is
   `broker_bad_request`: an environment is not built on itself;
 - making a new name past `environments_max` is `broker_quota` with
@@ -3073,7 +3083,8 @@ sandboxes, as a `source.from` must:
    not one of the caller's kept sandboxes with a guest (`broker_not_owner`);
    held (`broker_held`); protected (`broker_protected`); `starting` or
    `running` (`broker_refused`); revoked (`broker_refused`); made from the
-   environment `{name}` (`broker_bad_request`).
+   environment `{name}` (`broker_bad_request`); with a time limit still to
+   come on a grant the defaults name (`broker_refused`).
 3. The defaults: a profile the client does not have, alone or in a list
    (`broker_unknown_profile`); a profile that stands alone in a list with
    another, or one that allows every host beside `allow`, then a union,
@@ -3171,8 +3182,8 @@ when it replaced one.
 the commit: its last profiles' names (not the hosts they held then; one
 name, or a list, *Profiles that compose*), its own hosts (`allow`, *A
 client's own hosts*: the hosts themselves, since they are their own
-record), the names of the host's menu it was granted, with their scopes
-(narrowed ones included; never a name of its client's own capabilities,
+record), the names of the host's menu it was granted with no time limit,
+with their scopes (narrowed ones included; never a name of its client's own capabilities,
 *A client's own capabilities*), its taint, `from` (its
 `environment`), `made_from`, and its `logs_until`; and from the seal's
 answer, `base`, `disk_mib` and `disk_used_bytes`. The profiles, the names,

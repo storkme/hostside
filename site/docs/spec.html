@@ -284,6 +284,14 @@ and the guest's proxy judges it by name.</p></li>
 <p>The runner never sees a client's name or a task, and no frame carries one
 (docs/engine.md: the guest knows no name of the broker's). Runner ids,
 sessions and the runner's name never reach a client.</p></li>
+<li><p><strong>A value that cannot work is refused at load</strong>, <code>--check-config</code> first: a
+number below or above what its key can mean, a socket's path that is
+relative, has a <code>.</code>, <code>..</code> or empty part or is too long for a socket, a
+listener on a runner's socket, and a pattern of <code>secret_patterns_extra</code>
+that does not compile or matches the empty string. The line names the key
+and, for a client's, the client. The bounds, and what 0 means for each key,
+are in docs/config-map.md, <em>Values a config may not have</em>. A value that is
+odd and works is taken, with a warning from <code>--check-config</code>.</p></li>
 <li><p><strong>Every call has a limit</strong> (180 s for one runner call, from its
 connection to the last byte of its answer; a console's stream, which
 has no last byte to wait for, has it between one frame and the next; a

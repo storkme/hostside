@@ -1693,12 +1693,32 @@ struct Shape {
 }
 
 impl Secrets {
+    /// What is wrong with the config's own patterns, each named by its place: the pattern is not
+    /// quoted, as it may hold the secret it looks for.
+    pub fn problems(extra: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, p) in extra.iter().enumerate() {
+            let entry = format!("secret_patterns_extra: entry {}", i + 1);
+            match regex::bytes::Regex::new(&format!("(?-u)(?:{p})")) {
+                Err(regex::Error::CompiledTooBig(_)) => out.push(format!("{entry} is too large a regex")),
+                Err(_) => out.push(format!("{entry} is an invalid regex")),
+                Ok(re) if re.is_match(b"") => out.push(format!("{entry} matches the empty string, so it would refuse what holds no secret")),
+                Ok(_) => {}
+            }
+        }
+        // Each good alone, and too large together.
+        if out.is_empty() {
+            out.extend(Secrets::new(extra).err());
+        }
+        out
+    }
+
     pub fn new(extra: &[String]) -> Result<Secrets, String> {
         let mut pats: Vec<String> = SHAPES.iter().map(|(p, _)| p.to_string()).collect();
         pats.extend(extra.iter().cloned());
         let re = format!("(?-u)(?:{})", pats.join(")|(?:"));
         // The error text would quote the pattern; don't pass it on.
-        let all = regex::bytes::Regex::new(&re).map_err(|_| "secret_patterns_extra: invalid regex")?;
+        let all = regex::bytes::Regex::new(&re).map_err(|_| "secret_patterns_extra: the entries do not make one regex together (they are too large, or two have a group of one name)")?;
         let mut shapes = Vec::with_capacity(pats.len());
         for (p, name) in SHAPES
             .iter()

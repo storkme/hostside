@@ -46,7 +46,7 @@ fn config_with_capabilities(dir: &Path, gateway_dir: &Path, slots: u16) -> Strin
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     let linux = format!(
-        "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\ncap_service_uid = \"root\"\ncap_uid_base = 920000\ncap_front = {:?}\ncap_front_sock = {:?}\ncap_register_sock = {:?}\n[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n",
+        "listen = {{ path = \"/run/x.sock\", uid = \"0\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\ncap_service_uid = \"root\"\ncap_uid_base = 920000\ncap_front = {:?}\ncap_front_sock = {:?}\ncap_register_sock = {:?}\n[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n",
         state,
         bin.join("jailer"),
         bin.join("firecracker"),

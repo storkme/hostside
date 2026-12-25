@@ -211,6 +211,14 @@ protocol*; the codec, type numbers, refusal words and bodies are the
   The runner never sees a client's name or a task, and no frame carries one
   (docs/engine.md: the guest knows no name of the broker's). Runner ids,
   sessions and the runner's name never reach a client.
+- **A value that cannot work is refused at load**, `--check-config` first: a
+  number below or above what its key can mean, a socket's path that is
+  relative, has a `.`, `..` or empty part or is too long for a socket, a
+  listener on a runner's socket, and a pattern of `secret_patterns_extra`
+  that does not compile or matches the empty string. The line names the key
+  and, for a client's, the client. The bounds, and what 0 means for each key,
+  are in docs/config-map.md, *Values a config may not have*. A value that is
+  odd and works is taken, with a warning from `--check-config`.
 - **Every call has a limit** (180 s for one runner call, from its
   connection to the last byte of its answer; a console's stream, which
   has no last byte to wait for, has it between one frame and the next; a

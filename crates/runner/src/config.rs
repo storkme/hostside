@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::os;
 
+/// What a listener's path may be: the broker reads its own with the same rule.
+#[path = "../../socket_path.rs"]
+mod socket_path;
+
 /// Check all directories used to resolve the configured path, including the ancestors of
 /// intermediate symlink targets. A symlink is safe only within directories root controls.
 fn check_state_path(path: &Path, problems: &mut Vec<String>) -> Option<(PathBuf, os::Stat)> {
@@ -119,6 +123,14 @@ const ROOT: &str = if cfg!(target_os = "macos") { "root:wheel" } else { "root:ro
 /// as many (`hostsided::config::MAX_VCPUS`); hostside-check's test holds the
 /// two equal.
 pub const VCPUS_MAX_CEILING: u32 = 16;
+
+/// The most seconds `limits.max_lifetime_secs` may be: as milliseconds it is an `i64` where a
+/// deadline is judged, and more read as a time below 0 there.
+const MAX_LIFETIME_SECS: u64 = i64::MAX as u64 / 1000;
+
+/// How long the check looks for accounts in the pools of uids: a directory service that does not
+/// answer must not hold up a start.
+const ACCOUNTS_WITHIN: Duration = Duration::from_secs(3);
 
 /// The defaults of `[limits]`, as docs/runner.md lists them.
 pub const DEFAULT_LIMITS: Limits = Limits {
@@ -443,7 +455,148 @@ pub struct Slot {
     pub cid: u32,
 }
 
+/// One of the runner's pools of ids: slot `n` runs as uid and gid `base + n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pool {
+    /// The key that gives its base.
+    pub key: &'static str,
+    /// What runs as its ids: `guests`.
+    pub what: &'static str,
+    pub base: u32,
+    pub slots: u16,
+}
+
+impl Pool {
+    /// One past its last id.
+    pub fn end(&self) -> u64 {
+        u64::from(self.base) + u64::from(self.slots)
+    }
+
+    pub fn holds(&self, uid: u32) -> bool {
+        (u64::from(self.base)..self.end()).contains(&u64::from(uid))
+    }
+}
+
+/// The accounts that have a uid of `pools`, as `account` finds them, and how many uids it was not
+/// known of `within` the time. Asked uid by uid, which a directory service that does not list
+/// its users still answers; on a thread, as a lookup that hangs cannot be broken off.
+fn accounts_in(
+    pools: &[Pool],
+    within: Duration,
+    account: impl Fn(u32) -> io::Result<Option<String>> + Send + 'static,
+) -> (Vec<(Pool, u32, String)>, usize) {
+    let slots = pools.iter().map(|p| p.slots).max().unwrap_or(0);
+    // The first slot of every pool first: those are the uids most used.
+    let asked: Vec<(Pool, u32)> = (0..slots).flat_map(|n| pools.iter().filter(move |p| n < p.slots).map(move |p| (*p, p.base + u32::from(n)))).collect();
+    let until = std::time::Instant::now() + within;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let uids: Vec<u32> = asked.iter().map(|(_, uid)| *uid).collect();
+    let thread = std::thread::spawn(move || {
+        for uid in uids {
+            if tx.send(account(uid)).is_err() {
+                return;
+            }
+        }
+    });
+    let (mut found, mut unknown) = (Vec::new(), 0);
+    for (i, (pool, uid)) in asked.iter().enumerate() {
+        match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            Ok(Ok(Some(name))) => found.push((*pool, *uid, name)),
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) => unknown += 1,
+            // The thread is left to its lookup, and ends with it.
+            Err(_) => return (found, unknown + asked.len() - i),
+        }
+    }
+    let _ = thread.join();
+    (found, unknown)
+}
+
+/// The name of the account that has `uid` on this host, if one does.
+fn account_of(uid: u32) -> io::Result<Option<String>> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pw`, `buf` (by its own length) and `out` outlive the call. It returns 0 with
+        // `out` null, or with `out` at `pw`, filled in, whose `pw_name` is a string in `buf` that
+        // ends in NUL; it is read here, before `buf` changes.
+        let (r, name) = unsafe {
+            let r = libc::getpwuid_r(uid, pw.as_mut_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len(), &mut out);
+            (r, (r == 0 && !out.is_null()).then(|| std::ffi::CStr::from_ptr((*out).pw_name).to_string_lossy().into_owned()))
+        };
+        match r {
+            libc::ERANGE if buf.len() < 1 << 20 => buf.resize(buf.len() * 4, 0),
+            // The last two: some libraries say "none" so.
+            0 | libc::ENOENT | libc::ESRCH => return Ok(name),
+            r => return Err(io::Error::from_raw_os_error(r)),
+        }
+    }
+}
+
 impl Config {
+    /// The runner's pools of ids: the guests', the proxies' and, with capabilities on, the fronts'.
+    pub fn pools(&self) -> Vec<Pool> {
+        let pool = |key, what, base| Pool { key, what, base, slots: self.slots };
+        let mut out = vec![pool("vm_uid_base", "guests", self.vm_uid_base), pool("proxy_uid_base", "proxies", self.proxy_uid_base)];
+        if self.cap_service_uid.is_some() {
+            out.push(pool("cap_uid_base", "fronts", self.cap_uid_base.unwrap_or(DEFAULT_CAP_UID_BASE)));
+        }
+        out
+    }
+
+    /// No uid of the pools is a service's of this file, or an account's of this host: a guest that
+    /// broke out of its machine would be that user, and on a Mac a starting runner ends every
+    /// process of each slot's uid.
+    fn check_pools(&self, defaulted: &[&str], off: Option<&OffHost>, problems: &mut Vec<String>, report: &mut Vec<String>) {
+        let pools = self.pools();
+        let user = off.map_or(&os::resolve_uid as &dyn Fn(&str) -> io::Result<u32>, |off| off.user);
+        // One that does not resolve is said where the uid itself is judged.
+        let services = [
+            ("listen.uid", user(&self.listen.uid).ok()),
+            ("cap_service_uid", self.cap_service_uid.as_ref().and_then(|uid| uid.resolve_with(user).ok())),
+        ];
+        // The key may not be in the operator's file.
+        let instead = |pool: &Pool| if defaulted.contains(&pool.key) {
+            format!("{} is the default: set {} to `slots` uids that nobody has", pool.base, pool.key)
+        } else {
+            "choose `slots` uids that nobody has".to_string()
+        };
+        let mut said = BTreeSet::new();
+        for (key, uid) in services.into_iter().filter_map(|(key, uid)| Some((key, uid?))) {
+            for pool in pools.iter().filter(|pool| pool.holds(uid)) {
+                said.insert(uid);
+                problems.push(format!(
+                    "{}: its uids [{}, {}) hold {uid}, which is {key}: {} would run as that service; {}",
+                    pool.key, pool.base, pool.end(), pool.what, instead(pool)
+                ));
+            }
+        }
+        if off.is_some() {
+            return;
+        }
+        let (found, unknown) = accounts_in(&pools, ACCOUNTS_WITHIN, account_of);
+        for pool in &pools {
+            let mut of_pool = found.iter().filter(|(p, uid, _)| p == pool && !said.contains(uid));
+            let Some((_, uid, name)) = of_pool.next() else { continue };
+            let more = match of_pool.count() {
+                0 => String::new(),
+                n => format!(" (and {n} more of them are accounts)"),
+            };
+            problems.push(format!(
+                "{}: its uids [{}, {}) hold {uid}, the account {name:?} of this host{more}: {} would run as that user; {}",
+                pool.key, pool.base, pool.end(), pool.what, instead(pool)
+            ));
+        }
+        if unknown > 0 {
+            report.push(format!(
+                "warning: {}: {unknown} of their uids could not be looked up within {} s, so whether an account of this host has one is not known",
+                pools.iter().map(|p| p.key).collect::<Vec<_>>().join(", "),
+                ACCOUNTS_WITHIN.as_secs()
+            ));
+        }
+    }
+
     pub fn slot(&self, n: u16) -> Slot {
         Slot {
             n,
@@ -641,8 +794,10 @@ impl Config {
         if a.max(b) - a.min(b) < n {
             problems.push("vm_uid_base and proxy_uid_base: the two ranges of slots overlap".into());
         }
-        if a + n > u32::MAX as u64 || b + n > u32::MAX as u64 {
-            problems.push("vm_uid_base or proxy_uid_base: the range of slots runs past u32".into());
+        for (key, base) in [("vm_uid_base", a), ("proxy_uid_base", b)] {
+            if base + n > u32::MAX as u64 {
+                problems.push(format!("{key}: the range of slots runs past u32"));
+            }
         }
         // Capabilities: `cap_service_uid` alone turns them on. The other four are then optional
         // (their defaults are filled in before this, and the report marks them; a default
@@ -707,6 +862,9 @@ impl Config {
                 if !path.is_absolute() {
                     problems.push(format!("{name}: {} is not an absolute path", path.display()));
                 }
+                if let Some(why) = socket_path::too_long(path).filter(|_| name != "cap_front") {
+                    problems.push(format!("{name}: {why}"));
+                }
             }
         }
         if lim.vcpus_max == 0 || lim.vcpus_max > VCPUS_MAX_CEILING {
@@ -735,8 +893,8 @@ impl Config {
         if lim.disk_mib_max == 0 || lim.disk_mib_max as u64 > 16 * 1024 * 1024 {
             problems.push("limits.disk_mib_max: 1 to 16777216".into());
         }
-        if lim.disks_max_bytes == 0 {
-            problems.push("limits.disks_max_bytes: not 0".into());
+        if lim.disks_max_bytes < 1 << 20 {
+            problems.push(format!("limits.disks_max_bytes: {} is less than the smallest disk, 1 MiB (1048576): it is in bytes, and every create would be refused", lim.disks_max_bytes));
         }
         if lim.state_reserve_bytes == 0 {
             problems.push("limits.state_reserve_bytes: not 0".into());
@@ -750,6 +908,9 @@ impl Config {
             if v == 0 {
                 problems.push(format!("limits.{name}: not 0"));
             }
+        }
+        if lim.max_lifetime_secs > MAX_LIFETIME_SECS {
+            problems.push(format!("limits.max_lifetime_secs: at most {MAX_LIFETIME_SECS}"));
         }
         if lim.console_keep_bytes < 4096 {
             problems.push("limits.console_keep_bytes: at least 4096".into());
@@ -770,6 +931,9 @@ impl Config {
                 problems.push(format!("{name}: {} is not an absolute path", path.display()));
             }
         }
+        if let Some(why) = socket_path::fault(&self.listen.path).filter(|_| self.listen.path.is_absolute()) {
+            problems.push(format!("listen.path: {why}"));
+        }
         for (name, path) in &self.bundles {
             if !crate::id::valid_id(name) {
                 problems.push(format!("bundles.{name}: id must match ^[a-z0-9][a-z0-9-]{{0,39}}$"));
@@ -783,6 +947,7 @@ impl Config {
                 Some(off) => self.check_files_off_host(off, &mut problems, &mut report),
                 None => self.check_files(defaulted, &mut problems, &mut report),
             }
+            self.check_pools(defaulted, off, &mut problems, &mut report);
         }
         if problems.is_empty() {
             let user = off.map_or(&os::resolve_uid as &dyn Fn(&str) -> io::Result<u32>, |off| off.user);
@@ -1704,7 +1869,7 @@ slots = 8
 
     /// `[limits]` too small for the state filesystem to be warned about: appended after the keys a
     /// test adds, as a table comes last.
-    const QUIET_LIMITS: &str = "[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n";
+    const QUIET_LIMITS: &str = "[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n";
 
     #[test]
     fn cap_service_uid_is_a_number_or_a_users_name() {
@@ -1910,7 +2075,7 @@ slots = 8
     #[test]
     fn check_config_marks_each_capability_setting_given_or_default() {
         let dir = test_dir();
-        let quiet = Limits { disks_max_bytes: 1, ..Limits::default() }; // no warning of the state filesystem
+        let quiet = Limits { disks_max_bytes: 1 << 20, ..Limits::default() }; // no warning of the state filesystem
         let beside = default_cap_front(&running_dir()).unwrap();
         let mut cfg = Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), quiet);
         assert_eq!(cfg.cap_report(&[]).unwrap(), ["capabilities: off"]);
@@ -1957,5 +2122,118 @@ slots = 8
         assert_eq!(lines.len(), 6);
         assert!(lines.iter().skip(1).all(|l| l.ends_with("(given)")), "{lines:?}");
         assert!(old.warnings().is_empty(), "{:?}", old.warnings());
+    }
+
+    /// The problems of `text()` with some of its words changed and `limits` at its end, off the
+    /// host, where `hostsided` is uid 900 and any other name 950.
+    fn off_host_problems(changes: &[(&str, &str)], limits: &str) -> Vec<String> {
+        let mut t = text();
+        for (from, to) in changes {
+            assert!(t.contains(from), "{from}");
+            t = t.replacen(from, to, 1);
+        }
+        let dir = test_dir();
+        let file = dir.path().join("runner.toml");
+        std::fs::write(&file, format!("{t}\n[limits]\n{limits}\n")).unwrap();
+        let user = |name: &str| Ok(name.parse().unwrap_or(if name == "hostsided" { 900 } else { 950 }));
+        let off = OffHost { user: &user, unlooked: Default::default() };
+        Config::load_and_check_off_host(&file, Path::new("/opt/hostside-runner"), &off).err().unwrap_or_default()
+    }
+
+    /// The services' own uids are known from the file, off the host as on it.
+    #[test]
+    fn a_pool_that_holds_a_services_uid_is_refused() {
+        assert_eq!(off_host_problems(&[], ""), Vec::<String>::new());
+        assert_eq!(
+            off_host_problems(&[("vm_uid_base = 900000", "vm_uid_base = 899")], ""),
+            ["vm_uid_base: its uids [899, 907) hold 900, which is listen.uid: guests would run as that service; choose `slots` uids that nobody has"]
+        );
+        assert_eq!(
+            off_host_problems(&[("proxy_uid_base = 910000", "proxy_uid_base = 950\ncap_service_uid = \"gateway\"")], ""),
+            ["proxy_uid_base: its uids [950, 958) hold 950, which is cap_service_uid: proxies would run as that service; choose `slots` uids that nobody has"]
+        );
+        assert_eq!(
+            off_host_problems(&[("proxy_uid_base = 910000", "proxy_uid_base = 910000\ncap_uid_base = 44\ncap_service_uid = 51")], ""),
+            ["cap_uid_base: its uids [44, 52) hold 51, which is cap_service_uid: fronts would run as that service; choose `slots` uids that nobody has"]
+        );
+        // A base the file does not write is said to be the default.
+        assert_eq!(
+            off_host_problems(&[("slots = ", "cap_service_uid = 920001\nslots = ")], ""),
+            ["cap_uid_base: its uids [920000, 920008) hold 920001, which is cap_service_uid: fronts would run as that service; 920000 is the default: set cap_uid_base to `slots` uids that nobody has"]
+        );
+        // One past the pool's last is not in it.
+        assert_eq!(off_host_problems(&[("vm_uid_base = 900000", "vm_uid_base = 892")], ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn limits_that_refuse_every_create_and_paths_no_socket_can_have_are_refused() {
+        assert_eq!(
+            off_host_problems(&[], "disks_max_bytes = 1048575"),
+            ["limits.disks_max_bytes: 1048575 is less than the smallest disk, 1 MiB (1048576): it is in bytes, and every create would be refused"]
+        );
+        assert_eq!(off_host_problems(&[], "disks_max_bytes = 1048576\nmax_lifetime_secs = 9223372036854775"), Vec::<String>::new());
+        assert_eq!(off_host_problems(&[], "max_lifetime_secs = 9223372036854776"), ["limits.max_lifetime_secs: at most 9223372036854775"]);
+        let listen = |path: &str| off_host_problems(&[("/run/hostside-runner/api.sock", path)], "");
+        assert_eq!(listen("run/api.sock"), ["listen.path: run/api.sock is not an absolute path"]);
+        assert!(listen("/run/x/../api.sock")[0].starts_with("listen.path: must have no `.`"));
+        let long = format!("/run/{}", "x".repeat(socket_path::MAX - 4));
+        assert_eq!(listen(&long), [format!("listen.path: is {} bytes, and a socket's path is at most {} ({long})", long.len(), socket_path::MAX)]);
+        let cap = format!("cap_service_uid = 51\ncap_front_sock = {long:?}\nslots = ");
+        let said = off_host_problems(&[("slots = ", &cap)], "");
+        assert!(said.len() == 1 && said[0].starts_with("cap_front_sock: is "), "{said:?}");
+        assert_eq!(off_host_problems(&[("vm_uid_base = 900000", "vm_uid_base = 4294967290")], ""), ["vm_uid_base: the range of slots runs past u32"]);
+    }
+
+    fn pool(key: &'static str, base: u32, slots: u16) -> Pool {
+        Pool { key, what: "guests", base, slots }
+    }
+
+    #[test]
+    fn accounts_in_the_pools_are_found_and_a_lookup_that_hangs_is_left() {
+        let (a, b) = (pool("a", 100, 3), pool("b", 200, 3));
+        let of = |uid: u32| Ok((uid == 102 || uid == 200).then(|| format!("u{uid}")));
+        assert_eq!(accounts_in(&[a, b], Duration::from_secs(60), of), (vec![(b, 200, "u200".into()), (a, 102, "u102".into())], 0));
+        // What a lookup fails for is not known, and the rest is still asked.
+        let of = |uid: u32| if uid == 100 { Err(io::Error::from_raw_os_error(libc::EIO)) } else { Ok((uid == 101).then(|| "x".into())) };
+        assert_eq!(accounts_in(&[a], Duration::from_secs(60), of), (vec![(a, 101, "x".into())], 1));
+        // One that does not answer: what was found before it counts, and the wait has an end.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let of = move |uid: u32| {
+            if uid == 101 {
+                let _ = held.recv();
+            }
+            Ok((uid == 100).then(|| "x".into()))
+        };
+        assert_eq!(accounts_in(&[a], Duration::from_millis(300), of), (vec![(a, 100, "x".into())], 2));
+        drop(hold);
+    }
+
+    /// This host's own accounts, through the C library: root is one everywhere, and the uid just
+    /// under `nobody`'s of a 16-bit system is nobody's.
+    #[test]
+    fn an_account_of_the_host_is_known_by_its_uid() {
+        assert_eq!(account_of(0).unwrap().as_deref(), Some("root"));
+        assert_eq!(account_of(4_100_000_000).unwrap(), None);
+    }
+
+    /// The whole rule on a host: a pool over the uids of its accounts names the key, the uid and
+    /// the account, once.
+    #[test]
+    fn a_pool_that_holds_an_account_of_the_host_is_refused() {
+        // The first account after root's, whatever this system calls it.
+        let (uid, name) = (1..2000).find_map(|uid| account_of(uid).unwrap().map(|name| (uid, name))).expect("a system has accounts");
+        let mut cfg: Config = toml::from_str(&text()).unwrap();
+        cfg.listen.uid = "4100000000".into();
+        cfg.vm_uid_base = uid;
+        cfg.slots = 1;
+        let (mut problems, mut report) = (Vec::new(), Vec::new());
+        cfg.check_pools(&[], None, &mut problems, &mut report);
+        assert_eq!(problems, [format!("vm_uid_base: its uids [{uid}, {}) hold {uid}, the account {name:?} of this host: guests would run as that user; choose `slots` uids that nobody has", uid + 1)]);
+        assert_eq!(report, Vec::<String>::new());
+        // A service's own account is said as the service, not twice.
+        cfg.listen.uid = uid.to_string();
+        problems.clear();
+        cfg.check_pools(&[], None, &mut problems, &mut report);
+        assert!(problems.len() == 1 && problems[0].contains("which is listen.uid"), "{problems:?}");
     }
 }

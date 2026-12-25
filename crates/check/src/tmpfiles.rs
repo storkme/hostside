@@ -75,37 +75,16 @@ pub fn tmpfiles(
 }
 
 /// The directory a socket's path is in, when a tmpfiles line can name it: not one with a space
-/// (it would be read as two fields), and not a socket with no directory.
+/// (it would be read as two fields), and not a socket with no directory. The broker's own check
+/// has held the path to one spelling: absolute, with no `.`, `..` or empty part.
 fn dir_of(path: &std::path::Path, who: &str, problems: &mut Vec<String>) -> Option<String> {
-    use std::path::Component;
-    if !path.is_absolute() {
-        problems.push(format!("{who}: {} is not an absolute path", path.display()));
-        return None;
-    }
-    // Lexically: `.` is skipped, `..` pops, and `//` is one separator already.
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Normal(n) => parts.push(n),
-            Component::ParentDir => {
-                parts.pop();
-            }
-            _ => {}
-        }
-    }
-    parts.pop(); // the socket's own name
-    if parts.len() <= 1 {
-        let named = parts.first().map_or("/".to_string(), |p| format!("/{}", p.to_string_lossy()));
+    let dir = path.parent().unwrap_or(path).to_string_lossy().into_owned();
+    if dir.matches('/').count() <= 1 {
         problems.push(format!(
-            "{who}: {} would make a line for {named}: a listener's socket goes in a directory of its own",
+            "{who}: {} would make a line for {dir}: a listener's socket goes in a directory of its own",
             path.display()
         ));
         return None;
-    }
-    let mut dir = String::new();
-    for p in &parts {
-        dir.push('/');
-        dir.push_str(&p.to_string_lossy());
     }
     if dir == "/run/hostside" {
         problems.push(format!(
@@ -197,29 +176,20 @@ mod tests {
     }
 
     #[test]
-    fn spellings_of_the_same_directory_and_directories_no_line_may_name() {
+    fn directories_no_line_may_name() {
         for p in [
             "/run/hostside/a.sock",
-            "/run/hostside/../hostside/api.sock",
-            "//run/hostside/api.sock",
-            "/run/./hostside/api.sock",
             "/api.sock",
             "/run/x.sock",
             "/var/api.sock",
-            "/../x/a.sock",
-            "/run/hostside/x/../a.sock",
-            "relative/a.sock",
         ] {
             let t = lines(&format!("[clients.a]\nlisten = {{ path = \"{p}\", uid = 1001 }}\n"), "hostside");
             assert!(t.lines.is_empty(), "{p}: {:?}", t.lines);
             assert_eq!(t.problems.len(), 1, "{p}: {:?}", t.problems);
         }
         // A control path directly in /run/hostside is the same.
-        let t = lines("[clients.z]\nlisten = { path = \"/run/hostside/z/a.sock\", uid = 1001 }\n[control]\nlisten = { path = \"/run/./hostside/c.sock\", uid = 0 }\n", "hostside");
+        let t = lines("[clients.z]\nlisten = { path = \"/run/hostside/z/a.sock\", uid = 1001 }\n[control]\nlisten = { path = \"/run/hostside/c.sock\", uid = 0 }\n", "hostside");
         assert!(t.lines.len() == 1 && t.problems.len() == 1, "{t:?}");
-        // A dotted path that is fine prints its normalized directory.
-        let t = lines("[clients.a]\nlisten = { path = \"/run/x/../hostside/a/./api.sock\", uid = 1001 }\n", "hostside");
-        assert_eq!(t.lines, ["d /run/hostside/a 2750 hostside assistant-watch -"]);
     }
 
     #[test]

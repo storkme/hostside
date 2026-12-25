@@ -11,7 +11,7 @@
 //! [`subordinate_ranges`] is a pure function of the two files' text, as the
 //! binary read them (`None` when a file is not there), and the runner's config.
 
-use hostside_runner::config::{Config as RunnerConfig, DEFAULT_CAP_UID_BASE};
+use hostside_runner::config::{Config as RunnerConfig, Pool};
 
 use crate::{File, Finding};
 
@@ -22,45 +22,6 @@ struct Range<'a> {
     name: &'a str,
     start: u32,
     count: u32,
-}
-
-/// One of the runner's ranges of ids: the key of the runner's config that gives
-/// its base, whom it is for, and its base and slot count.
-struct RunnerRange {
-    key: &'static str,
-    who: &'static str,
-    base: u32,
-    slots: u16,
-}
-
-/// The runner's ranges, as the runner uses them: the guests' and the proxies',
-/// and the fronts' when capabilities are on (`cap_service_uid` set), with
-/// `cap_uid_base` or its default. Slot `n` of each runs as `base + n`, both uid
-/// and gid.
-fn runner_ranges(runner: &RunnerConfig) -> Vec<RunnerRange> {
-    let mut out = vec![
-        RunnerRange {
-            key: "vm_uid_base",
-            who: "guests'",
-            base: runner.vm_uid_base,
-            slots: runner.slots,
-        },
-        RunnerRange {
-            key: "proxy_uid_base",
-            who: "proxies'",
-            base: runner.proxy_uid_base,
-            slots: runner.slots,
-        },
-    ];
-    if runner.cap_service_uid.is_some() {
-        out.push(RunnerRange {
-            key: "cap_uid_base",
-            who: "fronts'",
-            base: runner.cap_uid_base.unwrap_or(DEFAULT_CAP_UID_BASE),
-            slots: runner.slots,
-        });
-    }
-    out
 }
 
 /// `name:start:count`, with exactly three fields, two numbers and a count above
@@ -81,9 +42,9 @@ fn parse(line: &str) -> Option<Range<'_>> {
 
 /// The ids both ranges hold, as `lo..=hi`, or `None` when they hold none in common.
 /// Half-open arithmetic in `u64`.
-fn overlap(range: &Range<'_>, base: u32, slots: u16) -> Option<(u64, u64)> {
+fn overlap(range: &Range<'_>, pool: &Pool) -> Option<(u64, u64)> {
     let (a0, a1) = (range.start as u64, range.start as u64 + range.count as u64);
-    let (b0, b1) = (base as u64, base as u64 + slots as u64);
+    let (b0, b1) = (u64::from(pool.base), pool.end());
     let (lo, hi) = (a0.max(b0), a1.min(b1));
     (lo < hi).then_some((lo, hi - 1))
 }
@@ -97,7 +58,7 @@ pub fn subordinate_ranges(
     subgid: Option<&str>,
     runner: &RunnerConfig,
 ) -> Vec<Finding> {
-    let ranges = runner_ranges(runner);
+    let pools = runner.pools();
     let mut out = Vec::new();
     for (file, text, unit) in [(File::Subuid, subuid, "uids"), (File::Subgid, subgid, "gids")] {
         let Some(text) = text else { continue };
@@ -114,16 +75,16 @@ pub fn subordinate_ranges(
                 ));
                 continue;
             };
-            for r in &ranges {
-                let Some((lo, hi)) = overlap(&range, r.base, r.slots) else {
+            for r in &pools {
+                let Some((lo, hi)) = overlap(&range, r) else {
                     continue;
                 };
                 out.push(Finding::warning(
                     file,
                     at.clone(),
                     format!(
-                        "{}'s range {}:{} overlaps the {} {unit} {lo}..{hi} ({} {}, {} slots): a user namespace mapped from this line can hold those {unit}",
-                        range.name, range.start, range.count, r.who, r.key, r.base, r.slots
+                        "{}'s range {}:{} overlaps the {}' {unit} {lo}..{hi} ({} {}, {} slots): a user namespace mapped from this line can hold those {unit}",
+                        range.name, range.start, range.count, r.what, r.key, r.base, r.slots
                     ),
                 ));
             }

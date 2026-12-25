@@ -62,7 +62,7 @@ fn base_with_files(dir: &Path) -> String {
 }
 
 /// `[limits]` too small for the state filesystem to be warned about: no `warning:` line.
-const QUIET_LIMITS: &str = "[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n";
+const QUIET_LIMITS: &str = "[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n";
 
 /// Runs `hostside-runner --check-config` on `text` written to `runner.toml` under `dir`: the exit
 /// code, stdout and stderr.

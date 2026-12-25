@@ -30,7 +30,11 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// What a listener's path may be: the runner reads its own with the same rule.
+#[path = "../../socket_path.rs"]
+mod socket_path;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +177,10 @@ pub const DISK_MIB_CEILING: i64 = 16_777_216;
 /// A year, in ms: the runner has no ceiling on `max_lifetime_secs`, and a deadline must fit
 /// the call that carries it.
 pub const TIME_CEILING_MS: u64 = 31_536_000_000;
+
+/// Past any date: a time from now on is counted up to here, and more would run over the end of
+/// the number (a kept sandbox due "in the far future" was then due at once).
+const FAR: i64 = i64::MAX - 10_000_000_000_000;
 
 /// The vCPUs a budget allows when it sets none. The runner's `vcpus_max`
 /// defaults to the same number.
@@ -744,9 +752,10 @@ impl ClientCfg {
         self.limited(self.written.disk_mib_max).then_some(self.disk_mib_max)
     }
 
-    /// A session's whole lifetime; `None`: the runner's `max_lifetime_secs`.
+    /// A session's whole lifetime; `None`: the runner's `max_lifetime_secs`. A number written for
+    /// "no limit" is held to [`FAR`], so that now and it add up.
     pub fn timeout_max_ms(&self) -> Option<u64> {
-        self.limited(self.written.timeout_max_ms).then_some(self.timeout_max_ms)
+        self.limited(self.written.timeout_max_ms).then_some(self.timeout_max_ms.min(FAR as u64))
     }
 
     /// One extend's most; `None`: no limit on one extend.
@@ -1171,12 +1180,12 @@ impl Config {
         let mut problems = Vec::new();
         for (name, a) in &self.clients {
             if let Err(e) = a.listen.uid.resolve_with(user) {
-                problems.push(format!("client {name}: {e}"));
+                problems.push(format!("client {name}: {e} (listen.uid)"));
             }
         }
         if let Some(c) = &self.control {
             if let Err(e) = c.listen.uid.resolve_with(user) {
-                problems.push(format!("control: {e}"));
+                problems.push(format!("control: {e} (listen.uid)"));
             }
         }
         problems.extend(self.control_uid_problem_with(user));
@@ -1185,7 +1194,8 @@ impl Config {
 
     /// The lines `--check-config` says as warnings (on stderr, each behind
     /// `hostsided: WARNING: `) and a start does not log: a named scope no
-    /// grant uses ([`Config::unused_scope_lines`]), and what the control
+    /// grant uses ([`Config::unused_scope_lines`]), a value that may not do what it
+    /// was written for ([`Config::odd_value_lines`]), and what the control
     /// socket's uid shares with a client's. Not the old key names: a start
     /// logs those too, so they are kept apart ([`Config::old_name_lines`]).
     /// Each line begins with `path`.
@@ -1198,6 +1208,7 @@ impl Config {
     /// whether one does).
     pub fn check_config_warnings_with(&self, path: &str, user: &dyn Fn(&str) -> Result<u32, String>, absence_known: bool) -> Vec<String> {
         let mut lines = self.unused_scope_lines(path);
+        lines.extend(self.odd_value_lines(path));
         if let (Some(uid), names) = self.clients_on_control_uid_with(user) {
             if !names.is_empty() {
                 lines.push(format!(
@@ -1651,10 +1662,12 @@ impl Config {
             // Protected sandboxes count against `protected_max`, not `max_persistent`, but
             // hold a disk all the same: the derived bound has room for both.
             // An environment holds a disk too (SPEC.md, *Caps and accounting*).
+            let protected = if a.persistent_allowed { a.protected_max } else { 0 };
+            // A count written for "no limit" stays one.
             a.max_persistent
-                + if a.persistent_allowed { a.protected_max.max(0) } else { 0 }
-                + a.environments_max().unwrap_or(0)
-                + self.budget(client).max_running.unwrap_or(UNCAPPED_RUNNING)
+                .saturating_add(protected)
+                .saturating_add(a.environments_max().unwrap_or(0))
+                .saturating_add(self.budget(client).max_running.unwrap_or(UNCAPPED_RUNNING))
         })
     }
 
@@ -1697,301 +1710,94 @@ impl Config {
     /// clients' runner names are not looked up; a `_max` under 1: its
     /// `_default` is not measured against it).
     fn validate(&self) -> Vec<String> {
-        let id = crate::rules::valid_id;
         let mut p: Vec<String> = Vec::new();
         if let Some(a) = self.metrics_listen {
             if !a.ip().is_loopback() {
                 p.push("metrics_listen must be a loopback address".into());
             }
         }
+        p.extend(crate::rules::Secrets::problems(&self.secret_patterns_extra));
+        self.check_runners(&mut p);
+        self.check_profiles(&mut p);
+        if self.clients.is_empty() {
+            p.push("no clients configured".into());
+        }
+        for (name, a) in &self.clients {
+            self.check_client(name, a, &mut p);
+            check_client_profiles(self, name, a, &mut p);
+            check_secret_env_allow(name, a, &mut p);
+            check_grants(name, a, &mut p);
+        }
+        self.check_sockets(&mut p);
+        p.extend(self.bounds().iter().filter_map(Bound::problem));
+        p
+    }
+
+    /// The least and the greatest of every number the config takes with a bound of its own. A
+    /// value the broker works with is taken, however odd ([`Config::odd_value_lines`] warns);
+    /// what is refused could not work, or did something other than it says.
+    fn bounds(&self) -> Vec<Bound> {
+        const NONE: i64 = i64::MAX;
+        let mut rows = Vec::new();
+        let mut row = |key: String, value: Option<i64>, least: i64, most: i64, note: &'static str| {
+            rows.extend(value.map(|value| Bound { key, value, least, most, note }));
+        };
+        // No value read from TOML is over `i64::MAX`.
+        let int = |n: u64| Some(i64::try_from(n).unwrap_or(i64::MAX));
+
+        for (name, r) in &self.runners {
+            let key = |k: &str| format!("runner {name}: {k}");
+            row(key("disk_reclaim_below_bytes"), Some(r.disk_reclaim_below_bytes), 0, NONE, " (0: no disk-reclaim by it)");
+            row(key("disk_reclaim_target_bytes"), Some(r.disk_reclaim_target_bytes), 0, NONE, " (0: disk_reclaim_below_bytes itself)");
+            row(key("disks_reclaim_above_bytes"), Some(r.disks_reclaim_above_bytes), 0, NONE, " (0: no disk-reclaim by it)");
+            row(key("disks_reclaim_target_bytes"), Some(r.disks_reclaim_target_bytes), 0, NONE, " (0: disks_reclaim_above_bytes itself)");
+            row(key("disk_reclaim_min_age_secs"), Some(r.disk_reclaim_min_age_secs), 0, NONE, "");
+            row(key("disk_reclaim_max_per_sweep"), Some(r.disk_reclaim_max_per_sweep), 1, NONE, "");
+        }
+        for (name, b) in &self.budgets {
+            let key = |k: &str| format!("budget {name}: {k}");
+            let uncapped = " (0: nothing may run; leave it out for no cap)";
+            row(key("max_running"), b.max_running, 0, NONE, uncapped);
+            row(key("max_vcpus"), b.max_vcpus, 1, MAX_VCPUS, "");
+            row(key("cpu_ms_month"), b.cpu_ms_month, 0, NONE, uncapped);
+            row(key("cpu_ms_day"), b.cpu_ms_day, 0, NONE, uncapped);
+        }
+        for (name, a) in &self.clients {
+            let key = |k: &str| format!("client {name}: {k}");
+            row(key("long_calls_max"), int(a.long_calls_max as u64), 1, MAX_LONG_CALLS as i64, "");
+            row(key("max_persistent"), Some(a.max_persistent), 0, NONE, " (0: it keeps none)");
+            row(key("protected_max"), Some(a.protected_max), 0, NONE, " (0: it protects none)");
+            row(key("mem_mib_max"), a.mem_mib_max(), 1, NONE, "");
+            row(key("disk_mib_max"), a.disk_mib_max(), 1, NONE, "");
+            row(key("workspaces_max"), a.workspaces_max, 1, NONE, "");
+            row(key("timeout_max_ms"), int(a.timeout_max_ms), 1, NONE, ": it is a session's whole lifetime, and 0 leaves no time to make a sandbox in");
+            row(key("idle_secs"), a.idle_secs, 0, NONE, " (0 disables idle stop)");
+            row(key("persistent_unused_secs"), a.persistent_unused_secs, 0, FAR, " (0: idle time alone never deletes)");
+        }
+        row("limits.clone_secs".into(), int(self.limits.clone_secs), 1, FAR, ": it is how long a create's git clone may take");
+        row("audit.retention_days".into(), Some(self.audit.retention_days.into()), 1, NONE, ": the audit's rows are pruned after it, and 0 would keep none");
+        let s = &self.sweep;
+        row("sweep.idle_secs".into(), Some(s.idle_secs), 1, NONE, " (set per-client idle_secs = 0 to disable idle stop)");
+        row("sweep.network_open_secs".into(), Some(s.network_open_secs), 0, NONE, "");
+        row("sweep.network_warn_secs".into(), Some(s.network_warn_secs), -FAR, FAR, " (0: no warning before a network is cut)");
+        row("sweep.persistent_unused_secs".into(), Some(s.persistent_unused_secs), 0, FAR, " (0: idle time alone never deletes)");
+        row("sweep.persistent_warn_secs".into(), Some(s.persistent_warn_secs), -FAR, FAR, " (0: no warning before a kept sandbox is deleted for its age)");
+        row("sweep.reminder_secs".into(), Some(s.reminder_secs), 0, NONE, "");
+        row("sweep.starting_stale_secs".into(), Some(s.starting_stale_secs), 0, NONE, "");
+        row("sweep.notice_stale_secs".into(), Some(s.notice_stale_secs), 0, NONE, "");
+        rows
+    }
+
+    fn check_runners(&self, p: &mut Vec<String>) {
         if self.runners.is_empty() {
             p.push("no runners configured: at least one [runners.<name>] with its socket".into());
         }
         for (name, r) in &self.runners {
-            if !id(name) {
+            if !crate::rules::valid_id(name) {
                 p.push(format!("runner name {name:?} must match ^[A-Za-z0-9_-]+$"));
             }
-            if !r.socket.is_absolute() {
-                p.push(format!("runner {name}: socket must be an absolute path"));
-            }
-        }
-        if self.clients.is_empty() {
-            p.push("no clients configured".into());
-        }
-        if self.audit.retention_days == 0 {
-            p.push("audit.retention_days must be at least 1: the audit's rows are pruned after it, and 0 would keep none".into());
-        }
-        if self.runners.len() > 1 && self.clients.values().any(|a| a.runner.is_none()) {
-            p.push("with more than one runner, every client names its runner".into());
-        }
-        for (name, b) in &self.budgets {
-            if b.max_vcpus.is_some_and(|v| !(1..=MAX_VCPUS).contains(&v)) {
-                p.push(format!("budget {name}: max_vcpus must be 1..={MAX_VCPUS}"));
-            }
-        }
-        for (name, profile) in &self.profiles {
-            if name == "deny-all" {
-                p.push("profile deny-all: deny-all is built in".into());
-            }
-            if !id(name) {
-                p.push(format!("profile {name:?}: bad profile name"));
-            }
-            if profile.open_secs.is_some_and(|n| n <= self.sweep.network_warn_secs) {
-                p.push(format!(
-                    "profile {name}: open_secs must be more than sweep.network_warn_secs ({}), or the warning would come before the network opened",
-                    self.sweep.network_warn_secs
-                ));
-            }
-        }
-        // Listener path -> the first client that has it.
-        let mut listeners: BTreeMap<String, &str> = BTreeMap::new();
-        for (name, a) in &self.clients {
-            if !id(name) {
-                p.push(format!("client name {name:?} must match ^[A-Za-z0-9_-]+$"));
-            }
-            if let Some(b) = &a.budget {
-                if !self.budgets.contains_key(b) {
-                    p.push(format!("client {name}: no budget {b:?}"));
-                }
-            }
-            if let Some(r) = &a.runner {
-                // With no runners at all, that is already said once.
-                if !self.runners.is_empty() && !self.runners.contains_key(r) {
-                    p.push(format!("client {name}: no runner {r:?}"));
-                }
-            }
-            let key = a.listen.path.display().to_string();
-            match listeners.get(&key) {
-                Some(other) => p.push(format!(
-                    "client {name}: listener reused (client {other} has {key})"
-                )),
-                None => {
-                    // A Mac's volume takes two such paths for one file: the later listener would take the socket from
-                    // the other, and both would be logged as listening.
-                    if let Some((other, theirs)) = cfg!(target_os = "macos").then(|| but_for_case(&listeners, &key)).flatten() {
-                        p.push(format!(
-                            "client {name}: listener {key} differs from client {other}'s, {theirs}, only in capital letters, and a Mac's disk takes the two for one file"
-                        ));
-                    }
-                    listeners.insert(key, name.as_str());
-                }
-            }
-            let mut seen_profiles = BTreeSet::new();
-            let mut said_duplicate = BTreeSet::new();
-            for profile in &a.profile_names {
-                if profile == "deny-all" {
-                    p.push(format!("client {name}: deny-all is built in"));
-                    continue;
-                }
-                if !seen_profiles.insert(profile) {
-                    if said_duplicate.insert(profile) {
-                        p.push(format!("client {name}: profile {profile:?} listed twice"));
-                    }
-                    continue;
-                }
-                if !self.profiles.contains_key(profile) {
-                    p.push(format!("client {name}: no profile {profile:?}"));
-                }
-            }
-            if a.secret_env_allow.len() > 16 {
-                p.push(format!("client {name}: secret_env_allow lists at most 16 names"));
-            }
-            let mut seen = BTreeSet::new();
-            let mut said_twice = BTreeSet::new();
-            let mut bad_form = false;
-            for n in &a.secret_env_allow {
-                let b = n.as_bytes();
-                let ok = (1..=64).contains(&b.len())
-                    && (b[0].is_ascii_alphabetic() || b[0] == b'_')
-                    && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_');
-                if !ok {
-                    // The message is the same for every bad name: once.
-                    if !bad_form {
-                        p.push(format!(
-                            "client {name}: secret_env_allow names must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"
-                        ));
-                    }
-                    bad_form = true;
-                    continue;
-                }
-                if !seen.insert(n) && said_twice.insert(n) {
-                    p.push(format!("client {name}: secret_env_allow lists {n:?} twice"));
-                }
-            }
-            if !(1..=MAX_LONG_CALLS).contains(&a.long_calls_max) {
-                p.push(format!(
-                    "client {name}: long_calls_max must be 1..={MAX_LONG_CALLS}"
-                ));
-            }
-            if a.protected_max < 0 {
-                p.push(format!("client {name}: protected_max must be 0 or more"));
-            }
-            if !a.persistent_allowed && a.max_persistent > 0 {
-                p.push(format!(
-                    "client {name}: max_persistent set but persistence not allowed"
-                ));
-            }
-            if !a.persistent_allowed && a.environments_max.is_some_and(|n| n > 0) {
-                p.push(format!(
-                    "client {name}: environments_max above 0 needs persistent_allowed"
-                ));
-            }
-            if a.trusted && a.written.secret_env_allow {
-                p.push(format!(
-                    "client {name}: secret_env_allow does nothing on a trusted client: its secret-shape check records and does not refuse; leave it out"
-                ));
-            }
-            for (what, max, default) in [
-                ("mem_mib", a.mem_mib_max(), a.mem_mib_default),
-                ("disk_mib", a.disk_mib_max(), a.disk_mib_default),
-            ] {
-                let Some(max) = max else {
-                    // A trusted client's `_max` left out: nothing in this file
-                    // holds the default under a number (hostside-check does).
-                    let ceiling = if what == "mem_mib" { MEM_MIB_CEILING } else { DISK_MIB_CEILING };
-                    if !(1..=ceiling).contains(&default) {
-                        p.push(format!("client {name}: {what}_default must be 1..={ceiling} (the broker's ceiling; {what}_max is left out)"));
-                    }
-                    continue;
-                };
-                if max < 1 {
-                    // The default has nothing to be measured against.
-                    p.push(format!("client {name}: {what}_max must be at least 1"));
-                } else if default < 1 || default > max {
-                    p.push(format!(
-                        "client {name}: {what}_default must be 1..={what}_max ({max})"
-                    ));
-                }
-            }
-            if a.workspaces_max.is_some_and(|w| w < 1) {
-                p.push(format!("client {name}: workspaces_max must be at least 1"));
-            }
-            if a.idle_secs.is_some_and(|s| s < 0) {
-                p.push(format!(
-                    "client {name}: idle_secs must be at least 0 (0 disables idle stop)"
-                ));
-            }
-            if let Some(d) = a.timeout_default_ms {
-                match a.timeout_max_ms() {
-                    Some(max) if d == 0 || d > max => p.push(format!(
-                        "client {name}: timeout_default_ms must be 1..=timeout_max_ms ({max})"
-                    )),
-                    None if d == 0 || d > TIME_CEILING_MS => p.push(format!(
-                        "client {name}: timeout_default_ms must be 1..={TIME_CEILING_MS} (the broker's ceiling; timeout_max_ms is left out)"
-                    )),
-                    _ => {}
-                }
-            }
-            if a.persistent_unused_secs.is_some_and(|s| s < 0) {
-                p.push(format!(
-                    "client {name}: persistent_unused_secs must be at least 0 (0: idle time alone never deletes)"
-                ));
-            }
-            if let Some(ep) = &a.daemon_entrypoint {
-                let ok = ep.starts_with('/')
-                    && ep.len() <= 256
-                    && ep.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'"')
-                    && !ep.split('/').any(|s| s == "..");
-                if !ok {
-                    p.push(format!(
-                        "client {name}: daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..' or a double quote"
-                    ));
-                }
-            }
-            if let Some(b) = &a.bundle {
-                let bytes = b.as_bytes();
-                let ok = (1..=40).contains(&bytes.len())
-                    && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-                    && bytes[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-                if !ok {
-                    p.push(format!(
-                        "client {name}: bundle {b:?} must match ^[a-z0-9][a-z0-9-]{{0,39}}$"
-                    ));
-                }
-            }
-            for (scope_name, table) in &a.scopes {
-                // The grant-name rule, reused.
-                if !valid_cap_name(scope_name) {
-                    p.push(format!(
-                        "client {name}: scope {scope_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
-                    ));
-                }
-                if !table.is_object() {
-                    p.push(format!("client {name}: scope {scope_name:?} must be a table/object"));
-                }
-            }
-            for (cap_name, g) in &a.grants {
-                if !valid_cap_name(cap_name) {
-                    p.push(format!(
-                        "client {name}: grant {cap_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
-                    ));
-                }
-                match &g.scope_name {
-                    // A named scope must be one of the client's. Its table's
-                    // shape was judged with the scope, once: not again here.
-                    Some(s) => {
-                        if !a.scopes.contains_key(s) {
-                            let has: Vec<&str> = a.scopes.keys().map(String::as_str).collect();
-                            let has = if has.is_empty() {
-                                "it has none".to_string()
-                            } else {
-                                format!("it has: {}", has.join(", "))
-                            };
-                            p.push(format!(
-                                "client {name}: grant {cap_name:?} names scope {s:?}, which is not one of this client's scopes ({has})"
-                            ));
-                        }
-                    }
-                    None => {
-                        if !g.scope.is_object() {
-                            p.push(format!(
-                                "client {name}: grant {cap_name:?} scope must be a table/object"
-                            ));
-                        }
-                    }
-                }
-                if !g.limits.is_table() {
-                    p.push(format!(
-                        "client {name}: grant {cap_name:?} limits must be a table/object"
-                    ));
-                } else {
-                    // The gateway's keys and whole-number values, read on the table as written,
-                    // so that a typo, a float (nan and inf included) or a datetime is refused
-                    // here and not by the gateway at the first create (HS-120); a value is the
-                    // gateway's.
-                    p.extend(GrantLimits::problems(name, cap_name, g.limits.written()));
-                }
-            }
-            for (set_name, caps) in &a.grant_sets {
-                if !id(set_name) {
-                    p.push(format!("client {name}: bad grant_set name {set_name:?}"));
-                }
-                let mut said = BTreeSet::new();
-                for cap_name in caps {
-                    if !a.grants.contains_key(cap_name) && said.insert(cap_name) {
-                        p.push(format!(
-                            "client {name}: grant_set {set_name:?} references unknown grant {cap_name:?}"
-                        ));
-                    }
-                }
-            }
-            if let Some(def_set) = &a.default_grant_set {
-                if !a.grant_sets.contains_key(def_set) {
-                    p.push(format!(
-                        "client {name}: default_grant_set {def_set:?} is not in grant_sets"
-                    ));
-                }
-            }
-        }
-        for (name, r) in &self.runners {
-            if r.disk_reclaim_below_bytes < 0
-                || r.disk_reclaim_target_bytes < 0
-                || r.disks_reclaim_above_bytes < 0
-                || r.disks_reclaim_target_bytes < 0
-            {
-                p.push(format!(
-                    "runner {name}: the disk-reclaim thresholds must be at least 0 (0: disabled)"
-                ));
+            if let Some(why) = socket_path::fault(&r.socket) {
+                p.push(format!("runner {name}: socket {why}"));
             }
             if r.disk_reclaim_below_bytes > 0
                 && r.disk_reclaim_target_bytes > 0
@@ -2010,38 +1816,385 @@ impl Config {
                     r.disks_reclaim_target_bytes, r.disks_reclaim_above_bytes
                 ));
             }
-            if r.disk_reclaim_min_age_secs < 0 {
-                p.push(format!(
-                    "runner {name}: disk_reclaim_min_age_secs must be at least 0"
-                ));
+        }
+    }
+
+    /// The profiles as they are defined, whoever lists them.
+    fn check_profiles(&self, p: &mut Vec<String>) {
+        let id = crate::rules::valid_id;
+        for (name, profile) in &self.profiles {
+            if name == "deny-all" {
+                p.push("profile deny-all: deny-all is built in".into());
             }
-            if r.disk_reclaim_max_per_sweep < 1 {
-                p.push(format!(
-                    "runner {name}: disk_reclaim_max_per_sweep must be at least 1"
-                ));
+            if !id(name) {
+                p.push(format!("profile {name:?}: bad profile name"));
             }
-        }
-        if self.sweep.idle_secs <= 0 {
-            p.push(
-                "sweep.idle_secs must be at least 1 (set per-client idle_secs = 0 to disable idle stop)"
-                    .into(),
-            );
-        }
-        if self.sweep.persistent_unused_secs < 0 {
-            p.push(
-                "sweep.persistent_unused_secs must be at least 0 (0: idle time alone never deletes)"
-                    .into(),
-            );
-        }
-        if let Some(c) = &self.control {
-            if self.clients.values().any(|a| a.listen.path == c.listen.path) {
+            if profile.open_secs.is_some_and(|n| n <= self.sweep.network_warn_secs) {
                 p.push(format!(
-                    "control: listener reused ({} is a client's listen.path); the control socket is a listener of its own, on a path no client has",
-                    c.listen.path.display()
+                    "profile {name}: open_secs must be more than sweep.network_warn_secs ({}), or the warning would come before the network opened",
+                    self.sweep.network_warn_secs
                 ));
             }
         }
-        p
+    }
+
+    /// One client's own keys, but for its profiles, its secret names and its grants.
+    fn check_client(&self, name: &str, a: &ClientCfg, p: &mut Vec<String>) {
+        let id = crate::rules::valid_id;
+        if !id(name) {
+            p.push(format!("client name {name:?} must match ^[A-Za-z0-9_-]+$"));
+        }
+        if let Some(b) = &a.budget {
+            if !self.budgets.contains_key(b) {
+                p.push(format!("client {name}: no budget {b:?}"));
+            }
+        }
+        if let Some(r) = &a.runner {
+            // With no runners at all, that is already said once.
+            if !self.runners.is_empty() && !self.runners.contains_key(r) {
+                p.push(format!("client {name}: no runner {r:?}"));
+            }
+        }
+        if a.runner.is_none() && self.runners.len() > 1 {
+            let names: Vec<&str> = self.runners.keys().map(String::as_str).collect();
+            p.push(format!("client {name}: no runner is named: with more than one runner, every client names its runner ({})", names.join(", ")));
+        }
+        if !a.persistent_allowed && a.max_persistent > 0 {
+            p.push(format!(
+                "client {name}: max_persistent set but persistence not allowed"
+            ));
+        }
+        if !a.persistent_allowed && a.environments_max.is_some_and(|n| n > 0) {
+            p.push(format!(
+                "client {name}: environments_max above 0 needs persistent_allowed"
+            ));
+        }
+        if a.trusted && a.written.secret_env_allow {
+            p.push(format!(
+                "client {name}: secret_env_allow does nothing on a trusted client: its secret-shape check records and does not refuse; leave it out"
+            ));
+        }
+        for (what, max, default) in [
+            ("mem_mib", a.mem_mib_max(), a.mem_mib_default),
+            ("disk_mib", a.disk_mib_max(), a.disk_mib_default),
+        ] {
+            let Some(max) = max else {
+                // A trusted client's `_max` left out: nothing in this file
+                // holds the default under a number (hostside-check does).
+                let ceiling = if what == "mem_mib" { MEM_MIB_CEILING } else { DISK_MIB_CEILING };
+                if !(1..=ceiling).contains(&default) {
+                    p.push(format!("client {name}: {what}_default must be 1..={ceiling} (the broker's ceiling; {what}_max is left out)"));
+                }
+                continue;
+            };
+            // Under 1 is `bounds`' to say, and the default then has nothing to be measured against.
+            if max >= 1 && (default < 1 || default > max) {
+                p.push(format!(
+                    "client {name}: {what}_default must be 1..={what}_max ({max})"
+                ));
+            }
+        }
+        if let Some(d) = a.timeout_default_ms {
+            match a.timeout_max_ms() {
+                Some(max) if max > 0 && (d == 0 || d > max) => p.push(format!(
+                    "client {name}: timeout_default_ms must be 1..=timeout_max_ms ({max})"
+                )),
+                None if d == 0 || d > TIME_CEILING_MS => p.push(format!(
+                    "client {name}: timeout_default_ms must be 1..={TIME_CEILING_MS} (the broker's ceiling; timeout_max_ms is left out)"
+                )),
+                _ => {}
+            }
+        }
+        if let Some(ep) = &a.daemon_entrypoint {
+            let ok = ep.starts_with('/')
+                && ep.len() <= 256
+                && ep.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'"')
+                && !ep.split('/').any(|s| s == "..");
+            if !ok {
+                p.push(format!(
+                    "client {name}: daemon_entrypoint must be an absolute path of at most 256 printable non-whitespace ASCII bytes without '..' or a double quote"
+                ));
+            }
+        }
+        if let Some(b) = &a.bundle {
+            let bytes = b.as_bytes();
+            let ok = (1..=40).contains(&bytes.len())
+                && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+                && bytes[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            if !ok {
+                p.push(format!(
+                    "client {name}: bundle {b:?} must match ^[a-z0-9][a-z0-9-]{{0,39}}$"
+                ));
+            }
+        }
+    }
+
+    /// Every socket's path, the runners', the clients' and the control's, in one list: each a path
+    /// a socket can be at, and no two listeners on one. (Two names for one runner's socket are
+    /// taken: they are one runner.)
+    fn check_sockets(&self, p: &mut Vec<String>) {
+        let runners: BTreeMap<&Path, &str> = self.runners.iter().map(|(name, r)| (r.socket.as_path(), name.as_str())).collect();
+        // Listener path -> the first client that has it.
+        let mut listeners: BTreeMap<String, &str> = BTreeMap::new();
+        let control = self.control.as_ref().map(|c| ("control", &c.listen.path, true));
+        let clients = self.clients.iter().map(|(name, a)| (name.as_str(), &a.listen.path, false));
+        for (name, path, is_control) in clients.chain(control) {
+            let who = if is_control { "control".to_string() } else { format!("client {name}") };
+            // An empty path (a control socket's) is said at the load, and so is a client's bad
+            // name, which its derived path would only repeat.
+            let said = path.as_os_str().is_empty() || (!is_control && !crate::rules::valid_id(name));
+            if let Some(why) = socket_path::fault(path).filter(|_| !said) {
+                p.push(format!("{who}: listen.path {why}"));
+            }
+            if let Some(runner) = runners.get(path.as_path()) {
+                p.push(format!("{who}: listen.path {} is runner {runner}'s socket: the broker would take the runner's place there, and reach no runner", path.display()));
+            }
+            let key = path.display().to_string();
+            match listeners.get(&key) {
+                Some(_) if is_control => p.push(format!(
+                    "control: listener reused ({key} is a client's listen.path); the control socket is a listener of its own, on a path no client has"
+                )),
+                Some(other) => p.push(format!("{who}: listener reused (client {other} has {key})")),
+                None => {
+                    // A Mac's volume takes two such paths for one file: the later listener would take the socket from
+                    // the other, and both would be logged as listening.
+                    if let Some((other, theirs)) = cfg!(target_os = "macos").then(|| but_for_case(&listeners, &key)).flatten() {
+                        p.push(format!(
+                            "{who}: listener {key} differs from client {other}'s, {theirs}, only in capital letters, and a Mac's disk takes the two for one file"
+                        ));
+                    }
+                    listeners.insert(key, name);
+                }
+            }
+        }
+    }
+
+    /// What `--check-config` warns of: values the broker takes and works with, and that may not do
+    /// what whoever wrote them meant, a line each, beginning with `path`.
+    fn odd_value_lines(&self, path: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let l = &self.limits;
+        if l.upload_max_bytes == 0 || l.upload_unpacked_max_bytes == 0 {
+            let key = if l.upload_max_bytes == 0 { "upload_max_bytes" } else { "upload_unpacked_max_bytes" };
+            out.push(format!("limits.{key} is 0: every upload is refused (0 is not \"no limit\")"));
+        }
+        if l.stream_byte_cap == 0 {
+            out.push("limits.stream_byte_cap is 0: no output of a command and no file is sent back (0 is not \"no limit\")".into());
+        }
+        for (name, b) in &self.budgets {
+            for (key, value) in [("max_running", b.max_running), ("cpu_ms_month", b.cpu_ms_month), ("cpu_ms_day", b.cpu_ms_day)] {
+                if value == Some(0) {
+                    out.push(format!("budget {name}: {key} is 0: every create and resume under it is refused (leave it out for no cap)"));
+                }
+            }
+        }
+        for (name, a) in &self.clients {
+            if a.extend_max_ms() == Some(0) {
+                out.push(format!("client {name}: extend_max_ms is 0: an extend is answered and adds no time"));
+            }
+            if a.persistent_allowed && a.max_persistent() == Some(0) {
+                let environments = if a.environments_max().is_some_and(|n| n > 0) { ", and so can make no environment" } else { "" };
+                out.push(format!("client {name}: persistent_allowed is true and max_persistent is 0 (its default): it can keep no sandbox{environments}"));
+            }
+        }
+        let s = &self.sweep;
+        if s.interval_secs == 0 {
+            // Off is a setting; what then never acts is said.
+            for (name, profile) in &self.profiles {
+                if profile.open_secs.is_some() {
+                    out.push(format!("profile {name}: open_secs does nothing with sweep.interval_secs = 0: no sweep runs to cut a network"));
+                }
+            }
+        } else {
+            if s.network_open_secs == 0 {
+                out.push("sweep.network_open_secs is 0: every network is cut at the next sweep (0 is not \"off\")".into());
+            } else if s.network_open_secs <= s.network_warn_secs {
+                out.push(format!(
+                    "sweep.network_open_secs ({}) is not more than sweep.network_warn_secs ({}): the warning of a cut comes as soon as a network opens",
+                    s.network_open_secs, s.network_warn_secs
+                ));
+            }
+            if s.reminder_secs == 0 {
+                out.push("sweep.reminder_secs is 0: every kept sandbox's reminder is sent at every sweep (0 is not \"off\")".into());
+            }
+        }
+        // Written for "off", and that is what it does.
+        for (key, secs) in [("network_warn_secs", s.network_warn_secs), ("persistent_warn_secs", s.persistent_warn_secs)] {
+            if secs < 0 {
+                out.push(format!("sweep.{key} is {secs}: it works as 0, no warning; write 0"));
+            }
+        }
+        let mut sockets: BTreeMap<&Path, &str> = BTreeMap::new();
+        for (name, r) in &self.runners {
+            if let Some(other) = sockets.insert(&r.socket, name) {
+                out.push(format!("runner {name}: socket is runner {other}'s too: the two names are one runner"));
+            }
+            for (trigger_key, trigger, target_key, target) in [
+                ("disk_reclaim_below_bytes", r.disk_reclaim_below_bytes, "disk_reclaim_target_bytes", r.disk_reclaim_target_bytes),
+                ("disks_reclaim_above_bytes", r.disks_reclaim_above_bytes, "disks_reclaim_target_bytes", r.disks_reclaim_target_bytes),
+            ] {
+                if trigger == 0 && target > 0 {
+                    out.push(format!("runner {name}: {target_key} does nothing without {trigger_key}"));
+                }
+                if trigger > 0 && s.interval_secs == 0 {
+                    out.push(format!("runner {name}: {trigger_key} does nothing with sweep.interval_secs = 0: no sweep runs to reclaim a disk"));
+                }
+            }
+        }
+        out.into_iter().map(|line| format!("{path}: {line}")).collect()
+    }
+}
+
+/// A number of the config, and the least and the greatest it may be.
+struct Bound {
+    /// The key, with whose it is: `client a: idle_secs`.
+    key: String,
+    value: i64,
+    least: i64,
+    /// From [`FAR`] on it is no range an operator reads, and the refusal says "at least".
+    most: i64,
+    /// Said after the bound.
+    note: &'static str,
+}
+
+impl Bound {
+    fn problem(&self) -> Option<String> {
+        let Bound { key, value, least, most, note } = self;
+        let must = match (*most < FAR, value < least, value > most) {
+            (_, false, false) => return None,
+            (true, ..) => format!("{least}..={most}"),
+            (false, true, _) => format!("at least {least}"),
+            (false, false, true) => format!("at most {most}"),
+        };
+        Some(format!("{key} must be {must}{note}"))
+    }
+}
+
+/// The names of profiles that `client` lists: each one defined, and once.
+fn check_client_profiles(cfg: &Config, name: &str, a: &ClientCfg, p: &mut Vec<String>) {
+    let mut seen_profiles = BTreeSet::new();
+    let mut said_duplicate = BTreeSet::new();
+    for profile in &a.profile_names {
+        if profile == "deny-all" {
+            p.push(format!("client {name}: deny-all is built in"));
+            continue;
+        }
+        if !seen_profiles.insert(profile) {
+            if said_duplicate.insert(profile) {
+                p.push(format!("client {name}: profile {profile:?} listed twice"));
+            }
+            continue;
+        }
+        if !cfg.profiles.contains_key(profile) {
+            p.push(format!("client {name}: no profile {profile:?}"));
+        }
+    }
+}
+
+/// The rule of a client's `secret_env_allow` names.
+fn check_secret_env_allow(name: &str, a: &ClientCfg, p: &mut Vec<String>) {
+    if a.secret_env_allow.len() > 16 {
+        p.push(format!("client {name}: secret_env_allow lists at most 16 names"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut said_twice = BTreeSet::new();
+    let mut bad_form = false;
+    for n in &a.secret_env_allow {
+        let b = n.as_bytes();
+        let ok = (1..=64).contains(&b.len())
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_');
+        if !ok {
+            // The message is the same for every bad name: once.
+            if !bad_form {
+                p.push(format!(
+                    "client {name}: secret_env_allow names must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"
+                ));
+            }
+            bad_form = true;
+            continue;
+        }
+        if !seen.insert(n) && said_twice.insert(n) {
+            p.push(format!("client {name}: secret_env_allow lists {n:?} twice"));
+        }
+    }
+}
+
+/// A client's scopes, grants and grant sets.
+fn check_grants(name: &str, a: &ClientCfg, p: &mut Vec<String>) {
+    let id = crate::rules::valid_id;
+    for (scope_name, table) in &a.scopes {
+        // The grant-name rule, reused.
+        if !valid_cap_name(scope_name) {
+            p.push(format!(
+                "client {name}: scope {scope_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
+            ));
+        }
+        if !table.is_object() {
+            p.push(format!("client {name}: scope {scope_name:?} must be a table/object"));
+        }
+    }
+    for (cap_name, g) in &a.grants {
+        if !valid_cap_name(cap_name) {
+            p.push(format!(
+                "client {name}: grant {cap_name:?} must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
+            ));
+        }
+        match &g.scope_name {
+            // A named scope must be one of the client's. Its table's
+            // shape was judged with the scope, once: not again here.
+            Some(s) => {
+                if !a.scopes.contains_key(s) {
+                    let has: Vec<&str> = a.scopes.keys().map(String::as_str).collect();
+                    let has = if has.is_empty() {
+                        "it has none".to_string()
+                    } else {
+                        format!("it has: {}", has.join(", "))
+                    };
+                    p.push(format!(
+                        "client {name}: grant {cap_name:?} names scope {s:?}, which is not one of this client's scopes ({has})"
+                    ));
+                }
+            }
+            None => {
+                if !g.scope.is_object() {
+                    p.push(format!(
+                        "client {name}: grant {cap_name:?} scope must be a table/object"
+                    ));
+                }
+            }
+        }
+        if !g.limits.is_table() {
+            p.push(format!(
+                "client {name}: grant {cap_name:?} limits must be a table/object"
+            ));
+        } else {
+            // The gateway's keys and whole-number values, read on the table as written,
+            // so that a typo, a float (nan and inf included) or a datetime is refused
+            // here and not by the gateway at the first create (HS-120); a value is the
+            // gateway's.
+            p.extend(GrantLimits::problems(name, cap_name, g.limits.written()));
+        }
+    }
+    for (set_name, caps) in &a.grant_sets {
+        if !id(set_name) {
+            p.push(format!("client {name}: bad grant_set name {set_name:?}"));
+        }
+        let mut said = BTreeSet::new();
+        for cap_name in caps {
+            if !a.grants.contains_key(cap_name) && said.insert(cap_name) {
+                p.push(format!(
+                    "client {name}: grant_set {set_name:?} references unknown grant {cap_name:?}"
+                ));
+            }
+        }
+    }
+    if let Some(def_set) = &a.default_grant_set {
+        if !a.grant_sets.contains_key(def_set) {
+            p.push(format!(
+                "client {name}: default_grant_set {def_set:?} is not in grant_sets"
+            ));
+        }
     }
 }
 

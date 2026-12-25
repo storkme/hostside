@@ -97,7 +97,7 @@ fn runner_text(dir: &Path) -> String {
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     format!(
-        "listen = {{ path = \"/run/hostside-runner/api.sock\", uid = \"hostside\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 2\n[limits]\ndisks_max_bytes = 1\nstate_reserve_bytes = 1\n",
+        "listen = {{ path = \"/run/hostside-runner/api.sock\", uid = \"hostside\" }}\nstate_dir = {:?}\njailer = {:?}\nfirecracker = {:?}\nproxy = {:?}\nkernel = {:?}\nimage = {:?}\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 2\n[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n",
         state.display(),
         bin.join("jailer").display(),
         bin.join("firecracker").display(),

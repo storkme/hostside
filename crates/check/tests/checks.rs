@@ -1023,16 +1023,13 @@ fn service_uids_must_not_overlap_any_runner_slot_pool() {
     g.listen.runner_uid = GatewayUid::Num(1005);
     assert!(check(&b, Some(&r), Some(&g)).iter().all(|f| !f.text.contains("slot pool")));
     for (base, pool) in [(900000, "vm_uid_base"), (910000, "proxy_uid_base"), (920000, "cap_uid_base")] {
-        for (role, uid) in [("clients.coder.listen.uid", base), ("control.listen.uid", base + 1), ("host_callers.operator.listen.uid", base + 7), ("listen.uid (broker runner-listen)", base + 2), ("cap_service_uid (gateway service)", base + 3), ("listen.runner_uid", base + 4)] {
+        for (role, uid) in [("clients.coder.listen.uid", base), ("control.listen.uid", base + 1), ("host_callers.operator.listen.uid", base + 7), ("listen.runner_uid", base + 4)] {
             let mut b = b.clone();
-            let mut r = r.clone();
             let mut g = g.clone();
             match role {
                 "clients.coder.listen.uid" => b.clients.get_mut("coder").unwrap().listen.uid = BrokerUid::Num(uid),
                 "control.listen.uid" => b.control.as_mut().unwrap().listen.uid = BrokerUid::Num(uid),
                 "host_callers.operator.listen.uid" => g.host_callers.get_mut("operator").unwrap().listen.uid = GatewayUid::Num(uid),
-                "listen.uid (broker runner-listen)" => r.listen.uid = uid.to_string(),
-                "cap_service_uid (gateway service)" => r.cap_service_uid = Some(hostside_runner::config::Uid::Number(uid)),
                 _ => g.listen.runner_uid = GatewayUid::Num(uid),
             }
             let findings = check(&b, Some(&r), Some(&g));

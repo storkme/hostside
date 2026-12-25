@@ -84,7 +84,7 @@ when it does not. A refusal's code and status are the client's (SPEC.md,
 | `state_dir = "/var/lib/hostside-runner"`; `kernel` and `image` under it | hostside-runner.service's `StateDirectory=hostside-runner` (also in its `ReadWritePaths=`). The kernel and the image on the state directory's filesystem. | A kernel or image elsewhere: `--check-config` refuses it, "kernel: … and the state directory are not on one filesystem: the jail's hard links need it". A state directory outside the unit's writable paths: not established. |
 | `cap_service_uid = "hostside-gateway"` (the default is none: capabilities off) | the uid of hostside-gateway.service's `User=hostside-gateway`, as its user's name or as a number (`id -u hostside-gateway`). Set, it turns capabilities on. | A name that is no user: `--check-config` and the start stop with `cap_service_uid: hostside-gateway: no user named hostside-gateway`. A wrong uid: the same as a wrong `cap_register_sock`. The reason ("register.sock peer uid N does not match expected 950") is not logged. |
 | `cap_uid_base = 920000` | `slots` uids that overlap neither `vm_uid_base`'s nor `proxy_uid_base`'s range, and no other user's. Left out with `cap_service_uid` set, it is 920000: a fixed number, since every example lays the ranges out as guests 900000, proxies 910000, fronts 920000, and a fixed number keeps the fronts' uids where they are when `slots` changes. `--check-config` marks it `default`. | The default over a range: `--check-config` refuses it, "cap_uid_base and vm_uid_base: the two ranges of slots overlap (920000 is the default: set cap_uid_base to …)". Given and overlapping, or 0: "cap_uid_base and vm_uid_base: the two ranges of slots overlap", as before. |
-| `vm_uid_base`, `proxy_uid_base` and `cap_uid_base` (the uid and the gid of each slot's guest, proxy and front, with `slots`) | `/etc/subuid` and `/etc/subgid`, when they are there: no `name:start:count` line in either covers one of those ids. No service identity may fall inside a pool either: the broker's clients' and `[control]`'s `listen.uid`, the runner's `listen.uid` and `cap_service_uid`, and the gateway's `listen.runner_uid` and every `host_callers.<name>.listen.uid` are to be outside every pool of the runner they are checked with. | A user with a covering subuid/subgid line can map that range into a user namespace, and a process of it holds the guest's, proxy's or front's uid, as the sockets see it (the gateway's `front.sock` is 0666, and its control is the peer's uid). **hostside-check** warns, naming the file and line, the user, the range and which of the runner's ranges it reaches; a warning does not change its exit. A malformed line (a count of 0 included) is a warning too, and is not read. **hostside-check** refuses a service uid inside a pool — any of the identities above against this runner's `[vm_uid_base, vm_uid_base + slots)`, `proxy_uid_base`'s and `cap_uid_base`'s — as an error, exit 1, naming the role, the uid, the runner and the range (`uid 910002 collides with runner "main" proxy_uid_base slot pool [910000, 910012); assign a UID outside this range`): a service running as a slot's uid would be mistaken for that slot's guest, proxy or front, by the sockets' uid checks and the runner's own bookkeeping alike. |
+| `vm_uid_base`, `proxy_uid_base` and `cap_uid_base` (the uid and the gid of each slot's guest, proxy and front, with `slots`) | `/etc/subuid` and `/etc/subgid`, when they are there: no `name:start:count` line in either covers one of those ids. No service identity may fall inside a pool either: the broker's clients' and `[control]`'s `listen.uid`, the runner's `listen.uid` and `cap_service_uid`, and the gateway's `listen.runner_uid` and every `host_callers.<name>.listen.uid` are to be outside every pool of the runner they are checked with. | A user with a covering subuid/subgid line can map that range into a user namespace, and a process of it holds the guest's, proxy's or front's uid, as the sockets see it (the gateway's `front.sock` is 0666, and its control is the peer's uid). **hostside-check** warns, naming the file and line, the user, the range and which of the runner's ranges it reaches; a warning does not change its exit. A malformed line (a count of 0 included) is a warning too, and is not read. **hostside-check** refuses a service uid inside a pool — any of the identities above against this runner's `[vm_uid_base, vm_uid_base + slots)`, `proxy_uid_base`'s and `cap_uid_base`'s — as an error, exit 1, naming the role, the uid, the runner and the range (`uid 910002 collides with runner "main" proxy_uid_base slot pool [910000, 910012); assign a UID outside this range`): a service running as a slot's uid would be mistaken for that slot's guest, proxy or front, by the sockets' uid checks and the runner's own bookkeeping alike. The runner's own check, and its start, refuse the uids of its own two keys and of the host's accounts (*Values a config may not have*, below). |
 | `cap_front`, `cap_front_sock = "/run/hostside-gateway/front.sock"`, `cap_register_sock = "/run/hostside-gateway/register.sock"` (all three default when `cap_service_uid` is set: `hostside-gateway-front` beside the running `hostside-runner`, and the two paths here) | hostside-gateway.toml `[listen] front_sock` and `register_sock`; the binary installed beside `hostside-runner`. `--check-config` marks each `given` or `default`. | Any of the four (`cap_front`, `cap_uid_base`, `cap_front_sock`, `cap_register_sock`) given without `cap_service_uid`: `--check-config` refuses it, "cap_front: set without cap_service_uid, which alone turns capabilities on (the gateway's uid: a number or a user's name); set it too, or omit cap_front". The default `cap_front` missing or not root's: its check's line, then "cap_front is not set: its default is `hostside-gateway-front` in the runner's directory (/opt/hostside-runner); set cap_front to name another file". With none, a client with grants fails as in config.toml's row. **hostside-check** reports it. |
 | `cap_front_sock = "/run/hostside-gateway/front.sock"` | hostside-gateway.toml `[listen] front_sock`. | Nothing checks it, and the guest boots. Each of its capability calls is answered 502 by its `hostside-gateway-front`, `gateway_unavailable` with its sentence. **hostside-check** reports it. |
 | `cap_register_sock = "/run/hostside-gateway/register.sock"` | hostside-gateway.toml `[listen] register_sock`. | Every create or resume of a client with grants fails: the runner answers `boot_failed` ("capability registration failed"), the broker `broker_upstream` (502). The runner does not log why. (A refused grant is the other row: 409, with the word.) **hostside-check** reports it. |
@@ -173,6 +173,51 @@ when it does not. A refusal's code and status are the client's (SPEC.md,
 | `ReadWritePaths=/run/hostside-gateway` | hostside-gateway.tmpfiles.conf's `/run/hostside-gateway`. | That line's row. |
 | `ReadOnlyPaths=-/etc/hostside-gateway` | where the config, `conf_dir` and the key files are. | Not established. |
 | `Before=hostside-runner.service` | ordering alone. | A runner up first reconnects to `register.sock` every 100 ms; until the gateway answers, a create of a client with grants fails as for a wrong `cap_register_sock`. |
+
+## Values a config may not have
+
+A value that cannot work is refused by `--check-config` and at the start, by its key and, for a client's, the
+client's name. Every such line of a file is said at once. Before 2026-12-25 most of the rows below were taken, and showed later: a create
+that always failed, a cap that held nothing, a kept sandbox deleted at once. A value that works and may
+surprise (a cap of 0, say) is taken, and `--check-config` says a `warning:` line for it.
+
+| key | taken | 0 means |
+|---|---|---|
+| `[clients.<name>] timeout_max_ms` | 1 or more | refused |
+| `mem_mib_max`, `disk_mib_max`, `workspaces_max` | 1 or more | refused |
+| `max_persistent`, `protected_max`, `environments_max` | 0 or more | it keeps, protects or holds none |
+| `idle_secs` | 0 or more | idleness stops nothing |
+| `persistent_unused_secs`, the client's and `[sweep]`'s | 0 to 9223362036854775807 | idle time alone never deletes |
+| `long_calls_max` | 1 to 64 | refused |
+| `[budgets.<name>] max_running`, `cpu_ms_day`, `cpu_ms_month` | 0 or more | nothing may run; leave the key out for no cap |
+| `max_vcpus` | 1 to 16 | refused |
+| `[limits] clone_secs` | 1 to 9223362036854775807 | refused |
+| `[sweep] idle_secs`; `[audit] retention_days` | 1 or more | refused |
+| `[sweep] network_open_secs`, `reminder_secs`, `starting_stale_secs`, `notice_stale_secs` | 0 or more | at the next sweep |
+| `network_warn_secs` | up to 9223362036854775807 | no warning before the network is cut; so does a number below 0, with a `warning:` line |
+| `persistent_warn_secs` | up to 9223362036854775807 | no warning before the deletion; a number below 0 as above |
+| `[runners.<name>] disk_reclaim_below_bytes`, `disks_reclaim_above_bytes` | 0 or more | disabled |
+| `disk_reclaim_target_bytes`, `disks_reclaim_target_bytes` | 0 or more | the threshold itself |
+| `disk_reclaim_min_age_secs` | 0 or more | no least age |
+| `disk_reclaim_max_per_sweep` | 1 or more | refused |
+| runner.toml `[limits] disks_max_bytes` | 1048576 (1 MiB, the smallest disk) or more | refused |
+| runner.toml `[limits] max_lifetime_secs` | 1 to 9223372036854775 | refused |
+
+**A socket's path** (the clients', `[control]`'s, a runner's `socket`, runner.toml's `listen.path`) is absolute, has no `.`, `..` or empty part, and is at
+most 107 bytes (103 on a Mac), the most a socket's address holds. So one socket has one spelling, and the broker compares
+all of its own in one list: no two listeners on one path, and none on a runner's `socket`. `cap_front_sock` and `cap_register_sock`
+are held to the length alone.
+
+**`secret_patterns_extra`**: each entry is compiled by `--check-config`. One that is no regex, or that matches the
+empty string and so would refuse every text, is refused by its place in the list (`entry 2`); its text is not
+printed, as it may be the secret.
+
+**The runner's pools of uids** (`vm_uid_base`, `proxy_uid_base` and, with capabilities on, `cap_uid_base`, each with `slots`)
+hold no uid of the runner's own `listen.uid` or `cap_service_uid`, and none that an account of the host has: a guest that
+broke out of its machine would be that user. The line names the key, the uid and the account. The accounts are
+asked for uid by uid, so those of LDAP or NIS count. If they do not all answer within 3 seconds, the runner starts and
+a `warning:` line says how many are not known. `hostside-check --off-host` compares the services' uids alone, as
+it has no host to ask.
 
 ## Capacity, worked through
 

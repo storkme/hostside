@@ -882,7 +882,11 @@ of the five that is not root's or is writable by group or others, a
 than the state directory, a state directory whose jail paths would pass the
 107 bytes of a socket's name, a user that is not there, an overhead of 0, or
 a `mem_budget_mib` smaller than one guest of `mem_mib_max` (with its two
-overheads) stops the start.
+overheads) stops the start. So does a `disks_max_bytes` under 1 MiB, the
+smallest disk; a `max_lifetime_secs` over 9223372036854775; a `listen.path`
+with a `.`, `..` or empty part, or longer than a socket's address holds; and a
+pool of uids that holds a service's uid or an account's of this host
+([config-map.md](config-map.md), *Values a config may not have*).
 `[limits]` may be left out but not half-written wrongly. The values above
 are the defaults, but three that the example sets for its host:
 `mem_budget_mib` (default 3584), `mem_mib_max` (default 2048) and

@@ -347,7 +347,8 @@ pub fn check_with_user(
     findings
 }
 
-/// Compare every service identity, including clients assigned to other runners, to this runner's pools.
+/// Compare every service identity of the broker's and the gateway's files, including clients assigned
+/// to other runners, to this runner's pools. The runner's own two are its own check's.
 fn slot_uid_collisions(
     broker: &BrokerConfig,
     runner: &RunnerConfig,
@@ -364,15 +365,6 @@ fn slot_uid_collisions(
     if let Some(control) = &broker.control {
         identities.push((File::Broker, "control.listen.uid".into(), control.listen.uid.resolve_with(user)));
     }
-    let resolve_string = |name: &str| name.parse::<u32>().map_err(|_| ()).or_else(|_| user(name).map_err(|_| ()));
-    identities.push((File::Runner, "listen.uid (broker runner-listen)".into(), resolve_string(&runner.listen.uid).map_err(|_| "unresolved".into())));
-    if let Some(uid) = &runner.cap_service_uid {
-        let resolved = match uid {
-            hostside_runner::config::Uid::Number(n) => Ok(*n),
-            hostside_runner::config::Uid::Name(name) => user(name),
-        };
-        identities.push((File::Runner, "cap_service_uid (gateway service)".into(), resolved));
-    }
     if let Some(gateway) = gateway {
         identities.push((File::Gateway, "listen.runner_uid".into(), gateway.listen.runner_uid.resolve_with(user)));
         for (name, caller) in &gateway.host_callers {
@@ -381,12 +373,8 @@ fn slot_uid_collisions(
     }
     for (file, role, uid) in identities {
         let Ok(uid) = uid else { continue };
-        for (pool, base) in [("vm_uid_base", Some(runner.vm_uid_base)), ("proxy_uid_base", Some(runner.proxy_uid_base)), ("cap_uid_base", runner.cap_uid_base)] {
-            let Some(base) = base else { continue };
-            let end = u64::from(base) + u64::from(runner.slots);
-            if u64::from(uid) >= u64::from(base) && u64::from(uid) < end {
-                findings.push(Finding::error(file, &role, format!("uid {uid} collides with runner {runner_name:?} {pool} slot pool [{base}, {end}); assign a UID outside this range")));
-            }
+        for pool in runner.pools().iter().filter(|pool| pool.holds(uid)) {
+            findings.push(Finding::error(file, &role, format!("uid {uid} collides with runner {runner_name:?} {} slot pool [{}, {}); assign a UID outside this range", pool.key, pool.base, pool.end())));
         }
     }
 }

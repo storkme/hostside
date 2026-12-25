@@ -35,7 +35,6 @@ webpki-roots = "1"
 ring = "0.17"
 base64 = "0.22"
 zeroize = "1"
-rustls-pki-types = { version = "1", features = ["std"] }
 # The address rule every outbound connection is judged by, and nothing of the proxy (H-15).
 hostside-addr = { path = "../addr" }
 

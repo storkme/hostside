@@ -1635,6 +1635,7 @@ STARTER_GROUP=""
 STARTER_MEM_MIB=0
 STARTER_CPUS=0
 STARTER_FREE_BYTES=0
+STARTER_MOVED=""
 STARTER_WAIT_SECS=30
 STARTER_READY_SECS=120
 
@@ -1704,24 +1705,45 @@ starter_size_problems() {
 }
 
 # The ids the guests, proxies and fronts of SLOTS slots will run as must be nobody's: whoever
-# holds one could signal those processes. getent is asked id by id, which a directory service
-# that does not list its users still answers.
+# holds one could signal those processes. Chooses the first of starter.sh's two places that
+# is free; STARTER_MOVED says why it is not the first. Where neither is, prints the reasons.
 starter_id_problems() {
+    local slots="$1" first second
+    STARTER_MOVED=""
+    starter_use_bases "$STARTER_FIRST_BASES"
+    first=$(starter_id_conflicts "$slots")
+    [ -n "$first" ] || return 0
+    starter_use_bases "$STARTER_SECOND_BASES"
+    second=$(starter_id_conflicts "$slots")
+    if [ -z "$second" ]; then
+        STARTER_MOVED="Sandbox ids start at ${STARTER_VM_UID_BASE}, not ${STARTER_FIRST_BASES%% *}, because ${first%%$'\n'*}."
+        return 0
+    fi
+    # One range can cover both places: its line is said once.
+    printf '%s\n' "$first" "$second" | awk '!seen[$0]++ { print "--starter: " $0 }'
+    printf -- '--starter: the ids for sandboxes are taken both from %s and from %s: free one of the two, or write the config by hand with uid bases nobody has (docs/quickstart.md)\n' \
+        "${STARTER_FIRST_BASES%% *}" "${STARTER_SECOND_BASES%% *}"
+    starter_use_bases "$STARTER_FIRST_BASES"
+}
+
+# Prints a line for each holder of an id that SLOTS slots would use from the bases now set.
+# getent is asked id by id, which a directory service that does not list its users still answers.
+starter_id_conflicts() {
     local slots="$1" base n id line file
     for base in "$STARTER_VM_UID_BASE" "$STARTER_PROXY_UID_BASE" "$STARTER_CAP_UID_BASE"; do
         for ((n = 0; n < slots; n++)); do
             id=$((base + n))
             if line=$(getent passwd "$id"); then
-                printf -- '--starter: uid %s, which a sandbox would run as, is the user %s\n' "$id" "${line%%:*}"
+                printf 'uid %s, which a sandbox would run as, is the user %s\n' "$id" "${line%%:*}"
             fi
             if line=$(getent group "$id"); then
-                printf -- '--starter: gid %s, which a sandbox would run as, is the group %s\n' "$id" "${line%%:*}"
+                printf 'gid %s, which a sandbox would run as, is the group %s\n' "$id" "${line%%:*}"
             fi
         done
     done
     for file in /etc/subuid /etc/subgid; do
         while IFS= read -r line; do
-            printf -- '--starter: %s gives ids that sandboxes would run as (%s): write the config by hand with other uid bases\n' "$file" "$line"
+            printf '%s gives ids that sandboxes would run as (%s)\n' "$file" "$line"
         done < <(starter_range_overlaps "$file" "$slots")
     done
 }
@@ -1966,7 +1988,8 @@ Installed hostside${version} and started it for user ${STARTER_USER}.
 Written (yours; never replaced):
   /etc/hostside/config.toml  /etc/hostside/runner.toml
   /etc/hostside-gateway/config.toml  /etc/tmpfiles.d/hostside-clients.conf
-Try:    box=\$(hostside new) && hostside run "\$box" -- uname -a
+${STARTER_MOVED:+${STARTER_MOVED}
+}Try:    box=\$(hostside new) && hostside run "\$box" -- uname -a
 Remove: sudo ./scripts/install.sh --uninstall --purge   (deletes these files and every workspace)
 EOF
 }

@@ -21,7 +21,9 @@ fn hostside_check_accepts_what_the_starter_writes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().expect("tempdir");
     const GIB: u64 = 1 << 30;
-    for (mem_mib, cpus, free_gib) in [(2048, 1, 8), (3900, 2, 15), (7987, 4, 30), (65536, 32, 900)] {
+    let sizes = [(2048, 1, 8), (3900, 2, 15), (7987, 4, 30), (65536, 32, 900)];
+    // Each size with the first place for the sandboxes' ids, and with the second.
+    for ((mem_mib, cpus, free_gib), place) in sizes.into_iter().flat_map(|s| ["FIRST", "SECOND"].map(|p| (s, p))) {
         let free = free_gib * GIB;
         let conf_d = dir.path().join("conf.d");
         std::fs::create_dir_all(&conf_d).expect("conf.d");
@@ -30,7 +32,7 @@ fn hostside_check_accepts_what_the_starter_writes() {
         let broker = dir.path().join("config.toml");
         let runner = dir.path().join("runner.toml");
         std::fs::write(&broker, starter(&root, "starter_broker_config dev")).expect("write");
-        let text = starter(&root, &format!("starter_runner_config vmlinux-6.18.62 sandbox-base.ext4 {mem_mib} {cpus} {free} gateway"));
+        let text = starter(&root, &format!("starter_use_bases \"$STARTER_{place}_BASES\"; starter_runner_config vmlinux-6.18.62 sandbox-base.ext4 {mem_mib} {cpus} {free} gateway"));
         std::fs::write(&runner, text).expect("write");
         let out = Command::new(env!("CARGO_BIN_EXE_hostside-check"))
             .arg("--off-host")

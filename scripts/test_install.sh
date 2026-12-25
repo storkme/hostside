@@ -2935,16 +2935,50 @@ printf '%s\n' $((7987 * 1024)) > "${TMP_DIR}/memkib"
 printf '%s\n' $((7 * GIB)) > "${TMP_DIR}/freebytes"
 refused "too little disk" starterdev 'too little free disk'
 printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
-useradd --uid 900004 --no-create-home occupant
-refused "a user on a guest's uid" starterdev 'uid 900004, which a sandbox would run as, is the user occupant'
+# An id of the first place taken: all three bases move to the second. Both taken: refused.
+# moved LABEL REASON: a dry run that says the one line with REASON and would write the second
+# place; it changes and runs nothing.
+moved() {
+    local label="$1" reason="$2" out want
+    host_snapshot "${TMP_DIR}/before"
+    : > "$STARTER_LOG"
+    out=$(starter starterdev --skip-host-preflight --dry-run 2>&1) || fail "${label}: the dry run failed: ${out}"
+    for want in 'vm_uid_base = 1900000000' 'proxy_uid_base = 1910000000' 'cap_uid_base = 1920000000'; do
+        grep -Fxq "    ${want}" <<< "$out" || fail "${label}: the dry run does not show '${want}': ${out}"
+    done
+    [ "$(grep -c '^Sandbox ids ' <<< "$out")" -eq 1 ] || fail "${label}: not one line about the ids: ${out}"
+    grep -Fxq "Sandbox ids start at 1900000000, not 900000, because ${reason}." <<< "$out" \
+        || fail "${label}: the line does not give '${reason}': ${out}"
+    host_snapshot "${TMP_DIR}/after"
+    diff -u "${TMP_DIR}/before" "${TMP_DIR}/after" >&2 || fail "${label}: a dry run changed the host"
+    [ ! -s "$STARTER_LOG" ] || fail "${label}: a dry run ran something: $(cat "$STARTER_LOG")"
+}
+BOTH='taken both from 900000 and from 1900000000: free one of the two, or write the config by hand'
+# -l: no lastlog entry, which for a uid this large is a huge sparse file.
+useradd -l --uid 900004 --no-create-home occupant
+moved "a user on a guest's uid" 'uid 900004, which a sandbox would run as, is the user occupant'
+useradd -l --uid 1900000004 --no-create-home occupant2
+refused "a user on a guest's uid in both places" starterdev 'uid 1900000004, which a sandbox would run as, is the user occupant2'
+refused "users in both places, what to do" starterdev "$BOTH"
 userdel occupant
+# The second place alone taken: the first is used, and no line is said.
+out=$(starter starterdev --skip-host-preflight --dry-run 2>&1) || fail "the second place taken: ${out}"
+grep -Fxq '    vm_uid_base = 900000' <<< "$out" || fail "the second place taken: not the first place: ${out}"
+if grep -Eq '^Sandbox ids |cap_uid_base' <<< "$out"; then fail "the second place taken: ${out}"; fi
+userdel occupant2
 groupadd --gid 910000 occupants
-refused "a group on a proxy's gid" starterdev 'gid 910000, which a sandbox would run as, is the group occupants'
+moved "a group on a proxy's gid" 'gid 910000, which a sandbox would run as, is the group occupants'
+groupadd --gid 1920000000 occupants2
+refused "a group on a gid of each place" starterdev "$BOTH"
 groupdel occupants
+groupdel occupants2
 for f in /etc/subuid /etc/subgid; do
     cp -a "$f" "${TMP_DIR}/subid.saved" 2>/dev/null || : > "${TMP_DIR}/subid.saved"
     printf 'other:886432:65536\n' >> "$f"
-    refused "a range in $f" starterdev "${f} gives ids that sandboxes would run as"
+    moved "a range in $f" "${f} gives ids that sandboxes would run as (other:886432:65536)"
+    printf 'far:1899999000:100000000\n' >> "$f"
+    refused "ranges in both places in $f" starterdev "${f} gives ids that sandboxes would run as \\(far:"
+    refused "ranges in both places in $f, what to do" starterdev "$BOTH"
     cat "${TMP_DIR}/subid.saved" > "$f"
 done
 mkdir -p /etc/hostside /etc/hostside-gateway
@@ -3099,6 +3133,29 @@ purge_all() {
     assert_group_absent "" hostside-gateway
 }
 purge_all
+
+# The range a Lima VM gives its user covers the whole first place: the run itself.
+for f in /etc/subuid /etc/subgid; do
+    cp -a "$f" "${TMP_DIR}/$(basename "$f").saved"
+    printf 'starterdev:524288:1073741824\n' > "$f"
+done
+starter starterdev --skip-host-preflight > "${TMP_DIR}/starter-moved.out" 2>&1 \
+    || { cat "${TMP_DIR}/starter-moved.out" >&2; fail "--starter beside a Lima range failed"; }
+sed -e 's/^vm_uid_base = .*/vm_uid_base = 1900000000/' -e 's/^proxy_uid_base = .*/proxy_uid_base = 1910000000/' \
+    -e 's/^cap_service_uid = .*/&\ncap_uid_base = 1920000000/' "${TMP_DIR}/want-runner.toml" > "${TMP_DIR}/want-moved.toml"
+diff -u "${TMP_DIR}/want-moved.toml" /etc/hostside/runner.toml >&2 || fail "the moved runner.toml is not the expected text"
+grep -Fxq 'Sandbox ids start at 1900000000, not 900000, because /etc/subuid gives ids that sandboxes would run as (starterdev:524288:1073741824).' \
+    "${TMP_DIR}/starter-moved.out" || { cat "${TMP_DIR}/starter-moved.out" >&2; fail "no line about the moved ids"; }
+if [ -n "${HOSTSIDE_REAL_BIN:-}" ] && [ -x "${HOSTSIDE_REAL_BIN}/hostside-runner" ]; then
+    printf '   the real hostside-runner --check-config on the moved file\n'
+    "${HOSTSIDE_REAL_BIN}/hostside-runner" --check-config /etc/hostside/runner.toml > "${TMP_DIR}/check-config.out" 2>&1 \
+        || { cat "${TMP_DIR}/check-config.out" >&2; fail "hostside-runner --check-config refused the moved file"; }
+    grep -F 'cap_uid_base: 1920000000' "${TMP_DIR}/check-config.out" || fail "--check-config does not show the moved base"
+fi
+purge_all
+for f in /etc/subuid /etc/subgid; do
+    cat "${TMP_DIR}/$(basename "$f").saved" > "$f"
+done
 
 # Without --verbose: a line a step and the summary, the rest in a log that is root's alone.
 rm -f /var/log/hostside-install.*

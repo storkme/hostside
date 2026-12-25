@@ -223,13 +223,21 @@ the user who ran `sudo`, and the units started. It takes `--cache`,
 - the guests' disks would have under 4 GiB, or the machine has under 2 GiB of
   memory;
 - a user or group of the host, or a range in `/etc/subuid` or `/etc/subgid`,
-  is on an id a sandbox would run as (from 900000, 910000 and 920000);
+  is on an id a sandbox would run as, in both of the places below;
 - `/etc/hostside`, `/etc/tmpfiles.d` or `hostside-clients.conf` is there and
   is not root's, or is writable by its group or others;
 - `setpriv` is missing, or anything a plain install refuses;
 - `--check`, `--uninstall` or `--root` is given too.
 
 So a second run refuses; a re-run or an upgrade is plain `install.sh`.
+
+**The ids sandboxes run as.** Guests, proxies and capability fronts run as
+uids and gids counted from 900000, 910000 and 920000. Where a user, a group or
+a subordinate range holds one of those, all three start at 1900000000,
+1910000000 and 1920000000 instead. `runner.toml` then has `cap_uid_base` too,
+and the summary says in one line why. A Lima VM is such a machine: its user's
+range is `524288:1073741824`. If both places are taken, free one, or write the
+config by hand with bases nobody has ([quickstart.md](quickstart.md)).
 
 **What it writes.** The gateway's part, here and below, is new after 0.4.0: that
 release's `--starter` sets up no gateway. `config.toml` (root:hostside 0640): the broker's database,

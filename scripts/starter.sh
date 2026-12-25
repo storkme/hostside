@@ -8,9 +8,16 @@ STARTER_GIB=1073741824
 STARTER_DISKS_MIN_GIB=4
 STARTER_MEM_BUDGET_MIN=1024
 # The first uid of each range the runner hands out: guests, proxies and capability fronts.
-STARTER_VM_UID_BASE=900000
-STARTER_PROXY_UID_BASE=910000
-STARTER_CAP_UID_BASE=920000
+# Two places: the second is used, all three together, only where an id of the first is taken.
+# It is above systemd's container ranges (to 1879048191) and below 2^31.
+STARTER_FIRST_BASES="900000 910000 920000"
+STARTER_SECOND_BASES="1900000000 1910000000 1920000000"
+
+# starter_use_bases "VM PROXY CAP": the bases the functions below go by.
+starter_use_bases() {
+    read -r STARTER_VM_UID_BASE STARTER_PROXY_UID_BASE STARTER_CAP_UID_BASE <<< "$1"
+}
+starter_use_bases "$STARTER_FIRST_BASES"
 
 # starter_sizing MEM_MIB CPUS FREE_BYTES
 # MEM_MIB: the machine's memory; FREE_BYTES: free on the filesystem of the runner's state.
@@ -111,6 +118,10 @@ slots = $(starter_value slots "$sized")
 TOML
     if [ "${6:-}" = gateway ]; then
         printf 'cap_service_uid = "hostside-gateway"\n'
+        # The runner's own default is the first place's, so only the second is written.
+        if [ "$STARTER_CAP_UID_BASE" != "${STARTER_FIRST_BASES##* }" ]; then
+            printf 'cap_uid_base = %s\n' "$STARTER_CAP_UID_BASE"
+        fi
     fi
     cat <<TOML
 

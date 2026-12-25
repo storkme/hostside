@@ -125,6 +125,10 @@ each one with its date and commit, and a row belongs to the first release
 whose tag holds it. Cutting a release adds its table row; no
 change adds a row for the release it will be in.
 
+Before a release, `scripts/deps_check.sh` checks `Cargo.lock` for security
+advisories, yanked crates, licences and sources (`deny.toml`; it needs
+cargo-deny and the network). The public repository also runs it weekly.
+
 hostside.dev's Changes page shows the changelog and, below it, every merge.
 The Pages workflow fills that list in from the public repository's history
 when it publishes, and gives each changelog row the merge that last changed

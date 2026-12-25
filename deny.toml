@@ -1,0 +1,35 @@
+# What scripts/deps_check.sh holds Cargo.lock to (cargo-deny): known advisories, yanked
+# crates, licences and where a crate comes from. Each ignore gives a reason and a date.
+# No `targets`: every target's dependencies are checked, the Mac's among them.
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# Also an unmaintained crate that only another dependency asks for (the default passes it).
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "2026-12-25: SQLite bundled by libsqlite3-sys 0.33. It needs a database file and -wal that someone less trusted wrote; the broker and the gateway open only the ones in their own state directories. The fix is rusqlite 0.41, a breaking upgrade. Drop this line with that upgrade." },
+]
+
+# The licences the dependencies have today, so that a new kind is a decision. The texts
+# that go out with a download are scripts/third_party_licenses.py's, not this file's.
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+# Two versions of one crate are only reported.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

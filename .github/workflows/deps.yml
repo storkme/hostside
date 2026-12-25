@@ -1,0 +1,25 @@
+# The dependencies against the advisory database and deny.toml: weekly, and by hand. In the
+# public repository only, where the hosted runners are free. Not on pushes or pull
+# requests: a new advisory must not block unrelated work. No secret, and read access alone.
+name: deps
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'storkme/hostside'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # The version scripts/deps_check.sh names.
+      - run: cargo install --locked cargo-deny --version 0.22.3
+      - run: scripts/deps_check.sh

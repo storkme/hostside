@@ -1772,6 +1772,22 @@ that is not, or of one that is sealed. Every wait inside a turn has its own limi
 each of its <code>connections</code> pages at a shutdown, 64 of them, <code>ready_timeout_secs</code>, 600 s for a copy), so a wedged agent cannot hold a
 guest's turn past its deadline: the deadline's own end takes the turn as soon
 as the other call's wait has run out.</p>
+<h3 id="a-guest-the-broker-left">A guest the broker left</h3>
+<p>The broker deletes a guest only when it or its client decided to end it. One that its runner had lost
+and lists again, after a wrong <code>socket</code> in the broker's config was put right, say, is kept, and the
+broker's log says so once per start, with the guest's id and the runner's name (SPEC.md, <em>A guest the
+broker left</em>). Look at what it is before you delete it: its files may be the only copy.</p>
+<ul>
+<li>The log names a sandbox: its client deletes it, <code>hostside rm &lt;sandbox&gt;</code>. That deletes the guest and its
+disk. A protected sandbox is unprotected first (<code>hostsided control unprotect &lt;sandbox&gt;</code>), a held one
+released (<code>hostsided control release &lt;sandbox&gt;</code>).</li>
+<li>The log names an environment, or nothing: delete the guest at the runner, as the user the runner
+listens for (<code>listen.uid</code>, <code>hostside</code> as installed), on that runner's socket:</li>
+</ul>
+<pre tabindex="0"><code class="language-sh">sudo -u hostside curl -i -X DELETE --unix-socket /run/hostside-runner/api.sock http://runner/v1/vms/<span class="hl-punct">&lt;</span>guest<span class="hl-punct">&gt;</span>
+</code></pre>
+<p>  It answers 204. There is no way back from it.</p>
+<p>No command gives such a guest back to its client yet.</p>
 <h3 id="security-review-of-2026-11-29">Security review of 2026-11-29</h3>
 <p>An independent review of the runner at the commit then current (guests hostile, one
 assumed out of its VMM as its slot's uid) found eight faults; all are taken,
@@ -1976,6 +1992,7 @@ be) are folded in.</em></p>
 <li class="toc-3"><a href="#the-api">The API</a></li>
 <li class="toc-3"><a href="#a-clients-own-capabilities-own">A client's own capabilities (own)</a></li>
 <li class="toc-3"><a href="#calls-that-change-one-guest-take-turns">Calls that change one guest take turns</a></li>
+<li class="toc-3"><a href="#a-guest-the-broker-left">A guest the broker left</a></li>
 <li class="toc-3"><a href="#security-review-of-2026-11-29">Security review of 2026-11-29</a></li>
 <li class="toc-3"><a href="#the-review-of-the-whole-branch-2026-11-29">The review of the whole branch (2026-11-29)</a></li>
 <li class="toc-2"><a href="#the-brokers-side-step-3-sketched">The broker's side (step 3, sketched)</a></li>

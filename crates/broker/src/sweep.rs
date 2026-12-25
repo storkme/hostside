@@ -5,7 +5,7 @@
 //! list is `GET /v1/vms` on each runner. Safety actions never wait for an
 //! ack. There are no quota stops: caps refuse new work only.
 
-use crate::db::{Env, Row, LIVE};
+use crate::db::{EndRecord, Env, Row, LIVE};
 use crate::{end, month, runner, App};
 
 use rusqlite::params;
@@ -442,6 +442,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         .collect();
     let mut foreign = 0;
     let mut orphans = vec![];
+    let mut left = vec![];
     for (id, seen) in listed.iter().filter(|(id, _)| !known.contains(*id)) {
         if !own_tag(app, id) {
             // Not an id this database makes (another broker's, a hand-run
@@ -457,13 +458,30 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             }
             continue;
         }
-        orphans.push((id, seen));
+        // Deleted only where the table says the broker or a client decided to end it (HS-317).
+        // Anything else may be work somebody still wants, back from a runner that had lost it.
+        // Read on its own: an answer of the table's that fails decides nothing this pass.
+        let ended = app.db().ended(id);
+        match ended {
+            Ok(EndRecord::Decided(row)) => orphans.push((id, seen, row)),
+            Ok(ended) => left.push((id, seen, ended)),
+            Err(e) => error!(guest = %id, error = %e, "sweep: reading the table; a guest with no live row is left to the next pass"),
+        }
     }
     // All at once: of several orphans a pass waits for the slowest, not for their sum.
-    futures_util::future::join_all(orphans.into_iter().map(|(id, seen)| orphan(app, id, seen))).await;
+    let (_, kept) = tokio::join!(
+        futures_util::future::join_all(orphans.into_iter().map(|(id, seen, row)| orphan(app, id, seen, row))),
+        futures_util::future::join_all(left.into_iter().map(|(id, seen, ended)| async move {
+            // Bounded, as an orphan's delete is. Cut short, a stop still finishes on the runner,
+            // and the next pass records the end. Until then the guest counts as left.
+            tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), leave(app, id, seen, ended)).await.unwrap_or(true)
+        })),
+    );
 
     app.metrics
         .set("hostside_foreign_sandboxes", &[], foreign);
+    app.metrics
+        .set("hostside_left_guests", &[], kept.into_iter().filter(|k| *k).count() as i64);
     // A held `gone` row whose guest the runner lists running again: the
     // operator's stop is owed. The guest is stopped, never deleted, and its end
     // is not counted or ledgered again (the loss counted `gone` when the row
@@ -756,28 +774,27 @@ async fn owed_disks(app: &Arc<App>) -> HashSet<String> {
     freed
 }
 
-/// A guest on a runner with this database's tag and no live row: deleted, its session
-/// stopped and ledgered first if the row it had is one the broker gave up on (an abandoned
-/// create, a row gone whose guest is back) and the runner still has the guest (HS-111: its
-/// end is in the audit before the delete, which takes the guest's records with it). One that
+/// A guest on a runner with this database's tag whose row says that the broker or its client
+/// decided to end it (`deleted`, or `failed`: an abandoned create): deleted, its session stopped
+/// and ledgered first if the broker gave up on it and the runner still has the guest (HS-111:
+/// its end is in the audit before the delete, which takes the guest's records with it). One that
 /// runs is stopped first; one an earlier pass stopped, whose end did not commit, is written
 /// from the list's guest, once. Nothing is owed by a guest that never ran (`last_end` null),
 /// nor by a row the client deleted (nothing of its guest is the broker's to ledger: its end
 /// was written at its stop, under the session that ran). A write that fails leaves the guest
 /// and the row as they are for the next pass.
-async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
-    error!(guest = %id, "orphan: on a runner with this database's tag but not in the table; deleting it");
+async fn orphan(app: &Arc<App>, id: &str, seen: &Seen, row: Box<Row>) {
+    error!(guest = %id, "orphan: on a runner with this database's tag, and its row says it was ended; deleting it");
     app.metrics.inc("hostside_orphans_total", &[]);
-    let abandoned = app.db().one("vm_id = ?1", params![id]).unwrap_or(None);
-    let stopped = match abandoned.as_ref() {
-        Some(row) if seen.guest.running() => stop_stray(app, row, seen).await,
-        Some(row) if row.status != "deleted" && seen.guest.last_end.is_some() => {
-            match app.runners_map().get(&seen.runner) {
-                Some(r) => stray_end(app, row, r, &seen.guest).await,
-                None => false,
-            }
+    let stopped = if seen.guest.running() {
+        stop_stray(app, &row, seen).await
+    } else if row.status != "deleted" && seen.guest.last_end.is_some() {
+        match app.runners_map().get(&seen.runner) {
+            Some(r) => stray_end(app, &row, r, &seen.guest).await,
+            None => false,
         }
-        _ => true,
+    } else {
+        true
     };
     if !stopped {
         error!(guest = %id, "orphan: its end could not be written; the guest is kept for the pass that writes it");
@@ -789,14 +806,83 @@ async fn orphan(app: &Arc<App>, id: &str, seen: &Seen) {
     };
     if deleted {
         app.capacity_freed(&seen.runner);
-        if seen.guest.running() && abandoned.is_none() {
-            // The runner ended it with its delete.
-            app.count_end(end::STRAY, None, None, Some(id));
-        }
         act(app, "orphan_delete");
     } else {
         error!(guest = %id, "orphan delete failed; the next sweep retries");
     }
+}
+
+/// A guest with this database's tag that nothing live names, and that nobody is recorded to have
+/// decided to end (HS-317): one whose runner had lost it (its row `gone`), the disk of an
+/// environment removed because its runner no longer had it, or one with no record at all. It
+/// stays on its runner, with an error in the log once per start of the broker that says what it
+/// is and how it is deleted; one that runs is stopped. Its end is recorded as an orphan's is,
+/// where it has a row. Whether it is left: `false` when it was settled since the list was read.
+async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> bool {
+    let Some(r) = app.runners_map().get(&seen.runner) else { return true };
+    let told = app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied();
+    if told == Some(true) && !seen.guest.running() {
+        return true;
+    }
+    let row = match &ended {
+        EndRecord::Undecided(row) => Some(row),
+        _ => None,
+    };
+    // Between calls on the sandbox, and only while its row still says what it said: its client
+    // may have deleted it since.
+    let _held = match row {
+        Some(row) => {
+            let Some((held, now)) = hold(app, row).await else { return true };
+            if now.status != "gone" || now.held {
+                return false;
+            }
+            Some(held)
+        }
+        None => None,
+    };
+    // Asked for again: the list was read before the table, and it may have gone since.
+    let guest = match r.get(id).await {
+        Ok(g) => g,
+        Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => return false,
+        Err(e) => {
+            let (category, status) = e.shape();
+            warn!(guest = %id, category, status = status.unwrap_or(0), "sweep: a guest with no live row could not be read again; left to the next pass");
+            return true;
+        }
+    };
+    if told.is_none() {
+        const BY_HAND: &str = "to delete it, send DELETE /v1/vms/<guest> to its runner's socket (docs/runner.md, A guest the broker left)";
+        match &ended {
+            EndRecord::Undecided(row) => error!(guest = %id, runner = %seen.runner, sandbox = %row.name, client = %row.client, protected = row.protected,
+                "a sandbox's guest is on its runner again after the runner had lost it; nobody asked for its end, so it is kept, stopped, with its files; to delete it, its client deletes the sandbox (hostside rm), a protected one unprotected first"),
+            EndRecord::LostDisk(env) => error!(guest = %id, runner = %seen.runner, environment = %env, "the disk of an environment that was removed because its runner had lost it is there again; it is kept; {BY_HAND}"),
+            _ => error!(guest = %id, runner = %seen.runner, "a guest with this database's tag that the table has no record of; it is kept, stopped; {BY_HAND}"),
+        }
+        app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), false);
+    }
+    // An end is recorded only while the audit would still hold its row, had it been recorded
+    // before: a pruned one's silence would charge it a second time.
+    let audited = crate::now_ms().saturating_sub(i64::from(app.cfg.audit.retention_days).saturating_mul(86_400_000));
+    let settled = match row {
+        Some(row) if guest.running() => stop_stray(app, row, seen).await,
+        Some(row) if guest.last_end.as_ref().is_some_and(|e| e.at_ms > audited) => stray_end(app, row, r, &guest).await,
+        None if guest.running() => match r.stop(id).await {
+            Ok(_) => {
+                act(app, "stray_stop");
+                app.capacity_freed(&r.name);
+                app.count_end(end::STRAY, None, None, Some(id));
+                true
+            }
+            Err(e) => {
+                let (category, status) = e.shape();
+                warn!(guest = %id, category, status = status.unwrap_or(0), "sweep: could not stop a guest that is left on its runner; the next pass retries");
+                false
+            }
+        },
+        _ => true,
+    };
+    app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), settled);
+    true
 }
 
 /// A sandbox is idle: no broker call open on it, no command of its running.

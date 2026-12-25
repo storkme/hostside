@@ -3456,8 +3456,10 @@ by), and asks the runner for that guest by id (`GET /v1/vms/{id}`): only a
 `not_found` removes the environment, and any other answer, or none, leaves
 it. A create from it finds it so when the runner answers its copy `not_found`:
 the create removes it under its own shared hold, and is `broker_not_found`.
-Either removes the row in one statement that names its `build`, so the
-environment's place in `environments_max` and `workspaces_max` goes with it,
+Either removes the row by its `build`, and notes in the same transaction that
+the disk was lost and not given up: should the runner list it again, the sweep
+keeps it (*A guest the broker left*). The
+environment's place in `environments_max` and `workspaces_max` goes with the row,
 and whichever removes it sends the client `environment_deleted` with the
 reason `sweep`, the reason of the `stopped` notice for a sandbox found gone.
 Nothing awaits deletion: there is no disk. Neither writes an
@@ -3963,7 +3965,8 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 
 | condition | action | notice |
 |---|---|---|
-| on a runner but not in the table, with this database's own tag (`v-<tag>-<digits>`): neither a live row's guest, nor an environment's disk, nor a disk awaiting deletion | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric |
+| on a runner with this database's own tag (`v-<tag>-<digits>`), named by no live row, no environment and no disk awaiting deletion, and its row says the broker or its client decided to end it: `deleted`, or `failed` (a create the broker gave up on) | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric (`hostside_orphans_total`) |
+| the same, and nothing says anybody decided to end it: its row is `gone`, or it is the disk of an environment removed because its runner no longer had it, or the table has no record of it | keep it: never deleted (*A guest the broker left*, below). One that runs is stopped, and its end ledgered where it has a row | none; metric (`hostside_left_guests`), and an error in the log once per start of the broker |
 | on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`hostside_foreign_sandboxes`) |
 | in the table but gone from its runner | mark gone | `stopped` (reason `sweep`) |
 | an environment whose disk its runner, which answered, does not list | a candidate only (*Environments*, *A disk gone*): its client's environments lock whole, waiting at most 30 s, else the next pass; read again, nothing unless its `build` is the one chosen; then `GET /v1/vms/{id}` of its disk, and only a `not_found` removes the environment (any other answer, or none, leaves it) | `environment_deleted` (reason `sweep`) |
@@ -3977,6 +3980,23 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 | a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
 | a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
 | persistent, any age | none | `reminder`, at least daily (never for an environment) |
+
+**A guest the broker left** (HS-317, 2026-12-25). A runner that lists a
+guest no more has not always lost it: the broker's config may have named
+another runner's socket, or the runner another state directory, until
+somebody put it right. The sandbox is `gone` and the environment removed by
+then, and the guests come back to the list with their disks whole. The sweep
+deletes only what the table says somebody decided to end, so these stay. The
+broker has no call that gives one back to its client yet; the files are on the
+runner. They count against none of the client's caps, and their disks count in
+the runner's `disks_max_bytes` until they are deleted. Disk pressure does not
+delete them. To delete one: a `gone` sandbox is deleted by its client
+(`DELETE /v1/sandboxes/{name}`, `hostside rm`; a protected one is unprotected
+first, a held one released), which deletes its guest; a disk with no sandbox
+is deleted at its runner ([docs/runner.md](docs/runner.md), *A guest the
+broker left*). An environment removed by a broker from before this rule left no
+note that its disk was lost: that disk, listed again, is deleted as its build
+sandbox's.
 
 There is no snapshot pass: a kept workspace is the sandbox's, and goes with
 it.
@@ -4726,8 +4746,9 @@ is not sent. When the operator releases a sandbox that is past its time limit,
 or within its warning window, the limits move to a warning period from then,
 and the `warning` goes out at once, so the delete comes a full period later.
 A release counts as use for `last_used`, which is how that period is given.
-Releasing a held `gone` row whose guest has come back leaves the next sweep
-to delete that guest as an orphan, since the row is no longer held.
+Releasing a held `gone` row whose guest has come back leaves that guest
+where it is, as any `gone` row's (*A guest the broker left*); its client may
+then delete the sandbox, and the guest with it.
 The `stopped` notice of a held stop has
 `"held": true`; the field is left out otherwise. The mark is a column of the
 sandbox's row, so it survives a restart. Set `stop_holds = false` in
@@ -4902,7 +4923,11 @@ now, out of its `long_calls_max` (*Long calls*). It is read when `/metrics` is.
 for room now, by client and `cap` (`running` or `capacity`).
 
 `hostside_foreign_sandboxes` counts the guests on a runner that are
-not of this database's tag.
+not of this database's tag. `hostside_left_guests` is a gauge, 0 from the
+start: this broker's own guests that the last pass left on a runner because
+nothing says anybody decided to end them (*A guest the broker left*). Above 0,
+the log says which. Both count only the runners that answered that pass's list:
+while one does not answer, its guests are missing from them.
 
 **The runner's health**, per configured runner, labelled `runner` (its name
 in config) and nothing else. Every sweep reads it, from the runner's

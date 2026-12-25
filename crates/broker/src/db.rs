@@ -777,6 +777,23 @@ fn truncate_wal(conn: &Connection) -> bool {
     }
 }
 
+/// `meta`'s key for an environment's disk its runner no longer had ([`Db::remove_env_build`]).
+fn lost_disk_key(vm_id: &str) -> String {
+    format!("lost_disk:{vm_id}")
+}
+
+/// What the table knows of the end of a guest that nothing live names ([`Db::ended`]).
+pub enum EndRecord {
+    /// Its row is `deleted`, or `failed`: a create the broker gave up on.
+    Decided(Box<Row>),
+    /// Its row says neither: the runner had lost it (`gone`).
+    Undecided(Box<Row>),
+    /// The disk of an environment that was removed because its runner no longer had it:
+    /// `<client>/<name> build <n>`.
+    LostDisk(String),
+    NoRecord,
+}
+
 /// The next number of a counter in `meta`.
 fn bump_in(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
     let n: i64 = conn.query_row(
@@ -1717,14 +1734,39 @@ impl Db {
         Ok(Some(env))
     }
 
-    /// The removal of an environment whose disk is gone (SPEC.md, *A disk gone*), in one
-    /// statement that names its build: true when it removed it. Nothing is owed: there is no disk.
+    /// The removal of an environment whose disk is gone (SPEC.md, *A disk gone*), by its build:
+    /// true when it removed it. Nothing is owed: there is no disk. In the same transaction the
+    /// disk is noted as lost: its build sandbox's row says `deleted` (its `PUT` did that), and
+    /// nobody decided to delete the disk, should its runner list it again ([`Db::ended`]).
     pub fn remove_env_build(&self, client: &str, name: &str, build: i64) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "DELETE FROM environments WHERE client = ?1 AND name = ?2 AND build = ?3",
-            params![client, name, build],
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(env) = self.env(client, name)?.filter(|e| e.build == build) else {
+            return Ok(false);
+        };
+        self.conn.execute("DELETE FROM environments WHERE id = ?1", params![env.id])?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+            params![lost_disk_key(&env.vm_id), format!("{client}/{name} build {build}")],
         )?;
-        Ok(n == 1)
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Whether the table says that the broker or a client decided to end the guest `vm_id`, one
+    /// that no live row, environment or owed disk names: what the sweep may delete by.
+    pub fn ended(&self, vm_id: &str) -> rusqlite::Result<EndRecord> {
+        let lost: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![lost_disk_key(vm_id)], |r| r.get(0))
+            .optional()?;
+        if let Some(environment) = lost {
+            return Ok(EndRecord::LostDisk(environment));
+        }
+        Ok(match self.one("vm_id = ?1", params![vm_id])? {
+            Some(row) if matches!(row.status.as_str(), "deleted" | "failed") => EndRecord::Decided(Box::new(row)),
+            Some(row) => EndRecord::Undecided(Box::new(row)),
+            None => EndRecord::NoRecord,
+        })
     }
 
     /// A create from the environment, at `ms`.

@@ -143,9 +143,13 @@ async fn only_this_databases_own_ids_are_deleted_as_orphans() {
     let name = h.create("assistant", json!({})).await;
     let vm = h.vm_id(&name);
     let tag = h.tag();
+    // An orphan: this database's tag, and its row says it was deleted.
+    let orphan = h.create("chatbot-a", json!({})).await;
+    let orphan_vm = h.vm_id(&orphan);
+    h.sql_exec("UPDATE sandboxes SET status = 'deleted' WHERE name = ?1", [&orphan]);
     {
         let mut f = h.fake.lock().unwrap();
-        // An orphan: this database's tag, not in the table.
+        // This database's tag, and no record of it at all: kept, and stopped (HS-317).
         let mut x = f.vms[&vm].clone_vms();
         x.state = "running".into();
         f.vms.insert(format!("v-{tag}-77"), x);
@@ -167,20 +171,17 @@ async fn only_this_databases_own_ids_are_deleted_as_orphans() {
     left.sort();
     assert_eq!(
         left,
-        ["hand-run-1", "v-zzzzzz-1"],
-        "only v-<this tag>-<n> is deleted"
+        ["hand-run-1".to_string(), format!("v-{tag}-77"), "v-zzzzzz-1".to_string()],
+        "only a v-<this tag>-<n> whose row was ended is deleted"
     );
     let del: Vec<Recorded> = h.reqs().into_iter().filter(|r| r.method == "DELETE").collect();
     assert_eq!(del.len(), 1);
     assert_eq!(
         del[0].path,
-        format!("/v1/vms/v-{tag}-77"),
-        "stopped before delete: the orphan ran"
+        format!("/v1/vms/{orphan_vm}"),
     );
-    assert!(
-        h.reqs_to("POST", "/stop").is_empty(),
-        "no row to ledger it to: the runner's delete ends it (a row's guest is stopped first, below)"
-    );
+    let stops: Vec<String> = h.reqs_to("POST", "/stop").into_iter().map(|r| r.path).collect();
+    assert_eq!(stops.len(), 2, "the orphan before its delete, and the guest that is kept: {stops:?}");
     assert_eq!(h.status_of(&name), "gone");
     assert_eq!(kinds(&h.notices("assistant").await), ["stopped/sweep"]);
     let r = h.call("assistant", "GET", &sb(&name, ""), None).await;
@@ -2743,8 +2744,8 @@ async fn owed_by_hand(h: &H, client: &str) -> String {
 }
 
 /// HS-88, the riskiest rule: the sweep's orphan rule takes neither an environment's disk nor
-/// a disk awaiting deletion (SPEC.md, *The sweep and the operator*). A guest of this
-/// database's with no row at all is still an orphan.
+/// a disk awaiting deletion (SPEC.md, *The sweep and the operator*). A guest whose row says it
+/// was deleted is one; a guest with no row at all is kept (HS-317).
 #[tokio::test]
 async fn orphan_rule_spares_environments() {
     let h = start().await;
@@ -2752,21 +2753,26 @@ async fn orphan_rule_spares_environments() {
     let owed_vm = owed_by_hand(&h, "chatbot-a").await;
     // The owed disk's own delete fails this pass, so it stays on the runner, owed.
     h.fake.lock().unwrap().fail_on = Some((format!("DELETE /v1/vms/{owed_vm} "), 500, json!({"error": {"code": "internal", "message": "busy"}})));
-    // A real orphan: a guest of this database's whose row is gone.
+    // A real orphan: a guest of this database's whose row says it was deleted.
     let lost = h.create("chatbot-a", json!({"persistent": true, "profile": "github"})).await;
     h.stop("chatbot-a", &lost).await;
     let lost_vm = h.vm_id(&lost);
-    h.sql_exec("DELETE FROM sandboxes WHERE name = ?1", rusqlite::params![lost]);
+    h.sql_exec("UPDATE sandboxes SET status = 'deleted' WHERE name = ?1", rusqlite::params![lost]);
+    let unknown = h.create("chatbot-a", json!({"persistent": true, "profile": "github"})).await;
+    h.stop("chatbot-a", &unknown).await;
+    let unknown_vm = h.vm_id(&unknown);
+    h.sql_exec("DELETE FROM sandboxes WHERE name = ?1", rusqlite::params![unknown]);
     h.sweep(0).await;
     h.sweep(0).await;
     {
         let f = h.fake.lock().unwrap();
         assert!(f.vms.contains_key(&env_vm), "an environment's disk is never an orphan");
-        assert!(!f.vms.contains_key(&lost_vm), "a guest with no row is");
+        assert!(!f.vms.contains_key(&lost_vm), "a guest whose row was deleted is");
+        assert!(f.vms.contains_key(&unknown_vm), "a guest with no row is not");
         assert!(!f.vms.contains_key(&owed_vm), "the owed disk went by the owed pass's second try");
     }
     let m = h.metrics().await;
-    assert!(m.contains("hostside_orphans_total 1"), "only the row-less guest: {m}");
+    assert!(m.contains("hostside_orphans_total 1"), "only the deleted row's guest: {m}");
     assert_eq!(actions(&m).get("orphan_delete"), Some(&1));
     assert_eq!(actions(&m).get("owed_disk_delete"), Some(&1), "{m}");
     // Its delete was the owed pass's: under its name, never the orphan rule's.

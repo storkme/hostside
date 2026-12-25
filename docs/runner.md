@@ -1885,6 +1885,27 @@ each of its `connections` pages at a shutdown, 64 of them, `ready_timeout_secs`,
 guest's turn past its deadline: the deadline's own end takes the turn as soon
 as the other call's wait has run out.
 
+### A guest the broker left
+
+The broker deletes a guest only when it or its client decided to end it. One that its runner had lost
+and lists again, after a wrong `socket` in the broker's config was put right, say, is kept, and the
+broker's log says so once per start, with the guest's id and the runner's name (SPEC.md, *A guest the
+broker left*). Look at what it is before you delete it: its files may be the only copy.
+
+- The log names a sandbox: its client deletes it, `hostside rm <sandbox>`. That deletes the guest and its
+  disk. A protected sandbox is unprotected first (`hostsided control unprotect <sandbox>`), a held one
+  released (`hostsided control release <sandbox>`).
+- The log names an environment, or nothing: delete the guest at the runner, as the user the runner
+  listens for (`listen.uid`, `hostside` as installed), on that runner's socket:
+
+```sh
+sudo -u hostside curl -i -X DELETE --unix-socket /run/hostside-runner/api.sock http://runner/v1/vms/<guest>
+```
+
+  It answers 204. There is no way back from it.
+
+No command gives such a guest back to its client yet.
+
 ### Security review of 2026-11-29
 
 An independent review of the runner at the commit then current (guests hostile, one

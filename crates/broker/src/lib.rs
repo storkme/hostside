@@ -104,6 +104,9 @@ pub struct App {
     notify: HashMap<String, Notify>,
     /// Guests on a runner that aren't the broker's, logged once each.
     foreign_seen: Mutex<HashSet<String>>,
+    /// Guests of this broker's that nobody decided to end and the sweep leaves on their runner:
+    /// each logged once, and whether its end is dealt with (`sweep::left`).
+    left_seen: Mutex<HashMap<String, bool>>,
     /// One lock per sandbox row in use (see `lock`).
     locks: Turns,
     /// One more per sandbox with an upload under way or waiting (see `upload_turn`).
@@ -293,6 +296,7 @@ impl App {
             metrics: Default::default(),
             notify,
             foreign_seen: Default::default(),
+            left_seen: Default::default(),
             locks: Default::default(),
             uploads: Default::default(),
             watchers: Default::default(),
@@ -2555,6 +2559,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     app.metrics.add("hostside_orphans_total", &[], 0);
     app.metrics.add("hostside_usage_lost_total", &[], 0);
     app.metrics.set("hostside_foreign_sandboxes", &[], 0);
+    app.metrics.set("hostside_left_guests", &[], 0);
     for reason in end::ALL {
         app.metrics.add("hostside_guest_ends_total", &[("reason", reason)], 0);
     }

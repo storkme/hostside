@@ -1067,7 +1067,9 @@ fn pack_tree<W: Write>(
         .map_err(|e| PackError::at_path("cannot write", &root_guest, e))?;
 
     let root_names = read_sorted_names(self_fd.as_fd(), &root_guest)?;
-    let mut hardlinks: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
+    // The files of more than one name packed so far. An inode number alone does not say that it is
+    // still the same file: one deleted meanwhile gives its number to the next new one.
+    let mut hardlinks: HashMap<(u64, u64), (Vec<u8>, Stamp)> = HashMap::new();
     let mut open_count = 1usize;
     let mut stack = vec![Frame {
         fd: Some(self_fd),
@@ -1210,7 +1212,9 @@ fn pack_tree<W: Write>(
             }
             libc::S_IFREG => {
                 if st.st_nlink > 1 {
-                    if let Some(first_path) = hardlinks.get(&(st.st_dev, st.st_ino)) {
+                    if let Some((first_path, _)) =
+                        hardlinks.get(&(st.st_dev, st.st_ino)).filter(|(_, was)| *was == Stamp::of(&st))
+                    {
                         let entry =
                             make_entry(bundle_path, Kind::Hardlink(first_path.clone()), &st, Vec::new());
                         writer
@@ -1246,18 +1250,24 @@ fn pack_tree<W: Write>(
                     state.changed += 1;
                     continue;
                 }
+                let mut changed = false;
                 if file_st.st_nlink > 1 {
-                    if let Some(first_path) = hardlinks.get(&(file_st.st_dev, file_st.st_ino)) {
-                        let entry = make_entry(
-                            bundle_path,
-                            Kind::Hardlink(first_path.clone()),
-                            &file_st,
-                            Vec::new(),
-                        );
-                        writer
-                            .append(&entry, &mut io::empty())
-                            .map_err(|e| PackError::at_path("cannot write", &guest_path, e))?;
-                        continue;
+                    if let Some((first_path, was)) = hardlinks.get(&(file_st.st_dev, file_st.st_ino)) {
+                        if *was == Stamp::of(&file_st) {
+                            let entry = make_entry(
+                                bundle_path,
+                                Kind::Hardlink(first_path.clone()),
+                                &file_st,
+                                Vec::new(),
+                            );
+                            writer
+                                .append(&entry, &mut io::empty())
+                                .map_err(|e| PackError::at_path("cannot write", &guest_path, e))?;
+                            continue;
+                        }
+                        // Another file by now, or this one changed: packed in full, and the names
+                        // after it link here.
+                        changed = true;
                     }
                 }
                 let size = u64::try_from(file_st.st_size).map_err(|_| {
@@ -1278,14 +1288,11 @@ fn pack_tree<W: Write>(
                 writer
                     .append(&entry, &mut reader)
                     .map_err(|e| PackError::at_path("cannot write", &guest_path, e))?;
-                let after_size = rfs::fstat(&file_fd)
-                    .ok()
-                    .and_then(|s| u64::try_from(s.st_size).ok());
-                if reader.short_read || after_size.is_some_and(|s| s != size) {
-                    state.changed += 1;
-                }
+                let after = rfs::fstat(&file_fd).map(|s| Stamp::of(&s));
+                changed |= reader.short_read || after != Ok(Stamp::of(&file_st));
+                state.changed += u64::from(changed);
                 if file_st.st_nlink > 1 {
-                    hardlinks.insert((file_st.st_dev, file_st.st_ino), bundle_path);
+                    hardlinks.insert((file_st.st_dev, file_st.st_ino), (bundle_path, Stamp::of(&file_st)));
                 }
                 state.record_file_bytes(tree, &child_rel, size);
             }
@@ -1372,6 +1379,27 @@ fn pack_tree<W: Write>(
 }
 
 type Xattrs = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// What a write to a file moves. A program can set the mtime back, but not the ctime. Reading
+/// moves neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    size: i64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Stamp {
+    // The types of the nanoseconds differ between targets.
+    #[allow(clippy::unnecessary_cast)]
+    fn of(st: &rfs::Stat) -> Self {
+        Self {
+            size: st.st_size as i64,
+            mtime: (st.st_mtime as i64, st.st_mtime_nsec as i64),
+            ctime: (st.st_ctime as i64, st.st_ctime_nsec as i64),
+        }
+    }
+}
 
 fn make_entry(path: Vec<u8>, kind: Kind, st: &rfs::Stat, xattrs: Xattrs) -> Entry {
     let nsec = u32::try_from(st.st_mtime_nsec)
@@ -2609,6 +2637,110 @@ mod tests {
             out.push((x & 0xff) as u8);
         }
         out
+    }
+
+    /// A database's pages, written in place while the file is read: the size stays, the copy is
+    /// half old and half new, and the count must say so.
+    #[test]
+    fn a_rewrite_of_the_same_size_is_counted_and_packing_alone_is_not() {
+        let t = TempTree::new("rewrite");
+        let p = t.work.join("db");
+        let old = incompressible(512 * 1024);
+        fs::write(&p, &old).unwrap();
+        let opts = Options { bundle_disk: t.root.join("no"), ..Options::default() };
+
+        // Reading a file moves none of the times that are compared.
+        let times = |md: fs::Metadata| (md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec());
+        let before = times(fs::metadata(&p).unwrap());
+        let rep = pack(&t.open_upper(), &t.open_work(), &opts, base_manifest(), &mut Vec::new()).unwrap();
+        assert_eq!(rep.changed, 0);
+        assert_eq!(times(fs::metadata(&p).unwrap()), before);
+
+        // Older kernels stamp a file by the clock's tick: the rewrite must fall in a later one.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let p_clone = p.clone();
+        let mut w = TriggerWriter::new(64 * 1024, move || {
+            use std::os::unix::fs::FileExt;
+            let f = fs::OpenOptions::new().write(true).open(&p_clone).unwrap();
+            f.write_all_at(b"NEW!", 0).unwrap();
+            f.write_all_at(b"NEW!", 512 * 1024 - 4).unwrap();
+        });
+        let rep = pack(&t.open_upper(), &t.open_work(), &opts, base_manifest(), &mut w).unwrap();
+        let parsed = parse_bundle(&w.inner, &rep);
+        let ent = parsed.entries.iter().find(|e| e.path == b"work/db").unwrap();
+        assert_eq!(ent.data[..4], old[..4], "the head was read before the rewrite");
+        assert_eq!(ent.data[512 * 1024 - 4..], *b"NEW!", "the tail after it");
+        assert_eq!(rep.changed, 1);
+    }
+
+    /// ext4 gives a deleted file's inode number to the next new file. One that comes back with two
+    /// names while the walk goes on is not another name of the file that had the number.
+    #[test]
+    fn a_reused_inode_number_is_not_a_link_to_the_old_file() {
+        for round in 0..20 {
+            let t = TempTree::new(&format!("ino{round}"));
+            let w = &t.work;
+            for (first, second, data) in [("a1", "a2", "OLD"), ("z1", "z2", "z")] {
+                fs::write(w.join(first), data).unwrap();
+                fs::hard_link(w.join(first), w.join(second)).unwrap();
+            }
+            fs::write(w.join("m"), incompressible(512 * 1024)).unwrap();
+            let ino = fs::metadata(w.join("a1")).unwrap().ino();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let dir = w.clone();
+            let mut out = TriggerWriter::new(64 * 1024, move || {
+                for n in ["a1", "a2", "z1", "z2"] {
+                    fs::remove_file(dir.join(n)).unwrap();
+                }
+                for n in 0..64 {
+                    let p = dir.join(format!("zz-new{n}"));
+                    fs::write(&p, b"NEW").unwrap();
+                    if fs::metadata(&p).unwrap().ino() == ino {
+                        fs::rename(&p, dir.join("z1")).unwrap();
+                        fs::hard_link(dir.join("z1"), dir.join("z2")).unwrap();
+                        return;
+                    }
+                }
+            });
+            let opts = Options { bundle_disk: t.root.join("no"), ..Options::default() };
+            let rep = pack(&t.open_upper(), &t.open_work(), &opts, base_manifest(), &mut out).unwrap();
+            if !w.join("z1").exists() {
+                continue; // another test's file took the number
+            }
+            let parsed = parse_bundle(&out.inner, &rep);
+            let z1 = parsed.entries.iter().find(|e| e.path == b"work/z1").unwrap();
+            assert_eq!((z1.kind, &z1.data[..]), (b'0', &b"NEW"[..]));
+            // Its own second name is a link again, to it.
+            let z2 = parsed.entries.iter().find(|e| e.path == b"work/z2").unwrap();
+            assert_eq!((z2.kind, &z2.link[..]), (b'1', &b"work/z1"[..]));
+            assert_eq!(rep.changed, 1);
+            return;
+        }
+        eprintln!("this filesystem did not reuse an inode number; skipping");
+    }
+
+    /// Another name for a file already packed moves its ctime. The names not reached yet are then
+    /// packed as a file of their own, with the right contents.
+    #[test]
+    fn a_link_added_while_packing_costs_at_most_the_link() {
+        let t = TempTree::new("relink");
+        let w = &t.work;
+        fs::write(w.join("a"), b"same").unwrap();
+        for n in ["y1", "y2"] {
+            fs::hard_link(w.join("a"), w.join(n)).unwrap();
+        }
+        fs::write(w.join("m"), incompressible(512 * 1024)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let dir = w.clone();
+        let mut out = TriggerWriter::new(64 * 1024, move || fs::hard_link(dir.join("a"), dir.join("later")).unwrap());
+        let opts = Options { bundle_disk: t.root.join("no"), ..Options::default() };
+        let rep = pack(&t.open_upper(), &t.open_work(), &opts, base_manifest(), &mut out).unwrap();
+        let parsed = parse_bundle(&out.inner, &rep);
+        let y1 = parsed.entries.iter().find(|e| e.path == b"work/y1").unwrap();
+        assert_eq!((y1.kind, &y1.data[..]), (b'0', &b"same"[..]));
+        let y2 = parsed.entries.iter().find(|e| e.path == b"work/y2").unwrap();
+        assert_eq!((y2.kind, &y2.link[..]), (b'1', &b"work/y1"[..]));
+        assert_eq!(rep.changed, 1);
     }
 
     #[test]

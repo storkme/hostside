@@ -23,6 +23,9 @@ const MAX_MARKER_BYTES: usize = 1024 * 1024;
 /// arbitrarily deep trees never exhaust `RLIMIT_NOFILE` or the call stack.
 const MAX_OPEN_DIRS: usize = 32;
 
+/// How many names of a directory being removed are listed at a time.
+const REMOVE_BATCH: usize = 256;
+
 /// How many entries of `import/work` are listed at a time.
 const MOVE_BATCH: usize = 1024;
 
@@ -347,6 +350,12 @@ fn read_bounded(fd: OwnedFd, max: usize) -> io::Result<Vec<u8>> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Names listed by this thread, for the test that a removal lists each about once.
+    static LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The first names in `dir`, `most` of them.
 fn list_dir_names(dir: BorrowedFd<'_>, most: usize) -> io::Result<Vec<CString>> {
     seek(dir, SeekFrom::Start(0)).map_err(|e| io_err("rewinding directory", e))?;
@@ -365,6 +374,8 @@ fn list_dir_names(dir: BorrowedFd<'_>, most: usize) -> io::Result<Vec<CString>> 
             break;
         }
     }
+    #[cfg(test)]
+    LISTED.set(LISTED.get() + names.len());
     Ok(names)
 }
 
@@ -404,6 +415,8 @@ struct DirFrame {
     name: CString,
     ino: u64,
     fd: Option<OwnedFd>,
+    /// Names listed and not yet removed. Let go with `fd`, so that a deep tree's stay few.
+    batch: Vec<CString>,
 }
 
 /// Empty `dir` recursively without removing `dir` itself, following no symlink,
@@ -414,37 +427,21 @@ fn empty_dir<O: Ops>(ops: &mut O, dir: BorrowedFd<'_>, allow_chmod_self: bool) -
     let root_dev = fstat(dir).map_err(|e| io_err("stating directory to empty", e))?.st_dev;
     let mut stack: Vec<DirFrame> = Vec::new();
     let mut open_count: usize = 0;
-    let mut dent_buf = vec![MaybeUninit::<u8>::uninit(); 8192];
+    let mut root_batch: Vec<CString> = Vec::new();
 
     loop {
         let allow_chmod_cur = !stack.is_empty() || allow_chmod_self;
-        let cur_fd = match stack.last() {
-            Some(f) => f.fd.as_ref().expect("top frame always open").as_fd(),
-            None => dir,
+        let (cur_fd, batch) = match stack.last_mut() {
+            Some(f) => (f.fd.as_ref().expect("top frame always open").as_fd(), &mut f.batch),
+            None => (dir, &mut root_batch),
         };
 
-        // Rewind to offset 0 each pass so unlinking entries cannot skip names due
-        // to directory cookie shifts.
-        seek(cur_fd, SeekFrom::Start(0)).map_err(|e| io_err("rewinding directory", e))?;
-
-        let mut batch: Vec<CString> = Vec::new();
-        {
-            let mut raw = RawDir::new(cur_fd, &mut dent_buf);
-            while let Some(entry) = raw.next() {
-                let entry = entry.map_err(|e| io_err("reading directory entries", e))?;
-                let name = entry.file_name();
-                let bytes = name.to_bytes();
-                if bytes == b"." || bytes == b".." {
-                    continue;
-                }
-                batch.push(name.to_owned());
-                if batch.len() >= 256 {
-                    break;
-                }
-            }
-        }
-
+        // Listed from the start each time, so that a name is not skipped when unlinking moves the
+        // directory's offsets.
         if batch.is_empty() {
+            *batch = list_dir_names(cur_fd, REMOVE_BATCH)?;
+        }
+        let Some(name) = batch.pop() else {
             match stack.pop() {
                 None => return Ok(()),
                 Some(done) => {
@@ -467,43 +464,42 @@ fn empty_dir<O: Ops>(ops: &mut O, dir: BorrowedFd<'_>, allow_chmod_self: bool) -
                 }
             }
             continue;
-        }
+        };
 
-        for name in batch {
+        let cur_fd = match stack.last() {
+            Some(f) => f.fd.as_ref().expect("top frame always open").as_fd(),
+            None => dir,
+        };
+        let Some(st) = statat_in_dir(ops, cur_fd, &name, allow_chmod_cur)? else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            if st.st_dev != root_dev {
+                return Err(cross_dev("removal entry"));
+            }
+            if open_count >= MAX_OPEN_DIRS {
+                // Evict the oldest open ancestor, never the current top frame.
+                let last = stack.len().saturating_sub(1);
+                if let Some(evict) = stack[..last].iter_mut().find(|f| f.fd.is_some()) {
+                    evict.fd = None;
+                    evict.batch = Vec::new();
+                    open_count -= 1;
+                }
+            }
             let cur_fd = match stack.last() {
                 Some(f) => f.fd.as_ref().expect("top frame always open").as_fd(),
                 None => dir,
             };
-            let Some(st) = statat_in_dir(ops, cur_fd, &name, allow_chmod_cur)? else {
-                continue;
-            };
-            if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-                if st.st_dev != root_dev {
-                    return Err(cross_dev("removal entry"));
-                }
-                if open_count >= MAX_OPEN_DIRS {
-                    // Evict the oldest open ancestor, never the current top frame.
-                    let last = stack.len().saturating_sub(1);
-                    if let Some(evict) = stack[..last].iter_mut().find(|f| f.fd.is_some()) {
-                        evict.fd = None;
-                        open_count -= 1;
-                    }
-                }
-                let cur_fd = match stack.last() {
-                    Some(f) => f.fd.as_ref().expect("top frame always open").as_fd(),
-                    None => dir,
-                };
-                let child_fd = open_dir_for_removal(ops, cur_fd, &name)?;
-                let child_st = fstat(&child_fd).map_err(|e| io_err("stating subdirectory", e))?;
-                if child_st.st_dev != root_dev {
-                    return Err(cross_dev("removal subdirectory"));
-                }
-                stack.push(DirFrame { name, ino: child_st.st_ino, fd: Some(child_fd) });
-                open_count += 1;
-                break;
+            let child_fd = open_dir_for_removal(ops, cur_fd, &name)?;
+            let child_st = fstat(&child_fd).map_err(|e| io_err("stating subdirectory", e))?;
+            if child_st.st_dev != root_dev {
+                return Err(cross_dev("removal subdirectory"));
             }
-            unlink_in_dir(ops, cur_fd, &name, AtFlags::empty(), allow_chmod_cur)?;
+            stack.push(DirFrame { name, ino: child_st.st_ino, fd: Some(child_fd), batch: Vec::new() });
+            open_count += 1;
+            continue;
         }
+        unlink_in_dir(ops, cur_fd, &name, AtFlags::empty(), allow_chmod_cur)?;
     }
 }
 
@@ -1257,6 +1253,28 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::CrossesDevices);
         // Nothing was removed because the mount check tripped first.
         assert!(ws.sb.join("import").is_dir());
+    }
+
+    /// A directory of many directories is not listed again from its start after each: the boot
+    /// that removes a cut import has 30 s.
+    #[test]
+    fn a_removal_lists_each_name_about_once() {
+        let ws = TempWs::new("listed");
+        let import = ws.sb.join("import");
+        let mut made = 0;
+        for i in 0..1000 {
+            let d = import.join(format!("work/flat/d{i}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("f"), b"").unwrap();
+            fs::write(import.join(format!("work/flat/f{i}")), b"").unwrap();
+            made += 3;
+        }
+        let (sb, work) = ws.open_fds();
+        LISTED.set(0);
+        assert_eq!(apply(&sb, &work).unwrap(), Applied::Removed);
+        assert!(!import.exists());
+        let listed = LISTED.get();
+        assert!(listed <= made + 10, "{listed} names listed for {made} entries");
     }
 
     #[test]

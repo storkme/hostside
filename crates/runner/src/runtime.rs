@@ -17,7 +17,7 @@ use crate::config::{Config, Slot};
 use crate::error::{ApiError, Conflict, Limit};
 use crate::id::{name_fault, valid_id};
 use crate::jail::Jail;
-use crate::launcher::{BootRequest, Final, Launcher};
+use crate::launcher::{BootError, BootRequest, Final, Launcher};
 use crate::meta::{now_ms, GuestView, LastEnd, Meta, State, Usage, REASON_CRASH, REASON_DEADLINE, REASON_HALT, REASON_KILLED, REASON_RESTART};
 use crate::proxy::Policy;
 use crate::records;
@@ -90,6 +90,27 @@ pub struct CreateReq {
     pub own: Option<OwnPart>,
 }
 
+impl CreateReq {
+    /// The id, the disk, the deadline, and the rest: what a start of the guest would ask.
+    fn into_start(self) -> (String, DiskSpec, i64, StartReq) {
+        let start = StartReq {
+            vcpus: self.vcpus,
+            mem_mib: self.mem_mib,
+            policy: self.policy,
+            deadline_ms: self.deadline_ms,
+            daemon_entrypoint: self.daemon_entrypoint,
+            bundle: self.bundle,
+            cap_enabled: self.cap_enabled,
+            principal: self.principal,
+            grants: self.grants,
+            own_grants: self.own_grants,
+            audit_connections: self.audit_connections,
+            own: self.own,
+        };
+        (self.id, self.disk, self.deadline_ms, start)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StartReq {
     pub vcpus: u32,
@@ -107,6 +128,56 @@ pub struct StartReq {
     /// As `CreateReq::own`: what the start sends is what the session holds (nothing is
     /// restored from the session before).
     pub own: Option<OwnPart>,
+}
+
+/// What one boot runs with, checked, from a create's request or a start's
+/// ([`Runtime::boot_spec`]). What a call works out under its own turn (the slot, the session's
+/// start) is not in it.
+struct BootSpec {
+    vcpus: u32,
+    mem_mib: u32,
+    policy: Policy,
+    /// The request's deadline on the monotonic clock.
+    deadline: Instant,
+    daemon_entrypoint: Option<String>,
+    /// The file of the bundle the request names.
+    bundle: Option<PathBuf>,
+    cap_enabled: bool,
+    /// Some with `cap_enabled` alone.
+    principal: Option<Principal>,
+    grants: serde_json::Value,
+    own_grants: Vec<String>,
+    own: Option<OwnPart>,
+    audit_connections: bool,
+    /// A create's boot: the console starts empty. A start's goes on after the earlier boots'.
+    fresh_console: bool,
+    /// The disk is a new, blank one.
+    new_workspace: bool,
+}
+
+/// Why [`Runtime::register_and_boot`] left no running guest. Its caller holds the slot still.
+enum NotBooted {
+    /// The gateway did not take the registration: the cause, for the log alone, and the answer.
+    Unregistered { cause: String, answer: Box<ApiError> },
+    /// The runner began to stop; the launcher was not asked.
+    Stopping,
+    /// The launcher failed: the disk went into a jail, and a process may have survived.
+    Failed(BootError),
+}
+
+impl NotBooted {
+    /// A process of the boot is still there: its slot, its jail and its disk are its own yet.
+    fn survives(&self) -> bool {
+        matches!(self, NotBooted::Failed(e) if e.survives)
+    }
+
+    fn answer(self) -> ApiError {
+        match self {
+            NotBooted::Unregistered { answer, .. } => *answer,
+            NotBooted::Stopping => ApiError::internal(STOPPING),
+            NotBooted::Failed(e) => ApiError::boot_failed(e.to_string()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -833,47 +904,57 @@ impl Runtime {
         Ok((Some(p), grants))
     }
 
+    /// A request's checks that need no guest, a create's and a start's alike, in their order;
+    /// the deadline is taken on the monotonic clock here. A create's request is given as the
+    /// start it is once it has its disk.
+    fn boot_spec(&self, mut req: StartReq, fresh_console: bool, new_workspace: bool) -> Result<BootSpec, ApiError> {
+        Self::check_names(&req.policy)?;
+        self.check_sizes(req.vcpus, req.mem_mib)?;
+        let bundle = self.resolve_boot_opts(req.daemon_entrypoint.as_deref(), req.bundle.as_deref())?;
+        Self::check_own_grants(&mut req.own_grants, &req.grants, req.cap_enabled, req.own.is_some())?;
+        let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
+        let deadline = Self::deadline_at(req.deadline_ms)?;
+        Ok(BootSpec {
+            vcpus: req.vcpus,
+            mem_mib: req.mem_mib,
+            policy: req.policy,
+            deadline,
+            daemon_entrypoint: req.daemon_entrypoint,
+            bundle,
+            cap_enabled: req.cap_enabled,
+            principal,
+            grants,
+            own_grants: req.own_grants,
+            own: req.own,
+            audit_connections: req.audit_connections,
+            fresh_console,
+            new_workspace,
+        })
+    }
+
     /// Boots a guest on its disk with its slot: the record's `starting` is the caller's, and
     /// the `running` one is written here, with `session_start_ms`, the start the caller checked
     /// the deadline against. On a failure the launcher has removed what it made; the caller
     /// decides what else goes.
-    #[allow(clippy::too_many_arguments)]
-    async fn boot(
-        self: &Arc<Self>,
-        guest: &Arc<Guest>,
-        slot: Slot,
-        vcpus: u32,
-        mem_mib: u32,
-        policy: &Policy,
-        deadline: Instant,
-        session_start_ms: i64,
-        daemon_entrypoint: Option<String>,
-        bundle: Option<&Path>,
-        cap_enabled: bool,
-        principal: Option<Principal>,
-        grants: serde_json::Value,
-        own_grants: Vec<String>,
-        fresh_console: bool,
-        audit_connections: bool,
-        new_workspace: bool,
-    ) -> Result<(), crate::launcher::BootError> {
+    async fn boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, spec: BootSpec, session_start_ms: i64) -> Result<(), BootError> {
+        let deadline = spec.deadline;
         let req = BootRequest {
             id: &guest.id,
             slot,
-            vcpus,
-            mem_mib,
-            policy,
+            vcpus: spec.vcpus,
+            mem_mib: spec.mem_mib,
+            policy: &spec.policy,
             ready_timeout: self.cfg.limits.ready_timeout(),
             disk: &guest.disk,
             disk_size_bytes: guest.meta().disk_size_bytes,
-            daemon_entrypoint,
-            bundle,
-            cap_enabled,
-            audit_connections,
+            daemon_entrypoint: spec.daemon_entrypoint,
+            bundle: spec.bundle.as_deref(),
+            cap_enabled: spec.cap_enabled,
+            audit_connections: spec.audit_connections,
             console_lock: guest.console_lock.clone(),
             image: &self.cfg.image,
-            fresh_console,
-            new_workspace,
+            fresh_console: spec.fresh_console,
+            new_workspace: spec.new_workspace,
         };
         let booted = self.launcher.boot(req).await?;
         let booted_image = booted.image.clone();
@@ -888,10 +969,10 @@ impl Runtime {
             started: booted.started,
             deadline: deadline_tx,
             done: done_tx,
-            cap_enabled,
-            principal,
-            grants: Mutex::new(grants),
-            own_grants: Mutex::new(own_grants),
+            cap_enabled: spec.cap_enabled,
+            principal: spec.principal,
+            grants: Mutex::new(spec.grants),
+            own_grants: Mutex::new(spec.own_grants),
             session,
             audit_connections: booted.audit_connections,
         });
@@ -899,8 +980,8 @@ impl Runtime {
             m.state = State::Running;
             m.session = Some(session);
             m.audit_connections = booted.audit_connections;
-            m.vcpus = vcpus;
-            m.mem_mib = mem_mib;
+            m.vcpus = spec.vcpus;
+            m.mem_mib = spec.mem_mib;
             m.session_start_ms = session_start_ms;
             m.started_ms = Some(now_ms());
             m.boot_ms = Some(booted.boot_ms);
@@ -947,6 +1028,63 @@ impl Runtime {
             guest.persist();
         }
         Ok(())
+    }
+
+    /// The one way to a running guest, for a create and a start whose guest has its turn held,
+    /// its slot and its `starting` record: the slot registered at the gateway (with
+    /// capabilities), a last look at the runner's stop, the boot. A boot that fails has its
+    /// registration cleared here, survivor or not; everything else is the caller's to undo.
+    async fn register_and_boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, mut spec: BootSpec, session_start_ms: i64) -> Result<(), NotBooted> {
+        let cap_enabled = spec.cap_enabled;
+        if cap_enabled {
+            let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
+            let cap_uid = slot.cap_uid.expect("checked in Config::check");
+            let sent_own = spec.own.is_some();
+            let own = OwnArg::Replace(spec.own.take(), spec.own_grants.clone());
+            if let Err(e) = reg.set(slot.n, cap_uid, spec.principal.clone().unwrap(), spec.grants.clone(), own).await {
+                // The cause stays in the log. The client's answer is the same,
+                // but for a grant of this call's own `grants` that the gateway
+                // refused: that grant and the gateway's word are the answer.
+                return Err(NotBooted::Unregistered { cause: e.to_string(), answer: Box::new(Self::registration_failed(e, &spec.grants, sent_own)) });
+            }
+        }
+        // The last look before the boot, after the waits for a create's disk and the gateway. A
+        // slot registered is not cleared here: the runner's exit ends the connection that holds it.
+        if self.is_stopping() {
+            return Err(NotBooted::Stopping);
+        }
+        let booted = self.boot(guest, slot, spec, session_start_ms).await;
+        if booted.is_err() && cap_enabled {
+            if let Some(reg) = &self.cap_registry {
+                let _ = reg.clear(slot.n).await;
+            }
+        }
+        booted.map_err(NotBooted::Failed)
+    }
+
+    /// A start that did not come to a running guest, undone, whatever it failed at: the guest is
+    /// `stopped`, and its slot is free last, once the record says so and the disk is taken back.
+    /// Where the boot's process survived SIGKILL the slot stays taken, the record says which (a
+    /// restart keeps it), and the disk is left as it is.
+    fn undo_start(&self, guest: &Guest, slot: Slot, why: &NotBooted) {
+        let survives = why.survives();
+        guest.update(|m| {
+            m.state = State::Stopped;
+            if !survives {
+                m.slot = None;
+            }
+        });
+        guest.persist();
+        if survives {
+            return;
+        }
+        // Only a disk the launcher was given can be in a jail.
+        if matches!(why, NotBooted::Failed(_)) {
+            if let Err(error) = Jail::park_disk(&guest.disk) {
+                tracing::warn!(id = guest.id.as_str(), %error, "the disk was not taken back after the failed start");
+            }
+        }
+        self.free_slot(slot.n, &guest.id);
     }
 
     /// A registration's failure as the call's answer. A grant the gateway
@@ -996,23 +1134,19 @@ impl Runtime {
         Ok(())
     }
 
-    pub async fn create(self: &Arc<Self>, mut req: CreateReq) -> Result<GuestView, ApiError> {
-        if !valid_id(&req.id) {
+    pub async fn create(self: &Arc<Self>, req: CreateReq) -> Result<GuestView, ApiError> {
+        let (id, disk, deadline_ms, req) = req.into_start();
+        if !valid_id(&id) {
             return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
         }
-        Self::check_names(&req.policy)?;
-        self.check_sizes(req.vcpus, req.mem_mib)?;
-        let bundle_path = self.resolve_boot_opts(req.daemon_entrypoint.as_deref(), req.bundle.as_deref())?;
-        Self::check_own_grants(&mut req.own_grants, &req.grants, req.cap_enabled, req.own.is_some())?;
-        let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
         // The deadline is taken now, on the monotonic clock, before anything is made.
-        let deadline = Self::deadline_at(req.deadline_ms)?;
+        let spec = self.boot_spec(req, true, matches!(disk, DiskSpec::New(_)))?;
         let now = now_ms();
-        self.check_lifetime(req.deadline_ms, now)?;
-        if self.guests.read().unwrap().contains_key(&req.id) {
+        self.check_lifetime(deadline_ms, now)?;
+        if self.guests.read().unwrap().contains_key(&id) {
             return Err(ApiError::exists("a guest of this id is already there"));
         }
-        let size = match &req.disk {
+        let size = match &disk {
             DiskSpec::New(mib) => {
                 if *mib == 0 {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
@@ -1044,11 +1178,11 @@ impl Runtime {
                 *mib as u64 * 1024 * 1024
             }
         };
-        let dir = self.cfg.state_dir.join("vms").join(&req.id);
-        let mut meta = Meta::new(&req.id, req.vcpus, req.mem_mib, size);
+        let dir = self.cfg.state_dir.join("vms").join(&id);
+        let mut meta = Meta::new(&id, spec.vcpus, spec.mem_mib, size);
         meta.state = State::Starting;
         meta.session_start_ms = now;
-        let guest = Arc::new(Guest::new(&req.id, dir.clone(), meta));
+        let guest = Arc::new(Guest::new(&id, dir.clone(), meta));
         // Its turn, taken before anyone else can see it: the create's whole way is under it, the
         // undo of a failure too, so whoever takes the turn of a guest that is `starting` and has
         // no session knows that the call which set it is gone (`clear_unfinished_start`).
@@ -1073,9 +1207,9 @@ impl Runtime {
                 let map = self.guests.read().unwrap();
                 if self.is_stopping() {
                     Some(ApiError::internal(STOPPING))
-                } else if map.contains_key(&req.id) {
+                } else if map.contains_key(&id) {
                     Some(ApiError::exists("a guest of this id is already there"))
-                } else if self.slot_kept_by(&req.id) {
+                } else if self.slot_kept_by(&id) {
                     // A slot kept under this id, with no guest of it in the map, is an earlier
                     // guest's whose process survived SIGKILL. Judged under the map's lock and
                     // the pool's: a create of the same id that is under way has its claim in
@@ -1090,9 +1224,9 @@ impl Runtime {
                 self.unreserve(size);
                 return Err(e);
             }
-            if let Err(e) = crate::kept::remove(&self.cfg.state_dir, &req.id) {
+            if let Err(e) = crate::kept::remove(&self.cfg.state_dir, &id) {
                 self.unreserve(size);
-                tracing::error!(id = %req.id, error = %e, "an earlier guest's kept console would not go: the create is refused");
+                tracing::error!(id = %id, error = %e, "an earlier guest's kept console would not go: the create is refused");
                 return Err(ApiError::internal("a console kept of an earlier guest of this id could not be removed"));
             }
             let mut map = self.guests.write().unwrap();
@@ -1101,12 +1235,12 @@ impl Runtime {
                 self.unreserve(size);
                 return Err(ApiError::internal(STOPPING));
             }
-            if map.contains_key(&req.id) {
+            if map.contains_key(&id) {
                 drop(map);
                 self.unreserve(size);
                 return Err(ApiError::exists("a guest of this id is already there"));
             }
-            map.insert(req.id.clone(), guest.clone());
+            map.insert(id.clone(), guest.clone());
         }
         self.unreserve(size);
         // From here every failure undoes the claim, the slot, and what was made of the directory
@@ -1118,10 +1252,10 @@ impl Runtime {
             }
             rt.remove_exact(&guest);
             if let Some(slot) = slot {
-                rt.free_slot(slot.n, &req.id);
+                rt.free_slot(slot.n, &id);
             }
         };
-        let slot = match self.take_slot(&req.id, req.mem_mib, req.cap_enabled) {
+        let slot = match self.take_slot(&id, spec.mem_mib, spec.cap_enabled) {
             Ok(slot) => slot,
             Err(e) => {
                 undo(self, None, false);
@@ -1136,7 +1270,7 @@ impl Runtime {
         // A runner that dies from here finds a `starting` record and its slot.
         guest.update(|m| m.slot = Some(slot.n));
         guest.persist();
-        let made = match self.make_disk(&req.disk, &guest.disk).await {
+        let made = match self.make_disk(&disk, &guest.disk).await {
             Ok(n) => n,
             Err(e) => {
                 undo(self, Some(slot), true);
@@ -1159,93 +1293,48 @@ impl Runtime {
             }
             guest.persist();
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= spec.deadline {
             undo(self, Some(slot), true);
             return Err(ApiError::deadline_passed("the deadline passed while the disk was made"));
         }
-        let sent_own = req.own.is_some();
-        if req.cap_enabled {
-            let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
-            let cap_uid = slot.cap_uid.expect("checked in Config::check");
-            if let Err(e) = reg
-                .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone(), OwnArg::Replace(req.own, req.own_grants.clone()))
-                .await
-            {
-                // The cause stays in the log. The client's answer is the same,
-                // but for a grant of this call's own `grants` that the gateway
-                // refused: that grant and the gateway's word are the answer.
-                tracing::error!(id = %req.id, slot = slot.n, error = %e, "capability registration failed");
-                undo(self, Some(slot), true);
-                return Err(Self::registration_failed(e, &grants, sent_own));
-            }
-        }
-        // The last look before the boot, after the waits for the disk and the gateway. A slot
-        // registered is not cleared here: the runner's exit ends the connection that holds it.
-        if self.is_stopping() {
-            undo(self, Some(slot), true);
-            return Err(ApiError::internal(STOPPING));
-        }
-        let booted = self
-            .boot(
-                &guest,
-                slot,
-                req.vcpus,
-                req.mem_mib,
-                &req.policy,
-                deadline,
-                now,
-                req.daemon_entrypoint,
-                bundle_path.as_deref(),
-                req.cap_enabled,
-                principal,
-                grants,
-                req.own_grants,
-                true, // a create's boot: the console starts empty
-                req.audit_connections,
-                matches!(req.disk, DiskSpec::New(_)),
-            )
-            .await;
-        if booted.is_err() && req.cap_enabled {
-            if let Some(reg) = &self.cap_registry {
-                let _ = reg.clear(slot.n).await;
-            }
-        }
-        match booted {
+        match self.register_and_boot(&guest, slot, spec, now).await {
             Ok(()) => {
-                tracing::info!(id = %req.id, slot = slot.n, "created");
+                tracing::info!(id = %id, slot = slot.n, "created");
                 Ok(guest.view())
             }
-            Err(e) if e.survives => {
-                // Its process survived SIGKILL: the slot stays taken (a create of this id is
-                // `conflict` until a restart), and its directory stays as it is: the record
-                // (`starting`, its slot) is what tells a restart which slot that process holds,
-                // where `/proc` does not, and the disk is still linked into the live jail.
-                tracing::error!(id = %req.id, slot = slot.n, error = %e, "the boot failed and its process lives: the slot stays taken, the record kept");
-                undo(self, None, false);
-                Err(ApiError::boot_failed(e.to_string()))
-            }
-            Err(e) => {
-                // Its console before its directory goes, and while the guest is still in the map
-                // (as a delete does): why a boot failed is often said there alone. The text stays
-                // in that file: a guest may have written it (G-9).
-                match self.keep_console(&req.id, &dir, &guest.console_lock, None) {
-                    Some(kept) => tracing::warn!(id = %req.id, error = %e, console = %kept.display(), "the boot failed: the disk and the record are removed, the console is kept"),
-                    None => tracing::warn!(id = %req.id, error = %e, "the boot failed: the disk and the record are removed, no console is kept"),
+            Err(why) => {
+                match &why {
+                    NotBooted::Unregistered { cause, .. } => tracing::error!(id = %id, slot = slot.n, error = %cause, "capability registration failed"),
+                    NotBooted::Stopping => {}
+                    // Its process survived SIGKILL: the slot stays taken (a create of this id is
+                    // `conflict` until a restart), and its directory stays as it is: the record
+                    // (`starting`, its slot) is what tells a restart which slot that process holds,
+                    // where `/proc` does not, and the disk is still linked into the live jail.
+                    NotBooted::Failed(e) if e.survives => {
+                        tracing::error!(id = %id, slot = slot.n, error = %e, "the boot failed and its process lives: the slot stays taken, the record kept");
+                    }
+                    // Its console before its directory goes, and while the guest is still in the map
+                    // (as a delete does): why a boot failed is often said there alone. The text stays
+                    // in that file: a guest may have written it (G-9).
+                    NotBooted::Failed(e) => match self.keep_console(&id, &dir, &guest.console_lock, None) {
+                        Some(kept) => tracing::warn!(id = %id, error = %e, console = %kept.display(), "the boot failed: the disk and the record are removed, the console is kept"),
+                        None => tracing::warn!(id = %id, error = %e, "the boot failed: the disk and the record are removed, no console is kept"),
+                    },
                 }
-                undo(self, Some(slot), true);
-                Err(ApiError::boot_failed(e.to_string()))
+                if why.survives() {
+                    undo(self, None, false);
+                } else {
+                    undo(self, Some(slot), true);
+                }
+                Err(why.answer())
             }
         }
     }
 
-    pub async fn start(self: &Arc<Self>, id: &str, mut req: StartReq) -> Result<GuestView, ApiError> {
+    pub async fn start(self: &Arc<Self>, id: &str, req: StartReq) -> Result<GuestView, ApiError> {
         let guest = self.get(id)?;
-        Self::check_names(&req.policy)?;
-        self.check_sizes(req.vcpus, req.mem_mib)?;
-        let bundle_path = self.resolve_boot_opts(req.daemon_entrypoint.as_deref(), req.bundle.as_deref())?;
-        Self::check_own_grants(&mut req.own_grants, &req.grants, req.cap_enabled, req.own.is_some())?;
-        let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
-        let deadline = Self::deadline_at(req.deadline_ms)?;
+        let deadline_ms = req.deadline_ms;
+        let spec = self.boot_spec(req, false, false)?;
         let _turn = self.turn_of(&guest).await?;
         // Under the turn: the stop takes this turn after marking, so a start that reads no mark
         // here has booted before the stop looks at the guest.
@@ -1261,7 +1350,7 @@ impl Runtime {
         if guest.meta().sealed {
             return Err(ApiError::conflict(Conflict::Sealed, "the guest is sealed: it never starts again"));
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= spec.deadline {
             return Err(ApiError::deadline_in_the_past());
         }
         // A session starts here, as at a create: its deadline is bounded from now, and the
@@ -1270,7 +1359,7 @@ impl Runtime {
         // with the `running` record: a start that fails, at whatever step, leaves the record of
         // the session before, as a start that never finished does.
         let now = now_ms();
-        self.check_lifetime(req.deadline_ms, now)?;
+        self.check_lifetime(deadline_ms, now)?;
         if self.slot_kept_by(id) {
             return Err(ApiError::slot_kept("a process of this guest's last session survived SIGKILL: its slot and jail stay until the runner restarts"));
         }
@@ -1279,7 +1368,7 @@ impl Runtime {
         if disk_size > u64::from(self.cfg.limits.disk_mib_max) * 1024 * 1024 {
             return Err(ApiError::disk_too_big(disk_size.div_ceil(1 << 20), self.cfg.limits.disk_mib_max));
         }
-        let slot = self.take_slot(id, req.mem_mib, req.cap_enabled)?;
+        let slot = self.take_slot(id, spec.mem_mib, spec.cap_enabled)?;
         // The record says `starting` and which slot before the first wait: a start that ends
         // half-way leaves a slot that its record accounts for (`clear_unfinished_start`).
         guest.update(|m| {
@@ -1287,83 +1376,19 @@ impl Runtime {
             m.slot = Some(slot.n);
         });
         guest.persist();
-        if req.cap_enabled {
-            let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
-            let cap_uid = slot.cap_uid.expect("checked in Config::check");
-            let sent_own = req.own.is_some();
-            if let Err(e) = reg
-                .set(slot.n, cap_uid, principal.clone().unwrap(), grants.clone(), OwnArg::Replace(req.own, req.own_grants.clone()))
-                .await
-            {
-                // The cause stays in the log. The client's answer is the same,
-                // but for a grant of this call's own `grants` that the gateway
-                // refused: that grant and the gateway's word are the answer.
-                tracing::error!(id, slot = slot.n, error = %e, "capability registration failed");
-                guest.update(|m| {
-                    m.state = State::Stopped;
-                    m.slot = None;
-                });
-                guest.persist();
-                self.free_slot(slot.n, id);
-                return Err(Self::registration_failed(e, &grants, sent_own));
-            }
-        }
-        // As a create's last look: the gateway may have taken a while.
-        if self.is_stopping() {
-            guest.update(|m| {
-                m.state = State::Stopped;
-                m.slot = None;
-            });
-            guest.persist();
-            self.free_slot(slot.n, id);
-            return Err(ApiError::internal(STOPPING));
-        }
-        let booted = self
-            .boot(
-                &guest,
-                slot,
-                req.vcpus,
-                req.mem_mib,
-                &req.policy,
-                deadline,
-                now,
-                req.daemon_entrypoint,
-                bundle_path.as_deref(),
-                req.cap_enabled,
-                principal,
-                grants,
-                req.own_grants,
-                false, // a start's: the console goes on after the earlier boots'
-                req.audit_connections,
-                false,
-            )
-            .await;
-        if booted.is_err() && req.cap_enabled {
-            if let Some(reg) = &self.cap_registry {
-                let _ = reg.clear(slot.n).await;
-            }
-        }
-        match booted {
+        match self.register_and_boot(&guest, slot, spec, now).await {
             Ok(()) => {
                 tracing::info!(id, slot = slot.n, "started");
                 Ok(guest.view())
             }
-            Err(e) => {
-                tracing::warn!(id, error = %e, survives = e.survives, "the boot failed: the guest stays stopped");
-                guest.update(|m| {
-                    m.state = State::Stopped;
-                    if !e.survives {
-                        m.slot = None; // kept otherwise: its process lives, and a restart keeps the slot
-                    }
-                });
-                guest.persist();
-                if !e.survives {
-                    if let Err(error) = Jail::park_disk(&guest.disk) {
-                        tracing::warn!(id, %error, "the disk was not taken back after the failed start");
-                    }
-                    self.free_slot(slot.n, id);
+            Err(why) => {
+                match &why {
+                    NotBooted::Unregistered { cause, .. } => tracing::error!(id, slot = slot.n, error = %cause, "capability registration failed"),
+                    NotBooted::Stopping => {}
+                    NotBooted::Failed(e) => tracing::warn!(id, error = %e, survives = e.survives, "the boot failed: the guest stays stopped"),
                 }
-                Err(ApiError::boot_failed(e.to_string()))
+                self.undo_start(&guest, slot, &why);
+                Err(why.answer())
             }
         }
     }

@@ -1485,7 +1485,7 @@ async fn a_create_whose_deadline_passes_while_the_disk_is_made_makes_nothing() {
     let mut limits = Limits::default();
     limits.halt_grace_secs = 1;
     limits.halt_ack_secs = 1;
-    let (_dir, _rt, fake, _server, sock) = setup("late", limits, None);
+    let (dir, rt, fake, _server, sock) = setup("late", limits, None);
     let (status, _) = create(&sock, "src", now_ms() + 60_000);
     assert_eq!(status, 201);
     // A deadline in the past when the call arrives is `bad_request`, as before.
@@ -1506,6 +1506,8 @@ async fn a_create_whose_deadline_passes_while_the_disk_is_made_makes_nothing() {
     assert_eq!(stop.await.unwrap(), 200, "the stop went on and ended its guest");
     let (status, _, _) = http(&sock, "GET", "/v1/vms/dst", None, &[]);
     assert_eq!(status, 404, "nothing was kept of the late copy");
+    assert!(!dir.path().join("state/vms/dst").exists());
+    assert_eq!(rt.slots_free(), 2, "its slot is free, and so is the source's");
     let v = get(&sock, "src");
     assert_eq!(v["state"], "stopped", "the source is as the stop left it");
 }

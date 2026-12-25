@@ -503,6 +503,9 @@ pub struct Fake {
     pub deaf_tunnel: bool,
     /// The bytes of tunnel data read after a `deaf_tunnel` ended.
     pub tunnel_taken: usize,
+    /// Set: a `connect` is not answered; the connection is handed to the test, which answers
+    /// and speaks the guest's frames itself, and holds it until it drops the sender beside it.
+    pub tunnel_to: Option<std::sync::mpsc::Sender<(std::os::unix::net::UnixStream, std::sync::mpsc::Sender<()>)>>,
     /// Set: a command's follow answers a `ty::ERROR` frame whose payload is not
     /// `proto::Error` JSON (a guest's `error` frame the broker cannot read), instead of the
     /// command's `exit`.
@@ -668,6 +671,7 @@ impl Default for Fake {
             deaf_after_ready: false,
             deaf_tunnel: false,
             tunnel_taken: 0,
+            tunnel_to: None,
             oom_next: false,
             capped_next: false,
             split_utf8: false,

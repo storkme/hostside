@@ -1092,6 +1092,14 @@ fn connect(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::Connect) 
     if std::mem::take(&mut f.lock().unwrap_or_else(|e| e.into_inner()).refuse_next_connect) {
         return refuse(f, vm, stream, code::REFUSED, "connect target refused by guest");
     }
+    let test = f.lock().unwrap_or_else(|e| e.into_inner()).tunnel_to.clone();
+    if let Some(test) = test {
+        let (held, until) = std::sync::mpsc::channel();
+        if test.send((stream.try_clone().unwrap(), held)).is_ok() {
+            let _ = until.recv();
+        }
+        return;
+    }
     if f.lock().unwrap_or_else(|e| e.into_inner()).deaf_tunnel {
         // The tunnel is taken and nothing of it is ever read.
         let _ = send_json(f, vm, stream, ty::OK, &Ok::default());

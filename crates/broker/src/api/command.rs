@@ -7,16 +7,18 @@ use crate::audit::kind;
 use crate::db::{CmdRow, CommandEnd, Row};
 use crate::error::BrokerError;
 use crate::runner::RunnerError;
-use crate::{now, rfc3339_ms, rules, App};
+use crate::rules::{self, CommandPlan};
+use crate::{now, rfc3339_ms, App, WatchSlot};
 use axum::body::Body;
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hostside_proto::proto::{self, ty};
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::error;
 
 /// `?wait=<s>` on a command: at most this many seconds.
@@ -81,88 +83,18 @@ pub(super) async fn command(
         db.insert_command(&cid, row.id, &sid, now(), started_ms, timeout_at, kind)?;
         (cid, starting)
     };
-    // Its audit row, written once the guest's agent is open and before the
-    // exec is sent: the broker's own checks have passed by then (a
-    // secret-shaped argument was refused by `plan_command`, and a guest that
-    // would not open leaves only the refusal's code, `serve`), and from the
-    // first byte sent a command that may have run is recorded. Its env by its
-    // names; what a client supplies is bounded (`audit::argv`, `audit::put`).
-    // An end already recorded (a stop raced it) is in it from the first; a
-    // later one is filled in by `App::end_command`, under the same lock. The
-    // agent's answer sets the outcome below if it is a refusal or never came
-    // whole.
-    let written = std::sync::atomic::AtomicBool::new(false);
-    let write_row = || {
-        if written.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let mut details = serde_json::Map::new();
-        details.insert("cmd".into(), json!(cid));
-        match &plan.secret {
-            Some(found) => {
-                // A trusted client's shape: each matching span of `argv` is `[secret]`
-                // before the row is cut to its bound, so the audit holds none.
-                let argv = app.secrets.redact_argv(&plan.argv);
-                details.extend(crate::audit::argv(&argv));
-                crate::audit::secret_found(&mut details, found);
-            }
-            None => details.extend(crate::audit::argv(&plan.argv)),
-        }
-        crate::audit::put(&mut details, "cwd", &cwd);
-        details.insert("root".into(), json!(plan.sudo));
-        crate::audit::env_names(plan.env.keys(), &mut details);
-        if !plan.secret_env_used.is_empty() {
-            // Names only: the value of an exempt name is never kept.
-            details.insert("secret_env_allowed".into(), json!(plan.secret_env_used));
-        }
-        details.insert("detach".into(), json!(plan.detach));
-        details.insert("timeout_ms".into(), json!(plan.timeout_ms));
-        let db = app.db();
-        if let Some(c) = db.command_on(&cid, row.id).ok().flatten().filter(|c| c.status != "running") {
-            details.extend(crate::audit::command_end(&c));
-        }
-        App::audit_in(&db, &ctx.client, Some(&row.name), kind::COMMAND, Some(&cid), Value::Object(details));
-    };
-    // The create's env under the command's.
-    let mut env = row.env_map();
-    for (k, v) in &plan.env {
-        env.insert(k.clone(), json!(v));
-    }
-    let env: std::collections::BTreeMap<String, String> =
-        env.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect();
-    let mut exec = proto::Exec {
-        argv: plan.argv.clone(),
-        env,
-        cwd: cwd.clone(),
-        uid: if plan.sudo { 0 } else { 1000 },
-        // A guest whose workspace is not rw takes a plain exec (attached only).
-        id: rw.then_some(cid.clone()),
-        detach: rw,
-    };
-    // A command being started changes something: never raced with a hang-up
-    // (the stream is dropped with the client; the watcher keeps the record).
-    let sent = std::sync::atomic::AtomicBool::new(false);
-    let attempt = |exec: proto::Exec| {
-        let (write_row, sent) = (&write_row, &sent);
-        async move {
-            let mut ag = open_agent_raw(app, row).await?;
-            // From here the agent may have spawned it, whatever comes back.
-            write_row();
-            sent.store(true, Ordering::SeqCst);
-            ag.send_json(ty::EXEC, &exec).await?;
-            let started = ag.expect_within(crate::agent::ANSWER_TIMEOUT, ty::STARTED, |_, _| Ok(())).await?;
-            Ok::<_, AgentError>((ag, started))
-        }
-    };
+    // A guest whose workspace is not rw takes a plain exec (attached only).
+    let mut exec = exec_of(row, &plan, &cwd, rw.then_some(cid.clone()));
+    let start = Start { ctx, row, plan: &plan, cid: &cid, cwd: &cwd, audited: AtomicBool::new(false), sent: AtomicBool::new(false) };
     let mut started = if at_bound {
         // A detach is recorded and answered as the agent's own refusal is. An attached
         // command's row waits, as ever, for the agent to be open (its plain exec, below).
         if plan.detach {
-            write_row();
+            start.write_row();
         }
         Err(AgentError::Refused { code: proto::code::TOO_MANY.into(), message: String::new() })
     } else {
-        meta.timings.timed("exec", attempt(exec.clone())).await
+        meta.timings.timed("exec", start.attempt(&exec)).await
     };
     // Eight detached commands run in the guest already: an attached command
     // still runs, as a plain exec (its connection is its life, so a client
@@ -174,83 +106,23 @@ pub(super) async fn command(
         exec.id = None;
         exec.detach = false;
         watch = None;
-        sent.store(false, Ordering::SeqCst);
+        start.sent.store(false, Ordering::SeqCst);
         if kind != "plain" {
             if let Err(e) = app.db().mark_plain(&cid, row.id) {
                 error!(target: LOG, error = %e, cmd = %cid, "a plain command was not recorded as one");
             }
         }
-        started = meta.timings.timed("exec", attempt(exec.clone())).await;
+        started = meta.timings.timed("exec", start.attempt(&exec)).await;
     }
-    meta.audited = written.load(Ordering::SeqCst);
+    meta.audited = start.audited.load(Ordering::SeqCst);
     let ag = match started {
-        Ok((ag, _)) => ag,
+        Ok(ag) => ag,
         // The agent could not spawn the command: the command's exit (a null
         // code, `finished`), not a refusal.
         Err(AgentError::Refused { code, .. }) if code == proto::code::SPAWN => {
-            app.end_command(&cid, &CommandEnd::NotSpawned);
-            let line = exit_line(None, None, Some(0));
-            if plan.detach {
-                app.notice(&ctx.client, json!({"type": "done", "action": "cmd_finished", "sandbox": row.name, "cmd": cid, "exit_code": null, "timed_out": false}));
-                return Ok(with_command_id(Json(json!({"id": cid, "status": "finished", "exit_code": null, "timed_out": false})).into_response(), &cid));
-            }
-            return Ok(with_command_id(one_line(ctx, row, n, slot.unwrap(), line), &cid));
+            return Ok(with_command_id(start.not_spawned(n, slot), &cid));
         }
-        // Nothing ran if the exec was never sent (the guest would not open:
-        // the command is forgotten, its id is not given out again, and only
-        // the refusal's code is kept, `serve`), or if the agent refused it
-        // (eight run already, the guest went): the row, written when the exec
-        // was sent, says `refused: <code>`. Any other failure after the exec
-        // was sent (the connection broke, a frame was bad) leaves it unknown
-        // whether it ran: the row says `unknown`, never that nothing did.
-        Err(e) => {
-            let by_agent = match &e {
-                AgentError::Refused { code, .. } => Some(crate::audit::refused(code)),
-                _ => None,
-            };
-            // A frame the broker could not even build (the request's command does not fit in
-            // one frame) wrote no byte to the guest: nothing can have run.
-            let may_have_run = sent.load(Ordering::SeqCst) && !matches!(e, AgentError::OutgoingTooLarge);
-            // The exec was sent and the agent never said `started`: the guest may have run it
-            // (a slow start, or an agent that starts it and says nothing). A kept command
-            // (the agent's own, with an id) is not forgotten: it is watched and its timeout
-            // armed like any other, and the broker asks the agent to end it (SIGKILL), best
-            // effort. The row says what happened to it (`running` until the watcher hears
-            // its exit, `finished` by SIGKILL, or `lost`), and its audit outcome is `unknown`.
-            // A plain exec has no id to keep: its connection is dropped here, which ends it.
-            let kept = may_have_run && exec.detach && matches!(e, AgentError::TimedOut(_));
-            let err = on_guest(app, e, row, "a command");
-            if kept {
-                if let Ok(Some(cmd)) = app.db().command_on(&cid, row.id) {
-                    if let Some(at) = cmd.timeout_at {
-                        app.arm_timeout(&cid, row.id, at, false);
-                    }
-                }
-                if let Some(w) = watch.take() {
-                    app.spawn_watcher(ctx.client.to_string(), row.clone(), cid.clone(), false, w);
-                }
-                kill_quietly(app, row, &cid);
-            }
-            {
-                let db = app.db();
-                if !kept {
-                    if let Err(e) = db.forget_command(&cid, row.id) {
-                        error!(target: LOG, error = %e, cmd = %cid, "a refused command was not forgotten");
-                    }
-                }
-                if meta.audited {
-                    let outcome = by_agent.unwrap_or_else(|| {
-                        if may_have_run { crate::audit::UNKNOWN.to_string() } else { crate::audit::refused(err.code) }
-                    });
-                    let mut end = serde_json::Map::new();
-                    end.insert("outcome".into(), json!(outcome));
-                    if let Err(e) = db.audit_end(&cid, &end) {
-                        error!(target: LOG, kind = kind::COMMAND, error = %e, "an audit row's outcome was not stored");
-                    }
-                }
-            }
-            return Err(err);
-        }
+        Err(e) => return Err(start.not_started(e, exec.detach, &mut watch)),
     };
     // The agent took the command: its timeout is armed, and one the agent keeps is watched.
     let cmd = app.db().command_on(&cid, row.id)?.ok_or_else(BrokerError::internal)?;
@@ -270,6 +142,160 @@ pub(super) async fn command(
         }
     }
     Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), Kind::Cmd { plain: !exec.detach }, None), &cid))
+}
+
+/// A command's start, from its row in the table to the agent's answer.
+struct Start<'a> {
+    ctx: &'a Ctx,
+    row: &'a Row,
+    plan: &'a CommandPlan,
+    cid: &'a str,
+    cwd: &'a str,
+    /// Its audit row is written.
+    audited: AtomicBool,
+    /// The exec was sent: the agent may have spawned it.
+    sent: AtomicBool,
+}
+
+impl Start<'_> {
+    /// Its audit row, written once the guest's agent is open and before the
+    /// exec is sent: the broker's own checks have passed by then (a
+    /// secret-shaped argument was refused by `plan_command`, and a guest that
+    /// would not open leaves only the refusal's code, `serve`), and from the
+    /// first byte sent a command that may have run is recorded. Its env by its
+    /// names; what a client supplies is bounded (`audit::argv`, `audit::put`).
+    /// An end already recorded (a stop raced it) is in it from the first; a
+    /// later one is filled in by `App::end_command`, under the same lock. The
+    /// agent's answer sets the outcome (`not_started`) if it is a refusal or never
+    /// came whole.
+    fn write_row(&self) {
+        if self.audited.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut details = serde_json::Map::new();
+        details.insert("cmd".into(), json!(self.cid));
+        match &self.plan.secret {
+            Some(found) => {
+                // A trusted client's shape: each matching span of `argv` is `[secret]`
+                // before the row is cut to its bound, so the audit holds none.
+                let argv = self.ctx.app.secrets.redact_argv(&self.plan.argv);
+                details.extend(crate::audit::argv(&argv));
+                crate::audit::secret_found(&mut details, found);
+            }
+            None => details.extend(crate::audit::argv(&self.plan.argv)),
+        }
+        crate::audit::put(&mut details, "cwd", self.cwd);
+        details.insert("root".into(), json!(self.plan.sudo));
+        crate::audit::env_names(self.plan.env.keys(), &mut details);
+        if !self.plan.secret_env_used.is_empty() {
+            // Names only: the value of an exempt name is never kept.
+            details.insert("secret_env_allowed".into(), json!(self.plan.secret_env_used));
+        }
+        details.insert("detach".into(), json!(self.plan.detach));
+        details.insert("timeout_ms".into(), json!(self.plan.timeout_ms));
+        let db = self.ctx.app.db();
+        if let Some(c) = db.command_on(self.cid, self.row.id).ok().flatten().filter(|c| c.status != "running") {
+            details.extend(crate::audit::command_end(&c));
+        }
+        App::audit_in(&db, &self.ctx.client, Some(&self.row.name), kind::COMMAND, Some(self.cid), Value::Object(details));
+    }
+
+    /// The agent opened and asked to run it, up to its `started`. A command being started
+    /// changes something: never raced with a hang-up (the stream is dropped with the client;
+    /// the watcher keeps the record).
+    async fn attempt(&self, exec: &proto::Exec) -> Result<Agent, AgentError> {
+        let mut ag = open_agent_raw(&self.ctx.app, self.row).await?;
+        // From here the agent may have spawned it, whatever comes back.
+        self.write_row();
+        self.sent.store(true, Ordering::SeqCst);
+        ag.send_json(ty::EXEC, exec).await?;
+        ag.expect_within(crate::agent::ANSWER_TIMEOUT, ty::STARTED, |_, _| Ok(())).await?;
+        Ok(ag)
+    }
+
+    /// The answer to a command the agent could not spawn: its end, a null exit code.
+    fn not_spawned(&self, bytes_in: u64, slot: Option<OwnedSemaphorePermit>) -> Response {
+        let (ctx, cid) = (self.ctx, self.cid);
+        ctx.app.end_command(cid, &CommandEnd::NotSpawned);
+        let line = exit_line(None, None, Some(0));
+        if self.plan.detach {
+            ctx.app.notice(&ctx.client, json!({"type": "done", "action": "cmd_finished", "sandbox": self.row.name, "cmd": cid, "exit_code": null, "timed_out": false}));
+            return Json(json!({"id": cid, "status": "finished", "exit_code": null, "timed_out": false})).into_response();
+        }
+        one_line(ctx, self.row, bytes_in, slot.unwrap(), line)
+    }
+
+    /// What is kept of a command whose start failed, and the caller's refusal.
+    ///
+    /// Nothing ran if the exec was never sent (the guest would not open:
+    /// the command is forgotten, its id is not given out again, and only
+    /// the refusal's code is kept, `serve`), or if the agent refused it
+    /// (eight run already, the guest went): the row, written when the exec
+    /// was sent, says `refused: <code>`. Any other failure after the exec
+    /// was sent (the connection broke, a frame was bad) leaves it unknown
+    /// whether it ran: the row says `unknown`, never that nothing did.
+    fn not_started(&self, e: AgentError, kept_by_agent: bool, watch: &mut Option<WatchSlot>) -> BrokerError {
+        let app = &self.ctx.app;
+        let by_agent = match &e {
+            AgentError::Refused { code, .. } => Some(crate::audit::refused(code)),
+            _ => None,
+        };
+        // A frame the broker could not even build (the request's command does not fit in
+        // one frame) wrote no byte to the guest: nothing can have run.
+        let may_have_run = self.sent.load(Ordering::SeqCst) && !matches!(e, AgentError::OutgoingTooLarge);
+        // The exec was sent and the agent never said `started`: the guest may have run it
+        // (a slow start, or an agent that starts it and says nothing). A kept command
+        // (the agent's own, with an id) is not forgotten: it is watched and its timeout
+        // armed like any other, and the broker asks the agent to end it (SIGKILL), best
+        // effort. The row says what happened to it (`running` until the watcher hears
+        // its exit, `finished` by SIGKILL, or `lost`), and its audit outcome is `unknown`.
+        // A plain exec has no id to keep: its connection is dropped here, which ends it.
+        let kept = may_have_run && kept_by_agent && matches!(e, AgentError::TimedOut(_));
+        let err = on_guest(app, e, self.row, "a command");
+        if kept {
+            if let Ok(Some(cmd)) = app.db().command_on(self.cid, self.row.id) {
+                if let Some(at) = cmd.timeout_at {
+                    app.arm_timeout(self.cid, self.row.id, at, false);
+                }
+            }
+            if let Some(w) = watch.take() {
+                app.spawn_watcher(self.ctx.client.to_string(), self.row.clone(), self.cid.to_string(), false, w);
+            }
+            kill_quietly(app, self.row, self.cid);
+        }
+        {
+            let db = app.db();
+            if !kept {
+                if let Err(e) = db.forget_command(self.cid, self.row.id) {
+                    error!(target: LOG, error = %e, cmd = %self.cid, "a refused command was not forgotten");
+                }
+            }
+            if self.audited.load(Ordering::SeqCst) {
+                let outcome = by_agent.unwrap_or_else(|| {
+                    if may_have_run { crate::audit::UNKNOWN.to_string() } else { crate::audit::refused(err.code) }
+                });
+                let mut end = serde_json::Map::new();
+                end.insert("outcome".into(), json!(outcome));
+                if let Err(e) = db.audit_end(self.cid, &end) {
+                    error!(target: LOG, kind = kind::COMMAND, error = %e, "an audit row's outcome was not stored");
+                }
+            }
+        }
+        err
+    }
+}
+
+/// The command as the agent is asked to run it: the create's env under the command's. With
+/// an `id` the agent keeps it.
+fn exec_of(row: &Row, plan: &CommandPlan, cwd: &str, id: Option<String>) -> proto::Exec {
+    let mut env = row.env_map();
+    for (k, v) in &plan.env {
+        env.insert(k.clone(), json!(v));
+    }
+    let env: std::collections::BTreeMap<String, String> =
+        env.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect();
+    let detach = id.is_some();
+    proto::Exec { argv: plan.argv.clone(), env, cwd: cwd.to_string(), uid: if plan.sudo { 0 } else { 1000 }, id, detach }
 }
 
 /// Every successful `POST …/commands` answer names the command it started in

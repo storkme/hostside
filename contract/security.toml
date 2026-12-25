@@ -477,7 +477,7 @@ enforcers = ["crates/broker/src/sweep.rs", "crates/broker/src/api.rs", "crates/b
 oracle = "A runner guest created after sweep list is not declared gone and an in-flight create is not failed as stale."
 status = "gap_open"
 tests = ["crates/broker/tests/sweep.rs::a_late_rising_read_touches_neither_a_stopped_row_nor_a_new_session", "crates/broker/tests/sec_fixes.rs::the_sweep_asks_the_runner_again_before_gone_or_ended", "crates/broker/tests/sec_fixes.rs::an_in_flight_create_survives_the_stale_starting_sweep"]
-open_findings = ["crates/broker/src/api/command.rs:43 re-reads the row and session after the command body is read (the audit's finding is addressed in code), but no regression test fails without that re-read, so the registry does not count it proven."]
+open_findings = ["crates/broker/src/api/command.rs:45 re-reads the row and session after the command body is read (the audit's finding is addressed in code), but no regression test fails without that re-read, so the registry does not count it proven."]
 
 [[contract]]
 id = "SEC-STATE-02"

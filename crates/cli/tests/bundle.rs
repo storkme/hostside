@@ -1765,3 +1765,104 @@ async fn ctrl_c_before_a_refusal_is_an_interrupt() {
     assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted sw-assistant-"), "{o:?}");
     assert_eq!(hs(&h.sock("assistant"), &["ls", "-q"]).await.stdout.trim(), kept);
 }
+
+// ------------------------------------------------------------------ a start with no answer (HS-308)
+
+/// The link goes while a call that starts a sandbox is out: it may have been done, and that is said,
+/// with what shows it. An export tries the stop as well: the link may be back. A Ctrl-C before the
+/// loss changes the exit alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_is_not_answered_may_have_been_done() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    const CREATE: &str = "POST /v1/sandboxes";
+    const LOST: &str = "hostside: the broker did not answer: ";
+    let waiting = "hostside: interrupted; waiting for the broker's answer, to undo it (Ctrl-C again leaves now)\n";
+    let garbled = || Act::Answer(502, "bad gateway".into());
+
+    let asked_to_stop = format!("hostside: the resume was not answered; asked {kept} to stop (check with hostside show {kept})\n");
+    let may_run = format!("hostside: the resume was not answered; {kept} may have started (check with hostside show {kept})\n");
+    type Case<'a> = (&'static str, fn() -> Act, fn() -> Act, &'a str, &'static str);
+    let cases: [Case; 3] = [
+        ("back", || Act::Cut, || Act::Pass(0), &asked_to_stop, LOST),
+        ("gone", || Act::Cut, || Act::Cut, &may_run, LOST),
+        ("proxy", garbled, || Act::Pass(0), &asked_to_stop, "hostside: the broker answered HTTP 502: bad gateway"),
+    ];
+    for (tag, resume, stop, line, why) in cases {
+        let file = h.dir.join(format!("{tag}.hsb"));
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| match l {
+            RESUME => resume(),
+            STOP => stop(),
+            _ => Act::Pass(0),
+        });
+        let o = hs(&sock, &["export", &kept, file.to_str().unwrap()]).await;
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{tag}: {o:?}");
+        assert!(o.stderr.strip_prefix(line).is_some_and(|rest| rest.starts_with(why)), "{tag}: {o:?}");
+        assert_eq!(asked(&seen), [READS[0], READS[1], RESUME, STOP], "{tag}");
+        assert_eq!(seen.lock().unwrap().last().unwrap(), &(STOP.to_string(), false, false), "{tag}: FILE.part goes before the stop is asked");
+        assert!(!file.exists(), "{tag}");
+    }
+
+    // The stop hangs: it is waited for 20 s, or until a Ctrl-C.
+    let hung = |tag: &'static str, interrupt: bool| {
+        let file = h.dir.join(format!("{tag}.hsb"));
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, |l| match l {
+            RESUME => Act::Cut,
+            STOP => Act::Hold,
+            _ => Act::Pass(0),
+        });
+        let child = hostside_cmd(&sock, &["export", &kept, file.to_str().unwrap()]).spawn().unwrap();
+        async move {
+            until("the stop", || asked(&seen).iter().any(|l| l == STOP)).await;
+            if interrupt {
+                ctrl_c(&child);
+            }
+            let t = Instant::now();
+            (ended(child).await, t.elapsed())
+        }
+    };
+    let ((left, soon), (waited, long)) = tokio::join!(hung("left", true), hung("waited", false));
+    assert_eq!(left.code, 130, "{left:?}");
+    assert!(left.stderr.starts_with(&format!("hostside: interrupted; the resume of {kept} failed: the broker did not answer: ")) && left.stderr.ends_with(&may_run), "{left:?}");
+    assert!(soon < Duration::from_secs(5), "{soon:?}");
+    assert_eq!(waited.code, 1, "{waited:?}");
+    assert!(waited.stderr.strip_prefix(&may_run).is_some_and(|rest| rest.starts_with(LOST)), "{waited:?}");
+    assert!(long >= Duration::from_secs(18), "{long:?}");
+
+    let (bundle, _, _) = build_bundle(&sample_manifest("sw-src-1", "x86_64", IMG_A, 1024), b"data");
+    let file = h.dir.join("in.hsb");
+    std::fs::write(&file, &bundle).unwrap();
+    let made = "hostside: the create was not answered; a sandbox may have been made (check with hostside ls)\n";
+    let show = format!("hostside: the resume was not answered; {kept} may have started (check with hostside show {kept})\n");
+    // The same of the commands that start a sandbox by themselves.
+    for (args, line) in [
+        (vec!["import", file.to_str().unwrap()], made),
+        (vec!["new"], made),
+        (vec!["resume", &kept], show.as_str()),
+    ] {
+        let (sock, _) = watched(h.sock("assistant"), &file, &kept, |l| if l == CREATE || l == RESUME { Act::Cut } else { Act::Pass(0) });
+        let o = hs(&sock, &args).await;
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{args:?}: {o:?}");
+        assert!(o.stderr.strip_prefix(line).is_some_and(|rest| rest.starts_with(LOST)), "{args:?}: {o:?}");
+        // A refusal is an answer: nothing was started.
+        let (sock, _) = watched(h.sock("assistant"), &file, &kept, |l| if l == CREATE || l == RESUME { refused() } else { Act::Pass(0) });
+        let o = hs(&sock, &args).await;
+        assert_eq!((o.code, o.stderr.as_str()), (1, "hostside: broker_test: no [HTTP 500]\n"), "{args:?}: {o:?}");
+    }
+
+    let late = || Act::After(1500, Box::new(Act::Cut));
+    for (args, at, first, last) in [
+        (vec!["export", &kept, "OUT"], RESUME, format!("hostside: interrupted; the resume of {kept} failed: the broker did not answer: "), asked_to_stop.as_str()),
+        (vec!["import", file.to_str().unwrap()], CREATE, "hostside: interrupted; the create failed: the broker did not answer: ".to_string(), made),
+    ] {
+        let out = h.dir.join("late.hsb");
+        let args: Vec<&str> = args.into_iter().map(|a| if a == "OUT" { out.to_str().unwrap() } else { a }).collect();
+        let (sock, seen) = watched(h.sock("assistant"), &out, &kept, move |l| if l == at { late() } else { Act::Pass(0) });
+        let child = hostside_cmd(&sock, &args).spawn().unwrap();
+        until("the start", || asked(&seen).iter().any(|l| l == at)).await;
+        ctrl_c(&child);
+        let o = ended(child).await;
+        assert_eq!(o.code, 130, "{args:?}: {o:?}");
+        assert!(o.stderr.starts_with(&format!("{waiting}{first}")) && o.stderr.ends_with(last), "{args:?}: {o:?}");
+    }
+}

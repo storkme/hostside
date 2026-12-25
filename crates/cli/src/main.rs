@@ -161,6 +161,15 @@ pub(crate) const EXIT_INTERRUPTED: i32 = 130;
 const COMMAND_ID_HEADER: &str = "broker-command-id";
 use hostside_client::WAITING_FOR_ROOM;
 
+/// Said when a create's answer never came ([`Error::may_have_been_done`]), before the reason.
+const CREATE_UNANSWERED: &str = "hostside: the create was not answered; a sandbox may have been made (check with hostside ls)";
+
+/// The same of a resume.
+fn say_resume_unanswered(name: &str) {
+    let shown = hostside_client::display::escape_display(name);
+    say(&format!("hostside: the resume was not answered; {shown} may have started (check with hostside show {shown})"));
+}
+
 /// Await a create or resume. The timer is Tokio's monotonic clock, rather than a wall-clock
 /// timestamp which can step while the broker waits.
 async fn wait_for_room<T>(wait_ms: Option<u64>, notice: impl FnOnce(), call: impl Future<Output = T>) -> T {
@@ -1299,7 +1308,11 @@ async fn resume(c: &Client, name: &str, disk_mib: Option<u64>, timeout_ms: Optio
     };
     limit_grants(&mut body, &until, &stated, for_ms);
     let answer = wait_for_room(wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, &sb(name, "/resume"), Some(&body))).await;
-    let (v, bytes) = answer?;
+    let (v, bytes) = answer.inspect_err(|e| {
+        if e.may_have_been_done() {
+            say_resume_unanswered(name);
+        }
+    })?;
     remember_approval(pending);
     if json_out {
         raw(&bytes);
@@ -2072,10 +2085,11 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
     };
     limit_grants(&mut body, &Value::Null, &stated, n.for_ms);
     let answer = wait_for_room(n.wait_ms, || eprintln!("hostside: {WAITING_FOR_ROOM}"), c.json(Method::POST, "/v1/sandboxes", Some(&body))).await;
-    let (v, bytes) = match answer {
-        Ok(answer) => answer,
-        Err(e) => return Err(e),
-    };
+    let (v, bytes) = answer.inspect_err(|e| {
+        if e.may_have_been_done() {
+            say(CREATE_UNANSWERED);
+        }
+    })?;
     remember_approval(pending);
     if json_out {
         raw(&bytes);

@@ -5,7 +5,7 @@
 use crate::api::{fields, pct, sb, Client, Error};
 use crate::args::{ExportOpts, GrantSel, ImportOpts, New};
 use crate::ndjson::{self, End, Line};
-use crate::{create_body, limit_grants, out, progress, raw, resume_body, say, wait_for_room, EXIT_INTERRUPTED};
+use crate::{create_body, limit_grants, out, progress, raw, resume_body, say, say_resume_unanswered, wait_for_room, CREATE_UNANSWERED, EXIT_INTERRUPTED};
 use flate2::read::GzDecoder;
 use hostside_client::display::{escape_display, escaped_path, said};
 use hostside_client::units::{self, fmt_bytes, fmt_count};
@@ -138,13 +138,16 @@ impl Signals {
     }
 
     async fn wait_first(&self) {
-        let mut rx = self.tx.subscribe();
-        let _ = rx.wait_for(|&n| n >= 1).await;
+        self.wait_more_than(0).await
     }
 
     async fn wait_second(&self) {
+        self.wait_more_than(1).await
+    }
+
+    async fn wait_more_than(&self, seen: u32) {
         let mut rx = self.tx.subscribe();
-        let _ = rx.wait_for(|&n| n >= 2).await;
+        let _ = rx.wait_for(|&n| n > seen).await;
     }
 
     /// The broker's answer to a call that starts a sandbox. A Ctrl-C does not drop the call, which
@@ -1159,7 +1162,8 @@ fn check_exportable(shown_box: &str, sb_obj: &Value) -> Result<(), Error> {
 }
 
 /// Resumes the sandbox and returns the broker's answer. `None`: a Ctrl-C, and then no answer or a
-/// refusal; what is to be said of it has been said. FILE.part is removed here then, and on an error.
+/// failure; what is to be said of it has been said. FILE.part is removed here then, and on an error;
+/// where the resume may have been done all the same, the sandbox is asked to stop.
 async fn resume_for_export(c: &Client, opts: &ExportOpts, signals: &Signals, part_guard: &mut PartGuard) -> Result<Option<Value>, Error> {
     let shown_box = escape_display(&opts.name);
     let resume_path = sb(&opts.name, "/resume");
@@ -1184,11 +1188,27 @@ async fn resume_for_export(c: &Client, opts: &ExportOpts, signals: &Signals, par
         Ok((v, _)) => Ok(Some(v)),
         Err(e) => {
             part_guard.remove_now();
-            if signals.count() >= 1 {
+            let unanswered = e.may_have_been_done();
+            // The link may be back, or hang: this stop is waited for no longer than an answer after a
+            // Ctrl-C, and the next Ctrl-C leaves it.
+            let (seen, stop_path) = (signals.count(), sb(&opts.name, "/stop"));
+            let asked = unanswered && tokio::select! {
+                biased;
+                r = c.call(Method::POST, &stop_path, None) => r.is_ok(),
+                _ = signals.wait_more_than(seen) => false,
+                _ = tokio::time::sleep(UNDO_WAIT) => false,
+            };
+            let interrupted = signals.count() >= 1;
+            if interrupted {
                 say(&format!("hostside: interrupted; the resume of {shown_box} failed: {e}"));
-                return Ok(None);
             }
-            Err(e)
+            // As above, this never says that it is stopped.
+            if asked {
+                say(&format!("hostside: the resume was not answered; asked {shown_box} to stop (check with hostside show {shown_box})"));
+            } else if unanswered {
+                say_resume_unanswered(&opts.name);
+            }
+            if interrupted { Ok(None) } else { Err(e) }
         }
     }
 }
@@ -1594,11 +1614,17 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
         c.json(Method::POST, "/v1/sandboxes", Some(&body)),
     );
     let created = match signals.answer(create).await {
-        Some(Err(e)) if signals.count() >= 1 => {
-            say(&format!("hostside: interrupted; the create failed: {e}"));
-            return Ok(EXIT_INTERRUPTED);
+        Some(Err(e)) => {
+            let interrupted = signals.count() >= 1;
+            if interrupted {
+                say(&format!("hostside: interrupted; the create failed: {e}"));
+            }
+            if e.may_have_been_done() {
+                say(CREATE_UNANSWERED);
+            }
+            return if interrupted { Ok(EXIT_INTERRUPTED) } else { Err(e) };
         }
-        Some(r) => r?,
+        Some(Ok(created)) => created,
         None => {
             say("hostside: interrupted; a sandbox may have been made (check with hostside ls)");
             return Ok(EXIT_INTERRUPTED);

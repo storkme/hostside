@@ -52,6 +52,12 @@ impl Error {
         }
     }
 
+    /// Of a call that starts a sandbox: whether the broker may have done it all the same. A refusal
+    /// did nothing, and without a connection nothing was sent; anything else is no answer.
+    pub fn may_have_been_done(&self) -> bool {
+        matches!(self, Error::Other(_))
+    }
+
     /// Whether this refusal carries the named structured quota cap.
     pub fn has_cap(&self, cap: &str) -> bool {
         matches!(self, Error::Broker { extra, .. } if extra.iter().any(|(k, v)| k == "cap" && v == cap))

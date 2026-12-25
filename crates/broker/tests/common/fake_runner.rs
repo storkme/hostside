@@ -386,7 +386,7 @@ pub struct Fake {
     pub frame_delay: Vec<(String, u64)>,
     /// How long a boot takes (the runner waits for `ready`).
     pub boot_ms: u64,
-    /// The next boot fails: `boot_failed`, and everything made is removed.
+    /// The next boot fails, `boot_failed`: a create's guest is removed, a start's stays stopped.
     pub boot_fail: bool,
     /// A new session reports this workspace state.
     pub work: String,
@@ -557,6 +557,9 @@ pub struct Fake {
     /// Guests `stopping` whose end was interrupted: a stop takes it up and finishes it, as the
     /// runner's does (runtime.rs `stop`). Any other guest `stopping` refuses a stop (`conflict`).
     pub end_interrupted: std::collections::HashSet<String>,
+    /// How long a stop and a read of the counts wait for a guest `stopping` to end. Short, for the
+    /// tests that leave one so; a test that ends it sets it long.
+    pub end_wait_ms: u64,
     /// Guests with a start still waiting for their turn: a `GET` shows them `stopped`, and a stop,
     /// which waits for the same turn, comes after that start (runtime.rs `turn_of`).
     pub start_queued: std::collections::HashSet<String>,
@@ -613,6 +616,7 @@ impl Default for Fake {
             frame_delay: vec![],
             boot_ms: 0,
             boot_fail: false,
+            end_wait_ms: 100,
             work: "rw".into(),
             cpu_usec: 1_433_000,
             cpu_unread: false,
@@ -781,6 +785,28 @@ impl Fake {
         self.limits.state_free_bytes - self.disks_bytes()
     }
 
+    /// The guests that are not stopped, `but` this one: each holds a slot and its memory.
+    fn up(&self, but: &str) -> usize {
+        self.vms.iter().filter(|(id, v)| *id != but && v.state != "stopped").count()
+    }
+
+    /// As the runner's `check_space` (runtime.rs), in its order: a disk of `mib` that grows by, or
+    /// is new for, `delta_mib`. The reserve is asked of what is free before it, whatever its size.
+    fn check_space(&self, call: &str, delta_mib: i64, mib: i64) -> Result<(), Response> {
+        let max = self.limits.disks_max_bytes;
+        if (mib << 20) > max {
+            return Err(over_limit(call, "disks_max_bytes", max, mib << 20, 0));
+        }
+        if self.free() < self.limits.state_reserve_bytes {
+            return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", &format!("the state filesystem has {} bytes free, under its reserve", self.free())));
+        }
+        let sum = self.disks_bytes() + (delta_mib << 20);
+        if sum > max {
+            return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, sum, max));
+        }
+        Ok(())
+    }
+
     /// Boots a guest: the filesystem resized to its disk, the commands of
     /// the last session lost, the deadline taken. The caller waits for
     /// `boot_ms` before answering, as the runner waits for `ready`.
@@ -807,7 +833,7 @@ impl Fake {
         if cost > 3584 {
             return Err(over_limit("start", "mem_budget_mib", 3584, cost, mem_mib));
         }
-        if self.vms.values().filter(|v| v.running()).count() >= lim.slots {
+        if self.up(id) >= lim.slots {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "no slot free"));
         }
         // As the runner: a session starts at each boot, and runs at most `max_lifetime_secs` from it.
@@ -1331,13 +1357,13 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
     match (method.as_str(), segs.as_slice()) {
         ("GET", ["v1", "health"]) => {
             let g = f.lock().unwrap();
+            let up = g.up("");
             let mut body = json!({
-                "version": 1, "running": g.vms.values().filter(|v| v.running()).count(),
-                "slots_free": g.limits.slots.saturating_sub(g.vms.values().filter(|v| v.running()).count()),
+                "version": 1, "running": up, "slots_free": g.limits.slots.saturating_sub(up),
                 "state_free_bytes": g.free().max(0), "disks_bytes": g.disks_bytes(),
                 "mem_available_bytes": 8_i64 << 30,
-                // A budget of 3584 MiB, each running guest taking 704 (512 and the overheads).
-                "mem_budget_mib": 3584, "mem_budget_free_mib": 3584 - 704 * g.vms.values().filter(|v| v.running()).count() as i64,
+                // A budget of 3584 MiB, each guest not stopped taking 704 (512 and the overheads).
+                "mem_budget_mib": 3584, "mem_budget_free_mib": 3584 - 704 * up as i64,
             });
             // Whether the fake's /dev/kvm is a character device; None leaves the field out, as a runner older than it does.
             if let Some(kvm) = g.kvm {
@@ -1456,15 +1482,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     (Some(n), None) => n,
                     (None, None) => return Err(shape()),
                 };
-                if (disk_mib << 20) > g.limits.disks_max_bytes {
-                    return Err(over_limit("create", "disks_max_bytes", g.limits.disks_max_bytes, disk_mib << 20, 0));
-                }
-                if g.disks_bytes() + (disk_mib << 20) > g.limits.disks_max_bytes {
-                    return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, g.disks_bytes() + (disk_mib << 20), g.limits.disks_max_bytes));
-                }
-                if g.free() - (disk_mib << 20) < g.limits.state_reserve_bytes {
-                    return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "the state filesystem is below its reserve"));
-                }
+                g.check_space("create", disk_mib, disk_mib)?;
                 let vm = match &copy_of {
                     Some(src) => {
                         // A copy holds the source's turn (its sparse file is read), as the
@@ -1585,7 +1603,11 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             }
         }
         ("POST", ["v1", "vms", id, "stop"]) => {
-            // Halt the guest, then wait the halt's grace before answering.
+            // Halt the guest, then wait the halt's grace before answering. An end under way holds
+            // the guest's turn, which a stop waits for: it then finds the guest stopped.
+            if !f.lock().unwrap().end_interrupted.contains(*id) {
+                end_done(f, id).await;
+            }
             let stopped: Result<i64, Response> = {
                 let mut g = f.lock().unwrap();
                 if !g.vms.contains_key(*id) {
@@ -1707,16 +1729,15 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "the body is {\"new_mib\": n}");
             }
             let new_mib = want_i64(&jb, "new_mib")?;
-            let lim = g.limits.clone();
-            let disks = g.disks_bytes();
-            let Some(vm) = g.vms.get_mut(*id) else {
+            let max = g.limits.disk_mib_max;
+            let Some(vm) = g.vms.get(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
             if new_mib <= 0 {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "new_mib is at least 1");
             }
-            if new_mib > lim.disk_mib_max {
-                return Err(over_limit("disk", "disk_mib_max", lim.disk_mib_max, 0, 0));
+            if new_mib > max {
+                return Err(over_limit("disk", "disk_mib_max", max, 0, 0));
             }
             if vm.state != "stopped" {
                 return Err(conflict(&said, "disk", &vm.state));
@@ -1730,12 +1751,8 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             if new_mib == vm.disk_mib {
                 return ok(vm.obj(id));
             }
-            if (new_mib << 20) > lim.disks_max_bytes {
-                return Err(over_limit("disk", "disks_max_bytes", lim.disks_max_bytes, new_mib << 20, 0));
-            }
-            if disks - (vm.disk_mib << 20) + (new_mib << 20) > lim.disks_max_bytes {
-                return Err(disks_full(StatusCode::TOO_MANY_REQUESTS, disks - (vm.disk_mib << 20) + (new_mib << 20), lim.disks_max_bytes));
-            }
+            g.check_space("disk", new_mib - vm.disk_mib, new_mib)?;
+            let vm = g.vms.get_mut(*id).unwrap();
             vm.disk_mib = new_mib;
             ok(vm.obj(id))
         }
@@ -1760,11 +1777,16 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
         }
         ("GET", ["v1", "vms", id, "network"]) => {
             // HS-59: a running session's counts now (the guest's next names and caps), else the
-            // last session's (the fake's names, kept at its end).
+            // last session's (the fake's names, kept at its end). One whose end is under way is
+            // answered once the end is done, or `internal` if it outlasts the wait.
+            end_done(f, id).await;
             let g = f.lock().unwrap();
             let Some(vm) = g.vms.get(*id) else {
                 return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest");
             };
+            if vm.state == "stopping" {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the guest's session is still ending: its counts come with its end");
+            }
             let or_empty = |v: &Value| if v.is_null() { json!({}) } else { v.clone() };
             let body = if vm.state == "running" {
                 json!({"live": true, "names": or_empty(&vm.next_names), "caps": or_empty(&vm.next_caps)})
@@ -1783,6 +1805,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 Ok(t) => t,
                 Err(r) => return Err(r),
             };
+            if tail.is_some_and(|t| t < 0) {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "tail_bytes is a whole number");
+            }
             let g = f.lock().unwrap();
             let (bytes, cut) = if let Some(vm) = g.vms.get(*id) {
                 (vm.console.clone(), vm.console_cut)
@@ -1792,7 +1817,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     None => return refuse(StatusCode::NOT_FOUND, "not_found", "no such guest, and no console kept of one"),
                 }
             };
-            let n = tail.map_or(bytes.len(), |t| (t.max(0) as usize).min(bytes.len()));
+            let n = tail.map_or(bytes.len(), |t| (t as usize).min(bytes.len()));
             let part = bytes[bytes.len() - n..].to_vec();
             let cut = cut || n < bytes.len();
             let piece = if g.console_piece == 0 { part.len().max(1) } else { g.console_piece };
@@ -1823,6 +1848,16 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
     }
 }
 
+/// Waits for the end under way of a guest that a test put in `stopping`: until the test puts it in
+/// another state, or for `Fake::end_wait_ms` where it never does. The real runner's ends are bounded, so its
+/// stop finds the guest stopped; a stop here whose wait ran out answers the listed `conflict`.
+async fn end_done(f: &FakeRef, id: &str) {
+    let until = tokio::time::Instant::now() + std::time::Duration::from_millis(f.lock().unwrap().end_wait_ms);
+    while tokio::time::Instant::now() < until && f.lock().unwrap().vms.get(id).is_some_and(|v| v.state == "stopping") {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// A query's whole number, as the runner's queries take one.
 fn query_i64(uri: &Uri, name: &str) -> Result<Option<i64>, Response> {
     if let Some(pair) = uri.query().unwrap_or("").split('&').find(|p| !p.is_empty()) {
@@ -1848,9 +1883,8 @@ fn clone_ws(ws: &Workspace) -> Workspace {
     }
 }
 
-/// Boots a guest just made, or fails the whole create: `boot_failed`, and
-/// everything made is removed (docs/runner.md). Waits for the boot as the
-/// runner waits for the agent's `ready`. The lock is let go meanwhile.
+/// Boots a guest, or answers why not and leaves it as it was: a create then removes what it made.
+/// Waits for the boot as the runner waits for the agent's `ready`. The lock is let go meanwhile.
 #[allow(clippy::too_many_arguments)]
 async fn boot_or_fail(
     f: &FakeRef,
@@ -1866,7 +1900,6 @@ async fn boot_or_fail(
         let mut g = f.lock().unwrap();
         if g.boot_fail {
             g.boot_fail = false;
-            g.vms.remove(id);
             return refuse(StatusCode::BAD_GATEWAY, "boot_failed", "the guest did not come up");
         }
         match g.boot(id, vcpus, mem_mib, names, any_name, deadline_ms, opts) {

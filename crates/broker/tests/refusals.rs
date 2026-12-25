@@ -122,6 +122,114 @@ async fn the_fake_answers_each_listed_limit_with_its_number() {
     assert_eq!(not_modelled, [json!(["start"])]);
 }
 
+/// Answers that are no listed row, each as crates/runner/src/runtime.rs and api.rs give it (HS-254).
+#[tokio::test]
+async fn the_fake_answers_as_the_runner_where_it_did_not() {
+    let h = started().await;
+    let name = h.create(ME, json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    let ask = |method: &'static str, path: String, body: Option<Value>| {
+        let socket = h.socket.clone();
+        async move {
+            let mut req = Req::new(method, &path);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let r = send(tokio::net::UnixStream::connect(&socket).await.unwrap(), &req).await.unwrap();
+            (r.status, r.json())
+        }
+    };
+    let at = |rest: &str| format!("/v1/vms/{vm}{rest}");
+    let code = |v: &Value| v["error"]["code"].as_str().unwrap_or("").to_string();
+
+    // A console's tail is a whole number, and one below 0 is none.
+    let (status, v) = ask("GET", at("/console?tail_bytes=-1"), None).await;
+    assert_eq!((status, code(&v)), (400, "bad_request".into()));
+
+    // A guest `stopping` is not stopped: it counts, and holds its slot.
+    let health = ask("GET", "/v1/health".into(), None).await.1;
+    state(&h, &vm, "stopping");
+    let ending = ask("GET", "/v1/health".into(), None).await.1;
+    for k in ["running", "slots_free", "mem_budget_free_mib"] {
+        assert_eq!(ending[k], health[k], "{k}");
+    }
+    assert_eq!(ending["running"], 1);
+
+    // Its counts and a stop wait for the end under way: the counts are that end's, and the stop
+    // finds the guest stopped.
+    h.fake.lock().unwrap().end_wait_ms = 30_000;
+    let (counts, stop, ()) = tokio::join!(ask("GET", at("/network"), None), ask("POST", at("/stop"), None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut f = h.fake.lock().unwrap();
+        f.names = json!({"seen.example.com": 3});
+        f.vms.get_mut(&vm).unwrap().state = "running".into();
+        f.crash(&vm);
+    });
+    assert_eq!((counts.0, &counts.1["names"], &counts.1["live"]), (200, &json!({"seen.example.com": 3}), &json!(false)));
+    assert_eq!((stop.0, &stop.1["error"]["reason"]), (409, &json!("stopped")), "{}", stop.1);
+
+    // A disk grows only while the filesystem has its reserve free, and the same size is no change.
+    let mib = {
+        let mut f = h.fake.lock().unwrap();
+        f.limits.state_free_bytes = f.limits.state_reserve_bytes;
+        f.vms[&vm].disk_mib
+    };
+    let (status, v) = ask("POST", at("/disk"), Some(json!({"new_mib": mib + 1}))).await;
+    assert_eq!((status, code(&v)), (429, "limit".into()), "{v}");
+    assert!(v["error"]["reason"].is_null(), "not the disks' limit: {v}");
+    assert_eq!(ask("POST", at("/disk"), Some(json!({"new_mib": mib}))).await.0, 200);
+    // The reserve is asked of what is free before the disk, whatever its size.
+    h.fake.lock().unwrap().limits.state_free_bytes += (mib << 20) + 1;
+    assert_eq!(ask("POST", at("/disk"), Some(json!({"new_mib": mib + 1}))).await.0, 200);
+
+    // A start whose boot fails leaves the guest stopped, its disk kept.
+    h.fake.lock().unwrap().boot_fail = true;
+    let start = json!({"vcpus": 1, "mem_mib": 512, "names": [], "any_name": false, "deadline_ms": hostsided::now_ms() + 60_000});
+    let (status, v) = ask("POST", at("/start"), Some(start)).await;
+    assert_eq!((status, code(&v)), (502, "boot_failed".into()));
+    let (status, v) = ask("GET", at(""), None).await;
+    assert_eq!((status, v["state"].clone(), v["last_end"]["reason"].clone()), (200, json!("stopped"), json!("crash")), "{v}");
+}
+
+/// A resume whose boot fails leaves the sandbox stopped with its disk, and the next one starts it.
+#[tokio::test]
+async fn a_resume_whose_boot_fails_can_be_asked_again() {
+    let h = started().await;
+    let name = h.create(ME, json!({"persistent": true})).await;
+    h.stop(ME, &name).await;
+    h.fake.lock().unwrap().boot_fail = true;
+    let r = h.call(ME, "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!((r.status, r.json()["error"]["upstream_code"].clone()), (502, json!("boot_failed")), "{}", r.json());
+    assert_eq!(h.status_of(&name), "stopped");
+    let r = h.call(ME, "POST", &sb(&name, "/resume"), None).await;
+    assert_eq!((r.status, r.json()["status"].clone()), (200, json!("running")), "{}", r.json());
+}
+
+/// A stop that comes while the guest's own end is under way: the runner answers once that end is
+/// done, and the end is recorded as the guest's own.
+#[tokio::test]
+async fn a_stop_during_the_guest_s_own_end_records_that_end() {
+    let h = std::sync::Arc::new(started().await);
+    let name = h.create(ME, json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    state(&h, &vm, "stopping");
+    h.fake.lock().unwrap().end_wait_ms = 30_000;
+    let call = {
+        let (h, name) = (h.clone(), name.clone());
+        tokio::spawn(async move { h.call(ME, "POST", &sb(&name, "/stop"), None).await })
+    };
+    h.until("the runner is asked", |h| !h.reqs_to("POST", &format!("/v1/vms/{vm}/stop")).is_empty()).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.get_mut(&vm).unwrap().state = "running".into();
+        f.crash(&vm);
+    }
+    let r = call.await.unwrap();
+    assert_eq!((r.status, r.json()["status"].clone()), (200, json!("stopped")), "{}", r.json());
+    let end: String = h.sql(&format!("SELECT json_extract(details, '$.runner_reason') FROM audit WHERE kind = 'session' AND sandbox = '{name}'"));
+    assert_eq!(end, "crash");
+}
+
 /// What the runner says of its reason: its own word, no field (a runner from before the reasons),
 /// and a word this broker does not know (a runner with more of them).
 fn ways() -> [(Option<Value>, bool); 3] {

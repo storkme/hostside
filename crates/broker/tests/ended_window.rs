@@ -211,6 +211,31 @@ async fn an_expired_grant_of_an_ended_guest_is_removed_and_the_end_recorded() {
     no_errors();
 }
 
+/// The same of a client the config no longer has: with no policy to send, the guest is to be
+/// stopped, and the stop finds one that has ended (HS-254).
+#[tokio::test]
+async fn an_expired_grant_of_a_removed_client_s_ended_guest_records_the_end() {
+    let h = started().await;
+    let name = h.create(ME, json!({"persistent": true, "grants": ["local.kv"]})).await;
+    crash(&h, &name);
+    // Written past the first broker, whose timer sleeps on: the second one's acts, at its start.
+    h.sql_exec("UPDATE sandboxes SET grant_until = ?1 WHERE name = ?2", rusqlite::params![json!({"local.kv": hostsided::now_ms() - 1}).to_string(), name]);
+    let _again = restart(&h, |s| {
+        let (start, end) = (s.find("[clients.assistant]\n").unwrap(), s.find("[clients.chatbot-a]\n").unwrap());
+        let rest = format!("{}{}", &s[..start], &s[end..]);
+        let grants = rest.find("[clients.assistant.grants.").unwrap();
+        rest[..grants].to_string()
+    })
+    .await;
+    h.until("the grant's time runs out", |h| !audits(h, "grants", &name).is_empty()).await;
+    assert_eq!(h.status_of(&name), "stopped");
+    assert_eq!(audits(&h, "grants", &name)[0]["by"], "time_limit");
+    let sessions = audits(&h, "session", &name);
+    assert_eq!((sessions.len(), sessions[0]["end"].clone()), (1, json!("crash")), "{sessions:?}");
+    assert_eq!(h.sql::<String>(&format!("SELECT grants FROM sandboxes WHERE name = '{name}'")), "[]");
+    no_errors();
+}
+
 /// The sweep's own stop of an idle sandbox, and its own cut of a network, meet a guest that ended
 /// after the pass read the runners' lists: neither is the broker's stop, and neither is an error.
 #[tokio::test]

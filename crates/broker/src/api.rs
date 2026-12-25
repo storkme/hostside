@@ -1068,9 +1068,10 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     let own = row.own_names();
     let mut running = row.status == "running";
     // A removed client has no policy from which to construct a safe runner update.
-    // Stop its running guest first; stopped rows need no policy to drop names.
+    // Stop its running guest first; stopped rows need no policy to drop names. A stop that found
+    // the guest ended by itself has that end recorded instead.
     if running && client.is_none() {
-        if !app.stop_fail_closed(row, "sweep").await {
+        if !app.stop_fail_closed(row, "sweep").await && !crate::sweep::reconcile_ended(app, row.id).await {
             error!(sandbox = %row.name, "expired grant could not be removed without client policy and guest could not be stopped");
             return Err(BrokerError::internal());
         }

@@ -577,14 +577,16 @@ runner's client is [runner.md](runner.md), *The capability front*.
   `runner-uids.lock` in the directory of `register.sock`, and a second
   runner over a range that overlaps refuses to start with one line
   naming the range, the file and that another runner holds it; ranges
-  apart both run. Two things stay open: runners in different places whose
-  gateways keep different `runner-uids.lock` files see nothing of each
-  other, and the gateway's own uid owns the directory and can remove the
-  file — a lock is of the file's inode, and a file made after it locks
+  apart both run. Every runner also locks all its ranges, the guests', the
+  proxies' and these, in `host-uids.lock`, one file for the host, whatever
+  its gateway and with capabilities off too ([runner.md](runner.md), *Where it runs, and as
+  whom*, *One runner for its uids*). Two things stay open. Runners in
+  different mount namespaces (one in a container, one on the host) do not
+  see each other's host file; they meet only in a gateway directory they
+  share. And the gateway's own uid owns that directory and can remove its
+  file: a lock is of the file's inode, and a file made after it locks
   nothing. The rule an operator must keep is still **one runner for one
-  range of uids**: the API socket's bind ([runner.md](runner.md)) catches
-  the same configuration started twice, and the lock catches two
-  configurations that share a range.
+  range of uids**.
 
 **A reconnect** (*proposal 0013*, stage 1). The runner keeps one connection
 open; when the gateway restarts or the connection drops, the runner

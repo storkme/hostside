@@ -83,7 +83,7 @@ fn a_runner_whose_uid_range_is_held_refuses_to_start_before_anything_else() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
         err.contains(&format!(
-            "refusing to start: capability uids 920000-920007 are held by another runner ({})", gateway.join("runner-uids.lock").display()
+            "refusing to start: capability uids 920000-920007 (cap_uid_base) are held by another runner ({})", gateway.join("runner-uids.lock").display()
         )),
         "{err}"
     );

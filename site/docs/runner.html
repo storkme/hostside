@@ -632,13 +632,11 @@ in <code>runner-uids.lock</code> in the gateway's socket directory (the director
 the runner must be able to create and lock a file there), and a second
 runner over a range that overlaps refuses to start with one line naming
 the range, the file and that another runner holds it (it asks again for two
-seconds first, so that a restart waits out the last of the runner before it); the file cannot be
-made or locked (a missing or read-only directory, a link there), the
-start refuses the same way, saying the directory must be writable. Two
-things the lock does not hold: runners whose gateways keep different
-<code>runner-uids.lock</code> files (different hosts, or a gateway directory
-elsewhere), and a file the gateway's own uid, which owns the directory,
-removes — the rule stays one runner for one range of uids.</p>
+seconds first, so that a restart waits out the last of the runner before it);
+the file cannot be made or locked (a missing or read-only directory, a link
+there), the start refuses the same way, saying the directory must be
+writable. A second lock, on every range and in one place for the host, is
+under <em>Where it runs, and as whom</em>, <em>One runner for its uids</em>.</p>
 <h2 id="the-runner-hostside-runner">The runner (<code>hostside-runner</code>)</h2>
 <p><em>Built 2026-11-29 (<code>crates/runner</code>, 4 100 lines and 700 of tests), proven
 under docker as <em>Proving it</em> says. Paths, fields and limits are as the code
@@ -663,8 +661,9 @@ a pidfd);
 capability by capability.</li>
 <li><code>ProtectSystem=strict</code> with <code>ReadWritePaths=</code> the state directory,
 <code>/run/hostside-runner</code>, and <code>/run/hostside-gateway</code> when present (the API and capability
-service sockets, and the runner's <code>runner-uids.lock</code> in the gateway's directory, held on
-its range of capability uids from its start to its exit: <em>The capability front</em>); <code>ProtectHome</code>, <code>PrivateTmp</code>, the kernel's knobs, clock, hostname
+service sockets, and the runner's <code>runner-uids.lock</code> in the gateway's directory and
+<code>host-uids.lock</code> in <code>/var/lib/hostside-runner</code>, held on its uids from its start to its exit:
+<em>The capability front</em>, and <em>One runner for its uids</em> below); <code>ProtectHome</code>, <code>PrivateTmp</code>, the kernel's knobs, clock, hostname
 and other users' processes protected (<code>ProtectProc=invisible</code>: the runner reads
 no other uid's <code>/proc</code>, it holds pidfds and the records' slots; see <em>A runner
 that starts</em>); <code>RestrictNamespaces=mnt</code> (the jailer's
@@ -690,6 +689,20 @@ and io_uring, and a filter that cuts one of them is a runner that boots
 nothing (<code>MemoryDenyWriteExecute</code> with Firecracker is untried likewise).</li>
 </ul>
 <p>It is the only process that opens <code>/dev/kvm</code>; the broker never does.</p>
+<p><strong>One runner for its uids.</strong> Before it sweeps anything or starts a guest, a
+runner locks every uid its slots can have, to its exit:
+<code>[vm_uid_base, +slots)</code>, <code>[proxy_uid_base, +slots)</code> and, with capabilities on,
+<code>[cap_uid_base, +slots)</code>. The file is the same for every runner on the host,
+whatever its config says: on Linux <code>/var/lib/hostside-runner/host-uids.lock</code>,
+on macOS <code>/private/var/run/host-uids.lock</code>, in a directory that is emptied at
+each start of the Mac. A second runner over any of those uids refuses
+to start, and its line names the range, the key and the file. It asks again for
+two seconds first. The Linux place is the unit's <code>StateDirectory=</code>: only root
+can write there, and it stays when the unit stops. A runner started by hand makes
+the directory if it is missing. If the file cannot be made or locked, the start
+is refused: without it nothing keeps two runners apart. A runner in a container
+with its own <code>/var</code> does not see the host's file, so the rule stays yours
+there.</p>
 <p><strong>Its cgroup</strong>: at start the runner reads its own cgroup (<code>/proc/self/cgroup</code>,
 e.g. <code>/system.slice/hostside-runner.service</code>), moves itself into a leaf
 <code>…/supervisor</code> (cgroup v2 allows no processes in a cgroup whose controllers
@@ -720,7 +733,7 @@ Linux's has <code>jailer</code> and <code>firecracker</code>, and each refuses t
 <p>The guests' directories are in <code>&lt;state_dir&gt;.vm</code>, beside the state directory and on its volume, and each guest's uid must be
 able to walk there and to <code>vm_helper</code>; <code>--check-config</code> says which directory is shut. The state directory stays <code>0700</code>.</p>
 <p><strong>One runner for its uids.</strong> A starting runner ends whatever runs under its slots' uids, so it first takes a lock on all of
-them (the guests', the proxies', the fronts') in <code>/private/var/run/runner-uids.lock</code>; a second runner over any of them is refused.</p>
+them (the guests', the proxies', the fronts') in <code>/private/var/run/host-uids.lock</code>; a second runner over any of them is refused.</p>
 <p><strong>Mach messages.</strong> One that a process queues to itself is the kernel's memory, which no limit counts: gigabytes in under a second.
 The proxy and the front may send none. The VMM needs them to start its VM, and gives them up for good before the guest's first read of a disk, when
 our kernel alone has run. No command is sent before it has said so, and a boot without that word fails.</p>

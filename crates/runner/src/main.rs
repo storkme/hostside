@@ -85,11 +85,11 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
-    // The lock on the runner's range of capability uids, before anything: no thread, no
-    // registration, no reconcile of what a dead runner left, and no guest, before it is held
-    // (docs/cap.md, *One runner at a time*). Off with capabilities off; refused with a line when
-    // another runner holds the range, or the gateway's directory cannot be written.
-    // `--check-config` never comes here.
+    // The locks on the runner's ranges of uids, before anything: no thread, no registration, no
+    // reconcile of what a dead runner left, and no guest, before they are held (docs/cap.md, *One
+    // runner at a time*). First the capability uids in the gateway's directory (nothing with
+    // capabilities off), then every range in the host's one file. Refused with a line when another
+    // runner holds a uid of them, or a file cannot be written. `--check-config` never comes here.
     match hostside_runner::uids_lock::take(&cfg) {
         // Never released by the program: a shutdown still has threads at work after `serve` has
         // returned, so the range is let go by the process's end and by nothing before it.
@@ -99,7 +99,6 @@ fn main() {
             std::process::exit(1);
         }
     }
-    #[cfg(target_os = "macos")]
     match hostside_runner::uids_lock::take_slots(&cfg) {
         Ok(locks) => std::mem::forget(locks),
         Err(e) => {

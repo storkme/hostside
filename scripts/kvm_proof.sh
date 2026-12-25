@@ -1877,6 +1877,32 @@ PYOWN
     fi
     echo "a second runner over the same uids is refused: exit 1, held by another runner"
 
+    # HS-283: and one with everything of its own but one proxy uid, capabilities off, so that no gateway
+    # directory is shared: its own guests' range, state directory (on the images' filesystem, as the
+    # check wants) and API socket. The host's lock alone refuses it, and the first runner goes on.
+    install -d -o 0 -g 0 -m 0700 /var/lib/hostside-runner/two /run/second-runner
+    sed -e '/^cap_/d' \
+        -e 's|^state_dir = .*|state_dir = "/var/lib/hostside-runner/two"|' \
+        -e 's|^vm_uid_base = .*|vm_uid_base = 940000|' \
+        -e 's|^proxy_uid_base = .*|proxy_uid_base = 910003|' \
+        -e 's|^path = "/run/hostside-runner/api.sock"|path = "/run/second-runner/api.sock"|' \
+        /etc/hostside/runner.toml > /tmp/second-runner.toml
+    set +e
+    second=$(timeout 10 /opt/hostside-runner/hostside-runner --config /tmp/second-runner.toml 2>&1)
+    second_rc=$?
+    set -e
+    if [ "$second_rc" -ne 1 ] || [[ "$second" != *"another runner holds uids of 910003-910006 (proxy_uid_base, /var/lib/hostside-runner/host-uids.lock)"* ]]; then
+        echo "FAIL a second runner sharing one proxy uid was not refused on the host's lock (exit $second_rc): $second"
+        exit 1
+    fi
+    if [ -e /run/second-runner/api.sock ] || ! kill -0 "$RUNNER_PID" 2>/dev/null \
+        || ! curl -sf --max-time 5 --unix-socket /run/hostside-runner/api.sock http://runner/v1/health >/dev/null; then
+        echo "FAIL after the refusal of a second runner: it bound its socket, or the first runner no longer answers"
+        exit 1
+    fi
+    rmdir /var/lib/hostside-runner/two /run/second-runner
+    echo "a second runner sharing one proxy uid is refused on the host's lock: exit 1, the first runner answers"
+
     RUST_LOG=info /opt/hostside/hostsided --config /etc/hostside/config.toml > /tmp/broker.log 2>&1 &
     BROKER_PID=$!
     echo "$BROKER_PID" > /tmp/broker.pid

@@ -1,7 +1,9 @@
-//! The runner's lock on its range of capability uids (`runner-uids.lock`): how a second
-//! `hostside-runner` over the same `cap_uid_base` and the same gateway is refused at its
-//! start, instead of registering under uids the first one's guests still run as
-//! (docs/cap.md, *`register.sock`*, *One runner at a time*).
+//! The runner's locks on its ranges of uids: how a second `hostside-runner` over any uid of
+//! the first is refused at its start. There are two, both the same lock of one byte a uid:
+//! [`take_slots`], on all the ranges, in [`HOST_LOCK_NAME`] in one place for the host; and
+//! [`take`], on the capability uids, in the gateway's directory, so that the second
+//! never registers under uids the first one's guests still run as (docs/cap.md,
+//! *`register.sock`*, *One runner at a time*). What follows is [`take`]'s.
 //!
 //! The gateway knows a caller by its uid, and a guest's front runs as its slot's uid whichever
 //! runner started it: once a first runner's registration connection has ended (the runner
@@ -17,8 +19,9 @@
 //! overlap in part conflict and ranges apart do not, and a second runner over an overlapping
 //! range refuses to start with one line naming the range and the file.
 //!
-//! What this does not hold: runners in different places whose gateways keep different
-//! `runner-uids.lock` files see nothing of each other; and the gateway's own uid owns the
+//! What this does not hold: runners in different mount namespaces (a container's and the
+//! host's) have their own [`take_slots`] file each and see each other only through a gateway
+//! directory they share; and the gateway's own uid owns the
 //! directory and can remove the file — a lock is of the file's inode, and a file made after
 //! it locks nothing. The rule an operator must keep is still **one runner for one range of
 //! uids**; the lock catches the two in one place, as the API socket's bind catches the same
@@ -27,7 +30,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -38,6 +41,11 @@ use crate::config::Config;
 /// directory, `-/run/hostside-gateway`, not `/run`), and the right scope: runners that share a
 /// gateway share that directory.
 pub const LOCK_NAME: &str = "runner-uids.lock";
+
+/// The name of the host-wide file of [`take_slots`]. Not [`LOCK_NAME`]: a config may put the
+/// gateway's sockets in the host's directory, and one file locked through two descriptors
+/// would refuse the runner its own second lock.
+pub const HOST_LOCK_NAME: &str = "host-uids.lock";
 
 /// How long [`take`] asks again for a range another holds before it refuses.
 const HELD_WAIT: Duration = Duration::from_secs(2);
@@ -69,7 +77,7 @@ impl std::fmt::Display for TakeError {
         match self {
             TakeError::Held { path, base, slots } => write!(
                 f,
-                "refusing to start: capability uids {} are held by another runner ({}); one runner for one range of uids (docs/cap.md, One runner at a time)",
+                "refusing to start: capability uids {} (cap_uid_base) are held by another runner ({}); one runner for one range of uids (docs/cap.md, One runner at a time)",
                 Self::range(*base, *slots),
                 path.display()
             ),
@@ -113,38 +121,62 @@ pub fn take(config: &Config) -> Result<Option<UidsLock>, TakeError> {
     let sock = config.cap_register_sock.as_ref().expect("checked: set");
     let base = config.cap_uid_base.expect("checked: set");
     let dir = sock.parent().unwrap_or_else(|| Path::new("."));
-    asked_again(dir, base, config.slots).map(Some)
+    asked_again(dir, LOCK_NAME, base, config.slots).map(Some)
 }
 
-/// Where a Mac's runners meet, whatever their configs say. Emptied at each start of the Mac.
+/// Where a host's runners meet, whatever their configs say: a fixed place, so that no
+/// `state_dir`, socket path or other key of one runner's puts it out of another's sight.
+///
+/// Linux: the shipped unit's `StateDirectory=`, root's and nobody else's to write (0700), which
+/// the unit can write under `ProtectSystem=strict` and which stays when the unit stops. Not the
+/// `RuntimeDirectory=`, which systemd removes at a stop with another runner's lock in it (a file
+/// made anew locks nothing), and not `/run/lock`, where any user may make the file first.
+#[cfg(target_os = "linux")]
+const HOST_DIR: &str = "/var/lib/hostside-runner";
+
+/// Emptied at each start of the Mac.
 #[cfg(target_os = "macos")]
 const HOST_DIR: &str = "/private/var/run";
 
-/// macOS: the lock on every uid a slot has (the guest's, the proxy's, the front's), over the whole
-/// Mac. There is no cgroup there to say whose a process is: the launcher ends whatever runs under its
-/// slots' uids, so a second runner over any of them would end the first one's guests. Taken before
-/// anything is swept, and held to the exit.
-#[cfg(target_os = "macos")]
+/// The lock on every uid a slot has (the guest's, the proxy's, and with capabilities on the
+/// front's), among all the runners of a host, capabilities on or off. A second runner over any of
+/// them would run its guests and proxies under the first one's uids, and on a Mac, where there is
+/// no cgroup to say whose a process is, would end the first one's guests. Taken before anything
+/// is swept, and held to the exit.
 pub fn take_slots(config: &Config) -> Result<Vec<UidsLock>, String> {
+    take_slots_in(Path::new(HOST_DIR), config)
+}
+
+/// [`take_slots`] with the directory named: the tests', which never touch the host's own.
+fn take_slots_in(dir: &Path, config: &Config) -> Result<Vec<UidsLock>, String> {
+    // Made for a runner started by hand on a host the unit never ran on; one that is there is
+    // left as it is.
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| {
+        format!("refusing to start: {} cannot be made ({e}): the runner keeps the lock on its uids there", dir.display())
+    })?;
     let bases = [("vm_uid_base", Some(config.vm_uid_base)), ("proxy_uid_base", Some(config.proxy_uid_base)), ("cap_uid_base", config.cap_uid_base)];
     let lock = |(key, base): (&str, u32)| {
-        asked_again(Path::new(HOST_DIR), base, config.slots).map_err(|e| match e {
+        asked_again(dir, HOST_LOCK_NAME, base, config.slots).map_err(|e| match e {
             TakeError::Held { path, base, slots } => {
                 format!("refusing to start: another runner holds uids of {} ({key}, {}): each runner needs uids of its own", TakeError::range(base, slots), path.display())
             }
-            TakeError::Failed { path, cause } => format!("refusing to start: {} cannot be made or locked ({cause})", path.display()),
+            TakeError::Failed { path, cause } => format!(
+                "refusing to start: {} cannot be made or locked ({cause}): the runner keeps the lock on its uids there, and must be able to write it",
+                path.display()
+            ),
         })
     };
+    // A refusal drops what was taken before it.
     bases.into_iter().filter_map(|(key, base)| Some((key, base?))).map(lock).collect()
 }
 
-fn asked_again(dir: &Path, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
+fn asked_again(dir: &Path, name: &str, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
     // A child of a runner that was killed carries a copy of the descriptor from its fork to its
     // exec, and the lock with it: a range held is asked for again for a moment before the refusal,
     // so a restart is not refused by the last of its own predecessor.
     let until = Instant::now() + HELD_WAIT;
     loop {
-        match lock_range(dir, base, slots) {
+        match lock_file(dir.join(name), base, slots) {
             Err(TakeError::Held { .. }) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             r => return r,
         }
@@ -156,7 +188,11 @@ fn asked_again(dir: &Path, base: u32, slots: u16) -> Result<UidsLock, TakeError>
 /// chowned or followed through a link: the directory is the gateway's uid's, not root's, and
 /// nothing in it is trusted.
 pub fn lock_range(dir: &Path, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
-    let path = dir.join(LOCK_NAME);
+    lock_file(dir.join(LOCK_NAME), base, slots)
+}
+
+/// [`lock_range`] on the file at `path`.
+fn lock_file(path: PathBuf, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
     let failed = |cause: String| TakeError::Failed { path: path.clone(), cause };
     // O_RDWR (the lock wants it), O_CREAT (made when the gateway's directory has none yet),
     // O_NOFOLLOW (a link there is a refusal, never a file opened through it), O_NONBLOCK (a
@@ -234,7 +270,7 @@ mod tests {
         assert_eq!(
             second.to_string(),
             format!(
-                "refusing to start: capability uids 920000-920007 are held by another runner ({}); one runner for one range of uids (docs/cap.md, One runner at a time)",
+                "refusing to start: capability uids 920000-920007 (cap_uid_base) are held by another runner ({}); one runner for one range of uids (docs/cap.md, One runner at a time)",
                 dir.path().join(LOCK_NAME).display()
             )
         );
@@ -381,5 +417,77 @@ mod tests {
         });
         assert!(take(&cfg).unwrap().is_some());
         holder.join().unwrap();
+    }
+
+    /// Two slots from `vm`, two from `proxy`, capabilities off.
+    fn slots_config(dir: &Path, vm: u32, proxy: u32) -> Config {
+        let mut cfg = Config::for_tests(dir.join("state"), dir.join("api.sock"), Default::default());
+        cfg.vm_uid_base = vm;
+        cfg.proxy_uid_base = proxy;
+        cfg.cap_uid_base = None;
+        cfg
+    }
+
+    #[test]
+    fn one_uid_of_the_proxy_range_refuses_a_second_runner_with_capabilities_off_and_the_first_keeps_its_own() {
+        let dir = temp_dir();
+        let host = dir.path().join("made-by-the-take");
+        let first = take_slots_in(&host, &slots_config(dir.path(), 1000, 2000)).unwrap();
+        assert_eq!(first.len(), 2, "capabilities off: the guests' and the proxies' ranges");
+        // 2001 is the first's last proxy uid.
+        let said = take_slots_in(&host, &slots_config(dir.path(), 3000, 2001)).unwrap_err();
+        assert_eq!(
+            said,
+            format!("refusing to start: another runner holds uids of 2001-2002 (proxy_uid_base, {}): each runner needs uids of its own", host.join(HOST_LOCK_NAME).display())
+        );
+        // The refused one kept nothing, not even its guests' range, taken before the refusal.
+        drop(lock_file(host.join(HOST_LOCK_NAME), 3000, 2).expect("the refused runner holds nothing"));
+        // The first holds what it held.
+        for base in [1000, 2000] {
+            assert!(matches!(lock_file(host.join(HOST_LOCK_NAME), base, 2), Err(TakeError::Held { .. })), "{base}");
+        }
+    }
+
+    #[test]
+    fn every_range_refuses_and_across_keys() {
+        let dir = temp_dir();
+        let mut cfg = slots_config(dir.path(), 1000, 2000);
+        cfg.cap_uid_base = Some(4000);
+        let _first = take_slots_in(dir.path(), &cfg).unwrap();
+        // One uid of the first's guests', as a guest's, a proxy's and a front's.
+        for (key, vm, proxy, cap) in [("vm_uid_base", 1001, 6000, None), ("proxy_uid_base", 5000, 1001, None), ("cap_uid_base", 5000, 6000, Some(1001))] {
+            let mut second = slots_config(dir.path(), vm, proxy);
+            second.cap_uid_base = cap;
+            let said = take_slots_in(dir.path(), &second).unwrap_err();
+            assert!(said.contains(&format!("uids of 1001-1002 ({key}, ")), "{said}");
+        }
+        // And one of the first's fronts'.
+        let said = take_slots_in(dir.path(), &slots_config(dir.path(), 4001, 6000)).unwrap_err();
+        assert!(said.contains("uids of 4001-4002 (vm_uid_base, "), "{said}");
+        // Apart from all three: both run.
+        take_slots_in(dir.path(), &slots_config(dir.path(), 5000, 6000)).unwrap();
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_made_is_refused() {
+        let dir = temp_dir();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        let said = take_slots_in(&file.join("under"), &slots_config(dir.path(), 1000, 2000)).unwrap_err();
+        assert!(said.starts_with(&format!("refusing to start: {} cannot be made (", file.join("under").display())), "{said}");
+    }
+
+    #[test]
+    fn a_gateway_directory_that_is_the_hosts_gives_a_runner_both_its_locks() {
+        let dir = temp_dir();
+        let mut cfg = slots_config(dir.path(), 1000, 2000);
+        cfg.cap_uid_base = Some(4000);
+        cfg.cap_front_sock = Some(dir.path().join("front.sock"));
+        cfg.cap_register_sock = Some(dir.path().join("register.sock"));
+        let gateway = take(&cfg).unwrap().expect("capabilities are on");
+        let host = take_slots_in(dir.path(), &cfg).unwrap();
+        assert_eq!(gateway.path, dir.path().join("runner-uids.lock"));
+        assert_eq!(host.len(), 3);
+        assert!(host.iter().all(|l| l.path == dir.path().join("host-uids.lock")));
     }
 }

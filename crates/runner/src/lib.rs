@@ -14,7 +14,7 @@
 //! [`spawner`] (the one thread that forks), [`meta`] (the record),
 //! [`launcher`] (what boots a guest, and the fake), [`firecracker`] (the real one; `helper` on a Mac), [`runtime`] (turns,
 //! slots, deadlines, the end), [`error`] and [`api`] (the HTTP surface),
-//! [`uids_lock`] (the range of capability uids, held from the start to the exit).
+//! [`uids_lock`] (the ranges of uids, held from the start to the exit).
 
 /// The version and the build's commit (`--version`): one file, `crates/build_stamp.rs`, for every program.
 #[path = "../../build_stamp.rs"]

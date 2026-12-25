@@ -105,7 +105,7 @@ loaded() { launchctl print "system/$1" > /dev/null 2>&1; }
 guests() { ps -axo uid=,stat= | awk -v a="$VM_BASE" -v b="$PROXY_BASE" -v c="$CAP_BASE" -v s=$SPAN '$2 !~ /^Z/ && (($1 >= a && $1 < a + s) || ($1 >= b && $1 < b + s) || ($1 >= c && $1 < c + s)) { n++ } END { print n + 0 }'; }
 # Every runner of this Mac locks its uids in one file, a byte a uid (crates/runner/src/uids_lock.rs). uids_held FIRST COUNT: which of
 # these are held, first-last, or nothing. It asks and takes nothing. Without an answer it says nothing: the runner refuses for itself.
-UIDS_LOCK=/private/var/run/runner-uids.lock
+UIDS_LOCK=/private/var/run/host-uids.lock
 uids_held() {
     /usr/bin/perl -e 'use Fcntl; open(my $f, "<", $ARGV[0]) or exit; my $l = pack("q q i s s", $ARGV[1], $ARGV[2], 0, F_WRLCK, 0);
         fcntl($f, F_GETLK, $l) or exit; my ($at, $n, $pid, $type) = unpack("q q i s s", $l);

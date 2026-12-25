@@ -803,13 +803,20 @@ fn short_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// A socket file nobody listens on: bind one and drop it, so the file stays behind. The message
+/// A socket file that nobody ever listened on. Not a listener bound and dropped: a child that another
+/// test starts at that moment holds a copy of it from its fork to its exec, and a connection is still
+/// taken until then (HS-298).
+fn stale_socket(path: &Path) {
+    tokio::net::UnixSocket::new_stream().unwrap().bind(path).unwrap();
+}
+
+/// A socket file nobody listens on. The message
 /// keeps its exit and its first line, and names both causes of a refused socket file (HS-133).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_socket_names_the_tunnel_and_the_broker() {
     let dir = short_dir("stale");
     let sock = dir.join("api.sock");
-    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    stale_socket(&sock);
     let o = hs(&sock, &["status"]).await;
     assert_eq!(o.code, 1, "{o:?}");
     let lines: Vec<&str> = o.stderr.lines().collect();
@@ -823,7 +830,7 @@ async fn a_stale_socket_names_the_tunnel_and_the_broker() {
 async fn a_doubled_slash_in_the_socket_path_prints_as_one() {
     let dir = short_dir("slash");
     let sock = dir.join("api.sock");
-    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    stale_socket(&sock);
     let doubled = format!("{}//api.sock", dir.display());
     let o = hs(Path::new(&doubled), &["status"]).await;
     assert_eq!(o.code, 1, "{o:?}");

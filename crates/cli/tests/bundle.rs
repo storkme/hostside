@@ -1166,6 +1166,12 @@ enum Act {
     Hold,
     /// The connection closes with no answer, as when the link to the host is down.
     Cut,
+    /// A stream opened, these bytes on it, and then a connection that breaks; the flag is set once
+    /// it has. A write then fails everywhere; a read fails on Linux alone, where closing a socket
+    /// with bytes unread resets it (a Mac's reader sees an end).
+    Break(Vec<u8>, Arc<AtomicBool>),
+    /// That, this many ms later.
+    After(u64, Box<Act>),
 }
 
 /// One request as it arrived: `METHOD /path` (`BOX` for the sandbox, no query), whether `FILE.part`
@@ -1184,19 +1190,27 @@ fn watched(upstream: PathBuf, file: &Path, kept: &str, act: impl Fn(&str) -> Act
         while let Ok((mut s, _)) = listener.accept().await {
             let (upstream, seen, act, file, kept) = (upstream.clone(), kept_seen.clone(), act.clone(), file.clone(), kept.clone());
             tokio::spawn(async move {
+                // All of the head but its last byte: a socket closed with a byte unread is a reset.
                 let mut head = Vec::new();
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    if s.read_buf(&mut head).await.unwrap_or(0) == 0 {
-                        return;
-                    }
+                while !head.ends_with(b"\r\n\r") {
+                    let Ok(b) = s.read_u8().await else { return };
+                    head.push(b);
                 }
                 let text = String::from_utf8_lossy(&head).into_owned();
                 let line = text.lines().next().unwrap().rsplit_once(' ').unwrap().0.split('?').next().unwrap().replace(&kept, "BOX");
-                let what = act(&line);
+                let mut what = act(&line);
                 let mut part = file.clone().into_os_string();
                 part.push(".part");
                 let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
                 seen.lock().unwrap().push((line, there(Path::new(&part)), there(&file)));
+                while let Act::After(ms, then) = what {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    what = *then;
+                }
+                if !matches!(what, Act::Break(..)) {
+                    let Ok(b) = s.read_u8().await else { return };
+                    head.push(b);
+                }
                 match what {
                     Act::Pass(ms) => {
                         tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1210,6 +1224,14 @@ fn watched(upstream: PathBuf, file: &Path, kept: &str, act: impl Fn(&str) -> Act
                     }
                     Act::Hold => std::future::pending().await,
                     Act::Cut => {}
+                    Act::Break(send, broken) => {
+                        let _ = s.write_all(b"HTTP/1.1 101 X\r\nConnection: upgrade\r\nUpgrade: hostside-stream\r\n\r\n").await;
+                        let _ = s.write_all(&send).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        drop(s);
+                        broken.store(true, Ordering::SeqCst);
+                    }
+                    Act::After(..) => unreachable!("taken apart above"),
                 }
             });
         }
@@ -1623,4 +1645,123 @@ async fn an_import_that_did_not_finish_says_so_in_its_label() {
         assert_eq!((audited("create").as_deref(), audited("resume").as_deref()), (Some(first), sent), "{case}");
         assert_eq!(hs(&sock, &["rm", &name]).await.code, 0, "{case}");
     }
+}
+
+// ------------------------------------------------------------------ a Ctrl-C beside a failure (HS-297)
+
+/// The stream breaks and the helper has not ended: its reason is waited for, and a Ctrl-C in that
+/// wait is an interrupt (130), with the same clean-up and lines as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_after_the_stream_broke_is_an_interrupt() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    h.fake.lock().unwrap().programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+    let breaks = |broken: &Arc<AtomicBool>| {
+        let broken = broken.clone();
+        move |l: &str| if l.ends_with("/stream") { Act::Break(vec![b'q'; 3000], broken.clone()) } else { Act::Pass(0) }
+    };
+
+    if cfg!(target_os = "linux") {
+        let file = h.dir.join("broke.hsb");
+        let broken = Arc::new(AtomicBool::new(false));
+        let (sock, seen) = watched(h.sock("assistant"), &file, &kept, breaks(&broken));
+        let child = hostside_cmd(&sock, &["export", &kept, file.to_str().unwrap()]).spawn().unwrap();
+        until("the break", || broken.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ctrl_c(&child);
+        let o = ended(child).await;
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr), (130, "", format!("hostside: interrupted; removed partial file and stopped {kept}\n")));
+        assert_eq!(asked(&seen), TO_THE_END);
+        assert_eq!(seen.lock().unwrap().last().unwrap(), &(STOP.to_string(), false, false));
+        assert!(!file.exists() && !h.dir.join("broke.hsb.part").exists());
+    }
+
+    // More than the socket holds, so that the import is still sending when it breaks.
+    let mut x = 1u64;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 56) as u8
+    })
+    .take(2 << 20)
+    .collect();
+    let (bundle, _, _) = build_bundle(&sample_manifest("sw-src-1", "x86_64", IMG_A, 1024), &noise);
+    let file = h.dir.join("broke-in.hsb");
+    std::fs::write(&file, &bundle).unwrap();
+    let broken = Arc::new(AtomicBool::new(false));
+    let (sock, _) = watched(h.sock("assistant"), &file, &kept, breaks(&broken));
+    let child = hostside_cmd(&sock, &["import", file.to_str().unwrap()]).spawn().unwrap();
+    until("the break", || broken.load(Ordering::SeqCst)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ctrl_c(&child);
+    let o = ended(child).await;
+    assert_eq!((o.code, o.stdout.as_str()), (130, ""), "{o:?}");
+    assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted sw-assistant-"), "{o:?}");
+    assert_eq!(hs(&h.sock("assistant"), &["ls", "-q"]).await.stdout.trim(), kept);
+}
+
+/// The helper has ended well before its stream is open, and the stream then breaks: there is no
+/// more to wait for, and the export fails as any other does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_breaks_after_the_helper_ended_is_a_failure() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    h.fake.lock().unwrap().programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+    let file = h.dir.join("early.hsb");
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, |l| {
+        if l.ends_with("/stream") { Act::After(1500, Box::new(Act::Break(vec![b'q'; 3000], Default::default()))) } else { Act::Pass(0) }
+    });
+    let child = hostside_cmd(&sock, &["export", &kept, file.to_str().unwrap()]).spawn().unwrap();
+    let (vm_id, cid, ..) = wait_bundle_cmd(h.fake.clone(), "pack").await;
+    finish_cmd(&h.fake, &vm_id, &cid, Some(&summary(&[b'q'; 3000])), None, 0);
+    let o = ended(child).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{o:?}");
+    assert!(o.stderr.starts_with("hostside: the bundle stream broke: "), "{o:?}");
+    assert_eq!(asked(&seen), TO_THE_END);
+    assert!(!file.exists() && !h.dir.join("early.hsb.part").exists());
+}
+
+/// A call that is refused after a Ctrl-C: the interrupt is the exit, and the refusal is still said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_before_a_refusal_is_an_interrupt() {
+    let h = start_ready().await;
+    let kept = make_stopped_kept(&h, &h.sock("assistant"), &[]).await;
+    h.fake.lock().unwrap().programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+    let late = || Act::After(1500, Box::new(refused()));
+    let waiting = "hostside: interrupted; waiting for the broker's answer, to undo it (Ctrl-C again leaves now)\n";
+    const CREATE: &str = "POST /v1/sandboxes";
+
+    let file = h.dir.join("no.hsb");
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| if l == RESUME { late() } else { Act::Pass(0) });
+    let child = hostside_cmd(&sock, &["export", &kept, file.to_str().unwrap()]).spawn().unwrap();
+    until("the resume", || asked(&seen).iter().any(|l| l == RESUME)).await;
+    ctrl_c(&child);
+    let o = ended(child).await;
+    assert_eq!((o.code, o.stderr), (130, format!("{waiting}hostside: interrupted; the resume of {kept} failed: broker_test: no [HTTP 500]\n")));
+    assert!(!file.exists() && !h.dir.join("no.hsb.part").exists());
+
+    let (bundle, _, _) = build_bundle(&sample_manifest("sw-src-1", "x86_64", IMG_A, 1024), b"data");
+    let file = h.dir.join("no-in.hsb");
+    std::fs::write(&file, &bundle).unwrap();
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| if l == CREATE { late() } else { Act::Pass(0) });
+    let child = hostside_cmd(&sock, &["import", file.to_str().unwrap()]).spawn().unwrap();
+    until("the create", || asked(&seen).iter().any(|l| l == CREATE)).await;
+    ctrl_c(&child);
+    let o = ended(child).await;
+    assert_eq!((o.code, o.stderr), (130, format!("{waiting}hostside: interrupted; the create failed: broker_test: no [HTTP 500]\n")));
+
+    // The command that reads the marker, after the boot that applied the import.
+    let commands = std::sync::atomic::AtomicU32::new(0);
+    let (sock, seen) = watched(h.sock("assistant"), &file, &kept, move |l| {
+        if l.ends_with("/commands") && commands.fetch_add(1, Ordering::SeqCst) == 1 { late() } else { Act::Pass(0) }
+    });
+    let helper = tokio::spawn(helper_unpacks(h.fake.clone(), h.dir.join("no-in.s"), bundle.len()));
+    let child = hostside_cmd(&sock, &["import", file.to_str().unwrap()]).spawn().unwrap();
+    until("the marker's read", || seen.lock().unwrap().iter().filter(|(l, ..)| l.ends_with("/commands")).count() == 2).await;
+    ctrl_c(&child);
+    let o = ended(child).await;
+    helper.await.unwrap();
+    assert_eq!(o.code, 130, "{o:?}");
+    assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted sw-assistant-"), "{o:?}");
+    assert_eq!(hs(&h.sock("assistant"), &["ls", "-q"]).await.stdout.trim(), kept);
 }

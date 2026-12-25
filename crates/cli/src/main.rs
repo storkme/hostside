@@ -1588,9 +1588,6 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     }
 }
 
-/// `new`: the create, and what is said of it. Returns the sandbox's name. With `name_on_stdout`
-/// (`new`) the name is printed on stdout; without it (`up`, which prints it last) one line on
-/// stderr says the sandbox was made, and the name is the caller's to print.
 /// `--for` with no name it limits: `grants` with neither `--add` nor `--grant`, `new`, `resume` and
 /// `up` with no `--grant` (proposal 0016, `R-101`).
 fn for_without_name(cmd: &Cmd) -> bool {
@@ -2031,6 +2028,9 @@ fn left_out_line(name: &str, reason: &str) -> String {
     format!("starting without {}: {}", esc(name), esc(reason))
 }
 
+/// `new`: the create, and what is said of it. Returns the sandbox's name and `created_at`. With `name_on_stdout`
+/// (`new`) the name is printed on stdout; without it (`up`, which prints it last) one line on
+/// stderr says the sandbox was made, and the name is the caller's to print.
 async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<(String, String), Error> {
     let mut n = n;
     let (supplied, pending) = supply_create(c, &n, up_approved, up_pending).await?;

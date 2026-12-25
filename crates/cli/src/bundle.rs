@@ -35,6 +35,8 @@ const HELPER_STDERR_MAX: usize = 64 * 1024;
 /// How long to retry opening the stream to the helper's Unix socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(15);
 const SOCKET_RETRY_STEP: Duration = Duration::from_millis(50);
+/// How long the helper's own reason is waited for after its stream broke.
+const HELPER_REASON_WAIT: Duration = Duration::from_secs(5);
 /// Session extend policy (proposal 0018, §3): under 5 minutes left, ask for 10; refused, ask for 1.
 const EXTEND_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 const EXTEND_BIG_MS: u64 = 10 * 60 * 1000;
@@ -247,8 +249,16 @@ struct PartGuard {
 }
 
 impl PartGuard {
-    fn new(path: PathBuf, id: (u64, u64)) -> Self {
-        PartGuard { path, id: Some(id) }
+    /// Guards the file just created at `path`, by its metadata. Without that nothing could tell the
+    /// file from another later, so it is removed now.
+    fn new(path: PathBuf, meta: io::Result<fs::Metadata>) -> Result<Self, Error> {
+        match meta {
+            Ok(m) => Ok(PartGuard { path, id: Some((m.dev(), m.ino())) }),
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(Error::other(format!("{}: {e}", escaped_path(&path))))
+            }
+        }
     }
 
     fn disarm(&mut self) {
@@ -338,8 +348,8 @@ fn create_part_file(part: &Path) -> Result<(File, PartGuard), Error> {
         }
         Err(e) => return Err(Error::other(format!("{}: {e}", escaped_path(part)))),
     };
-    let meta = f.metadata().map_err(|e| Error::other(format!("{}: {e}", escaped_path(part))))?;
-    Ok((f, PartGuard::new(part.to_path_buf(), (meta.dev(), meta.ino()))))
+    let guard = PartGuard::new(part.to_path_buf(), f.metadata())?;
+    Ok((f, guard))
 }
 
 /// Check that the broker's `/v1/status` carries non-null `arch` and `base` (0.4.0+).
@@ -728,6 +738,32 @@ fn helper_failure(res: &HelperResult, role: &str) -> Error {
         End::Cut(_) | End::Running => {
             Error::other(format!("the bundle helper ended unexpectedly{suffix}"))
         }
+    }
+}
+
+/// The end of a transfer whose stream broke (`broke`). The helper's own reason is the better one, so
+/// it is waited for a little, unless the helper has ended already (`done`). `Ok(None)`: a Ctrl-C.
+async fn after_break<T>(
+    helper: &mut tokio::task::JoinHandle<HelperResult>,
+    done: Option<HelperResult>,
+    signals: &Signals,
+    role: &str,
+    broke: Error,
+) -> Result<Option<T>, Error> {
+    let res = match done {
+        Some(res) => Some(res),
+        None => tokio::select! {
+            biased;
+            _ = signals.wait_first() => {
+                helper.abort();
+                return Ok(None);
+            }
+            r = tokio::time::timeout(HELPER_REASON_WAIT, &mut *helper) => r.ok().and_then(Result::ok),
+        },
+    };
+    match res {
+        Some(res) if !matches!(res.end, End::Exit { code: Some(0), timed_out: false, .. }) => Err(helper_failure(&res, role)),
+        _ => Err(broke),
     }
 }
 
@@ -1122,8 +1158,8 @@ fn check_exportable(shown_box: &str, sb_obj: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-/// Resumes the sandbox and returns the broker's answer. With no answer after a Ctrl-C (`None`) or a
-/// refusal FILE.part is removed here, and what is to be said of an interrupt has been said.
+/// Resumes the sandbox and returns the broker's answer. `None`: a Ctrl-C, and then no answer or a
+/// refusal; what is to be said of it has been said. FILE.part is removed here then, and on an error.
 async fn resume_for_export(c: &Client, opts: &ExportOpts, signals: &Signals, part_guard: &mut PartGuard) -> Result<Option<Value>, Error> {
     let shown_box = escape_display(&opts.name);
     let resume_path = sb(&opts.name, "/resume");
@@ -1148,6 +1184,10 @@ async fn resume_for_export(c: &Client, opts: &ExportOpts, signals: &Signals, par
         Ok((v, _)) => Ok(Some(v)),
         Err(e) => {
             part_guard.remove_now();
+            if signals.count() >= 1 {
+                say(&format!("hostside: interrupted; the resume of {shown_box} failed: {e}"));
+                return Ok(None);
+            }
             Err(e)
         }
     }
@@ -1238,12 +1278,8 @@ async fn pack_into_part(
                 Err(e) => {
                     drop(_wr);
                     drop(rd);
-                    if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(5), &mut helper).await {
-                        if !matches!(res.end, End::Exit { code: Some(0), timed_out: false, .. }) {
-                            return Err(helper_failure(&res, "export"));
-                        }
-                    }
-                    return Err(Error::other(format!("the bundle stream broke: {e}")));
+                    let broke = Error::other(format!("the bundle stream broke: {e}"));
+                    return after_break(&mut helper, helper_done, signals, "export", broke).await;
                 }
             },
         };
@@ -1558,6 +1594,10 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
         c.json(Method::POST, "/v1/sandboxes", Some(&body)),
     );
     let created = match signals.answer(create).await {
+        Some(Err(e)) if signals.count() >= 1 => {
+            say(&format!("hostside: interrupted; the create failed: {e}"));
+            return Ok(EXIT_INTERRUPTED);
+        }
         Some(r) => r?,
         None => {
             say("hostside: interrupted; a sandbox may have been made (check with hostside ls)");
@@ -1679,12 +1719,8 @@ async fn import_into_created(
                         // report its stderr rather than a bare broken pipe.
                         drop(wr);
                         drop(_rd);
-                        if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(5), &mut helper).await {
-                            if !matches!(res.end, End::Exit { code: Some(0), timed_out: false, .. }) {
-                                return Err(helper_failure(&res, "import"));
-                            }
-                        }
-                        return Err(Error::other(format!("the bundle stream broke while sending: {write_err}")));
+                        let broke = Error::other(format!("the bundle stream broke while sending: {write_err}"));
+                        return after_break(&mut helper, helper_done, signals, "import", broke).await;
                     }
                 }
             }
@@ -1706,7 +1742,22 @@ async fn import_into_created(
                 escaped_path(&opts.file)
             )));
         }
-        wr.flush().await.map_err(|e| Error::other(format!("the bundle stream broke: {e}")))?;
+        // Over `ssh://` the last bytes may still be on their way, so this waits and fails as a write does.
+        tokio::select! {
+            biased;
+            _ = signals.wait_first() => {
+                helper.abort();
+                return Ok(None);
+            }
+            r = wr.flush() => {
+                if let Err(e) = r {
+                    drop(wr);
+                    drop(_rd);
+                    let broke = Error::other(format!("the bundle stream broke while sending: {e}"));
+                    return after_break(&mut helper, helper_done, signals, "import", broke).await;
+                }
+            }
+        }
 
         // Keep our write half open until the helper's command has ended (proposal 0018, §3).
         let helper_res = match helper_done {
@@ -1775,7 +1826,12 @@ async fn import_into_created(
     }
 
     // 5. Read `/work/.sb/imported` as root and compare it with the manifest.
-    let (_cat_id, cat_handle) = start_root_cmd(c, new_name, "cat", &["/work/.sb/imported".to_string()]).await?;
+    let cat_args = ["/work/.sb/imported".to_string()];
+    let (_cat_id, cat_handle) = tokio::select! {
+        biased;
+        _ = signals.wait_first() => return Ok(None),
+        r = start_root_cmd(c, new_name, "cat", &cat_args) => r?,
+    };
     let cat_res = tokio::select! {
         biased;
         _ = signals.wait_first() => {
@@ -1810,7 +1866,13 @@ async fn import_into_created(
     // If the source sandbox had `/opt/bundle` mounted, check whether this host does too.
     let mut missing_bundle_disk = false;
     if manifest.bundle_disk {
-        if let Ok((_, mp_handle)) = start_root_cmd(c, new_name, "mountpoint", &["-q".to_string(), "/opt/bundle".to_string()]).await {
+        let mp_args = ["-q".to_string(), "/opt/bundle".to_string()];
+        let started = tokio::select! {
+            biased;
+            _ = signals.wait_first() => return Ok(None),
+            r = start_root_cmd(c, new_name, "mountpoint", &mp_args) => r,
+        };
+        if let Ok((_, mp_handle)) = started {
             let mp_res = tokio::select! {
                 biased;
                 _ = signals.wait_first() => return Ok(None),
@@ -1949,6 +2011,55 @@ mod tests {
         gz.write_all(&vec![0u8; pad]).unwrap();
         gz.write_all(&[0u8; 1024]).unwrap();
         gz.finish().unwrap()
+    }
+
+    /// What `after_break` makes of a helper that ended before the break, or not yet, or never.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_break_the_helpers_reason_is_said_and_a_signal_is_an_interrupt() {
+        let ended = |code: i64| HelperResult {
+            stdout: String::new(),
+            stderr: "no room".into(),
+            end: End::Exit { code: Some(code), timed_out: false, duration_ms: None, capped: false },
+        };
+        let signals = Signals { tx: watch::channel(0).0, task: tokio::spawn(async {}) };
+        let broke = || Error::other("broke");
+        let text = |r: Result<Option<()>, Error>| r.map_err(|e| e.to_string());
+        let reason = Err("the bundle helper failed (exit 1): no room".to_string());
+
+        // Ended, and its handle already read: reading that again would panic.
+        let mut helper = tokio::spawn(async {
+            HelperResult { stdout: String::new(), stderr: String::new(), end: End::Running }
+        });
+        let _ = (&mut helper).await;
+        assert_eq!(text(after_break(&mut helper, Some(ended(0)), &signals, "export", broke()).await), Err("broke".into()));
+        assert_eq!(text(after_break(&mut helper, Some(ended(1)), &signals, "export", broke()).await), reason);
+
+        // It ends within the wait, and it does not.
+        let late = ended(1);
+        let mut helper = tokio::spawn(async move {
+            tokio::time::sleep(HELPER_REASON_WAIT / 2).await;
+            late
+        });
+        assert_eq!(text(after_break(&mut helper, None, &signals, "export", broke()).await), reason);
+        let mut helper = tokio::spawn(std::future::pending());
+        assert_eq!(text(after_break(&mut helper, None, &signals, "export", broke()).await), Err("broke".into()));
+
+        // A signal during the wait.
+        let mut helper = tokio::spawn(std::future::pending());
+        let (r, ()) = tokio::join!(after_break(&mut helper, None, &signals, "export", broke()), async {
+            tokio::time::sleep(HELPER_REASON_WAIT / 2).await;
+            signals.tx.send_modify(|n| *n += 1);
+        });
+        assert_eq!(text(r), Ok(None));
+    }
+
+    #[test]
+    fn a_part_file_that_cannot_be_told_from_another_is_removed_at_once() {
+        let part = std::env::temp_dir().join(format!("hostside-part-{}.part", std::process::id()));
+        fs::write(&part, b"").unwrap();
+        let e = PartGuard::new(part.clone(), Err(io::Error::from_raw_os_error(libc::EIO))).err().unwrap();
+        assert_eq!(e.to_string(), format!("{}: Input/output error (os error 5)", part.display()));
+        assert!(!part.exists());
     }
 
     #[test]

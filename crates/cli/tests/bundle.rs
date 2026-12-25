@@ -1164,6 +1164,8 @@ enum Act {
     Answer(u16, String),
     /// No answer ever comes.
     Hold,
+    /// The connection closes with no answer, as when the link to the host is down.
+    Cut,
 }
 
 /// One request as it arrived: `METHOD /path` (`BOX` for the sandbox, no query), whether `FILE.part`
@@ -1207,6 +1209,7 @@ fn watched(upstream: PathBuf, file: &Path, kept: &str, act: impl Fn(&str) -> Act
                         let _ = s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                     }
                     Act::Hold => std::future::pending().await,
+                    Act::Cut => {}
                 }
             });
         }
@@ -1539,5 +1542,85 @@ async fn export_ends_after_the_transfer() {
             );
         }
         assert_eq!(hs(&h.sock("assistant"), &["stop", &kept]).await.code, 0, "{tag}");
+    }
+}
+
+// ------------------------------------------------------------------ the label of an import (HS-275)
+
+/// The fake helper of an import that takes the whole bundle.
+async fn helper_unpacks(fake: FakeRef, sock: PathBuf, len: usize) {
+    let (vm_id, cid, argv, _) = wait_bundle_cmd(fake.clone(), "unpack").await;
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    fake.lock().unwrap().unix_targets.insert(arg_value(&argv, "--socket").unwrap(), sock);
+    tokio::task::spawn_blocking(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.read_exact(&mut vec![0u8; len]).unwrap();
+        finish_cmd(&fake, &vm_id, &cid, Some("{\"entries\":1,\"unpacked_bytes\":7}\n"), None, 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// A sandbox an import could not delete is told from a finished one by its label: `import` is set by
+/// the resume that applies the bundle. A host whose release has no such field is sent none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_that_did_not_finish_says_so_in_its_label() {
+    let h = start_ready().await;
+    let sock = h.sock("assistant");
+    let (bundle, _, _) = build_bundle(&sample_manifest("sw-src-1", "x86_64", IMG_A, 1024), b"payload");
+    let file = h.dir.join("label.hsb");
+    std::fs::write(&file, &bundle).unwrap();
+    {
+        let mut g = h.fake.lock().unwrap();
+        g.programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+        let marker = json!({"sandbox": "sw-src-1", "exported_at": "2026-12-22T21:00:00Z"}).to_string().into_bytes();
+        g.programs.insert("cat".into(), Program::Instant { stderr: vec![], stdout: vec![marker], exit: 0 });
+    }
+    let status: Value = serde_json::from_str(&hs(&sock, &["--json", "status"]).await.stdout).unwrap();
+
+    // The host's version; the first request at which the link goes, for good; the import's exit, and
+    // the label at the create, after it, and in the resume.
+    for (version, cut_at, exit, first, last, sent) in [
+        ("0.5.0", "", 0, "import-unfinished", "import", Some("import")),
+        ("0.5.0", "/commands", 1, "import-unfinished", "import-unfinished", None),
+        ("0.5.0", "/commands after the resume", 1, "import-unfinished", "import", Some("import")),
+        ("0.4.0", "", 0, "import", "import", None),
+        ("0.4.0", "/commands", 1, "import", "import", None),
+    ] {
+        let case = format!("{version}, cut at {cut_at:?}");
+        let (at, after) = cut_at.split_once(" after").map_or((cut_at, false), |(at, _)| (at.to_string().leak() as &str, true));
+        let mut answer = status.clone();
+        answer["version"] = json!(version);
+        let (down, resumed) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (front, _) = watched(sock.clone(), &file, "no-box", move |line| {
+            if line.ends_with("/resume") {
+                resumed.store(true, Ordering::SeqCst);
+            }
+            if !at.is_empty() && line.ends_with(at) && resumed.load(Ordering::SeqCst) == after {
+                down.store(true, Ordering::SeqCst);
+            }
+            match line {
+                _ if down.load(Ordering::SeqCst) => Act::Cut,
+                "GET /v1/status" => Act::Answer(200, answer.to_string()),
+                _ => Act::Pass(0),
+            }
+        });
+        let helper = (cut_at != "/commands").then(|| tokio::spawn(helper_unpacks(h.fake.clone(), h.dir.join("label.sock"), bundle.len())));
+        let o = ended(hostside_cmd(&front, &["import", file.to_str().unwrap()]).spawn().unwrap()).await;
+        if let Some(t) = helper {
+            t.await.unwrap();
+        }
+        assert_eq!(o.code, exit, "{case}: {o:?}");
+        assert_eq!(o.stderr.contains("could not delete sw-assistant-"), exit != 0, "{case}: {o:?}");
+        let name = hs(&sock, &["ls", "-q"]).await.stdout.trim().to_string();
+        let shown: Value = serde_json::from_str(&hs(&sock, &["--json", "show", &name]).await.stdout).unwrap();
+        assert_eq!(shown["task"], json!(last), "{case}: {shown}");
+        let audited = |kind: &str| {
+            let row = h.sql::<Option<String>>(&format!("SELECT (SELECT details FROM audit WHERE kind = '{kind}' AND sandbox = '{name}' ORDER BY rowid DESC LIMIT 1)"));
+            row.and_then(|d| serde_json::from_str::<Value>(&d).unwrap().get("task").and_then(Value::as_str).map(String::from))
+        };
+        assert_eq!((audited("create").as_deref(), audited("resume").as_deref()), (Some(first), sent), "{case}");
+        assert_eq!(hs(&sock, &["rm", &name]).await.code, 0, "{case}");
     }
 }

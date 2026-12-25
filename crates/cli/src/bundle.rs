@@ -367,6 +367,19 @@ fn require_host_arch_and_base(status: &Value) -> Result<(String, String), Error>
     Ok((arch.to_string(), base.to_string()))
 }
 
+/// The label of a sandbox an import made, and the one it has until the bundle is applied.
+const IMPORTED: &str = "import";
+const UNFINISHED: &str = "import-unfinished";
+
+/// Whether this host's resume takes a `task` (HS-275): the first release with it is the one after
+/// 0.4.0. An older one refuses the field, which would end the import at its last step. A build
+/// between the two says 0.4.0 and is taken as an old one: its import works, with the one label.
+fn resume_takes_task(status: &Value) -> bool {
+    let version = status.get("version").and_then(Value::as_str).unwrap_or("");
+    let parts: Option<Vec<u64>> = version.split('.').map(|p| p.parse().ok()).collect();
+    matches!(parts.as_deref(), Some(v @ [_, _, _]) if *v >= [0, 5, 0][..])
+}
+
 /// Parse an octal field from a 512-byte tar header.
 fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
     if field.first().is_some_and(|&b| (b & 0x80) != 0) {
@@ -1503,16 +1516,19 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
         say(&other_base_warning(&manifest.base, &host_base));
     }
 
+    // A sandbox this import cannot delete, the link being down, says by its label that it is not whole.
+    let relabel = resume_takes_task(&status);
+
     let signals = Signals::start()?;
     if signals.count() >= 1 {
         say("hostside: interrupted");
         return Ok(EXIT_INTERRUPTED);
     }
 
-    // 3. Create a kept sandbox via the same `create_body` as `new` (task = "import", no `own`,
+    // 3. Create a kept sandbox via the same `create_body` as `new` (no `own`,
     // disk = --disk or manifest.disk_mib).
     let create_new = New {
-        task: Some("import".to_string()),
+        task: Some(if relabel { UNFINISHED } else { IMPORTED }.to_string()),
         profiles: opts.profiles.clone(),
         allow: opts.allow.clone(),
         keep: Some(opts.keep.unwrap_or(DEFAULT_KEEP_MS)),
@@ -1557,7 +1573,7 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
         .to_string();
 
     // From here on, ANY failure or Ctrl-C deletes `new_name` and says so.
-    let outcome = import_into_created(c, opts, &mut file, file_size, &manifest, &created, &new_name, other_base, json_out, &signals).await;
+    let outcome = import_into_created(c, opts, &mut file, file_size, &manifest, &created, &new_name, relabel, other_base, json_out, &signals).await;
     match outcome {
         Ok(Some((final_sb, unpack, missing_bundle_disk))) => {
             print_import_done(&new_name, &final_sb, &manifest, &unpack, missing_bundle_disk, json_out);
@@ -1584,6 +1600,7 @@ async fn import_into_created(
     manifest: &Manifest,
     created: &Value,
     new_name: &str,
+    relabel: bool,
     other_base: bool,
     json_out: bool,
     signals: &Signals,
@@ -1730,7 +1747,11 @@ async fn import_into_created(
         _ = signals.wait_first() => return Ok(None),
         r = c.call(Method::POST, &stop_path, None) => { r?; }
     }
-    let resume_req = resume_body(None, None, opts.wait_ms, None);
+    let mut resume_req = resume_body(None, None, opts.wait_ms, None);
+    if relabel {
+        // Written only if the boot succeeds, and a bundle that cannot be applied ends the boot.
+        resume_req["task"] = json!(IMPORTED);
+    }
     let resume_path = sb(new_name, "/resume");
     let resumed = tokio::select! {
         biased;
@@ -1928,6 +1949,17 @@ mod tests {
         gz.write_all(&vec![0u8; pad]).unwrap();
         gz.write_all(&[0u8; 1024]).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn a_resume_is_sent_a_task_only_from_the_release_that_takes_one() {
+        for v in ["0.5.0", "0.5.1", "0.10.0", "1.0.0"] {
+            assert!(resume_takes_task(&json!({"version": v})), "{v}");
+        }
+        for v in [json!("0.4.0"), json!("0.4.9"), json!("0.3.12"), json!("0.5"), json!("0.5.0-rc1"), json!("x"), json!(""), json!(5), Value::Null] {
+            assert!(!resume_takes_task(&json!({"version": v})), "{v}");
+        }
+        assert!(!resume_takes_task(&json!({})));
     }
 
     #[test]

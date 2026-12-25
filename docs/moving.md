@@ -106,7 +106,8 @@ and the sandbox runs on until the idle stop or the end of its session:
   before. To stop it now, `hostside stop` it.
 - **after an import cut during the copy**, the new sandbox. Its project directory is
   empty: nothing of the bundle is put in place until all of it has arrived. Remove it with
-  `hostside rm` and import again. Unless you gave `--keep`, it is deleted a day after it stops.
+  `hostside rm` and import again. `hostside ls` shows it with the task `import-unfinished`,
+  where a finished import has `import` (a host still on 0.4.0 shows `import` for both). Unless you gave `--keep`, it is deleted a day after it stops.
 
 The half-written file on your machine is removed either way.
 

@@ -52,7 +52,8 @@ the boot belongs to the session.
 
 - **The sandbox** is a name (`sw-<client>-<n>`, never reused) and its client,
   and what is stored for it:
-  - whether it is persistent, and its `task`;
+  - whether it is persistent, and its `task` (the create's, or the last resume's
+    that gave one);
   - its vcpus and memory, its `timeout_ms` (the create's, or the last resume's that
     gave one), and the create's `env`
     (only a sandbox that isn't persistent has one);
@@ -330,7 +331,7 @@ bodies noted.
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU); a persistent one keeps its workspace |
-| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*), `for_ms` or `until` beside `grants` (see *A grant with a time limit*) and `own` (a trusted client's own capabilities for the session a resume boots; see *A client's own capabilities*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
+| POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), `task` (the sandbox's new label, judged as a create's: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*), `for_ms` or `until` beside `grants` (see *A grant with a time limit*) and `own` (a trusted client's own capabilities for the session a resume boots; see *A client's own capabilities*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*) and, beside `grants`, `for_ms` or `until` (see *A grant with a time limit*) | the sandbox object; see *Capabilities* |
@@ -2688,6 +2689,14 @@ the runner does not answer, the resume goes by the row. The broker:
 
 The body may independently include `"wait_ms": n` (*Waiting for room*).
 
+*Since HS-275, in the release after 0.4.0.* The body may give a `task`, the
+sandbox's label from then on. It is judged as a create's is (a string matching
+`^[a-z0-9-]{1,64}$`; another type is `broker_bad_request`, a string that does
+not match `broker_refused`). Without one the label stays. It is stored in the
+write that says the sandbox runs, so a resume that is refused or fails leaves
+the old label. A resume of a sandbox that is already running sets it too. No
+other call changes a label.
+
 The body may also carry `own`, a trusted client's own capabilities for the
 session a resume boots (*A client's own capabilities*): a resume from
 stopped holds those the body sends and no others (the host kept their
@@ -4243,7 +4252,7 @@ notice is its own business.
   change), `names` (its own host names, *A client's own hosts*: a JSON array,
   sorted, or null for none, which every row from before HS-157 is),
   persistent, vcpus, `mem_mb`,
-  `disk_mb`, created, last_used, status, `timeout_ms` (the create's or the last resume's that gave one: a
+  `disk_mb`, created, last_used, status, `timeout_ms` (as `task`, the create's or the last resume's that gave one: a
   resume's lifetime) and `env` (JSON, under every command's), `work` (the
   workspace as the agent found it at the last boot), `base` (the image of the
   last boot, *The sandbox object*), `snapshot_*` (the kept
@@ -4535,7 +4544,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox; one of a running row whose guest had already stopped on its own has `was: "running"`, `guest_already_stopped: true` and `end_reason`, the guest's own end word (`deadline`, `crash`, `killed`, `runner_restart`, `halt`; *Control socket*); a revoke's fallback stop has `own_revoked` with the names it took from the session, when there were any |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
-| `resume` | `was`, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
+| `resume` | `was`, `task` when the resume gave one, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-230: an end that came with no usage, or whose CPU the runner never read (HS-253), also has `usage_lost: true` — its CPU is not known, so nothing was charged for it, and no estimate stands in (*Budgets and caps*) — while `counts_lost` keeps its own meaning, the session's network counts; each key is left out when false. A guest its runner no longer has gets no `session` row at all, and its lost usage is counted in `hostside_usage_lost_total` alone (*Metrics*). HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
 | `connection` | one connection attempt of a session that kept its records (HS-111): `session`, `host` (normalised hostname or null), `port` (or null), `outcome` (a word of the closed vocabulary), `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the attempt's start; shown only with `--kind connection` |

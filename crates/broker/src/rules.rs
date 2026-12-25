@@ -425,6 +425,14 @@ fn opt_str<'a>(m: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>, Br
     }
 }
 
+/// The body's `task`, a create's or a resume's.
+pub fn opt_task(m: &Map<String, Value>) -> Result<Option<String>, BrokerError> {
+    match opt_str(m, "task")? {
+        Some(t) if !valid_task(t) => Err(BrokerError::refused("task must match ^[a-z0-9-]{1,64}$")),
+        t => Ok(t.map(String::from)),
+    }
+}
+
 fn opt_bool(m: &Map<String, Value>, k: &str) -> Result<Option<bool>, BrokerError> {
     match m.get(k) {
         None => Ok(None),
@@ -573,10 +581,7 @@ pub fn plan_create(
 ) -> Result<CreatePlan, BrokerError> {
     let a = &cfg.clients[client];
     only(m, CREATE_FIELDS)?;
-    let task = opt_str(m, "task")?.map(String::from);
-    if task.as_deref().is_some_and(|t| !valid_task(t)) {
-        return Err(BrokerError::refused("task must match ^[a-z0-9-]{1,64}$"));
-    }
+    let task = opt_task(m)?;
     // Its profiles where it judged its one: checks 1 to 5 (SPEC.md, *Profiles that compose*).
     let (profiles, names, profile) = judge_network(a, m, "")?.unwrap_or_else(|| (vec!["deny-all".to_string()], Vec::new(), Profile::DenyAll));
     let persistent = opt_bool(m, "persistent")?.unwrap_or(false);

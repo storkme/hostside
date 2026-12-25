@@ -263,7 +263,7 @@ async fn the_bad_shapes_are_refused() {
         &r,
         400,
         "broker_bad_request",
-        "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, limits, for_ms, or until",
+        "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, limits, for_ms, until, or task",
         "a resume",
     );
     // A grants change refuses it (on a running sandbox: the state check comes first there).

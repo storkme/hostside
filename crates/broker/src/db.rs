@@ -679,6 +679,8 @@ pub struct Resumed<'a> {
     pub audit_asked: bool,
     /// The resume's own timeout, else the row's stays.
     pub timeout_ms: Option<i64>,
+    /// The resume's own label, else the row's stays.
+    pub task: Option<&'a str>,
 }
 
 pub struct Db {
@@ -1069,8 +1071,8 @@ impl Db {
         self.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
-             timeout_ms = COALESCE(?12, timeout_ms), boot_asked_ms = NULL WHERE id = ?9",
-            params![r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked, r.timeout_ms],
+             timeout_ms = COALESCE(?12, timeout_ms), task = COALESCE(?13, task), boot_asked_ms = NULL WHERE id = ?9",
+            params![r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked, r.timeout_ms, r.task],
         )?;
         Ok(())
     }

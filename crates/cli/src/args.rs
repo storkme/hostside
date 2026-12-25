@@ -1273,7 +1273,7 @@ pub enum Commands {
     #[command(
         about = "Import a bundle file into a new stopped kept sandbox",
         long_about = "Reads FILE's manifest, checks its format and architecture against \
-                      this host (another base image is warned about, and the import goes on), creates a new kept sandbox (task `import`), streams \
+                      this host (another base image is warned about, and the import goes on), creates a new kept sandbox (task `import`; `import-unfinished` until the bundle is applied), streams \
                       the bundle into the guest's hostside-bundle helper, boots once so the \
                       agent applies the workspace and root overlay, verifies `/work/.sb/imported`, \
                       and stops the sandbox. Profiles, grants and sizes come from the command \

@@ -85,7 +85,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     let runner = app.runner_of(&row)?;
     settle_lost_boot(app, &row).await?;
 
-    let Times { session, grants: requested_until } = judge_body(call, &row, &m)?;
+    let Asked { session, grants: requested_until, task } = judge_body(call, &row, &m)?;
     let row = without_overdue_grants(app, row, &m).await?;
     let running = row.status == "running";
     let until = if names_grants(&m) { requested_until.clone() } else { row.grant_until()? };
@@ -128,7 +128,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
             }
         }
     };
-    if let Err(e) = write_resumed(app, &row, &grants, &next, &network, &guest, session) {
+    if let Err(e) = write_resumed(app, &row, &grants, &next, &network, &guest, session, task.as_deref()) {
         // A write the database did not take leaves the row as it was, and the guest is stopped
         // (fail closed): a booted session never runs on a row that does not say it.
         let stopped = if running {
@@ -156,6 +156,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to.or(*grew_disk)}), &network.list, &network.hosts);
     grants.audit(&mut details, next.cap_enabled);
     if !requested_until.is_empty() { details["until"] = json!(requested_until); }
+    if let Some(task) = &task { details["task"] = json!(task); }
     audit(ctx, meta, kind::RESUME, None, details);
     reply(app, row.id).await
 }
@@ -201,20 +202,22 @@ async fn settle_lost_boot(app: &App, row: &Row) -> Result<(), BrokerError> {
     }
 }
 
-/// The times a resume's body gives: its session's length, and its grants' ends.
-struct Times {
+/// What a resume's body gives: its session's length, its grants' ends, and the sandbox's label.
+struct Asked {
     session: Option<i64>,
     grants: BTreeMap<String, i64>,
+    task: Option<String>,
 }
 
-/// The body's keys and times, and whether this sandbox can take what goes with a boot alone.
-fn judge_body(call: &Call, row: &Row, m: &Map<String, Value>) -> Result<Times, BrokerError> {
+/// The body's keys, label and times, and whether this sandbox can take what goes with a boot alone.
+fn judge_body(call: &Call, row: &Row, m: &Map<String, Value>) -> Result<Asked, BrokerError> {
     // `disk_mib` is the name since 2026-12-06; `disk_mb` the old one, kept for now.
-    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until")) {
+    if m.keys().any(|k| !matches!(k.as_str(), "disk_mb" | "disk_mib" | "timeout_ms" | "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until" | "task")) {
         return Err(BrokerError::bad(
-            "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, limits, for_ms, or until",
+            "body may only contain disk_mib (disk_mb), timeout_ms, grants, grant_set, narrow, limits, for_ms, until, or task",
         ));
     }
+    let task = rules::opt_task(m)?;
     // The client's own capabilities (proposal 0013) go to a resume that boots, never to one of a
     // sandbox already running: its guest was booted with what it has, and a registration is the
     // boot's. Refused here, before anything is written.
@@ -245,7 +248,7 @@ fn judge_body(call: &Call, row: &Row, m: &Map<String, Value>) -> Result<Times, B
             format!("{}: a session's length is given when a resume boots it, so a timeout_ms goes with a resume of a stopped sandbox", row.name),
         ));
     }
-    Ok(Times { session, grants: grant_end_times(m, now_ms())? })
+    Ok(Asked { session, grants: grant_end_times(m, now_ms())?, task })
 }
 
 /// Whether the resume says which grants it wants; one that does not keeps the stored ones.
@@ -572,10 +575,11 @@ fn settle_refused_start(app: &App, row: &Row, e: &RunnerError) {
     }
 }
 
-/// The resumed row in one transaction (HS-206): running, the session, the grants and the client's
-/// names together, so no request reads a running row whose `own` or grants are another
+/// The resumed row in one transaction (HS-206): running, the session, the label, the grants and the
+/// client's names together, so no request reads a running row whose `own` or grants are another
 /// session's. The place in `Db::resuming` goes under the same guard, once it is committed.
-fn write_resumed(app: &App, row: &Row, grants: &Grants, next: &Session, network: &Network, guest: &runner::Guest, length: Option<i64>) -> rusqlite::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn write_resumed(app: &App, row: &Row, grants: &Grants, next: &Session, network: &Network, guest: &runner::Guest, length: Option<i64>, task: Option<&str>) -> rusqlite::Result<()> {
     let booted = next.sid.is_some();
     // A resume of a session already running keeps its network clock, so
     // resuming can't hold a network open past the sweep's limit. It keeps the
@@ -599,6 +603,7 @@ fn write_resumed(app: &App, row: &Row, grants: &Grants, next: &Session, network:
         work: guest.work.as_deref(),
         audit_asked: next.audit_asked,
         timeout_ms: length,
+        task,
     })?;
     db.set_grants_scoped(row.id, &grants.granted, &grants.scopes, &grants.limits, &grants.until)?;
     // A resume that booted keeps the own capability names it gave the session, or none when it

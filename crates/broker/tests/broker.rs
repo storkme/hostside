@@ -1760,6 +1760,52 @@ async fn a_resume_takes_a_session_length_that_is_then_the_sandboxs_own() {
     assert_eq!(h.sql::<i64>(&format!("SELECT timeout_ms FROM sandboxes WHERE name = '{name}'")), 600_000);
 }
 
+/// HS-275: a resume's `task` is judged as a create's and becomes the sandbox's label, of a stopped
+/// sandbox and of a running one; one that names none, is refused or fails leaves the old label.
+#[tokio::test]
+async fn a_resume_takes_a_task_that_is_then_the_sandboxs_own() {
+    let h = start().await;
+    let c = "chatbot-a";
+    let name = h.create(c, json!({"persistent": true, "task": "one"})).await;
+    let path = sb(&name, "/resume");
+    let label = |h: &H| h.sql::<Option<String>>(&format!("SELECT task FROM sandboxes WHERE name = '{name}'"));
+    let last_audit = |h: &H| -> Value {
+        serde_json::from_str(&h.sql::<String>("SELECT details FROM audit WHERE kind = 'resume' ORDER BY rowid DESC LIMIT 1")).unwrap()
+    };
+    // None named: as it was, and the audit row says nothing of one.
+    h.stop(c, &name).await;
+    let r = h.call(c, "POST", &path, Some(json!({}))).await;
+    assert_eq!((r.status, &r.json()["task"]), (200, &json!("one")));
+    assert_eq!(last_audit(&h).get("task"), None);
+    // Named, from stopped.
+    h.stop(c, &name).await;
+    let r = h.call(c, "POST", &path, Some(json!({"task": "two"}))).await;
+    assert_eq!((r.status, &r.json()["task"]), (200, &json!("two")));
+    assert_eq!((label(&h).as_deref(), &last_audit(&h)["task"]), (Some("two"), &json!("two")));
+    // Named, already running: set there too, and nothing boots.
+    let starts = h.reqs_to("POST", "/start").len();
+    let r = h.call(c, "POST", &path, Some(json!({"task": "three"}))).await;
+    assert_eq!((r.status, &r.json()["task"]), (200, &json!("three")));
+    assert_eq!(h.reqs_to("POST", "/start").len(), starts);
+    h.stop(c, &name).await;
+    // Refused with the create's own code and words, before the runner.
+    for bad in [json!(""), json!("Not OK"), json!("import (unfinished)"), json!("x".repeat(65)), json!(5), Value::Null] {
+        let made = h.call(c, "POST", "/v1/sandboxes", Some(json!({"task": bad}))).await;
+        let r = h.call(c, "POST", &path, Some(json!({"task": bad}))).await;
+        assert!(r.status == 400 || r.status == 403, "{bad}: {}", r.status);
+        assert_eq!((r.status, &r.json()["error"]), (made.status, &made.json()["error"]), "{bad}");
+    }
+    assert_eq!((h.reqs_to("POST", "/start").len(), label(&h).as_deref()), (starts, Some("three")));
+    // A boot the runner fails, and a row the database does not take: the old label stays.
+    h.fake.lock().unwrap().fail_on = Some(("/start".into(), 500, json!({"error": {"code": "internal", "message": "x"}})));
+    assert_eq!(h.call(c, "POST", &path, Some(json!({"task": "four"}))).await.status, 502);
+    assert_eq!(label(&h).as_deref(), Some("three"));
+    h.sql_exec("CREATE TRIGGER no_row BEFORE UPDATE OF task ON sandboxes BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+    assert_eq!(h.call(c, "POST", &path, Some(json!({"task": "four"}))).await.status, 500);
+    h.sql_exec("DROP TRIGGER no_row", []);
+    assert_eq!((h.status_of(&name).as_str(), label(&h).as_deref()), ("stopped", Some("three")));
+}
+
 #[tokio::test]
 async fn extends_never_take_a_session_past_its_maximum_lifetime() {
     // The bot here: timeout_max_ms 600000, extend_max_ms 60000.

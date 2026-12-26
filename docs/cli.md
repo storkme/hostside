@@ -811,8 +811,9 @@ hostside extend sw-dev-1 15m
 ```
 
 **`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the
-session used, as `sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out
-7.4 KiB`, where the two net counts are the bytes the session sent through the
+session used, as `sw-dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net
+in 12 KiB, net out 7.4 KiB`, where the memory is the most it needed at once,
+cached files left out, and is not there when the host does not know it, and the two net counts are the bytes the session sent through the
 host's network proxy, into the sandbox and out of it, followed by `; workspace
 kept` for a sandbox that is kept, with `until DATE (TIME)` when it expires, or
 `; not kept: the host will delete it` for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not

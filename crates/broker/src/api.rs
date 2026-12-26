@@ -484,6 +484,7 @@ struct Live {
     disk_used_bytes: Option<i64>,
     work_free_bytes: Option<u64>,
     mem_available_bytes: Option<u64>,
+    mem_peak_bytes: Option<u64>,
 }
 
 impl Live {
@@ -494,6 +495,7 @@ impl Live {
             disk_used_bytes: Some(g.disk_used_bytes),
             work_free_bytes: None,
             mem_available_bytes: None,
+            mem_peak_bytes: None,
         }
     }
 }
@@ -660,6 +662,10 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
             if let Some(m) = l.mem_available_bytes {
                 o["mem_available_bytes"] = json!(m);
             }
+            // The guest's word: more than it has is no reading of it.
+            if let Some(m) = l.mem_peak_bytes.filter(|m| i64::try_from(*m).is_ok_and(|m| r.mem_mb.is_none_or(|mib| m <= mib << 20))) {
+                o["mem_peak_bytes"] = json!(m);
+            }
         }
     }
     o
@@ -733,6 +739,7 @@ async fn live_of(app: &App, r: &Row) -> Live {
         if let Some(p) = pong(app, r, PONG_TIMEOUT).await {
             live.work_free_bytes = p.work_free_bytes;
             live.mem_available_bytes = p.mem_available_bytes;
+            live.mem_peak_bytes = p.mem_peak_bytes;
         }
     }
     live
@@ -787,6 +794,7 @@ async fn live_map(app: &App, rows: &[Row]) -> BTreeMap<i64, Live> {
             if let Some(l) = out.get_mut(&id) {
                 l.work_free_bytes = p.work_free_bytes;
                 l.mem_available_bytes = p.mem_available_bytes;
+                l.mem_peak_bytes = p.mem_peak_bytes;
             }
         }
     }

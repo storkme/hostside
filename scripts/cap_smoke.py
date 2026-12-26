@@ -696,6 +696,51 @@ def smoke_console_after_crash(sock_path, other_sock_path=None, broker_log=None, 
 BOOT_LINE = re.compile(r"^hostside-runner: boot at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", re.M)
 
 
+def smoke_peak_memory(sock_path):
+    """Phase 1i: the most memory a real guest needed (HS-334): not its cache, kept once freed, all of it after an OOM kill."""
+    print(f"\n=== Phase 1i: peak memory (HS-334) ({sock_path}) ===", flush=True)
+    mib = 1 << 20
+    name = None
+
+    def peak():
+        st, sb = call(sock_path, "GET", f"/v1/sandboxes/{name}")
+        n = sb.get("mem_peak_bytes") if isinstance(sb, dict) else None
+        return n if st == 200 and isinstance(n, int) else -1
+
+    def mb(n):
+        return f"{n / mib:.0f} MiB"
+
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-peak-memory", "vcpus": 1, "mem_mib": 512, "timeout_ms": 180000})
+        name = sb.get("name") if isinstance(sb, dict) else None
+        if not check("peak memory: create", st == 201 and name is not None, f"HTTP {st} {sb if st != 201 else ''}"):
+            return
+        time.sleep(1.5)
+        idle = peak()
+        check("peak memory: an idle guest names some, well under its size", 0 < idle < 256 * mib, mb(idle))
+
+        st, out, err, _ = run_cmd(sock_path, name, "head -c 200M /dev/zero > /work/sandbox/big && sync && cat /work/sandbox/big | wc -c && awk '/^Cached:/ {print $2}' /proc/meminfo && sleep 2")
+        cached = int(out.split()[1]) if len(out.split()) == 2 else 0
+        after = peak()
+        check("peak memory: 200 MiB of cached file is not counted", st == 200 and cached > 150 * 1024 and 0 < after < idle + 100 * mib, f"{mb(idle)} then {mb(after)}, cached {cached // 1024} MiB, err={err!r}")
+
+        st, out, err, _ = run_cmd(sock_path, name, "python3 -c 'import time; b = bytearray(b\"x\") * (200 << 20); time.sleep(3); print(len(b))'")
+        held = peak()
+        check("peak memory: 200 MiB held for 3 s is counted, and stays once freed", st == 200 and out == str(200 * mib) and 200 * mib <= held < 480 * mib and held > after, f"{mb(held)} err={err!r}")
+
+        # In pieces: the kernel refuses one request larger than the guest, and nothing is killed.
+        st, out, err, last = run_cmd(sock_path, name, "python3 -c 'b = []\nwhile True: b.append(bytearray(b\"x\") * (8 << 20))'; echo rc=$?")
+        full = peak()
+        check("peak memory: all of it once the kernel killed for want of it", st == 200 and "rc=137" in out and full > held and 440 * mib < full <= 512 * mib, f"{mb(full)} out={out!r}")
+
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        said = (sb.get("usage") or {}).get("mem_peak_bytes") if isinstance(sb, dict) else None
+        check("peak memory: the stop's usage says the same", st == 200 and said == full, f"HTTP {st} {said} for {full}")
+    finally:
+        if name:
+            call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+
+
 def smoke_disk_limits(sock_path, broker_state, runner_config, runner_sock):
     """Phase 1h: the jailer's file limit and a stopped disk grown outside the runner (HS-210)."""
     print(f"\n=== Phase 1h: disk limits (HS-210) ({sock_path}) ===", flush=True)
@@ -7591,6 +7636,7 @@ def main():
         sys.exit(2)
 
     smoke_no_caps_and_stream(args.sock)
+    smoke_peak_memory(args.sock)
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
     if args.disk_proof_runner_config:

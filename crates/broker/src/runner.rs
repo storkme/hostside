@@ -224,6 +224,10 @@ pub struct Usage {
     /// and counted as lost, never a 0.
     #[serde(default)]
     pub cpu_usec: Option<i64>,
+    /// The guest's own word for the most memory it needed at once: told on, never judged by.
+    /// `None` when it is not known, and from a runner before it.
+    #[serde(default)]
+    pub mem_peak_bytes: Option<i64>,
     pub duration_ms: i64,
     pub egress_bytes: i64,
     pub ingress_bytes: i64,

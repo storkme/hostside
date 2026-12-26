@@ -490,7 +490,7 @@ async fn an_end_whose_cpu_was_never_read_is_a_lost_usage() {
     h.fake.lock().unwrap().cpu_unread = true;
     let r = h.call(me, "POST", &sb(&name, "/stop"), None).await;
     assert_eq!(r.status, 200, "{}", r.json());
-    assert_eq!(r.json()["usage"], json!({"active_cpu_ms": null, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555}));
+    assert_eq!(r.json()["usage"], json!({"active_cpu_ms": null, "mem_peak_bytes": null, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555}));
     let s = &of_kind(&h, "session")[0];
     assert_eq!(s.details["usage_lost"], true, "{}", s.details);
     assert!(s.details.get("counts_lost").is_none() && s.details["names"].is_object(), "the counts were read: {}", s.details);
@@ -551,7 +551,7 @@ async fn a_session_s_row_carries_its_usage_and_the_names_its_proxy_saw() {
     assert_eq!(
         s.details,
         json!({"session": sid, "end": "stop", "runner_reason": "halt",
-               "usage": {"active_cpu_ms": 1433, "duration_ms": 7498, "egress_bytes": 7555, "ingress_bytes": 12360},
+               "usage": {"active_cpu_ms": 1433, "mem_peak_bytes": null, "duration_ms": 7498, "egress_bytes": 7555, "ingress_bytes": 12360},
                "names": {"github.com": {"granted": 2, "refused": {}}, "pastebin.com": {"granted": 0, "refused": {"not_allowed": 1}}},
                // HS-111: the setting the session ran with (off: the client's setting is off), and no flag.
                "connections": "off"})

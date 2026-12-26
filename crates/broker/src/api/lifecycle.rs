@@ -36,7 +36,7 @@ pub(super) async fn stop(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Respons
     let (_held, row) = locked(ctx, &row).await?;
     // The sandbox object, plus the stopped session's usage (null
     // fields if it wasn't running).
-    let mut usage = json!({"active_cpu_ms": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
+    let mut usage = crate::App::usage_json(&None);
     let mut live = None;
     let mut failed = false;
     if row.status == "running" {

@@ -31,6 +31,11 @@ pub struct Usage {
     /// `None` (`null` in the answer and the record) when the cgroup was never read in the
     /// session (HS-253): not known, never a 0.
     pub cpu_usec: Option<u64>,
+    /// The most memory the guest needed at once, as its agent said when it was halted: the
+    /// guest's word, for choosing a size and for nothing that is enforced. `None` when the
+    /// agent did not say (a crash, a kill, an end taken up, an older image).
+    #[serde(default)]
+    pub mem_peak_bytes: Option<u64>,
     pub duration_ms: u64,
     pub egress_bytes: u64,
     pub ingress_bytes: u64,

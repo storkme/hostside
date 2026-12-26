@@ -11,7 +11,7 @@
 # its code host (as a third: a GitHub App's token mint, Git over smart HTTP by
 # `git http-backend`, the API's routes for pull requests), inside Docker with the runner unit's exact
 # nine capabilities and /dev/kvm, then executes
-# scripts/cap_smoke.py across its phases (Phase 15 checks own capabilities and searches for their secrets; the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; Phase 1h checks the jailer's file-size limit and a grown stopped disk (HS-210); the last four include
+# scripts/cap_smoke.py across its phases (Phase 15 checks own capabilities and searches for their secrets; the seventh only with HOSTSIDE_CLAUDE_BIN, below; Phase 13, HS-159, is a trusted client's day and a sandbox's own limits; Phase 1g, the connection audit (HS-111), runs on the client `auditbot`; Phase 1h checks the jailer's file-size limit and a grown stopped disk (HS-210); Phase 1i checks a guest's peak memory (HS-334); the last four include
 # environments (HS-90), the command-line client's build and waiting for room (HS-129): the last of all replaces the image file under the running runner, in the container's copy).
 #
 # No credential outlives the run: the App's key is made by `openssl genrsa`

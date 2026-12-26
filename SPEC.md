@@ -338,7 +338,7 @@ bodies noted.
 | GET | `/v1/sandboxes` | | `{"sandboxes": [sandbox…]}`, the caller's only |
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
-| POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU); a persistent one keeps its workspace. `broker_upstream` (502, `upstream_code` `internal`) with the sandbox `stopped` when the host could not write its disk to the drive: the end is recorded as any, and a second stop answers 200 |
+| POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "mem_peak_bytes", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU; `mem_peak_bytes` null if it is not known, below); a persistent one keeps its workspace. `broker_upstream` (502, `upstream_code` `internal`) with the sandbox `stopped` when the host could not write its disk to the drive: the end is recorded as any, and a second stop answers 200 |
 | POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), `task` (the sandbox's new label, judged as a create's: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*), `for_ms` or `until` beside `grants` (see *A grant with a time limit*) and `own` (a trusted client's own capabilities for the session a resume boots; see *A client's own capabilities*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
@@ -391,6 +391,7 @@ and the steps' times are kept as histograms (*Metrics*).
  "persistent": false, "vcpus": 2, "cwd": "/work/sandbox",
  "mem_mib": 512, "disk_mib": 2048, "mem_mb": 512, "disk_mb": 2048, "disk_used_bytes": 183500800,
  "timeout_ms": 600000, "base": "<64 hex>", "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
+ "mem_peak_bytes": 402000000,
  "created_at": "…", "last_used_at": "…", "expires_at": "…",
  "snapshot": null, "snapshot_expiry_ms": null}
 ```
@@ -452,6 +453,17 @@ answer, the list, a show and `/v1/status`.
   not answer within 2 s, or within 250 ms in a list and `GET /v1/status`
   (which ask all their running guests at once, so silent ones cost the call
   250 ms together, not each).
+- `mem_peak_bytes` is the most memory the sandbox needed at once in this
+  session, in bytes: the guest's total less what it had available, so files
+  it had cached and could have dropped do not count. The agent looks once a
+  second, so a shorter need can be missed. If the guest's kernel killed a
+  process for want of memory, it is all the memory the guest has. It is on a
+  running sandbox's object while the agent answers, and in the `usage` of
+  the stop. It is `null` there, and absent on a running one, when it is not
+  known: the session crashed or was killed (a guest that ran out of memory
+  as a whole is one such end), or the image is from before it. It is the
+  guest's word, and code with root in the sandbox can change it: use it to
+  choose `mem_mib`, not to charge or to limit by.
 - `snapshot_expiry_ms` is the effective kept-workspace duration from the create,
   stored after the broker clamps it (`0` means no expiry; `null` when the
   sandbox is not kept). `snapshot` is

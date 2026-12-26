@@ -1727,7 +1727,7 @@ The broker clamps a session to
  "session_start_ms":1764417600000,"started_ms":1764417600000,"deadline_ms":1764419400000,"boot_ms":1060,"work":"rw",
  "image":"<64 hex>",
  "last_end":{"reason":"halt","at_ms":1764417000000,
-             "usage":{"cpu_usec":3260000,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000,
+             "usage":{"cpu_usec":3260000,"mem_peak_bytes":641728512,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000,
                       "names":{"github.com":{"granted":3,"refused":{}},"pastebin.com":{"granted":0,"refused":{"not_allowed":1}}},
                       "caps":{"web.fetch":{"granted":2,"refused":{"rate_limit":1}}}}}}
 ```
@@ -1747,6 +1747,12 @@ themselves are never in the object (*A guest's connection records*).
 `last_end` is `null` until a first session ends, and stays from the session
 before while a new one runs. **Usage of a session**: `cpu_usec` as above,
 `null` when the cgroup was never read in the session (not known, never a 0);
+`mem_peak_bytes`, the most memory the guest needed at once, page cache left
+out, as its agent said when it was halted (docs/engine.md, `halting`): the
+guest's own word, for choosing a size, and nothing is enforced by it. It is
+`null` when the agent did not say (a crash, a guest killed without a halt, a
+runner's restart that did not halt it, an image from before it) and when it
+says more than the guest has;
 `duration_ms` from the runner's monotonic clock, the jailer's start to the
 process's end; the bytes from the proxy's last counters (its answer to
 `shutdown`, or from a proxy that gives none the last it gave: real counts,

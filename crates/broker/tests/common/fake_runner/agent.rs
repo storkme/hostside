@@ -831,6 +831,7 @@ fn ping(f: &FakeRef, vm: &str, stream: &mut UnixStream) {
         orphans: 0,
         mem_total_bytes: mem.map(|m| m as u64),
         mem_available_bytes: mem.is_some().then_some(g.mem_available_bytes as u64),
+        mem_peak_bytes: g.mem_peak_bytes,
         daemon_alive: None,
     };
     drop(g);

@@ -673,6 +673,7 @@ async fn live_or_undone(app: &App, meta: &Meta, row: &Row, guest: &Guest) -> (Li
     if let Some(p) = pong(app, row, PONG_TIMEOUT).await {
         live.work_free_bytes = p.work_free_bytes;
         live.mem_available_bytes = p.mem_available_bytes;
+        live.mem_peak_bytes = p.mem_peak_bytes;
     }
     // The pong's round-trip may be when the client hung up (HS-230): the flag is read once
     // more, so a sandbox is never left running and budget-counted for a client that never

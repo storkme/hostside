@@ -183,8 +183,9 @@ pub(crate) async fn wait_on(exit: &watch::Receiver<Option<Option<ExitStatus>>>, 
 
 /// A guest that runs: what the runtime may ask of it.
 pub trait GuestHandle: Send + Sync {
-    /// `halt` to the agent; `halting` awaited for `ack`. An error is the host's words.
-    fn halt(&self, ack: Duration) -> BoxFut<'_, Result<(), String>>;
+    /// `halt` to the agent; `halting` awaited for `ack`, and the peak memory it names, the
+    /// guest's word. An error is the host's words.
+    fn halt(&self, ack: Duration) -> BoxFut<'_, Result<Option<u64>, String>>;
     /// Whether the process has ended within `limit`, and its status where there is one.
     fn wait_exit(&self, limit: Duration) -> BoxFut<'_, Waited>;
     /// SIGKILL.
@@ -283,6 +284,8 @@ pub struct FakeBehaviours {
     /// The guest's own cgroup will not empty at finish: something its process left behind.
     pub guest_cgroup_survives: bool,
     pub halt_takes: Duration,
+    /// The peak memory the agent names as it is halted.
+    pub mem_peak_bytes: Option<u64>,
     /// The agent's socket is served by another process than the guest's (a planted socket):
     /// the pid the guest's process is said to have.
     pub agent_peer_pid: Option<u32>,
@@ -481,20 +484,20 @@ pub struct FakeGuest {
 }
 
 impl GuestHandle for FakeGuest {
-    fn halt(&self, _ack: Duration) -> BoxFut<'_, Result<(), String>> {
+    fn halt(&self, _ack: Duration) -> BoxFut<'_, Result<Option<u64>, String>> {
         Box::pin(async move {
             self.state.revokes_at_halt.lock().unwrap().push(self.state.cap_revokes.load(Ordering::SeqCst));
             self.state.halts.fetch_add(1, Ordering::SeqCst);
             let b = self.state.behaviours.lock().unwrap().clone();
             if b.ignore_halt || b.ignore_halt_of.as_deref() == Some(self.id.as_str()) {
-                return Ok(());
+                return Ok(b.mem_peak_bytes);
             }
             let tx = self.exit_tx.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(b.halt_takes).await;
                 let _ = tx.send(Some(Some(ExitStatus::from_raw(0))));
             });
-            Ok(())
+            Ok(b.mem_peak_bytes)
         })
     }
 

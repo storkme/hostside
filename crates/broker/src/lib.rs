@@ -1284,6 +1284,7 @@ impl App {
     pub(crate) fn usage_json(u: &Option<runner::Usage>) -> Value {
         json!({
             "active_cpu_ms": u.as_ref().and_then(|u| u.cpu_usec).map(|c| c / 1000),
+            "mem_peak_bytes": u.as_ref().and_then(|u| u.mem_peak_bytes),
             "duration_ms": u.as_ref().map(|u| u.duration_ms),
             "ingress_bytes": u.as_ref().map(|u| u.ingress_bytes),
             "egress_bytes": u.as_ref().map(|u| u.egress_bytes),

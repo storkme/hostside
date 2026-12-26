@@ -566,7 +566,7 @@ impl RealGuest {
 }
 
 impl GuestHandle for RealGuest {
-    fn halt(&self, ack: Duration) -> BoxFut<'_, Result<(), String>> {
+    fn halt(&self, ack: Duration) -> BoxFut<'_, Result<Option<u64>, String>> {
         Box::pin(async move { agent::halt(&self.endpoint(), HALT_CONNECT, ack).await.map_err(|e| e.to_string()) })
     }
 

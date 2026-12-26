@@ -1509,7 +1509,7 @@ async fn stop_then_not_running_and_non_persistent_deleted() {
         (r.json()["status"].as_str(), r.json()["expires_at"].clone()),
         (Some("stopped"), Value::Null)
     );
-    let usage = json!({"active_cpu_ms": 1433, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555});
+    let usage = json!({"active_cpu_ms": 1433, "mem_peak_bytes": null, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555});
     assert_eq!(
         r.json()["usage"],
         usage,
@@ -1556,12 +1556,32 @@ async fn stop_then_not_running_and_non_persistent_deleted() {
     assert_eq!(r.code(), "broker_not_found");
     let r = h.stop("assistant", &kept).await;
     assert_eq!(r.json()["status"], "stopped", "stopping twice is a no-op");
-    let none = json!({"active_cpu_ms": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
+    let none = json!({"active_cpu_ms": null, "mem_peak_bytes": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
     assert_eq!(
         r.json()["usage"],
         none,
         "null fields when nothing was stopped"
     );
+}
+
+/// The peak memory a guest says is on the running object and in the stop's usage; more than the
+/// guest has is not shown while it runs.
+#[tokio::test]
+async fn a_sandbox_tells_its_peak_memory() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"mem_mib": 512})).await;
+    let peak = |n: Option<u64>| h.fake.lock().unwrap().mem_peak_bytes = n;
+    let read = || async { h.call("assistant", "GET", &sb(&name, ""), None).await.json() };
+    assert!(read().await.get("mem_peak_bytes").is_none(), "an agent from before it");
+    for said in [(512 << 20) + 1, u64::MAX] {
+        peak(Some(said));
+        assert!(read().await.get("mem_peak_bytes").is_none(), "{said}");
+    }
+    peak(Some(300 << 20));
+    assert_eq!(read().await["mem_peak_bytes"], 300 << 20);
+    let r = h.stop("assistant", &name).await;
+    assert_eq!(r.json()["usage"]["mem_peak_bytes"], 300 << 20);
+    assert!(r.json().get("mem_peak_bytes").is_none(), "a stopped one's is its usage's");
 }
 
 #[tokio::test]

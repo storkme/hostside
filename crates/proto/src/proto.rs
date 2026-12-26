@@ -114,9 +114,24 @@ pub struct Pong {
     pub mem_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_available_bytes: Option<u64>,
+    /// The most of the guest's memory its programs and kernel have needed since the boot
+    /// (`Halting::mem_peak_bytes`); absent from an agent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_peak_bytes: Option<u64>,
     /// Whether the boot-launched daemon (`hostside.daemon`) is still alive; absent when none was configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_alive: Option<bool>,
+}
+
+/// The agent's answer to `halt`, its last word.
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct Halting {
+    /// The most memory the guest needed at once since the boot: `MemTotal` less `MemAvailable`,
+    /// so without the page cache it could have dropped, looked at once a second; all of
+    /// `MemTotal` once the kernel has killed a process for want of memory. Absent when it was
+    /// never read, and from an agent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_peak_bytes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -387,12 +402,17 @@ mod tests {
             orphans: 0,
             mem_total_bytes: Some(1023723520),
             mem_available_bytes: Some(812851200),
+            mem_peak_bytes: Some(734003200),
             daemon_alive: None,
         };
         assert_eq!(
             serde_json::to_string(&pong).unwrap(),
-            format!(r#"{{"v":{VERSION},"uptime_ms":104,"work":"rw","work_size_bytes":1020702720,"work_free_bytes":950185984,"orphans":0,"mem_total_bytes":1023723520,"mem_available_bytes":812851200}}"#)
+            format!(r#"{{"v":{VERSION},"uptime_ms":104,"work":"rw","work_size_bytes":1020702720,"work_free_bytes":950185984,"orphans":0,"mem_total_bytes":1023723520,"mem_available_bytes":812851200,"mem_peak_bytes":734003200}}"#)
         );
+        // An agent from before the peak answers `halt` with an empty body.
+        assert_eq!(serde_json::from_str::<Halting>("{}").unwrap().mem_peak_bytes, None);
+        assert_eq!(serde_json::to_string(&Halting { mem_peak_bytes: None }).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&Halting { mem_peak_bytes: Some(5) }).unwrap(), r#"{"mem_peak_bytes":5}"#);
         // Connect rejects unknown fields (F-22).
         assert!(serde_json::from_str::<Connect>(r#"{"unix":"/run/x","extra":1}"#).is_err());
         // Without a workspace or a readable meminfo, the fields are absent.

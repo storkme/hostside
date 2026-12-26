@@ -238,6 +238,7 @@ pub fn boot() -> ! {
     let _ = bridge;
     let _ = cap;
     cmd::boot(&state);
+    crate::mem::watch();
     crate::serve::serve(listener, state)
 }
 

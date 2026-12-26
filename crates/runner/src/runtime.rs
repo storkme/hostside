@@ -1528,10 +1528,13 @@ impl Runtime {
         };
         guest.ending_for(reason);
         let mut slot_stays = false;
+        let mut mem_peak_bytes = None;
         if !already_exited {
             if !no_halt {
-                if let Err(e) = live.handle.halt(lim.halt_ack()).await {
-                    tracing::warn!(id = %id, error = %e, "halt was not acked");
+                match live.handle.halt(lim.halt_ack()).await {
+                    // More than the guest has is no reading of it.
+                    Ok(peak) => mem_peak_bytes = peak.filter(|b| *b <= u64::from(guest.meta().mem_mib) << 20),
+                    Err(e) => tracing::warn!(id = %id, error = %e, "halt was not acked"),
                 }
             }
             if no_halt || !live.handle.wait_exit(lim.halt_grace()).await.exited() {
@@ -1601,7 +1604,11 @@ impl Runtime {
         let written = taken_up.then(|| guest.meta().last_end.filter(|e| e.session == Some(live.session))).flatten();
         let last_end = match written {
             Some(e) => e,
-            None => self.last_end_of(&live, guest, fin, reason, caps, clear_acked),
+            None => {
+                let mut end = self.last_end_of(&live, guest, fin, reason, caps, clear_acked);
+                end.usage.mem_peak_bytes = mem_peak_bytes;
+                end
+            }
         };
         let (usage, cpu_usec) = (&last_end.usage, last_end.usage.cpu_usec);
         if let Err(e) = guest.refresh_disk_size() {
@@ -1646,6 +1653,7 @@ impl Runtime {
         let counters = fin.counters.unwrap_or_default();
         let usage = Usage {
             cpu_usec,
+            mem_peak_bytes: None, // the agent's word at the halt: `end` has it
             duration_ms: live.started.elapsed().as_millis() as u64,
             egress_bytes: counters.egress_bytes,
             ingress_bytes: counters.ingress_bytes,
@@ -2287,7 +2295,7 @@ impl Runtime {
                     reason: REASON_RESTART.to_string(),
                     at_ms: now,
                     // Its names and caps went with the runner: lost, not none (HS-59).
-                    usage: Usage { cpu_usec: cpu, duration_ms, egress_bytes: 0, ingress_bytes: 0, names: Default::default(), caps: Default::default(), counts_lost: true },
+                    usage: Usage { cpu_usec: cpu, mem_peak_bytes: None, duration_ms, egress_bytes: 0, ingress_bytes: 0, names: Default::default(), caps: Default::default(), counts_lost: true },
                     session: meta.session,
                 });
                 meta.state = State::Stopped;

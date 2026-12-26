@@ -453,8 +453,15 @@ pub fn sandbox(b: &Value) -> String {
     );
     add("vcpus", dash(u(b, "vcpus").map(|n| n.to_string())));
     let mut mem = dash(mib(fields::read(b, fields::MEM_READ)));
+    let mut now = Vec::new();
     if let Some(a) = u(b, "mem_available_bytes") {
-        mem.push_str(&format!(" ({} available)", fmt_bytes(a)));
+        now.push(format!("{} available", fmt_bytes(a)));
+    }
+    if let Some(p) = u(b, "mem_peak_bytes") {
+        now.push(format!("{} needed at most so far", fmt_bytes(p)));
+    }
+    if !now.is_empty() {
+        mem.push_str(&format!(" ({})", now.join(", ")));
     }
     add("memory", mem);
     let mut disk = dash(mib(fields::read(b, fields::DISK_READ)));
@@ -494,13 +501,15 @@ pub fn sandbox(b: &Value) -> String {
 
 /// A stop's `usage`: `ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`. The two byte counts
 /// are the session's network bytes through the proxy, the outside to the guest and the guest to
-/// the outside (`ingress_bytes`, `egress_bytes`).
+/// the outside (`ingress_bytes`, `egress_bytes`). The most memory it needed is there when the host
+/// knows it: `cpu 1.4s, memory at most 612 MiB, net in …`.
 pub fn usage(us: &Value) -> String {
     let part = |k: &str, f: &dyn Fn(u64) -> String| u(us, k).map(f).unwrap_or_else(|| "-".into());
     format!(
-        "ran {}, cpu {}, net in {}, net out {}",
+        "ran {}, cpu {}{}, net in {}, net out {}",
         part("duration_ms", &fmt_ms),
         part("active_cpu_ms", &fmt_ms),
+        u(us, "mem_peak_bytes").map(|p| format!(", memory at most {}", fmt_bytes(p))).unwrap_or_default(),
         part("ingress_bytes", &fmt_bytes),
         part("egress_bytes", &fmt_bytes)
     )
@@ -1092,6 +1101,11 @@ mod tests {
         let b = json!({"name": "sw-dev-1", "status": "stopped", "usage":
             {"active_cpu_ms": 1433, "duration_ms": 270_000, "egress_bytes": 7555, "ingress_bytes": 12360}});
         assert_eq!(stopped(&b), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB\n", "no word on keeping when the answer does not say");
+        let mut peak = b.clone();
+        peak["usage"]["mem_peak_bytes"] = json!(612 << 20);
+        assert_eq!(stopped(&peak), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net in 12 KiB, net out 7.4 KiB\n");
+        peak["usage"]["mem_peak_bytes"] = Value::Null;
+        assert_eq!(stopped(&peak), stopped(&b), "not known: not said");
         let mut not_kept = b.clone();
         not_kept["persistent"] = json!(false);
         assert_eq!(stopped(&not_kept), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB; not kept: the host will delete it\n");

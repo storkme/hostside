@@ -246,7 +246,7 @@ close). The host's first frame says what the connection is for.
 | type | frame | way | body | then |
 |---|---|---|---|---|
 | `0x01` | `ready` | agent → host | `{"v":3,"agent":"hostside-agent","build":"a1b2c3d","work":"rw","boot_ms":n}` | the first frame of every connection; `build` is the agent's build as `image/build.sh` stamped it (the source's short commit, `+dirty` on an unclean tree), absent when cargo built the agent without it |
-| `0x02` | `pong` | agent → host | `{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"daemon_alive":bool}` | answers `ping`; the two byte counts are the workspace's (`statvfs`), absent without one; `orphans` is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (`MemTotal` and `MemAvailable` of `/proc/meminfo`, in bytes), absent if it cannot be read; `daemon_alive` is present when `hostside.daemon` was configured |
+| `0x02` | `pong` | agent → host | `{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"mem_peak_bytes":n,"daemon_alive":bool}` | answers `ping`; the two byte counts are the workspace's (`statvfs`), absent without one; `orphans` is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (`MemTotal` and `MemAvailable` of `/proc/meminfo`, in bytes), absent if it cannot be read; `mem_peak_bytes` is `halting`'s, so far; `daemon_alive` is present when `hostside.daemon` was configured |
 | `0x10` | `exec` | host → agent | `{"argv":["…"],"env":{},"cwd":"/work","uid":1000}`, and for a detached one `"id":"…"`, `"detach":true` | `started`, the streams, `exit` |
 | `0x11` | `started` | agent → host | `{"pid":n}` | |
 | `0x12` | `stdout` | agent → host | bytes | |
@@ -267,7 +267,7 @@ close). The host's first frame says what the connection is for.
 | `0x23` | `files_get` | host → agent | `{"path":"/work/f"}` | `file`, `data` frames, `end`; or `error` |
 | `0x24` | `file` | agent → host | `{"size":n}` | before a file's `data` |
 | `0x25` | `halt` | host → agent | `{}` | `halting`, then the guest ends |
-| `0x26` | `halting` | agent → host | `{}` | |
+| `0x26` | `halting` | agent → host | `{"mem_peak_bytes":n}` | the most memory the guest needed at once since the boot: `MemTotal` less `MemAvailable`, so without the page cache it could have dropped, looked at once a second (a need shorter than that can be missed), and all of `MemTotal` once the kernel has killed a process for want of memory; absent if it was never read, and from an older agent |
 | `0x27` | `ok` | agent → host | `{"files":n,"bytes":n}` | an upload's, `connect`'s, or cmd control's answer |
 | `0x28` | `connect` | host → agent | `{"unix":"/run/..."}` or `{"tcp_port":n}` | `ok {}`, then the connection switches one-way to the framed tunnel (`0x00`/`0x01`/`0x02`); or `error` (`refused` for disallowed targets, `io_error` on dial failure). Unix targets must be absolute printable paths under `/run/` or `/work/`, with no empty or `.` components, no `..`, and no `sb` or `.sb` first component; they are opened with `openat2` beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0, the bridge port and 18787 (the capability relay) are refused; connect timeout is 5 s. |
 | `0x30` | `data` | both | bytes | a tar or a file, in frames of ≤ 64 KiB |

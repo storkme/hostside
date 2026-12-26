@@ -121,7 +121,7 @@ fn handle(stream: Stream, state: Arc<State>) {
                     None => (None, None),
                 }
             };
-            let (mem_total_bytes, mem_available_bytes) = match meminfo() {
+            let (mem_total_bytes, mem_available_bytes) = match crate::mem::read() {
                 Some((total, available)) => (Some(total), Some(available)),
                 None => (None, None),
             };
@@ -134,6 +134,7 @@ fn handle(stream: Stream, state: Arc<State>) {
                 orphans: crate::exec::orphans(),
                 mem_total_bytes,
                 mem_available_bytes,
+                mem_peak_bytes: crate::mem::peak(),
                 daemon_alive: crate::exec::daemon_alive(),
             };
             let _ = conn.send_json(ty::PONG, &pong);
@@ -151,7 +152,7 @@ fn handle(stream: Stream, state: Arc<State>) {
             None => conn.refuse(code::BAD_REQUEST, "the connect request does not read"),
         },
         (t, _) if t == ty::HALT => {
-            let _ = conn.send_json(ty::HALTING, &serde_json::json!({}));
+            let _ = conn.send_json(ty::HALTING, &proto::Halting { mem_peak_bytes: crate::mem::peak() });
             crate::log!("halt");
             cmd::halting();
             crate::halt::reboot()
@@ -167,30 +168,6 @@ fn unknown_frame(t: u8) -> String {
     format!("{} frame (type {t:#04x}) where a request was looked for", ty::name(t))
 }
 
-/// The guest's total and available memory in bytes, from `/proc/meminfo`.
-fn meminfo() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    meminfo_of(&text)
-}
-
-/// [`meminfo`] over the text of a `/proc/meminfo`: its `MemTotal` and
-/// `MemAvailable`, in kB there, in bytes here.
-fn meminfo_of(text: &str) -> Option<(u64, u64)> {
-    let mut total = None;
-    let mut available = None;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(name) = fields.next() else { continue };
-        let Some(kb) = fields.next().and_then(|v| v.parse::<u64>().ok()) else { continue };
-        match name {
-            "MemTotal:" => total = Some(kb * 1024),
-            "MemAvailable:" => available = Some(kb * 1024),
-            _ => {}
-        }
-    }
-    Some((total?, available?))
-}
-
 /// The workspace's size and free bytes, when it is mounted.
 fn work_bytes() -> Option<(u64, u64)> {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -204,16 +181,6 @@ fn work_bytes() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_memory_of_a_meminfo() {
-        let text = "MemTotal:        1023724 kB\nMemFree:          701236 kB\nMemAvailable:    793804 kB\nBuffers:           13824 kB\n";
-        assert_eq!(meminfo_of(text), Some((1023724 * 1024, 793804 * 1024)));
-        assert_eq!(meminfo_of("MemTotal: 1 kB\n"), None, "no MemAvailable");
-        assert_eq!(meminfo_of(""), None);
-        assert_eq!(meminfo_of("MemTotal: x kB\nMemAvailable: 1 kB\n"), None);
-        assert!(meminfo().map(|(t, a)| t > 0 && a > 0 && a <= t).unwrap_or(true), "this host's own");
-    }
 
     /// The refusal names the type and its number: a number this agent does not know is
     /// a frame younger than the agent (an image older than its host), and the host's log

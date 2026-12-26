@@ -405,6 +405,8 @@ pub struct Fake {
     pub disk_used_bytes: i64,
     /// The guest's available memory, in `pong`.
     pub mem_available_bytes: i64,
+    /// The peak memory the agent says, in its `pong` and at the end; none unless a test sets it.
+    pub mem_peak_bytes: Option<u64>,
     /// The agent delays every `pong` this long (past the broker's 2 s, the
     /// fields are absent).
     pub pong_ms: u64,
@@ -635,6 +637,7 @@ impl Default for Fake {
             }),
             disk_used_bytes: 183_500_800,
             mem_available_bytes: 812_851_200,
+            mem_peak_bytes: None,
             pong_ms: 0,
             cmd_exit: 3,
             stdout_bytes: 0,
@@ -766,7 +769,7 @@ impl Fake {
 
     /// What a session's end reports, as every end reports the same.
     pub(crate) fn usage_values(&self) -> Usage {
-        ((!self.cpu_unread).then_some(self.cpu_usec), self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone())
+        ((!self.cpu_unread).then_some(self.cpu_usec), self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone(), self.mem_peak_bytes)
     }
 
     /// Deadlines pass: a running guest past its deadline is ended.
@@ -947,15 +950,16 @@ impl Fake {
     }
 }
 
-/// A session's end as the fake reports it: CPU, duration, bytes, names.
-pub(crate) type Usage = (Option<i64>, i64, i64, i64, Value);
+/// A session's end as the fake reports it: CPU, duration, bytes, names, peak memory.
+pub(crate) type Usage = (Option<i64>, i64, i64, i64, Value, Option<u64>);
 
 /// Ends a running guest: its usage recorded, its running commands lost.
 pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
-    let (cpu_usec, duration_ms, egress_bytes, ingress_bytes, names) = u;
+    let (cpu_usec, duration_ms, egress_bytes, ingress_bytes, names, mem_peak_bytes) = u;
     let t = now_ms();
     let mut usage = json!({
         "cpu_usec": cpu_usec,
+        "mem_peak_bytes": mem_peak_bytes,
         "duration_ms": duration_ms,
         "egress_bytes": egress_bytes,
         "ingress_bytes": ingress_bytes,

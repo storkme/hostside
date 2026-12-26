@@ -18,6 +18,7 @@ mod files;
 mod halt;
 mod init;
 mod log;
+mod mem;
 mod serve;
 mod state;
 mod relay;

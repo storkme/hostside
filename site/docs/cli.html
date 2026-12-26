@@ -749,7 +749,8 @@ hostside profile sw-dev-1 --add-allow files.example.com
 hostside extend sw-dev-1 15m
 </code></pre>
 <p><strong><code>stop BOX</code></strong>, <strong><code>resume BOX</code></strong> (also <code>start BOX</code>, its alias), <strong><code>rm BOX</code></strong>: stop it (it prints what the
-session used, as <code>sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB</code>, where the two net counts are the bytes the session sent through the
+session used, as <code>sw-dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net in 12 KiB, net out 7.4 KiB</code>, where the memory is the most it needed at once,
+cached files left out, and is not there when the host does not know it, and the two net counts are the bytes the session sent through the
 host's network proxy, into the sandbox and out of it, followed by <code>; workspace kept</code> for a sandbox that is kept, with <code>until DATE (TIME)</code> when it expires, or
 <code>; not kept: the host will delete it</code> for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is the broker's to delete once it has stopped: usually

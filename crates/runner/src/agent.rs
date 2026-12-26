@@ -119,6 +119,12 @@ pub struct Ready {
 }
 
 #[derive(Deserialize)]
+struct HaltingBody {
+    #[serde(default)]
+    mem_peak_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct ReadyBody {
     v: u32,
     #[serde(default)]
@@ -247,13 +253,14 @@ pub async fn read_ready(stream: &mut UnixStream, limit: Duration) -> Result<Read
 
 /// `halt` on a fresh connection: the `ready` frame the agent sends first is read (and dropped),
 /// `halt` is sent, and `halting` is awaited for `ack`. Every other end is an error in the host's
-/// words; the caller's grace and SIGKILL are behind it.
-pub async fn halt(ep: &Endpoint, connect_limit: Duration, ack: Duration) -> Result<(), AgentError> {
+/// words; the caller's grace and SIGKILL are behind it. What it gives is the guest's own word
+/// for its peak memory in bytes; `None` where the answer has none that reads.
+pub async fn halt(ep: &Endpoint, connect_limit: Duration, ack: Duration) -> Result<Option<u64>, AgentError> {
     let mut conn = connect(ep, connect_limit).await?;
     read_ready(&mut conn.stream, ack).await?;
     let mut halt = Vec::with_capacity(7);
     frame::write(&mut halt, ty::HALT, b"{}")?;
-    let (t, _) = bounded(ack, "halting", async {
+    let (t, payload) = bounded(ack, "halting", async {
         conn.stream.write_all(&halt).await?;
         read_frame(&mut conn.stream, ack).await
     })
@@ -261,7 +268,7 @@ pub async fn halt(ep: &Endpoint, connect_limit: Duration, ack: Duration) -> Resu
     if t != ty::HALTING {
         return Err(AgentError::Bad("a frame other than halting answered halt"));
     }
-    Ok(())
+    Ok(serde_json::from_slice::<HaltingBody>(&payload).ok().and_then(|h| h.mem_peak_bytes))
 }
 
 /// Its line, its exit, and room to spare.
@@ -400,9 +407,10 @@ mod tests {
         let vsock = dir.path().join("v.sock");
         let mut reply = b"OK 2500\n".to_vec();
         reply.extend(ready_frame("rw"));
-        reply.extend(framed(ty::HALTING, b"{}"));
+        reply.extend(framed(ty::HALTING, br#"{"mem_peak_bytes":734003200}"#));
         let h = fake(&vsock, reply);
-        halt(&Endpoint::own(vsock.clone()), Duration::from_secs(2), Duration::from_secs(2)).await.unwrap();
+        let peak = halt(&Endpoint::own(vsock.clone()), Duration::from_secs(2), Duration::from_secs(2)).await.unwrap();
+        assert_eq!(peak, Some(734003200));
         assert_eq!(h.await.unwrap(), [b"CONNECT 2500\n".to_vec(), framed(ty::HALT, b"{}")].concat());
     }
 

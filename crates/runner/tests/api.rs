@@ -1139,6 +1139,38 @@ async fn a_stopped_and_restarted_guest_is_not_ended_by_the_old_session_s_task() 
     assert_eq!(fake.state.finishes.load(Ordering::SeqCst), 1, "only the first session was finished");
 }
 
+/// The guest's word for its peak memory is in its end, kept across a read; more than the guest
+/// has is none, and an end the agent did not speak at has none, never the last session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_has_the_peak_memory_the_agent_said() {
+    let (_dir, _rt, fake, _server, sock) = setup("mem-peak", Limits::default(), None);
+    let (status, _) = create(&sock, "g", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    assert!(get(&sock, "g")["last_end"].is_null());
+    let start = || {
+        let body = format!(r#"{{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 60_000);
+        assert_eq!(http(&sock, "POST", "/v1/vms/g/start", Some(&body), &[]).0, 200);
+    };
+    for (said, kept) in [
+        (Some(300 << 20), json_u64(300 << 20)),
+        (Some(512 << 20), json_u64(512 << 20)),
+        (Some((512 << 20) + 1), serde_json::Value::Null),
+        (Some(u64::MAX), serde_json::Value::Null),
+        (None, serde_json::Value::Null),
+    ] {
+        fake.set(|b| b.mem_peak_bytes = said);
+        let (status, _, body) = http(&sock, "POST", "/v1/vms/g/stop", None, &[]);
+        assert_eq!(status, 200);
+        assert_eq!(json(&body)["last_end"]["usage"]["mem_peak_bytes"], kept, "{said:?}");
+        assert_eq!(get(&sock, "g")["last_end"]["usage"]["mem_peak_bytes"], kept, "{said:?}");
+        start();
+    }
+}
+
+fn json_u64(n: u64) -> serde_json::Value {
+    n.into()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_process_that_survives_sigkill_keeps_its_slot() {
     let mut limits = Limits::default();

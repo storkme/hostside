@@ -9,7 +9,7 @@ The source is at https://github.com/storkme/hostside. Each page below is on host
 ## Start
 
 - [Overview](https://hostside.dev/docs/index.html): Let an agent run code without handing it your keys. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/README.md))
-- [Install](https://hostside.dev/docs/install.html): scripts/install.sh replaces the hand steps for installing the broker from a checkout. Each of its summaries names only what the run found, kept or made. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/install.md))
+- [Install](https://hostside.dev/docs/install.html): One command installs a release, and upgrades it. scripts/install.sh, which it runs, also installs from a checkout and removes what it installed. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/install.md))
 - [Quickstart](https://hostside.dev/docs/quickstart.html): Four setups, each one idea more than the one before. The files are in examples/, complete: every key they leave out has a default. A test loads each of them through the program that reads it, and holds this page to the files. ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/docs/quickstart.md))
 - [Run it](https://hostside.dev/docs/run-it.html): What each activity needs: Run the tests as an unprivileged user: the gateway, the proxy and the capability front each refuse to run as root. The broker binary is dynamic glibc: target/release/hostsided. On a machine shared with other work, taskset -c 0-3 and -j 4 keep cargo to four cores (optional). ([Markdown](https://raw.githubusercontent.com/storkme/hostside/main/README.md))
 

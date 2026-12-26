@@ -149,6 +149,14 @@ menu or a runner socket the broker does not name shows.
 A create boots a guest in about
 1.8 s on the first host it was deployed to (<a href="runner.html">docs/runner.md</a>,
 <a href="runner.html#proving-it"><em>Proving it</em></a>).</p>
+<h2 id="install">Install</h2>
+<p>On Linux, x86-64 or arm64, with KVM and systemd:</p>
+<pre tabindex="0"><code class="language-sh">curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh
+</code></pre>
+<p><a href="https://github.com/storkme/hostside/blob/main/site/install.sh">The script</a> downloads the latest release, checks it, and runs its
+installer with <code>sudo</code>, which sets hostside up for you and starts it. It needs no Docker
+and no Rust. <a href="install.html">docs/install.md</a> has what it needs, the same steps by
+hand, upgrades and removal. The rest of this page is for building from the source.</p>
       <nav class="pager" aria-label="Adjacent pages">
         <span class="spacer" aria-hidden="true"></span>
         <a class="next" href="./install.html"><span>Next</span><strong>Install →</strong></a>
@@ -162,6 +170,7 @@ A create boots a guest in about
 <h2>On this page</h2>
 <ul>
 <li class="toc-2"><a href="#the-parts">The parts</a></li>
+<li class="toc-2"><a href="#install">Install</a></li>
 </ul>
 </aside>
 </div>

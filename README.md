@@ -66,6 +66,19 @@ A create boots a guest in about
 1.8 s on the first host it was deployed to ([docs/runner.md](docs/runner.md),
 [*Proving it*](docs/runner.md#proving-it)).
 
+## Install
+
+On Linux, x86-64 or arm64, with KVM and systemd:
+
+```sh
+curl -fsSL https://hostside.dev/install.sh | sh
+```
+
+[The script](site/install.sh) downloads the latest release, checks it, and runs its
+installer with `sudo`, which sets hostside up for you and starts it. It needs no Docker
+and no Rust. [docs/install.md](docs/install.md) has what it needs, the same steps by
+hand, upgrades and removal. The rest of this page is for building from the source.
+
 ## Requirements
 
 - Linux on x86-64 or arm64 with KVM: `/dev/kvm`, and cgroups v2. A guest's vsock needs
@@ -75,8 +88,7 @@ A create boots a guest in about
   privileges before starting Firecracker) and gives each guest and each
   proxy a uid of its own.
 - Docker with buildx, to build the guest image from a checkout and to run the live
-  proof (a release download from 0.5.0 on builds its image without it:
-  [docs/install.md](docs/install.md), *From a release download*). On
+  proof. Installing a release needs none. On
   Ubuntu `apt-get install docker.io docker-buildx`: `docker.io` alone has no
   BuildKit builder, which the image's Dockerfile needs. Docker's own packages
   work too (`docker-ce` with `docker-buildx-plugin`).

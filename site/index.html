@@ -1613,13 +1613,16 @@ last used    2026-12-20T22:30:25Z (now)</code></pre>
     </li>
     <li>
       <h3>Download and install</h3>
-<pre tabindex="0">v=0.5.0; f=hostside-$v-$(uname -m)
+<pre tabindex="0"><span class="t-cmd">curl</span> <span class="t-flag">-fsSL</span> https://hostside.dev/install.sh | <span class="t-cmd">sh</span>
+
+<span class="t-cmt"># or the same by hand:</span>
+v=0.5.0; f=hostside-$v-$(uname -m)
 u=https://github.com/storkme/hostside/releases/download/v$v
 <span class="t-cmd">curl</span> <span class="t-flag">-fLO</span> $u/$f.tar.gz <span class="t-flag">-fLO</span> $u/SHA256SUMS
 <span class="t-cmd">sha256sum</span> <span class="t-flag">-c --ignore-missing</span> SHA256SUMS
 <span class="t-cmd">tar</span> <span class="t-flag">-xzf</span> $f.tar.gz &amp;&amp; <span class="t-cmd">cd</span> $f
 <span class="t-cmd">sudo</span> ./scripts/install.sh <span class="t-flag">--starter</span></pre>
-      <p>It takes one to several minutes, writes a small config for you and starts hostside. All files are on the <a href="https://github.com/storkme/hostside/releases">releases page</a>; the <a href="./docs/install.html">Install page</a> has upgrades, removal and building from source.</p>
+      <p>One line downloads the release, checks it and runs its installer; <a href="https://github.com/storkme/hostside/blob/main/site/install.sh">read the script</a> first if you like. It takes one to several minutes, writes a small config for you and starts hostside. All files are on the <a href="https://github.com/storkme/hostside/releases">releases page</a>; the <a href="./docs/install.html">Install page</a> has upgrades, removal and building from source.</p>
     </li>
     <li>
       <h3>Start a sandbox</h3>

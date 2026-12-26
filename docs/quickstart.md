@@ -55,13 +55,19 @@ copy on that machine.
 
 ## The short way: `--starter`
 
-For one person on one machine, the installer can write a config itself. From
-a built checkout ([install.md](install.md) §1) or an unpacked release download
-([install.md](install.md), *From a release download*; from 0.5.0 on it needs no
-Docker), run with `sudo` from your own user:
+For one person on one machine, the installer can write a config itself. One
+command downloads the latest release, checks it and installs it so
+([install.md](install.md), *One line*):
 
 ```sh
-sudo scripts/install.sh --starter
+curl -fsSL https://hostside.dev/install.sh | sh
+```
+
+From an unpacked release download or a built checkout (both in
+[install.md](install.md)), the same is `sudo scripts/install.sh --starter`,
+from your own user. Then:
+
+```sh
 box=$(hostside new)
 hostside run "$box" -- uname -a
 hostside rm "$box"
@@ -75,13 +81,12 @@ may keep sandboxes and hold environments already; do not hand its socket to
 an agent that takes instructions from strangers. It refuses where a config is already there:
 [install.md](install.md), *`--starter`*, says when and what it writes.
 
-**From 0.5.0 on** it also writes
+It also writes
 `/etc/hostside-gateway/config.toml` and starts the gateway, which offers
 nothing of its own: list a service and its key in your own
 [capabilities file](capabilities-file.md), and a sandbox can call the service
-while the key stays outside it. The `--starter` of 0.4.0 sets up no gateway, so
-no capabilities; [install.md](install.md) has the commands that add it once
-you have a later version.
+while the key stays outside it. (A host first set up with 0.4.0 has no gateway:
+[install.md](install.md) has the commands that add it.)
 
 The setups below are the config by hand.
 

@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Install · hostside</title>
-<meta name="description" content="scripts/install.sh replaces the hand steps for installing the broker from a checkout. Each of its summaries names only what the run found, kept or made.">
+<meta name="description" content="One command installs a release, and upgrades it. scripts/install.sh, which it runs, also installs from a checkout and removes what it installed.">
 <link rel="canonical" href="https://hostside.dev/docs/install.html">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="Install · hostside">
-<meta property="og:description" content="scripts/install.sh replaces the hand steps for installing the broker from a checkout. Each of its summaries names only what the run found, kept or made.">
+<meta property="og:description" content="One command installs a release, and upgrades it. scripts/install.sh, which it runs, also installs from a checkout and removes what it installed.">
 <meta property="og:url" content="https://hostside.dev/docs/install.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
@@ -96,18 +96,87 @@
   <main class="content" id="content">
     <article class="doc">
 <aside class="alpha-note" role="note"><strong>Alpha docs.</strong> This is alpha software. These pages have not been thoroughly reviewed yet, and they will change. Read the <a href="./security.html#known-gaps">known gaps</a> before you rely on it, or <a href="https://github.com/storkme/hostside/issues/new/choose">send feedback</a>.</aside>
-<h1 id="install-from-a-checkout-to-a-running-host">Install: from a checkout to a running host</h1>
-<p><em><code>scripts/install.sh</code> replaces the hand steps for installing the broker from
-a checkout. Each of its summaries names only what the run found, kept or
+<h1 id="install">Install</h1>
+<p><em>One command installs a release, and upgrades it. <code>scripts/install.sh</code>, which it runs,
+also installs from a checkout and removes what it installed.</em></p>
+<p><strong>Status:</strong> the script is new. Report problems as issues.</p>
+<h2 id="install-a-release">Install a release</h2>
+<p>You need Linux on x86-64 or arm64 with KVM (<code>/dev/kvm</code>), cgroups v2 and systemd,
+1280 MiB of memory free, and 4.5 GiB of disk. No Docker and no Rust.
+To build from the source instead, see <a href="#1-from-a-checkout">§1</a>.</p>
+<h3 id="one-line">One line</h3>
+<pre tabindex="0"><code class="language-sh">curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh
+curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh -s -- --without rust   <span class="hl-comment"># arguments go to install.sh</span>
+</code></pre>
+<p><a href="https://github.com/storkme/hostside/blob/main/site/install.sh">The script</a> is short; read it first if you like. Run it as
+yourself, without <code>sudo</code>. It:</p>
+<ul>
+<li>stops, before any download, where the machine is not Linux on x86-64 or
+arm64, or lacks <code>/dev/kvm</code>, a running systemd, <code>sudo</code>, <code>curl</code>, <code>tar</code>, <code>gzip</code>,
+<code>sha256sum</code> or an absolute <code>HOME</code>;</li>
+<li>takes the latest release, or the one <code>HOSTSIDE_VERSION</code> names
+(<code>curl ... | HOSTSIDE_VERSION=X.Y.Z sh</code>);</li>
+<li>downloads the tarball and <code>SHA256SUMS</code> over https, checks the one against the
+other and unpacks to <code>~/.local/share/hostside/hostside-VERSION-ARCH</code> (under
+<code>$XDG_DATA_HOME</code> when that is an absolute path). A download already there is
+used again;</li>
+<li>says what it will run, then runs <code>sudo scripts/install.sh --starter</code>, or
+plain <code>install.sh</code> (an upgrade, which leaves restarting the services to you)
+where the host is set up: a <code>config.toml</code> or <code>runner.toml</code> in
+<code>/etc/hostside</code>, a gateway's <code>config.toml</code>, or lines of your own in
+<code>hostside-clients.conf</code>. Where <code>/etc/hostside</code> or <code>/etc/hostside-gateway</code> is
+there, it asks with <code>sudo</code> whether a config is in it before it downloads.
+<code>--check</code>, <code>--uninstall</code> and <code>--root</code> go to plain <code>install.sh</code>, with no such
+question;</li>
+<li>installs no package and edits no shell profile.</li>
+</ul>
+<p>Keep the unpacked directory: it is what uninstalls. As root (a root shell, or
+<code>sudo sh</code>) it upgrades, but refuses a first install, which needs a user to set
+up for.</p>
+<p>The checksum file comes from the same release as the tarball, so it finds a
+damaged download, not a replaced release. To check who built a release, use
+<code>gh attestation verify</code>, below.</p>
+<h3 id="from-a-release-download">From a release download</h3>
+<p>A release download is a tarball per architecture that holds hostside's own
+programs, scripts and deploy files, and none of the kernel, Firecracker or the
+guest image. It needs what is named above, <code>curl</code>, <code>tar</code> and <code>flock</code>, and
+the network. The installer builds the guest image in a temporary VM, below. (0.4.0, the first
+release with a download, needs Docker with buildx for that.)
+Fetch it, check it, unpack it, and run the installer:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">v</span><span class="hl-punct">=</span>0.5.0<span class="hl-punct">;</span> <span class="hl-var">arch</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>uname -m<span class="hl-punct">)</span>   <span class="hl-comment"># x86_64 or aarch64</span>
+<span class="hl-var">u</span><span class="hl-punct">=</span>https://github.com/storkme/hostside/releases/download/v<span class="hl-var">$v</span>
+curl -fLO <span class="hl-var">$u</span>/hostside-<span class="hl-var">$v</span>-<span class="hl-var">$arch</span>.tar.gz -fLO <span class="hl-var">$u</span>/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+<span class="hl-comment"># optional: which workflow and commit built it</span>
+gh attestation verify hostside-*-<span class="hl-string">"</span><span class="hl-var">$arch</span><span class="hl-string">"</span>.tar.gz -R storkme/hostside
+tar -xzf hostside-*-<span class="hl-string">"</span><span class="hl-var">$arch</span><span class="hl-string">"</span>.tar.gz <span class="hl-punct">&amp;&amp;</span> cd hostside-*-<span class="hl-string">"</span><span class="hl-var">$arch</span><span class="hl-string">"</span>/
+sudo ./scripts/install.sh --starter      <span class="hl-comment"># or without --starter</span>
+</code></pre>
+<p>The script sees the <code>VERSION</code> file at the top. After every check, and before it
+changes anything of the host's install, it fetches the pinned kernel and
+Firecracker into your cache (<code>~/.cache/hostside</code>, or <code>--cache</code>), checked
+against SHA-256s pinned in <code>image/fetch-kernel.sh</code>, and builds the guest image,
+which takes from one to several minutes. A failure there installs
+nothing; run it again. What the cache already holds is checked and not fetched
+again, a built image is not built again, and <code>--dry-run</code> does neither. With <code>--starter</code> the free disk is
+measured again after the build. The cache is yours to delete; the Docker of 0.4.0
+also keeps the image <code>sandbox-base:local</code> and its layers (<code>docker image rm sandbox-base:local</code> removes the image). The unpacked directory is what uninstalls:
+<code>sudo ./scripts/install.sh --uninstall</code>.</p>
+<p>The fetch and the build print one line each, with dots while they run; their output goes to
+a log under <code>/var/log</code>, as with <code>--starter</code> (<a href="https://github.com/storkme/hostside/blob/main/docs/install.md#--starter">below</a>), and <code>--verbose</code> shows it instead.</p>
+<p><strong>The image.</strong> <code>image/build-in-vm.sh</code> starts one Firecracker VM, through the jailer as
+the runner does, from Ubuntu's own minimal image. It carries out <code>image/Dockerfile</code> on a new disk, which
+becomes the guest image, and is gone when the build ends, by a failure, Ctrl-C or a TERM too.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>memory</td><td>1280 MiB free, or it refuses: 1024 for the VM and 256 beside it. It takes up to 4 CPUs and 4096 MiB where the machine has them free</td></tr><tr><td>disk</td><td>4.5 GiB free on the filesystem of <code>/var/lib</code> (3 GiB with <code>--without rust</code>), the installed copy included. Where the download is on another filesystem, 2.5 GiB there and 2 GiB on the download's (1.75 and 1.25)</td></tr><tr><td>where</td><td><code>/var/lib/hostside-image-build</code>, root's, removed at the end; one build at a time. As for <code>/var/lib/hostside-runner</code>, that filesystem may not be mounted <code>nodev</code> or <code>noexec</code></td></tr><tr><td>uids</td><td>the VM runs as 909999 and its proxy as 919999, or as 1900009999 and 1910009999 where one of the first two is a user's, a group's, in <code>/etc/subuid</code> or <code>/etc/subgid</code>, in the installed runner's ranges or a running process's. Where neither pair is free it refuses and says who has them. Sandboxes may run meanwhile</td></tr><tr><td>network</td><td>this host's own DNS and routes, over https. <strong>Not through an HTTP proxy</strong>: a host whose only way out is one cannot build the image. The two Ubuntu files come from <code>cloud-images.ubuntu.com</code> and <code>cdimage.ubuntu.com</code>, into the cache, checked against SHA-256s pinned in <code>image/guest/pins.sh</code>. The VM reaches <code>archive.ubuntu.com</code> and <code>security.ubuntu.com</code> (on arm64 <code>ports.ubuntu.com</code>), <code>nodejs.org</code>, <code>registry.npmjs.org</code> and <code>static.rust-lang.org</code>, and nothing else. One that does not answer is named</td></tr></tbody></table></div>
+<h2 id="1-from-a-checkout">1. From a checkout</h2>
+<p>Each summary of <code>scripts/install.sh</code> names only what the run found, kept or
 made. <code>scripts/test_install.sh</code> exercises it in a throwaway Debian
 container, against a staging root (<code>--root</code>) and against a live <code>/</code> with a
 stub <code>systemctl</code> and fake built files: its calls to systemctl are checked
 for their order and count, not against systemd, and each <code>--dry-run</code> is
 checked against the real run right after it. It has also been run step by step through this page on a fresh
 Ubuntu 24.04 VM: install, <code>--check</code>, enable, a sandbox, an upgrade,
-<code>--uninstall</code>, <code>--purge</code> and a fresh install.</em></p>
-<p><strong>Status:</strong> the script is new. Report problems as issues.</p>
-<h2 id="1-the-short-path">1. The short path</h2>
+<code>--uninstall</code>, <code>--purge</code> and a fresh install.</p>
 <p><strong>What you need.</strong> To build, README's <em>Requirements</em>: Docker with buildx
 (Ubuntu: <code>docker.io</code> and <code>docker-buildx</code>, both; or Docker's own packages); rustup (the
 checkout pins its Rust in <code>rust-toolchain.toml</code>)
@@ -326,70 +395,6 @@ sudo sed -i <span class="hl-string">'/^slots = /a cap_service_uid = "hostside-ga
 sudo scripts/install.sh --check
 sudo systemctl enable --now hostside-gateway <span class="hl-punct">&amp;&amp;</span> sudo systemctl restart hostside-runner
 </code></pre>
-<h3 id="from-a-release-download">From a release download</h3>
-<p>A release download is a tarball per architecture that holds hostside's own
-programs, scripts and deploy files, and none of the kernel, Firecracker or the
-guest image. 0.4.0 is the first release to carry one. It
-needs no Rust and no git. It does need KVM and systemd as above, <code>curl</code>, <code>tar</code> and <code>flock</code>, and
-the network. <strong>0.4.0 also needs Docker</strong> with buildx, running (Ubuntu: <code>sudo apt-get install docker.io docker-buildx</code>), to build the guest image. From 0.5.0 on no Docker is needed: the installer
-builds the image in a temporary VM, below.
-Check the file, unpack it, and run the installer:</p>
-<pre tabindex="0"><code class="language-sh"><span class="hl-var">arch</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>uname -m<span class="hl-punct">)</span>   <span class="hl-comment"># x86_64 or aarch64: take that file</span>
-sha256sum -c --ignore-missing SHA256SUMS
-<span class="hl-comment"># optional: which workflow and commit built it</span>
-gh attestation verify hostside-*-<span class="hl-string">"</span><span class="hl-var">$arch</span><span class="hl-string">"</span>.tar.gz -R storkme/hostside
-tar -xzf hostside-*-<span class="hl-string">"</span><span class="hl-var">$arch</span><span class="hl-string">"</span>.tar.gz <span class="hl-punct">&amp;&amp;</span> cd hostside-*-<span class="hl-string">"</span><span class="hl-var">$arch</span><span class="hl-string">"</span>/
-sudo ./scripts/install.sh --starter      <span class="hl-comment"># or without --starter</span>
-</code></pre>
-<p>The script sees the <code>VERSION</code> file at the top. After every check, and before it
-changes anything of the host's install, it fetches the pinned kernel and
-Firecracker into your cache (<code>~/.cache/hostside</code>, or <code>--cache</code>), checked
-against SHA-256s pinned in <code>image/fetch-kernel.sh</code>, and builds the guest image,
-which takes from one to several minutes. A failure there installs
-nothing; run it again. What the cache already holds is checked and not fetched
-again, a built image is not built again, and <code>--dry-run</code> does neither. With <code>--starter</code> the free disk is
-measured again after the build. The cache is yours to delete; the Docker of 0.4.0
-also keeps the image <code>sandbox-base:local</code> and its layers (<code>docker image rm sandbox-base:local</code> removes the image). The unpacked directory is what uninstalls:
-<code>sudo ./scripts/install.sh --uninstall</code>.</p>
-<p>The fetch and the build print one line each, with dots while they run; their output goes to
-a log under <code>/var/log</code>, as with <code>--starter</code> above, and <code>--verbose</code> shows it instead.</p>
-<p><strong>The image, from 0.5.0 on.</strong> <code>image/build-in-vm.sh</code> starts one Firecracker VM, through the jailer as
-the runner does, from Ubuntu's own minimal image. It carries out <code>image/Dockerfile</code> on a new disk, which
-becomes the guest image, and is gone when the build ends, by a failure, Ctrl-C or a TERM too.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>memory</td><td>1280 MiB free, or it refuses: 1024 for the VM and 256 beside it. It takes up to 4 CPUs and 4096 MiB where the machine has them free</td></tr><tr><td>disk</td><td>4.5 GiB free on the filesystem of <code>/var/lib</code> (3 GiB with <code>--without rust</code>), the installed copy included. Where the download is on another filesystem, 2.5 GiB there and 2 GiB on the download's (1.75 and 1.25)</td></tr><tr><td>where</td><td><code>/var/lib/hostside-image-build</code>, root's, removed at the end; one build at a time. As for <code>/var/lib/hostside-runner</code>, that filesystem may not be mounted <code>nodev</code> or <code>noexec</code></td></tr><tr><td>uids</td><td>the VM runs as 909999 and its proxy as 919999, or as 1900009999 and 1910009999 where one of the first two is a user's, a group's, in <code>/etc/subuid</code> or <code>/etc/subgid</code>, in the installed runner's ranges or a running process's. Where neither pair is free it refuses and says who has them. Sandboxes may run meanwhile</td></tr><tr><td>network</td><td>this host's own DNS and routes, over https. <strong>Not through an HTTP proxy</strong>: a host whose only way out is one cannot build the image. The two Ubuntu files come from <code>cloud-images.ubuntu.com</code> and <code>cdimage.ubuntu.com</code>, into the cache, checked against SHA-256s pinned in <code>image/guest/pins.sh</code>. The VM reaches <code>archive.ubuntu.com</code> and <code>security.ubuntu.com</code> (on arm64 <code>ports.ubuntu.com</code>), <code>nodejs.org</code>, <code>registry.npmjs.org</code> and <code>static.rust-lang.org</code>, and nothing else. One that does not answer is named</td></tr></tbody></table></div>
-<h3 id="one-line">One line</h3>
-<p><em>From 0.5.0: 0.4.0's installer needs Docker, as above.</em></p>
-<pre tabindex="0"><code class="language-sh">curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh
-curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh -s -- --without rust   <span class="hl-comment"># arguments go to install.sh</span>
-</code></pre>
-<p><a href="https://github.com/storkme/hostside/blob/main/site/install.sh">The script</a> is short; read it first if you like. Run it as
-yourself, without <code>sudo</code>. It:</p>
-<ul>
-<li>stops, before any download, where the machine is not Linux on x86-64 or
-arm64, or lacks <code>/dev/kvm</code>, a running systemd, <code>sudo</code>, <code>curl</code>, <code>tar</code>, <code>gzip</code>,
-<code>sha256sum</code> or an absolute <code>HOME</code>;</li>
-<li>takes the latest release, or the one <code>HOSTSIDE_VERSION</code> names
-(<code>curl ... | HOSTSIDE_VERSION=X.Y.Z sh</code>);</li>
-<li>downloads the tarball and <code>SHA256SUMS</code> over https, checks the one against the
-other and unpacks to <code>~/.local/share/hostside/hostside-VERSION-ARCH</code> (under
-<code>$XDG_DATA_HOME</code> when that is an absolute path). A download already there is
-used again;</li>
-<li>says what it will run, then runs <code>sudo scripts/install.sh --starter</code>, or
-plain <code>install.sh</code> (an upgrade, which leaves restarting the services to you)
-where the host is set up: a <code>config.toml</code> or <code>runner.toml</code> in
-<code>/etc/hostside</code>, a gateway's <code>config.toml</code>, or lines of your own in
-<code>hostside-clients.conf</code>. Where <code>/etc/hostside</code> or <code>/etc/hostside-gateway</code> is
-there, it asks with <code>sudo</code> whether a config is in it before it downloads.
-<code>--check</code>, <code>--uninstall</code> and <code>--root</code> go to plain <code>install.sh</code>, with no such
-question;</li>
-<li>installs no package and edits no shell profile.</li>
-</ul>
-<p>Keep the unpacked directory: it is what uninstalls. As root (a root shell, or
-<code>sudo sh</code>) it upgrades, but refuses a first install, which needs a user to set
-up for.</p>
-<p>The checksum file comes from the same release as the tarball, so it finds a
-damaged download, not a replaced release. To check who built a release, use
-<code>gh attestation verify</code> as above.</p>
 <h3 id="without-rust">Without Rust</h3>
 <p>The guest image holds a Rust toolchain, about 640 MB of its 1.6 GB. If your
 sandboxes never build Rust, leave it out:</p>
@@ -450,7 +455,11 @@ shell). <code>sudo</code>'s <code>env_reset</code> drops <code>XDG_CACHE_HOME</c
 made with <code>XDG_CACHE_HOME</code> set is found only through <code>--cache</code>; the
 script's error names the directory it looked in.</p>
 <h2 id="3-upgrading">3. Upgrading</h2>
-<p>Build again (§1's three commands) and run <code>sudo scripts/install.sh</code> once
+<p><strong>From a release:</strong> run the one line again. It installs the latest release over
+the one you have, keeps your configs and your kept sandboxes, and restarts nothing.
+Then restart the services, which ends every running sandbox: the installer's last
+lines name the command. By hand, it is the new download's <code>sudo ./scripts/install.sh</code>.</p>
+<p><strong>From a checkout:</strong> build again (§1's three commands) and run <code>sudo scripts/install.sh</code> once
 more. <code>image/fetch-kernel.sh</code> fetches nothing while the cache holds the
 kernel and Firecracker: it downloads only what is missing or fails its
 check. <code>image/build.sh</code> can be skipped only while <code>image/</code> and the guest
@@ -666,10 +675,11 @@ touched.</p>
   <aside class="toc" aria-label="On this page">
 <h2>On this page</h2>
 <ul>
-<li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
-<li class="toc-3"><a href="#starter">--starter</a></li>
-<li class="toc-3"><a href="#from-a-release-download">From a release download</a></li>
+<li class="toc-2"><a href="#install-a-release">Install a release</a></li>
 <li class="toc-3"><a href="#one-line">One line</a></li>
+<li class="toc-3"><a href="#from-a-release-download">From a release download</a></li>
+<li class="toc-2"><a href="#1-from-a-checkout">1. From a checkout</a></li>
+<li class="toc-3"><a href="#starter">--starter</a></li>
 <li class="toc-3"><a href="#without-rust">Without Rust</a></li>
 <li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
 <li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>

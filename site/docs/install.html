@@ -386,6 +386,27 @@ the summary. Everything else goes to a log, <code>/var/log/hostside-install.</co
 characters, which only root reads; the run prints its name, and shows its last lines if it
 stops early. <code>--verbose</code> shows everything on the terminal and writes no log. The logs stay on
 the host, <code>--uninstall --purge</code> included; delete them when you like.</p>
+<p><strong>Adding a second person.</strong> <code>--starter</code> sets up one user. To give another user of the
+machine, here <code>sam</code>, sandboxes of their own, add a client named after them, and make their
+socket's directory:</p>
+<pre tabindex="0"><code class="language-sh">sudo tee -a /etc/hostside/config.toml <span class="hl-punct">&gt;</span> /dev/null <span class="hl-punct">&lt;&lt;</span><span class="hl-string">'TOML'</span>
+
+<span class="hl-string">[clients.sam]</span>
+<span class="hl-string">listen = { uid = "sam" }</span>
+<span class="hl-string">trusted = true</span>
+<span class="hl-punct">TOML</span>
+echo <span class="hl-string">"d /run/hostside/sam  2750 hostside $(id -g sam) -"</span> <span class="hl-punct">|</span> sudo tee -a /etc/tmpfiles.d/hostside-clients.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
+sudo hostside-check
+sudo systemctl restart hostsided
+</code></pre>
+<p>Restart only when <code>hostside-check</code> ends with no errors. Running sandboxes go on through a
+restart of <code>hostsided</code>. <code>sam</code> then runs <code>hostside new</code> as themselves, with no option. Neither
+user sees the other's sandboxes, but they share the machine's room: the runner's <code>slots</code>,
+memory and disk are for both. <code>trusted</code> is for a person who may open any host from a sandbox;
+for a bot, or to give each person a budget, see <em>Two people on one server</em> in
+<a href="config-cookbook.html">config-cookbook.md</a>. To let one person work from another machine, see
+<a href="remote.html">remote.md</a>.</p>
 <p><strong>A starter from 0.4.0 or before has no gateway,</strong> and an upgrade adds none: the configs are
 yours. To add it, run these in the new version's directory. The last one restarts the runner,
 which stops every running sandbox (a kept one can be resumed):</p>
@@ -630,6 +651,9 @@ lists the real run prints right after it on the same state (<code>Kept (…)</co
 with its <code>(not empty)</code> entries, the <code>--purge</code> plan, <code>Kept (not empty):</code>):
 it removes nothing, so it judges each directory by what would be left in
 it once the managed files are gone.</p>
+<p>Neither touches what is in your home: the downloads in <code>~/.local/share/hostside</code> (the one
+line's) and the kernel, Firecracker and Ubuntu files in <code>~/.cache/hostside</code> (about 200 MB).
+Delete those yourself, after the uninstall, which runs from the first.</p>
 <p><code>--purge</code> also deletes everything in that list and the two users with
 their groups (<code>userdel</code>, <code>groupdel</code>), and the <code>/opt</code> directories and
 <code>/etc/sysusers.d</code> themselves once nothing but what it deletes is in them:

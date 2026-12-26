@@ -370,6 +370,31 @@ characters, which only root reads; the run prints its name, and shows its last l
 stops early. `--verbose` shows everything on the terminal and writes no log. The logs stay on
 the host, `--uninstall --purge` included; delete them when you like.
 
+**Adding a second person.** `--starter` sets up one user. To give another user of the
+machine, here `sam`, sandboxes of their own, add a client named after them, and make their
+socket's directory:
+
+```sh
+sudo tee -a /etc/hostside/config.toml > /dev/null <<'TOML'
+
+[clients.sam]
+listen = { uid = "sam" }
+trusted = true
+TOML
+echo "d /run/hostside/sam  2750 hostside $(id -g sam) -" | sudo tee -a /etc/tmpfiles.d/hostside-clients.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
+sudo hostside-check
+sudo systemctl restart hostsided
+```
+
+Restart only when `hostside-check` ends with no errors. Running sandboxes go on through a
+restart of `hostsided`. `sam` then runs `hostside new` as themselves, with no option. Neither
+user sees the other's sandboxes, but they share the machine's room: the runner's `slots`,
+memory and disk are for both. `trusted` is for a person who may open any host from a sandbox;
+for a bot, or to give each person a budget, see *Two people on one server* in
+[config-cookbook.md](config-cookbook.md). To let one person work from another machine, see
+[remote.md](remote.md).
+
 **A starter from 0.4.0 or before has no gateway,** and an upgrade adds none: the configs are
 yours. To add it, run these in the new version's directory. The last one restarts the runner,
 which stops every running sandbox (a kept one can be resumed):
@@ -687,6 +712,10 @@ lists the real run prints right after it on the same state (`Kept (…)`
 with its `(not empty)` entries, the `--purge` plan, `Kept (not empty):`):
 it removes nothing, so it judges each directory by what would be left in
 it once the managed files are gone.
+
+Neither touches what is in your home: the downloads in `~/.local/share/hostside` (the one
+line's) and the kernel, Firecracker and Ubuntu files in `~/.cache/hostside` (about 200 MB).
+Delete those yourself, after the uninstall, which runs from the first.
 
 `--purge` also deletes everything in that list and the two users with
 their groups (`userdel`, `groupdel`), and the `/opt` directories and

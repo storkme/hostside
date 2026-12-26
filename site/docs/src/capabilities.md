@@ -74,7 +74,7 @@ curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants
 
 ### Make a call
 
-Every call is `/call/<capability>/<rest>`. What the rest may be is the menu's to say.
+Every call is `/call/<capability>/<rest>`. The rest is the path the menu allows: a route's own path, or one under a tool's prefix. `/call/<capability>` alone is refused where a path is needed.
 
 ```sh
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" \
@@ -238,7 +238,7 @@ scope = { repos = ["acme/web"] }
 
 ### Per sandbox, by name
 
-Your tooling picks which of the client's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own.
+Your tooling picks which of the client's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own. From the command line that is `hostside new --grant git.fetch`, or `--grant-set author`.
 
 Depending on the client's setting, a running sandbox's grants may only shrink, or may switch between the client's named sets.
 

@@ -131,6 +131,17 @@ methods = ["GET"]
 allow_prefixes = ["/v1/issues"]
 ```
 
+Ask for one by name at a start, and call it from inside at
+`/call/NAME` and then the route's own path:
+
+```sh
+box=$(hostside new --grant search.query)
+hostside run "$box" -- sh -c 'curl --unix-socket "$HOSTSIDE_CAP_SOCK" "http://cap/call/search.query/v1/search?q=hostside"'
+hostside run "$box" -- sh -c 'curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants'   # what it holds, and how to call each
+```
+
+`/call/search.query` alone is refused: a path is part of what the route allows.
+
 A recipe that asks for them by name:
 
 ```toml
@@ -165,7 +176,7 @@ Send them? Only "yes" approves this list as it is now: yes
 The build and create follow. Inside the sandbox, call the route and inspect available grants:
 
 ```sh
-curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/call/search.query?q=example'
+curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/call/search.query/v1/search?q=example'
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" 'http://localhost/_grants'
 ```
 

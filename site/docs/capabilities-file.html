@@ -198,6 +198,13 @@ including its request and response rules.</p>
 <span class="hl-key">methods</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"GET"</span><span class="hl-punct">]</span>
 <span class="hl-key">allow_prefixes</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"/v1/issues"</span><span class="hl-punct">]</span>
 </code></pre>
+<p>Ask for one by name at a start, and call it from inside at
+<code>/call/NAME</code> and then the route's own path:</p>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new --grant search.query<span class="hl-punct">)</span>
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'curl --unix-socket "$HOSTSIDE_CAP_SOCK" "http://cap/call/search.query/v1/search?q=hostside"'</span>
+hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- sh -c <span class="hl-string">'curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants'</span>   <span class="hl-comment"># what it holds, and how to call each</span>
+</code></pre>
+<p><code>/call/search.query</code> alone is refused: a path is part of what the route allows.</p>
 <p>A recipe that asks for them by name:</p>
 <pre tabindex="0"><code class="language-toml"><span class="hl-comment"># .hostside/env/recipe.toml</span>
 <span class="hl-key">setup</span> <span class="hl-punct">=</span> <span class="hl-string">"setup.sh"</span>
@@ -224,7 +231,7 @@ They go to the host. Keys stay on the host and are never put in a sandbox.
 Send them? Only "yes" approves this list as it is now: yes
 </code></pre>
 <p>The build and create follow. Inside the sandbox, call the route and inspect available grants:</p>
-<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/call/search.query?q=example'</span>
+<pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/call/search.query/v1/search?q=example'</span>
 curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-string">'http://localhost/_grants'</span>
 </code></pre>
 <h2 id="mcp-servers">MCP servers</h2>

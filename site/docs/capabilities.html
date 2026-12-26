@@ -160,7 +160,7 @@
      <span class="hl-string">"used_today"</span>: 12, <span class="hl-string">"scope"</span>: <span class="hl-punct">{</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span><span class="hl-punct">}</span>
 </code></pre>
 <h3 id="make-a-call">Make a call</h3>
-<p>Every call is <code>/call/&lt;capability&gt;/&lt;rest&gt;</code>. What the rest may be is the menu's to say.</p>
+<p>Every call is <code>/call/&lt;capability&gt;/&lt;rest&gt;</code>. The rest is the path the menu allows: a route's own path, or one under a tool's prefix. <code>/call/&lt;capability&gt;</code> alone is refused where a path is needed.</p>
 <pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> <span class="hl-punct">\</span>
   http://cap/call/notes.read/notes/today
 </code></pre>
@@ -263,7 +263,7 @@ git push origin HEAD:bot/fix-123
 <span class="hl-key">scope</span> <span class="hl-punct">=</span> <span class="hl-punct">{</span> <span class="hl-key">repos</span> <span class="hl-punct">=</span> <span class="hl-punct">[</span><span class="hl-string">"acme/web"</span><span class="hl-punct">]</span> <span class="hl-punct">}</span>
 </code></pre>
 <h3 id="per-sandbox-by-name">Per sandbox, by name</h3>
-<p>Your tooling picks which of the client's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own.</p>
+<p>Your tooling picks which of the client's grants a sandbox holds when it creates it, and can change them while it runs. It chooses by name among what the config holds. It can never write a scope or a limit of its own. From the command line that is <code>hostside new --grant git.fetch</code>, or <code>--grant-set author</code>.</p>
 <p>Depending on the client's setting, a running sandbox's grants may only shrink, or may switch between the client's named sets.</p>
 <pre tabindex="0"><code class="language-sh">b -X POST http://broker/v1/sandboxes <span class="hl-punct">\</span>
   -d <span class="hl-string">'{"grant_set": "author"}'</span>

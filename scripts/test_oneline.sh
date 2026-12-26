@@ -12,13 +12,25 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SRC=$REPO/site/install.sh
 # ONELINE_SH is this script's own, for its runs of itself.
 if [ -z "${ONELINE_SH:-}" ]; then
+    # A busybox built as a standalone shell (Debian's busybox-static) runs its own id and uname
+    # whatever PATH has, so the stand-ins below would not be asked.
+    P=$(mktemp -d)
+    trap 'rm -rf "${P:?}"' EXIT
+    printf '#!/bin/sh\necho stand-in\n' > "$P/id"
+    chmod +x "$P/id"
     for s in sh bash busybox; do
-        if command -v "$s" >/dev/null; then
-            echo "== $s"
-            ONELINE_SH=$s "${BASH_SOURCE[0]}"
-        else
+        if ! command -v "$s" >/dev/null; then
             echo "== $s: not installed, not run"
+            continue
         fi
+        ln -sf "$(command -v "$s")" "$P/sh"
+        if [ "$(echo id | PATH=$P "$P/sh")" != stand-in ]; then
+            [ "$s" = busybox ] || { echo "FAIL: $s runs an id of its own" >&2; exit 1; }
+            echo "== $s: runs its own id, not the stand-in: not run"
+            continue
+        fi
+        echo "== $s"
+        ONELINE_SH=$s "${BASH_SOURCE[0]}"
     done
     if command -v shellcheck >/dev/null; then
         shellcheck "$SRC"

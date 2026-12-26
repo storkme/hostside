@@ -346,6 +346,14 @@ d /run/hostside/dev-a  2750 hostside dev-a -
 d /run/hostside/dev-b  2750 hostside dev-b -
 ```
 
+Then make the directories, check, and restart the broker (running sandboxes go on):
+
+```sh
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
+sudo hostside-check
+sudo systemctl restart hostsided
+```
+
 Each sees and can act on its own sandboxes alone: the socket is the identity, and only its user can connect to it. A budget is a cap and not a reservation: the runner's `slots` and `mem_budget_mib` are shared, so size them for both `max_running` together (four guests of 1024 MiB take 4864 MiB, counting 192 MiB for each on top; `mem_budget_mib` is 3584 when the file leaves it out), or one person can be refused while under their own cap. As written neither keeps a sandbox after it stops; add `persistent_allowed`, `max_persistent` and `environments_max` to a client that should.
 
 ## 7. The operator's control socket

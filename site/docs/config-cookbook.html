@@ -363,6 +363,11 @@ d /run/hostside-gateway/agents/chatbot-a  2750 hostside-gateway chatbot -
 <pre tabindex="0"><code>d /run/hostside/dev-a  2750 hostside dev-a -
 d /run/hostside/dev-b  2750 hostside dev-b -
 </code></pre>
+<p>Then make the directories, check, and restart the broker (running sandboxes go on):</p>
+<pre tabindex="0"><code class="language-sh">sudo systemd-tmpfiles --create /etc/tmpfiles.d/hostside-clients.conf
+sudo hostside-check
+sudo systemctl restart hostsided
+</code></pre>
 <p>Each sees and can act on its own sandboxes alone: the socket is the identity, and only its user can connect to it. A budget is a cap and not a reservation: the runner's <code>slots</code> and <code>mem_budget_mib</code> are shared, so size them for both <code>max_running</code> together (four guests of 1024 MiB take 4864 MiB, counting 192 MiB for each on top; <code>mem_budget_mib</code> is 3584 when the file leaves it out), or one person can be refused while under their own cap. As written neither keeps a sandbox after it stops; add <code>persistent_allowed</code>, <code>max_persistent</code> and <code>environments_max</code> to a client that should.</p>
 <h2 id="7-the-operators-control-socket">7. The operator's control socket</h2>
 <p>The operator lists every sandbox, revokes one's grants, stops one and holds it stopped, releases it, or lifts a client's protection of one, over a socket no client can reach.</p>

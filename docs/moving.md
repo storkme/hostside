@@ -42,7 +42,7 @@ The first sandbox is still on the first host, unchanged. The two are separate
 from here on: nothing keeps them in step. Remove the old one when you are sure
 of the new one (`hostside rm sw-dev-4`), and the file with it.
 
-If you reach the other host by an `ssh://` address (in the release after 0.4.0) or a forwarded socket
+If you reach the other host by an `ssh://` address (0.5.0 or later) or a forwarded socket
 ([remote.md](remote.md)), there is nothing to copy: `hostside` reads and writes
 the file on the machine you run it on.
 

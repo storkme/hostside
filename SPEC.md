@@ -909,7 +909,7 @@ the key has neither key and every key below, as before.
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "commit": "7d36640",
   "arch": "x86_64",
   "base": "<64 hex>",
@@ -2699,7 +2699,7 @@ the runner does not answer, the resume goes by the row. The broker:
 
 The body may independently include `"wait_ms": n` (*Waiting for room*).
 
-*Since HS-275, in the release after 0.4.0.* The body may give a `task`, the
+*From 0.5.0 (HS-275).* The body may give a `task`, the
 sandbox's label from then on. It is judged as a create's is (a string matching
 `^[a-z0-9-]{1,64}$`; another type is `broker_bad_request`, a string that does
 not match `broker_refused`). Without one the label stays. It is stored in the

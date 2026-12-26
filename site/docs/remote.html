@@ -103,7 +103,7 @@ socket is its identity (<a href="index.html">README.md</a>, <em>Identity is the
 listener</em>): no port of hostside's is opened, the host's config does not
 change, and the only way in is an SSH login as the client's user.</em></p>
 <h2 id="the-address">The address</h2>
-<p><strong>In the release after 0.4.0</strong>, on both machines. With 0.4.0, use a
+<p><strong>0.5.0 or later</strong>, on both machines. With 0.4.0, use a
 <a href="#with-a-forward-instead">forward</a>. It takes the address for a path, and says <code>cannot connect to the broker at ssh:/proj@box.example.com: No such file or directory</code>.</p>
 <p>With <code>hostside</code> installed on both machines (<a href="cli.html">cli.md</a>, <em>Install</em>):</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span>ssh://proj@box.example.com

@@ -124,7 +124,7 @@ hostside shell sw-dev-1
 <p>The first sandbox is still on the first host, unchanged. The two are separate
 from here on: nothing keeps them in step. Remove the old one when you are sure
 of the new one (<code>hostside rm sw-dev-4</code>), and the file with it.</p>
-<p>If you reach the other host by an <code>ssh://</code> address (in the release after 0.4.0) or a forwarded socket
+<p>If you reach the other host by an <code>ssh://</code> address (0.5.0 or later) or a forwarded socket
 (<a href="remote.html">remote.md</a>), there is nothing to copy: <code>hostside</code> reads and writes
 the file on the machine you run it on.</p>
 <pre tabindex="0"><code class="language-sh">hostside --sock ssh://proj@box.example.com import dev.hsb --profile deps-npm

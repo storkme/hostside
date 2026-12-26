@@ -8,7 +8,7 @@ change, and the only way in is an SSH login as the client's user.*
 
 ## The address
 
-**In the release after 0.4.0**, on both machines. With 0.4.0, use a
+**0.5.0 or later**, on both machines. With 0.4.0, use a
 [forward](#with-a-forward-instead). It takes the address for a path, and says `cannot
 connect to the broker at ssh:/proj@box.example.com: No such file or directory`.
 

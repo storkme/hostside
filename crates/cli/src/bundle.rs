@@ -360,8 +360,8 @@ fn require_host_arch_and_base(status: &Value) -> Result<(String, String), Error>
 const IMPORTED: &str = "import";
 const UNFINISHED: &str = "import-unfinished";
 
-/// Whether this host's resume takes a `task` (HS-275): the first release with it is the one after
-/// 0.4.0. An older one refuses the field, which would end the import at its last step. A build
+/// Whether this host's resume takes a `task` (HS-275): the first release with it is
+/// 0.5.0. An older one refuses the field, which would end the import at its last step. A build
 /// between the two says 0.4.0 and is taken as an old one: its import works, with the one label.
 fn resume_takes_task(status: &Value) -> bool {
     let version = status.get("version").and_then(Value::as_str).unwrap_or("");

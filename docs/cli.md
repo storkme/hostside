@@ -43,7 +43,7 @@ looks for it at its step 2, after the recipe). Against a held stack
 export HOSTSIDE_SOCK=$HOSTSIDE_HOLD_DIR/dev/api.sock
 ```
 
-In the release after 0.4.0, both also take `ssh://[user@]host[:port]`, that user's own socket on another
+From 0.5.0 on, both also take `ssh://[user@]host[:port]`, that user's own socket on another
 host: each connection is one `ssh` with your own config, keys and `known_hosts`,
 which runs `hostside` there, so it must be on the `PATH` ([remote.md](remote.md)).
 The address is in that form or refused (exit as for no socket), before any ssh is
@@ -154,9 +154,9 @@ line is the one that prints. `hostside help COMMAND` is `hostside COMMAND
 --help`. A `--eli5` that is an option's value (`--task --eli5`) or a word of
 run's or shell's command is not the flag.
 
-`hostside --version` (or `-V`) prints `hostside 0.4.0`, with the commit the
+`hostside --version` (or `-V`) prints `hostside 0.5.0`, with the commit the
 program was built from after the version when the build has one:
-`hostside 0.4.0 (7d36640)`. Every program of hostside says the same of itself
+`hostside 0.5.0 (7d36640)`. Every program of hostside says the same of itself
 with `--version`: `hostsided`, `hostside-runner`, `hostside-gateway`,
 `hostside-check`, `hostside-proxy` and `hostside-gateway-front`. It reads no
 config and needs no root. `hostside status` says the same of the host's
@@ -224,7 +224,7 @@ the line on stderr shows what was given, its first 40 characters, and says
 `new --from` are judged the same way.
 
 **`status`**: first a `host` line, the version and commit of the broker you
-are talking to (`host  hostside 0.4.0 (7d36640)`; the commit is left out when
+are talking to (`host  hostside 0.5.0 (7d36640)`; the commit is left out when
 that broker's build has none, and a broker from before the line sends neither
 and prints no `host` line). Then what your sandboxes run on, `arch` (`x86_64` or
 `aarch64`) and `base image` (the first 12 hex of the hash of the image the host

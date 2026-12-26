@@ -59,7 +59,7 @@ that built them.
 **Get the code, and build:**
 
 ```sh
-git clone --branch v0.4.0 https://github.com/storkme/hostside.git   # the release; without --branch, main as it is today
+git clone --branch v0.5.0 https://github.com/storkme/hostside.git   # the release; without --branch, main as it is today
 cd hostside
 rustup target add "$(uname -m)-unknown-linux-musl"   # in the checkout: it adds to the Rust the checkout pins
 image/fetch-kernel.sh            # the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)
@@ -68,7 +68,7 @@ cargo build --release --locked   # the whole workspace, never with -p
 ```
 
 A build with `HOSTSIDE_BUILD_COMMIT` set in its environment carries that commit: each
-program's `--version` and `hostside status` then say it (`hostside 0.4.0 (7d36640)`).
+program's `--version` and `hostside status` then say it (`hostside 0.5.0 (7d36640)`).
 In a git checkout, `HOSTSIDE_BUILD_COMMIT=$(git rev-parse HEAD | cut -c1-7) cargo build --release --locked`
 sets it (the `cut` gives exactly seven characters on every clone, where `--short=7` lengthens the
 abbreviation in a clone with an ambiguous prefix, so two clones could stamp different values); a build without it has no commit to show and works the same. The value is 7 to 40
@@ -239,8 +239,8 @@ and the summary says in one line why. A Lima VM is such a machine: its user's
 range is `524288:1073741824`. If both places are taken, free one, or write the
 config by hand with bases nobody has ([quickstart.md](quickstart.md)).
 
-**What it writes.** The gateway's part, here and below, is new after 0.4.0: that
-release's `--starter` sets up no gateway. `config.toml` (root:hostside 0640): the broker's database,
+**What it writes.** The gateway's part, here and below, is new in 0.5.0: the
+`--starter` of 0.4.0 sets up no gateway. `config.toml` (root:hostside 0640): the broker's database,
 the runner's socket, and one client with your user's name, `trusted`
 ([config-cookbook.md](config-cookbook.md), setup 8). `runner.toml` (root:root
 0644): the installed paths, the gateway's user and the limits below.
@@ -297,7 +297,7 @@ programs, scripts and deploy files, and none of the kernel, Firecracker or the
 guest image. 0.4.0 is the first release to carry one. It
 needs no Rust and no git. It does need KVM and systemd as above, `curl`, `tar` and `flock`, and
 the network. **0.4.0 also needs Docker** with buildx, running (Ubuntu: `sudo apt-get install
-docker.io docker-buildx`), to build the guest image. A release after 0.4.0 needs no Docker: it
+docker.io docker-buildx`), to build the guest image. From 0.5.0 on no Docker is needed: the installer
 builds the image in a temporary VM, below.
 Check the file, unpack it, and run the installer:
 
@@ -325,7 +325,7 @@ sandbox-base:local` removes the image). The unpacked directory is what uninstall
 The fetch and the build print one line each, with dots while they run; their output goes to
 a log under `/var/log`, as with `--starter` above, and `--verbose` shows it instead.
 
-**The image, after 0.4.0.** `image/build-in-vm.sh` starts one Firecracker VM, through the jailer as
+**The image, from 0.5.0 on.** `image/build-in-vm.sh` starts one Firecracker VM, through the jailer as
 the runner does, from Ubuntu's own minimal image. It carries out `image/Dockerfile` on a new disk, which
 becomes the guest image, and is gone when the build ends, by a failure, Ctrl-C or a TERM too.
 

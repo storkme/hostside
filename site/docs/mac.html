@@ -107,15 +107,14 @@ the Mac is.</p>
 <p>From source, for now: there is no Mac download. It takes Rust
 (<a href="https://rustup.rs">rustup.rs</a>) and Apple's command line tools
 (<code>xcode-select --install</code>), which bring <code>git</code> too.</p>
-<pre tabindex="0"><code class="language-sh">cargo install --locked --git https://github.com/storkme/hostside --tag vX.Y.Z hostside --bin hostside
+<pre tabindex="0"><code class="language-sh">cargo install --locked --git https://github.com/storkme/hostside --tag v0.5.0 hostside --bin hostside
 hostside --version
 </code></pre>
-<p><code>vX.Y.Z</code> is a <a href="https://github.com/storkme/hostside/releases">release</a> <strong>later
-than 0.4.0</strong>. The client of 0.4.0 and before refuses every key file and approval
+<p>Take 0.5.0 or a later <a href="https://github.com/storkme/hostside/releases">release</a>. The client of 0.4.0 and before refuses every key file and approval
 on a Mac. Through a forwarded
 socket the host may be older: 0.3.0 has been used.</p>
 <h2 id="connect">Connect</h2>
-<p><strong><code>ssh://</code> is in the release after 0.4.0</strong>, and both machines need it. With 0.4.0 on
+<p><strong><code>ssh://</code> needs 0.5.0 or later</strong>, and both machines need it. With 0.4.0 on
 the host, use a <a href="remote.html#with-a-forward-instead">forward</a>.</p>
 <pre tabindex="0"><code class="language-sh"><span class="hl-keyword">export</span> <span class="hl-var">HOSTSIDE_SOCK</span><span class="hl-punct">=</span>ssh://proj@box.example.com
 hostside status

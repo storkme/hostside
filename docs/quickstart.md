@@ -57,7 +57,7 @@ copy on that machine.
 
 For one person on one machine, the installer can write a config itself. From
 a built checkout ([install.md](install.md) §1) or an unpacked release download
-([install.md](install.md), *From a release download*; after 0.4.0 it needs no
+([install.md](install.md), *From a release download*; from 0.5.0 on it needs no
 Docker), run with `sudo` from your own user:
 
 ```sh
@@ -75,7 +75,7 @@ may keep sandboxes and hold environments already; do not hand its socket to
 an agent that takes instructions from strangers. It refuses where a config is already there:
 [install.md](install.md), *`--starter`*, says when and what it writes.
 
-**After 0.4.0** (a checkout of `main`, or the next release) it also writes
+**From 0.5.0 on** it also writes
 `/etc/hostside-gateway/config.toml` and starts the gateway, which offers
 nothing of its own: list a service and its key in your own
 [capabilities file](capabilities-file.md), and a sandbox can call the service

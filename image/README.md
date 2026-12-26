@@ -107,7 +107,7 @@ boot by the protocol's version (docs/engine.md, *The version*).
 
 ## Building it without Docker
 
-A release download (after 0.4.0) has no `build.sh`. Its `scripts/install.sh` runs
+A release download (from 0.5.0 on) has no `build.sh`. Its `scripts/install.sh` runs
 `image/build-in-vm.sh`, which starts one Firecracker VM from Ubuntu's minimal
 image. In it `guest/init.sh` unpacks Ubuntu's base, the files of
 `ubuntu:24.04`, onto a new disk, and `guest/recipe.py` carries out this same

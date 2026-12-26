@@ -75,7 +75,7 @@ A create boots a guest in about
   privileges before starting Firecracker) and gives each guest and each
   proxy a uid of its own.
 - Docker with buildx, to build the guest image from a checkout and to run the live
-  proof (a release download after 0.4.0 builds its image without it:
+  proof (a release download from 0.5.0 on builds its image without it:
   [docs/install.md](docs/install.md), *From a release download*). On
   Ubuntu `apt-get install docker.io docker-buildx`: `docker.io` alone has no
   BuildKit builder, which the image's Dockerfile needs. Docker's own packages

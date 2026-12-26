@@ -215,7 +215,14 @@ mod tests {
         std::thread::scope(|s| {
             for i in 0..16 {
                 let path = &path;
-                s.spawn(move || change::<Entry>(path, |all| all.push(entry(&format!("sw-{i}")))).unwrap());
+                s.spawn(move || {
+                    // A writer gives up when the others hold the lock for LOCK_WAIT, as they can
+                    // on a slow disk. It wrote nothing then, so it asks again.
+                    let until = std::time::Instant::now() + Duration::from_secs(60);
+                    while change::<Entry>(path, |all| all.push(entry(&format!("sw-{i}")))).is_none() {
+                        assert!(std::time::Instant::now() < until, "sw-{i} was never written");
+                    }
+                });
             }
         });
         assert_eq!(read::<Entry>(&path).unwrap().len(), 16);

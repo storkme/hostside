@@ -15,18 +15,17 @@ From source, for now: there is no Mac download. It takes Rust
 (`xcode-select --install`), which bring `git` too.
 
 ```sh
-cargo install --locked --git https://github.com/storkme/hostside --tag vX.Y.Z hostside --bin hostside
+cargo install --locked --git https://github.com/storkme/hostside --tag v0.5.0 hostside --bin hostside
 hostside --version
 ```
 
-`vX.Y.Z` is a [release](https://github.com/storkme/hostside/releases) **later
-than 0.4.0**. The client of 0.4.0 and before refuses every key file and approval
+Take 0.5.0 or a later [release](https://github.com/storkme/hostside/releases). The client of 0.4.0 and before refuses every key file and approval
 on a Mac. Through a forwarded
 socket the host may be older: 0.3.0 has been used.
 
 ## Connect
 
-**`ssh://` is in the release after 0.4.0**, and both machines need it. With 0.4.0 on
+**`ssh://` needs 0.5.0 or later**, and both machines need it. With 0.4.0 on
 the host, use a [forward](remote.md#with-a-forward-instead).
 
 ```sh

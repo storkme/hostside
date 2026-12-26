@@ -210,7 +210,7 @@ start_both() { # USER
         loaded "$s" || launchctl bootstrap system "$DAEMONS/$s.plist" || return 1
     done
     # The runner answers once it has read the whole image. Both sockets are asked, not looked at.
-    until answers $DB/run/runner/api.sock $ACCOUNT && answers "$DB/run/$1/api.sock" "$1"; do
+    until answers $DB/run/runner/api.sock $ACCOUNT && answers "$DB/run/clients/$1/api.sock" "$1"; do
         n=$((n + 1)); [ $n -lt 300 ] || { tail -n 5 $LOGS/runner.log $LOGS/broker.log >&2; die "hostside did not answer in a minute"; }; sleep 0.2
     done
 }
@@ -263,12 +263,12 @@ make_dirs() {
         install -d -o $GW_ACCOUNT -g $GW_ACCOUNT -m 755 $DB/run/gateway
         [ -f $LOGS/gateway.log ] || install -o $GW_ACCOUNT -g wheel -m 600 /dev/null $LOGS/gateway.log
     fi
-    # Where launchd makes that person's socket (write_plists).
-    install -d -o root -g wheel -m 755 "$DB/run/$PERSON"
+    # Where launchd makes that person's socket (write_plists): apart from runner and gateway, which are names a person may have.
+    install -d -o root -g wheel -m 755 $DB/run/clients "$DB/run/clients/$PERSON"
 }
 # ~/.hostside/api.sock, made as that person: root follows no name in somebody's home.
 make_link() {
-    local to=$DB/run/$PERSON/api.sock rc=0
+    local to=$DB/run/clients/$PERSON/api.sock rc=0
     sudo -u "$PERSON" -H /bin/sh -c '
         d=$HOME/.hostside; [ -d "$d" ] || mkdir -m 700 "$d" || exit 1
         if [ "$(readlink "$d/api.sock")" = "$1" ]; then exit 0; fi
@@ -307,7 +307,7 @@ write_plists() {
     # The person's socket is launchd's: theirs alone (0600), root's as their client sees it, and there while the broker restarts.
     plist $BROKER $ACCOUNT $LOGS/broker.log 63 65536 "" "
   <key>Sockets</key><dict><key>$PERSON</key><dict>
-    <key>SockPathName</key><string>$DB/run/$PERSON/api.sock</string>
+    <key>SockPathName</key><string>$DB/run/clients/$PERSON/api.sock</string>
     <key>SockPathOwner</key><integer>$(id -u "$PERSON")</integer><key>SockPathMode</key><integer>384</integer></dict></dict>" $OPT/bin/hostsided --config $ETC/config.toml > $STAGE/broker.plist
     plutil -lint -s $STAGE/runner.plist $STAGE/broker.plist
     install -o root -g wheel -m 644 $STAGE/runner.plist $DAEMONS/$RUNNER.plist
@@ -335,7 +335,7 @@ cap_uid_base = $CAP_BASE\\
 cap_front_sock = \"$DB/run/gateway/front.sock\"\\
 cap_register_sock = \"$DB/run/gateway/register.sock\"|" $STAGE/runner.raw > $STAGE/runner.toml
     starter_gateway_config | sed -e "s|/run/hostside-gateway/|$DB/run/gateway/|; s|/var/lib/hostside-gateway/|$DB/gateway/|" > $STAGE/gateway.toml
-    starter_broker_config "$PERSON" | sed -e "s|/run/hostside-runner/|$DB/run/runner/|; s|/var/lib/hostside/|$DB/broker/|; s|listen = { uid|listen = { path = \"$DB/run/$PERSON/api.sock\", uid|" > $STAGE/config.toml
+    starter_broker_config "$PERSON" | sed -e "s|/run/hostside-runner/|$DB/run/runner/|; s|/var/lib/hostside/|$DB/broker/|; s|listen = { uid|listen = { path = \"$DB/run/clients/$PERSON/api.sock\", uid|" > $STAGE/config.toml
     $STAGE/new/bin/hostsided --check-config $STAGE/config.toml
 }
 place_configs() {
@@ -513,9 +513,9 @@ uninstall() {
     stop_both
     rm -f /Library/LaunchDaemons/dev.hostside.runner.plist /Library/LaunchDaemons/dev.hostside.broker.plist /Library/LaunchDaemons/dev.hostside.gateway.plist
     if [ "$(readlink $CLI)" = $OPT/bin/hostside ]; then rm -f /usr/local/bin/hostside; fi
-    for p in $DB/run/*/; do
-        u=$(basename "$p"); [ "$u" != runner ] && [ "$u" != gateway ] && id "$u" > /dev/null 2>&1 || continue
-        sudo -u "$u" -H /bin/sh -c 'cd "$HOME/.hostside" 2> /dev/null || exit 0; [ "$(readlink api.sock)" != "$1" ] || rm -f ./api.sock; cd / && rmdir "$HOME/.hostside" 2> /dev/null || true' sh "$DB/run/$u/api.sock" || true
+    for p in $DB/run/clients/*/; do
+        u=$(basename "$p"); id "$u" > /dev/null 2>&1 || continue
+        sudo -u "$u" -H /bin/sh -c 'cd "$HOME/.hostside" 2> /dev/null || exit 0; [ "$(readlink api.sock)" != "$1" ] || rm -f ./api.sock; cd / && rmdir "$HOME/.hostside" 2> /dev/null || true' sh "$DB/run/clients/$u/api.sock" || true
     done
     rm -rf /opt/hostside /private/var/db/hostside/run /private/var/db/hostside/runner/images
     if [ $PURGE = 0 ]; then
@@ -537,6 +537,6 @@ PERSON=${SUDO_USER:-}
 if [ $MODE = uninstall ]; then uninstall; exit 0; fi
 if [ $MODE = starter ]; then
     [ -n "$PERSON" ] && [ "$PERSON" != root ] || die "--starter: run it with sudo from your own user (SUDO_USER is unset or root): there is no user to give the socket to"
-    case $PERSON in *[!A-Za-z0-9_-]*) die "--starter: the user name $PERSON cannot be a client name (letters, digits, _ and - only)" ;; runner | gateway) die "the user name $PERSON is a directory's of ours" ;; esac
+    case $PERSON in *[!A-Za-z0-9_-]*) die "--starter: the user name $PERSON cannot be a client name (letters, digits, _ and - only)" ;; esac
 fi
 install_or_update

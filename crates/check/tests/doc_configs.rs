@@ -102,9 +102,16 @@ fn every_config_the_documents_show_is_taken() {
     assert!(brokers >= 8 && runners >= 2, "{brokers} broker configs and {runners} runner configs");
 }
 
-/// `draft_configs` of scripts/mac/install.sh, run with a Mac's answers given: its three files.
+/// `draft_configs` of scripts/mac/install.sh, run with a Mac's answers given: its three files. For users with
+/// the names of our own directories too: GitHub's Macs run as `runner`.
 #[test]
 fn what_the_mac_installer_writes_is_taken() {
+    for person in ["dev", "runner", "gateway"] {
+        mac_installer_configs(person);
+    }
+}
+
+fn mac_installer_configs(person: &str) {
     let dir = tempfile::tempdir().unwrap();
     let stage = dir.path().join("stage");
     std::fs::create_dir_all(stage.join("new/share")).unwrap();
@@ -114,12 +121,12 @@ fn what_the_mac_installer_writes_is_taken() {
     let script = r#"set -eu
         eval "$(grep -E '^(OPT=|RUNNER=|GATEWAY=|VM_BASE=|CLI=)' scripts/mac/install.sh)"
         eval "$(sed -n '/^KERNEL=/p; /^draft_configs() {/,/^}/p' scripts/mac/install.sh)"
-        STAGE=$1; PERSON=dev
+        STAGE=$1; PERSON=$2
         df() { printf 'head\nx x x 104857600\n'; }
         sysctl() { case $2 in hw.memsize) echo 17179869184 ;; hw.ncpu) echo 8 ;; esac; }
         die() { echo "$*" >&2; exit 1; }
         draft_configs"#;
-    let out = Command::new("bash").args(["-c", script, "-"]).arg(&stage).current_dir(root()).output().unwrap();
+    let out = Command::new("bash").args(["-c", script, "-"]).arg(&stage).arg(person).current_dir(root()).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let read = |name: &str| std::fs::read_to_string(stage.join(name)).unwrap();
     let broker = BrokerConfig::parse_all(&read("config.toml")).unwrap_or_else(|p| panic!("{p:#?}"));

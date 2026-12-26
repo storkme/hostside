@@ -1228,6 +1228,84 @@ mod tests {
         assert!(!tmp_cap.path().join(".applied").exists());
     }
 
+    /// What `inner` has, at most `most` bytes at a time.
+    struct Pieces<R> {
+        inner: R,
+        most: usize,
+    }
+
+    impl<R: Read> Read for Pieces<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.most);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    /// The host reads a bundle's manifest and no further, so only the unpack sees this damage.
+    #[test]
+    fn a_stream_damaged_behind_the_manifest_is_refused_and_leaves_no_marker() {
+        let (uid, gid) = me();
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        };
+        // One that compresses and one that does not: coded blocks, and stored ones.
+        let text: Vec<u8> = (0..6_000).map(|_| b'a' + next() % 16).collect();
+        let noise: Vec<u8> = (0..12_000).map(|_| next()).collect();
+        let file = |path: &[u8], data: Vec<u8>| {
+            let size = data.len() as u64;
+            (mk_entry(path, Kind::File { size, data: vec![(0, size)] }, 0o644, uid, gid), data)
+        };
+        let good = build_bundle(
+            MANIFEST,
+            &[
+                (mk_entry(b"work", Kind::Dir, 0o755, uid, gid), vec![]),
+                file(b"work/text", text),
+                file(b"work/noise", noise),
+            ],
+        );
+        let in_pieces = |bytes: &[u8], most| {
+            let tmp = TempDir::new("damaged");
+            let said = unpack(&tmp.open_fd(), Pieces { inner: bytes, most }, None);
+            (said, tmp.path().join(".applied").exists())
+        };
+        for most in [1, 7, usize::MAX] {
+            let (said, marked) = in_pieces(&good, most);
+            assert!(said.is_ok() && marked, "the whole bundle, {most} at a time: {said:?}");
+        }
+
+        // The first byte the manifest can do without.
+        let reads = |bytes: &[u8]| bundle_read::Reader::new(Pieces { inner: bytes, most: 1 }, u64::MAX).is_ok();
+        let behind = (0..good.len()).find(|&n| reads(&good[..n])).expect("a manifest");
+        // The gzip trailer, the CRC and the size, is the last 8 bytes.
+        let end = good.len() - 8;
+        assert!(behind + 10_000 < end, "{behind} of {end}");
+
+        let step = (end - behind) / 40;
+        let near = (0..8).flat_map(|i| [behind + i, end - 1 - i]);
+        for at in near.chain((behind..end).step_by(step)) {
+            for (how, len) in [("turned", 1), ("zeroed", 64)] {
+                let mut bad = good.clone();
+                let hit = &mut bad[at..(at + len).min(end)];
+                if how == "turned" {
+                    hit[0] ^= 0xff;
+                } else {
+                    hit.fill(0);
+                }
+                if bad == good {
+                    continue;
+                }
+                assert!(reads(&bad), "{how} at {at}: the manifest was hit");
+                for most in [1, 7, usize::MAX] {
+                    let (said, marked) = in_pieces(&bad, most);
+                    assert!(said.is_err(), "{how} at {at} of {end}, {most} at a time: taken");
+                    assert!(!marked, "{how} at {at} of {end}, {most} at a time: marked");
+                }
+            }
+        }
+    }
+
     #[test]
     fn refuses_entry_below_symlink() {
         let (uid, gid) = me();

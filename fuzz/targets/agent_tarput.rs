@@ -50,27 +50,9 @@ const BUILD: Option<&'static str> = None;
 
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
-use std::path::Path;
 
-use hostside_fuzz::{me, picture, scratch, tarball, wipe, Src};
+use hostside_fuzz::{me, picture, scratch, stays, tarball, wipe, Src};
 use libfuzzer_sys::fuzz_target;
-
-/// No link under `at` leads out of `root`, as the kernel follows it.
-fn stays(root: &Path, at: &Path) {
-    // A directory of no mode is its owner's doing, and hides nothing from this process's check.
-    let Ok(list) = std::fs::read_dir(at) else { return };
-    for entry in list {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            stays(root, &entry.path());
-        } else if kind.is_symlink() {
-            if let Ok(to) = std::fs::canonicalize(entry.path()) {
-                assert!(to.starts_with(root), "{:?} leads to {to:?}", entry.path());
-            }
-        }
-    }
-}
 
 fuzz_target!(|data: &[u8]| {
     let mut s = Src(data);
@@ -115,7 +97,7 @@ fuzz_target!(|data: &[u8]| {
         _ => {}
     }
     if done.is_ok() {
-        stays(&stage, &stage);
+        stays(&stage);
         assert!(!(work_root && stage.join(".sb").symlink_metadata().is_ok()), "the agent's own directory");
         let fd = OwnedFd::from(std::fs::File::open(&dest).unwrap());
         let _ = tarput::merge(&stage, fd);

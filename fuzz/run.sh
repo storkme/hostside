@@ -64,6 +64,17 @@ summary() {
     done
 }
 
+# Removes the targets' scratch directories it is given. A target may have left a directory in one
+# shut to its owner, which rm does not open; chmod -R changes nothing that a link leads to.
+unscratch() {
+    local d
+    for d in "$@"; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        chmod -R u+rwx "$d"
+        rm -rf "$d"
+    done
+}
+
 # One target for one slice on one CPU.
 one() {
     local t=$1 cpu=$2 secs=$3 corpus=$dir/corpus/$1 art=$dir/artifacts/$1 began left new
@@ -92,7 +103,7 @@ one() {
             taskset -c "$cpu" nice -n 19 ionice -c3 "$bins/$t" \
             -max_total_time="$left" -rss_limit_mb="$rss" -timeout=20 -max_len="$(max_len "$t")" \
             -print_final_stats=1 -artifact_prefix="$art/" "$corpus" "${seeds[@]}" >>"$log" 2>&1 || true
-        rm -rf "${shm:?}/$cpu"/hsfuzz-*
+        unscratch "${shm:?}/$cpu"/hsfuzz-*
         left=$((secs - ($(date +%s) - began)))
     done
     exec 8>&-
@@ -138,7 +149,7 @@ going() {
 
 # Removes the targets' own scratch directories, and theirs alone.
 tidy() {
-    rm -rf "${shm:?}"/*/hsfuzz-*
+    unscratch "${shm:?}"/*/hsfuzz-*
     rmdir "$shm"/* "$shm" 2>/dev/null
     true
 }

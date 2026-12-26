@@ -12,6 +12,9 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub mod tarball;
+mod tree;
+
+pub use tree::{stays, wipe};
 
 /// The fuzzer's bytes, taken from the front as choices. Past the end every choice is 0.
 pub struct Src<'a>(pub &'a [u8]);
@@ -151,23 +154,9 @@ pub fn scratch(what: &str) -> PathBuf {
     dir
 }
 
-/// Removes a tree, whatever modes the target gave its directories. Follows no link.
-pub fn wipe(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if !meta.is_dir() {
-        std::fs::remove_file(path).expect("a scratch file removed");
-        return;
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("a scratch directory opened");
-    for entry in std::fs::read_dir(path).expect("a scratch directory read") {
-        wipe(&entry.expect("a scratch entry").path());
-    }
-    std::fs::remove_dir(path).expect("a scratch directory removed");
-}
-
 /// Everything about a tree that a stray write would change: each path with its kind, mode,
-/// size, inode, change time and, of a file, its bytes.
+/// size, inode, change time and, of a file, its bytes. It goes by path, for a tree of the
+/// target's own: one too deep for that, or shut, is itself a stray write, and it panics.
 pub fn picture(root: &Path) -> Vec<(PathBuf, String)> {
     use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();

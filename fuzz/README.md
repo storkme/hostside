@@ -53,6 +53,8 @@ cargo +nightly fuzz run gateway_push path/to/crash-input
 cargo +nightly fuzz tmin gateway_push path/to/crash-input
 ```
 
+What the targets share has tests of its own: `cargo +nightly test --lib`, in this directory.
+
 ## Seeds
 
 `seeds/TARGET` holds a few small inputs that a run starts from. Keep them small and few: the

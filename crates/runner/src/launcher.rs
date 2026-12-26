@@ -233,6 +233,12 @@ pub trait Launcher: Send + Sync {
     fn reconcile(&self) -> Option<Stale> {
         None
     }
+    /// Puts a guest's disk on the drive once its session has ended (docs/runner.md, *What a
+    /// power cut leaves*). It blocks for as long as the drive takes. The launchers share this
+    /// one; the tests' fake has its own.
+    fn sync_disk(&self, disk: &Path) -> io::Result<()> {
+        crate::os::sync_disk(disk)
+    }
     /// What the runner's own bounds leave of the host's memory, in bytes, where it has any.
     fn memory_available(&self) -> Option<u64> {
         None
@@ -291,6 +297,10 @@ pub struct FakeBehaviours {
     /// The fake's proxy does not keep connection records (HS-111): a proxy from before them,
     /// whose `ready` says nothing of `connections`, asked for none.
     pub proxy_lacks_records: bool,
+    /// The sync of a disk fails.
+    pub sync_fails: bool,
+    /// The sync of a disk goes on for as long as this is true: a slow drive.
+    pub sync_waits: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What a fake guest's end hands back of its connection records (HS-111): the default is
     /// a session that ran off.
     pub connections: Collected,
@@ -335,6 +345,8 @@ pub struct FakeState {
     /// Connections the fake vsocks took, and the `CONNECT` lines that came on them.
     pub vsock_connections: AtomicU64,
     pub vsock_connect_lines: AtomicU64,
+    /// Syncs of a disk that have begun, each with its behaviours read.
+    pub syncs: AtomicU64,
     /// Every boot request seen.
     pub boots: Mutex<Vec<RecordedBoot>>,
 }
@@ -371,6 +383,7 @@ impl FakeLauncher {
                 revokes_at_halt: Mutex::new(Vec::new()),
                 vsock_connections: AtomicU64::new(0),
                 vsock_connect_lines: AtomicU64::new(0),
+                syncs: AtomicU64::new(0),
                 boots: Mutex::new(Vec::new()),
             }),
         }
@@ -444,6 +457,18 @@ impl Launcher for FakeLauncher {
             let b = self.state.behaviours.lock().unwrap();
             !(b.ignore_kill || b.guest_cgroup_survives || b.proxy_survives || b.cap_front_survives)
         })
+    }
+
+    fn sync_disk(&self, disk: &Path) -> io::Result<()> {
+        let b = self.state.behaviours.lock().unwrap().clone();
+        self.state.syncs.fetch_add(1, Ordering::SeqCst);
+        while b.sync_waits.as_ref().is_some_and(|w| w.load(Ordering::SeqCst)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match b.sync_fails {
+            true => Err(io::Error::from_raw_os_error(libc::EIO)),
+            false => crate::os::sync_disk(disk),
+        }
     }
 }
 

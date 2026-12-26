@@ -133,6 +133,10 @@ impl Launcher for Watching {
     fn clear<'a>(&'a self, id: &'a str) -> BoxFut<'a, bool> {
         self.fake.clear(id)
     }
+    fn sync_disk(&self, disk: &Path) -> std::io::Result<()> {
+        self.journal.step("sync".into());
+        self.fake.sync_disk(disk)
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +294,11 @@ fn start(caps: bool) -> StartReq {
     }
 }
 
+/// What the log says of a registration the gateway refused for a grant (the word, no name), and
+/// of one it refused whole (one word of its reason).
+const REFUSED: &str = "the gateway refused the registration: unknown_capability";
+const FULL: &str = "the gateway refused the registration: full";
+
 // ---------------------------------------------------------------- a create
 
 /// Before a boot is tried: whatever fails, nothing of the create stays, and nothing is cleared
@@ -333,7 +342,7 @@ async fn a_create_that_fails_before_its_boot_leaves_nothing() {
     }
 
     // The gateway refuses a grant of its, or the registration whole.
-    for (id, says, code) in [("cb-grant", "grant git.push: unknown_capability", "grant_refused"), ("cb-set", "the table is full", "boot_failed")] {
+    for (id, says, code, cause) in [("cb-grant", "grant git.push: unknown_capability", "grant_refused", REFUSED), ("cb-set", "the table is full", "boot_failed", FULL)] {
         b.journal.watch(&b.rt, id);
         *b.gw.refuse.lock().unwrap() = Some(says.into());
         let e = b.rt.create(create(id, true)).await.unwrap_err();
@@ -341,8 +350,7 @@ async fn a_create_that_fails_before_its_boot_leaves_nothing() {
         assert_eq!(e.code, code, "{e:?}");
         assert_eq!(b.journal.take(), [format!("set 0: record starting/0, slots {id},-")], "registered once its record and slot say so, and not cleared");
         let lines = lines_of(id);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].starts_with(&format!("ERROR capability registration failed id={id} slot=0 error=")), "{lines:?}");
+        assert_eq!(lines, [format!("ERROR capability registration failed id={id} slot=0 error={cause}")]);
         assert!(!b.vm(id).exists());
         nothing_of(id);
     }
@@ -476,14 +484,13 @@ async fn a_start_that_fails_before_its_boot_leaves_the_guest_as_it_was() {
         assert_eq!(b.launcher.asked.lock().unwrap().len(), 1, "{what}: the create's boot alone");
     };
 
-    for (says, code) in [("grant git.push: unknown_capability", "grant_refused"), ("the table is full", "boot_failed")] {
+    for (says, code, cause) in [("grant git.push: unknown_capability", "grant_refused", REFUSED), ("the table is full", "boot_failed", FULL)] {
         *b.gw.refuse.lock().unwrap() = Some(says.into());
         let e = b.rt.start("sb-g", start(true)).await.unwrap_err();
         *b.gw.refuse.lock().unwrap() = None;
         assert_eq!(e.code, code, "{e:?}");
         assert_eq!(b.journal.take(), ["set 0: record starting/0, slots sb-g,-"]);
-        let line = lines_of("sb-g").pop().unwrap();
-        assert!(line.starts_with("ERROR capability registration failed id=\"sb-g\" slot=0 error="), "{line}");
+        assert_eq!(lines_of("sb-g").pop().unwrap(), format!("ERROR capability registration failed id=\"sb-g\" slot=0 error={cause}"));
         as_it_was(says);
     }
 
@@ -514,7 +521,7 @@ async fn a_start_that_fails_before_its_boot_leaves_the_guest_as_it_was() {
 async fn a_start_whose_boot_fails_clears_its_registration_before_its_slot_is_free() {
     let b = bed();
     let says = "ready: no ready frame within 30 s (fake)";
-    let steps = ["set", "boot in", "clear"].map(|s| format!("{s} 0: record starting/0, slots sf-g,-"));
+    let steps = ["set 0", "boot in 0", "clear 0", "sync"].map(|s| format!("{s}: record starting/0, slots sf-g,-"));
     b.stopped("sf-g").await;
     b.launcher.fake.set(|f| {
         f.fail_boot = true;
@@ -531,7 +538,7 @@ async fn a_start_whose_boot_fails_clears_its_registration_before_its_slot_is_fre
 
     // No capabilities: no gateway in it.
     assert_eq!(b.rt.start("sf-g", start(false)).await.unwrap_err().code, "boot_failed");
-    assert_eq!(b.journal.take(), [steps[1].clone()]);
+    assert_eq!(b.journal.take(), [steps[1].clone(), steps[3].clone()]);
 
     // It starts, for all that went before; then a boot whose process lives.
     b.launcher.fake.set(|f| f.fail_boot = false);
@@ -643,7 +650,7 @@ async fn a_stop_clears_the_registration_first_and_keeps_a_survivors_slot() {
     assert_eq!((record(&b.state, "st-g").as_str(), b.gw.registered()), ("running/0", vec![0]));
     b.journal.take();
     b.rt.stop("st-g").await.unwrap();
-    assert_eq!(b.journal.take(), ["clear 0: record stopping/0, slots st-g,-"]);
+    assert_eq!(b.journal.take(), ["clear 0", "sync"].map(|s| format!("{s}: record stopping/0, slots st-g,-")));
     assert_eq!((record(&b.state, "st-g").as_str(), held(&b.rt).as_str()), ("stopped", "-,-"));
     let e = b.rt.stop("st-g").await.unwrap_err();
     assert_eq!((e.code, e.reason), ("conflict", Some("stopped")));
@@ -655,9 +662,174 @@ async fn a_stop_clears_the_registration_first_and_keeps_a_survivors_slot() {
     b.rt.start("st-g", start(true)).await.unwrap();
     b.journal.take();
     b.rt.stop("st-g").await.unwrap();
-    assert_eq!(b.journal.take(), ["clear 0: record stopping/0, slots st-g,-"]);
+    assert_eq!(b.journal.take(), ["clear 0", "sync"].map(|s| format!("{s}: record stopping/0, slots st-g,-")));
     assert_eq!((record(&b.state, "st-g").as_str(), held(&b.rt).as_str()), ("stopped/0", "st-g,-"));
     assert!(b.gw.registered().is_empty());
+
+    // The survivor may have written after that sync: the runner that finds it gone syncs again.
+    let journal = Arc::new(Journal::default());
+    let launcher = Arc::new(Watching { fake: FakeLauncher::new(), journal: journal.clone(), asked: Mutex::default() });
+    let next = Runtime::new(b.rt.cfg.clone(), launcher as Arc<dyn Launcher>);
+    journal.watch(&next, "st-g");
+    next.reconcile();
+    assert_eq!(journal.take(), ["sync: record stopped/0, slots -,-"]);
+    assert_eq!(record(&b.state, "st-g"), "stopped");
+}
+
+// ---------------------------------------------------------------- the disk on the drive
+
+/// However a session ends, its disk is synced once, after its process is gone and before the
+/// record says `stopped` and the slot is free; a delete's, which is about to go, never.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_end_syncs_the_disk_before_the_record_says_stopped() {
+    let b = bed();
+    b.stopped("sy-g").await;
+    let synced = ["sync: record stopping/0, slots sy-g,-"];
+    let ended = || async {
+        let until = Instant::now() + Duration::from_secs(20);
+        while held(&b.rt) != "-,-" {
+            assert!(Instant::now() < until, "the session did not end");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let end = b.rt.get("sy-g").unwrap().meta().last_end.unwrap().reason;
+        (end, record(&b.state, "sy-g"), b.journal.take()[1..].to_vec())
+    };
+    let is = |reason: &str| (reason.to_string(), "stopped".to_string(), synced.map(String::from).to_vec());
+
+    b.rt.start("sy-g", start(false)).await.unwrap();
+    b.rt.stop("sy-g").await.unwrap();
+    assert_eq!(ended().await, is("halt"));
+
+    b.launcher.fake.set(|f| f.ignore_halt = true);
+    b.rt.start("sy-g", start(false)).await.unwrap();
+    b.rt.stop("sy-g").await.unwrap();
+    assert_eq!(ended().await, is("killed"));
+    b.launcher.fake.set(|f| f.ignore_halt = false);
+
+    b.rt.start("sy-g", StartReq { deadline_ms: now_ms() + 700, ..start(false) }).await.unwrap();
+    assert_eq!(ended().await, is("deadline"));
+
+    b.launcher.fake.set(|f| f.exit_after = Some(Duration::from_millis(20)));
+    b.rt.start("sy-g", start(false)).await.unwrap();
+    assert_eq!(ended().await, is("crash"));
+    b.launcher.fake.set(|f| f.exit_after = None);
+
+    b.rt.start("sy-g", start(false)).await.unwrap();
+    b.journal.take();
+    b.rt.delete("sy-g").await.unwrap();
+    assert_eq!(b.journal.take(), Vec::<String>::new(), "a disk about to go is not synced");
+
+    b.stopped("sy-g").await;
+    b.rt.start("sy-g", start(false)).await.unwrap();
+    assert_eq!(b.rt.stop_all(Duration::from_secs(20)).await, Vec::<String>::new());
+    assert_eq!(ended().await, is("runner_restart"));
+}
+
+/// A slow drive: the stop answers only once the sync is over, with the slot held and the record
+/// `stopping` until then, and the runtime's one worker does other calls meanwhile. The runner's
+/// own stop leaves it at its bound, and the next runner syncs the disk before the record says
+/// `stopped`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_slow_sync_holds_its_stop_and_nothing_else() {
+    let b = bed();
+    b.stopped("sl-g").await;
+    b.rt.start("sl-g", start(false)).await.unwrap();
+    b.journal.take();
+    /// The drive goes on at the end, a failed assertion's too: the runtime waits for the sync.
+    struct Busy(Arc<AtomicBool>);
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let busy = Busy(Arc::new(AtomicBool::new(true)));
+    b.launcher.fake.set(|f| f.sync_waits = Some(busy.0.clone()));
+    // No CPU reading at the end: its record's write, just before the sync, gives the worker away.
+    b.launcher.fake.state.cpu_unread.store(true, Ordering::SeqCst);
+    let before = b.launcher.fake.state.syncs.load(Ordering::SeqCst);
+    let stop = tokio::spawn({
+        let rt = b.rt.clone();
+        async move { rt.stop("sl-g").await }
+    });
+    // This function's thread is not the worker, and waits by its own clock: the runtime's stands
+    // still with a worker that is held up.
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("no sync was asked for", &|| b.launcher.fake.state.syncs.load(Ordering::SeqCst) > before);
+    let other = tokio::spawn({
+        let rt = b.rt.clone();
+        async move { rt.create(create("sl-other", false)).await }
+    });
+    wait_for("another guest's create waits for the sync", &|| other.is_finished());
+    other.await.unwrap().unwrap();
+    assert!(!stop.is_finished(), "a stop is not answered before its disk is on the drive");
+    assert_eq!((b.rt.get("sl-g").unwrap().state(), record(&b.state, "sl-g").as_str(), held(&b.rt).as_str()), (State::Stopping, "stopping/0", "sl-g,sl-other"));
+    b.launcher.fake.set(|f| f.sync_waits = None);
+    b.rt.stop("sl-other").await.unwrap();
+    assert_eq!(b.rt.stop_all(Duration::from_secs(1)).await, ["sl-g"]);
+
+    // What the next runner finds.
+    let journal = Arc::new(Journal::default());
+    let launcher = Arc::new(Watching { fake: FakeLauncher::new(), journal: journal.clone(), asked: Mutex::default() });
+    let next = Runtime::new(b.rt.cfg.clone(), launcher as Arc<dyn Launcher>);
+    journal.watch(&next, "sl-g");
+    next.reconcile();
+    assert_eq!(journal.take(), ["sync: record stopping/0, slots -,-"], "and not the disk of the one stopped before");
+    assert_eq!((next.get("sl-g").unwrap().state(), record(&b.state, "sl-g").as_str()), (State::Stopped, "stopped"));
+
+    drop(busy);
+    stop.await.unwrap().unwrap();
+    assert_eq!((record(&b.state, "sl-g").as_str(), held(&b.rt).as_str()), ("stopped", "-,-"));
+}
+
+/// Whoever reads that a guest is stopped reads what is on the drive: the record says so first.
+/// The look can miss a wrong order now and then, never invent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_reads_stopped_only_once_its_record_does() {
+    let b = bed();
+    b.stopped("rs-g").await;
+    b.launcher.fake.set(|f| f.halt_takes = Duration::from_millis(5));
+    for _ in 0..10 {
+        b.rt.start("rs-g", start(false)).await.unwrap();
+        let (guest, state) = (b.rt.get("rs-g").unwrap(), b.state.clone());
+        let look = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while guest.state() != State::Stopped && Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            record(&state, "rs-g")
+        });
+        b.rt.stop("rs-g").await.unwrap();
+        assert_eq!(tokio::task::spawn_blocking(move || look.join().unwrap()).await.unwrap(), "stopped");
+    }
+}
+
+/// A sync the drive refuses: the end is whole all the same, for the guest is gone; the log says
+/// it, and so does the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_that_fails_is_an_error_in_the_log_and_the_stops_answer() {
+    let b = bed();
+    b.stopped("se-g").await;
+    b.rt.start("se-g", start(false)).await.unwrap();
+    b.launcher.fake.set(|f| f.sync_fails = true);
+    let e = b.rt.stop("se-g").await.unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("internal", "the guest is stopped, but its disk could not be written to the drive"));
+    assert_eq!((record(&b.state, "se-g").as_str(), held(&b.rt).as_str()), ("stopped", "-,-"));
+    assert_eq!(b.rt.get("se-g").unwrap().meta().last_end.unwrap().reason, "halt");
+    let lines = lines_of("se-g");
+    let line = &lines[lines.len() - 2];
+    assert!(line.starts_with("ERROR the disk could not be written to the drive: ") && line.contains("Input/output error"), "{lines:?}");
+    // The known weakness: a guest that is stopped already is not said to be unwritten again.
+    let e = b.rt.stop("se-g").await.unwrap_err();
+    assert_eq!((e.code, e.reason), ("conflict", Some("stopped")));
+    // A disk that is going needs no drive that works.
+    b.rt.start("se-g", start(false)).await.unwrap();
+    b.rt.delete("se-g").await.unwrap();
 }
 
 // ---------------------------------------------------------------- what a boot is given

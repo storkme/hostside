@@ -1647,6 +1647,39 @@ async fn an_import_that_did_not_finish_says_so_in_its_label() {
     }
 }
 
+/// Either stop of an import ends its guest but leaves the disk unwritten (HS-316): the import has
+/// failed, says so, names no sandbox as made, and takes the half-made one away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_whose_disk_is_not_on_the_drive_has_failed() {
+    let h = start_ready().await;
+    let sock = h.sock("assistant");
+    let (bundle, _, _) = build_bundle(&sample_manifest("sw-src-1", "x86_64", IMG_A, 1024), b"payload");
+    let file = h.dir.join("unwritten.hsb");
+    std::fs::write(&file, &bundle).unwrap();
+    {
+        let mut g = h.fake.lock().unwrap();
+        g.programs.insert("/usr/local/bin/hostside-bundle".into(), Program::Never);
+        let marker = json!({"sandbox": "sw-src-1", "exported_at": "2026-12-22T21:00:00Z"}).to_string().into_bytes();
+        g.programs.insert("cat".into(), Program::Instant { stderr: vec![], stdout: vec![marker], exit: 0 });
+    }
+    for good_stops in [0, 1] {
+        for args in [&["import"][..], &["--json", "import"]] {
+            h.fake.lock().unwrap().unwritten_stops_after = Some(good_stops);
+            let helper = tokio::spawn(helper_unpacks(h.fake.clone(), h.dir.join("unwritten.sock"), bundle.len()));
+            let o = hs(&sock, &[args, &[file.to_str().unwrap()]].concat()).await;
+            helper.await.unwrap();
+            assert_ne!(o.code, 0, "{good_stops} {args:?}: {o:?}");
+            // Without --json stdout is what a script takes the new sandbox's name from.
+            match serde_json::from_str::<Value>(&o.stdout) {
+                Ok(v) => assert!(args[0] == "--json" && v["error"]["code"] == "broker_upstream" && v.get("sandbox").is_none(), "{good_stops}: {o:?}"),
+                Err(_) => assert_eq!((args[0], o.stdout.as_str()), ("import", ""), "{good_stops}: {o:?}"),
+            }
+            assert!((o.stderr.clone() + &o.stdout).contains("disk may not be on the host's drive"), "{good_stops} {args:?}: {o:?}");
+            assert_eq!(hs(&sock, &["ls", "-q"]).await.stdout, "", "{good_stops} {args:?}");
+        }
+    }
+}
+
 // ------------------------------------------------------------------ a Ctrl-C beside a failure (HS-297)
 
 /// The stream breaks and the helper has not ended: its reason is waited for, and a Ctrl-C in that

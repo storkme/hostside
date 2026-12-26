@@ -38,10 +38,12 @@ pub(super) async fn stop(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Respons
     // fields if it wasn't running).
     let mut usage = json!({"active_cpu_ms": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
     let mut live = None;
+    let mut failed = false;
     if row.status == "running" {
         let (u, reason, guest) = meta.timings.timed("runner", app.stop_session(&row, crate::end::STOP)).await?;
         usage = u;
         live = Some(Live::of(&guest));
+        failed = guest.stop_failed;
         // A guest that had already ended on its own (its deadline, a
         // crash) is told of as the sweep would.
         if let Some(r) = reason.filter(|r| r != "halt") {
@@ -53,6 +55,12 @@ pub(super) async fn stop(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Respons
     }
     let session = row.session_id.as_deref().filter(|_| row.status == "running");
     audit(ctx, meta, kind::STOP, None, json!({"was": row.status, "session": session}));
+    // Stopped and recorded as any stop, and not a success: an import must not take it for one.
+    if failed {
+        let mut e = BrokerError::runner_failed(500, "internal", "a stop");
+        e.message = format!("{} is stopped, but its disk may not be on the host's drive: a power cut there could lose its last changes", row.name);
+        return Err(e);
+    }
     let stopped_row = app.row(row.id)?;
     let show_grants = app.client(&ctx.client).has_caps() || !stopped_row.grant_names().is_empty();
     let mut o = object(&stopped_row, live.as_ref(), show_grants);

@@ -32,6 +32,19 @@ pub(crate) fn ret(r: libc::c_int) -> io::Result<()> {
     }
 }
 
+/// The file or directory at `path` on the drive when this returns: `fsync(2)`, and on a Mac
+/// `F_FULLFSYNC` (std's `sync_all`), without which the bytes may still be in the drive's cache.
+pub fn sync_path(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// A guest's disk on the drive, and what it is found by: its entry in the guest's directory
+/// and that directory's in `vms`, both new since the create.
+pub fn sync_disk(disk: &Path) -> io::Result<()> {
+    sync_path(disk)?;
+    disk.ancestors().skip(1).take(2).try_for_each(sync_path)
+}
+
 /// `chown(2)`: the owner and the group of the file at `path`.
 pub fn chown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::chown(path, Some(uid), Some(gid))

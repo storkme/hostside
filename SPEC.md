@@ -338,7 +338,7 @@ bodies noted.
 | GET | `/v1/sandboxes` | | `{"sandboxes": [sandbox…]}`, the caller's only |
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
-| POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU); a persistent one keeps its workspace |
+| POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU); a persistent one keeps its workspace. `broker_upstream` (502, `upstream_code` `internal`) with the sandbox `stopped` when the host could not write its disk to the drive: the end is recorded as any, and a second stop answers 200 |
 | POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), `task` (the sandbox's new label, judged as a create's: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*), `for_ms` or `until` beside `grants` (see *A grant with a time limit*) and `own` (a trusted client's own capabilities for the session a resume boots; see *A client's own capabilities*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
@@ -3508,7 +3508,9 @@ The bot's use case is "check out this repo, explain how X works, add a test
 and run it", with the owner working on someone's code across many turns and
 several sessions. So sandboxes persist and client sessions don't. A
 persistent sandbox's **workspace is kept** on its runner's disk when it
-stops, and kept until it is reclaimed: by default (**no time expiry**) only
+stops (on the drive before the stop answers, so a power cut after it loses
+nothing; a running sandbox can lose its last writes to one, even those its
+programs synced), and kept until it is reclaimed: by default (**no time expiry**) only
 disk pressure reclaims it (*Sweep*); `[sweep]`'s `persistent_unused_secs`
 or the client's own `persistent_unused_secs` (0, the default, disables it
 outright) opt back into deleting after so many days unused; and a create's

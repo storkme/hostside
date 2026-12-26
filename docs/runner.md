@@ -1363,7 +1363,8 @@ its end; `cpu.stat`
 read once more if the cgroup is still there (the last 5 s reading stands if
 the jailer removed it first, so a session's CPU is exact to within 5 s at
 worst, or `null` if there was none); the disk chowned back to root 0600; the jail and the guest's and the
-proxy's cgroups removed; the slot freed. One exception, fail closed: a
+proxy's cgroups removed; the disk put on the drive, unless this end is a
+`delete`'s (*What a power cut leaves*); the record `stopped`; the slot freed. One exception, fail closed: a
 process that survives SIGKILL for 5 s (uninterruptible, in the kernel) still
 holds its slot's uid and CID, so it is left everything (the jail, the
 cgroups, the disk as the guest's), the record says `killed` and `stopped`,
@@ -1384,6 +1385,29 @@ to the record each time) **and once more when it ends**. If `guests/<id>`,
 its uids are not given to another guest while a process of theirs lives. The
 same holds for a boot that fails: a proxy whose start failed and that is
 still in its cgroup after the kill keeps the slot taken.
+
+**What a power cut leaves.** A stopped guest's disk is whole: whatever ended
+its session, and at a start that failed in its boot, the disk is synced to the drive
+(`fsync`; on a Mac `F_FULLFSYNC`, which empties the drive's own cache too) once the guest's process is gone, with its
+entry in the guest's directory and that directory's in `vms`; then the record says
+`stopped`, and is synced; and only then does a `stop` answer. The slot is held until then. A create syncs
+no disk: while its guest runs nothing is promised, and its first end syncs all of it.
+A running guest can lose its last writes, normally some 30 s of them, **even what
+its own programs synced**: Firecracker is not asked to offer the guest a flush
+(`cache_type` is `Unsafe`, its default), so an `fsync` in the guest ends in the
+host's memory, and on a Mac in the drive's cache. Its filesystem is then as a machine's whose power was cut, and
+its next boot replays the journal. Every record is synced before it is renamed into place, so
+a power cut leaves the old one or the new one and never an empty file, whose
+guest would not be loaded.
+
+The sync takes what the drive takes for what is not yet written: on one
+desktop (plain files on ext4), a few milliseconds with nothing new, 0.6 s with 2 GiB, 2 s for four
+files of 2 GiB at once. It is waited for however long it is, by that guest's
+calls alone. A sync the drive refuses is an error in the log
+(`the disk could not be written to the drive`), and the end goes on, for the
+guest is gone: the record says `stopped` and the slot is freed. A `stop` then answers `internal`, and says so
+once: a second stop finds a stopped guest, which the broker answers as a success, and only the log still has the error. A guest whose process survived SIGKILL is synced too, but that
+process may write after it, so the next start of the runner syncs that disk again.
 
 **An end that stops half-way** (its task gone without an answer, as after a
 panic; a caller that hangs up does not do this, see *The API*) leaves the
@@ -1462,6 +1486,13 @@ an end past it, after the guest has halted or been killed. The unit's
 `TimeoutStopSec`, 45 s, is over the 30 s and the runner's own exit (2 s), and
 SIGKILLs everything only if the runner itself hangs.
 
+The disks' syncs are inside the 30 s. One that does not fit in what is left leaves its record
+`stopping`; the bytes are the kernel's by then and are lost only if the power goes
+before it has written them. The next start syncs the disk of every guest whose record does not say `stopped`
+(or says it with a slot, a survivor's),
+before it says so and before the runner answers a call. A process with a sync under way ends only when the drive is done,
+a SIGKILL included, so on a very slow drive the unit's stop can outlast its `TimeoutStopSec`.
+
 A longer `halt_grace_secs` changes neither number: it holds for every other end,
 and in the runner's stop a guest has, of it, what is left of the 30 s (about
 20 s when nothing else is slow). One that needs more is cut off, as at a kill.
@@ -1469,7 +1500,8 @@ Raising it past that for the stop too would need both numbers raised.
 
 A runner that is still starting (hashing the image, reconciling) exits at once
 on either signal. A second SIGTERM or SIGINT during a stop exits at once. A
-runner that is SIGKILLed, or a host that loses power, halts nothing.
+runner that is SIGKILLed, or a host that loses power, halts nothing (*What a
+power cut leaves*).
 
 Under a unit from before this (`KillMode=control-group`), guests and proxies
 get the signal when the runner does, so nothing is saved. A runner from before
@@ -1637,7 +1669,7 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
 | `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","own_grants","cap_enabled","own","daemon_entrypoint","bundle","audit_connections"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`; a part, `own_refused`; what a start sends for `own` is what this session holds, nothing is restored from the session before) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
-| `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`; `conflict` for a guest that is stopped or `starting` |
+| `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`, once its disk is on the drive; `conflict` for a guest that is stopped or `starting`; `internal`, with the guest `stopped`, when the disk could not be written to the drive (*What a power cut leaves*) |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change; a requested disk over `disk_mib_max` or a resulting disk over `disks_max_bytes` is `too_big`; aggregate disk bytes over `disks_max_bytes` is `limit` |
 | `POST /v1/vms/{id}/seal` | empty, or `{}` (any field is `bad_request`) | HS-88: under the guest's turn, marks a stopped guest whose process is gone `sealed` in its record, for good (*Sealed guests*) | the guest, with `"sealed": true` and its `disk_size_bytes`, `disk_used_bytes` and `image`, once the record with the mark is written; a record that cannot be written is `internal`, with nothing marked; sealing a sealed guest is the same answer and writes nothing; a guest running, `starting` or `stopping`, is `conflict`, and one whose slot is kept for a survivor of SIGKILL is `slot_kept`; `not_found` for an id with no guest (a runner from before HS-88 answers `not_found` for the path, whatever guest it holds) |
 | `POST /v1/vms/{id}/deadline` | `{"deadline_ms"}` | moves the deadline of a running guest (its task re-arms), decided under the guest's turn, which every end holds; a deadline that came while this held the turn is looked at again once the task has the turn, so the answer holds; a guest that is not running (`starting`, `stopping` or `stopped`) is `conflict` and nothing is kept, since a `start` sends its own; further than `max_lifetime_secs` after the session's start is `too_long` | the guest |

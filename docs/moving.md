@@ -30,7 +30,8 @@ have there:
 hostside import dev.hsb --profile deps-npm
 ```
 
-It prints the new sandbox's name and leaves it stopped. Start it, and carry on:
+It prints the new sandbox's name and leaves it stopped, with everything already on
+that host's drive: a power cut after that loses nothing. Start it, and carry on:
 
 ```sh
 hostside resume sw-dev-1

@@ -166,6 +166,10 @@ pub struct Guest {
     /// runner from before, and from a guest whose session kept none.
     #[serde(default)]
     pub audit_connections: bool,
+    /// Never the runner's word: [`Runner::stop`]'s own, for a guest whose stop failed though the
+    /// guest is stopped.
+    #[serde(skip)]
+    pub stop_failed: bool,
 }
 
 impl Guest {
@@ -686,8 +690,22 @@ impl Runner {
     }
 
     /// `POST /v1/vms/{id}/stop`: the guest with `last_end`.
+    ///
+    /// A stop that ends the guest and could not write its disk to the drive is the runner's
+    /// `internal`. The guest reads back `stopped` then, and is answered as any stopped guest,
+    /// with `stop_failed`: a delete, an operator's stop and the broker's own stops have what
+    /// they asked for, and the end is recorded once, at once. Only the client's own stop is told.
     pub async fn stop(&self, id: &str) -> Result<Guest, RunnerError> {
-        self.json(Method::POST, &format!("/v1/vms/{id}/stop"), Some(&json!({}))).await
+        let stopped = self.json(Method::POST, &format!("/v1/vms/{id}/stop"), Some(&json!({}))).await;
+        if matches!(&stopped, Err(RunnerError::Refused { code, .. }) if code == "internal") {
+            if let Ok(guest) = self.get(id).await {
+                if guest.state == "stopped" {
+                    error!(vm = %id, "the runner stopped a guest and failed the stop: its disk may not be on the drive (the runner's log has the cause)");
+                    return Ok(Guest { stop_failed: true, ..guest });
+                }
+            }
+        }
+        stopped
     }
 
     /// `POST /v1/vms/{id}/deadline`.

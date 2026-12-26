@@ -34,6 +34,8 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 pub const STOP_BOUND: Duration = Duration::from_secs(30);
 /// What a create or a start is told while the runner stops.
 const STOPPING: &str = "the runner is stopping";
+/// The log's word for a stopped guest's disk that could not be put on the drive.
+const NOT_SYNCED: &str = "the disk could not be written to the drive: a power cut, or the drive's fault, may have cost what the last session wrote";
 
 /// The longest an end takes, past its halt's ack and grace: what a network read that finds a
 /// session ending waits for before it gives up (HS-59). Each part is a step's own limit, in
@@ -46,7 +48,8 @@ const STOPPING: &str = "the runner is stopping";
 /// The halt's connection, and a SIGKILL's wait once the grace is out. `finish`: the proxy's
 /// and the front's shutdowns (each a line written, its last counters, its exit, its exit after
 /// SIGKILL), their cgroups' kills, the console's task, the guest's cgroup's kill. A `clear`
-/// again when the first was not acked. And 10 s for the rest (the record, the disk).
+/// again when the first was not acked. And 10 s for the rest (the record, and the disk's sync: a
+/// drive that takes longer over it than that is not waited for, and the read is `internal`).
 fn end_beyond_the_halt() -> Duration {
     use crate::proxy::{EXIT_TIMEOUT, REPLY_TIMEOUT};
     let clear = 3 * crate::cap::REG_REPLY_TIMEOUT;
@@ -54,6 +57,18 @@ fn end_beyond_the_halt() -> Duration {
     let side = 2 * REPLY_TIMEOUT + 2 * EXIT_TIMEOUT + crate::spawner::CGROUP_KILL_WAIT;
     let finish = 2 * side + crate::launcher::CONSOLE_DRAIN_WAIT + crate::spawner::GUEST_KILL_WAIT;
     clear + revoke + crate::launcher::HALT_CONNECT + KILL_WAIT + finish + clear + Duration::from_secs(10)
+}
+
+/// Runs `f`, which waits for the drive, without holding up the runtime's other tasks: its worker
+/// hands them over first. For the record's short writes, whose callers are not all async; a
+/// disk's sync, which can take seconds, is a blocking task of its own (`Runtime::sync_disk`).
+/// A runtime of one thread (a test's) has no other worker, and `f` just runs.
+fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 /// What disk a create makes.
@@ -178,6 +193,14 @@ impl NotBooted {
             NotBooted::Failed(e) => ApiError::boot_failed(e.to_string()),
         }
     }
+}
+
+/// What an end came to.
+#[derive(Debug)]
+pub struct Ended {
+    pub last_end: LastEnd,
+    /// False: the disk's sync failed, so what the session wrote may not be on the drive.
+    pub synced: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,6 +451,10 @@ impl Guest {
     /// Writes `record` as `meta.json`, whole, by a rename of a temporary file of this write's
     /// own (0600 from its first instant, whatever the umask: the record holds a session's
     /// names). The caller holds `persisting`. A failed write removes its temporary file.
+    ///
+    /// The bytes are on the drive before the rename, always: a power cut leaves the old record or
+    /// the new one, never an empty file (which XFS can leave of a rename that went before its
+    /// data), whose guest would not be loaded.
     fn write_record(&self, record: &Meta) -> std::io::Result<()> {
         let n = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = self.dir.join(format!(".meta.{}.{n}.json", std::process::id()));
@@ -437,6 +464,7 @@ impl Guest {
             use std::os::unix::fs::OpenOptionsExt as _;
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
             f.write_all(&text)?;
+            f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, self.dir.join("meta.json"))
         };
@@ -451,11 +479,29 @@ impl Guest {
     /// under the same lock: whoever renames last renames the latest record. Each write has a
     /// temporary file of its own. A failure is logged, and the caller goes on.
     pub fn persist(&self) {
-        let _one = self.persisting.lock().unwrap();
-        let meta = self.meta();
-        if let Err(e) = self.write_record(&meta) {
+        let written = off_the_workers(|| {
+            let _one = self.persisting.lock().unwrap();
+            self.write_record(&self.meta())
+        });
+        if let Err(e) = written {
             tracing::error!(id = %self.id, error = %e, "meta.json not written");
         }
+    }
+
+    /// The change that makes a guest `stopped`: its record is on the drive with it first, and
+    /// only then does the guest show it, so that whoever reads `stopped` (no read takes the turn)
+    /// reads what a power cut leaves. A failure is logged and the guest shows it all the same.
+    fn settle(&self, change: impl Fn(&mut Meta)) {
+        off_the_workers(|| {
+            let _one = self.persisting.lock().unwrap();
+            let mut record = self.meta();
+            change(&mut record);
+            if let Err(e) = self.write_record(&record).and_then(|()| crate::os::sync_path(&self.dir)) {
+                tracing::error!(id = %self.id, error = %e, "meta.json not written, or not on the drive");
+            }
+            // Before the next writer has its turn, which writes the record as the guest shows it.
+            self.update(&change);
+        });
     }
 
     /// The seal's write (docs/runner.md, *Sealed guests*): the record with `sealed` written
@@ -464,6 +510,10 @@ impl Guest {
     /// guest that is sealed, and one written before it was renamed before. A failure marks
     /// nothing. A guest already sealed writes nothing.
     pub fn seal_durably(&self, disk_size_bytes: u64) -> std::io::Result<()> {
+        off_the_workers(|| self.write_seal(disk_size_bytes))
+    }
+
+    fn write_seal(&self, disk_size_bytes: u64) -> std::io::Result<()> {
         let _one = self.persisting.lock().unwrap();
         let mut record = self.meta();
         if record.sealed {
@@ -1063,28 +1113,48 @@ impl Runtime {
     }
 
     /// A start that did not come to a running guest, undone, whatever it failed at: the guest is
-    /// `stopped`, and its slot is free last, once the record says so and the disk is taken back.
-    /// Where the boot's process survived SIGKILL the slot stays taken, the record says which (a
-    /// restart keeps it), and the disk is left as it is.
-    fn undo_start(&self, guest: &Guest, slot: Slot, why: &NotBooted) {
+    /// `stopped`, and its slot is free last, once the disk is taken back and on the drive and the
+    /// record says so. Where the boot's process survived SIGKILL the slot stays taken, the record
+    /// says which (a restart keeps it), and the disk is left as it is, but for its sync.
+    async fn undo_start(&self, guest: &Arc<Guest>, slot: Slot, why: &NotBooted) {
         let survives = why.survives();
-        guest.update(|m| {
+        // Only a disk the launcher was given can be in a jail, or have been written to.
+        if matches!(why, NotBooted::Failed(_)) {
+            if !survives {
+                if let Err(error) = Jail::park_disk(&guest.disk) {
+                    tracing::warn!(id = guest.id.as_str(), %error, "the disk was not taken back after the failed start");
+                }
+            }
+            self.sync_disk(guest).await;
+        }
+        guest.settle(|m| {
             m.state = State::Stopped;
             if !survives {
                 m.slot = None;
             }
         });
-        guest.persist();
-        if survives {
-            return;
+        if !survives {
+            self.free_slot(slot.n, &guest.id);
         }
-        // Only a disk the launcher was given can be in a jail.
-        if matches!(why, NotBooted::Failed(_)) {
-            if let Err(error) = Jail::park_disk(&guest.disk) {
-                tracing::warn!(id = guest.id.as_str(), %error, "the disk was not taken back after the failed start");
-            }
+    }
+
+    /// A guest's disk put on the drive once its session has ended, before its record says
+    /// `stopped` (docs/runner.md, *What a power cut leaves*): what the guest wrote is only in
+    /// the host's memory until then, whatever its programs synced. In a blocking task, for as
+    /// long as the drive takes. False when it failed: logged, and the end goes on, for the guest
+    /// is gone; only a `stop` answers it.
+    async fn sync_disk(&self, guest: &Arc<Guest>) -> bool {
+        let (launcher, disk) = (self.launcher.clone(), guest.disk.clone());
+        let began = Instant::now();
+        let synced = tokio::task::spawn_blocking(move || launcher.sync_disk(&disk))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        let took_ms = began.elapsed().as_millis() as u64;
+        match &synced {
+            Ok(()) => tracing::debug!(id = %guest.id, took_ms, "the disk is on the drive"),
+            Err(e) => tracing::error!(id = %guest.id, took_ms, error = %e, "{NOT_SYNCED}"),
         }
-        self.free_slot(slot.n, &guest.id);
+        synced.is_ok()
     }
 
     /// A registration's failure as the call's answer. A grant the gateway
@@ -1387,7 +1457,7 @@ impl Runtime {
                     NotBooted::Stopping => {}
                     NotBooted::Failed(e) => tracing::warn!(id, error = %e, survives = e.survives, "the boot failed: the guest stays stopped"),
                 }
-                self.undo_start(&guest, slot, &why);
+                self.undo_start(&guest, slot, &why).await;
                 Err(why.answer())
             }
         }
@@ -1403,7 +1473,7 @@ impl Runtime {
     /// step again (each is safe to repeat) and frees the slot. What the first one had already
     /// collected of the proxy's counters is lost with it (`counts_lost`), unless it had written
     /// the session's end into the record: that end stands.
-    pub async fn end(&self, guest: &Arc<Guest>, trigger: Trigger) -> Option<LastEnd> {
+    pub async fn end(&self, guest: &Arc<Guest>, trigger: Trigger) -> Option<Ended> {
         let (live, begun, taken_up) = {
             let mut ending = guest.ending.lock().unwrap();
             let fresh = guest.live.lock().unwrap().take();
@@ -1537,7 +1607,10 @@ impl Runtime {
         if let Err(e) = guest.refresh_disk_size() {
             tracing::error!(id = %id, error = %e, "the disk's length could not be read at the end");
         }
-        guest.update(|m| {
+        // Before anything says `stopped`. The slot is held until then, so that the record, which
+        // still says `stopping`, accounts for it. A delete's disk is about to go: not synced.
+        let synced = trigger == Trigger::Delete || self.sync_disk(guest).await;
+        guest.settle(|m| {
             m.state = State::Stopped;
             m.last_end = Some(last_end.clone());
             m.last_cpu_usec = cpu_usec;
@@ -1545,7 +1618,6 @@ impl Runtime {
                 m.slot = None; // kept otherwise: a restart keeps it taken if the process is still there
             }
         });
-        guest.persist();
         if !slot_stays {
             self.free_slot(live.slot.n, &id);
         }
@@ -1553,7 +1625,7 @@ impl Runtime {
         *guest.ending.lock().unwrap() = None;
         let _ = live.done.send(true);
         tracing::info!(id = %id, reason = last_end.reason.as_str(), cpu_usec = usage.cpu_usec, duration_ms = usage.duration_ms, egress = usage.egress_bytes, ingress = usage.ingress_bytes, "ended");
-        Some(last_end)
+        Some(Ended { last_end, synced })
     }
 
     /// A session's end as `end` read it: its usage from the end's reading of the guest.
@@ -1626,18 +1698,18 @@ impl Runtime {
         let guest = self.get(id)?;
         let _turn = self.turn_of(&guest).await?;
         match guest.state() {
-            State::Running => {
-                self.end(&guest, Trigger::Stop).await;
-                Ok(guest.view())
-            }
+            State::Running => {}
             // With the turn in hand no end is under way: this is one that stopped half-way, and
             // the stop takes it up.
-            State::Stopping if guest.ending().is_some() => {
-                self.end(&guest, Trigger::Stop).await;
-                Ok(guest.view())
-            }
-            State::Starting | State::Stopping => Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
-            State::Stopped => Err(ApiError::conflict(Conflict::Stopped, "the guest is stopped")),
+            State::Stopping if guest.ending().is_some() => {}
+            State::Starting | State::Stopping => return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
+            State::Stopped => return Err(ApiError::conflict(Conflict::Stopped, "the guest is stopped")),
+        }
+        match self.end(&guest, Trigger::Stop).await {
+            // The end is whole all the same: a stop asked again is `conflict`, as of any stopped
+            // guest, and does not say this a second time.
+            Some(Ended { synced: false, .. }) => Err(ApiError::internal("the guest is stopped, but its disk could not be written to the drive")),
+            _ => Ok(guest.view()),
         }
     }
 
@@ -2128,6 +2200,10 @@ impl Runtime {
     fn reconcile_with(&self, stale: impl FnOnce() -> Option<(usize, Vec<(String, Vec<u32>)>)>) {
         let vms = self.cfg.state_dir.join("vms");
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&vms);
+        // `vms` itself is what every guest is found by, and may be new: once is enough.
+        if let Err(e) = crate::os::sync_path(&self.cfg.state_dir) {
+            tracing::warn!(error = %e, "the state directory could not be synced to the drive");
+        }
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.cfg.state_dir.join("jail").join("firecracker"));
         // Before any directory goes: a keep the last runner died in is finished, or what it had
         // moved is put back beside the console it was for.
@@ -2193,6 +2269,10 @@ impl Runtime {
                 }
                 continue;
             }
+            // What its last session wrote may be in memory only: that runner did not come to the
+            // end's sync (killed, or out of time in its stop), or a process that survived its
+            // kill, which the slot in a stopped record tells of, wrote after it.
+            let unsynced = meta.state != State::Stopped || meta.slot.is_some();
             if meta.state == State::Starting && meta.started_ms.is_some() {
                 // A start that never finished: the guest stays stopped, its last end the one before.
                 tracing::warn!(id, "a start that never finished: the guest stays stopped");
@@ -2219,6 +2299,11 @@ impl Runtime {
             if let Err(e) = Jail::park_disk(&disk) {
                 tracing::warn!(id, error = %e, "the disk was not taken back");
             }
+            if unsynced {
+                if let Err(e) = self.launcher.sync_disk(&disk) {
+                    tracing::error!(id, error = %e, "{NOT_SYNCED}");
+                }
+            }
             // A growth whose record could not be written leaves the file longer than the record:
             // the file is the truth.
             if let Ok(m) = std::fs::metadata(&disk) {
@@ -2228,7 +2313,7 @@ impl Runtime {
                 }
             }
             let g = Guest::new(id, dir.clone(), meta);
-            g.persist();
+            g.settle(|_| ());
             self.insert(Arc::new(g));
             found += 1;
         }
@@ -2598,7 +2683,7 @@ mod tests {
             // As a delete takes it up: with the guest's turn held.
             let end = {
                 let _turn = guest.turn.lock().await;
-                rt.end(&guest, Trigger::Delete).await.expect("taken up")
+                rt.end(&guest, Trigger::Delete).await.expect("taken up").last_end
             };
             assert!(guest.ending().is_none(), "{id}");
             assert_eq!(guest.meta().state, State::Stopped, "{id}");

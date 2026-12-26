@@ -2800,7 +2800,7 @@ mod tests {
             disk_size_bytes: 1, disk_used_bytes: 1, started_ms: None, deadline_ms: None,
             boot_ms: None, work: None,
             last_end: Some(super::runner::LastEnd { reason: "deadline".into(), at_ms: 0, usage: None }),
-            image: None, sealed: false, audit_connections: false,
+            image: None, sealed: false, audit_connections: false, stop_failed: false,
         };
         assert_eq!(super::App::end_reason(super::end::HALT, Some(&guest)), super::end::TIMEOUT);
 

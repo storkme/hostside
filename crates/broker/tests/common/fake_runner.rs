@@ -531,6 +531,9 @@ pub struct Fake {
     /// field is (proposal 0013; `deny_unknown_fields`): 400 `bad_request`, in serde's words, before
     /// anything else of the body is read. A call without the field is served as ever.
     pub older_grants: bool,
+    /// Set: after so many stops more, each one ends its guest and answers 500 `internal`, as the
+    /// runner's whose disk the drive did not take.
+    pub unwritten_stops_after: Option<usize>,
     /// Set: the next `POST /v1/vms/{id}/start` boots the VM and then fails with 500.
     pub fail_start_after_boot: bool,
     /// The consoles deleted guests' deletes kept, by id (the runner's pool).
@@ -681,6 +684,7 @@ impl Default for Fake {
             deadline_only_later: false,
             fail_grants: false,
             older_grants: false,
+            unwritten_stops_after: None,
             fail_start_after_boot: false,
             kept: BTreeMap::new(),
             console_piece: 0,
@@ -1639,7 +1643,12 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                 Ok(b) => b,
             };
             tokio::time::sleep(std::time::Duration::from_millis(boot as u64)).await;
-            let g = f.lock().unwrap();
+            let mut g = f.lock().unwrap();
+            match g.unwritten_stops_after {
+                Some(0) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the guest is stopped, but its disk could not be written to the drive"),
+                Some(n) => g.unwritten_stops_after = Some(n - 1),
+                None => {}
+            }
             ok(g.vms[*id].obj(id))
         }
         ("POST", ["v1", "vms", id, "deadline"]) => {

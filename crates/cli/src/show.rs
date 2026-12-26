@@ -533,6 +533,27 @@ pub fn stopped(b: &Value) -> String {
     out
 }
 
+/// What a stop's peak memory says about the sandbox's size, when it says something clear: it ran
+/// out or came within a tenth of all it had, or a session of a minute or more would have fitted
+/// in half its size with half as much again to spare. `None` otherwise, and when the host does
+/// not know the peak. Sizes are in the form `--mem` takes, powers of two from 512 MiB.
+pub fn memory_advice(b: &Value) -> Option<String> {
+    const MIB: u64 = 1 << 20;
+    const SMALLEST: u64 = 512;
+    let mem = u(b, "mem_mib").filter(|m| (1..=1 << 30).contains(m))?;
+    let us = b.get("usage")?;
+    let peak = u(us, "mem_peak_bytes").filter(|p| *p <= mem * MIB)?;
+    let size = |mib: u64| if mib.is_multiple_of(1024) { format!("{}G", mib / 1024) } else { format!("{mib}M") };
+    let (needed, had) = (fmt_bytes(peak), fmt_bytes(mem * MIB));
+    if peak >= mem * MIB / 10 * 9 {
+        let more = (mem + 1).next_power_of_two();
+        return Some(format!("memory: it needed {needed} of its {had} and may have run out; for the same work try --mem {}", size(more)));
+    }
+    let enough = (peak + peak / 2).div_ceil(MIB).next_power_of_two().max(SMALLEST);
+    (enough <= mem / 2 && u(us, "duration_ms")? >= 60_000)
+        .then(|| format!("memory: it needed {needed} of its {had}; for the same work --mem {} would do", size(enough)))
+}
+
 /// The sandbox's session end, as `up`'s line and the changed-sandbox line say it:
 /// `session ends in 4m30s`. One helper, so the two wordings cannot drift apart.
 pub fn session_ends(t: &str) -> String {
@@ -1094,6 +1115,24 @@ mod tests {
         let squeeze = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(squeeze(l[1]).starts_with("412 ") && squeeze(l[1]).ends_with(" warning sw-dev-1 cut_network open_min=10 profile=deps-npm profiles=deps-npm+github"), "{t}");
         assert!(squeeze(l[2]).starts_with("418 ") && squeeze(l[2]).ends_with(" environment_deleted - build=3 environment=rust-web reason=disk_pressure"), "{t}");
+    }
+
+    #[test]
+    fn a_stop_advises_on_memory_only_when_the_peak_is_clear() {
+        let advice = |mem: u64, peak: Value, ms: u64| memory_advice(&json!({"mem_mib": mem, "usage": {"mem_peak_bytes": peak, "duration_ms": ms}}));
+        let mib = |n: u64| json!(n << 20);
+        assert_eq!(advice(4096, mib(612), 270_000).unwrap(), "memory: it needed 612 MiB of its 4 GiB; for the same work --mem 1G would do");
+        assert_eq!(advice(2048, mib(40), 60_000).unwrap(), "memory: it needed 40 MiB of its 2 GiB; for the same work --mem 512M would do");
+        assert_eq!(advice(512, mib(481), 1_000).unwrap(), "memory: it needed 481 MiB of its 512 MiB and may have run out; for the same work try --mem 1G");
+        assert!(advice(1536, mib(1500), 1_000).unwrap().ends_with("--mem 2G"));
+        assert_eq!(advice(4096, mib(612), 59_999), None, "too short to go by");
+        assert_eq!(advice(4096, mib(1400), 270_000), None, "half its size would be tight");
+        assert_eq!(advice(512, mib(40), 270_000), None, "no smaller size is advised");
+        assert_eq!(advice(4096, Value::Null, 270_000), None, "not known");
+        assert_eq!(advice(4096, mib(5000), 270_000), None, "more than it has");
+        assert_eq!(advice(0, mib(0), 270_000), None);
+        assert_eq!(advice(u64::MAX, json!(u64::MAX), 270_000), None);
+        assert_eq!(memory_advice(&json!({"name": "x"})), None, "an older broker");
     }
 
     #[test]

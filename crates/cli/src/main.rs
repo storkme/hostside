@@ -1498,7 +1498,18 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Unprotect { name } => {
             show!(Method::PUT, sb(&name, "/protected"), Some(&json!({"protected": false})), show::changed)
         }
-        Cmd::Stop { name } => show!(Method::POST, sb(&name, "/stop"), None, show::stopped),
+        Cmd::Stop { name } => {
+            let (v, bytes) = c.json(Method::POST, &sb(&name, "/stop"), None).await?;
+            if json_out {
+                raw(&bytes)
+            } else {
+                out(&show::stopped(&v));
+                if let Some(advice) = show::memory_advice(&v) {
+                    say(&advice);
+                }
+            }
+            Ok(0)
+        }
         Cmd::Export(opts) => bundle::run_export(&c, &opts, json_out).await,
         Cmd::Import(opts) => bundle::run_import(&c, &opts, json_out).await,
         Cmd::Rm { name } => {

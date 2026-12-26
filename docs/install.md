@@ -292,7 +292,8 @@ the rows it sees), takes the three installed paths by default (`--broker`,
 `hostside-gateway`), says in a note which checks were skipped when the
 runner's or the gateway's file is not there, and ends with one line,
 `hostside-check: N errors, N warnings`: exit 0 with no error, 1 with one, 2
-for a file that cannot be read or is not TOML. An install on the live `/`
+for a file that cannot be read or is not TOML (`--json` prints the same as one
+object, [config-cookbook.md](config-cookbook.md)). An install on the live `/`
 ends with it when the broker's config is there: its output, then a line to
 fix what it found before the units start, for the install itself does not
 fail on it. All pass before anything starts. A first call, as the client

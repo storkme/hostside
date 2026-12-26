@@ -1180,15 +1180,27 @@ async fn the_admin_shows_environments() {
     assert!(owed_line.contains(&vm1) && owed_line.contains("host1"), "{owed_line}");
     assert!(at(&running) < at("environment chatbot-a/rust-web"), "after its client's sandboxes: {out}");
     assert!(at("disk awaiting deletion") < at(&other), "before the next client's: {out}");
+    // --json: the sandboxes, with what the runner's list says of each.
+    let ps = |live: &_| -> Value { serde_json::from_str(&hostsided::admin::ps_json(&conn, live).unwrap()).unwrap() };
+    let v = ps(&live);
+    assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+    assert_eq!(v["sandboxes"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), [&running, &other]);
+    let one = &v["sandboxes"][0];
+    assert_eq!((&one["client"], &one["status"], &one["profiles"], &one["held"], &one["commands"]), (&json!("chatbot-a"), &json!("running"), &json!(["github"]), &json!(false), &json!([])));
+    assert_eq!((&one["runner"], &one["on_runner"]["state"]), (&json!("host1"), &json!("running")), "{one}");
+    assert!(one["on_runner"]["deadline"].is_string() && one["on_runner"]["disk_used_bytes"].is_u64(), "{one}");
     // A runner that did not answer: `?`; one whose list lacks the disk: `missing`.
     let mut down = std::collections::BTreeMap::new();
     down.insert("host1".to_string(), Err("down".to_string()));
     let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &down, hostsided::now_ms()).unwrap();
     assert!(out.lines().any(|l| l.contains("environment chatbot-a/rust-web") && l.ends_with('?')), "{out}");
+    assert_eq!(ps(&down)["sandboxes"][0]["on_runner"], json!({"state": "unknown", "deadline": null, "disk_used_bytes": null}));
     let mut empty = std::collections::BTreeMap::new();
     empty.insert("host1".to_string(), Ok(Default::default()));
     let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &empty, hostsided::now_ms()).unwrap();
     assert!(out.lines().any(|l| l.contains("environment chatbot-a/rust-web") && l.ends_with("missing")), "{out}");
+    assert_eq!(ps(&empty)["sandboxes"][0]["on_runner"]["state"], "missing");
+    assert_eq!(ps(&Default::default())["sandboxes"][0]["on_runner"], Value::Null, "a runner not asked");
     // The audit's words.
     h.ctl("DELETE", &env_ctl("/chatbot-a/rust-web"), None).await;
     let rows = hostsided::admin::query(&conn, None, None, None, None).unwrap();

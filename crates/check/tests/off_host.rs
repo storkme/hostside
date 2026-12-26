@@ -784,3 +784,59 @@ fn the_last_line_names_what_was_not_checked() {
         format!("hostside-check: no errors, no warnings; 2 notes said what was not checked; not checked at all: the runner's file, the gateway's file{PARTIAL}")
     );
 }
+
+/// `--json`: every finding of the text, in its order, and nothing else on stdout; the exit is the
+/// text's. A finding put back together is its line.
+#[test]
+fn json_has_the_findings_of_the_text() {
+    const EXAMPLE: &str = "examples/03-open-a-pull-request";
+    let grant = Trio::of(EXAMPLE);
+    grant.change("config.toml", "[clients.assistant.grants.\"git.push\"]", "[clients.assistant.grants.\"git.puush\"]");
+    let own = Trio::of(EXAMPLE);
+    own.append("config.toml", "\nno_such_key = \"a\\u001b[31m\"\n");
+    own.append("runner.toml", "\nno_such_key = 1\n");
+    own.append("hostside-gateway.toml", "\nno_such_key = 1\n");
+    let gone = Trio::of(EXAMPLE);
+    std::fs::remove_file(gone.dir.path().join("runner.toml")).unwrap();
+    let not_toml = Trio::of(EXAMPLE);
+    not_toml.append("runner.toml", "\n[[[\n");
+    let mut exits = Vec::new();
+    for (t, flags) in [
+        (&Trio::of(EXAMPLE), &["--off-host"][..]),
+        (&grant, &["--off-host"]),
+        (&own, &["--off-host"]),
+        (&own, &[]),
+        (&gone, &["--off-host"]),
+        (&not_toml, &["--off-host", "--gateway-conf-dir", "nowhere"]),
+    ] {
+        let (code, text, err) = t.run(flags);
+        let (json_code, out, json_err) = t.run(&[flags, &["--json"]].concat());
+        assert_eq!((json_code, &json_err), (code, &err), "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        assert_eq!(v["ok"], code == Some(0), "{out}");
+        let lines: Vec<String> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| match f["file"].as_str() {
+                Some(file) => format!("{}: {file}: {}", f["level"].as_str().unwrap(), f["message"].as_str().unwrap()),
+                None => format!("{}: {}", f["level"].as_str().unwrap(), f["message"].as_str().unwrap()),
+            })
+            .collect();
+        // A message of several lines (a TOML error's) is compared joined.
+        let mut said: String = text.split_inclusive('\n').filter(|l| !l.starts_with("ok: ") && !l.starts_with("hostside-check: ")).collect();
+        if code == Some(2) {
+            // The file that ended the run: on stderr in the text, an error in the object too.
+            said += &err.replacen("hostside-check: ", "error: ", 1);
+        }
+        // The runner's own parse error has its path in quotes.
+        let said = said.replace("error: \"runner.toml\": ", "error: runner.toml: ");
+        assert_eq!(lines.join("\n").trim_end(), said.trim_end());
+        exits.push(code);
+    }
+    assert_eq!(exits, [Some(0), Some(1), Some(1), Some(1), Some(0), Some(2)]);
+    let (code, out, err) = run(&root(), &["--tmpfiles", "--json"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("--json is not read with --tmpfiles"), "{err}");
+}

@@ -25,6 +25,14 @@ the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; `sudo scripts/install.sh --check` runs
 the four.
 
+`hostside-check --json` prints one object in place of its lines, with the same
+exit status: `{"ok": true, "findings": [{"level": "warning", "file":
+"/etc/hostside/config.toml", "message": "..."}]}`. `ok` is false when there is an
+error. `level` is `error`, `warning` or `note`, and a note may say what was not
+checked. `file` is `null` for a finding that is in no file. A file that cannot be
+read or is not TOML (exit 2) is an error in it, and is said on stderr too. A
+wrong argument prints no object. `--tmpfiles` does not take it.
+
 On a machine that is not the host (the laptop the files are written on, a CI
 job) the fourth fails for reasons that are no mistake in the files: `no such
 user "chatbot"`, a kernel that is not there or is `Permission denied`.

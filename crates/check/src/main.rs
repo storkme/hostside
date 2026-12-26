@@ -31,8 +31,8 @@ use hostside_runner::config::{access_error, Config as RunnerConfig, OffHost};
 use hostsided::config::Config as BrokerConfig;
 
 const USAGE: &str = "usage: hostside-check --version
-       hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME]
-       hostside-check --off-host (--broker PATH | --runner PATH | --gateway PATH)... [--gateway-conf-dir DIR]
+       hostside-check [--broker PATH] [--runner PATH] [--gateway PATH] [--gateway-user NAME] [--json]
+       hostside-check --off-host (--broker PATH | --runner PATH | --gateway PATH)... [--gateway-conf-dir DIR] [--json]
        hostside-check --tmpfiles [--broker PATH] [--broker-user NAME]";
 
 /// The broker's user (deploy/hostsided.service's `User=`): the owner of each directory
@@ -104,6 +104,12 @@ runner's file if the front is elsewhere.
                        an error), but their owner and mode are not looked at, and a note says so.
                        It is an error if the file names no conf_dir, or if DIR cannot be read.
                        Not with --tmpfiles.
+  --json               one JSON object on stdout in place of the lines, with the same exit:
+                       {\"ok\": true, \"findings\": [{\"level\": \"note\", \"file\": null, \"message\": \"...\"}]}.
+                       ok is false with an error, and level is error, warning or note. file is the
+                       file the finding is in, null when it is in none. A file that cannot be read or
+                       is not TOML (exit 2) is an error in it too, and is still said on stderr. A
+                       wrong argument prints no object. Not with --tmpfiles.
 
 Exit 0 with no error (a warning is none), 1 with an error, 2 for a file that cannot be read
 or is not TOML, or for a wrong argument.
@@ -190,6 +196,7 @@ fn run(args: Vec<String>) -> i32 {
     let mut values: [Option<String>; 6] = [None, None, None, None, None, None];
     let mut tmpfiles = false;
     let mut off_host = false;
+    let mut json = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let flag = match arg.as_str() {
@@ -203,6 +210,12 @@ fn run(args: Vec<String>) -> i32 {
             "--gateway-user" => Flag::GatewayUser,
             "--broker-user" => Flag::BrokerUser,
             "--gateway-conf-dir" => Flag::GatewayConfDir,
+            "--json" => {
+                if std::mem::replace(&mut json, true) {
+                    usage("--json is given twice");
+                }
+                continue;
+            }
             "--off-host" => {
                 if std::mem::replace(&mut off_host, true) {
                     usage("--off-host is given twice");
@@ -227,6 +240,9 @@ fn run(args: Vec<String>) -> i32 {
     let [broker, runner, gateway, gateway_user, broker_user, gateway_conf_dir] = values;
     if tmpfiles && off_host {
         usage("--off-host is not read with --tmpfiles: it asks the host for each user's group");
+    }
+    if tmpfiles && json {
+        usage("--json is not read with --tmpfiles: it prints lines for a file");
     }
     if off_host && gateway_user.is_some() {
         usage("--gateway-user is not read with --off-host: it names who judges the files' owners, and none is looked at");
@@ -277,9 +293,9 @@ fn run(args: Vec<String>) -> i32 {
             }
         }
     }
-    let mut report = Report { users: off_host.then_some(&users), ..Report::default() };
+    let mut report = Report { users: off_host.then_some(&users), json, ..Report::default() };
     if !off_host && !hostside_runner::os::is_root() {
-        report.note("not run as root: the three files have three owners, and the runner's check judges its files by theirs. Run it as root".to_string());
+        report.note(None, "not run as root: the three files have three owners, and the runner's check judges its files by theirs. Run it as root".to_string());
     }
     let gateway_uid = if off_host {
         0
@@ -319,7 +335,7 @@ fn run(args: Vec<String>) -> i32 {
         None => {
             report.not_given(Flag::Gateway, "the gateway's file", GATEWAY_CHECKS);
             if let Some(flag) = gateway_conf_dir.as_deref() {
-                report.note(format!("--gateway-conf-dir {flag} was not used: --gateway was not given"));
+                report.note(None, format!("--gateway-conf-dir {flag} was not used: --gateway was not given"));
             }
             Loaded::Missing
         }
@@ -335,10 +351,11 @@ fn run(args: Vec<String>) -> i32 {
         } else {
             check(broker, runner.there(), gateway.there())
         } {
-            report.line(finding.level, finding.line(&files));
+            report.line(finding.level, Some(&finding.file_path(&files)), finding.line(&files));
         }
     } else if broker_given {
         report.skipped_note(
+            None,
             "the three configs were not compared: the broker's did not pass its own check"
                 .to_string(),
         );
@@ -349,7 +366,7 @@ fn run(args: Vec<String>) -> i32 {
         let subuid = read_subids(SUBUID, &mut report);
         let subgid = read_subids(SUBGID, &mut report);
         for finding in subordinate_ranges(subuid.as_deref(), subgid.as_deref(), runner) {
-            report.line(finding.level, finding.line(&files));
+            report.line(finding.level, Some(&finding.file_path(&files)), finding.line(&files));
         }
     }
     report.summary();
@@ -365,7 +382,7 @@ fn print_tmpfiles(broker: &str, user: &str) -> i32 {
     if user.chars().any(|c| c.is_whitespace() || c == '%') {
         usage("--broker-user must be a user name, as one word");
     }
-    let text = read_required(broker, BROKER_READER, None);
+    let text = read_required(broker, BROKER_READER, None, &mut Report::default());
     let cfg = match BrokerConfig::parse_all(&text) {
         Ok(cfg) => cfg,
         Err(problems) => {
@@ -424,7 +441,7 @@ fn read_subids(path: &str, report: &mut Report) -> Option<String> {
         Ok(text) => Some(text),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => {
-            report.skipped_note(format!(
+            report.skipped_note(Some(path), format!(
                 "{path}: cannot be read ({e}): the ranges it gives were not checked against the runner's ids"
             ));
             None
@@ -438,7 +455,7 @@ fn gateway_uid_of(user: &str, report: &mut Report) -> u32 {
     match hostside_runner::os::resolve_uid(user) {
         Ok(uid) => uid,
         Err(e) => {
-            report.note(format!(
+            report.note(None, format!(
                 "--gateway-user {user}: {e}: the gateway's file is judged as root's alone, so a file of its own user's is refused"
             ));
             0
@@ -451,11 +468,14 @@ fn usage(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-/// What was printed, for the summary and the exit: errors, warnings, and the notes that said
+/// What was found, for the summary and the exit: errors, warnings, and the notes that said
 /// checks were skipped. With `--off-host`, `users` numbers the names that were not looked up, and
 /// `paths` and `subids` are what else was passed over, in the order it was met.
 #[derive(Default)]
 struct Report<'a> {
+    /// `--json`: nothing is printed as it comes; `findings` is, at the end.
+    json: bool,
+    findings: Vec<serde_json::Value>,
     errors: usize,
     warnings: usize,
     skipped: usize,
@@ -470,39 +490,77 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
-    fn line(&mut self, level: Level, line: String) {
+    /// One line, begun by its level's word: printed, or with `--json` kept as a finding in `file`,
+    /// its message the line without the level and the file.
+    fn say(&mut self, level: &str, file: Option<&str>, line: &str) {
+        if !self.json {
+            println!("{line}");
+            return;
+        }
+        let message = line.strip_prefix(level).and_then(|l| l.strip_prefix(": ")).unwrap_or(line);
+        // The runner's own parse error has the path in quotes.
+        let message = file
+            .and_then(|f| message.strip_prefix(f).or_else(|| message.strip_prefix(&format!("{f:?}")))?.strip_prefix(": "))
+            .unwrap_or(message);
+        self.findings.push(serde_json::json!({"level": level, "file": file, "message": message}));
+    }
+
+    /// A file's `ok:` line: no finding, so not in `--json`.
+    fn passed(&self, line: String) {
+        if !self.json {
+            println!("ok: {line}");
+        }
+    }
+
+    fn line(&mut self, level: Level, file: Option<&str>, line: String) {
         let line = match self.users {
             Some(users) => users.named(&line),
             None => line,
         };
-        println!("{line}");
+        self.say(level.word(), file, &line);
         match level {
             Level::Error => self.errors += 1,
             Level::Warning => self.warnings += 1,
         }
     }
 
-    fn error(&mut self, line: String) {
-        self.line(Level::Error, format!("error: {line}"));
+    fn error(&mut self, file: &str, line: String) {
+        self.line(Level::Error, Some(file), format!("error: {line}"));
     }
 
-    fn warning(&mut self, line: String) {
-        self.line(Level::Warning, format!("warning: {line}"));
+    fn warning(&mut self, file: &str, line: String) {
+        self.line(Level::Warning, Some(file), format!("warning: {line}"));
     }
 
-    fn note(&mut self, line: String) {
-        println!("note: {line}");
+    fn note(&mut self, file: Option<&str>, line: String) {
+        self.say("note", file, &format!("note: {line}"));
     }
 
     /// A note that says checks were skipped, counted for the summary.
-    fn skipped_note(&mut self, line: String) {
-        self.note(line);
+    fn skipped_note(&mut self, file: Option<&str>, line: String) {
+        self.note(file, line);
         self.skipped += 1;
+    }
+
+    /// `--json`'s object. `ok` is an exit of 0.
+    fn print_json(&mut self) {
+        let findings = std::mem::take(&mut self.findings);
+        println!("{}", serde_json::json!({"ok": self.errors == 0, "findings": findings}));
+    }
+
+    /// The end of a run on a file that cannot be read or is not TOML: exit 2.
+    fn unreadable(&mut self, path: &str, why: &str) -> ! {
+        if self.json {
+            self.error(path, format!("{path}: {why}"));
+            self.print_json();
+        }
+        eprintln!("hostside-check: {path}: {why}");
+        std::process::exit(2);
     }
 
     /// Off the host, a file whose flag was not given: not read, and said, with the flag that gives it.
     fn not_given(&mut self, flag: Flag, what: &'static str, checks: &str) {
-        self.skipped_note(format!(
+        self.skipped_note(None, format!(
             "{} was not given: {what} was not read, and the checks that need it were skipped ({checks}); {} PATH gives it",
             flag.word(),
             flag.word()
@@ -521,10 +579,10 @@ impl Report<'_> {
         let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
         let names = users.names();
         if !names.is_empty() {
-            self.note(format!("off-host: {} not looked up ({})", plural(names.len(), "user"), shown(&names)));
+            self.note(None, format!("off-host: {} not looked up ({})", plural(names.len(), "user"), shown(&names)));
         }
         if let Some((numbers, names)) = self.mixed.take() {
-            self.note(format!(
+            self.note(None, format!(
                 "off-host: {} written as numbers ({}) and {} as names ({}): whether a name is one of those numbers was not judged",
                 plural_users(numbers.len()),
                 shown(&numbers),
@@ -534,7 +592,7 @@ impl Report<'_> {
         }
         let paths = std::mem::take(&mut self.paths);
         if !paths.is_empty() {
-            self.note(format!(
+            self.note(None, format!(
                 "off-host: {} not looked at ({}): whether each is there, whose it is, its mode and its filesystem",
                 plural(paths.len(), "path"),
                 shown(&paths)
@@ -542,7 +600,7 @@ impl Report<'_> {
         }
         let subids = std::mem::take(&mut self.subids);
         if !subids.is_empty() {
-            self.note(format!(
+            self.note(None, format!(
                 "off-host: {} not read ({}): the runner's uids and gids were not set against the host's ranges",
                 plural(subids.len(), "subordinate id file"),
                 shown(&subids)
@@ -552,6 +610,10 @@ impl Report<'_> {
 
     fn summary(&mut self) {
         self.off_host_notes();
+        if self.json {
+            self.print_json();
+            return;
+        }
         let (errors, warnings) = (
             counted(self.errors, "error"),
             counted(self.warnings, "warning"),
@@ -615,16 +677,16 @@ fn read(path: &str, reader: &str) -> Read {
 ///
 /// `unused`: `--gateway-conf-dir`'s value, said in a note when the run ends here, before the
 /// gateway's fragments were reached.
-fn read_required(path: &str, reader: &str, unused: Option<&str>) -> String {
+fn read_required(path: &str, reader: &str, unused: Option<&str>, report: &mut Report) -> String {
     match read(path, reader) {
         Read::Text(text) => text,
         Read::Missing => {
-            ended_before_fragments(unused);
-            unreadable(path, &format!("not there{}", old_default_note(path)))
+            ended_before_fragments(unused, report);
+            report.unreadable(path, &format!("not there{}", old_default_note(path)))
         }
         Read::Unreadable(why) | Read::NotToml(why) => {
-            ended_before_fragments(unused);
-            unreadable(path, &why)
+            ended_before_fragments(unused, report);
+            report.unreadable(path, &why)
         }
     }
 }
@@ -639,9 +701,9 @@ fn old_default_note(path: &str) -> String {
 }
 
 /// The note for a `--gateway-conf-dir` that a run ending early never used.
-fn ended_before_fragments(flag: Option<&str>) {
+fn ended_before_fragments(flag: Option<&str>, report: &mut Report) {
     if let Some(flag) = flag {
-        println!("note: --gateway-conf-dir {flag} was not used: the check ended before the gateway's fragments were read, as the error below says");
+        report.note(None, format!("--gateway-conf-dir {flag} was not used: the check ended before the gateway's fragments were read, as the error below says"));
     }
 }
 
@@ -658,24 +720,19 @@ fn read_optional(path: &str, reader: &str, what: &'static str, checks: &str, unu
             // this one would not start. Off the host, this machine's files say nothing.
             let note = if report.users.is_none() { old_default_note(path) } else { String::new() };
             if !note.is_empty() {
-                report.error(format!("{path}: not there{note}"));
+                report.error(path, format!("{path}: not there{note}"));
             }
-            report.skipped_note(format!(
+            report.skipped_note(Some(path), format!(
                 "{path}: not there: the checks that need {what} were skipped ({checks})"
             ));
             report.unchecked.push(what);
             None
         }
         Read::Unreadable(why) | Read::NotToml(why) => {
-            ended_before_fragments(unused);
-            unreadable(path, &why)
+            ended_before_fragments(unused, report);
+            report.unreadable(path, &why)
         }
     }
-}
-
-fn unreadable(path: &str, why: &str) -> ! {
-    eprintln!("hostside-check: {path}: {why}");
-    std::process::exit(2);
 }
 
 /// A config that passed its own check, or why there is none to compare.
@@ -699,12 +756,12 @@ impl<T> Loaded<T> {
 /// The broker's file: its own rules, then what its `--check-config` asks of the host. The
 /// config when both hold, for the comparison; `Failed` when either did not.
 fn own_check_broker(path: &str, unused: Option<&str>, report: &mut Report) -> Loaded<BrokerConfig> {
-    let text = read_required(path, BROKER_READER, unused);
+    let text = read_required(path, BROKER_READER, unused, report);
     let cfg = match BrokerConfig::parse_all(&text) {
         Ok(cfg) => cfg,
         Err(problems) => {
             for p in problems {
-                report.error(format!("{path}: {p}"));
+                report.error(path, format!("{path}: {p}"));
             }
             return Loaded::Failed;
         }
@@ -717,15 +774,15 @@ fn own_check_broker(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
     };
     if !problems.is_empty() {
         for p in problems {
-            report.error(format!("{path}: {p}"));
+            report.error(path, format!("{path}: {p}"));
         }
         return Loaded::Failed;
     }
-    println!(
-        "ok: {path}: the broker's own rules hold ({} client(s), {} runner(s))",
+    report.passed(format!(
+        "{path}: the broker's own rules hold ({} client(s), {} runner(s))",
         cfg.clients.len(),
         cfg.runners.len()
-    );
+    ));
     for line in cfg
         .old_name_lines(path)
         .into_iter()
@@ -740,7 +797,7 @@ fn own_check_broker(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
             None => cfg.check_config_warnings(path),
         })
     {
-        report.warning(line);
+        report.warning(path, line);
     }
     Loaded::There(cfg)
 }
@@ -779,13 +836,13 @@ fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
     };
     match loaded {
         Ok((cfg, lines)) => {
-            println!("ok: {path}: the runner's own rules hold");
+            report.passed(format!("{path}: the runner's own rules hold"));
             // Its report's `warning:` lines (the state filesystem), as its `--check-config` prints them.
             for line in lines
                 .iter()
                 .filter_map(|l| l.strip_prefix("warning: ").map(|w| format!("{path}: {w}")))
             {
-                report.warning(line);
+                report.warning(path, line);
             }
             Loaded::There(cfg)
         }
@@ -794,14 +851,14 @@ fn own_check_runner(path: &str, unused: Option<&str>, report: &mut Report) -> Lo
                 .iter()
                 .any(|p| p.starts_with("cap_front is not set:"));
             for p in problems {
-                report.error(with_path(path, &p));
+                report.error(path, with_path(path, &p));
             }
             if front {
-                report.note(format!(
+                report.note(Some(path), format!(
                     "{path}: cap_front's default was looked for in the installed runner's directory, {INSTALLED_RUNNER_DIR} (hostside-check is not the runner and does not look beside itself); set cap_front to name the file if it is elsewhere"
                 ));
             }
-            report.skipped_note(format!("{path}: the checks that need the runner's file were skipped: it did not pass its own check"));
+            report.skipped_note(Some(path), format!("{path}: the checks that need the runner's file were skipped: it did not pass its own check"));
             Loaded::Failed
         }
     }
@@ -821,7 +878,7 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
         report,
     ) else {
         if let Some(flag) = conf_dir_flag {
-            report.note(format!("--gateway-conf-dir {flag} was not used: the gateway's file is not there"));
+            report.note(None, format!("--gateway-conf-dir {flag} was not used: the gateway's file is not there"));
         }
         return Loaded::Missing;
     };
@@ -838,10 +895,10 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
                 if dir.contains('\0') {
                     // What the host's own check says of it: its metadata call refuses a NUL at once.
                     let why = std::fs::symlink_metadata(dir).err().map_or_else(String::new, |e| e.to_string());
-                    report.error(format!("{path}: {dir}: {why}"));
-                    report.skipped_note(format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
+                    report.error(path, format!("{path}: {dir}: {why}"));
+                    report.skipped_note(Some(path), format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
                     if let Some(flag) = conf_dir_flag {
-                        report.note(format!("--gateway-conf-dir {flag} was not used: the file's conf_dir is refused before any fragment is read"));
+                        report.note(None, format!("--gateway-conf-dir {flag} was not used: the file's conf_dir is refused before any fragment is read"));
                     }
                     return Loaded::Failed;
                 }
@@ -854,7 +911,7 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
                     // Said when the directory could be listed, whether or not a fragment then failed:
                     // nothing is said of a directory that could not be.
                     if listed {
-                        report.note(format!(
+                        report.note(Some(path), format!(
                             "{path}: the gateway's fragments are taken from {flag} (--gateway-conf-dir), in place of the conf_dir {dir} the file names; their owner and mode are not looked at"
                         ));
                         report.paths.push("the gateway's file (owner) and its fragments (owner and mode)".to_string());
@@ -864,7 +921,7 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
                     loaded
                 }
                 (Some(dir), None) => {
-                    report.skipped_note(format!(
+                    report.skipped_note(Some(path), format!(
                         "{path}: conf_dir {dir}: its fragments were not read off-host, so this file was not checked at all: its own rules and every comparison that needs it (the grants against its menu, the capability sockets) were skipped"
                     ));
                     report.paths.push("the gateway's file's conf_dir".to_string());
@@ -874,10 +931,10 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
                 (None, flag) => {
                     if let Some(flag) = flag {
                         if table.is_some() && key.is_none() {
-                            report.error(format!("{path}: --gateway-conf-dir {flag}: the file names no conf_dir, so there is nothing for the directory to stand in for"));
+                            report.error(path, format!("{path}: --gateway-conf-dir {flag}: the file names no conf_dir, so there is nothing for the directory to stand in for"));
                         } else {
                             // Not TOML, or a conf_dir that is no string: the file's own error is the one.
-                            report.note(format!("--gateway-conf-dir {flag} was not used: the gateway's file is not TOML with a conf_dir that is a string"));
+                            report.note(None, format!("--gateway-conf-dir {flag} was not used: the gateway's file is not TOML with a conf_dir that is a string"));
                         }
                     }
                     report.paths.push("the gateway's file (owner and mode)".to_string());
@@ -889,28 +946,28 @@ fn own_check_gateway(path: &str, gateway_uid: u32, conf_dir_flag: Option<&str>, 
     };
     match loaded {
         Ok(cfg) => {
-            println!(
-                "ok: {path}: the gateway's own rules hold ({} capabilities, {} upstreams)",
+            report.passed(format!(
+                "{path}: the gateway's own rules hold ({} capabilities, {} upstreams)",
                 cfg.capabilities.len(),
                 cfg.upstreams.len()
-            );
+            ));
             for line in &cfg.warnings {
-                report.warning(line.clone());
+                report.warning(path, line.clone());
             }
             // The two warnings its `--check-config` prints from here: said shorter.
             for name in hostside_gateway::net::Net::private(&cfg.upstreams) {
-                report.warning(format!("{path}: upstreams.{name} sets allow_private: reached without the address rule, and perhaps without TLS"));
+                report.warning(path, format!("{path}: upstreams.{name} sets allow_private: reached without the address rule, and perhaps without TLS"));
             }
             for name in cfg.pulls_without_head_key() {
-                report.warning(format!("{path}: capabilities.{name} opens pull requests without github_pull_head_key: a caller may open one from any branch"));
+                report.warning(path, format!("{path}: capabilities.{name} opens pull requests without github_pull_head_key: a caller may open one from any branch"));
             }
             Loaded::There(cfg)
         }
         Err(problems) => {
             for p in problems {
-                report.error(with_path(path, &p));
+                report.error(path, with_path(path, &p));
             }
-            report.skipped_note(format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
+            report.skipped_note(Some(path), format!("{path}: the checks that need the gateway's file were skipped: it did not pass its own check"));
             Loaded::Failed
         }
     }

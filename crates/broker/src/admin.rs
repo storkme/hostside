@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const AUDIT_USAGE: &str = "usage: hostsided audit [--config PATH] [--client A] [--sandbox NAME] [--kind K] [--since 1h|2d|ISO] [--json]";
-pub const PS_USAGE: &str = "usage: hostsided ps [--config PATH]";
+pub const PS_USAGE: &str = "usage: hostsided ps [--config PATH] [--json]";
 
 /// `--config`, else the default.
 fn config_arg(f: &std::collections::BTreeMap<String, String>) -> String {
@@ -601,23 +601,29 @@ pub fn table(rows: &[AuditRow]) -> String {
     out
 }
 
-/// The rows as JSON lines, oldest first. serde_json escapes the C0 controls;
-/// DEL, C1's and the bidirectional overrides are escaped here too, as JSON
-/// takes them.
+/// The rows as JSON lines, oldest first.
 pub fn json_lines(rows: &[AuditRow]) -> String {
     let mut out = String::new();
     for r in rows {
         let v = json!({"id": r.id, "at": rfc3339_ms(r.at), "at_ms": r.at, "client": r.client, "sandbox": r.sandbox, "kind": r.kind, "details": r.details});
-        for c in v.to_string().chars() {
-            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || bidi {
-                out += &format!("\\u{:04x}", c as u32);
-            } else {
-                out.push(c);
-            }
-        }
-        out.push('\n');
+        out += &json_line(&v);
     }
+    out
+}
+
+/// `v` as one line of JSON that a terminal shows as text: serde_json escapes the C0 controls;
+/// DEL, C1's and the bidirectional overrides are escaped here too, as JSON takes them.
+fn json_line(v: &Value) -> String {
+    let mut out = String::new();
+    for c in v.to_string().chars() {
+        let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || bidi {
+            out += &format!("\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
     out
 }
 
@@ -629,7 +635,7 @@ pub fn json_lines(rows: &[AuditRow]) -> String {
 /// list beside it when the runner answers (it admits the broker's uid alone:
 /// run it as that user to see them).
 pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
-    let f = flags(args, &["--config"], PS_USAGE)?;
+    let f = flags(args, &["--config", "--json"], PS_USAGE)?;
     let config = config_arg(&f);
     let config = config.as_str();
     let (cfg, conn) = open(config)?;
@@ -647,12 +653,65 @@ pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
         };
         live.insert(name.clone(), listed);
     }
+    if f.contains_key("--json") {
+        return ps_json(&conn, &live);
+    }
     ps_text(&conn, &cfg, &live, now_ms)
 }
 
-/// `ps`'s text, from the table and the runners' lists as they came.
-pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<BTreeMap<String, runner::Guest>, String>>, now_ms: i64) -> Result<String, String> {
-    type Sandbox = (i64, String, String, String, String, bool, i64, Option<i64>, Option<i64>, i64, Option<String>, Option<String>, Option<String>);
+/// Each runner's guests by id, or why there is no list.
+type Live = BTreeMap<String, Result<BTreeMap<String, runner::Guest>, String>>;
+
+/// A sandbox that holds a guest, as the table has it.
+struct PsSandbox {
+    client: String,
+    name: String,
+    status: String,
+    profiles: Vec<String>,
+    allow: Vec<String>,
+    persistent: bool,
+    held: bool,
+    protected: bool,
+    vcpus: i64,
+    mem: Option<i64>,
+    disk: Option<i64>,
+    last_used: i64,
+    vm: Option<String>,
+    runner: Option<String>,
+    commands: Vec<PsCommand>,
+}
+
+/// One of its running commands. `run` is from the audit: as root, and the argv; `None` with no row.
+struct PsCommand {
+    id: String,
+    started_ms: Option<i64>,
+    detached: bool,
+    run: Option<(bool, Vec<String>)>,
+}
+
+/// What a sandbox's runner says of its guest.
+enum OnRunner<'a> {
+    Guest(&'a runner::Guest),
+    /// The runner's list has no such guest.
+    Missing,
+    /// The runner gave no list.
+    NoList,
+    /// There is no guest or no runner to ask about.
+    NotAsked,
+}
+
+impl PsSandbox {
+    fn on_runner<'a>(&self, live: &'a Live) -> OnRunner<'a> {
+        match (self.runner.as_deref().and_then(|r| live.get(r)), &self.vm) {
+            (Some(Ok(guests)), Some(vm)) => guests.get(vm).map_or(OnRunner::Missing, OnRunner::Guest),
+            (Some(Err(_)), _) => OnRunner::NoList,
+            _ => OnRunner::NotAsked,
+        }
+    }
+}
+
+/// The sandboxes `ps` lists, by client, in the order they were made.
+fn ps_sandboxes(conn: &Connection) -> Result<Vec<PsSandbox>, String> {
     let allow_col = if has_column(conn, "sandboxes", "names") { "names" } else { "NULL" };
     let mut st = conn
         .prepare(&format!(
@@ -660,69 +719,133 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
              FROM sandboxes WHERE status IN ('starting','running','stopped') ORDER BY agent, id"
         ))
         .map_err(|e| e.to_string())?;
-    let rows: Vec<Sandbox> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)))
+    let mut rows: Vec<(i64, PsSandbox)> = st
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                PsSandbox {
+                    client: r.get(1)?,
+                    name: r.get(2)?,
+                    status: r.get(3)?,
+                    profiles: crate::profiles::decode(&r.get::<_, String>(4)?),
+                    allow: crate::profiles::decode_names(r.get::<_, Option<String>>(12)?.as_deref()),
+                    persistent: r.get(5)?,
+                    held: false,
+                    protected: false,
+                    vcpus: r.get(6)?,
+                    mem: r.get(7)?,
+                    disk: r.get(8)?,
+                    last_used: r.get(9)?,
+                    vm: r.get(10)?,
+                    runner: r.get(11)?,
+                    commands: Vec::new(),
+                },
+            ))
+        })
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
     let audited = has_table(conn, "audit")?;
-    let mut out = String::new();
-    let head = ["CLIENT", "SANDBOX", "STATUS", "PROFILE", "VCPUS", "MEM_MB", "DISK_MB", "LAST USED", "ON ITS RUNNER"].map(String::from);
-    let mut lines: Vec<([String; 9], Vec<String>)> = Vec::new();
-    for (id, client, name, status, profile, persistent, vcpus, mem, disk, last_used, vm, on, allow) in &rows {
-        let runner_says = match (on.as_deref().and_then(|r| live.get(r)), vm) {
-            (Some(Ok(guests)), Some(vm)) => match guests.get(vm) {
-                Some(g) => {
-                    let mut s = clean(&g.state);
-                    if let Some(d) = g.deadline_ms.filter(|_| g.running()) {
-                        s += &format!(", deadline in {}", duration((d - now_ms).max(0)));
-                    }
-                    s += &format!(", {} MiB used", g.disk_used_bytes >> 20);
-                    s
-                }
-                None => "missing".into(),
-            },
-            (Some(Err(_)), _) => "?".into(),
-            _ => "-".into(),
-        };
-        let (held, protected): (i64, i64) = conn
-            .query_row("SELECT held, protected FROM sandboxes WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap_or((0, 0));
-        let mut shown_status = if *persistent && status == "stopped" { "stopped (kept)".to_string() } else { status.clone() };
-        if held == 1 {
-            shown_status += ", HELD";
-        }
-        if protected == 1 {
-            shown_status += ", PROTECTED";
-        }
-        let mut cmds = Vec::new();
+    for (id, s) in rows.iter_mut().map(|(id, s)| (*id, s)) {
+        (s.held, s.protected) = conn
+            .query_row("SELECT held, protected FROM sandboxes WHERE id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)? == 1, r.get::<_, i64>(1)? == 1)))
+            .unwrap_or((false, false));
         let mut cst = conn
             .prepare("SELECT id, started_ms, kind FROM commands WHERE sandbox = ?1 AND status = 'running' ORDER BY rowid")
             .map_err(|e| e.to_string())?;
-        let running: Vec<(String, Option<i64>, Option<String>)> = cst
-            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        s.commands = cst
+            .query_map(params![id], |r| Ok(PsCommand { id: r.get(0)?, started_ms: r.get(1)?, detached: r.get::<_, Option<String>>(2)?.as_deref() == Some("detached"), run: None }))
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
-        for (cid, started, kind) in running {
-            let age = started.map(|s| duration((now_ms - s).max(0))).unwrap_or_else(|| "?".into());
-            let argv: Option<String> = if audited {
-                conn.query_row("SELECT details FROM audit WHERE cmd = ?1 AND kind = 'command' ORDER BY id DESC LIMIT 1", params![cid], |r| r.get::<_, String>(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?
-                    .and_then(|d| serde_json::from_str::<Value>(&d).ok())
-                    .and_then(|d| {
-                        let a = d["argv"].as_array()?.iter().map(|w| word(w.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" ");
-                        Some(if d["root"] == true { format!("[root] {a}") } else { a })
-                    })
-            } else {
-                None
+        for c in s.commands.iter_mut().filter(|_| audited) {
+            c.run = conn
+                .query_row("SELECT details FROM audit WHERE cmd = ?1 AND kind = 'command' ORDER BY id DESC LIMIT 1", params![c.id], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                .and_then(|d| Some((d["root"] == true, d["argv"].as_array()?.iter().map(|w| w.as_str().unwrap_or("").to_string()).collect())));
+        }
+    }
+    Ok(rows.into_iter().map(|(_, s)| s).collect())
+}
+
+/// `ps --json`: one object, `sandboxes` (SPEC.md, *The admin commands*), every key always there.
+pub fn ps_json(conn: &Connection, live: &Live) -> Result<String, String> {
+    let sandboxes: Vec<Value> = ps_sandboxes(conn)?
+        .iter()
+        .map(|s| {
+            let guest = |state: &str| json!({"state": state, "deadline": null, "disk_used_bytes": null});
+            let on_runner = match s.on_runner(live) {
+                OnRunner::Guest(g) => json!({
+                    "state": g.state,
+                    "deadline": g.deadline_ms.filter(|_| g.running()).map(|d| rfc3339(d / 1000)),
+                    "disk_used_bytes": g.disk_used_bytes,
+                }),
+                OnRunner::Missing => guest("missing"),
+                OnRunner::NoList => guest("unknown"),
+                OnRunner::NotAsked => Value::Null,
             };
-            cmds.push(format!("    {}  running {age}  {}  {}", clean(&cid), if kind.as_deref() == Some("detached") { "detached" } else { "attached" }, argv.unwrap_or_else(|| "(no audit row)".into())));
+            let commands: Vec<Value> = s
+                .commands
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id, "started": c.started_ms.map(|ms| rfc3339(ms / 1000)), "detached": c.detached,
+                        "root": c.run.as_ref().map(|r| r.0), "argv": c.run.as_ref().map(|r| &r.1),
+                    })
+                })
+                .collect();
+            json!({
+                "client": s.client, "name": s.name, "status": s.status, "profiles": s.profiles, "allow": s.allow,
+                "persistent": s.persistent, "held": s.held, "protected": s.protected,
+                "vcpus": s.vcpus, "mem_mib": s.mem, "disk_mib": s.disk, "last_used": rfc3339(s.last_used),
+                "runner": s.runner, "on_runner": on_runner, "commands": commands,
+            })
+        })
+        .collect();
+    Ok(json_line(&json!({"sandboxes": sandboxes})))
+}
+
+/// `ps`'s text, from the table and the runners' lists as they came.
+pub fn ps_text(conn: &Connection, cfg: &Config, live: &Live, now_ms: i64) -> Result<String, String> {
+    let rows = ps_sandboxes(conn)?;
+    let mut out = String::new();
+    let head = ["CLIENT", "SANDBOX", "STATUS", "PROFILE", "VCPUS", "MEM_MB", "DISK_MB", "LAST USED", "ON ITS RUNNER"].map(String::from);
+    let mut lines: Vec<([String; 9], Vec<String>)> = Vec::new();
+    for r in &rows {
+        let runner_says = match r.on_runner(live) {
+            OnRunner::Guest(g) => {
+                let mut s = clean(&g.state);
+                if let Some(d) = g.deadline_ms.filter(|_| g.running()) {
+                    s += &format!(", deadline in {}", duration((d - now_ms).max(0)));
+                }
+                s += &format!(", {} MiB used", g.disk_used_bytes >> 20);
+                s
+            }
+            OnRunner::Missing => "missing".into(),
+            OnRunner::NoList => "?".into(),
+            OnRunner::NotAsked => "-".into(),
+        };
+        let mut shown_status = if r.persistent && r.status == "stopped" { "stopped (kept)".to_string() } else { r.status.clone() };
+        if r.held {
+            shown_status += ", HELD";
+        }
+        if r.protected {
+            shown_status += ", PROTECTED";
+        }
+        let mut cmds = Vec::new();
+        for c in &r.commands {
+            let age = c.started_ms.map(|s| duration((now_ms - s).max(0))).unwrap_or_else(|| "?".into());
+            let argv = c.run.as_ref().map(|(root, argv)| {
+                let a = argv.iter().map(|w| word(w)).collect::<Vec<_>>().join(" ");
+                if *root { format!("[root] {a}") } else { a }
+            });
+            cmds.push(format!("    {}  running {age}  {}  {}", clean(&c.id), if c.detached { "detached" } else { "attached" }, argv.unwrap_or_else(|| "(no audit row)".into())));
         }
         let opt = |v: &Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
         lines.push((
-            [clean(client), clean(name), shown_status, clean(&crate::profiles::network_text(&crate::profiles::decode(profile), &crate::profiles::decode_names(allow.as_deref()))), vcpus.to_string(), opt(mem), opt(disk), rfc3339(*last_used), runner_says],
+            [clean(&r.client), clean(&r.name), shown_status, clean(&crate::profiles::network_text(&r.profiles, &r.allow)), r.vcpus.to_string(), opt(&r.mem), opt(&r.disk), rfc3339(r.last_used), runner_says],
             cmds,
         ));
     }
@@ -801,14 +924,14 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &BTreeMap<String, Result<B
                 }
             }
         };
-        for (i, (client, (l, cmds))) in rows.iter().map(|r| &r.1).zip(&lines).enumerate() {
+        for (i, (client, (l, cmds))) in rows.iter().map(|r| &r.client).zip(&lines).enumerate() {
             flush(&mut out, Some(client), &mut after);
             out += &row(l);
             for c in cmds {
                 out += c;
                 out.push('\n');
             }
-            let last = rows.get(i + 1).is_none_or(|n| &n.1 != client);
+            let last = rows.get(i + 1).is_none_or(|n| &n.client != client);
             if last {
                 for l in after.remove(client).unwrap_or_default() {
                     out += &l;

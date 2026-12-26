@@ -251,6 +251,11 @@ impl Finding {
         self.level == Level::Error
     }
 
+    /// The path of the file it is in, as [`Finding::line`] writes it.
+    pub fn file_path(&self, files: &Files<'_>) -> String {
+        files.of(self.file).display().to_string()
+    }
+
     /// `error: <file>: <key>: <sentence>`: the daemons' own line (`hostsided:
     /// <file>: <problem>`), with the key between.
     pub fn line(&self, files: &Files<'_>) -> String {

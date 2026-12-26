@@ -113,6 +113,12 @@ different user:</p>
 the one that sees a grant off the menu, a runner socket the broker does not
 name or a size the runner refuses; <code>sudo scripts/install.sh --check</code> runs
 the four.</p>
+<p><code>hostside-check --json</code> prints one object in place of its lines, with the same
+exit status: <code>{"ok": true, "findings": [{"level": "warning", "file": "/etc/hostside/config.toml", "message": "..."}]}</code>. <code>ok</code> is false when there is an
+error. <code>level</code> is <code>error</code>, <code>warning</code> or <code>note</code>, and a note may say what was not
+checked. <code>file</code> is <code>null</code> for a finding that is in no file. A file that cannot be
+read or is not TOML (exit 2) is an error in it, and is said on stderr too. A
+wrong argument prints no object. <code>--tmpfiles</code> does not take it.</p>
 <p>On a machine that is not the host (the laptop the files are written on, a CI
 job) the fourth fails for reasons that are no mistake in the files: <code>no such user "chatbot"</code>, a kernel that is not there or is <code>Permission denied</code>.
 <code>hostside-check --off-host --broker … --runner … --gateway … --gateway-conf-dir DIR</code> reads and

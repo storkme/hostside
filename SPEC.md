@@ -4722,7 +4722,7 @@ runner's list in `ps` answers the broker's uid alone.
   (`profile deps-rust+github`; a change `github -> deps-rust+github`), and
   a sandbox's own hosts after them, each after a `+` (`profile
   github+api.example.com`; a change `github+api.example.com -> github`).
-- `hostsided ps [--config PATH]`: every client's sandboxes that hold a
+- `hostsided ps [--config PATH] [--json]`: every client's sandboxes that hold a
   guest (starting, running, stopped and kept), with status, profile (a
   list joined by `+`, then its own hosts each after a `+`), vCPUs,
   sizes and last use, and under each its running commands with their age
@@ -4734,6 +4734,17 @@ runner's list in `ps` answers the broker's uid alone.
   environment: its name, build, disk size, and beside it what its runner's
   list says of its disk (`sealed`, the disk used; `missing`, or `?`); and a
   line per disk awaiting deletion, with its age.
+  `--json` prints one object, `{"sandboxes": [...]}`, the same sandboxes in
+  the same order: `client`, `name`, `status`, `profiles`, `allow`,
+  `persistent`, `held`, `protected`, `vcpus`, `mem_mib`, `disk_mib`,
+  `last_used`, `runner`, `on_runner` and `commands`, every key always there.
+  `on_runner` is what the runner's list says: `state` (the guest's, or
+  `missing`, or `unknown` when the runner did not answer), `deadline` (`null`
+  unless it runs) and `disk_used_bytes`; it is `null` where there is no guest
+  or no such runner to ask. A command has `id`, `started`, `detached`, `root`
+  and `argv` (the last two `null` with no audit row). The environments, the
+  disks awaiting deletion and the runners' lines are not in it;
+  `hostsided control ls --json` lists environments.
 
 Every string of a client's or a guest's is printed with its control
 characters and bidirectional overrides escaped (`\u{1b}`), so a row cannot

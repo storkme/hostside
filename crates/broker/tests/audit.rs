@@ -741,6 +741,16 @@ async fn the_admin_commands_read_it_beside_the_running_broker() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 2);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided")).args(["ps", "--config", h.config.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&a), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hostsided")).args(["ps", "--json", "--config", h.config.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let of = |name: &str| v["sandboxes"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap_or_else(|| panic!("{name}: {v}")).clone();
+    assert_eq!((of(&a)["client"].as_str(), of(&b)["client"].as_str()), (Some(lib), Some(assistant)));
+    assert_eq!((&of(&a)["mem_mib"], &of(&a)["disk_mib"]), (&json!(512), &json!(2048)));
+    let running: Vec<Value> = [of(&a), of(&b)].iter().flat_map(|s| s["commands"].as_array().unwrap().clone()).collect();
+    assert_eq!(running.len(), 1, "{v}");
+    assert_eq!((&running[0]["argv"][0], &running[0]["detached"], &running[0]["root"]), (&json!("yes"), &json!(true), &json!(false)), "{v}");
+    assert!(running[0]["started"].as_str().unwrap().ends_with('Z') && running[0]["id"].is_string(), "{v}");
     // The broker goes on writing beside them.
     h.call(lib, "POST", &sb(&a, "/commands"), Some(json!({"command": "true"}))).await;
     assert_eq!(admin::audit(&args(&["--kind", "command"]), hostsided::now_ms()).unwrap().lines().count(), 1 + 5);

@@ -409,6 +409,7 @@ sudo /opt/hostside/hostsided audit             # audit rows, newest last; connec
 sudo /opt/hostside/hostsided audit --client mybot --kind command --since 2h
 sudo /opt/hostside/hostsided audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
 sudo -u hostside /opt/hostside/hostsided ps   # sandboxes, running commands, the runner's own list
+sudo -u hostside /opt/hostside/hostsided ps --json | jq '.sandboxes[].name'
 ```
 
 `--since` takes `30m`, `2h`, `2d`, `1w` or a UTC time (`2026-11-29`,

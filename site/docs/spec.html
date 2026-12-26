@@ -4287,7 +4287,7 @@ carries the same details. A <code>profile</code> row's WHAT prints a list
 of profiles as its names joined by <code>+</code>, where one name was
 (<code>profile deps-rust+github</code>; a change <code>github -&gt; deps-rust+github</code>), and
 a sandbox's own hosts after them, each after a <code>+</code> (<code>profile github+api.example.com</code>; a change <code>github+api.example.com -&gt; github</code>).</li>
-<li><code>hostsided ps [--config PATH]</code>: every client's sandboxes that hold a
+<li><code>hostsided ps [--config PATH] [--json]</code>: every client's sandboxes that hold a
 guest (starting, running, stopped and kept), with status, profile (a
 list joined by <code>+</code>, then its own hosts each after a <code>+</code>), vCPUs,
 sizes and last use, and under each its running commands with their age
@@ -4298,7 +4298,18 @@ in <code>hostsided control ls</code> and not here: this lists only the starting,
 and stopped ones. Under each client, after its sandboxes, a line per
 environment: its name, build, disk size, and beside it what its runner's
 list says of its disk (<code>sealed</code>, the disk used; <code>missing</code>, or <code>?</code>); and a
-line per disk awaiting deletion, with its age.</li>
+line per disk awaiting deletion, with its age.
+<code>--json</code> prints one object, <code>{"sandboxes": [...]}</code>, the same sandboxes in
+the same order: <code>client</code>, <code>name</code>, <code>status</code>, <code>profiles</code>, <code>allow</code>,
+<code>persistent</code>, <code>held</code>, <code>protected</code>, <code>vcpus</code>, <code>mem_mib</code>, <code>disk_mib</code>,
+<code>last_used</code>, <code>runner</code>, <code>on_runner</code> and <code>commands</code>, every key always there.
+<code>on_runner</code> is what the runner's list says: <code>state</code> (the guest's, or
+<code>missing</code>, or <code>unknown</code> when the runner did not answer), <code>deadline</code> (<code>null</code>
+unless it runs) and <code>disk_used_bytes</code>; it is <code>null</code> where there is no guest
+or no such runner to ask. A command has <code>id</code>, <code>started</code>, <code>detached</code>, <code>root</code>
+and <code>argv</code> (the last two <code>null</code> with no audit row). The environments, the
+disks awaiting deletion and the runners' lines are not in it;
+<code>hostsided control ls --json</code> lists environments.</li>
 </ul>
 <p>Every string of a client's or a guest's is printed with its control
 characters and bidirectional overrides escaped (<code>\u{1b}</code>), so a row cannot

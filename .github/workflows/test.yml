@@ -1,6 +1,7 @@
 # CI, on every pull request and every push to main, in one job: the scrub
 # check (no real host, address, email or secret lands in the repository; see
 # scrub/README.md), the changelog check, the site build's check and tests,
+# the one-line installer's test (scripts/test_oneline.sh),
 # then the workspace's tests, the guest agent's static (musl) build, as
 # image/build.sh builds it, and a compile check of the `hostside` CLI, the runner, the proxy, the gateway front and the VM helper for macOS
 # (aarch64-apple-darwin; type-checks only, nothing links or runs there) and of the
@@ -82,6 +83,9 @@ jobs:
         run: python3 scripts/site/build.py --check
       - if: steps.reuse.outputs.reuse != 'true'
         run: python3 -m unittest scripts/site/test_build.py
+      # Not only with the Rust steps: the script it tests is under site/.
+      - if: steps.reuse.outputs.reuse != 'true'
+        run: scripts/test_oneline.sh
       - if: steps.changes.outputs.rust == 'true'
         run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin
       # Cargo's registry and target dir, keyed on the toolchain and Cargo.lock,

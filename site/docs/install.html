@@ -357,6 +357,39 @@ a log under <code>/var/log</code>, as with <code>--starter</code> above, and <co
 the runner does, from Ubuntu's own minimal image. It carries out <code>image/Dockerfile</code> on a new disk, which
 becomes the guest image, and is gone when the build ends, by a failure, Ctrl-C or a TERM too.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>memory</td><td>1280 MiB free, or it refuses: 1024 for the VM and 256 beside it. It takes up to 4 CPUs and 4096 MiB where the machine has them free</td></tr><tr><td>disk</td><td>4.5 GiB free on the filesystem of <code>/var/lib</code> (3 GiB with <code>--without rust</code>), the installed copy included. Where the download is on another filesystem, 2.5 GiB there and 2 GiB on the download's (1.75 and 1.25)</td></tr><tr><td>where</td><td><code>/var/lib/hostside-image-build</code>, root's, removed at the end; one build at a time. As for <code>/var/lib/hostside-runner</code>, that filesystem may not be mounted <code>nodev</code> or <code>noexec</code></td></tr><tr><td>uids</td><td>the VM runs as 909999 and its proxy as 919999, or as 1900009999 and 1910009999 where one of the first two is a user's, a group's, in <code>/etc/subuid</code> or <code>/etc/subgid</code>, in the installed runner's ranges or a running process's. Where neither pair is free it refuses and says who has them. Sandboxes may run meanwhile</td></tr><tr><td>network</td><td>this host's own DNS and routes, over https. <strong>Not through an HTTP proxy</strong>: a host whose only way out is one cannot build the image. The two Ubuntu files come from <code>cloud-images.ubuntu.com</code> and <code>cdimage.ubuntu.com</code>, into the cache, checked against SHA-256s pinned in <code>image/guest/pins.sh</code>. The VM reaches <code>archive.ubuntu.com</code> and <code>security.ubuntu.com</code> (on arm64 <code>ports.ubuntu.com</code>), <code>nodejs.org</code>, <code>registry.npmjs.org</code> and <code>static.rust-lang.org</code>, and nothing else. One that does not answer is named</td></tr></tbody></table></div>
+<h3 id="one-line">One line</h3>
+<p><em>From 0.5.0: 0.4.0's installer needs Docker, as above.</em></p>
+<pre tabindex="0"><code class="language-sh">curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh
+curl -fsSL https://hostside.dev/install.sh <span class="hl-punct">|</span> sh -s -- --without rust   <span class="hl-comment"># arguments go to install.sh</span>
+</code></pre>
+<p><a href="https://github.com/storkme/hostside/blob/main/site/install.sh">The script</a> is short; read it first if you like. Run it as
+yourself, without <code>sudo</code>. It:</p>
+<ul>
+<li>stops, before any download, where the machine is not Linux on x86-64 or
+arm64, or lacks <code>/dev/kvm</code>, a running systemd, <code>sudo</code>, <code>curl</code>, <code>tar</code>, <code>gzip</code>,
+<code>sha256sum</code> or an absolute <code>HOME</code>;</li>
+<li>takes the latest release, or the one <code>HOSTSIDE_VERSION</code> names
+(<code>curl ... | HOSTSIDE_VERSION=X.Y.Z sh</code>);</li>
+<li>downloads the tarball and <code>SHA256SUMS</code> over https, checks the one against the
+other and unpacks to <code>~/.local/share/hostside/hostside-VERSION-ARCH</code> (under
+<code>$XDG_DATA_HOME</code> when that is an absolute path). A download already there is
+used again;</li>
+<li>says what it will run, then runs <code>sudo scripts/install.sh --starter</code>, or
+plain <code>install.sh</code> (an upgrade, which leaves restarting the services to you)
+where the host is set up: a <code>config.toml</code> or <code>runner.toml</code> in
+<code>/etc/hostside</code>, a gateway's <code>config.toml</code>, or lines of your own in
+<code>hostside-clients.conf</code>. Where <code>/etc/hostside</code> or <code>/etc/hostside-gateway</code> is
+there, it asks with <code>sudo</code> whether a config is in it before it downloads.
+<code>--check</code>, <code>--uninstall</code> and <code>--root</code> go to plain <code>install.sh</code>, with no such
+question;</li>
+<li>installs no package and edits no shell profile.</li>
+</ul>
+<p>Keep the unpacked directory: it is what uninstalls. As root (a root shell, or
+<code>sudo sh</code>) it upgrades, but refuses a first install, which needs a user to set
+up for.</p>
+<p>The checksum file comes from the same release as the tarball, so it finds a
+damaged download, not a replaced release. To check who built a release, use
+<code>gh attestation verify</code> as above.</p>
 <h3 id="without-rust">Without Rust</h3>
 <p>The guest image holds a Rust toolchain, about 640 MB of its 1.6 GB. If your
 sandboxes never build Rust, leave it out:</p>
@@ -636,6 +669,7 @@ touched.</p>
 <li class="toc-2"><a href="#1-the-short-path">1. The short path</a></li>
 <li class="toc-3"><a href="#starter">--starter</a></li>
 <li class="toc-3"><a href="#from-a-release-download">From a release download</a></li>
+<li class="toc-3"><a href="#one-line">One line</a></li>
 <li class="toc-3"><a href="#without-rust">Without Rust</a></li>
 <li class="toc-2"><a href="#2-what-the-script-does">2. What the script does</a></li>
 <li class="toc-2"><a href="#3-upgrading">3. Upgrading</a></li>

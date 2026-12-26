@@ -253,6 +253,8 @@ One thing applies today and to both: the kernel is a Firecracker **CI artifact**
 
 ## 8. Not doing
 
+*2026-12-26: the owner reopened the first line's `curl | sh`. `site/install.sh` is that script ([install.md](../install.md), *One line*).*
+
 - No `curl | sh`, apt repository, `.deb`, `.rpm` or Homebrew.
 - No self-update and no check for updates.
 - No gateway, profiles, budgets, second client or control socket in the starter.

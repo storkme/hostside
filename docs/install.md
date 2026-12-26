@@ -337,6 +337,45 @@ becomes the guest image, and is gone when the build ends, by a failure, Ctrl-C o
 | uids | the VM runs as 909999 and its proxy as 919999, or as 1900009999 and 1910009999 where one of the first two is a user's, a group's, in `/etc/subuid` or `/etc/subgid`, in the installed runner's ranges or a running process's. Where neither pair is free it refuses and says who has them. Sandboxes may run meanwhile |
 | network | this host's own DNS and routes, over https. **Not through an HTTP proxy**: a host whose only way out is one cannot build the image. The two Ubuntu files come from `cloud-images.ubuntu.com` and `cdimage.ubuntu.com`, into the cache, checked against SHA-256s pinned in `image/guest/pins.sh`. The VM reaches `archive.ubuntu.com` and `security.ubuntu.com` (on arm64 `ports.ubuntu.com`), `nodejs.org`, `registry.npmjs.org` and `static.rust-lang.org`, and nothing else. One that does not answer is named |
 
+### One line
+
+*From 0.5.0: 0.4.0's installer needs Docker, as above.*
+
+```sh
+curl -fsSL https://hostside.dev/install.sh | sh
+curl -fsSL https://hostside.dev/install.sh | sh -s -- --without rust   # arguments go to install.sh
+```
+
+[The script](../site/install.sh) is short; read it first if you like. Run it as
+yourself, without `sudo`. It:
+
+- stops, before any download, where the machine is not Linux on x86-64 or
+  arm64, or lacks `/dev/kvm`, a running systemd, `sudo`, `curl`, `tar`, `gzip`,
+  `sha256sum` or an absolute `HOME`;
+- takes the latest release, or the one `HOSTSIDE_VERSION` names
+  (`curl ... | HOSTSIDE_VERSION=X.Y.Z sh`);
+- downloads the tarball and `SHA256SUMS` over https, checks the one against the
+  other and unpacks to `~/.local/share/hostside/hostside-VERSION-ARCH` (under
+  `$XDG_DATA_HOME` when that is an absolute path). A download already there is
+  used again;
+- says what it will run, then runs `sudo scripts/install.sh --starter`, or
+  plain `install.sh` (an upgrade, which leaves restarting the services to you)
+  where the host is set up: a `config.toml` or `runner.toml` in
+  `/etc/hostside`, a gateway's `config.toml`, or lines of your own in
+  `hostside-clients.conf`. Where `/etc/hostside` or `/etc/hostside-gateway` is
+  there, it asks with `sudo` whether a config is in it before it downloads.
+  `--check`, `--uninstall` and `--root` go to plain `install.sh`, with no such
+  question;
+- installs no package and edits no shell profile.
+
+Keep the unpacked directory: it is what uninstalls. As root (a root shell, or
+`sudo sh`) it upgrades, but refuses a first install, which needs a user to set
+up for.
+
+The checksum file comes from the same release as the tarball, so it finds a
+damaged download, not a replaced release. To check who built a release, use
+`gh attestation verify` as above.
+
 ### Without Rust
 
 The guest image holds a Rust toolchain, about 640 MB of its 1.6 GB. If your

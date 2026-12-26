@@ -56,6 +56,7 @@ STEPS=(
   "scripts/toolchain_check.sh"
   "python3 scripts/site/build.py --check"
   "python3 -m unittest scripts/site/test_build.py"
+  "scripts/test_oneline.sh"
   "cargo clippy --workspace --locked --all-targets -- -D warnings"
   "python3 scripts/unsafe_ratchet.py"
   "scripts/tests_in_memory.sh cargo test --workspace --locked --profile ci"

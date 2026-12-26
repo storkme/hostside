@@ -1923,13 +1923,16 @@ as the other call's wait has run out.
 
 ### A guest the broker left
 
-The broker deletes a guest only when it or its client decided to end it. One that its runner had lost
-and lists again, after a wrong `socket` in the broker's config was put right, say, is kept, and the
-broker's log says so once per start, with the guest's id and the runner's name (SPEC.md, *A guest the
-broker left*). Look at what it is before you delete it: its files may be the only copy.
+The broker deletes a guest only when it or its client decided to end it. A kept sandbox's that its
+runner had lost and lists again, after a wrong `socket` in the broker's config was put right, say, comes
+back by itself: the sandbox is `stopped` again, with its files, on `deny-all` and with no grants
+(SPEC.md, *A sandbox that comes back*). Any other is kept on the runner, and the broker's log says so
+once per start, with the guest's id, the runner's name and, for a sandbox's, why it did not come back
+(SPEC.md, *A guest the broker left*). Look at what it is before you delete it: its files may be the only copy.
 
-- The log names a sandbox: its client deletes it, `hostside rm <sandbox>`. That deletes the guest and its
-  disk. A protected sandbox is unprotected first (`hostsided control unprotect <sandbox>`), a held one
+- The log names a sandbox: where `why` is something you can put right (its client is at its limit, or not
+  in the config), it comes back in the pass after you did. To delete it instead, its client runs
+  `hostside rm <sandbox>`, which deletes the guest and its disk. A protected sandbox is unprotected first (`hostsided control unprotect <sandbox>`), a held one
   released (`hostsided control release <sandbox>`).
 - The log names an environment, or nothing: delete the guest at the runner, as the user the runner
   listens for (`listen.uid`, `hostside` as installed), on that runner's socket:
@@ -1940,7 +1943,7 @@ sudo -u hostside curl -i -X DELETE --unix-socket /run/hostside-runner/api.sock h
 
   It answers 204. There is no way back from it.
 
-No command gives such a guest back to its client yet.
+No command makes an environment of such a disk again yet.
 
 ### Security review of 2026-11-29
 

@@ -1806,13 +1806,16 @@ each of its <code>connections</code> pages at a shutdown, 64 of them, <code>read
 guest's turn past its deadline: the deadline's own end takes the turn as soon
 as the other call's wait has run out.</p>
 <h3 id="a-guest-the-broker-left">A guest the broker left</h3>
-<p>The broker deletes a guest only when it or its client decided to end it. One that its runner had lost
-and lists again, after a wrong <code>socket</code> in the broker's config was put right, say, is kept, and the
-broker's log says so once per start, with the guest's id and the runner's name (SPEC.md, <em>A guest the
-broker left</em>). Look at what it is before you delete it: its files may be the only copy.</p>
+<p>The broker deletes a guest only when it or its client decided to end it. A kept sandbox's that its
+runner had lost and lists again, after a wrong <code>socket</code> in the broker's config was put right, say, comes
+back by itself: the sandbox is <code>stopped</code> again, with its files, on <code>deny-all</code> and with no grants
+(SPEC.md, <em>A sandbox that comes back</em>). Any other is kept on the runner, and the broker's log says so
+once per start, with the guest's id, the runner's name and, for a sandbox's, why it did not come back
+(SPEC.md, <em>A guest the broker left</em>). Look at what it is before you delete it: its files may be the only copy.</p>
 <ul>
-<li>The log names a sandbox: its client deletes it, <code>hostside rm &lt;sandbox&gt;</code>. That deletes the guest and its
-disk. A protected sandbox is unprotected first (<code>hostsided control unprotect &lt;sandbox&gt;</code>), a held one
+<li>The log names a sandbox: where <code>why</code> is something you can put right (its client is at its limit, or not
+in the config), it comes back in the pass after you did. To delete it instead, its client runs
+<code>hostside rm &lt;sandbox&gt;</code>, which deletes the guest and its disk. A protected sandbox is unprotected first (<code>hostsided control unprotect &lt;sandbox&gt;</code>), a held one
 released (<code>hostsided control release &lt;sandbox&gt;</code>).</li>
 <li>The log names an environment, or nothing: delete the guest at the runner, as the user the runner
 listens for (<code>listen.uid</code>, <code>hostside</code> as installed), on that runner's socket:</li>
@@ -1820,7 +1823,7 @@ listens for (<code>listen.uid</code>, <code>hostside</code> as installed), on th
 <pre tabindex="0"><code class="language-sh">sudo -u hostside curl -i -X DELETE --unix-socket /run/hostside-runner/api.sock http://runner/v1/vms/<span class="hl-punct">&lt;</span>guest<span class="hl-punct">&gt;</span>
 </code></pre>
 <p>  It answers 204. There is no way back from it.</p>
-<p>No command gives such a guest back to its client yet.</p>
+<p>No command makes an environment of such a disk again yet.</p>
 <h3 id="security-review-of-2026-11-29">Security review of 2026-11-29</h3>
 <p>An independent review of the runner at the commit then current (guests hostile, one
 assumed out of its VMM as its slot's uid) found eight faults; all are taken,

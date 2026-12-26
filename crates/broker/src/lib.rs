@@ -77,7 +77,7 @@ pub mod end {
     /// The guest halted on its own (its notice says `sweep`).
     pub const HALT: &str = "halt";
     /// A guest the runner ran that the table did not count as running,
-    /// ended by the sweep (stopped, or deleted as an orphan).
+    /// stopped by the sweep.
     pub const STRAY: &str = "stray";
     /// The runner no longer had a running sandbox's guest.
     pub const GONE: &str = "gone";
@@ -105,8 +105,8 @@ pub struct App {
     /// Guests on a runner that aren't the broker's, logged once each.
     foreign_seen: Mutex<HashSet<String>>,
     /// Guests of this broker's that nobody decided to end and the sweep leaves on their runner:
-    /// each logged once, and whether its end is dealt with (`sweep::left`).
-    left_seen: Mutex<HashMap<String, bool>>,
+    /// whether each has been logged, and whether its end is dealt with (`sweep::leave`).
+    left_seen: Mutex<HashMap<String, LeftSeen>>,
     /// One lock per sandbox row in use (see `lock`).
     locks: Turns,
     /// One more per sandbox with an upload under way or waiting (see `upload_turn`).
@@ -236,6 +236,14 @@ impl Drop for PlainExec {
         self.app.plain_kills.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.app.end_command(&self.cid, &CommandEnd::Lost);
     }
+}
+
+/// What a broker knows of a guest the sweep left on its runner (`sweep::leave`): whether the log
+/// has said so, and whether its end is dealt with.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LeftSeen {
+    told: bool,
+    settled: bool,
 }
 
 /// What a session's end counts once its rows are committed: the metrics are not rolled
@@ -1037,6 +1045,22 @@ impl App {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a `gone` sandbox whose guest is there again fits among its client's (HS-320): the
+    /// kept ones, or the protected ones for one that is, and those holding a disk.
+    pub(crate) fn check_return_caps(&self, db: &Db, row: &Row) -> Result<(), BrokerError> {
+        if row.protected {
+            self.check_protect_cap(db, &row.client)?;
+        } else {
+            self.check_unprotect_cap(db, &row.client)?;
+        }
+        match self.cfg.workspaces_cap(&row.client) {
+            Some(max) if db.workspaces(&row.client)? >= max => {
+                Err(BrokerError::quota_cap(format!("{} is at its workspaces_max ({max})", row.client), error::cap::WORKSPACES, Some(error::scope::CLIENT)))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Caps for a resume: the running count and the CPU budgets (a resume

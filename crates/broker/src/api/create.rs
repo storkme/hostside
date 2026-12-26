@@ -821,7 +821,7 @@ async fn abandon(app: &App, row: &Row, why: &str) {
     error!(sandbox = %row.name, why, "create abandoned");
     let row = app.row(row.id).unwrap_or_else(|_| row.clone());
     if let Err(e) = app.delete_row(&row, crate::end::CREATE_FAILED).await {
-        warn!(sandbox = %row.name, code = e.code, "an abandoned create could not be deleted; the sweep's orphan rule will");
+        warn!(sandbox = %row.name, code = e.code, "an abandoned create could not be deleted; the sweep deletes it once its row says the create failed, or that it was deleted");
     }
 }
 

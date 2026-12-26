@@ -6,6 +6,7 @@
 //! ack. There are no quota stops: caps refuse new work only.
 
 use crate::db::{EndRecord, Env, Row, LIVE};
+use crate::audit::kind;
 use crate::{end, month, runner, App};
 
 use rusqlite::params;
@@ -169,6 +170,10 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
               "sweep: the row names another runner than the one that listed its guest (a runner renamed in the config?); stopping it where it was seen");
     }
     let Some(r) = app.runners_map().get(&seen.runner) else { return false };
+    if let Err(e) = app.db().stray_found(row.id) {
+        error!(sandbox = %row.name, error = %e, "sweep: writing the table; the guest is stopped by the next pass");
+        return false;
+    }
     // The runner's words are its own (a taken runner could write anything): the log has the
     // shape of the failure alone.
     let g = match r.stop(&seen.guest.id).await {
@@ -237,6 +242,8 @@ async fn stray_end(app: &App, row: &Row, r: &runner::Runner, g: &runner::Guest) 
 /// stop waits for the same turn, so it comes after any start already asked for.
 /// - The stop answers: the lost boot ran (or its interrupted end is now finished). Recorded as
 ///   the sweep records a stray it stopped, the mark cleared in the same transaction.
+///   But a stop that failed though the guest is stopped (HS-316) may have found it so: its boot
+///   is read against the mark, as below.
 /// - `conflict`, and the guest reads `stopped`, its boot past the mark: it ran and ended.
 ///   Recorded, whether or not the runner has a `last_end` for it: the runner writes the two
 ///   together, so a stopped guest without one never gains it, and is a lost usage.
@@ -249,6 +256,15 @@ async fn stray_end(app: &App, row: &Row, r: &runner::Runner, g: &runner::Guest) 
 /// The runner's `started_ms` read against the mark is the runner's clock against the broker's,
 /// as when the broker gives the runner its deadlines on its own clock: accepted.
 pub(crate) async fn settle_boot_asked(app: &App, row: &Row) -> Result<(), Unsettled> {
+    match row.runner.as_deref().and_then(|name| app.runners_map().get(name)) {
+        Some(r) => settle_boot_on(app, row, r).await,
+        None if row.boot_asked_ms.is_none() || row.status == "running" => Ok(()),
+        None => Err(Unsettled::Busy),
+    }
+}
+
+/// [`settle_boot_asked`] on the runner `r`: the row's own, or the one that lists its guest.
+async fn settle_boot_on(app: &App, row: &Row, r: &runner::Runner) -> Result<(), Unsettled> {
     let Some(mark) = row.boot_asked_ms else { return Ok(()) };
     if row.status == "running" {
         // Its boot was recorded: the row's own rules end it.
@@ -257,24 +273,27 @@ pub(crate) async fn settle_boot_asked(app: &App, row: &Row) -> Result<(), Unsett
     if app.db().resuming.contains_key(&row.id) {
         return Err(Unsettled::Busy);
     }
-    let Some(r) = row.runner.as_deref().and_then(|name| app.runners_map().get(name)) else {
-        return Err(Unsettled::Busy);
-    };
     let id = row.vm_id.as_deref().unwrap_or("");
     let failed = |e: runner::RunnerError| {
+        // A `gone` sandbox's guest that is still not there (its client deletes it) is no news.
+        if row.status == "gone" && matches!(&e, runner::RunnerError::Refused { code, .. } if code == "not_found") {
+            return Unsettled::Runner(e);
+        }
         let (category, status) = e.shape();
         warn!(sandbox = %row.name, category, status = status.unwrap_or(0),
               "a boot the broker asked for could not be settled with its runner; its mark is left for the next pass");
         Unsettled::Runner(e)
     };
+    let ran = |g: &runner::Guest| g.started_ms.is_some_and(|started| started >= mark);
     let written = match r.stop(id).await {
-        Ok(g) => stray_stopped(app, row, r, g).await,
+        Ok(g) if !g.stop_failed || ran(&g) => stray_stopped(app, row, r, g).await,
+        Ok(_) => app.db().boot_settled(row.id).is_ok(),
         Err(runner::RunnerError::Refused { code, .. }) if code == "conflict" => {
             let g = r.get(id).await.map_err(failed)?;
             if g.state != "stopped" {
                 return Err(Unsettled::Busy);
             }
-            if g.started_ms.is_some_and(|started| started >= mark) {
+            if ran(&g) {
                 stray_end(app, row, r, &g).await
             } else {
                 app.db().boot_settled(row.id).is_ok()
@@ -375,7 +394,7 @@ async fn pass(app: &Arc<App>, now: i64) {
         }
     }
     let (listed, answered, healths) = list(app).await;
-    reconcile(app, &listed, &answered).await;
+    let returned = reconcile(app, &listed, &answered).await;
     revokes_owed(app, &answered).await;
     // The disks awaiting deletion: a replaced environment's old disk, a deleted one's, whose
     // runner's delete has not yet answered 204 or not_found. The runners where one went have
@@ -387,8 +406,8 @@ async fn pass(app: &Arc<App>, now: i64) {
         app.after_stop(&row).await;
     }
     running(app, now, &answered).await;
-    persistent(app, now).await;
-    reclaim_disk(app, now, &healths, &freed).await;
+    persistent(app, now, &returned).await;
+    reclaim_disk(app, now, &healths, &freed, &listed, &returned).await;
     notices(app, now);
 }
 
@@ -406,18 +425,16 @@ async fn revokes_owed(app: &Arc<App>, answered: &HashSet<String>) {
     crate::control::revoke_owed(app, owed).await;
 }
 
-async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) {
+/// The table and the runners' lists made to agree. The sandboxes it brought back from `gone`.
+async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) -> HashSet<i64> {
     // Read under one hold of the table, so no environment's `PUT` commits between them: its
     // one transaction moves a guest from a live row to an environment (and a replaced one's
     // disk to `disks_to_delete`), and a guest read in neither would be taken for an orphan.
-    let (live, held_gone, envs, owed) = {
+    let (live, envs, owed) = {
         let db = app.db();
         let read = (|| {
             Ok::<_, rusqlite::Error>((
                 db.rows(LIVE, [])?,
-                // A held row whose guest the runner no longer had (`gone`) and now lists
-                // again is the operator's: not an orphan to delete.
-                db.rows("held = 1 AND status = 'gone'", [])?,
                 db.envs_all()?,
                 db.owed(None, None)?,
             ))
@@ -427,7 +444,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             Err(e) => {
                 // Nothing is known, so nothing may be judged an orphan this pass.
                 error!(error = %e, "sweep: reading the table; reconcile left to the next pass");
-                return;
+                return HashSet::new();
             }
         }
     };
@@ -435,7 +452,6 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
     // and the operator*): the orphan rule takes neither.
     let known: HashSet<String> = live
         .iter()
-        .chain(held_gone.iter())
         .filter_map(|r| r.vm_id.clone())
         .chain(envs.iter().map(|e| e.vm_id.clone()))
         .chain(owed.iter().map(|o| o.vm_id.clone()))
@@ -469,55 +485,19 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         }
     }
     // All at once: of several orphans a pass waits for the slowest, not for their sum.
-    let (_, kept) = tokio::join!(
+    let (_, left) = tokio::join!(
         futures_util::future::join_all(orphans.into_iter().map(|(id, seen, row)| orphan(app, id, seen, row))),
         futures_util::future::join_all(left.into_iter().map(|(id, seen, ended)| async move {
             // Bounded, as an orphan's delete is. Cut short, a stop still finishes on the runner,
             // and the next pass records the end. Until then the guest counts as left.
-            tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), leave(app, id, seen, ended)).await.unwrap_or(true)
+            tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), leave(app, id, seen, ended)).await.unwrap_or(Left::Kept)
         })),
     );
 
     app.metrics
         .set("hostside_foreign_sandboxes", &[], foreign);
     app.metrics
-        .set("hostside_left_guests", &[], kept.into_iter().filter(|k| *k).count() as i64);
-    // A held `gone` row whose guest the runner lists running again: the
-    // operator's stop is owed. The guest is stopped, never deleted, and its end
-    // is not counted or ledgered again (the loss counted `gone` when the row
-    // went `gone`).
-    for row in &held_gone {
-        let Some(vm_id) = row.vm_id.as_deref().filter(|v| listed.get(*v).is_some_and(|s| s.guest.running())) else {
-            continue;
-        };
-        let Some((_held, now)) = hold(app, row).await else { continue };
-        if !now.held || now.status != "gone" {
-            continue;
-        }
-        let Some(r) = now.runner.as_deref().and_then(|name| app.runners_map().get(name)) else { continue };
-        // Under the lock, asked for again: only a guest the runner still has running is stopped (one
-        // the list showed may have ended since, and its stop would be refused for a stopped guest).
-        match r.get(vm_id).await {
-            Ok(g) if g.running() => {
-                match r.stop(&g.id).await {
-                    Ok(_) => {
-                        act(app, "stray_stop");
-                        app.capacity_freed(&now.runner.unwrap_or_default());
-                        info!(sandbox = %row.name, "sweep: a held sandbox's guest ran again on its runner; stopped, and kept");
-                    }
-                    Err(e) => {
-                        let (category, status) = e.shape();
-                        warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop a held sandbox's guest; the next pass retries")
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                let (category, status) = e.shape();
-                warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: a held sandbox's guest could not be read; the next pass looks again");
-            }
-        }
-    }
+        .set("hostside_left_guests", &[], left.iter().filter(|l| matches!(l, Left::Kept)).count() as i64);
     for row in live.iter().filter(|r| r.status != "starting" && r.vm_id.is_some()) {
         // Only a runner that answered says anything about its guests.
         let Some(seen) = listed.get(row.vm_id.as_deref().unwrap_or("")) else {
@@ -627,6 +607,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             env_gone(app, env).await;
         }
     }
+    left.into_iter().filter_map(|l| if let Left::Returned(id) = l { Some(id) } else { None }).collect()
 }
 
 /// A guest that ended on the runner's side without the broker (its deadline, a crash, a
@@ -780,8 +761,9 @@ async fn owed_disks(app: &Arc<App>) -> HashSet<String> {
 /// its end is in the audit before the delete, which takes the guest's records with it). One that
 /// runs is stopped first; one an earlier pass stopped, whose end did not commit, is written
 /// from the list's guest, once. Nothing is owed by a guest that never ran (`last_end` null),
-/// nor by a row the client deleted (nothing of its guest is the broker's to ledger: its end
-/// was written at its stop, under the session that ran). A write that fails leaves the guest
+/// nor by a row the client deleted (its end was written at its stop, under the session that ran),
+/// unless the row has the mark of a session not settled: its guest was missing at the delete, or
+/// an earlier pass's stop of it had no answer. A write that fails leaves the guest
 /// and the row as they are for the next pass.
 async fn orphan(app: &Arc<App>, id: &str, seen: &Seen, row: Box<Row>) {
     error!(guest = %id, "orphan: on a runner with this database's tag, and its row says it was ended; deleting it");
@@ -791,6 +773,11 @@ async fn orphan(app: &Arc<App>, id: &str, seen: &Seen, row: Box<Row>) {
     } else if row.status != "deleted" && seen.guest.last_end.is_some() {
         match app.runners_map().get(&seen.runner) {
             Some(r) => stray_end(app, &row, r, &seen.guest).await,
+            None => false,
+        }
+    } else if row.boot_asked_ms.is_some() {
+        match app.runners_map().get(&seen.runner) {
+            Some(r) => settle_boot_on(app, &row, r).await.is_ok(),
             None => false,
         }
     } else {
@@ -812,77 +799,171 @@ async fn orphan(app: &Arc<App>, id: &str, seen: &Seen, row: Box<Row>) {
     }
 }
 
+/// What came of a guest that nobody is recorded to have decided to end ([`leave`]).
+enum Left {
+    /// It stays on its runner, and nothing the client can use names it.
+    Kept,
+    /// Its sandbox, by id, is `stopped` again ([`give_back`]).
+    Returned(i64),
+    /// Settled by another call since the list was read.
+    Settled,
+}
+
 /// A guest with this database's tag that nothing live names, and that nobody is recorded to have
-/// decided to end (HS-317): one whose runner had lost it (its row `gone`), the disk of an
-/// environment removed because its runner no longer had it, or one with no record at all. It
-/// stays on its runner, with an error in the log once per start of the broker that says what it
-/// is and how it is deleted; one that runs is stopped. Its end is recorded as an orphan's is,
-/// where it has a row. Whether it is left: `false` when it was settled since the list was read.
-async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> bool {
-    let Some(r) = app.runners_map().get(&seen.runner) else { return true };
-    let told = app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied();
-    if told == Some(true) && !seen.guest.running() {
-        return true;
-    }
+/// decided to end (HS-317): one whose runner had lost it (its row `gone`, held or not), the disk
+/// of an environment removed because its runner no longer had it, or one with no record at all.
+/// One that runs is stopped, and its end is recorded as an orphan's is, where it has a row. Then
+/// a kept sandbox's is given back to its client where it can be (HS-320). Any other stays on its
+/// runner, with an error in the log once per start of the broker that says what it is, why it
+/// stays and how it is deleted.
+async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> Left {
+    let Some(r) = app.runners_map().get(&seen.runner) else { return Left::Kept };
+    let before = app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or_default();
+    // Whether its end is dealt with, by an earlier pass of this broker's.
+    let mut settled = before.settled && !seen.guest.running();
     let row = match &ended {
         EndRecord::Undecided(row) => Some(row),
         _ => None,
     };
+    if settled && row.is_none_or(|row| cannot_return(app, row, seen).is_some()) {
+        return Left::Kept;
+    }
     // Between calls on the sandbox, and only while its row still says what it said: its client
     // may have deleted it since.
-    let _held = match row {
+    let held = match row {
         Some(row) => {
-            let Some((held, now)) = hold(app, row).await else { return true };
-            if now.status != "gone" || now.held {
-                return false;
+            let Some((held, now)) = hold(app, row).await else { return Left::Kept };
+            if now.status != "gone" {
+                return Left::Settled;
             }
-            Some(held)
+            Some((held, now))
         }
         None => None,
     };
+    let row = held.as_ref().map(|(_, now)| now);
     // Asked for again: the list was read before the table, and it may have gone since.
     let guest = match r.get(id).await {
         Ok(g) => g,
-        Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => return false,
+        Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => return Left::Settled,
         Err(e) => {
             let (category, status) = e.shape();
             warn!(guest = %id, category, status = status.unwrap_or(0), "sweep: a guest with no live row could not be read again; left to the next pass");
-            return true;
+            return Left::Kept;
         }
     };
-    if told.is_none() {
+    if row.is_some() && guest.state == "starting" {
+        // Neither running, to be stopped, nor stopped yet.
+        return Left::Kept;
+    }
+    if !settled || guest.running() {
+        // Its end is recorded only where the row says that it has not been: the mark of a session
+        // not settled (HS-251), which a row that ran when its guest was lost has too. Without
+        // it a stopped guest's last end is an earlier one, charged at its stop, whatever session
+        // the row names since (a refused resume's never ran).
+        settled = match row {
+            Some(row) if row.boot_asked_ms.is_some() => settle_boot_on(app, row, r).await.is_ok(),
+            Some(row) if guest.running() => stop_stray(app, row, seen).await,
+            None if guest.running() => match r.stop(id).await {
+                Ok(_) => {
+                    act(app, "stray_stop");
+                    app.capacity_freed(&r.name);
+                    app.count_end(end::STRAY, None, None, Some(id));
+                    true
+                }
+                Err(e) => {
+                    let (category, status) = e.shape();
+                    warn!(guest = %id, category, status = status.unwrap_or(0), "sweep: could not stop a guest that is left on its runner; the next pass retries");
+                    false
+                }
+            },
+            _ => true,
+        };
+    }
+    let why = match row {
+        None => "",
+        Some(_) if !settled => "its guest could not be stopped, or its end not recorded, yet",
+        Some(row) => match give_back(app, row, seen) {
+            Ok(()) => {
+                app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+                return Left::Returned(row.id);
+            }
+            Err(why) => why,
+        },
+    };
+    // A sandbox's once its end is settled: only then is it known why it stays (what failed until
+    // then has its own line in the log).
+    let tell = !before.told && (settled || row.is_none());
+    if tell {
         const BY_HAND: &str = "to delete it, send DELETE /v1/vms/<guest> to its runner's socket (docs/runner.md, A guest the broker left)";
-        match &ended {
-            EndRecord::Undecided(row) => error!(guest = %id, runner = %seen.runner, sandbox = %row.name, client = %row.client, protected = row.protected,
-                "a sandbox's guest is on its runner again after the runner had lost it; nobody asked for its end, so it is kept, stopped, with its files; to delete it, its client deletes the sandbox (hostside rm), a protected one unprotected first"),
-            EndRecord::LostDisk(env) => error!(guest = %id, runner = %seen.runner, environment = %env, "the disk of an environment that was removed because its runner had lost it is there again; it is kept; {BY_HAND}"),
+        match (row, &ended) {
+            (Some(row), _) => error!(guest = %id, runner = %seen.runner, sandbox = %row.name, client = %row.client, protected = row.protected, held = row.held, why,
+                "a sandbox's guest is on a runner again after its runner had lost it; it is kept, with its files, and its sandbox stays gone while that is so; to delete it, its client deletes the sandbox (hostside rm), a protected one unprotected and a held one released first"),
+            (None, EndRecord::LostDisk(env)) => error!(guest = %id, runner = %seen.runner, environment = %env, "the disk of an environment that was removed because its runner had lost it is there again; it is kept; {BY_HAND}"),
             _ => error!(guest = %id, runner = %seen.runner, "a guest with this database's tag that the table has no record of; it is kept, stopped; {BY_HAND}"),
         }
-        app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), false);
     }
-    // An end is recorded only while the audit would still hold its row, had it been recorded
-    // before: a pruned one's silence would charge it a second time.
-    let audited = crate::now_ms().saturating_sub(i64::from(app.cfg.audit.retention_days).saturating_mul(86_400_000));
-    let settled = match row {
-        Some(row) if guest.running() => stop_stray(app, row, seen).await,
-        Some(row) if guest.last_end.as_ref().is_some_and(|e| e.at_ms > audited) => stray_end(app, row, r, &guest).await,
-        None if guest.running() => match r.stop(id).await {
-            Ok(_) => {
-                act(app, "stray_stop");
-                app.capacity_freed(&r.name);
-                app.count_end(end::STRAY, None, None, Some(id));
-                true
-            }
-            Err(e) => {
-                let (category, status) = e.shape();
-                warn!(guest = %id, category, status = status.unwrap_or(0), "sweep: could not stop a guest that is left on its runner; the next pass retries");
-                false
-            }
-        },
-        _ => true,
+    app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), crate::LeftSeen { told: before.told || tell, settled });
+    Left::Kept
+}
+
+/// Why a `gone` sandbox whose guest is listed again cannot be `stopped` again, whatever its
+/// client's limits have room for; `None` when it can.
+fn cannot_return(app: &App, row: &Row, seen: &Seen) -> Option<&'static str> {
+    if !row.persistent {
+        Some("it was not a kept sandbox")
+    } else if row.runner.as_deref() != Some(seen.runner.as_str()) {
+        Some("another runner than its own lists it")
+    } else if !app.cfg.clients.contains_key(&row.client) {
+        // Back under the time limits of a client nobody configured, it would be deleted.
+        Some("its client is not in the config")
+    } else {
+        None
+    }
+}
+
+/// Makes a `gone` sandbox whose own runner lists its stopped guest again `stopped` (HS-320),
+/// with the row's lock held: its files, with no network and no grants, so that nothing comes back
+/// by itself at the next resume ([`crate::db::Db::come_back`]). It takes a place among its client's
+/// kept sandboxes, and without one free it stays `gone`. The time limits give it a warning period
+/// first, as a release does; the pass's reminder tells its client it is there. `Err`: why not.
+fn give_back(app: &App, row: &Row, seen: &Seen) -> Result<(), &'static str> {
+    if let Some(why) = cannot_return(app, row, seen) {
+        return Err(why);
+    }
+    let after = Row {
+        status: "stopped".into(),
+        snapshot_expires: row.expiry_from(crate::now_ms()),
+        ..row.clone()
     };
-    app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), settled);
-    true
+    let back = crate::control::under_limits_again(app, &after, |db| {
+        app.check_return_caps(db, row)?;
+        for cmd in db.come_back(row.id, after.snapshot_expires)? {
+            app.command_ended(db, &cmd);
+        }
+        Ok::<_, crate::error::BrokerError>(())
+    });
+    if let Err(e) = back {
+        return Err(if e.code == "broker_quota" { "its client is at its limit of kept sandboxes; it comes back once there is room" } else { "its row could not be written; the next pass tries again" });
+    }
+    app.cmd_ended.notify_waiters();
+    act(app, "returned");
+    warn!(sandbox = %row.name, client = %row.client, runner = %seen.runner, "a sandbox's guest is on its runner again after the runner had lost it; the sandbox is stopped again, with its files, on deny-all and with no grants");
+    let deny = ["deny-all".to_string()];
+    let (profiles, hosts) = (crate::profiles::decode(&row.profile), crate::profiles::decode_names(row.allow.as_deref()));
+    if profiles != deny || !hosts.is_empty() {
+        let mut details = crate::profiles::change_keys(&profiles, &hosts, &deny, &[]);
+        details.insert("by".into(), json!("sweep"));
+        app.audit(&row.client, Some(&row.name), kind::PROFILE, None, serde_json::Value::Object(details));
+    }
+    let (grants, own) = (row.grant_names(), row.own_names());
+    if !grants.is_empty() || !own.is_empty() {
+        let mut details = json!({"from": grants, "to": [], "by": "sweep"});
+        if !own.is_empty() {
+            details["own_revoked"] = json!(own);
+        }
+        app.audit(&row.client, Some(&row.name), kind::GRANTS, None, details);
+    }
+    Ok(())
 }
 
 /// A sandbox is idle: no broker call open on it, no command of its running.
@@ -1179,7 +1260,10 @@ pub(crate) fn delete_due(app: &App, row: &Row) -> Option<i64> {
     [unused_due, snap_due].into_iter().flatten().min()
 }
 
-async fn persistent(app: &Arc<App>, now: i64) {
+/// The time limits of the kept sandboxes, their warnings and the daily reminder. One this pass
+/// brought back (`returned`) is not deleted by it, whatever the warning period: its client has
+/// not been told that it is there.
+async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
     let s = &app.cfg.sweep;
     let kept = rows(
         app,
@@ -1197,7 +1281,7 @@ async fn persistent(app: &Arc<App>, now: i64) {
             }
             continue;
         }
-        if due.is_some_and(|due| now >= due) {
+        if due.is_some_and(|due| now >= due) && !returned.contains(&row.id) {
             // Only if it is still due once any call on it has finished.
             let Some((_held, row)) = hold(app, &row).await else {
                 continue;
@@ -1257,8 +1341,12 @@ enum Candidate {
 /// sandboxes, are deleted until the pressure is relieved (or the pass's cap is hit). The
 /// thresholds are the runner's config, 0 (the default) disabling the pass. The health figures
 /// are the sweep's own reads, re-read after every delete: a workspace's disk is a sparse
-/// file, so a freed `disk_mb` is not freed bytes.
-async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner::Health>, freed: &HashSet<String>) {
+/// file, so a freed `disk_mb` is not freed bytes. Only a disk this pass's list has on the
+/// runner its record names: one that is not there frees nothing, and its delete, which a
+/// runner without the guest answers as done, would give up a disk that is safe elsewhere (two
+/// runners' sockets swapped in the config). A runner that did not answer its list has none.
+/// Nor a sandbox this pass brought back (`returned`): its client has not been told yet.
+async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner::Health>, freed: &HashSet<String>, listed: &HashMap<String, Seen>, returned: &HashSet<i64>) {
     let bytes = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     for (name, rc) in &app.cfg.runners {
         let Some(h) = healths.get(name) else {
@@ -1304,11 +1392,13 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 continue;
             }
         }
-        let sandboxes = rows(
+        let there = |vm_id: &str| listed.get(vm_id).is_some_and(|s| &s.runner == name);
+        let mut sandboxes = rows(
             app,
             "persistent = 1 AND status = 'stopped' AND runner = ?1",
             params![name],
         );
+        sandboxes.retain(|r| !returned.contains(&r.id) && r.vm_id.as_deref().is_some_and(there));
         let envs: Vec<Env> = app
             .db()
             .envs_all()
@@ -1317,7 +1407,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 vec![]
             })
             .into_iter()
-            .filter(|e| &e.runner == name)
+            .filter(|e| &e.runner == name && there(&e.vm_id))
             .collect();
         // Unprotected sandboxes first, least recently used first; then the environments,
         // least recently used first (`Env::last_use_ms`); a protected sandbox (a template) goes only once

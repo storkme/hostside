@@ -258,6 +258,9 @@ fn text(v: &Value) -> String {
     }
 }
 
+/// The words of a change the sweep made as it brought a sandbox back (`sweep::give_back`).
+const RETURNED: &str = " (its guest came back)";
+
 /// What a row says, in a line, and what a trusted client's call held or widened.
 fn what(r: &AuditRow) -> String {
     let mut out = what_base(r);
@@ -348,7 +351,7 @@ fn what_base(r: &AuditRow) -> String {
             out
         }
         kind::PROFILE if d["reason"] == REVOKE_APPLIED => format!("revoke applied after it had failed (by control), now {}", listed_net(d, "to_profiles", "to", "to_allow")),
-        kind::PROFILE => format!("{} -> {}", listed_net(d, "from_profiles", "from", "from_allow"), listed_net(d, "to_profiles", "to", "to_allow")),
+        kind::PROFILE => format!("{} -> {}{}", listed_net(d, "from_profiles", "from", "from_allow"), listed_net(d, "to_profiles", "to", "to_allow"), if d["by"] == "sweep" { RETURNED } else { "" }),
         kind::OWN_KEYS => format!("renewed keys for {}", names(&d["upstreams"])),
         kind::GRANTS => {
             let list = |v: &Value| {
@@ -360,6 +363,8 @@ fn what_base(r: &AuditRow) -> String {
                 out += " (by control)";
             } else if d["by"] == "time_limit" {
                 out += " (time limit)";
+            } else if d["by"] == "sweep" {
+                out += RETURNED;
             }
             // The client's own capabilities held after the change (proposal 0016, `R-104`), by
             // name; a revoke's names those it took as `own_revoked` (a row from before, as `own`).
@@ -1021,6 +1026,8 @@ mod tests {
         assert_eq!(revoked, "a.read,git.fetch -> [] (by control), own capabilities git.fetch removed");
         let expired = what(&mk(kind::GRANTS, json!({"from": ["a.read", "git.fetch"], "to": ["git.fetch"], "by": "time_limit", "own": ["git.fetch"]})));
         assert_eq!(expired, "a.read,git.fetch -> git.fetch (time limit), own capabilities git.fetch");
+        let back = what(&mk(kind::GRANTS, json!({"from": ["a.read"], "to": [], "by": "sweep"})));
+        assert_eq!(back, "a.read -> [] (its guest came back)");
         let older = what(&mk(kind::GRANTS, json!({"from": ["a.read"], "to": [], "by": "control", "own": ["git.fetch"]})));
         assert_eq!(older, "a.read -> [] (by control), own capabilities git.fetch removed", "a row from before own_revoked");
         // A revoke's fallback stop row, and one from before `own_revoked`.

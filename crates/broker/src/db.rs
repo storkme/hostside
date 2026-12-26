@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     network          TEXT,            -- its last session's names and caps counts as JSON, as its end gave them (bounded as the audit's): served for a sandbox gone or deleted, until logs_until (SPEC.md, *The network counts*)
     own              TEXT,            -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
     describe         TEXT,            -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
-    boot_asked_ms    INTEGER,         -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; NULL otherwise
+    boot_asked_ms    INTEGER,         -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; 1 where that session ran when its guest was lost, or as a stray (HS-320); NULL otherwise
     base             TEXT             -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
@@ -292,6 +292,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// When a kept workspace whose sandbox stops at `at` (unix ms) expires; `None`: never.
+    pub fn expiry_from(&self, at: i64) -> Option<i64> {
+        self.snapshot_expiry_ms.filter(|ms| *ms > 0).map(|ms| at.saturating_add(ms))
+    }
+
     /// [`Row::describe`]'s lines for the names it has now, granted or held.
     pub fn describe_now(&self) -> serde_json::Map<String, serde_json::Value> {
         let names: Vec<String> = self.grant_names().into_iter().chain(self.own_names()).collect();
@@ -1074,6 +1079,14 @@ impl Db {
         Ok(())
     }
 
+    /// A guest runs that the row does not count as running, and is about to be stopped: the row
+    /// has the mark of a session not settled, as [`Db::mark_gone`] leaves it, unless it has one.
+    /// The end is then recorded also if the stop's answer is lost.
+    pub fn stray_found(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET boot_asked_ms = 1 WHERE id = ?1 AND boot_asked_ms IS NULL", params![id])?;
+        Ok(())
+    }
+
     /// The boot asked for never ran, or never will: its mark goes and nothing else changes
     /// (HS-251). One that ran is settled by [`Db::resumed`] or [`Db::stray_boot_settled`].
     pub fn boot_settled(&self, id: i64) -> rusqlite::Result<()> {
@@ -1458,11 +1471,33 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// Mark a missing guest gone and clear revoked supplier names atomically.
+    /// A `gone` row whose guest its runner has again: `stopped`, with its workspace's expiry (unix
+    /// ms), and nothing a resume that names nothing would take up: no network, own hosts, grants
+    /// (their scopes, limits and ends), or names of its client's own capabilities. A hold, a
+    /// protection and a revoke stay. Its client is due a reminder, and any warning anew. The
+    /// commands it ran are `lost`: their ids.
+    pub fn come_back(&self, id: i64, expires: Option<i64>) -> rusqlite::Result<Vec<String>> {
+        self.conn.execute(
+            "UPDATE sandboxes SET status = 'stopped', snapshot_expires = ?2, delete_warned = 0, reminded = 0, logs_until = NULL,
+                    profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0,
+                    grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL, own = NULL
+             WHERE id = ?1 AND status = 'gone'",
+            params![id, expires],
+        )?;
+        let mut st = self.conn.prepare("UPDATE commands SET status = 'lost', ended_ms = ?2 WHERE sandbox = ?1 AND status = 'running' RETURNING id")?;
+        let lost = st.query_map(params![id, crate::now_ms()], |r| r.get(0))?.collect();
+        lost
+    }
+
+    /// Mark a missing guest gone and clear revoked supplier names atomically. A session that ran
+    /// ends with no record of it: the row keeps the mark of a session not settled
+    /// (`boot_asked_ms`, HS-251), so that its end is recorded, once, should the guest be found
+    /// again (HS-320). A row that was stopped has no such mark, its last session's end recorded at
+    /// the stop. The mark's time is before any boot's: whatever the guest ran last is that session.
     pub fn mark_gone(&self, id: i64) -> rusqlite::Result<(usize, usize)> {
         let held = self.env_held(id);
         let tx = self.conn.unchecked_transaction()?;
-        let ran = self.conn.execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL WHERE id = ?1 AND status = 'running'", params![id])?;
+        let ran = self.conn.execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL, boot_asked_ms = 1 WHERE id = ?1 AND status = 'running'", params![id])?;
         let marked = if ran == 1 { 0 } else {
             self.conn.execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL WHERE id = ?1 AND {LIVE}"), params![id])?
         };

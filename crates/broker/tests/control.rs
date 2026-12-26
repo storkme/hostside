@@ -802,8 +802,8 @@ async fn a_stop_that_finds_the_guest_gone_still_holds_it() {
     h.sweep(0).await;
     assert!(h.fake.lock().unwrap().vms.contains_key(&vm), "a held row's guest is not an orphan");
     assert_eq!(h.on_runner(&name).0, "stopped", "its guest is stopped, not deleted");
-    assert_eq!(h.status_of(&name), "gone");
-    // A stop of a held `gone` row holds it as it lies; release clears it.
+    assert_eq!((h.status_of(&name).as_str(), held_of(&h, &name)), ("stopped", 1), "back, and still the operator's (HS-320)");
+    // A stop of a held row holds it as it lies; release clears it.
     let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
     assert_eq!((r.json()["changed"].clone(), r.json()["held"].clone()), (json!(false), json!(true)));
     let r = h.ctl("POST", &ctl(&format!("/{name}/release")), None).await;

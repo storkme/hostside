@@ -191,12 +191,12 @@ async fn with_its_end(app: &App, row: Row) -> Result<Row, BrokerError> {
 /// HS-251: a boot an earlier resume asked for, whose answer the broker never heard, is
 /// settled before this one writes its own session id and mark over it: a retry after the
 /// crash must not lose the session the crashed one booted. Not settled yet: this resume is
-/// refused here, as its own start would be, with the mark left as it is. A guest the runner no
-/// longer has goes on: the start's `not_found` marks the row `gone`, as ever.
+/// refused here, as its own start would be, with the mark left as it is. So is one whose guest
+/// the runner no longer has: the row is `gone`, the mark still that boot's, to be settled should
+/// the guest be found again.
 async fn settle_lost_boot(app: &App, row: &Row) -> Result<(), BrokerError> {
     match crate::sweep::settle_boot_asked(app, row).await {
         Ok(()) => Ok(()),
-        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" => Ok(()),
         Err(Unsettled::Runner(e)) => Err(app.runner_err(row, e, "a resume")),
         Err(Unsettled::Busy | Unsettled::Db) => Err(BrokerError::internal()),
     }

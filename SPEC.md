@@ -3986,8 +3986,9 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 
 | condition | action | notice |
 |---|---|---|
-| on a runner with this database's own tag (`v-<tag>-<digits>`), named by no live row, no environment and no disk awaiting deletion, and its row says the broker or its client decided to end it: `deleted`, or `failed` (a create the broker gave up on) | delete it (a row the broker gave up on, whose guest still runs, is stopped and ledgered first); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric (`hostside_orphans_total`) |
-| the same, and nothing says anybody decided to end it: its row is `gone`, or it is the disk of an environment removed because its runner no longer had it, or the table has no record of it | keep it: never deleted (*A guest the broker left*, below). One that runs is stopped, and its end ledgered where it has a row | none; metric (`hostside_left_guests`), and an error in the log once per start of the broker |
+| on a runner with this database's own tag (`v-<tag>-<digits>`), named by no live row, no environment and no disk awaiting deletion, and its row says the broker or its client decided to end it: `deleted`, or `failed` (a create the broker gave up on) | delete it (a guest that still runs is stopped and ledgered first, and so is a session its row has still to settle, `boot_asked_ms`: its client deleted it while its runner did not have the guest); log at error level. The pass waits 30 s for the runner's answer to the delete, all orphans at once, and leaves a slower one to the next pass: the rows below, the cuts and the stops of other sandboxes are behind it | none; metric (`hostside_orphans_total`) |
+| the same, and its row is `gone`: nothing says anybody decided to end it, held by an operator or not | never deleted. One that runs is stopped, and its end ledgered once. A kept sandbox's whose own runner lists it: the sandbox is `stopped` again, on `deny-all` and with no grants (*A sandbox that comes back*, below). Any other is left (the next row) | `reminder` for one that is back (none while it is held), and the `warning` of a deletion that is near; metric (the sweep action `returned`) |
+| the same, and it is the guest of a `gone` sandbox that cannot come back, or the disk of an environment removed because its runner no longer had it, or the table has no record of it | keep it: never deleted (*A guest the broker left*, below). One that runs is stopped | none; metric (`hostside_left_guests`), and an error in the log once per start of the broker |
 | on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`hostside_foreign_sandboxes`) |
 | in the table but gone from its runner | mark gone | `stopped` (reason `sweep`) |
 | an environment whose disk its runner, which answered, does not list | a candidate only (*Environments*, *A disk gone*): its client's environments lock whole, waiting at most 30 s, else the next pass; read again, nothing unless its `build` is the one chosen; then `GET /v1/vms/{id}` of its disk, and only a `not_found` removes the environment (any other answer, or none, leaves it) | `environment_deleted` (reason `sweep`) |
@@ -3999,18 +4000,41 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`, and a sandbox's own hosts as one without it: *A client's own hosts*) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback), its own hosts cleared; if the runner will not, stop it; stored grants are left alone. A cut the database does not take is made again by the next pass, and told by the one whose row says it | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
 | persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
 | a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
-| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*); the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
+| a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*), or whose disk this pass's list does not show on its own runner (a runner that did not answer its list has none reclaimed): another runner would answer the delete as done, and the disk would be given up where it is; the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
 | persistent, any age | none | `reminder`, at least daily (never for an environment) |
 
-**A guest the broker left** (HS-317, 2026-12-25). A runner that lists a
+**A sandbox that comes back** (HS-320, 2026-12-25). A runner that lists a
 guest no more has not always lost it: the broker's config may have named
 another runner's socket, or the runner another state directory, until
-somebody put it right. The sandbox is `gone` and the environment removed by
-then, and the guests come back to the list with their disks whole. The sweep
-deletes only what the table says somebody decided to end, so these stay. The
-broker has no call that gives one back to its client yet; the files are on the
-runner. They count against none of the client's caps, and their disks count in
-the runner's `disks_max_bytes` until they are deleted. Disk pressure does not
+somebody put it right. The sandbox is `gone` by then, and the guest comes
+back to the list with its disk whole. A kept sandbox whose own runner (the
+one its row names) lists its guest again is `stopped` again in that pass, once
+its guest is stopped. If it ran when it was lost, that session's end is recorded
+and charged then, once: its row kept the mark of a session not settled
+(`boot_asked_ms`). It comes back with its files, and
+with nothing that a resume would take up by itself: its network is
+`deny-all`, with no hosts of its own, and it has no grants and no names of
+its client's own capabilities. (Under `tighten-only` its client cannot widen
+it again, so such a sandbox is for its files: resume it and copy them out.) A
+revoke, a hold and a protection stay as they were. It takes a place among its
+client's kept sandboxes (`max_persistent`, or `protected_max` for a protected
+one, and `workspaces_max`); without one free it stays `gone`, and comes back
+in the first pass that finds one. Its workspace's expiry counts from the
+return, as from a stop. One past `persistent_unused_secs`, or within its
+warning window, is given a warning period from then, as a release gives one
+(*Control socket*). Neither a time limit nor disk pressure deletes it in the
+pass that brings it back. The audit has what was taken, as a `profile` and a `grants` row with
+`by: "sweep"`, each only where there was something.
+
+**A guest the broker left** (HS-317, 2026-12-25). The sweep deletes only what
+the table says somebody decided to end, so any other guest that comes back
+stays on its runner: one of a sandbox that was not kept, one another runner
+than its own lists, one whose client is at its limit or is not in the config,
+an environment's disk (the environment was removed when its runner did not
+have it), and one with no record at all. The broker has no call that gives an
+environment's disk back yet; the files are on the runner. They count against
+none of the client's caps, and their disks count in the runner's
+`disks_max_bytes` until they are deleted. Disk pressure does not
 delete them. To delete one: a `gone` sandbox is deleted by its client
 (`DELETE /v1/sandboxes/{name}`, `hostside rm`; a protected one is unprotected
 first, a held one released), which deletes its guest; a disk with no sandbox
@@ -4580,7 +4604,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `command` | `cmd` (`c-<n>`), `argv` (the array bounded by its serialized JSON size, 4096 bytes, a last word cut on a character boundary; then `argv_bytes`, the words' raw byte count, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
 | `files_get` | `path`, `size` (the bytes the broker actually forwarded, never the size the agent announced), and `aborted: true` when the transfer ended without the agent's `end` frame and its announced byte count — a read that was aborted mid-body or stalled, for example (*Files*) |
-| `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always (but for a revoke that failed, below), `from` and `to` beside them for a side of one name (*Profiles that compose*), and `from_allow` and `to_allow`, the sandbox's own hosts before and after, each for a side that has any (*A client's own hosts*); a control revoke's row has the names before as `from_allow` and none after; a control revoke has `by: "control"`; one that failed has `reason: "revoke_failed"` and what the guest may still hold, with no `to` or `to_profiles`, and the later one that was applied has `reason: "revoke_applied"`, with no `from` or `from_profiles` (*Control socket*, *A revoke that fails*); a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
+| `profile` | the profiles before and after, by the key rule: `from_profiles` and `to_profiles` always (but for a revoke that failed, below), `from` and `to` beside them for a side of one name (*Profiles that compose*), and `from_allow` and `to_allow`, the sandbox's own hosts before and after, each for a side that has any (*A client's own hosts*); a control revoke's row has the names before as `from_allow` and none after; a control revoke has `by: "control"`, and a sandbox that came back `by: "sweep"` (*A sandbox that comes back*); a revoke that failed has `reason: "revoke_failed"` and what the guest may still hold, with no `to` or `to_profiles`, and the later one that was applied has `reason: "revoke_applied"`, with no `from` or `from_profiles` (*Control socket*, *A revoke that fails*); a change of a trusted client with no `widen` that `tighten-only` would have refused has `widened: true` |
 | `extend` | `asked_ms`, `ms` (as clamped), `expires_ms` |
 | `stop` | `was` (its status), `session` (the one it stopped, if any); a control stop has `by: "control"`, and `held: true` when it held the sandbox; one of a running row whose guest had already stopped on its own has `was: "running"`, `guest_already_stopped: true` and `end_reason`, the guest's own end word (`deadline`, `crash`, `killed`, `runner_restart`, `halt`; *Control socket*); a revoke's fallback stop has `own_revoked` with the names it took from the session, when there were any |
 | `protect` | `protected` (the value asked), `was` (the value it had), `by: "control"` for the operator's unprotect; a refused one has `refused` and the code, as any refusal's row |
@@ -4590,7 +4614,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-230: an end that came with no usage, or whose CPU the runner never read (HS-253), also has `usage_lost: true` — its CPU is not known, so nothing was charged for it, and no estimate stands in (*Budgets and caps*) — while `counts_lost` keeps its own meaning, the session's network counts; each key is left out when false. A guest its runner no longer has gets no `session` row at all, and its lost usage is counted in `hostside_usage_lost_total` alone (*Metrics*). HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
 | `connection` | one connection attempt of a session that kept its records (HS-111): `session`, `host` (normalised hostname or null), `port` (or null), `outcome` (a word of the closed vocabulary), `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the attempt's start; shown only with `--kind connection` |
 | `connection_total` | a session's total of the connection attempts without a row of their own (HS-111), one row when any were omitted: `session`, `count`, `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the earliest start among them |
-| `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); `until` (the end time by name, unix ms) when the change set a time limit, and a removal the broker made because a time limit passed has `by: "time_limit"` (*A grant with a time limit*); a control revoke has `by: "control"`, and `own_revoked` (the names of the client's own capabilities it took, sorted) when it took any, and no `own` (*A client's own capabilities*); a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
+| `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); `until` (the end time by name, unix ms) when the change set a time limit, and a removal the broker made because a time limit passed has `by: "time_limit"` (*A grant with a time limit*); one it made as a sandbox came back has `by: "sweep"` (*A sandbox that comes back*), and `own_revoked` as a revoke's has; a control revoke has `by: "control"`, and `own_revoked` (the names of the client's own capabilities it took, sorted) when it took any, and no `own` (*A client's own capabilities*); a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
 | `own_keys` | a successful key renewal: `upstreams`, the renewed upstream names sorted; never keys (*A client's own capabilities*) |
 | `stream` | the target `unix` path or `port`; never its bytes |
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
@@ -4759,17 +4783,14 @@ every other call on it behaves as on any stopped sandbox, and its object has
 `"held": true`. The sweep leaves it alone in
 every pass that could delete it (the persistent sandbox's idle and
 workspace-expiry limits, and disk pressure), and says so in its log, with the
-sandbox's name, once a pass; the orphan rule does not delete the guest of a
-held row the runner had lost and lists again, and if that guest runs the
-sweep stops it (its end is not counted or ledgered a second time). The daily `reminder` pauses while
+sandbox's name, once a pass; one that was `gone` and whose guest its runner
+lists again comes back held, its guest stopped first if it runs, and its end
+ledgered once (*A sandbox that comes back*). The daily `reminder` pauses while
 it is held (the client can do nothing about it), and the time-limit `warning`
 is not sent. When the operator releases a sandbox that is past its time limit,
 or within its warning window, the limits move to a warning period from then,
 and the `warning` goes out at once, so the delete comes a full period later.
 A release counts as use for `last_used`, which is how that period is given.
-Releasing a held `gone` row whose guest has come back leaves that guest
-where it is, as any `gone` row's (*A guest the broker left*); its client may
-then delete the sandbox, and the guest with it.
 The `stopped` notice of a held stop has
 `"held": true`; the field is left out otherwise. The mark is a column of the
 sandbox's row, so it survives a restart. Set `stop_holds = false` in
@@ -4892,7 +4913,8 @@ Counters for requests by op and status, refusals by code, sweep actions
 (`persistent_delete`, `disk_pressure_delete` for the sweep's disk-pressure
 evictions, `environment_delete` for an environment's, `environment_gone`
 for an environment whose disk its runner no longer had, `owed_disk_delete`
-for a disk awaiting deletion that it deleted, `idle_stop`, `cut_network`, …),
+for a disk awaiting deletion that it deleted, `returned` for a `gone`
+sandbox that is `stopped` again, `idle_stop`, `cut_network`, …),
 orphans found, creates undone,
 streams cut at the cap, unacked and stale notices, and CPU ms per client
 this month.
@@ -4989,7 +5011,7 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `cut_network` | the runner would not cut its network, so the sweep stopped it, or a control revoke did (its fallback) |
 | `create_failed` | a create that failed once its guest ran (the clone, the workspace), stopped and deleted again |
 | `create_undone` | a create whose client hung up before the answer, deleted again |
-| `stray` | a guest the runner ran that the table did not count as running, stopped by the sweep, ended by its orphan delete, or a resume's boot whose answer the broker never heard, recorded once its guest has ended — with no end the runner can show, as a lost usage (*Sweep*) — (the row's `boot_asked_ms`) |
+| `stray` | a guest the runner ran that the table did not count as running, stopped by the sweep, or a resume's boot whose answer the broker never heard, recorded once its guest has ended — with no end the runner can show, as a lost usage (*Sweep*) — (the row's `boot_asked_ms`) |
 | `gone` | the runner no longer had a running sandbox's guest |
 | `other` | an end the runner gave a word the broker does not know |
 | `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`); its series is there from the start only when `[control]` is configured (*Control socket*) |
@@ -4998,7 +5020,7 @@ word wins: a stop that finds the guest ended by its deadline is a
 broker could not charge because it was not known (HS-230): an end ledgered
 with no usage or with a CPU the runner never read, and a running sandbox whose guest its runner no longer had —
 that one's end is recorded by no row at all (no `session` audit row, no
-ledger entry), so the counter, with `hostside_guest_ends_total{reason="gone"}`
+ledger entry; both are written if the guest comes back, *A sandbox that comes back*), so the counter, with `hostside_guest_ends_total{reason="gone"}`
 and the row's `gone`, is what an operator reads. No labels; 0 from the
 start; once per session, counted only once the transaction that ledgered
 its end has committed, so an end that fails and is retried counts once

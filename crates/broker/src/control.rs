@@ -778,13 +778,13 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
     .into_response())
 }
 
-/// Puts a sandbox back under the time limits, which skipped it while it was held or protected:
-/// `lift` clears that mark, and `row` is the row as it is then. One that is due (or within its
+/// Puts a sandbox back under the time limits, which skipped it while it was held or protected
+/// (or `gone`: `sweep::give_back`): `lift` clears that mark, and `row` is the row as it is then. One that is due (or within its
 /// warning window) is given a full warning period first: its limits are moved to that far from
 /// now, the flag is set and the `warning` goes out, as the sweep's would have a day before. The
 /// mark and the limits are one transaction (HS-286): where either is not written nothing is, the
 /// sandbox stays kept, and its client is not told of a time it would not have.
-fn under_limits_again(app: &App, row: &Row, lift: impl FnOnce(&Db) -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, row: &Row, lift: impl FnOnce(&Db) -> Result<(), E>) -> Result<(), E> {
     let warn = app.cfg.sweep.persistent_warn_secs;
     let floor = crate::now() + warn;
     let limited = !row.held && row.persistent && matches!(row.status.as_str(), "running" | "stopped");

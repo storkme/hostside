@@ -166,7 +166,7 @@ pub fn parse(raw: &[u8]) -> Reply {
 pub async fn call(sock: &Path, request: &[u8]) -> Reply {
     let mut stream = UnixStream::connect(sock).await.unwrap();
     if let Err(e) = stream.write_all(request).await {
-        assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{e}");
+        assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected), "{e}");
     }
     let mut raw = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw)).await.expect("the gateway did not finish its answer");

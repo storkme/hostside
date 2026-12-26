@@ -910,7 +910,8 @@ async fn forward_request(
 /// The upstream's stream, for a gateway that answers early. The gateway answers a body over
 /// a route's ceiling from the head (a `413`, its refusal word and sentence) and closes
 /// without reading the rest; on a unix socket the front's next write then fails with
-/// `EPIPE`/`ECONNRESET` while the answer is already queued to be read. hyper turns that
+/// `EPIPE`/`ECONNRESET` (on macOS also `ENOTCONN`: [`upstream_closed`]) while the answer is
+/// already queued to be read. hyper turns that
 /// write error into the exchange's error, drops the answer, and the guest got a `502` of the
 /// front's instead (HS-27). So once the upstream has refused writes, further writes are
 /// discarded (reported as written) and reads go on: an answer that was sent is still read
@@ -928,8 +929,12 @@ impl<T> EarlyAnswerIo<T> {
     }
 }
 
+/// Whether a write failed because the upstream has hung up. macOS says `ENOTCONN` when that
+/// happens within the write, between the kernel's two looks at the connection (xnu's
+/// `sosendcheck` and `uipc_send`), and keeps what was queued to be read (HS-328).
 fn upstream_closed(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
 }
 
 impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for EarlyAnswerIo<T> {
@@ -2468,6 +2473,59 @@ mod tests {
             front.shutdown().await;
             srv.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An upstream that answers and hangs up at the first write: every write fails as `error`, the answer is there to read.
+    struct HungUp {
+        error: std::io::ErrorKind,
+        written: bool,
+        reader: Option<std::task::Waker>,
+        answer: &'static [u8],
+    }
+
+    impl tokio::io::AsyncRead for HungUp {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            if !self.written {
+                self.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            buf.put_slice(std::mem::take(&mut self.answer));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for HungUp {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.written = true;
+            self.reader.take().into_iter().for_each(std::task::Waker::wake);
+            Poll::Ready(Err(self.error.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(if self.written { Err(self.error.into()) } else { Ok(()) })
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(self.error.into()))
+        }
+    }
+
+    /// HS-328: each error a write may meet once the gateway has answered and hung up leaves its
+    /// answer to be read; any other is still the exchange's error.
+    #[tokio::test]
+    async fn an_answer_is_read_whichever_way_the_write_says_the_gateway_hung_up() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, PermissionDenied};
+        for (error, answered) in [(BrokenPipe, true), (ConnectionReset, true), (NotConnected, true), (PermissionDenied, false)] {
+            let io = EarlyAnswerIo::new(HungUp { error, written: false, reader: None, answer: b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno" });
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.unwrap();
+            let conn = tokio::spawn(conn);
+            let req = Request::builder().method("POST").uri("/x").header("host", "cap").body(Full::new(Bytes::from(vec![0u8; 1 << 20]))).unwrap();
+            let got = sender.send_request(req).await;
+            assert_eq!(got.is_ok(), answered, "{error:?}: {got:?}");
+            if let Ok(resp) = got {
+                assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), "no", "{error:?}");
+            }
+            let _ = conn.await;
         }
     }
 

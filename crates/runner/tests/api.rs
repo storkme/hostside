@@ -670,7 +670,7 @@ async fn another_uid_is_closed_before_a_byte_is_read() {
     // pipe here is the same refusal seen sooner, not a failure.
     match s.write_all(b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n") {
         Ok(()) => {}
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {}
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) => {}
         Err(e) => panic!("{e}"),
     }
     let mut buf = [0u8; 16];

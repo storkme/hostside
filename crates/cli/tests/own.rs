@@ -1449,3 +1449,74 @@ fn remember_failure_after_acceptance_warns_without_failing_the_start() {
     assert_eq!(warnings.len(), 1, "{resumed_err}");
     assert_eq!(fs::read_to_string(&target).unwrap(), "");
 }
+
+/// `--json` of `capabilities`, `review` and `import`: where a key comes from and never a key, no
+/// helper run and no broker asked; an import adds only what `--trust` names, whatever is on stdin.
+#[test]
+fn the_capabilities_commands_print_json() {
+    let rig = Rig::new("caps-json");
+    let json = |o: &Output| -> serde_json::Value { serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", String::from_utf8_lossy(&o.stdout), err(o))) };
+    let empty = rig.run(&["capabilities", "--json"]);
+    assert_eq!((json(&empty), err(&empty).as_str()), (serde_json::json!({"capabilities": []}), ""));
+    rig.write_mine(MINE);
+    let listed = rig.run(&["capabilities", "--json"]);
+    let v = json(&listed);
+    let caps = v["capabilities"].as_array().unwrap();
+    assert_eq!(caps.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["repo.push", "tracker.write", "unused.x"]);
+    assert_eq!(caps[1], serde_json::json!({"name": "tracker.write", "capability": {"upstream": "trk", "methods": ["POST"]}, "upstream": {"base": "https://tracker.example.com", "auth": {"kind": "bearer"}}, "key": {"env": "OWN_TEST_TRK"}}));
+    assert_eq!(caps[0]["key"]["helper"], "test");
+    assert!(caps[0]["key"]["command"].is_array(), "{v}");
+
+    // A file with one of the same name and another definition, one the same, and a new one whose
+    // text would act on a terminal and break a line.
+    let odd = "a\u{1b}[31m\nb\u{202e}\"";
+    let offered = "[upstreams.new]\nbase='https://new.example.com'\nauth={kind='bearer',helper='test'}\n[capabilities.'new.read']\nupstream='new'\nmethods=['GET']\ndescription=\"a\\u001b[31m\\nb\\u202e\\\"\"\n";
+    let file = rig.dir.join("team.toml");
+    let path = file.to_str().unwrap();
+    fs::write(&file, format!("{}{offered}", MINE.replace("https://tracker.example.com", "https://t2.example.com"))).unwrap();
+    let review = rig.run(&["capabilities", "review", path, "--json"]);
+    assert!(review.status.success(), "{}", err(&review));
+    let v = json(&review);
+    let states: Vec<(&str, &str)> = v["capabilities"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["state"].as_str().unwrap())).collect();
+    assert_eq!(states, [("new.read", "new"), ("repo.push", "same"), ("tracker.write", "different"), ("unused.x", "same")]);
+    assert_eq!(v["capabilities"][0]["capability"]["description"], odd);
+    assert_eq!(v["capabilities"][1]["yours"], serde_json::Value::Null);
+    assert_eq!(v["capabilities"][1]["key"], serde_json::json!({"helper": "test"}), "FILE gives no command");
+    assert_eq!((&v["capabilities"][2]["upstream"]["base"], &v["capabilities"][2]["yours"]["upstream"]["base"]), (&serde_json::json!("https://t2.example.com"), &serde_json::json!("https://tracker.example.com")));
+    assert!(!review.stdout.contains(&0x1b) && err(&review).is_empty());
+
+    // The names clash: nothing is added, even with the digest.
+    let digest = v["digest"].as_str().unwrap().to_string();
+    let clash = rig.run(&["capabilities", "import", path, "--trust", &digest, "--json"]);
+    let v = json(&clash);
+    assert_eq!((clash.status.code(), &v["added"]), (Some(1), &serde_json::json!(false)));
+    assert_eq!(err(&clash), format!("hostside: {}\n", v["lines"][0].as_str().unwrap()));
+    assert!(v["lines"][0].as_str().unwrap().contains("has a capability repo.push already"), "{v}");
+    assert_eq!(fs::read_to_string(rig.mine()).unwrap(), MINE);
+
+    // A file that could be added: not without --trust, though a yes waits on stdin, nor with
+    // another digest; the object names the digest that approves it.
+    fs::write(&file, offered).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(offered.as_bytes()));
+    let unasked = rig.run_piped(&["--json", "capabilities", "import", path], "yes\n");
+    let wrong = rig.run(&["--json", "capabilities", "import", path, "--trust", "sha256:00"]);
+    for o in [&unasked, &wrong] {
+        let v = json(o);
+        assert_eq!((o.status.code(), &v["added"], v["digest"].as_str()), (Some(1), &serde_json::json!(false), Some(digest.as_str())), "{v}");
+        assert_eq!(v["capabilities"][0]["state"], "new");
+        assert!(!err(o).contains("Add them?"), "{}", err(o));
+    }
+    assert_eq!(json(&unasked)["lines"][0], format!("nothing was added; approve this file with --trust {digest}"));
+    assert_eq!(fs::read_to_string(rig.mine()).unwrap(), MINE);
+    let added = rig.run(&["--json", "capabilities", "import", path, "--trust", &digest]);
+    let v = json(&added);
+    assert_eq!((added.status.code(), &v["added"], &v["lines"], v["into"].as_str()), (Some(0), &serde_json::json!(true), &serde_json::json!([]), rig.mine().to_str()));
+    assert_eq!(err(&added), "");
+    assert_eq!(fs::read_to_string(rig.mine()).unwrap(), format!("{MINE}{offered}"));
+
+    // A file that cannot be read has no object.
+    let none = rig.run(&["--json", "capabilities", "review", "/nonexistent/caps.toml"]);
+    assert_eq!((none.status.code(), none.stdout.len()), (Some(1), 0));
+    assert!(!rig.helper_ran() && !rig.helper2_ran() && rig.count() == 0);
+    no_secret(&[&listed, &review, &clash, &unasked, &wrong, &added]);
+}

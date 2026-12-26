@@ -929,14 +929,26 @@ async fn environment_build(g: &Global, name: &str, dir: &std::path::Path, if_cha
             }
             0
         }
-        Err(code) => code,
+        Err(end) => {
+            if let (true, Some(object)) = (json_out, &end.object) {
+                raw(object.to_string().as_bytes());
+            }
+            end.code
+        }
     }
 }
 
-/// The build itself: what a failure prints (its lines, and with `--json` its object) is printed,
-/// and the exit status is the `Err`. The success is the caller's to print.
+/// A build that did not end well, its lines said: the exit status, and the object `--json` prints
+/// (none for a usage error).
+struct BuildEnd {
+    code: i32,
+    object: Option<Value>,
+}
+
+/// The build itself: a failure's lines are printed, on stderr. Its object, like the success, is the
+/// caller's to print.
 #[allow(clippy::too_many_arguments)]
-async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool, supply: &BuildSupply<'_>, replaces: Option<&hostside_client::build::Replaces<'_>>) -> Result<hostside_client::build::Done, i32> {
+async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_changed: bool, wait_ms: Option<u64>, source: Option<hostside_client::recipe::Source<'_>>, json_out: bool, supply: &BuildSupply<'_>, replaces: Option<&hostside_client::build::Replaces<'_>>) -> Result<hostside_client::build::Done, BuildEnd> {
     use hostside_client::build::{self, Failed, Outcome, Step};
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
@@ -953,14 +965,11 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
         }
         _ => {
             eprintln!("hostside: signals: cannot be listened to");
-            if json_out {
-                let mut f = Failed::start();
-                f.outcome = Outcome::Refused;
-                f.step = Step::Recipe;
-                f.lines = vec!["signals: cannot be listened to".into()];
-                raw(f.to_json().to_string().as_bytes());
-            }
-            return Err(1);
+            let mut f = Failed::start();
+            f.outcome = Outcome::Refused;
+            f.step = Step::Recipe;
+            f.lines = vec!["signals: cannot be listened to".into()];
+            return Err(BuildEnd { code: 1, object: Some(f.to_json()) });
         }
     };
     let hook = |r: &hostside_client::recipe::Recipe, st: &Value, unchanged: bool| supply_build(r, st, supply, unchanged);
@@ -998,12 +1007,9 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
             }
             // A usage error of the hook's (its line said): exit 2 and no object, as any.
             if supply.usage.get() {
-                return Err(2);
+                return Err(BuildEnd { code: 2, object: None });
             }
-            if json_out {
-                raw(f.to_json().to_string().as_bytes());
-            }
-            Err(f.exit() as i32)
+            Err(BuildEnd { code: f.exit() as i32, object: Some(f.to_json()) })
         }
     }
 }
@@ -1011,8 +1017,9 @@ async fn build_environment(g: &Global, name: &str, dir: &std::path::Path, if_cha
 /// `git push`: the library's push, with a signal's count for its two futures, as the build's:
 /// Ctrl-C, SIGTERM and SIGHUP stop it once, between two of its steps; a second ends it at
 /// once, left as it is. The broker's refusal is passed on, as every command does; the socket
-/// is looked for first, as for every command but the build.
-async fn git_push(g: &Global, p: &GitPush, json_out: bool, compact: bool) -> Result<i32, Error> {
+/// is looked for first, as for every command but the build. With `up` (its push, said on one line)
+/// the object `--json` prints is put there, not printed.
+async fn git_push(g: &Global, p: &GitPush, json_out: bool, up: Option<&mut Option<Value>>) -> Result<i32, Error> {
     use hostside_client::git::push::{self, Request};
     use tokio::signal::unix::{signal, SignalKind};
     let (tx, mut stop_rx) = tokio::sync::watch::channel(0u32);
@@ -1028,8 +1035,10 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool, compact: bool) -> Res
         }
         _ => {
             eprintln!("hostside: signals: cannot be listened to");
-            if json_out {
-                let f = push::Failed { lines: vec!["signals: cannot be listened to".into()], ..Default::default() };
+            let f = push::Failed { lines: vec!["signals: cannot be listened to".into()], ..Default::default() };
+            if let Some(object) = up {
+                *object = Some(f.to_json());
+            } else if json_out {
                 raw(f.to_json().to_string().as_bytes());
             }
             return Ok(EXIT_REFUSED);
@@ -1045,7 +1054,13 @@ async fn git_push(g: &Global, p: &GitPush, json_out: bool, compact: bool) -> Res
         let _ = second_rx.wait_for(|n| *n >= 2).await;
     });
     // Scoped to the push: `up` has steps after it, and a signal there is `up`'s.
-    let r = if compact { push::run_up(&c, &req, stop, again).await } else { push::run(&c, &req, json_out, stop, again).await };
+    let r = match up {
+        Some(object) => push::run_up(&c, &req, stop, again).await.map(|(code, v)| {
+            *object = Some(v);
+            code
+        }),
+        None => push::run(&c, &req, json_out, stop, again).await,
+    };
     listener.abort();
     r
 }
@@ -1092,18 +1107,32 @@ fn on_the_callers_file(cmd: &Cmd, json_out: bool) -> Result<Option<i32>, Error> 
     match cmd {
         Cmd::Capabilities => {
             let path = own::caller_path().map_err(Error::other)?;
-            match own::load_caller().map_err(Error::other)? {
-                Some((mine, _)) if !mine.names().is_empty() => {
-                    let text = if json_out { mine.table(false) } else { mine.capabilities_table(style::enabled(style::Stream::Stdout)) };
-                    out(&text.map_err(Error::other)?);
-                },
-                _ => eprintln!("hostside: {} has no capabilities; hostside capabilities import FILE adds some", own::escaped_path(&path)),
+            let mine = own::load_caller().map_err(Error::other)?.map(|(mine, _)| mine).filter(|m| !m.names().is_empty());
+            if json_out {
+                raw(json!({"capabilities": mine.map(|m| m.listed()).unwrap_or_default()}).to_string().as_bytes());
+                return Ok(Some(0));
+            }
+            match mine {
+                Some(mine) => out(&mine.capabilities_table(style::enabled(style::Stream::Stdout)).map_err(Error::other)?),
+                None => eprintln!("hostside: {} has no capabilities; hostside capabilities import FILE adds some", own::escaped_path(&path)),
             }
             Ok(Some(0))
+        }
+        Cmd::CapabilitiesImport { file, trust } if json_out => {
+            let (object, refused) = own::import_json(file, trust.as_deref()).map_err(Error::other)?;
+            raw(object.to_string().as_bytes());
+            match refused {
+                Some(why) => Err(Error::other(why)),
+                None => Ok(Some(0)),
+            }
         }
         Cmd::CapabilitiesImport { file, trust } => {
             let added = own::import(file, trust.as_deref()).map_err(Error::other)?;
             eprintln!("hostside: added {} to {}", added.iter().map(|n| hostside_client::display::escape_display(n)).collect::<Vec<_>>().join(", "), own::caller_path().map(|p| own::escaped_path(&p)).unwrap_or_default());
+            Ok(Some(0))
+        }
+        Cmd::CapabilitiesReview { file } if json_out => {
+            raw(own::review_json(file).map_err(Error::other)?.to_string().as_bytes());
             Ok(Some(0))
         }
         Cmd::CapabilitiesReview { file } => {
@@ -1448,7 +1477,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         return Ok(code);
     }
     if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } = &cmd {
-        return up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, *for_ms, hold).await;
+        let mut told = UpTold::default();
+        let r = up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, *for_ms, hold, &mut told).await;
+        return if g.json { up_json(r, told) } else { r };
     }
     // The fetch and the push: their own exit statuses, with a signal's count.
     if let Cmd::GitFetch(f) = &cmd {
@@ -1456,7 +1487,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     }
     // The push: its own exit statuses, with a signal's count.
     if let Cmd::GitPush(p) = &cmd {
-        return git_push(g, p, g.json, false).await;
+        return git_push(g, p, g.json, None).await;
     }
     let c = client(g).map_err(Error::other)?;
     let json_out = g.json;
@@ -1489,7 +1520,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         Cmd::Show { name } => show!(Method::GET, sb(&name, ""), None, show::sandbox),
         Cmd::Network { name } => show!(Method::GET, sb(&name, "/network"), None, show::network),
         Cmd::New(n) => {
-            new_sandbox(&c, n, json_out, true, None, None).await?;
+            new_sandbox(&c, n, json_out, None).await?;
             Ok(0)
         }
         Cmd::Protect { name } => {
@@ -2053,11 +2084,16 @@ fn left_out_line(name: &str, reason: &str) -> String {
     format!("starting without {}: {}", esc(name), esc(reason))
 }
 
-/// `new`: the create, and what is said of it. Returns the sandbox's name and `created_at`. With `name_on_stdout`
-/// (`new`) the name is printed on stdout; without it (`up`, which prints it last) one line on
-/// stderr says the sandbox was made, and the name is the caller's to print.
-async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, up_approved: Option<&[String]>, up_pending: Option<own::PendingApproval>) -> Result<(String, String), Error> {
+/// `new`: the create, and what is said of it. Returns the sandbox as the broker answered it. With
+/// `up` none, the name is printed on stdout; for `up`, which prints it last, one line on stderr
+/// says the sandbox was made, and the name is the caller's to print.
+async fn new_sandbox(c: &Client, n: New, json_out: bool, up: Option<UpCreate<'_>>) -> Result<Value, Error> {
     let mut n = n;
+    let name_on_stdout = up.is_none();
+    let (up_approved, up_pending, unanswered) = match up {
+        Some(u) => (Some(u.approved), u.pending, Some(u.unanswered)),
+        None => (None, None, None),
+    };
     let (supplied, pending) = supply_create(c, &n, up_approved, up_pending).await?;
     let (env_has_keep_default, env_default_keeps) = if n.keep.is_none() && !n.no_keep {
         if let Some(Source::Environment(name)) = &n.source {
@@ -2100,6 +2136,9 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
     let (v, bytes) = answer.inspect_err(|e| {
         if e.may_have_been_done() {
             say(CREATE_UNANSWERED);
+            if let Some(u) = unanswered {
+                u.set(true);
+            }
         }
     })?;
     remember_approval(pending);
@@ -2134,8 +2173,15 @@ async fn new_sandbox(c: &Client, n: New, json_out: bool, name_on_stdout: bool, u
         } else { keep_line };
         eprintln!("sandbox {}  made  ·  {}  ·  {}", hostside_client::display::escape_display(name), end_line, keep_line);
     }
-    let of = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    Ok((of("name"), of("created_at")))
+    Ok(v)
+}
+
+/// What `up` gives its create: the names its build's approval covers, that approval while it is not
+/// yet remembered, and where a create that was sent and not answered is noted.
+struct UpCreate<'a> {
+    approved: &'a [String],
+    pending: Option<own::PendingApproval>,
+    unanswered: &'a std::cell::Cell<bool>,
 }
 
 /// `environment build --dry-run`: the recipe read and its `include` resolved, as a build does
@@ -2227,10 +2273,92 @@ fn not_sent_line(n: usize) -> String {
     }
 }
 
+/// What `up`'s steps answered, as it goes: `--json`'s object (docs/cli.md, `up`).
+#[derive(Default)]
+struct UpTold {
+    /// The step it is in, as the object names it.
+    step: UpStep,
+    environment: Option<Value>,
+    sandbox: Option<Value>,
+    push: Option<Value>,
+    /// The create was sent and not answered: a sandbox may have been made.
+    create_unanswered: bool,
+    /// A usage error found by the build: exit 2 and no object, as any.
+    usage: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+enum UpStep {
+    #[default]
+    Checkout,
+    Environment,
+    Sandbox,
+    Push,
+    /// After the push: what the checkout has that was not sent.
+    Status,
+}
+
+impl UpStep {
+    fn word(self) -> &'static str {
+        match self {
+            UpStep::Checkout => "checkout",
+            UpStep::Environment => "environment",
+            UpStep::Sandbox => "sandbox",
+            UpStep::Push => "push",
+            UpStep::Status => "status",
+        }
+    }
+}
+
+/// The broker's refusal as it came, which is what a step's own command prints for it; `None` for an
+/// error with no answer.
+fn refusal_of(e: &Error) -> Option<Value> {
+    match e {
+        Error::Broker { raw, .. } => serde_json::from_slice(raw).ok(),
+        _ => None,
+    }
+}
+
+/// The end of `up --json`: its one object on stdout, on success and on a failure alike. A usage
+/// error has none. An error that ended it is said on stderr here, so that its answer is not
+/// printed as a second document.
+fn up_json(r: Result<i32, Error>, mut told: UpTold) -> Result<i32, Error> {
+    use hostside_client::build::Outcome;
+    let code = match r {
+        Err(e @ Error::Usage(_)) => return Err(e),
+        Ok(code) if told.usage => return Ok(code),
+        Ok(code) => code,
+        Err(e) => {
+            // The create's: the build and the push put their own in.
+            if matches!(told.step, UpStep::Sandbox) {
+                told.sandbox = refusal_of(&e);
+            }
+            eprintln!("hostside: {e}");
+            EXIT_REFUSED
+        }
+    };
+    let outcome = [Outcome::Refused, Outcome::Recipe, Outcome::Failed, Outcome::Unknown, Outcome::Interrupted].into_iter().find(|o| i32::from(o.exit()) == code);
+    let outcome = match outcome {
+        _ if code == 0 => "done",
+        // `new`'s exit for it is 1, and so is `up`'s; the object says what is not known.
+        _ if told.create_unanswered => Outcome::Unknown.word(),
+        Some(o) => o.word(),
+        None => Outcome::Refused.word(),
+    };
+    let mut object = json!({"outcome": outcome, "environment": told.environment, "sandbox": told.sandbox, "push": told.push});
+    if code != 0 {
+        object["step"] = json!(told.step.word());
+    }
+    raw(object.to_string().as_bytes());
+    Ok(code)
+}
+
 /// `up`: from a git checkout, build its environment, make a sandbox from it and push the
-/// commit in. Each step is the command of that name, by the same code; see `--help`.
+/// commit in. Each step is the command of that name, by the same code; see `--help`. What the
+/// steps answered is put in `told`; with `--json` the caller prints it, and nothing here is
+/// on stdout.
 #[allow(clippy::too_many_arguments)]
-async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, grant: &[String], for_ms: Option<u64>, hold: &[String]) -> Result<i32, Error> {
+async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, grant: &[String], for_ms: Option<u64>, hold: &[String], told: &mut UpTold) -> Result<i32, Error> {
     use hostside_client::recipe;
     // 1. The checkout, and its recipe.
     let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
@@ -2303,6 +2431,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         }
     }
     // 3. The environment.
+    told.step = UpStep::Environment;
     let supply = BuildSupply { grant, hold, ..BuildSupply::new(supply::Whose::Checkout(std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone())), approval_host(g), trust, allow_open_key_file, Some(name.clone())) };
     // Not over another project's of the same name (HS-295), where that is known.
     let project = approval_host(g).map(|h| built::Project::new(&top, &h, |args| git_in(&top, args)));
@@ -2310,16 +2439,22 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         Some(other) => Err(other_project_line(&name, &other, replace_command(g, &name, &env_dir))),
         None => Ok(()),
     };
-    match build_environment(g, &name, &env_dir, true, wait_ms, Some(recipe::Source::Implicit(&top)), false, &supply, Some(&replaces)).await {
+    match build_environment(g, &name, &env_dir, true, wait_ms, Some(recipe::Source::Implicit(&top)), g.json, &supply, Some(&replaces)).await {
         Ok(done) => {
             eprintln!("hostside: environment {}", done.line());
             if let Some(p) = &project {
                 p.record(done.environment());
             }
+            told.environment = serde_json::from_slice(done.raw()).ok();
         }
-        Err(code) => return Ok(code),
+        Err(end) => {
+            told.usage = end.object.is_none();
+            told.environment = end.object;
+            return Ok(end.code);
+        }
     }
     // 4. The sandbox.
+    told.step = UpStep::Sandbox;
     let c = client(g).map_err(Error::other)?;
     let n = New {
         task: task.map(String::from).or_else(|| branch.as_deref().and_then(task_of_branch)),
@@ -2339,13 +2474,21 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     let pending = supply.pending.borrow_mut().take();
     // A signal during the create ends `up` with 130, and says the sandbox may have been made;
     // nothing is deleted. (The build's own listener is gone, so the signal is ours here.)
-    let (boxn, created_at) = tokio::select! {
-        r = new_sandbox(&c, n, false, false, Some(&approved), pending) => r?,
+    let unanswered = std::cell::Cell::new(false);
+    let create = UpCreate { approved: &approved, pending, unanswered: &unanswered };
+    let made_box = tokio::select! {
+        r = new_sandbox(&c, n, false, Some(create)) => {
+            told.create_unanswered = unanswered.get();
+            r?
+        }
         _ = any_signal() => {
             eprintln!("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted");
             return Ok(EXIT_INTERRUPTED);
         }
     };
+    let of = |k: &str| made_box.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (boxn, created_at) = (of("name"), of("created_at"));
+    told.sandbox = Some(made_box);
     // Remembered as soon as it exists, so that an `up` cut off from here on is too.
     let host = approval_host(g);
     let made = host.as_deref().map(|h| made::Key::new(&std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone()), h));
@@ -2353,10 +2496,12 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         m.record(&boxn, &created_at);
     }
     // 5. The commit.
+    told.step = UpStep::Push;
     let push = GitPush { name: boxn.clone(), dir: top.clone(), refspec: Some(refspec), history: None, force: false };
-    let code = match git_push(g, &push, false, true).await {
+    let code = match git_push(g, &push, false, Some(&mut told.push)).await {
         Ok(code) => code,
         Err(e) => {
+            told.push = refusal_of(&e);
             eprintln!("hostside: {e}");
             EXIT_REFUSED
         }
@@ -2366,6 +2511,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
         eprintln!("hostside: the push did not end well; {boxn} was made and is left as it is (hostside show {boxn}; hostside rm {boxn} deletes it)");
         return Ok(code);
     }
+    told.step = UpStep::Status;
     // 7. What the push did not send. A signal here ends `up` too: the sandbox exists.
     let status = {
         let top = top.clone();
@@ -2387,9 +2533,11 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     if let Some(line) = earlier {
         eprintln!("hostside: {line}");
     }
-    // 6. The name.
-    out(&format!("{boxn}\n"));
-    eprintln!("hostside shell {}", hostside_client::display::escape_display(&boxn));
+    // 6. The name; with --json it is in the object, and no command is suggested.
+    if !g.json {
+        out(&format!("{boxn}\n"));
+        eprintln!("hostside shell {}", hostside_client::display::escape_display(&boxn));
+    }
     Ok(0)
 }
 

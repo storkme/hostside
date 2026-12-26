@@ -62,7 +62,9 @@ GiB, durations as `4m30s`, times as how long ago or how soon. `--json` prints
 the broker's JSON as it came instead (for `run`, `logs` and `console`, its
 ND-JSON lines), and on a refusal also prints the broker's error body on stdout
 (`environment build` prints one object of its own for every failure but a
-usage error, *environment build*; `git push` and `git fetch` print one of
+usage error, *environment build*; `up` prints one of its own on success too,
+*up*; `capabilities` and its `import` and `review` ask no broker, and print
+hostside's own object, *Your own capabilities*; `git push` and `git fetch` print one of
 their own on success too, and a broker's refusal is still the broker's own
 answer, *git push*).
 
@@ -213,7 +215,21 @@ How the lists meet: a start from an environment with a list, or one that sends s
 
 `hostside renew BOX [--allow-open-key-file]` needs no file: it reads the names the running sandbox holds from you, looks them up in your file (a name the file no longer has is refused before any key source runs), runs their key sources again, and sends them with the definitions as your file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, the sandbox keeps its keys, and the refusal names what changed and says the way on is `hostside stop BOX`, then `hostside resume BOX`. Success prints `BOX keys renewed: UPSTREAMS` with names sorted; `--json` prints nothing for the empty 204 response. A sandbox that holds nothing of yours is refused, and so is a renewal from a client the host does not let send capabilities of its own, before your file is read. A refused renewal leaves the old keys in place. Nothing is asked. There is no automatic refresh.
 
-`hostside capabilities` prints your file's table and every field under each row; `hostside capabilities import FILE [--trust DIGEST]` adds FILE's capabilities to your file once approved; `hostside capabilities review FILE` compares them with yours and changes nothing. None of them asks the broker, and `--json` is a usage error for all three.
+`hostside capabilities` prints your file's table and every field under each row; `hostside capabilities import FILE [--trust DIGEST]` adds FILE's capabilities to your file once approved; `hostside capabilities review FILE` compares them with yours and changes nothing. None of them asks the broker.
+
+With `--json` each prints one object. No key source is run for it and no key is read: `key` says where a key comes from.
+
+```json
+{"capabilities": [
+  {"name": "tracker.read",
+   "capability": {"upstream": "tracker", "methods": ["GET"], "path_template": "/issues"},
+   "upstream": {"base": "https://tracker.example.com", "auth": {"kind": "bearer"}},
+   "key": {"helper": "tracker-token", "command": ["pass", "show", "tracker"]}}]}
+```
+
+- `capability` and `upstream` are the definitions as your file writes them; a default is not listed. `key` is `{"env": NAME}`, `{"file": PATH}`, `{"helper": NAME, "command": [...]}` (`command` is `null` where `helpers.toml` does not give one), or `null` for no key. With no capabilities the list is empty, and nothing is on stderr.
+- `review FILE --json` prints `{"file": FILE, "digest": "sha256:...", "capabilities": [...]}`. Each capability of FILE is as above (a helper by its name alone, since FILE gives no command) with two more keys. `state` is `new` (yours has none of that name), `same` or `different`. `yours` is your own, in the same form without `state`, when it is `different`, and `null` otherwise.
+- `import FILE --json` prints review's keys, and `into` (the path of your file), `added` (`true` or `false`) and `lines` (why nothing was added, as on stderr; `[]` when it was). `state` is against your file as it was before. It never asks, on a terminal either: only `--trust` with FILE's `digest` adds anything, and without it the command ends with exit 1 and `added` `false`. When FILE or your own file cannot be read or parsed, stdout has nothing.
 
 ## Commands
 
@@ -550,15 +566,39 @@ steps': 0 up; 1 the broker refused a step or could not be reached, or a check
 of the build failed; 2 a usage error, or what step 1 and 2 refuse, another project's
 environment (step 3), or a recipe the build refuses; 3 a command of the build, or git, ended without success;
 4 not known whether something was made (the build's, or the push's); 130
-Ctrl-C, SIGTERM or SIGHUP. `--json` is a usage error (exit 2): the
-steps' answers are different objects, and `up` prints a name; run the three
-commands for their JSON.
+Ctrl-C, SIGTERM or SIGHUP.
+
+With `--json`, stdout has one object in place of the name, on success and on
+every failure but a usage error (such as `--grant` and `--hold` of one name)
+and a signal before the build begins, which ends `up` at once as it does without
+`--json`.
+stderr has the same lines as without it, but for the last, `hostside shell
+BOX`, and hints:
+
+```json
+{"outcome": "failed", "step": "push",
+ "environment": {"name": "dev", "build": 43, "…": "as environment build --json"},
+ "sandbox": {"name": "sw-dev-12", "status": "running", "…": "as new --json"},
+ "push": {"outcome": "failed", "…": "as git push --json"}}
+```
+
+| key | holds |
+|---|---|
+| `outcome` | `done`, or the class of the failure by the exit: `refused` (1), `recipe` (2, also for a checkout that cannot be used), `failed` (3), `unknown` (4), `interrupted` (130). One case has another exit: a create of the sandbox that was sent and not answered is `unknown` with exit 1, which is `new`'s exit for it |
+| `environment` | what `environment build --json` prints: the environment, or that command's object for a failure. `null` when the step was not reached |
+| `sandbox` | what `new --json` prints: the sandbox, or the broker's refusal (`{"error": …}`). `null` when the step was not reached, and when the broker gave no answer (the reason is on stderr) |
+| `push` | what `git push --json` prints: its object, or the broker's refusal. `null` when the step was not reached, and when the broker could not be reached |
+| `step` | only on a failure: the step it ended in, `checkout` (steps 1 and 2), `environment`, `sandbox`, `push`, or `status` (after the push, while it looked at what was not sent) |
+
+A sandbox that was made is in `sandbox` whatever failed after it. The reason
+for a failure in `checkout` is on stderr alone.
 
 ```sh
 cd ~/src/hostside
 hostside up                       # builds the environment if its recipe changed, makes a sandbox, pushes HEAD
 box=$(hostside up --task review)  # the name alone on stdout
 hostside shell "$box"
+hostside up --json | jq -r .sandbox.name
 ```
 
 **`run BOX [OPTIONS] CMD [ARGS...]`**: runs a command and streams its stdout

@@ -849,11 +849,26 @@ impl Own {
         self.definitions["upstreams"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
     }
 
-    /// The table of `report`, for a person: each capability with its methods, paths, host and
-    /// key source; with `show_commands` a helper's command too. A row each, as
-    /// `hostside capabilities` lists the caller's own file.
-    pub fn table(&self, show_commands: bool) -> Result<String, String> {
-        self.report(show_commands, false)
+    /// Every capability of the caller's file as `hostside capabilities --json` lists it: each
+    /// field its definition writes, its upstream's, and its key source with a helper's command
+    /// (null where `helpers.toml` does not give it). No key source is run and no key is read.
+    pub fn listed(&self) -> Vec<Value> {
+        self.names().iter().filter_map(|n| self.object(n, true)).collect()
+    }
+
+    /// One capability as an object: `name`, `capability` and `upstream` as the file writes them,
+    /// and `key`, where its key comes from (null for none).
+    fn object(&self, name: &str, commands: bool) -> Option<Value> {
+        let cap = self.definitions["capabilities"].get(name)?;
+        let up = cap["upstream"].as_str().unwrap_or_default();
+        let key = match self.sources.get(up) {
+            None => Value::Null,
+            Some(Source::Env(v)) => serde_json::json!({"env": v}),
+            Some(Source::File(f)) => serde_json::json!({"file": f}),
+            Some(Source::Helper(h)) if commands => serde_json::json!({"helper": h, "command": helper_command(h, &self.helpers).ok()}),
+            Some(Source::Helper(h)) => serde_json::json!({"helper": h}),
+        };
+        Some(serde_json::json!({"name": name, "capability": cap, "upstream": self.definitions["upstreams"][up], "key": key}))
     }
 
     /// The compact start view, including helper commands and all facts in the summary row.
@@ -1018,69 +1033,156 @@ pub fn import(file: &Path, trust: Option<&str>) -> Result<Vec<String>, String> {
     import_with(file, trust, terminal, &mut std::io::stdin().lock())
 }
 
-fn import_with(file: &Path, trust: Option<&str>, terminal: bool, reader: &mut impl std::io::BufRead) -> Result<Vec<String>, String> {
-    let bytes = fs::read(file).map_err(|_| format!("cannot read {}", escaped_path(file)))?;
-    let offered = Own::parse(file, &bytes)?;
-    let dig = digest(&bytes);
-    if trust.is_some_and(|t| t != dig) {
-        return Err(format!("nothing was added; {} has other contents: its digest is now {dig}", escaped_path(file)));
+/// A file whose capabilities an import would add: its bytes, what they define, and their digest,
+/// which is what `--trust` approves.
+struct Offer {
+    bytes: Vec<u8>,
+    own: Own,
+    digest: String,
+}
+
+impl Offer {
+    fn read(file: &Path) -> Result<Offer, String> {
+        let bytes = fs::read(file).map_err(|_| format!("cannot read {}", escaped_path(file)))?;
+        Ok(Offer { own: Own::parse(file, &bytes)?, digest: digest(&bytes), bytes })
     }
-    let target = caller_path()?;
-    let mine = load_caller()?;
-    if let Some((own, _)) = &mine {
-        for n in offered.names() {
+
+    /// Refuses a `--trust` that is not this file's digest.
+    fn check_trust(&self, file: &Path, trust: Option<&str>) -> Result<(), String> {
+        if trust.is_some_and(|t| t != self.digest) {
+            return Err(format!("nothing was added; {} has other contents: its digest is now {}", escaped_path(file), self.digest));
+        }
+        Ok(())
+    }
+
+    /// Refuses a name the caller's file (`target`) has already.
+    fn check_names(&self, target: &Path, mine: Option<&Own>) -> Result<(), String> {
+        let Some(own) = mine else { return Ok(()) };
+        for n in self.own.names() {
             if own.has(&n) {
-                return Err(format!("nothing was added; {} has a capability {} already: edit it there, it is yours", escaped_path(&target), escape_display(&n)));
+                return Err(format!("nothing was added; {} has a capability {} already: edit it there, it is yours", escaped_path(target), escape_display(&n)));
             }
         }
-        for n in offered.upstream_names() {
+        for n in self.own.upstream_names() {
             if own.upstream_names().contains(&n) {
-                return Err(format!("nothing was added; {} has an upstream {} already: edit it there, it is yours", escaped_path(&target), escape_display(&n)));
+                return Err(format!("nothing was added; {} has an upstream {} already: edit it there, it is yours", escaped_path(target), escape_display(&n)));
             }
         }
+        Ok(())
     }
+
+    fn unapproved(&self) -> String {
+        format!("nothing was added; approve this file with --trust {}", self.digest)
+    }
+
+    /// Adds it to the caller's file. Only for one that both checks let through and that is
+    /// approved.
+    fn add(&self, file: &Path, target: &Path, mine: Option<&Own>) -> Result<(), String> {
+        // The file as it would be: the caller's bytes, then FILE's, parsed and checked whole, and
+        // holding exactly both files' tables (FILE's top-level keys would otherwise join the last
+        // table of the caller's file).
+        let mut after = match mine {
+            Some(_) => fs::read(target).map_err(|_| format!("cannot read {}", escaped_path(target)))?,
+            None => Vec::new(),
+        };
+        if !after.is_empty() && !after.ends_with(b"\n") {
+            after.push(b'\n');
+        }
+        after.extend_from_slice(&self.bytes);
+        let joined = Own::parse(target, &after)?;
+        let mut expected = mine.map(|o| o.definitions.clone()).unwrap_or_else(|| serde_json::json!({"upstreams": {}, "capabilities": {}}));
+        for part in ["upstreams", "capabilities"] {
+            for (k, v) in self.own.definitions[part].as_object().into_iter().flatten() {
+                expected[part][k] = v.clone();
+            }
+        }
+        let mut sources = mine.map(|o| o.sources.clone()).unwrap_or_default();
+        sources.extend(self.own.sources.clone());
+        if joined.definitions != expected || format!("{:?}", joined.sources) != format!("{sources:?}") {
+            return Err(format!(
+                "nothing was added; {} cannot be added as it is: write it as [upstreams.NAME] and [capabilities.NAME] tables",
+                escaped_path(file)
+            ));
+        }
+        write_whole(target, &after)
+    }
+
+    /// Each capability as [`Own::object`], with `state` against the caller's file: `new`, `same`
+    /// or `different`, as [`review`] says it, and `yours`, the caller's own, when it is different.
+    fn compared(&self, mine: Option<&Own>) -> Vec<Value> {
+        self.own
+            .names()
+            .iter()
+            .filter_map(|n| {
+                let mut o = self.own.object(n, false)?;
+                let yours = mine.filter(|m| m.has(n));
+                let same = yours.is_some_and(|m| m.written(n) == self.own.written(n));
+                o["state"] = match yours {
+                    None => "new",
+                    Some(_) if same => "same",
+                    Some(_) => "different",
+                }
+                .into();
+                o["yours"] = yours.filter(|_| !same).and_then(|m| m.object(n, false)).unwrap_or(Value::Null);
+                Some(o)
+            })
+            .collect()
+    }
+}
+
+fn import_with(file: &Path, trust: Option<&str>, terminal: bool, reader: &mut impl std::io::BufRead) -> Result<Vec<String>, String> {
+    let offer = Offer::read(file)?;
+    offer.check_trust(file, trust)?;
+    let target = caller_path()?;
+    let mine = load_caller()?.map(|(own, _)| own);
+    offer.check_names(&target, mine.as_ref())?;
     eprint!(
-        "hostside: {} offers:\n{}These would be added to {}. A sandbox you grant them to can call\nthose hosts through these routes, with the keys named.\ndigest: {dig}\n",
+        "hostside: {} offers:\n{}These would be added to {}. A sandbox you grant them to can call\nthose hosts through these routes, with the keys named.\ndigest: {}\n",
         escaped_path(file),
-        offered.report(false, true)?,
-        escaped_path(&target)
+        offer.own.report(false, true)?,
+        escaped_path(&target),
+        offer.digest
     );
     if trust.is_none() {
         if !terminal {
-            return Err(format!("nothing was added; approve this file with --trust {dig}"));
+            return Err(offer.unapproved());
         }
         if !ask("Add them? Only \"yes\" adds them as they are now: ", true, reader) {
             return Err("nothing was added".into());
         }
     }
-    // The file as it would be: the caller's bytes, then FILE's, parsed and checked whole, and
-    // holding exactly both files' tables (FILE's top-level keys would otherwise join the last
-    // table of the caller's file).
-    let mut after = match &mine {
-        Some(_) => fs::read(&target).map_err(|_| format!("cannot read {}", escaped_path(&target)))?,
-        None => Vec::new(),
-    };
-    if !after.is_empty() && !after.ends_with(b"\n") {
-        after.push(b'\n');
-    }
-    after.extend_from_slice(&bytes);
-    let joined = Own::parse(&target, &after)?;
-    let mut expected = mine.as_ref().map(|(o, _)| o.definitions.clone()).unwrap_or_else(|| serde_json::json!({"upstreams": {}, "capabilities": {}}));
-    for part in ["upstreams", "capabilities"] {
-        for (k, v) in offered.definitions[part].as_object().into_iter().flatten() {
-            expected[part][k] = v.clone();
-        }
-    }
-    let mut sources = mine.as_ref().map(|(o, _)| o.sources.clone()).unwrap_or_default();
-    sources.extend(offered.sources.clone());
-    if joined.definitions != expected || format!("{:?}", joined.sources) != format!("{sources:?}") {
-        return Err(format!(
-            "nothing was added; {} cannot be added as it is: write it as [upstreams.NAME] and [capabilities.NAME] tables",
-            escaped_path(file)
-        ));
-    }
-    write_whole(&target, &after)?;
-    Ok(offered.names())
+    offer.add(file, &target, mine.as_ref())?;
+    Ok(offer.own.names())
+}
+
+/// `capabilities import FILE --json`: the object, and why nothing was added when nothing was.
+/// It never asks, on a terminal either: only `--trust` with FILE's digest adds.
+pub fn import_json(file: &Path, trust: Option<&str>) -> Result<(Value, Option<String>), String> {
+    let offer = Offer::read(file)?;
+    let target = caller_path()?;
+    let mine = load_caller()?.map(|(own, _)| own);
+    // Before anything is added: what FILE is against the caller's file as it was.
+    let capabilities = offer.compared(mine.as_ref());
+    let refused = offer
+        .check_trust(file, trust)
+        .and_then(|()| offer.check_names(&target, mine.as_ref()))
+        .and_then(|()| match trust {
+            Some(_) => offer.add(file, &target, mine.as_ref()),
+            None => Err(offer.unapproved()),
+        })
+        .err();
+    let object = serde_json::json!({
+        "file": file.to_string_lossy(), "digest": offer.digest, "into": target.to_string_lossy(),
+        "added": refused.is_none(), "capabilities": capabilities, "lines": refused.iter().collect::<Vec<_>>(),
+    });
+    Ok((object, refused))
+}
+
+/// `capabilities review FILE --json`: what [`review`] says, as an object. Nothing is changed.
+pub fn review_json(file: &Path) -> Result<Value, String> {
+    let offer = Offer::read(file)?;
+    let mine = load_caller()?.map(|(own, _)| own);
+    Ok(serde_json::json!({"file": file.to_string_lossy(), "digest": offer.digest, "capabilities": offer.compared(mine.as_ref())}))
 }
 
 /// Replaces `path` with `bytes` in one step: a file of the caller's (mode 0600) beside it,

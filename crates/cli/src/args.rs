@@ -603,9 +603,11 @@ pub enum Commands {
                       --keep [DURATION] and --no-keep mean what they mean for `hostside new`; \
                       with neither, `up` does what `hostside new --environment NAME` does.\n\
                       \n\
-                      --json is refused: `up` prints a sandbox's name, and the steps' own \
-                      answers are different objects. For those, run the three commands.",
-        after_long_help = "Exit status: 0, the name on stdout; 1 a step was refused by the \
+                      --json prints one object in place of the name, on success and on a \
+                      failure alike: `outcome`, and `environment`, `sandbox` and `push`, each \
+                      what its own command prints with --json (null for a step that gave no \
+                      answer); on a failure also `step`, the step that failed.",
+        after_long_help = "Exit status: 0, the name (with --json, the object) on stdout; 1 a step was refused by the \
                           broker or could not reach it; 2 a usage error, or a recipe or checkout \
                           that cannot be used (no .hostside/env/recipe.toml, not a git \
                           checkout, no name for the environment, no commit at HEAD, a \
@@ -1054,7 +1056,9 @@ pub enum Commands {
         long_about = "Your capabilities file is $XDG_CONFIG_HOME/hostside/capabilities.toml, or \
                       ~/.config/hostside/capabilities.toml. With no more, this prints what it \
                       has. `import FILE` adds a file's capabilities to it, once you approve them; \
-                      `review FILE` compares a file's with yours and changes nothing.\n\
+                      `review FILE` compares a file's with yours and changes nothing. With \
+                      --json each prints one object, with where a key comes from and never a \
+                      key.\n\
                       \n\
                       hostside capabilities\n\
                       hostside capabilities review docs/capabilities.toml\n\
@@ -1641,7 +1645,9 @@ pub enum CapabilitiesCommands {
                       its methods, paths, host and key source, and asks; only yes adds them, at \
                       the end of your file, as they are. A capability or an upstream whose name \
                       your file has already is refused, and nothing is added. A key source in \
-                      FILE is a name: a helper you define, a variable, a path.\n\
+                      FILE is a name: a helper you define, a variable, a path. --json prints \
+                      one object, with FILE's digest, and never asks: without --trust DIGEST \
+                      nothing is added (exit 1).\n\
                       \n\
                       hostside capabilities import docs/capabilities.toml",
         after_long_help = "Exit status: 0 added; 1 refused or not approved; 2 a usage error."
@@ -2494,12 +2500,6 @@ where
         Some(c) => {
             c.check_boxes(cmd)?;
             let c = c.into_cmd(&m, cmd)?;
-            if cli.g.json && matches!(c, Cmd::Up { .. }) {
-                return Err(usage(cmd, "up", ErrorKind::ArgumentConflict, "--json is not taken: up prints a sandbox's name; run the steps (environment build, new, git push) for their JSON"));
-            }
-            if cli.g.json && matches!(c, Cmd::Capabilities | Cmd::CapabilitiesImport { .. } | Cmd::CapabilitiesReview { .. }) {
-                return Err(usage(cmd, "capabilities", ErrorKind::ArgumentConflict, "--json is not taken: capabilities prints a table for a person"));
-            }
             Some(c)
         }
         None => None,
@@ -3355,7 +3355,7 @@ mod tests {
     }
 
     #[test]
-    fn up_parses_and_refuses_json() {
+    fn up_parses() {
         assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
         assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
         assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
@@ -3368,11 +3368,10 @@ mod tests {
         assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));
         // It takes no sandbox and no other word.
         assert!(err("up box-1").contains("unexpected argument 'box-1'"), "{}", err("up box-1"));
-        // --json is refused, before and after the word: a flag that would be ignored.
+        // --json is taken, before and after the word.
         for line in ["--json up", "up --json"] {
-            let e = err(line);
-            assert!(e.contains("--json is not taken: up prints a sandbox's name"), "{line}: {e}");
-            assert!(e.contains("Usage: hostside up"), "{e}");
+            let (g, c) = p(line).unwrap();
+            assert!(g.json && matches!(c, Some(Cmd::Up { .. })), "{line}");
         }
         // The socket is a global, as everywhere.
         assert_eq!(p("up --sock /x").unwrap().0.sock.as_deref(), Some("/x"));
@@ -3395,13 +3394,13 @@ mod tests {
         // Renew needs no file: the sandbox's names are looked up in the caller's own.
         assert_eq!(cmd("renew sw-a-1"), Cmd::Renew { name: "sw-a-1".into(), allow_open_key_file: false });
         assert!(err("renew sw-a-1 --hold c").contains("unexpected argument '--hold'"), "{}", err("renew sw-a-1 --hold c"));
-        // `capabilities`, its import and its review; a table for a person, so no --json.
+        // `capabilities`, its import and its review, each with --json too.
         assert_eq!(cmd("capabilities"), Cmd::Capabilities);
         assert_eq!(cmd("capabilities import team.toml --trust sha256:d"), Cmd::CapabilitiesImport { file: "team.toml".into(), trust: Some("sha256:d".into()) });
         assert_eq!(cmd("capabilities review team.toml"), Cmd::CapabilitiesReview { file: "team.toml".into() });
         assert!(err("capabilities import").contains("<FILE>"), "{}", err("capabilities import"));
         for line in ["--json capabilities", "capabilities review f --json"] {
-            assert!(err(line).contains("--json is not taken: capabilities prints a table"), "{line}: {}", err(line));
+            assert!(p(line).unwrap().0.json, "{line}");
         }
         // The build takes --trust for its own list, not with --dry-run.
         match cmd("environment build e env --trust sha256:d") {

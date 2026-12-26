@@ -2221,6 +2221,20 @@ async fn up_success_prints_the_name_and_compact_results() {
     assert!(out.stderr.contains("kept; workspace expires 1d after it stops"), "{out:?}");
     assert!(out.stderr.contains(&format!("To {name} ·  * [new branch]      HEAD -> main · made a shallow repository in /work/sandbox with 20 commits of history · {name} has main checked out")), "{out:?}");
     assert!(out.stderr.ends_with(&format!("hostside shell {name}\n")), "{out:?}");
+    // --json: the object alone on stdout, each step's answer as its own command prints it.
+    let refused = hs_in_with(&sock, &top, &["up", "--json"], Some(&xdg)).await;
+    assert_eq!(refused.code, 0, "the approval is remembered: {refused:?}");
+    let v = json_of(&refused);
+    assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["environment", "outcome", "push", "sandbox"], "{v}");
+    assert_eq!((&v["outcome"], &v["push"]["outcome"], &v["push"]["branch"]), (&json!("done"), &json!("done"), &json!("main")), "{v}");
+    let env = json_of(&hs(&sock, &["environment", "show", "dev", "--json"]).await);
+    assert_eq!((&v["environment"]["build"], &v["environment"]["recipe"]), (&env["build"], &env["recipe"]), "{v}");
+    assert!(v["environment"]["recipe_hosts"].is_object(), "{v}");
+    let box2 = v["sandbox"]["name"].as_str().unwrap();
+    assert_eq!(v["sandbox"]["created_at"], json_of(&hs(&sock, &["show", box2, "--json"]).await)["created_at"], "{v}");
+    assert!(!refused.stderr.contains("hostside shell sw-") || refused.stderr.contains("already has"), "{refused:?}");
+    assert!(!refused.stderr.ends_with(&format!("hostside shell {box2}\n")), "{refused:?}");
+    println!("json:\n{}", refused.stdout);
     println!("approval:\n{}success stdout:\n{}success stderr:\n{}", refused.stderr, out.stdout, out.stderr);
 }
 
@@ -2261,13 +2275,23 @@ async fn up_refuses_what_it_cannot_start_from() {
     let o = hs_in(&sock, &broken, &["up"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
     assert!(o.stderr.contains("hostside: recipe.toml: profile: required:"), "{o:?}");
-    // From a directory under the top, the same checkout is found. --json is a usage error.
+    // From a directory under the top, the same checkout is found.
     std::fs::create_dir_all(broken.join("sub/deeper")).unwrap();
     let o = hs_in(&sock, &broken.join("sub/deeper"), &["up"]).await;
     assert!(o.stderr.contains("recipe.toml: profile: required:"), "{o:?}");
     let o = hs_in(&sock, &broken, &["up", "--json"]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (2, Some("recipe"), Some("environment")), "{o:?}");
+    assert!(v["environment"]["lines"][0].as_str().unwrap().contains("recipe.toml: profile: required:"), "{o:?}");
+    assert_eq!((&v["sandbox"], &v["push"]), (&Value::Null, &Value::Null), "{o:?}");
+    // Before any step: the object too, the reason on stderr.
+    let o = hs_in(&sock, &plain, &["up", "--json"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert_eq!(json_of(&o), json!({"outcome": "recipe", "step": "checkout", "environment": null, "sandbox": null, "push": null}), "{o:?}");
+    assert!(o.stderr.contains("is not in a git checkout"), "{o:?}");
+    // A usage error has no object, as for every command.
+    let o = hs_in(&sock, &broken, &["up", "--json", "--grant", "x", "--hold", "x"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{o:?}");
-    assert!(o.stderr.contains("--json is not taken: up prints a sandbox's name"), "{o:?}");
     // A recipe directory that leads out of the checkout is not read: `.hostside/env`,
     // `.hostside` or `recipe.toml` a symlink (here to another checkout's).
     let other = checkout("dev", Some(SIMPLE)).unwrap();
@@ -2493,6 +2517,57 @@ async fn up_leaves_the_sandbox_when_the_push_fails() {
     // The environment's second build is not made: `unchanged`.
     let o = hs_in(&sock, &top, &["up"]).await;
     assert!(o.stderr.contains("hostside: environment dev  build 1  unchanged\n"), "{o:?}");
+    // --json: the sandbox that was made, and git push's own object for its failure. Same exit.
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    let o = hs_in(&sock, &top, &["up", "--json"]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, &v["outcome"], &v["step"], &v["push"]["outcome"]), (3, &json!("failed"), &json!("push"), &json!("failed")), "{o:?}");
+    let made = v["sandbox"]["name"].as_str().unwrap().to_string();
+    assert!(o.stderr.contains(&format!("{made} was made and is left as it is")), "{o:?}");
+    let alone = hs_in(&sock, &top, &["git", "push", &made, "--json"]).await;
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&v["push"]), keys(&json_of(&alone)), "{o:?}");
+}
+
+/// `up --json` where a step gets no good answer: one object, with the exit and the stderr of `up`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_json_says_which_step_ended_it() {
+    let recipe = "name = \"dev\"\nsetup = \"setup.sh\"\nprofile = \"deps-npm\"\n";
+    let Some(top) = checkout("dev-project", Some(recipe)) else { return };
+    // No broker: the build's own object.
+    let o = hs_in(Path::new("/nonexistent/api.sock"), &top, &["up", "--json"]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, &v["outcome"], &v["step"], &v["environment"]["outcome"]), (1, &json!("refused"), &json!("environment"), &json!("refused")), "{o:?}");
+    assert_eq!((&v["sandbox"], &v["push"]), (&Value::Null, &Value::Null));
+    let h = with_environments(2).await;
+    let sock = h.sock("assistant");
+    // A refusal of hostside's own, before the build: said in the build's object.
+    let o = hs_in(&sock, &top, &["up", "--json", "--grant", "no.such"]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, &v["step"], &v["environment"]["step"]), (1, &json!("environment"), &json!("checks")), "{o:?}");
+    assert!(v["environment"]["lines"][0].as_str().unwrap().contains("--grant no.such"), "{o:?}");
+    // The environment is there already, so the sandbox's create is the one refused.
+    let o = hs_in(&sock, &top, &["environment", "build", "dev", ".hostside/env"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    for _ in 0..2 {
+        let o = hs(&sock, &["new", "--json", "--keep", "1h"]).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        hs(&sock, &["stop", json_of(&o)["name"].as_str().unwrap()]).await;
+    }
+    let o = hs_in(&sock, &top, &["up", "--json"]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, &v["outcome"], &v["step"], &v["sandbox"]["error"]["code"]), (1, &json!("refused"), &json!("sandbox"), &json!("broker_quota")), "{o:?}");
+    assert!(o.stderr.contains("hostside: broker_quota") && !o.stderr.contains("hint:"), "{o:?}");
+    // Not answered: `unknown`, though the exit is `new`'s 1.
+    let h = with_environments(2).await;
+    let o = hs_in(&h.sock("assistant"), &top, &["environment", "build", "dev", ".hostside/env"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let (s, _) = relay_rec(&h, vec![rule("POST", "/v1/sandboxes", 0, 1, Do::DropAnswer)]);
+    let o = hs_in(&s, &top, &["up", "--json"]).await;
+    let v = json_of(&o);
+    assert_eq!((o.code, &v["outcome"], &v["step"], &v["sandbox"]), (1, &json!("unknown"), &json!("sandbox"), &Value::Null), "{o:?}");
+    assert!(o.stderr.contains("the create was not answered; a sandbox may have been made"), "{o:?}");
 }
 
 /// Finding S3-4: what a recipe says reaches the terminal escaped, by one function
@@ -2600,7 +2675,7 @@ async fn a_signal_during_ups_create_ends_it_with_130() {
     let c = hostside_cmd()
         .arg("--sock")
         .arg(&s)
-        .arg("up")
+        .args(["up", "--json"])
         .env_remove("HOSTSIDE_SOCK")
         .current_dir(&top)
         .stdin(Stdio::null())
@@ -2612,8 +2687,10 @@ async fn a_signal_during_ups_create_ends_it_with_130() {
     wait_seen(&seen, "GET", "/v1/environments/dev", 2).await;
     sig(&c);
     let t0 = std::time::Instant::now();
-    let (code, _, err) = ended_within(c, 10).await;
+    let (code, out, err) = ended_within(c, 10).await;
     assert_eq!(code, Some(130), "{err}");
+    let v = &out;
+    assert_eq!((&v["outcome"], &v["step"], &v["sandbox"], &v["environment"]["name"]), (&json!("interrupted"), &json!("sandbox"), &Value::Null, &json!("dev")), "{out}");
     assert!(err.contains("hostside: interrupted; a sandbox may have been made (hostside ls); nothing was deleted"), "{err}");
     assert!(t0.elapsed() < Duration::from_secs(10));
 }

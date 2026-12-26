@@ -122,9 +122,9 @@ const TABLE: &[(&str, Io)] = &[
         "up",
         Io {
             human: "stdout: the sandbox's name, one line (so `box=$(hostside up)` works); stderr: a line for each step done (the environment, the sandbox, the push), and last `hostside shell BOX`; when the checkout has changes that are not committed, one line says how many paths differ and that the sandbox has the commit without them",
-            json: "refused: --json with up is a usage error (the steps' answers are different objects; run environment build, new and git push for them)",
+            json: "one object with every key (outcome, environment, sandbox, push), on success and on a failure alike but for a usage error and a signal before the build begins; environment, sandbox and push are what `environment build`, `new` and `git push` print with --json (a broker's refusal included), null for a step not reached or with no answer; a failure's has `step` too: checkout, environment, sandbox, push or status",
             ends: &[
-                (Code(0), "up: the name is on stdout"),
+                (Code(0), "up: the name (with --json, the object) is on stdout"),
                 (Code(EXIT_REFUSED), "a step was refused by the broker, or the broker could not be reached; if the sandbox was made it is left as it is and named on stderr"),
                 USAGE,
                 (Code(2), "also: not in a git checkout, no .hostside/env/recipe.toml there, no name for the environment, no commit at HEAD, a HEAD that means more than one ref, or a refused recipe (nothing was asked of the broker)"),
@@ -209,7 +209,7 @@ const TABLE: &[(&str, Io)] = &[
         "capabilities",
         Io {
             human: "your capabilities file's table: each capability with its methods, paths, host and key source, a helper's command, and every field of its definition; on stderr one line when it has none",
-            json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
+            json: "one object, `{\"capabilities\": [...]}`: each has `name`, `capability` and `upstream` (as your file writes them) and `key`, where its key comes from (`env`, `file`, or `helper` and its `command`; null for none), never a key",
             ends: ORDINARY,
         },
     ),
@@ -217,7 +217,7 @@ const TABLE: &[(&str, Io)] = &[
         "capabilities import",
         Io {
             human: "FILE's table and the question on stderr; when it is approved, on stderr one line: `added NAMES to PATH`",
-            json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
+            json: "one object: file, digest (what --trust approves), into (your file), added, capabilities (as review's) and lines (why nothing was added); it never asks, so without --trust it adds nothing (exit 1); nothing on stdout when FILE or your file cannot be read",
             ends: ORDINARY,
         },
     ),
@@ -225,7 +225,7 @@ const TABLE: &[(&str, Io)] = &[
         "capabilities review",
         Io {
             human: "FILE's table, and for each capability whether your file has none of that name, the same one, or a different one, then both",
-            json: "refused: --json with capabilities is a usage error (it prints a table for a person)",
+            json: "one object: file, digest and capabilities, each as `capabilities` lists it (a helper by its name alone) with `state` (`new`, `same` or `different`) and `yours`, your own when it is different",
             ends: ORDINARY,
         },
     ),

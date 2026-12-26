@@ -292,3 +292,7 @@ All on 2026-12-22.
 6. **Q-193: the limits are computed from the machine** (§5.4).
 7. **Q-194: the kernel stays Firecracker's CI artifact, pinned.** The risk of §6's last paragraph is accepted for now.
 8. **Q-195: the latest release only is supported**, with no fixed cadence.
+
+## 11. Since then
+
+- **2026-12-26: a release download needs no Docker** (the owner's decision; HS-325). Where §1, §2, §5, §7 and §9 have the installer build the image with Docker, it now builds it in a temporary Firecracker VM, from the same `image/Dockerfile`; there is no fallback to Docker and no setting. Still A of §2.1: Ubuntu's two files are fetched by the installer, by a pinned SHA-256, and not redistributed. The tarball holds `image-build`, `guest_net`, `image/build-in-vm.sh` and `image/guest/` in place of `image/build.sh`. A checkout keeps `image/build.sh` and Docker. [install.md](../install.md), *From a release download*, says what the build needs.

@@ -1,4 +1,4 @@
-//! A Mac's image build carries out image/Dockerfile itself (image/mac/recipe.py) and knows only
+//! An image build in a VM carries out image/Dockerfile itself (image/guest/recipe.py) and knows only
 //! the words that file uses today. A change that brings another one fails here.
 
 use std::path::{Path, PathBuf};
@@ -9,11 +9,11 @@ fn root() -> PathBuf {
 }
 
 fn check(dir: &Path) -> Output {
-    std::process::Command::new("python3").arg("-I").arg(root().join("image/mac/recipe.py")).arg("--check").arg(dir).output().expect("python3")
+    std::process::Command::new("python3").arg("-I").arg(root().join("image/guest/recipe.py")).arg("--check").arg(dir).output().expect("python3")
 }
 
 #[test]
-fn a_macs_image_build_knows_every_word_of_the_dockerfile() {
+fn an_image_build_in_a_vm_knows_every_word_of_the_dockerfile() {
     let out = check(&root().join("image"));
     assert!(out.status.success(), "{out:?}");
 }

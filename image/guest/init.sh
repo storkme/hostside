@@ -1,5 +1,6 @@
 #!/bin/bash
-# PID 1 of the builder guest: Canonical's minimal image is its root, read-only; /tmp/kit holds what the Mac gave.
+# PID 1 of the builder guest: Canonical's minimal image is its root, read-only; /tmp/kit holds what the host gave.
+# The same on Linux (image/build-in-vm.sh) and on a Mac (image/mac/build-image.sh).
 # Makes /dev/vdb into the guest image by the steps of image/Dockerfile.
 set -euo pipefail
 kit=/tmp/kit; r=/mnt
@@ -38,8 +39,24 @@ printf '127.0.0.1 localhost\n127.0.1.1 sandbox\n::1 localhost ip6-localhost ip6-
 rm -f $r/etc/resolv.conf; : > $r/etc/resolv.conf
 for d in tmp run var/cache/apt var/lib/apt/lists dev/pts dev proc sys; do umount -l $r/$d; done
 echo "image: $(find $r -xdev | wc -l) entries, $(du -shx $r | cut -f1)"
-fstrim $r || true
+trim=0; fstrim $r 2>/dev/null || trim=$?
 umount $r; e2fsck -fn /dev/vdb
+# Firecracker's disk takes no discard. So what the steps wrote and then deleted is overwritten with zeros there, and the host
+# makes holes of them; a free block that was never written is a hole already, and is only read.
+[ "$trim" = 0 ] || python3 -I - <<'EOF'
+import re, subprocess
+groups = subprocess.run(["dumpe2fs", "/dev/vdb"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, text=True).stdout
+step, cleared = 256, 0      # blocks of 4 KiB
+with open("/dev/vdb", "r+b", buffering=0) as disk:
+    for line in re.findall(r"^  Free blocks: (.+)$", groups, re.M):
+        for first, last in re.findall(r"(\d+)(?:-(\d+))?", line):
+            for at in range(int(first), int(last or first) + 1, step):
+                size = 4096 * min(step, int(last or first) + 1 - at)
+                disk.seek(4096 * at)
+                if disk.read(size) != bytes(size):
+                    disk.seek(4096 * at); disk.write(bytes(size)); cleared += size
+print(f"image: {cleared >> 20} MiB of free blocks cleared")
+EOF
 sync; trap - ERR EXIT
 echo "image: done"
 sleep 0.5; end

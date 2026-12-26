@@ -3194,10 +3194,7 @@ cat > "${STARTER_BIN}/systemctl.noisy" <<'EOF'
 echo 'warning: said early'
 seq 1 60
 echo 'the cause of it'
-i=0; while [ "$i" -lt 40 ]; do i=$((i + 1)); echo "  $i | a line of the Dockerfile"; done
-printf 'ERROR: process "long%0500d" did not complete successfully: exit code: 7\n' 0
 printf 'ERROR: diagnostic%0500d end of it\n' 0
-printf 'diagnostic%0500d end of it\n' 0
 exit 1
 EOF
 mv "${STARTER_BIN}/systemctl" "${STARTER_BIN}/systemctl.kept"
@@ -3206,9 +3203,8 @@ chmod 0755 "${STARTER_BIN}/systemctl"
 if out=$(STARTER_VERBOSE='' starter starterdev --skip-host-preflight 2>&1); then fail "a noisy failing enable succeeded"; fi
 mv "${STARTER_BIN}/systemctl.kept" "${STARTER_BIN}/systemctl"
 grep -Fxq 'warning: said early' <<< "$out" || fail "an early warning was left in the log: ${out}"
-grep -Fxq 'the cause of it' <<< "$out" || fail "a Dockerfile listing pushed the cause out: ${out}"
-grep -Fxq 'ERROR: process "[...]" did not complete successfully: exit code: 7' <<< "$out" || fail "docker's command was not left out: ${out}"
-grep -Eq '^ERROR: diagnostic0{500} end of it$' <<< "$out" || fail "another long line was cut: ${out}"
+grep -Fxq 'the cause of it' <<< "$out" || fail "the cause was left in the log: ${out}"
+grep -Eq '^ERROR: diagnostic0{500} end of it$' <<< "$out" || fail "a long line was cut: ${out}"
 purge_all
 
 # Failures after the install: what each leaves, and what it says.
@@ -3335,62 +3331,104 @@ fi
 # builds the image from the helpers it ships.
 for f in $(sed -n 's/^COPY --chmod=0755 \([^ ]*\) .*/\1/p' "${SRC_REPO}/image/Dockerfile"); do
     for script in scripts/install.sh image/build.sh scripts/package_release.sh; do
-        [ -f "${SRC_REPO}/${script}" ] || continue  # package_release.sh comes with the workflow
         grep -Fq -- "$f" "${SRC_REPO}/${script}" || fail "${script} does not know the image's ${f}"
     done
 done
 
 # 18. From a release download (a VERSION file): the kernel, Firecracker and the image are
-# fetched and built after every check and before anything of the host is changed.
+# fetched and built after every check and before anything of the host is changed. The image is built by the
+# real image/build-in-vm.sh, with a stand-in for image-build (its own tests: crates/image-build/tests)
+# and for curl, and small files in place of the ones that are fetched, by their own SHA-256s. No Docker.
 echo "== 18. an install from a release download"
+if command -v docker >/dev/null 2>&1; then fail "docker is on PATH here, and this section is to pass without it"; fi
 REL="${TMP_DIR}/release"
 cp -a "$FAKE_REPO" "$REL"
 rm -rf "${REL:?}/image"
 mkdir -p "${REL}/image"
 printf '9.9.9 abc1234\n' > "${REL}/VERSION"
-for f in Dockerfile .dockerignore hostside-agent git-remote-cap hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
+for f in guest_net hostside-agent git-remote-cap hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
     printf 'x\n' > "${REL}/image/${f}"
 done
+cp -r "${SRC_REPO}/image/guest" "${SRC_REPO}/image/Dockerfile" "${SRC_REPO}/image/build-in-vm.sh" "${REL}/image/"
 RELCACHE="${TMP_DIR}/relcache"
 REL_LOG="${TMP_DIR}/release-calls.log"
 REL_BIN="${TMP_DIR}/release-bin"
+BUILD_DIR=/var/lib/hostside-image-build
 mkdir -p "$REL_BIN"
 : > "$REL_LOG"
 chmod 0666 "$REL_LOG"
-chmod -R a+rX "$REL" "$REL_BIN"
-cat > "${REL_BIN}/docker" <<EOF
+sum_of() { printf '%s\n' "$1" | sha256sum | cut -d' ' -f1; }
+sed -i -E "s/^( *SQUASH_SHA=).*/\1$(sum_of squashfs)/; s/^( *BASE_SHA=).*/\1$(sum_of ubuntu-base)/" "${REL}/image/guest/pins.sh"
+cat > "${REL_BIN}/curl" <<EOF
 #!/bin/sh
-case "\$1" in
-    buildx) [ ! -e ${STARTER_FAIL}/buildx ] ;;
-    info) [ ! -e ${STARTER_FAIL}/dockerd ] ;;
-    *) exit 1 ;;
+# The two files, and the hosts of the build: one that the marker 'no-way' names is not there.
+for url in "\$@"; do :; done
+host=\${url#https://}
+host=\${host%%/*}
+if [ "\$(cat ${STARTER_FAIL}/no-way 2>/dev/null)" = "\$host" ]; then exit 6; fi
+while [ "\$#" -gt 1 ]; do [ "\$1" != -o ] || out=\$2; shift; done
+case "\$url" in
+    *.squashfs) what=squashfs ;;
+    *ubuntu-base*.tar.gz) what=ubuntu-base ;;
+    https://*/)
+        # The hosts are asked after the memory was judged: it falls in between.
+        [ ! -e ${STARTER_FAIL}/less-memory ] || echo 102400 > ${TMP_DIR}/memkib
+        exit 0 ;;
+    *) echo "an address nobody expected: \$url" >> ${REL_LOG}; exit 22 ;;
 esac
+echo "fetch \$what uid=\$(id -u)" >> ${REL_LOG}
+[ ! -e ${STARTER_FAIL}/wrong-file ] || what=another
+echo \$what > "\$out"
 EOF
 cat > "${REL}/image/fetch-kernel.sh" <<EOF
 #!/bin/sh
+r=firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}
+if [ "\$1" = --sums ]; then
+    echo "$(sum_of kernel) kernel/${KERNEL_NAME}"
+    echo "$(sum_of jailer) \$r/jailer-${FC_VERSION}-${FC_ARCH}"
+    echo "$(sum_of firecracker) \$r/firecracker-${FC_VERSION}-${FC_ARCH}"
+    exit 0
+fi
 printf 'fetch uid=%s cache=%s\n' "\$(id -u)" "\$HOSTSIDE_CACHE_DIR" >> ${REL_LOG}
 [ ! -e ${STARTER_FAIL}/fetch ] || exit 1
-d=\$HOSTSIDE_CACHE_DIR/firecracker-${FC_VERSION}/release/release-${FC_VERSION}-${FC_ARCH}
+d=\$HOSTSIDE_CACHE_DIR/\$r
 mkdir -p "\$d" "\$HOSTSIDE_CACHE_DIR/kernel"
 echo kernel > "\$HOSTSIDE_CACHE_DIR/kernel/${KERNEL_NAME}"
 for p in jailer firecracker; do
     echo \$p > "\$d/\$p-${FC_VERSION}-${FC_ARCH}"
     chmod 0755 "\$d/\$p-${FC_VERSION}-${FC_ARCH}"
 done
+[ ! -e ${STARTER_FAIL}/tamper ] || echo another > "\$d/jailer-${FC_VERSION}-${FC_ARCH}"
 EOF
-cat > "${REL}/image/build.sh" <<EOF
-#!/bin/sh
-printf 'build uid=%s%s\n' "\$(id -u)" "\${*:+ \$*}" >> ${REL_LOG}
+cat > "${REL}/target/release/image-build" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" > ${TMP_DIR}/image-build.args
+allow=""
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in --allow) allow+=" \$2" ;; --*) declare "a_\${1//-/_}=\$2" ;; esac
+    shift 2
+done
+. <(tar -xOf "\$a___kit" ./vars)
+printf 'build uid=%s ids=%s:%s cpus=%s mem=%s%s\n' "\$(id -u)" "\$a___uid" "\$a___proxy_uid" "\$a___cpus" "\$a___mem" "\${WITHOUT:+ without \$WITHOUT}" >> ${REL_LOG}
+printf '%s\n' "\$allow" > ${TMP_DIR}/image-build.allow
+tar -tf "\$a___kit" | sort > ${TMP_DIR}/image-build.kit
+stat -c '%n %a %u' ${BUILD_DIR} ${BUILD_DIR}/* > ${TMP_DIR}/image-build.files
 echo 'noise from the build'
+if [ -e ${STARTER_FAIL}/hang ]; then
+    trap 'echo "build ended" >> ${REL_LOG}; exit 1' TERM
+    echo at work >> ${REL_LOG}
+    while :; do sleep 0.1; done
+fi
+[ ! -e ${STARTER_FAIL}/full ] || echo 1000 > ${TMP_DIR}/freebytes
 [ ! -e ${STARTER_FAIL}/build ] || exit 1
 [ ! -e ${STARTER_FAIL}/shrink ] || echo $((7 * GIB)) > ${TMP_DIR}/freebytes
-mkdir -p "${REL}/image/out"
-echo image > "${REL}/image/out/${IMAGE_NAME}"
-truncate -s 4096 "${REL}/image/out/${IMAGE_NAME}"
-[ "\$*" != "--without rust" ] \
-    || printf without-rust | dd of="${REL}/image/out/${IMAGE_NAME}" bs=1 seek=1144 conv=notrunc 2>/dev/null
+echo image > "\$a___out"
+truncate -s 4096 "\$a___out"
+[ -z "\$WITHOUT" ] || printf "without-\$WITHOUT" | dd of="\$a___out" bs=1 seek=1144 conv=notrunc 2>/dev/null
+chmod 0444 "\$a___out"
 EOF
-chmod 0755 "${REL_BIN}/docker" "${REL}/image/fetch-kernel.sh" "${REL}/image/build.sh"
+chmod 0755 "${REL_BIN}/curl" "${REL}/image/fetch-kernel.sh" "${REL}/target/release/image-build"
+chmod -R a+rX "$REL" "$REL_BIN"
 rel_reset() {
     rm -rf "${RELCACHE:?}" "${REL:?}/image/out" "${TMP_DIR:?}/relroot"
     mkdir -p "$RELCACHE"
@@ -3398,33 +3436,64 @@ rel_reset() {
     : > "$REL_LOG"
 }
 rel_stage() {
-    env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+    env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${REL_PATH:-$PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
         "${REL}/scripts/install.sh" --root "${TMP_DIR}/relroot" --cache "$RELCACHE" "$@" 2>&1
 }
-# rel_refused LABEL PATTERN: refused or failed, saying PATTERN, with nothing installed.
+# rel_refused LABEL PATTERN: refused or failed, saying PATTERN, with nothing installed and nothing left.
 rel_refused() {
     local label="$1" pattern="$2" out
     if out=$(rel_stage); then fail "${label}: the install succeeded"; fi
     grep -Fq -- "$pattern" <<< "$out" || fail "${label}: did not say '${pattern}': ${out}"
     assert_absent "${TMP_DIR}/relroot/opt"
     assert_absent "${TMP_DIR}/relroot/etc"
+    assert_absent "$BUILD_DIR"
+    assert_absent "${REL}/image/out/${IMAGE_NAME}"
+    assert_absent "${REL}/image/out/${IMAGE_NAME}.part"
 }
+# rel_refused_early LABEL PATTERN: and before anything was fetched.
+rel_refused_early() {
+    rel_refused "$@"
+    [ ! -s "$REL_LOG" ] || fail "$1: fetched or built before refusing: $(cat "$REL_LOG")"
+}
+rel_reset
+if [ ! -c /dev/kvm ]; then
+    rel_refused_early "no /dev/kvm" 'no /dev/kvm: the guest image is built in a VM'
+    # A node is all that is looked for here: no guest is started.
+    mknod /dev/kvm c 10 232
+fi
 rel_reset
 out=$(rel_stage --dry-run) || fail "a release's --dry-run failed: ${out}"
 grep -Fq 'fetch-kernel.sh' <<< "$out" || fail "the dry run does not say it would fetch: ${out}"
-grep -Fq 'image/build.sh' <<< "$out" || fail "the dry run does not say it would build"
+grep -Fq 'build-in-vm.sh build' <<< "$out" || fail "the dry run does not say it would build"
 [ ! -s "$REL_LOG" ] || fail "a dry run fetched or built"
 assert_absent "${TMP_DIR}/relroot"
-for marker in buildx dockerd; do
-    : > "${STARTER_FAIL:?}/${marker}"
-    rel_refused "no ${marker}" 'guest image'
-    [ ! -s "$REL_LOG" ] || fail "no ${marker}: fetched or built before refusing"
-    rm -f "${STARTER_FAIL:?}/${marker}"
-done
+# What a build needs is asked before anything is fetched.
+printf '%s\n' $((1279 * 1024)) > "${TMP_DIR}/memkib"
+rel_refused_early "too little memory" 'needs 1280 MiB of free memory, and 1216 MiB are free'
+printf '%s\n' $((7987 * 1024)) > "${TMP_DIR}/memkib"
+printf '%s\n' $((4607 * 1024 * 1024)) > "${TMP_DIR}/freebytes"
+rel_refused_early "too little disk" 'too little free disk to build the guest image: 4608 MiB are needed on the filesystem of /var/lib and 4607 MiB are free'
+printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
+NO_FLOCK="${TMP_DIR}/no-flock"
+mkdir "$NO_FLOCK"
+ln -s /usr/sbin/* /usr/bin/* "$NO_FLOCK/" 2>/dev/null || true
+rm "${NO_FLOCK}/flock"
+REL_PATH="$NO_FLOCK" rel_refused_early "no flock" 'missing required command: flock'
+rm -r "${NO_FLOCK:?}"
+# The two uids: the first place's, or the second's where one is somebody's. Neither: refused, by name.
+groupadd -g 919999 builderstaken
+printf 'someone:1900000000:65536\n' >> /etc/subuid
+rel_refused_early "no free ids" 'gid 919999, which a sandbox would run as, is the group builderstaken'
+rel_refused_early "no free ids" '/etc/subuid gives ids that sandboxes would run as (someone:1900000000:65536)'
+rel_refused_early "no free ids" 'has no uid to run as'
+sed -i '/^someone:1900000000:/d' /etc/subuid
 mv "${REL}/image/hostside-pty" "${TMP_DIR}/pty.aside"
 rel_refused "an incomplete download" 'the download is incomplete'
 [ ! -s "$REL_LOG" ] || fail "an incomplete download: fetched or built"
 mv "${TMP_DIR}/pty.aside" "${REL}/image/hostside-pty"
+mv "${REL}/target/release/image-build" "${TMP_DIR}/image-build.aside"
+rel_refused_early "a download without image-build" 'the download is incomplete'
+mv "${TMP_DIR}/image-build.aside" "${REL}/target/release/image-build"
 for marker in fetch build; do
     rel_reset
     : > "${STARTER_FAIL:?}/${marker}"
@@ -3432,17 +3501,102 @@ for marker in fetch build; do
     assert_absent "${TMP_DIR}/relroot"
     rm -f "${STARTER_FAIL:?}/${marker}"
 done
+# rel_fails MARKER VALUE LABEL PATTERN: with the marker holding VALUE.
+rel_fails() {
+    rel_reset
+    printf '%s\n' "$2" > "${STARTER_FAIL:?}/$1"
+    rel_refused "$3" "$4"
+    rm -f "${STARTER_FAIL:?}/$1"
+}
+rel_fails no-way cdimage.ubuntu.com "no way to a publisher" "could not be fetched from cdimage.ubuntu.com (curl's exit 6)"
+rel_fails no-way nodejs.org "no way to a host of the build" 'no way to https://nodejs.org from this host (curl exit 6)'
+if grep -q '^build' "$REL_LOG"; then fail "no way to a host of the build: a VM was started"; fi
+rel_fails wrong-file 1 "another file than the pinned one" 'is not the file expected (SHA-256)'
+rel_fails tamper 1 "a jailer that changed in the cache" "jailer-${FC_VERSION}-${FC_ARCH} is not the file expected (SHA-256)"
+rel_reset
+: > "${STARTER_FAIL:?}/full"
+: > "${STARTER_FAIL:?}/build"
+rel_refused "a disk that fills" "the filesystem of ${BUILD_DIR} is full"
+rm -f "${STARTER_FAIL:?}/full" "${STARTER_FAIL:?}/build"
+printf '%s\n' $((30 * GIB)) > "${TMP_DIR}/freebytes"
+# Another build at work is not disturbed.
+rel_reset
+mkdir "$BUILD_DIR"
+exec 8< "$BUILD_DIR"
+flock 8
+: > "${BUILD_DIR}/theirs"
+if out=$(rel_stage 8<&-); then fail "two builds at once"; fi
+grep -Fq "another build is at work in ${BUILD_DIR}" <<< "$out" || fail "another build at work: ${out}"
+[ -e "${BUILD_DIR}/theirs" ] || fail "another build's files were removed"
+exec 8<&-
+# A signal to the script alone, while the VM runs: the build is ended and nothing stays. (What a killed run left, the
+# directory above, is no hindrance.)
+for signal in TERM HUP; do
+    rel_reset
+    : > "${STARTER_FAIL:?}/hang"
+    env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCTL_LOG="$SYSTEMCTL_LOG" \
+        "${REL}/scripts/install.sh" --root "${TMP_DIR}/relroot" --cache "$RELCACHE" > "${TMP_DIR}/cut.out" 2>&1 &
+    cut=$!
+    for _ in $(seq 300); do
+        if grep -q '^at work' "$REL_LOG"; then break; fi
+        sleep 0.1
+    done
+    kill "-${signal}" "$cut"
+    rc=0
+    wait "$cut" || rc=$?
+    [ "$rc" -gt 128 ] || fail "SIG${signal} during the build: exit ${rc}: $(cat "${TMP_DIR}/cut.out")"
+    grep -Fxq 'build ended' "$REL_LOG" || fail "SIG${signal} did not end the build: $(cat "$REL_LOG")"
+    assert_absent "$BUILD_DIR"
+    assert_absent "${TMP_DIR}/relroot"
+    assert_absent "${REL}/image/out"
+    rm -f "${STARTER_FAIL:?}/hang"
+done
+# builderstaken holds an id of the first place, so the second is used; then the first, but not while a process has an id
+# of it, or the installed runner may give it to a sandbox.
+rel_ids() {  # LABEL WANT
+    rel_reset
+    out=$(rel_stage) || fail "$1: ${out}"
+    grep -Fq " ids=$2 " "$REL_LOG" || fail "$1: expected the ids $2: $(cat "$REL_LOG")"
+}
+rel_ids "a group with one of the ids" 1900009999:1910009999
+groupdel builderstaken
+setpriv --reuid 909999 --regid 65534 --clear-groups sleep 300 &
+holder=$!
+for _ in $(seq 50); do
+    if grep -Eq '^Uid:[[:space:]]909999[[:space:]]' "/proc/${holder}/status"; then break; fi
+    sleep 0.1
+done
+rel_ids "a process with one of the ids" 1900009999:1910009999
+kill "$holder"
+wait "$holder" 2>/dev/null || true
+install -d -m 0755 /etc/hostside
+printf 'vm_uid_base = 700_000\nproxy_uid_base = 919_990 # near\nslots = 10\n' > /etc/hostside/runner.toml
+rel_ids "an installed runner's range" 1900009999:1910009999
+sed -i 's/^slots = 10/slots = 9/' /etc/hostside/runner.toml
+rel_ids "an installed runner's range beside it" 909999:919999
+rm /etc/hostside/runner.toml
+rmdir /etc/hostside
 rel_reset
 out=$(rel_stage) || fail "an install from a release failed: ${out}"
 grep -Fq 'Installing hostside 9.9.9 (abc1234).' <<< "$out" || fail "no version line: ${out}"
-grep -q '^Building the guest image' <<< "$out" || fail "no line for the build: ${out}"
+grep -q '^Building the guest image in a temporary VM' <<< "$out" || fail "no line for the build: ${out}"
 if grep -Fq 'noise from the build' <<< "$out"; then fail "the build's output was not kept to the log: ${out}"; fi
 logged=$(sed -n 's/^Full output: \([^ ]*\) .*/\1/p' <<< "$out")
 grep -Fxq 'noise from the build' "$logged" || fail "the build's output is not in the log ${logged}"
 diff -u - "$REL_LOG" >&2 <<EOF || fail "the fetch is the user's, into --cache, and the build root's"
 fetch uid=$(id -u starterdev) cache=${RELCACHE}
-build uid=0
+fetch squashfs uid=$(id -u starterdev)
+fetch ubuntu-base uid=$(id -u starterdev)
+build uid=0 ids=909999:919999 cpus=4 mem=4096
 EOF
+assert_absent "$BUILD_DIR"
+# What the VM was given: every file the Dockerfile copies in, root's own copies, and the hosts it names.
+for f in Dockerfile init.sh recipe.py guest_net vars $(sed -n 's/^COPY --chmod=0755 \([^ ]*\) .*/\1/p' "${SRC_REPO}/image/Dockerfile"); do
+    grep -Fxq "./$f" "${TMP_DIR}/image-build.kit" || fail "the guest was not given ${f}: $(cat "${TMP_DIR}/image-build.kit")"
+done
+if grep -v ' 0$' "${TMP_DIR}/image-build.files"; then fail "a file the VM starts from is not root's"; fi
+if grep -Fq "$RELCACHE" "${TMP_DIR}/image-build.args"; then fail "the VM was started from the user's cache"; fi
+grep -Fq ' nodejs.org registry.npmjs.org static.rust-lang.org' "${TMP_DIR}/image-build.allow" || fail "the hosts: $(cat "${TMP_DIR}/image-build.allow")"
 assert_entry f "${TMP_DIR}/relroot/var/lib/hostside-runner/images/${IMAGE_NAME}" "0:0" "444"
 [ "$(stat -c %u "${REL}/image/out/${IMAGE_NAME}")" = "$(id -u starterdev)" ] || fail "the built image is not the user's"
 : > "$REL_LOG"
@@ -3450,29 +3604,47 @@ out=$(rel_stage) || fail "a second run from a release failed: ${out}"
 diff -u - "$REL_LOG" >&2 <<EOF || fail "a second run checks the cache and builds nothing"
 fetch uid=$(id -u starterdev) cache=${RELCACHE}
 EOF
+# The VM is given the memory that was judged, whatever has become of it since.
+rm -rf "${REL:?}/image/out"
+: > "$REL_LOG"
+: > "${STARTER_FAIL:?}/less-memory"
+out=$(rel_stage) || fail "a build while memory falls failed: ${out}"
+[ "$(cat "${TMP_DIR}/memkib")" = 102400 ] || fail "the memory did not fall"
+grep -Fq ' mem=4096' "$REL_LOG" || fail "the VM was not given the memory that was judged: $(cat "$REL_LOG")"
+rm -f "${STARTER_FAIL:?}/less-memory"
+# A small machine: what it has free, less 256 MiB. With the image there, no memory is asked for.
+rm -rf "${REL:?}/image/out"
+printf '%s\n' $((1300 * 1024)) > "${TMP_DIR}/memkib"
+: > "$REL_LOG"
+out=$(rel_stage) || fail "a build on a small machine failed: ${out}"
+grep -Fq ' mem=1024' "$REL_LOG" || fail "a small machine's memory: $(cat "$REL_LOG")"
+printf '%s\n' $((500 * 1024)) > "${TMP_DIR}/memkib"
+out=$(rel_stage) || fail "memory was asked for with nothing to build: ${out}"
+printf '%s\n' $((7987 * 1024)) > "${TMP_DIR}/memkib"
 # The guest image without Rust: asked for, kept by an upgrade that does not say, and undone.
 rel_built() {  # LABEL EXPECTED-LOG
     local built
-    built=$(sed '/^fetch /d' "$REL_LOG")  # the cache is checked at every run
+    built=$(sed '/^fetch /d; s/ ids=.* mem=[0-9]*//' "$REL_LOG")  # the cache is checked at every run
     [ "$built" = "$2" ] || fail "$1: the builds were '${built}', expected '$2'"
     : > "$REL_LOG"
 }
 rel_img="${TMP_DIR}/relroot/var/lib/hostside-runner/images/${IMAGE_NAME}"
 : > "$REL_LOG"
 out=$(rel_stage --dry-run --without rust) || fail "--dry-run --without rust failed: ${out}"
-grep -Fq 'image/build.sh --without rust' <<< "$out" || fail "the dry run does not name the build: ${out}"
+grep -Fq 'WITHOUT=rust bash' <<< "$out" || fail "the dry run does not name the build: ${out}"
 rel_built "a dry run" ""
 out=$(rel_stage --without rust) || fail "--without rust over an image with Rust failed: ${out}"
-rel_built "--without rust" "build uid=0 --without rust"
+rel_built "--without rust" "build uid=0 without rust"
 grep -Fq 'kept sandboxes lose it at their next start' <<< "$out" || fail "the change is not said: ${out}"
 cmp -s "$rel_img" "${REL}/image/out/${IMAGE_NAME}" || fail "the image without Rust was not installed"
+if grep -Fq rust-lang "${TMP_DIR}/image-build.allow"; then fail "a build without Rust may reach Rust's host"; fi
 grep -aq without-rust "$rel_img" || fail "the installed image does not say it is without Rust"
 out=$(rel_stage --without rust) || fail "--without rust again failed: ${out}"
 rel_built "--without rust again" ""
 if grep -Fq 'note: the new guest image' <<< "$out"; then fail "a change was said where there was none: ${out}"; fi
 rm -rf "${REL:?}/image/out"
 out=$(rel_stage) || fail "an upgrade from a new download failed: ${out}"
-rel_built "an upgrade that does not say" "build uid=0 --without rust"
+rel_built "an upgrade that does not say" "build uid=0 without rust"
 grep -Fq 'without Rust, as the installed one is (--with rust puts it back)' <<< "$out" || fail "the kept choice is not said: ${out}"
 out=$(rel_stage --with rust) || fail "--with rust failed: ${out}"
 rel_built "--with rust" "build uid=0"
@@ -3542,10 +3714,14 @@ out=$(env SUDO_USER=starterdev PATH="${REL_BIN}:${STARTER_BIN}:${PATH}" SYSTEMCT
 grep -Fq 'Installed hostside 9.9.9 and started it for user starterdev.' <<< "$out" || fail "the summary's version: ${out}"
 grep -Fq 'note: the new guest image has Rust' <<< "$out" || fail "--starter hid the image's change: ${out}"
 purge_all
-# The real image/build.sh in a download needs no cargo, strip or git, and leaves no half image.
-cp "${SRC_REPO}/image/build.sh" "${REL}/image/build.sh"
-for tool in cargo strip git taskset; do
-    printf '#!/bin/sh\necho "%s was run" >> %s\nexit 1\n' "$tool" "$REL_LOG" > "${REL_BIN}/${tool}"
+# A checkout's image/build.sh, with stand-ins for its tools: it leaves no half image, and passes on what it was asked.
+CO="${TMP_DIR}/checkout"
+musl_bin="${CO}/target/${FC_ARCH}-unknown-linux-musl/release"
+mkdir -p "${CO}/image" "$musl_bin"
+cp "${SRC_REPO}/image/build.sh" "${CO}/image/build.sh"
+for f in hostside-agent git-remote-cap hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do echo x > "${musl_bin}/${f}"; done
+for tool in strip taskset; do
+    printf '#!/bin/sh\nexit 0\n' > "${REL_BIN}/${tool}"
     chmod 0755 "${REL_BIN}/${tool}"
 done
 cat > "${REL_BIN}/docker" <<EOF
@@ -3558,31 +3734,32 @@ case "\$1" in
             *OUT=/out/sandbox-base.ext4.part*)
                 printf '%s\n' "\$*" | grep -o 'LABEL=[^ ]*' > ${TMP_DIR}/docker-label.args
                 cat >/dev/null
-                echo half > ${REL}/image/out/sandbox-base.ext4.part
+                echo half > ${CO}/image/out/sandbox-base.ext4.part
                 [ ! -e ${STARTER_FAIL}/export ] || exit 1 ;;
             *--user\ sandbox*) printf 'run stamp=%s\n' "\$HOSTSIDE_AGENT_BUILD" >> ${REL_LOG} ;;
         esac ;;
 esac
 exit 0
 EOF
-rel_reset
+chmod 0755 "${REL_BIN}/docker"
+export HOSTSIDE_AGENT_BUILD=abc1234
 : > "${STARTER_FAIL:?}/export"
-if out=$(PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" 2>&1); then fail "build.sh succeeded with a failed export"; fi
-assert_absent "${REL}/image/out/${IMAGE_NAME}"
+if out=$(PATH="${REL_BIN}:${PATH}" "${CO}/image/build.sh" 2>&1); then fail "build.sh succeeded with a failed export"; fi
+assert_absent "${CO}/image/out/${IMAGE_NAME}"
 rm -f "${STARTER_FAIL:?}/export"
 : > "$REL_LOG"
-out=$(PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" 2>&1) || fail "build.sh in a download failed: ${out}"
-assert_entry f "${REL}/image/out/${IMAGE_NAME}" "0:0" "644"
-assert_absent "${REL}/image/out/${IMAGE_NAME}.part"
-diff -u - "$REL_LOG" >&2 <<'EOF' || fail "build.sh in a download ran a build tool, or stamped the wrong commit"
+out=$(PATH="${REL_BIN}:${PATH}" "${CO}/image/build.sh" 2>&1) || fail "build.sh failed: ${out}"
+assert_entry f "${CO}/image/out/${IMAGE_NAME}" "0:0" "644"
+assert_absent "${CO}/image/out/${IMAGE_NAME}.part"
+diff -u - "$REL_LOG" >&2 <<'EOF' || fail "build.sh stamped another commit than it was told"
 run stamp=abc1234
 EOF
 grep -Fq -- '--build-arg WITHOUT= ' "${TMP_DIR}/docker-build.args" || fail "a full build passed a WITHOUT"
 grep -Fxq 'LABEL=' "${TMP_DIR}/docker-label.args" || fail "a full image got a label"
-out=$(PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" --without rust 2>&1) || fail "build.sh --without rust failed: ${out}"
+out=$(PATH="${REL_BIN}:${PATH}" "${CO}/image/build.sh" --without rust 2>&1) || fail "build.sh --without rust failed: ${out}"
 grep -Fq -- '--build-arg WITHOUT=rust ' "${TMP_DIR}/docker-build.args" || fail "WITHOUT=rust did not reach docker build"
 grep -Fxq 'LABEL=without-rust' "${TMP_DIR}/docker-label.args" || fail "the image without Rust got no label"
-rc=0; PATH="${REL_BIN}:${PATH}" "${REL}/image/build.sh" --without node >/dev/null 2>&1 || rc=$?
+rc=0; PATH="${REL_BIN}:${PATH}" "${CO}/image/build.sh" --without node >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "build.sh --without node: exit ${rc}, expected 2"
 userdel --remove starterdev 2>/dev/null || true
 

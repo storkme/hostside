@@ -295,9 +295,10 @@ sudo systemctl enable --now hostside-gateway && sudo systemctl restart hostside-
 A release download is a tarball per architecture that holds hostside's own
 programs, scripts and deploy files, and none of the kernel, Firecracker or the
 guest image. 0.4.0 is the first release to carry one. It
-needs no Rust and no git. It does need KVM and systemd as above, Docker with
-buildx (running; Ubuntu: `sudo apt-get install docker.io docker-buildx`), `curl`, and
-network to fetch from GitHub, Amazon S3 and the places `image/Dockerfile` downloads from.
+needs no Rust and no git. It does need KVM and systemd as above, `curl`, `tar` and `flock`, and
+the network. **0.4.0 also needs Docker** with buildx, running (Ubuntu: `sudo apt-get install
+docker.io docker-buildx`), to build the guest image. A release after 0.4.0 needs no Docker: it
+builds the image in a temporary VM, below.
 Check the file, unpack it, and run the installer:
 
 ```sh
@@ -312,17 +313,29 @@ sudo ./scripts/install.sh --starter      # or without --starter
 The script sees the `VERSION` file at the top. After every check, and before it
 changes anything of the host's install, it fetches the pinned kernel and
 Firecracker into your cache (`~/.cache/hostside`, or `--cache`), checked
-against SHA-256s pinned in `image/fetch-kernel.sh`, and builds the guest image
-with `image/build.sh`, which takes several minutes. A failure there installs
+against SHA-256s pinned in `image/fetch-kernel.sh`, and builds the guest image,
+which takes from one to several minutes. A failure there installs
 nothing; run it again. What the cache already holds is checked and not fetched
 again, a built image is not built again, and `--dry-run` does neither. With `--starter` the free disk is
-measured again after the build. Docker keeps the image `sandbox-base:local`
-and its layers: `docker image rm sandbox-base:local` removes the image, and
-the cache is yours to delete. The unpacked directory is what uninstalls:
+measured again after the build. The cache is yours to delete; the Docker of 0.4.0
+also keeps the image `sandbox-base:local` and its layers (`docker image rm
+sandbox-base:local` removes the image). The unpacked directory is what uninstalls:
 `sudo ./scripts/install.sh --uninstall`.
 
 The fetch and the build print one line each, with dots while they run; their output goes to
 a log under `/var/log`, as with `--starter` above, and `--verbose` shows it instead.
+
+**The image, after 0.4.0.** `image/build-in-vm.sh` starts one Firecracker VM, through the jailer as
+the runner does, from Ubuntu's own minimal image. It carries out `image/Dockerfile` on a new disk, which
+becomes the guest image, and is gone when the build ends, by a failure, Ctrl-C or a TERM too.
+
+| | |
+|---|---|
+| memory | 1280 MiB free, or it refuses: 1024 for the VM and 256 beside it. It takes up to 4 CPUs and 4096 MiB where the machine has them free |
+| disk | 4.5 GiB free on the filesystem of `/var/lib` (3 GiB with `--without rust`), the installed copy included. Where the download is on another filesystem, 2.5 GiB there and 2 GiB on the download's (1.75 and 1.25) |
+| where | `/var/lib/hostside-image-build`, root's, removed at the end; one build at a time. As for `/var/lib/hostside-runner`, that filesystem may not be mounted `nodev` or `noexec` |
+| uids | the VM runs as 909999 and its proxy as 919999, or as 1900009999 and 1910009999 where one of the first two is a user's, a group's, in `/etc/subuid` or `/etc/subgid`, in the installed runner's ranges or a running process's. Where neither pair is free it refuses and says who has them. Sandboxes may run meanwhile |
+| network | this host's own DNS and routes, over https. **Not through an HTTP proxy**: a host whose only way out is one cannot build the image. The two Ubuntu files come from `cloud-images.ubuntu.com` and `cdimage.ubuntu.com`, into the cache, checked against SHA-256s pinned in `image/guest/pins.sh`. The VM reaches `archive.ubuntu.com` and `security.ubuntu.com` (on arm64 `ports.ubuntu.com`), `nodejs.org`, `registry.npmjs.org` and `static.rust-lang.org`, and nothing else. One that does not answer is named |
 
 ### Without Rust
 

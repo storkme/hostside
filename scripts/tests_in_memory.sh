@@ -13,8 +13,8 @@
 # is this script again, as `--one DIR BINARY ARGS`): cargo's, rustc's and the linker's own
 # temporary files stay in /tmp.
 #
-# The tests of the package `hostside` (the CLI) keep TMPDIR=/tmp: they write small programs (a
-# git, an ssh, a hook, a key helper) and run them, and /dev/shm may be mounted noexec, as it is
+# The tests of the packages `hostside` (the CLI) and `hostside-image-build` keep TMPDIR=/tmp: they
+# write small programs (a git, an ssh, a hook, a key helper; a jailer, a proxy) and run them, and /dev/shm may be mounted noexec, as it is
 # for CI's runner. There some of them fail, and one that asserts a program is never run could
 # pass for the wrong reason. A test elsewhere that comes to run what it wrote belongs here too.
 #
@@ -43,7 +43,7 @@ case "${1:-}" in
   --one)
     dir=$2
     shift 2
-    if [ "${CARGO_PKG_NAME:-}" = hostside ]; then dir=/tmp; fi
+    case "${CARGO_PKG_NAME:-}" in hostside | hostside-image-build) dir=/tmp ;; esac
     TMPDIR=$dir exec "$@"
     ;;
   --clean)
@@ -93,7 +93,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 [ -z "$note" ] || printf '%s %s\n' "$dir" "$(stat -c %d:%i -- "$dir")" > "$note"
 
-echo "tests_in_memory: the tests' files are in memory, in $dir; the package hostside's are on disk, in /tmp"
+echo "tests_in_memory: the tests' files are in memory, in $dir; those of hostside and hostside-image-build are on disk, in /tmp"
 host=$(rustc -vV | sed -n 's/^host: //p' | tr 'a-z-' 'A-Z_')
 export "CARGO_TARGET_${host}_RUNNER=$self --one $dir"
 "$@"

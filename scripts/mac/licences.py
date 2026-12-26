@@ -34,7 +34,7 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     packages = {**t.linked(MAC, ("hostsided", "hostside-runner", "hostside-proxy", "hostside-gateway", "hostside-gateway-front", "hostside-vm", "hostside", "hostside-image-build")),
-                **t.linked(MUSL, (*t.GUEST, "hostside-image-build"))}
+                **t.linked(MUSL, t.GUEST)}
     out, bare, krun, lines = ["Third-party software linked into the programs of this download.", ""], [], [], set()
     for p in sorted(packages.values(), key=lambda p: (p["name"], p["version"])):
         if p["source"] is None:   # ours, by path

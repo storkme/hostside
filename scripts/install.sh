@@ -49,8 +49,8 @@ IMAGE_NAME="sandbox-base.ext4"
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 # A release download has a VERSION file at its top, "<version> <commit>". It holds the project's
-# programs and none of the kernel, Firecracker or the guest image: an install from it fetches and
-# builds those, after every check and before the first change to the host (run_install).
+# programs and none of the kernel, Firecracker or the guest image: an install from it fetches the
+# first two and builds the third in a temporary VM (image/build-in-vm.sh), after every check and before the first change to the host (run_install).
 RELEASE_VERSION=""
 RELEASE_COMMIT=""
 if [ -f "${REPO_ROOT}/VERSION" ]; then
@@ -74,11 +74,17 @@ QUIET=0  # 1 while the output goes to LOG (quiet_start)
 LOG=""
 LOG_FROM=0
 TICK=""
+BUILD=""  # the image build of a release download, while it runs
 
 cleanup() {
     local f
     # A second signal (a terminal's, or one to the whole process group) must not cut this short.
-    [ -z "${STARTER_PHASE:-}" ] || trap '' HUP INT TERM
+    [ -z "${STARTER_PHASE:-}${BUILD}" ] || trap '' HUP INT TERM
+    # It ends its VM and removes what it made.
+    if [ -n "$BUILD" ]; then
+        kill -TERM "$BUILD" 2>/dev/null || true
+        wait "$BUILD" 2>/dev/null || true
+    fi
     # No more dots among what follows.
     tick_stop
     # --starter, stopped by a failure or a signal: before the temporary files go, as the
@@ -168,13 +174,7 @@ quiet_failed() {
     # All of them, wherever they are: one among the last lines is then said twice.
     tail -n "+$((LOG_FROM + 1))" "$LOG" | quiet_findings >&2
     printf '\nThe run stopped. The last lines of its output:\n' >&2
-    # Without a failed docker build's listing of the Dockerfile, and with the command it says
-    # again left out (between the quotes of 'process "..." did not complete', and the middle
-    # of its ' > [step] RUN ...' line): either would push the cause out of these. Nothing
-    # else is cut.
-    { grep -vE '^[[:space:]]*[0-9]+ \|' "$LOG" || true; } | tail -n 30 \
-        | sed -E 's/(process ").{100,}(" did not complete successfully)/\1[...]\2/' \
-        | awk '/^ > \[/ && length($0) > 200 { $0 = substr($0, 1, 120) " [...] " substr($0, length($0) - 69) } 1' >&2
+    tail -n 30 "$LOG" >&2
     printf 'The whole of it: %s\n' "$LOG" >&2
 }
 
@@ -372,10 +372,11 @@ if [ "$STARTER" -eq 1 ] && { [ "$MODE" != "install" ] || [ -n "$ROOT" ]; }; then
     usage >&2
     exit 2
 fi
-if [ "$STARTER" -eq 1 ]; then
-    # Read for --starter alone: every other mode runs from this file by itself.
+if [ "$STARTER" -eq 1 ] || { [ -n "$RELEASE_VERSION" ] && [ "$MODE" = install ]; }; then
+    # Read for --starter, and for a release download's image build, which runs under uids that must
+    # be nobody's: every other mode runs from this file by itself.
     if [ ! -f "${REPO_ROOT}/scripts/starter.sh" ]; then
-        printf 'error: --starter needs %s, which is not there\n' "${REPO_ROOT}/scripts/starter.sh" >&2
+        printf 'error: this needs %s, which is not there\n' "${REPO_ROOT}/scripts/starter.sh" >&2
         exit 1
     fi
     # shellcheck source=scripts/starter.sh
@@ -2017,34 +2018,89 @@ release_needs_fetch() {
 
 # One line for each reason the fetch or the build could not be done. Changes nothing.
 release_problems() {
-    local f need
-    for f in build.sh fetch-kernel.sh Dockerfile .dockerignore hostside-agent git-remote-cap \
-        hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
-        if [ ! -f "${REPO_ROOT}/image/${f}" ]; then
-            printf 'the download is incomplete: %s is not there; unpack it again\n' "${REPO_ROOT}/image/${f}"
+    local f need rust whole=1
+    for f in target/release/image-build image/{build-in-vm.sh,fetch-kernel.sh,Dockerfile} \
+        image/guest/{init.sh,recipe.py,pins.sh} image/{guest_net,hostside-agent,git-remote-cap} \
+        image/{hostside-bundle,hostside-gateway-relay,hostside-cap-mcp,hostside-pty}; do
+        if [ ! -f "${REPO_ROOT}/${f}" ]; then
+            printf 'the download is incomplete: %s is not there; unpack it again\n' "${REPO_ROOT}/${f}"
+            whole=0
         fi
     done
-    if release_needs_fetch; then
+    if release_needs_fetch || release_needs_build; then
         for need in curl tar; do
-            command -v "$need" >/dev/null 2>&1 || printf 'missing required command: %s (to fetch the kernel and Firecracker)\n' "$need"
+            command -v "$need" >/dev/null 2>&1 || printf 'missing required command: %s (to fetch the kernel and Firecracker, and build the guest image)\n' "$need"
         done
     fi
-    if release_needs_build; then
-        if ! command -v docker >/dev/null 2>&1; then
-            printf "docker with buildx is needed to build the guest image (Ubuntu: sudo apt-get install docker.io docker-buildx)\n"
-        elif ! docker buildx version >/dev/null 2>&1; then
-            printf "docker's buildx is needed to build the guest image (Ubuntu: sudo apt-get install docker-buildx)\n"
-        elif ! docker info >/dev/null 2>&1; then
-            printf 'docker is not running, or this user may not ask it: the guest image cannot be built (try: sudo systemctl start docker)\n'
+    if release_needs_build && [ "$whole" -eq 1 ]; then
+        command -v flock >/dev/null 2>&1 || printf 'missing required command: flock (to build the guest image)\n'
+        # Where the host's preflight did not look (run_install).
+        if [ ! -c /dev/kvm ] && { [ -n "$ROOT" ] || [ "$SKIP_HOST_PREFLIGHT" -eq 1 ]; }; then
+            printf 'no /dev/kvm: the guest image is built in a VM, so an install from a release download needs KVM on the host that runs it\n'
         fi
+        rust=$(release_rust)
+        WITHOUT=$([ "$rust" = yes ] || echo rust) bash "${REPO_ROOT}/image/build-in-vm.sh" problems "$CACHE" "${REPO_ROOT}/image/out/${IMAGE_NAME}"
+        need=$(release_builder_ids) || printf '%s\n' "$need"
     fi
 }
 
-# The kernel and Firecracker, from their publishers, as the user who ran sudo (into that user's
-# cache), then the guest image, with docker. Nothing of the host's install is touched here.
+# Whether the guest image to be built has Rust: as asked, else as the installed one, so an upgrade
+# does not bring Rust back.
+release_rust() {
+    local installed="${ROOT}/var/lib/hostside-runner/images/${IMAGE_NAME}"
+    if [ -n "$WANT_RUST" ] || [ ! -f "$installed" ]; then
+        printf '%s\n' "${WANT_RUST:-yes}"
+    else
+        image_rust "$installed"
+    fi
+}
+
+# Prints the uids, which are the gids too, of the image build's guest and of its proxy: near the top
+# of the room between starter.sh's ranges, in the first of its two places where both are nobody's.
+# Where neither is, prints the reasons and fails.
+release_builder_ids() {
+    local bases vm proxy found all=""
+    for bases in "$STARTER_FIRST_BASES" "$STARTER_SECOND_BASES"; do
+        read -r vm proxy _ <<< "$bases"
+        vm=$((vm + 9999))
+        proxy=$((proxy + 9999))
+        starter_use_bases "$vm $proxy $proxy"
+        found=$(starter_id_conflicts 1; release_ids_of_sandboxes "$vm" "$proxy")
+        if [ -z "$found" ]; then
+            printf '%s %s\n' "$vm" "$proxy"
+            return 0
+        fi
+        all+="${found}"$'\n'
+    done
+    printf '%s' "$all" | awk '!seen[$0]++ { print "the VM that builds the guest image: " $0 }'
+    printf 'the VM that builds the guest image has no uid to run as: free the ones above, of one place or of the other\n'
+    return 1
+}
+
+# Prints a line for each of the two ids that a process of the host runs as, or that the installed
+# runner may give a sandbox at any time.
+release_ids_of_sandboxes() {
+    cat /proc/[0-9]*/status 2>/dev/null | awk -v a="$1" -v b="$2" '
+        /^[UG]id:/ { for (i = 2; i <= 5; i++) if ($i == a || $i == b) held[$i] = 1 }
+        END { for (id in held) print "a process is running with the id " id }'
+    [ -r /etc/hostside/runner.toml ] || return 0
+    awk -v a="$1" -v b="$2" '
+        { sub(/#.*/, ""); at = index($0, "="); key = substr($0, 1, at - 1); value = substr($0, at + 1)
+          gsub(/[ \t"]/, "", key); gsub(/[ \t_]/, "", value) }
+        key ~ /^(vm|proxy|cap)_uid_base$/ { base[key] = value + 0 }
+        key == "slots" { slots = value + 0 }
+        END { for (key in base) {
+            if (a >= base[key] && a < base[key] + slots) print "uid " a " is in the runner\047s " key " range (/etc/hostside/runner.toml)"
+            if (b >= base[key] && b < base[key] + slots) print "uid " b " is in the runner\047s " key " range (/etc/hostside/runner.toml)"
+        } }' /etc/hostside/runner.toml
+}
+
+# The kernel, Firecracker and what the image starts from, from their publishers, as the user who ran
+# sudo (into that user's cache), then the guest image, in a temporary VM. Nothing of the host's install
+# is touched here.
 release_prepare() {
-    local installed="${ROOT}/var/lib/hostside-runner/images/${IMAGE_NAME}" rust="${WANT_RUST:-yes}" why=""
-    local -a build=(bash "${REPO_ROOT}/image/build.sh")
+    local why="" without="" ids="" rc=0
+    local -a build=()
     local image="${REPO_ROOT}/image/out/${IMAGE_NAME}" home="${HOME:-/root}" uid="" gid=""
     local -a as=()
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ "$(id -u)" -eq 0 ]; then
@@ -2061,18 +2117,35 @@ release_prepare() {
         return 1
     fi
     if release_needs_build; then
-        # Not asked: as the installed one is, so an upgrade does not bring Rust back.
-        if [ -z "$WANT_RUST" ] && [ -f "$installed" ]; then
-            rust=$(image_rust "$installed")
-            [ "$rust" = yes ] || why=", as the installed one is (--with rust puts it back)"
+        if ! run_cmd "${as[@]}" env HOME="$home" bash "${REPO_ROOT}/image/build-in-vm.sh" fetch "$CACHE"; then
+            printf 'error: the fetch failed; nothing of hostside was installed or changed. Run this again.\n' >&2
+            return 1
         fi
-        if [ "$rust" = no ]; then
-            build+=(--without rust)
-            announce "Building the guest image without Rust${why}, with docker (several minutes)."
+        if [ "$(release_rust)" = no ]; then
+            without=rust
+            [ -n "$WANT_RUST" ] || why=", as the installed one is (--with rust puts it back)"
+            announce "Building the guest image without Rust${why}, in a temporary VM (several minutes)."
         else
-            announce 'Building the guest image with docker (several minutes).'
+            announce 'Building the guest image in a temporary VM (several minutes).'
         fi
-        if ! run_cmd "${build[@]}"; then
+        if ! ids=$(release_builder_ids); then
+            printf '%s\n' "$ids" | sed 's/^/error: /' >&2
+            rc=1
+        fi
+        # shellcheck disable=SC2206  # two numbers
+        build=(env WITHOUT="$without" bash "${REPO_ROOT}/image/build-in-vm.sh" build "$CACHE" "$image" $ids)
+        if [ "$DRY_RUN" -eq 1 ]; then
+            [ "$rc" -ne 0 ] || run_cmd "${build[@]}"
+            rc=0
+        elif [ "$rc" -eq 0 ]; then
+            # In the background: bash runs a trap only between commands and in `wait`, and a signal
+            # must end the build (cleanup).
+            "${build[@]}" &
+            BUILD=$!
+            wait "$BUILD" || rc=$?
+            BUILD=""
+        fi
+        if [ "$rc" -ne 0 ]; then
             printf 'error: the image build failed; nothing of hostside was installed or changed. Run this again.\n' >&2
             return 1
         fi

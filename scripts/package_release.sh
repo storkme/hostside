@@ -6,8 +6,8 @@
 #   scripts/package_release.sh OUT_DIR
 #
 # The archive mirrors the checkout's paths, so scripts/install.sh runs from it: VERSION, the
-# seven host programs in target/release/, the six static guest helpers, Dockerfile and the
-# two image scripts in image/, deploy/, examples/, docs, licences. No third-party program:
+# seven host programs and image-build in target/release/, the six static guest helpers, guest_net,
+# Dockerfile and what carries it out in a VM in image/, deploy/, examples/, docs, licences. No third-party program:
 # install.sh fetches and builds those on the host (docs/proposals/0017).
 #
 # Needs cargo with the host's musl target, git, python3, curl, strip and GNU tar. The tree must be
@@ -37,10 +37,12 @@ commit=$(git rev-parse HEAD | cut -c1-7)
 target=${CARGO_TARGET_DIR:-target}
 
 HOSTSIDE_BUILD_COMMIT=$commit cargo build --release --locked
+cargo build --release --locked -p hostside-image-build --bin image_build
 export HOSTSIDE_AGENT_BUILD=$commit
 cargo build --release --locked -p hostside-agent --target "$musl"
 cargo build --release --locked -p hostside-cap-mcp --target "$musl"
 cargo build --release --locked -p hostside --bin hostside-pty --target "$musl"
+cargo build --release --locked -p hostside-image-build --bin guest_net --target "$musl"
 
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
@@ -51,12 +53,13 @@ printf '%s %s\n' "$version" "$commit" > "$top/VERSION"
 for p in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside-check hostside; do
     install -m 0755 "$target/release/$p" "$top/target/release/$p"
 done
-for p in hostside-agent git-remote-cap hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
+install -m 0755 "$target/release/image_build" "$top/target/release/image-build"
+for p in guest_net hostside-agent git-remote-cap hostside-bundle hostside-gateway-relay hostside-cap-mcp hostside-pty; do
     install -m 0755 "$target/$musl/release/$p" "$top/image/$p"
     strip "$top/image/$p"
 done
 # The repository's own files, by git's list: nothing untracked comes along.
-git ls-files -z -- image/Dockerfile image/.dockerignore image/build.sh image/fetch-kernel.sh image/README.md \
+git ls-files -z -- image/Dockerfile image/guest image/build-in-vm.sh image/fetch-kernel.sh image/README.md \
     scripts/install.sh scripts/starter.sh deploy examples ':(glob)docs/*.md' \
     README.md SPEC.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT \
     | xargs -0 -I{} cp -P --parents {} "$top/"

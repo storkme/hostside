@@ -30,6 +30,14 @@ case "$ARCH" in
     *) echo "fetch-kernel: unsupported architecture '$ARCH' (x86_64 or aarch64)" >&2; exit 2 ;;
 esac
 KEY=firecracker-ci/20261125-454a9e84e707-0/$ARCH/vmlinux-6.18.62
+# --sums: the three files' SHA-256s and their places in the cache, and nothing is fetched. For image/build-in-vm.sh, whose
+# root's copies are judged by them.
+if [ "${1:-}" = --sums ]; then
+    printf '%s %s\n' "$KERNEL_SHA256" kernel/vmlinux-6.18.62 \
+        "$FC_SHA256" "firecracker-$V/release/release-$V-$ARCH/firecracker-$V-$ARCH" \
+        "$JAILER_SHA256" "firecracker-$V/release/release-$V-$ARCH/jailer-$V-$ARCH"
+    exit 0
+fi
 # HOSTSIDE_CACHE_DIR names the directory itself. Internal, between our own scripts and not a
 # setting for a user: install.sh, from a release download, hands over
 # the one it will read (its --cache).

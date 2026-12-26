@@ -53,6 +53,6 @@ deb.debian.org  # Debian's copy of musl's release tarball (scripts/package_relea
 docs.github.com        # docs/proposals/0017: GitHub's public pages on runners, releases and attestations
 www.gnu.org            # docs/proposals/0017: the GPL-2.0 text, public
 ubuntu.com             # docs/proposals/0017: Canonical's public IP policy
-cloud-images.ubuntu.com # image/mac/build-image.sh: Canonical's public image, the root of the guest that builds
-cdimage.ubuntu.com     # image/mac/build-image.sh: Canonical's public base of 24.04, which the image starts from
+cloud-images.ubuntu.com # image/guest/pins.sh: Canonical's public image, the root of the guest that builds
+cdimage.ubuntu.com     # image/guest/pins.sh: Canonical's public base of 24.04, which the image starts from
 www.apple.com          # scripts/mac/install.sh: the DTD's address in every launchd plist

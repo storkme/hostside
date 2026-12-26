@@ -31,9 +31,7 @@
 #                      not that commit): a letter or a digit, then at most 63
 #                      of A-Z a-z 0-9 . _ + -; anything else is refused
 #
-# In a release download (a VERSION file, "<version> <commit>", at the top) step a is done:
-# the five binaries are beside this script, stripped, built with that commit as their stamp.
-# Nothing then needs cargo, strip or git.
+# A release download has no use for this script: image/build-in-vm.sh builds its image, without Docker.
 #
 # c and d run as root in a container of the image itself, which has tar and
 # e2fsprogs, with the export stream as its stdin. The files must keep their
@@ -119,11 +117,6 @@ mkdir -p "$agent_dir/out"
 #    The stamp is a word (the runner keeps it only as one: a letter or a digit,
 #    then at most 63 of [A-Za-z0-9._+-]), and `+dirty` marks any tree that is
 #    not the commit: staged, unstaged or untracked (ignored files aside).
-release=0
-if [ -f VERSION ]; then
-    release=1
-    read -r _ HOSTSIDE_AGENT_BUILD < VERSION || true
-fi
 if [ -z "${HOSTSIDE_AGENT_BUILD:-}" ]; then
     HOSTSIDE_AGENT_BUILD=$(git rev-parse --short HEAD)
     [ -z "$(git status --porcelain)" ] || HOSTSIDE_AGENT_BUILD="$HOSTSIDE_AGENT_BUILD+dirty"
@@ -155,26 +148,17 @@ build_agent() {
 locked_build_agent() {
     ( flock 9; build_agent ) 9>>"$HOSTSIDE_CARGO_LOCK"
 }
-if [ "$release" -eq 1 ]; then
-    for f in "$agent" "$git_remote_cap" "$hostside_bundle" "$cap_relay" "$cap_mcp" "$hostside_pty"; do
-        if [ ! -f "$f" ]; then
-            echo "image/build.sh: the download is incomplete: $f is not there; unpack it again" >&2
-            exit 1
-        fi
-    done
+if [ -n "${HOSTSIDE_CARGO_LOCK:-}" ]; then
+    step agent locked_build_agent
 else
-    if [ -n "${HOSTSIDE_CARGO_LOCK:-}" ]; then
-        step agent locked_build_agent
-    else
-        step agent build_agent
-    fi
-    strip "$agent"
-    strip "$git_remote_cap"
-    strip "$hostside_bundle"
-    strip "$cap_relay"
-    strip "$cap_mcp"
-    strip "$hostside_pty"
+    step agent build_agent
 fi
+strip "$agent"
+strip "$git_remote_cap"
+strip "$hostside_bundle"
+strip "$cap_relay"
+strip "$cap_mcp"
+strip "$hostside_pty"
 echo "   agent build $HOSTSIDE_AGENT_BUILD"
 
 # b. The image.

@@ -21,7 +21,7 @@ pinned in `Dockerfile` (the apt packages are the archive's of the day):
 | pnpm | 12.25.1, a native executable, preinstalled so it runs with no network: the registry's `pnpm` and `@pnpm/exe.linux-x64` (`linux-arm64` on arm64) tarballs, each checked against a SHA-256 in `Dockerfile`, under `/usr/local/lib/node_modules/pnpm`; `pnpm`, `pn`, `pnpx` and `pnx` linked into `/usr/local/bin`. It is the pnpm that runs whatever a project's `packageManager` names (`pmOnFail: ignore` in `~/.config/pnpm/config.yaml` of `sandbox` and of `root`): `docs/engine.md` says why, and the way back |
 | the agent and helpers | `hostside-agent`, `git-remote-cap`, `hostside-bundle`, `hostside-gateway-relay`, `hostside-cap-mcp` and `hostside-pty`, static (musl), stripped, under `/usr/local/bin/`, root's |
 | the user | `sandbox`, uid and gid 1000, home `/home/sandbox`, bash, passwordless sudo |
-| `/etc/hosts` | `localhost`, and `sandbox` on `127.0.1.1`: the guest's hostname, which the agent sets at boot. Written by `build.sh`, not `Dockerfile` (docker mounts its own at run time) |
+| `/etc/hosts` | `localhost`, and `sandbox` on `127.0.1.1`: the guest's hostname, which the agent sets at boot. Written by `build.sh` or `guest/init.sh`, not `Dockerfile` (docker mounts its own at run time) |
 
 gcc is there because rustc links through `cc`, even with its own `rust-lld`:
 without it and `libc6-dev` nothing compiles, not a build script. `make`,
@@ -105,13 +105,27 @@ An image installed on a host is therefore named in that host's journal at
 every create, and an image older than the host's binaries is refused at the
 boot by the protocol's version (docs/engine.md, *The version*).
 
+## Building it without Docker
+
+A release download (after 0.4.0) has no `build.sh`. Its `scripts/install.sh` runs
+`image/build-in-vm.sh`, which starts one Firecracker VM from Ubuntu's minimal
+image. In it `guest/init.sh` unpacks Ubuntu's base, the files of
+`ubuntu:24.04`, onto a new disk, and `guest/recipe.py` carries out this same
+`Dockerfile` there; a word of a Dockerfile that it does not know stops it, and a
+test, before any release. The Mac's build uses the same two files.
+What it needs of the host is in [docs/install.md](../docs/install.md), *From a release
+download*. The built image is of the same size as `build.sh`'s: Firecracker's
+disk takes no discard, so the VM clears the blocks that were freed and the
+host makes holes of them. `build.sh`'s last check, as the `sandbox` user with no
+network, is not run; the checks in the `Dockerfile` itself are.
+
 ## Without Rust
 
 ```
 image/build.sh --without rust
 ```
 
-leaves the Rust toolchain out, about 640 MB of the 1.6 GB, for a host whose
+(from a release download, `scripts/install.sh --without rust`) leaves the Rust toolchain out, about 640 MB of the 1.6 GB, for a host whose
 sandboxes never build Rust. Everything else is as above. The file says so itself: its
 ext4 label is `without-rust` (`e2label image/out/sandbox-base.ext4`; a full
 image has none), and `scripts/install.sh` reads it, so an upgrade from a

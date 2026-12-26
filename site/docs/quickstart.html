@@ -141,8 +141,9 @@ there unless its fragments come too: <code>--gateway-conf-dir DIR</code> reads t
 copy on that machine.</p>
 <h2 id="the-short-way-starter">The short way: <code>--starter</code></h2>
 <p>For one person on one machine, the installer can write a config itself. From
-a built checkout (<a href="install.html">install.md</a> §1), run with <code>sudo</code> from your own
-user:</p>
+a built checkout (<a href="install.html">install.md</a> §1) or an unpacked release download
+(<a href="install.html">install.md</a>, <em>From a release download</em>; after 0.4.0 it needs no
+Docker), run with <code>sudo</code> from your own user:</p>
 <pre tabindex="0"><code class="language-sh">sudo scripts/install.sh --starter
 <span class="hl-var">box</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>hostside new<span class="hl-punct">)</span>
 hostside run <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span> -- uname -a

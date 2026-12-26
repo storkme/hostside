@@ -19,7 +19,7 @@ sign() { codesign --sign - --force --options runtime --identifier "dev.$1" "${@:
 for p in hostside hostsided hostside-runner hostside-proxy hostside-gateway hostside-gateway-front image-build; do sign "hostside.$p" $p; done
 sign hostside.vm hostside-vm --entitlements "$repo/crates/vm/hv.entitlements"
 cp "$repo/scripts/starter.sh" "$t/share/"
-cp "$repo/image/Dockerfile" "$repo/image/mac/build-image.sh" "$t/image/"; cp "$repo"/image/mac/{init.sh,recipe.py} "$GUEST"/* "$t/image/guest/"
+cp "$repo/image/Dockerfile" "$repo/image/mac/build-image.sh" "$t/image/"; cp "$repo"/image/guest/{init.sh,recipe.py,pins.sh} "$GUEST"/* "$t/image/guest/"
 cp "$here/install.sh" "$t/scripts/"; cp "$here/install.sh" "$t/"; cp "$repo"/LICENSE-* "$t/"
 python3 "$here/licences.py" "$MUSL_COPYRIGHT" > "$t/THIRD-PARTY-LICENSES"; cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$t/THIRD-PARTY-RUST-STD.html"
 chmod 755 "$t"/bin/* "$t"/image/build-image.sh "$t"/install.sh "$t"/scripts/install.sh "$t"/image/guest/*

@@ -56,8 +56,9 @@ copy on that machine.
 ## The short way: `--starter`
 
 For one person on one machine, the installer can write a config itself. From
-a built checkout ([install.md](install.md) §1), run with `sudo` from your own
-user:
+a built checkout ([install.md](install.md) §1) or an unpacked release download
+([install.md](install.md), *From a release download*; after 0.4.0 it needs no
+Docker), run with `sudo` from your own user:
 
 ```sh
 sudo scripts/install.sh --starter

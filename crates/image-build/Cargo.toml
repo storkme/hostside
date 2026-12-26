@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Builds the guest image on a Mac, in a guest, from image/Dockerfile: image_build runs on the Mac, guest_net in the builder guest (image/mac)"
+description = "Builds the guest image in a guest, from image/Dockerfile, on a Mac and from a Linux release download: image_build runs on the host, guest_net in the builder guest (image/guest)"
 publish.workspace = true
 
 [[bin]]

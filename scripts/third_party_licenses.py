@@ -18,8 +18,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOST = ("hostsided", "hostside-runner", "hostside-proxy", "hostside-gateway-front",
-        "hostside-gateway", "hostside-check", "hostside")
-GUEST = ("hostside-agent", "hostside-cap-mcp", "hostside")
+        "hostside-gateway", "hostside-check", "hostside", "hostside-image-build")
+GUEST = ("hostside-agent", "hostside-cap-mcp", "hostside", "hostside-image-build")
 NOTICE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
 
 

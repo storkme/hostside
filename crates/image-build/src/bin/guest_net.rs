@@ -1,4 +1,4 @@
-//! In the builder guest: the agent's own bridge (127.0.0.1:1080 to the proxy on the Mac), without the agent.
+//! In the builder guest: the agent's own bridge (127.0.0.1:1080 to the proxy on the host), without the agent.
 //! guest-net CMD...: runs CMD with the bridge up, and ends as it does.
 #![allow(dead_code)]
 #[cfg(target_os = "linux")]

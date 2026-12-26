@@ -3,4 +3,6 @@
 # included. A rise needs a reason and this number raised in the same change;
 # lower it when work lands. `docs/unsafe.md` is the map behind it.
 # 462: the runner's check asks the host for the account of each uid of its pools (`getpwuid_r`).
-462
+# 463: the image build on Linux ends its VM on HUP, INT and TERM (`signal`).
+# 465: and, killed outright itself, through a guard that holds the pidfd of the VM (`pidfd_open`, `pidfd_send_signal`).
+465

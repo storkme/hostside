@@ -1,13 +1,13 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>See hostside in action</title>
-<meta name="description" content="A hijacked npm update goes looking for keys. There are none in the sandbox, and it can't phone home. A silent film, one minute.">
+<meta name="description" content="A hijacked npm update goes looking for keys. There are none in the sandbox, and it can't phone home. A silent film, 75 seconds.">
 <link rel="canonical" href="https://hostside.dev/demo/">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="See hostside in action">
-<meta property="og:description" content="A hijacked npm update goes looking for keys. There are none in the sandbox, and it can't phone home. A silent film, one minute.">
+<meta property="og:description" content="A hijacked npm update goes looking for keys. There are none in the sandbox, and it can't phone home. A silent film, 75 seconds.">
 <meta property="og:url" content="https://hostside.dev/demo/">
 <meta property="og:image" content="https://hostside.dev/demo/og.png">
 <meta property="og:image:type" content="image/png">
@@ -262,7 +262,7 @@ option{background:var(--paper);color:var(--ink)}
 <div id="poster">
  <h1 id="posterTitle">See it in action</h1>
  <button id="start" aria-label="Play the film"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 2v20l17-10z"/></svg></button>
- <small>A minute, silent</small>
+ <small>75 seconds, silent</small>
 </div>
 </main>
 <nav aria-label="Film controls">
@@ -286,7 +286,7 @@ option{background:var(--paper);color:var(--ink)}
 // is reached. The tape is what the terminals print. The story clock moves the camera and the
 // machines, and stands still at each hold while the tape runs on. Cues are in story time,
 // except the rows printed during a hold. Captions are in film time: they need reading time.
-const pace=[[0,0],[2.6,4.92],[4.3,9],[5.9,11.9],[7.2,13.2],[10.2,16.9],[12.1,19.6],[13,21.2],[14.6,23.1],[16.4,25.8],[17.3,27.6],[18.1,28.8],[19.3,30.3],[21.1,35.3],[22.4,37.1],[24.43,41.1],[25.49,44.1],[27.23,47.7],[29.94,51.5],[32.07,55.4],[34.77,60.5],[38.16,68.7],[40.38,73],[42.99,78],[45.89,84.1],[47.43,86.9],[49.56,90.2],[52.75,97.8],[56.23,104.8],[60,110.8]];
+const pace=[[0,0],[3.25,4.92],[5.375,9],[7.375,11.9],[9,13.2],[12.75,16.9],[15.125,19.6],[16.25,21.2],[18.25,23.1],[20.5,25.8],[21.625,27.6],[22.625,28.8],[24.125,30.3],[26.375,35.3],[28,37.1],[30.538,41.1],[31.862,44.1],[34.038,47.7],[37.425,51.5],[40.087,55.4],[43.463,60.5],[47.7,68.7],[50.475,73],[53.738,78],[57.362,84.1],[59.288,86.9],[61.95,90.2],[65.938,97.8],[70.287,104.8],[75,110.8]];
 const holds=[[12.1,7.6],[21,7.2]];
 const tape=s=>holds.reduce((u,[at,wait])=>s>=at?u+wait:u,s);
 function untape(u){
@@ -327,22 +327,22 @@ const action={
  title:[92.34,93.11], note:[92.85,93.55]
 };
 const captions=[
- [0.00,2.45,'A fresh Linux machine for your project.'],
- [2.60,4.25,'Everything’s already installed.'],
- [4.35,5.75,'Just updating the dependencies.'],
- [5.85,7.35,'Someone hijacked fast-widgets.'],
- [7.50,10.15,'It came for your keys. They aren’t here.'],
- [10.30,12.20,'It can’t phone home, either.'],
- [13.10,14.50,'So it breaks things.'],
- [14.75,16.25,'Oh.'],
- [17.00,18.60,'Your laptop didn’t notice.'],
- [18.95,21.20,'But hostside wrote it down.'],
- [22.55,24.38,'A new machine in about a second.'],
- [25.54,27.66,'Let the agent handle the update.'],
- [34.90,37.17,'The server can finish this.'],
- [37.62,40.38,'Stop. Move. Carry on.'],
- [40.59,43.66,'Keys don’t travel. The server has its own.','this model, this repo, nothing else'],
- [47.15,49.81,'Laptop shut. Still going.']
+ [0.00,3.06,'A fresh Linux machine for your project.'],
+ [3.25,5.31,'Everything’s already installed.'],
+ [5.44,7.19,'Just updating the dependencies.'],
+ [7.31,9.19,'Someone hijacked fast-widgets.'],
+ [9.38,12.69,'It came for your keys. They aren’t here.'],
+ [12.88,15.25,'It can’t phone home, either.'],
+ [16.38,18.12,'So it breaks things.'],
+ [18.44,20.31,'Oh.'],
+ [21.25,23.25,'Your laptop didn’t notice.'],
+ [23.69,26.50,'But hostside wrote it down.'],
+ [28.19,30.47,'A new machine in about a second.'],
+ [31.92,34.58,'Let the agent handle the update.'],
+ [43.62,46.46,'The server can finish this.'],
+ [47.02,50.48,'Stop. Move. Carry on.'],
+ [50.74,54.57,'Keys don’t travel. The server has its own.','this model, this repo, nothing else'],
+ [58.94,62.26,'Laptop shut. Still going.']
 ];
 const boxes=['my-project-1','my-project-2','cloud-1'];
 function startup(at,bytes,box){

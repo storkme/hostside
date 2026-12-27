@@ -283,6 +283,11 @@ pub struct Health {
     /// `audit_connections` of it. Absent from an older runner.
     #[serde(default)]
     pub connection_audit: Option<bool>,
+    /// The runner can boot a guest from a client's own copy of the image as a shared pmem
+    /// root: a create or a start may carry `share_base_image`. Absent from an older runner;
+    /// false on a Mac.
+    #[serde(default)]
+    pub share_base_image: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -300,6 +305,10 @@ pub struct GuestOpts<'a> {
     /// The client's own capabilities (proposal 0013), carried as the call's `own` and kept by
     /// the broker in memory alone: read for its names, written nowhere.
     pub own: Option<OwnBody>,
+    /// The client's key when its setting `share_base_image` is on: the SHA-256 of its name,
+    /// 64 lower-case hex, never the name (the runner keys the client's copy of the image by
+    /// it). Sent only to a runner whose health said it can.
+    pub share_base_image: Option<String>,
 }
 
 /// A create's or a resume's `own`, the client's own capabilities (proposal 0013; docs/cap.md,
@@ -362,6 +371,9 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
     if let Some(own) = opts.own {
         obj.insert("own".into(), own.0);
     }
+    if let Some(client) = opts.share_base_image {
+        obj.insert("share_base_image".into(), json!(client));
+    }
 }
 
 /// The words of serde's refusal of the `own_grants` field by a runner from before it (HS-206).
@@ -403,6 +415,10 @@ pub enum RunnerError {
     /// [`closed_for_own`](Self::closed_for_own) alone: the runner's words are not kept, and
     /// [`own_refusal`] answers what the host lacks. Nothing was booted.
     BeforeOwn,
+    /// The client's `share_base_image` is on and this runner cannot boot from a shared image:
+    /// its health did not say it can (an older runner, a Mac's), or it refused the field.
+    /// Nothing was booted, and never without the setting.
+    CannotShare,
 }
 
 /// The `where` and `word` of an `own_refused` answer (the former may carry a capability's
@@ -428,6 +444,7 @@ impl std::fmt::Debug for RunnerError {
             RunnerError::Unreachable(_) => f.write_str("Unreachable(..)"),
             RunnerError::TooBig(_) => f.write_str("TooBig"),
             RunnerError::BeforeOwn => f.write_str("BeforeOwn"),
+            RunnerError::CannotShare => f.write_str("CannotShare"),
         }
     }
 }
@@ -444,6 +461,7 @@ impl RunnerError {
             RunnerError::Unreachable(_) => ("unreachable", None),
             RunnerError::TooBig(_) => ("too_big", None),
             RunnerError::BeforeOwn => ("before_own", None),
+            RunnerError::CannotShare => ("cannot_share", None),
         }
     }
 
@@ -684,13 +702,20 @@ impl Runner {
     /// a refused grant only when it is one of the `grants` this call sent, by name.
     async fn boot(&self, method: Method, path: &str, body: Value) -> Result<Guest, RunnerError> {
         let carried_own = body.get("own").is_some();
+        let carried_share = body.get("share_base_image").is_some();
         let grants = grants_sent(&body);
         let bytes = Bytes::from(body.to_string());
         if bytes.len() > BODY_MAX {
             return Err(RunnerError::TooBig(bytes.len()));
         }
         let (status, _, answer) = self.call_bytes(method, path, Some(bytes)).await?;
-        Self::parse(status, &answer).map_err(|e| if carried_own { e.closed_for_own(&grants) } else { e.before_own_grants() })
+        Self::parse(status, &answer).map_err(|e| match e {
+            // A runner that refused the field (one from before it, in serde's words; one that
+            // cannot, in its own): what the host lacks, as when its health says so.
+            RunnerError::Refused { ref code, ref message, .. } if carried_share && code == "bad_request" && message.contains("share_base_image") => RunnerError::CannotShare,
+            e if carried_own => e.closed_for_own(&grants),
+            e => e.before_own_grants(),
+        })
     }
 
     /// `POST /v1/vms/{id}/stop`: the guest with `last_end`.
@@ -1118,6 +1143,10 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
         RunnerError::BeforeOwn => {
             warn!(what, "this host's runner is from before a client's own capabilities: it refused the call at the own field");
             BrokerError::runner_old(what)
+        }
+        RunnerError::CannotShare => {
+            warn!(what, "the client's share_base_image is on and this host's runner cannot boot from a shared image: refused, nothing booted");
+            BrokerError::runner_cannot_share()
         }
         RunnerError::Refused { status, code, message, grant, own: _, reason, over } => match code.as_str() {
             "deadline_passed" => {

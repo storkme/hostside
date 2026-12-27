@@ -409,6 +409,16 @@ impl BrokerError {
         e.upstream = Some((Some(400), Some("bad_request".into())));
         e
     }
+    /// The client's `share_base_image` is on, and this host's runner cannot boot a guest from a
+    /// shared image (its health does not say it can: a runner from before the setting, or a
+    /// Mac's). Nothing was booted: never without the setting.
+    pub fn runner_cannot_share() -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "broker_upstream",
+            "this client's sandboxes boot from a shared base image (share_base_image), and this host's runner cannot do that, so the sandbox was not started. An operator's fix: a newer runner on Linux, or the setting off",
+        )
+    }
     /// This host's runner answered a key renewal with its router's 404 (`not_found`, "no such
     /// call"): it is from before key renewals and has no such call (HS-200). The runner's 404
     /// and `not_found` travel, as `broker_upstream`'s do; the sentence is the broker's own.

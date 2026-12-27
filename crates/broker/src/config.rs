@@ -348,6 +348,14 @@ pub struct ClientCfg {
     /// without, and its guest object says so.
     #[serde(default)]
     pub audit_connections: bool,
+    /// Whether this client's guests boot their root from one read-only copy of the base image
+    /// that all of them map (virtio-pmem with DAX), in place of a disk each: less host memory
+    /// per guest. The copy is this client's own: no other client's guest opens it. Its guests
+    /// can tell which parts of the image another of them is using. Off when absent. A create
+    /// or a resume on a runner whose health does not say it can (an older runner, a Mac's) is
+    /// refused, never booted without it.
+    #[serde(default)]
+    pub share_base_image: bool,
     /// One extend's most. 10 min when absent (2026-12-06).
     #[serde(default = "default_extend_max_ms")]
     pub extend_max_ms: u64,
@@ -3012,6 +3020,17 @@ mod tests {
         }
         let sixteen: Vec<String> = (0..16).map(|i| format!("\"N{i}\"")).collect();
         assert!(Config::parse(&format!("{BASE}\nsecret_env_allow = [{}]\n", sixteen.join(", "))).is_ok());
+    }
+
+    #[test]
+    fn share_base_image_is_a_bool_off_by_default() {
+        assert!(!Config::parse(BASE).unwrap().clients["assistant"].share_base_image);
+        let on = Config::parse(&format!("{BASE}\nshare_base_image = true\n")).unwrap();
+        assert!(on.clients["assistant"].share_base_image);
+        let off = Config::parse(&format!("{BASE}\nshare_base_image = false\n")).unwrap();
+        assert!(!off.clients["assistant"].share_base_image);
+        let err = Config::parse(&format!("{BASE}\nshare_base_image = \"yes\"\n")).unwrap_err();
+        assert!(err.contains("share_base_image"), "{err}");
     }
 
     #[test]

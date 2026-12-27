@@ -35,6 +35,7 @@ pub(crate) fn ret(r: libc::c_int) -> io::Result<()> {
 /// The file or directory at `path` on the drive when this returns: `fsync(2)`, and on a Mac
 /// `F_FULLFSYNC` (std's `sync_all`), without which the bytes may still be in the drive's cache.
 pub fn sync_path(path: &Path) -> io::Result<()> {
+    off_the_async_thread();
     std::fs::File::open(path)?.sync_all()
 }
 
@@ -105,6 +106,7 @@ pub fn lstat(path: &Path) -> io::Result<Stat> {
 }
 
 fn stat_inner(path: &Path, follow: bool) -> io::Result<Stat> {
+    off_the_async_thread();
     let c = cstr(path)?;
     // SAFETY: all zeroes is a `stat`; `c` is a C string, and both outlive the calls that fill `st`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -144,7 +146,20 @@ pub fn statfs_total(path: &Path) -> io::Result<u64> {
 }
 
 /// The bytes a unprivileged user can still write on `path`'s filesystem (`f_bavail`).
+/// This module's calls on the file system come here first. A test marks the thread its runtime
+/// polls on (`ASYNC_THREAD`), and a call made there panics. Nothing outside tests.
+pub(crate) fn off_the_async_thread() {
+    #[cfg(test)]
+    assert!(!ASYNC_THREAD.with(std::cell::Cell::get), "a file system call on the async thread");
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ASYNC_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn statfs_available(path: &Path) -> io::Result<u64> {
+    off_the_async_thread();
     let c = cstr(path)?;
     // SAFETY: all zeroes is a `statfs`; `c` is a C string, and both outlive the call that fills `st`.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };

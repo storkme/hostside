@@ -282,7 +282,9 @@ and the guest's proxy judges it by name.</p></li>
 <li><p><strong>Ids</strong> (the table is the broker's):</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>thing</th><th>id</th><th>where</th></tr></thead><tbody><tr><td>a sandbox</td><td><code>sw-&lt;client&gt;-&lt;n&gt;</code>, <code>&lt;n&gt;</code> the table's row</td><td><code>/v1</code></td></tr><tr><td>its guest</td><td><code>v-&lt;tag&gt;-&lt;n&gt;</code>: <code>&lt;tag&gt;</code> is 6 hex made once per database (the <code>meta</code> table), <code>&lt;n&gt;</code> a counter there that never goes back</td><td>the runner</td></tr><tr><td>a session (one boot)</td><td><code>s-&lt;n&gt;</code>, from the same counter</td><td>the table</td></tr><tr><td>a command</td><td><code>c-&lt;n&gt;</code>, from one counter for the whole broker (not per sandbox) that never goes back, so a fresh sandbox's first command need not be <code>c-1</code>; also the agent's id of the command</td><td><code>/v1</code> and the agent</td></tr></tbody></table></div>
 <p>The runner never sees a client's name or a task, and no frame carries one
-(docs/engine.md: the guest knows no name of the broker's). Runner ids,
+(docs/engine.md: the guest knows no name of the broker's). For
+<code>share_base_image</code> it gets a key, the SHA-256 of the client's name (<em>A
+shared base image</em>). Runner ids,
 sessions and the runner's name never reach a client.</p></li>
 <li><p><strong>A value that cannot work is refused at load</strong>, <code>--check-config</code> first: a
 number below or above what its key can mean, a socket's path that is
@@ -1535,6 +1537,42 @@ a trailing dot is refused under any profile, since each could make "the
 host" mean different things to the broker, git and the proxy.</li>
 <li>Refused with <code>broker_refused</code>.</li>
 </ul>
+<h3 id="a-shared-base-image">A shared base image</h3>
+<p><code>[clients.&lt;name&gt;] share_base_image</code>, a boolean that defaults to <code>false</code>.
+With it, every guest booted for that client (a create, a create from an
+environment, a resume) has its root disk as one read-only virtio-pmem device
+with DAX, in place of a disk of its own: the guest maps the host's cached
+copy of the image instead of reading it into its own memory. It is not
+always less memory. The guest's kernel needs about 64 MiB of the guest's own
+memory to describe the 4 GiB device, so an idle guest with the setting holds
+about 55 MiB more of the host's memory than one without, and has 64 MiB less
+for its work. It pays for guests that read a lot of the image, such as a
+compiler's toolchain: measured on a KVM host, about 217 MiB less host memory
+in a build. The memory each guest is admitted with does not change.</p>
+<p>The cost, in the operator's words: a copy of the base image on the runner's
+disk for each client with the setting on (about 1.6 GB, counted against the
+runner's <code>state_reserve_bytes</code>), and a known gap: <strong>guests of that one client
+can tell which parts of the base image another of its guests is using</strong>
+(which tools it runs, and when; never its workspace, uploads or memory).
+Guests that map one file can time each other's use of it (Flush+Reload).
+So each client gets its <strong>own copy</strong>, a separate file: no guest of another
+client, and none without the setting, ever opens it.</p>
+<p>The broker sends the runner the client's key, the SHA-256 of its name
+(<code>"share_base_image": "&lt;64 hex&gt;"</code>), at every create and start of that
+client's, and only to a runner whose health says <code>share_base_image: true</code>.
+A runner whose health does not say so (one from before the setting, a
+Mac's), or one that refuses the field, is not booted without it: the create
+or the resume is refused, <code>broker_upstream</code> (502), "this client's sandboxes
+boot from a shared base image (share_base_image), and this host's runner
+cannot do that, so the sandbox was not started. An operator's fix: a newer
+runner on Linux, or the setting off". The runner's health is read by the sweep, so a create
+before the broker's first read of it is refused too. The setting is read at
+each boot: turning it on or off applies to the next create or resume. The
+runner makes the client's copy at its first boot that needs it, checked
+against the image's hash (on a KVM host it took 16 to 27 s on a busy
+machine, and later creates 2.4 s); no room for it is the runner's <code>limit</code>, a
+refusal for room as any other (<em>Waiting for room</em>). The runner removes every
+copy when it starts (docs/runner.md, <em>A shared root</em>).</p>
 <h2 id="capabilities">Capabilities</h2>
 <p>Grants are opaque names configured per client. The broker resolves a selected
 name to its configured <code>scope</code> and <code>limits</code> and sends that object to the
@@ -3371,7 +3409,9 @@ client ids and may contain only configured grants.
 <code>default_grant_set</code> must
 name one of those sets. <code>secret_env_allow</code> and <code>uploads_secret_check</code> are
 described under <em>Secret-shape check</em>. The <code>audit_connections</code> boolean
-is described under <em>The audit</em> (HS-111); it defaults to false. Invalid values, unknown grant references, a
+is described under <em>The audit</em> (HS-111); it defaults to false. The
+<code>share_base_image</code> boolean is described under <em>A shared base image</em>; it
+defaults to false. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 <code>--check-config</code>, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:
@@ -4800,6 +4840,7 @@ applies in the body.</em></p>
 <li class="toc-3"><a href="#byte-caps-on-streams">Byte caps on streams</a></li>
 <li class="toc-3"><a href="#other-request-rules">Other request rules</a></li>
 <li class="toc-2"><a href="#what-the-broker-asks-of-the-runner-on-create">What the broker asks of the runner on create</a></li>
+<li class="toc-3"><a href="#a-shared-base-image">A shared base image</a></li>
 <li class="toc-2"><a href="#capabilities">Capabilities</a></li>
 <li class="toc-3"><a href="#narrowing-a-grants-scope">Narrowing a grant's scope</a></li>
 <li class="toc-3"><a href="#limits-for-one-sandbox">Limits for one sandbox</a></li>

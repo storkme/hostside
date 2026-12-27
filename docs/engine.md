@@ -91,6 +91,13 @@ Firecracker adds words of its own when it starts the guest (`pci=off`, the
 root device again, and one `virtio_mmio.device=` word for each of the guest's
 devices), and the runner adds `hostside.new_workspace` for a workspace that is new.
 
+A guest whose client has `share_base_image` on boots its root from a
+read-only virtio-pmem device, mounted with DAX (docs/runner.md, *A shared
+root*). Its line has `rootflags=dax` instead of `root=/dev/vda`, and its
+workspace and bundle are the first and second disks:
+`hostside.work=/dev/vda`, `hostside.bundle=/dev/vdb`. The agent reads them
+from the line, so it needs no change for it.
+
 | key | default | meaning |
 |---|---|---|
 | `hostside.work` | `/dev/vdb` | the workspace disk |

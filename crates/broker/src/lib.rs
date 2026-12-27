@@ -589,6 +589,18 @@ impl App {
         self.last_health(runner, |h| h.connection_audit).unwrap_or(false)
     }
 
+    /// Whether the runner's health said it can boot a guest from a client's own copy of the
+    /// image (`share_base_image`), at the sweep's last read of it: false before the first read,
+    /// and for a runner from before the field or a Mac's.
+    pub(crate) fn runner_shares(&self, runner: &str) -> bool {
+        self.last_health(runner, |h| h.share_base_image).unwrap_or(false)
+    }
+
+    /// Whether the operator set `share_base_image` for this client.
+    pub(crate) fn asks_shared_image(&self, client: &str) -> bool {
+        self.cfg.clients.get(client).is_some_and(|c| c.share_base_image)
+    }
+
     /// Whether the operator asked that a client's sessions keep their connection records
     /// (HS-111): the client's setting alone, whatever runner they land on. The row remembers
     /// it (`audit_asked`), and a session asked the setting that ran without it (a runner from

@@ -103,6 +103,9 @@ pub struct CreateReq {
     /// A trusted client's own capabilities (proposal 0013): carried to the gateway with the
     /// slot's registration and kept in the registry's memory alone. Its `Debug` is a fixed word.
     pub own: Option<OwnPart>,
+    /// `share_base_image`: the broker's key for the client whose guests share one read-only
+    /// copy of the image, as a pmem root (`shared_image.rs`). None boots as ever.
+    pub share_base_image: Option<String>,
 }
 
 impl CreateReq {
@@ -121,6 +124,7 @@ impl CreateReq {
             own_grants: self.own_grants,
             audit_connections: self.audit_connections,
             own: self.own,
+            share_base_image: self.share_base_image,
         };
         (self.id, self.disk, self.deadline_ms, start)
     }
@@ -143,6 +147,8 @@ pub struct StartReq {
     /// As `CreateReq::own`: what the start sends is what the session holds (nothing is
     /// restored from the session before).
     pub own: Option<OwnPart>,
+    /// As `CreateReq::share_base_image`.
+    pub share_base_image: Option<String>,
 }
 
 /// What one boot runs with, checked, from a create's request or a start's
@@ -168,6 +174,8 @@ struct BootSpec {
     fresh_console: bool,
     /// The disk is a new, blank one.
     new_workspace: bool,
+    /// The key of the client whose own copy of the image is the root (`share_base_image`).
+    share_base_image: Option<String>,
 }
 
 /// Why [`Runtime::register_and_boot`] left no running guest. Its caller holds the slot still.
@@ -178,6 +186,9 @@ enum NotBooted {
     Stopping,
     /// The launcher failed: the disk went into a jail, and a process may have survived.
     Failed(BootError),
+    /// No client's copy of the image for a shared root (`share_base_image`): no room, the
+    /// deadline, or the copy failed. The launcher was not asked; the answer says why.
+    NoSharedImage(Box<ApiError>),
 }
 
 impl NotBooted {
@@ -191,6 +202,7 @@ impl NotBooted {
             NotBooted::Unregistered { answer, .. } => *answer,
             NotBooted::Stopping => ApiError::internal(STOPPING),
             NotBooted::Failed(e) => ApiError::boot_failed(e.to_string()),
+            NotBooted::NoSharedImage(answer) => *answer,
         }
     }
 }
@@ -248,6 +260,9 @@ pub struct Health {
     /// `audit_connections`, and `GET /v1/vms/{id}/connections` answers them. Whether a boot's
     /// proxy keeps them is the guest object's `audit_connections` alone.
     pub connection_audit: bool,
+    /// This runner can boot a guest from a client's own copy of the image as a shared
+    /// read-only pmem root: a create or start may ask `share_base_image`. False on a Mac.
+    pub share_base_image: bool,
 }
 
 pub struct Runtime {
@@ -264,6 +279,8 @@ pub struct Runtime {
     kept: Mutex<()>,
     /// The image's hash and the identity it was made at (`image.rs`).
     pub image: crate::image::ImageHash,
+    /// Each client's own copy of the image, for `share_base_image` (`shared_image.rs`).
+    pub shared: crate::shared_image::SharedImages,
     /// True once the runner's own stop has begun (`stop_all`): nothing boots after it.
     stopping: watch::Sender<bool>,
 }
@@ -544,6 +561,7 @@ impl Runtime {
     /// The runtime over an empty state directory; `reconcile` finds what the last runner left.
     pub fn new(cfg: Arc<Config>, launcher: Arc<dyn Launcher>) -> Arc<Runtime> {
         let image_path = cfg.image.clone();
+        let shared = crate::shared_image::SharedImages::new(&cfg.state_dir, image_path.clone());
         let slots = Slots { holder: vec![None; cfg.slots as usize], cost: vec![0; cfg.slots as usize] };
         let cap_registry = cfg
             .cap_register_sock
@@ -557,6 +575,7 @@ impl Runtime {
             slots: Mutex::new(slots),
             reserved: std::sync::Mutex::new(0),
             kept: Mutex::new(()),
+            shared,
             image: crate::image::ImageHash::new(image_path),
             stopping: watch::Sender::new(false),
         })
@@ -749,6 +768,7 @@ impl Runtime {
             image,
             image_without: self.image.without(),
             connection_audit: true,
+            share_base_image: self.launcher.shares_base_image(),
         }
     }
 
@@ -981,6 +1001,15 @@ impl Runtime {
         let bundle = self.resolve_boot_opts(req.daemon_entrypoint.as_deref(), req.bundle.as_deref())?;
         Self::check_own_grants(&mut req.own_grants, &req.grants, req.cap_enabled, req.own.is_some())?;
         let (principal, grants) = self.resolve_cap_opts(req.cap_enabled, req.principal, req.grants, req.own.is_some())?;
+        if let Some(key) = &req.share_base_image {
+            // The key names the copy's directory: nothing but hex is ever one.
+            if !crate::shared_image::valid_key(key) {
+                return Err(ApiError::bad_request("share_base_image is a client's key: 64 lower-case hex digits"));
+            }
+            if !self.launcher.shares_base_image() {
+                return Err(ApiError::bad_request("share_base_image: this runner cannot boot a guest from a shared image"));
+            }
+        }
         let deadline = Self::deadline_at(req.deadline_ms)?;
         Ok(BootSpec {
             vcpus: req.vcpus,
@@ -997,6 +1026,7 @@ impl Runtime {
             audit_connections: req.audit_connections,
             fresh_console,
             new_workspace,
+            share_base_image: req.share_base_image,
         })
     }
 
@@ -1004,7 +1034,7 @@ impl Runtime {
     /// the `running` one is written here, with `session_start_ms`, the start the caller checked
     /// the deadline against. On a failure the launcher has removed what it made; the caller
     /// decides what else goes.
-    async fn boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, spec: BootSpec, session_start_ms: i64) -> Result<(), BootError> {
+    async fn boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, spec: BootSpec, session_start_ms: i64, shared: Option<crate::shared_image::Copy>) -> Result<(), BootError> {
         let deadline = spec.deadline;
         let req = BootRequest {
             id: &guest.id,
@@ -1020,7 +1050,8 @@ impl Runtime {
             cap_enabled: spec.cap_enabled,
             audit_connections: spec.audit_connections,
             console_lock: guest.console_lock.clone(),
-            image: &self.cfg.image,
+            image: shared.as_ref().map_or(&self.cfg.image, |c| &c.path),
+            shared_root: shared.is_some(),
             fresh_console: spec.fresh_console,
             new_workspace: spec.new_workspace,
         };
@@ -1070,8 +1101,15 @@ impl Runtime {
         // deadline (a hash that is not done by then leaves `image` null, and goes on for the
         // next boot). A launcher that could not say what it linked, or a file that cannot be
         // hashed, leaves it null: never a guess from the configured path.
-        let image = match &booted_image {
-            Some(linked) => {
+        let image = match (&booted_image, &shared) {
+            // The client's copy: its bytes were hashed as it was made, and found to be the
+            // image's. The jail's link is that file when its identity is the copy's.
+            (Some(linked), Some(copy)) if linked.ident == copy.ident => Some(copy.hash.clone()),
+            (Some(_), Some(_)) => {
+                tracing::warn!(id = %guest.id, "the file the jail linked is not the copy that was checked: the guest's image is null");
+                None
+            }
+            (Some(linked), None) => {
                 // Not waited for once the runner is stopping: this call holds the guest's turn,
                 // which the stop needs to halt it.
                 let mut stopping = self.stopping.subscribe();
@@ -1086,7 +1124,7 @@ impl Runtime {
                     _ = stopping.wait_for(|s| *s) => None,
                 }
             }
-            None => {
+            (None, _) => {
                 tracing::warn!(id = %guest.id, "the launcher could not read the image its jail linked: the guest's image is null");
                 None
             }
@@ -1103,6 +1141,20 @@ impl Runtime {
     /// capabilities), a last look at the runner's stop, the boot. A boot that fails has its
     /// registration cleared here, survivor or not; everything else is the caller's to undo.
     async fn register_and_boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, mut spec: BootSpec, session_start_ms: i64) -> Result<(), NotBooted> {
+        // The client's own copy of the image first, before anything is registered: a boot
+        // that cannot have it is refused, never booted from the ordinary drive instead.
+        // Not waited for once the runner is stopping: this call holds the guest's turn, which
+        // the stop needs. A copy under way goes on in its thread; the next start removes it.
+        let shared = match spec.share_base_image.as_deref() {
+            Some(key) => {
+                let mut stopping = self.stopping.subscribe();
+                tokio::select! {
+                    copy = self.shared_copy(key, spec.deadline) => Some(copy.map_err(|e| NotBooted::NoSharedImage(Box::new(e)))?),
+                    _ = stopping.wait_for(|s| *s) => return Err(NotBooted::Stopping),
+                }
+            }
+            None => None,
+        };
         let cap_enabled = spec.cap_enabled;
         if cap_enabled {
             let reg = self.cap_registry.as_ref().expect("checked in resolve_cap_opts");
@@ -1121,13 +1173,36 @@ impl Runtime {
         if self.is_stopping() {
             return Err(NotBooted::Stopping);
         }
-        let booted = self.boot(guest, slot, spec, session_start_ms).await;
+        let booted = self.boot(guest, slot, spec, session_start_ms, shared).await;
         if booted.is_err() && cap_enabled {
             if let Some(reg) = &self.cap_registry {
                 let _ = reg.clear(slot.n).await;
             }
         }
         booted.map_err(NotBooted::Failed)
+    }
+
+    /// The client's own copy of the image (`shared_image.rs`), checked against the image's hash
+    /// now; waited for until `deadline`. No room is `limit`, as for a disk.
+    async fn shared_copy(&self, key: &str, deadline: Instant) -> Result<crate::shared_image::Copy, ApiError> {
+        use crate::shared_image::CopyError;
+        let want = match tokio::time::timeout_at(deadline, self.image.current()).await {
+            Ok(Some(hash)) => hash,
+            Ok(None) => return Err(ApiError::internal("the image cannot be hashed: no copy of it can be checked")),
+            Err(_) => return Err(ApiError::deadline_passed("the deadline passed while the image was hashed for its copy")),
+        };
+        match self.shared.ensure(key, &want, self.cfg.limits.state_reserve_bytes, deadline).await {
+            Ok(copy) => Ok(copy),
+            Err(CopyError::NoRoom(why)) => {
+                tracing::warn!(key, "{why}");
+                Err(ApiError::limit(why))
+            }
+            Err(CopyError::Deadline) => Err(ApiError::deadline_passed("the deadline passed while the client's copy of the image was made")),
+            Err(CopyError::Failed(why)) => {
+                tracing::error!(key, error = %why, "the client's copy of the image was not made");
+                Err(ApiError::internal(format!("the client's copy of the image: {why}")))
+            }
+        }
     }
 
     /// A start that did not come to a running guest, undone, whatever it failed at: the guest is
@@ -1394,6 +1469,7 @@ impl Runtime {
                 match &why {
                     NotBooted::Unregistered { cause, .. } => tracing::error!(id = %id, slot = slot.n, error = %cause, "capability registration failed"),
                     NotBooted::Stopping => {}
+                    NotBooted::NoSharedImage(e) => tracing::warn!(id = %id, code = e.code, "no copy of the image for a shared root: the create is refused"),
                     // Its process survived SIGKILL: the slot stays taken (a create of this id is
                     // `conflict` until a restart), and its directory stays as it is: the record
                     // (`starting`, its slot) is what tells a restart which slot that process holds,
@@ -1473,6 +1549,7 @@ impl Runtime {
                 match &why {
                     NotBooted::Unregistered { cause, .. } => tracing::error!(id, slot = slot.n, error = %cause, "capability registration failed"),
                     NotBooted::Stopping => {}
+                    NotBooted::NoSharedImage(e) => tracing::warn!(id, code = e.code, "no copy of the image for a shared root: the start is refused"),
                     NotBooted::Failed(e) => tracing::warn!(id, error = %e, survives = e.survives, "the boot failed: the guest stays stopped"),
                 }
                 self.undo_start(&guest, slot, &why).await;
@@ -2371,6 +2448,11 @@ impl Runtime {
                 }
             }
         }
+        // Every client's copy of the image goes: the guests that booted from them are gone (or
+        // quarantined with their jail's link), and no copy outlives the runner that checked it.
+        if let Err(e) = self.shared.clear_all() {
+            tracing::error!(error = %e, "the clients' copies of the image were not removed: every boot from a shared image is refused (internal) until they are, and each such boot tries again");
+        }
         tracing::info!(guests = found, jails = removed, cgroups = gone, still_running = stuck.len(), "reconciled the state the last runner left");
     }
 
@@ -2517,6 +2599,7 @@ mod tests {
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, principal: None, grants: serde_json::Value::Null,
             own_grants: vec![], audit_connections: false, own: None,
+            share_base_image: None,
         }).await.unwrap();
         rt.stop("disk").await.unwrap();
         let guest = rt.get("disk").unwrap();
@@ -2527,6 +2610,7 @@ mod tests {
             vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
             daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
             grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
+            share_base_image: None,
         }).await.is_err());
         let disk = crate::os::stat(&guest.disk).unwrap();
         assert_eq!(disk.mode, 0o600);
@@ -2548,6 +2632,7 @@ mod tests {
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, principal: None, grants: serde_json::Value::Null,
             own_grants: vec![], audit_connections: false, own: None,
+            share_base_image: None,
         }).await.unwrap();
         rt.stop("src").await.unwrap();
         let guest = rt.get("src").unwrap();
@@ -2562,6 +2647,7 @@ mod tests {
                     vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
                     daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
                     grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
+                    share_base_image: None,
                 }).await
             }
         });
@@ -2611,11 +2697,13 @@ mod tests {
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, principal: None, grants: serde_json::Value::Null,
             own_grants: vec![], audit_connections: false, own: None,
+            share_base_image: None,
         };
         let start = || StartReq {
             vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
             daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
             grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
+            share_base_image: None,
         };
         rt.create(create("src")).await.unwrap();
         let guest = rt.get("src").unwrap();
@@ -2689,6 +2777,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         fake.set(|b| b.no_counters = true); // the proxy is gone by the time the end is taken up
         // Which session the record's end is (this one's, the one before, one from a record that
@@ -2767,6 +2856,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         rt.create(req).await.unwrap();
         rt.stop("g").await.unwrap();
@@ -2830,6 +2920,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2877,6 +2968,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2906,7 +2998,7 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
-        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None }).await.unwrap();
+        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None }).await.unwrap();
         let guest = rt.get("g").unwrap();
         let _held = guest.turn.lock().await;
         let said = |r: Result<Arc<Live>, ApiError>| r.err().map(|e| (e.reason.unwrap(), e.message));
@@ -2936,14 +3028,14 @@ mod tests {
         let rt = Runtime::new(cfg, launcher.clone());
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
-        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None };
+        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
         rt.create(create("copy", DiskSpec::CopyOf("src".into()))).await.unwrap();
         rt.stop("copy").await.unwrap();
         rt.create(create("grown", DiskSpec::GrownCopyOf("src".into(), 128))).await.unwrap();
         rt.stop("grown").await.unwrap();
-        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None }).await.unwrap();
+        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None }).await.unwrap();
         let boots = launcher.state.boots.lock().unwrap();
         assert_eq!(boots.iter().map(|b| b.new_workspace).collect::<Vec<_>>(), [true, false, false, false]);
     }
@@ -2972,6 +3064,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         rt.create(create("g", DiskSpec::New(64))).await.unwrap();
         rt.stop("g").await.unwrap();
@@ -2989,6 +3082,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         type Call = tokio::task::JoinHandle<Result<(), ApiError>>;
         let spawn = |f: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send>>| -> Call { tokio::spawn(f) };
@@ -3063,6 +3157,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         let made = rt.image.made();
         assert_eq!(rt.create(req("a")).await.unwrap().meta.image, Some(hex(b"image A")));
@@ -3108,6 +3203,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
+            share_base_image: None,
         };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
@@ -3334,7 +3430,7 @@ mod tests {
         let text = format!("{req:?}");
         assert!(text.contains("OwnPart(..)"), "it says a part is there, and no more: {text}");
         assert!(!text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example") && !text.contains("search"), "{text}");
-        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part });
+        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part, share_base_image: None });
         assert!(text.contains("OwnPart(..)") && !text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example"), "{text}");
         assert_eq!(format!("{:?}", OwnPart::of_body(Some(serde_json::json!({"keys": {"k": "OWN-DEBUG-KEY-7b1e"}}))).unwrap()), "Some(OwnPart(..))");
     }
@@ -3354,6 +3450,7 @@ mod tests {
             grants: serde_json::Value::Null, own_grants: vec![],
             audit_connections: false,
             own,
+            share_base_image: None,
         }
     }
 }

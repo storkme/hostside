@@ -40,6 +40,8 @@ pub(super) struct Boot<'a> {
     /// Asked for, and this runner said it keeps the records (HS-111).
     pub audit_connections: bool,
     pub own_part: Option<&'a runner::OwnBody>,
+    /// The client's `share_base_image`, to a runner whose health said it can.
+    pub share_base_image: bool,
 }
 
 impl Boot<'_> {
@@ -63,6 +65,7 @@ impl Boot<'_> {
             own_grants: self.own_granted.to_vec(),
             audit_connections: self.audit_connections,
             own: self.own_part.cloned(),
+            share_base_image: self.share_base_image.then(|| crate::hex(&crate::sha256(self.client.as_bytes()))),
         }
     }
 }

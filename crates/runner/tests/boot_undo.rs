@@ -273,6 +273,7 @@ fn create(id: &str, caps: bool) -> CreateReq {
         own_grants: vec![],
         audit_connections: false,
         own: None,
+        share_base_image: None,
     }
 }
 
@@ -291,6 +292,7 @@ fn start(caps: bool) -> StartReq {
         own_grants: vec![],
         audit_connections: false,
         own: None,
+        share_base_image: None,
     }
 }
 
@@ -858,6 +860,7 @@ async fn a_boot_is_given_every_field_of_its_request() {
         own_grants: vec!["own.b".into(), "own.a".into()],
         audit_connections: true,
         own: part("one"),
+        share_base_image: None,
     })
     .await
     .unwrap();
@@ -896,6 +899,7 @@ async fn a_boot_is_given_every_field_of_its_request() {
             own_grants: vec!["own.c".into()],
             audit_connections: false,
             own: part("two"),
+            share_base_image: None,
         },
     )
     .await

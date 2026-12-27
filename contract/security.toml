@@ -125,6 +125,18 @@ status = "enforced"
 tests = ["crates/runner/src/vmconfig.rs::the_shape_of_vm_json"]
 
 [[contract]]
+id = "SEC-ISO-06"
+domain = "isolation"
+claim = "A guest booted from a shared base image maps its own client's copy of the image alone: never the runner's image file, another client's copy, or a copy whose bytes were not checked against the image's hash."
+attacker = ["guest_root"]
+docs = ["SPEC.md", "docs/runner.md"]
+enforcers = ["crates/runner/src/shared_image.rs", "crates/runner/src/runtime.rs", "crates/runner/src/firecracker.rs", "crates/broker/src/api/boot.rs"]
+oracle = "Two clients' shared roots are two inodes, neither the image's, each hashed equal to the image before it is linked into a jail."
+status = "enforced"
+tests = ["crates/runner/tests/api.rs::share_base_image_boots_from_the_clients_own_copy", "crates/runner/src/shared_image.rs::a_copy_is_a_file_of_its_own_with_the_images_bytes", "crates/runner/src/shared_image.rs::a_copy_whose_bytes_are_not_the_images_is_refused_and_leaves_nothing", "crates/broker/tests/share_base_image.rs::the_setting_sends_the_clients_key_at_a_create_and_a_resume"]
+exceptions = ["Guests of one client with share_base_image map one file and can time each other's use of it (Flush+Reload): a known gap, documented for the operator."]
+
+[[contract]]
 id = "SEC-VM-01"
 domain = "vm"
 claim = "Each VM runs under a jailer slot UID and cgroup without a guest NIC."

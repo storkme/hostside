@@ -209,7 +209,9 @@ protocol*; the codec, type numbers, refusal words and bodies are the
   | a command | `c-<n>`, from one counter for the whole broker (not per sandbox) that never goes back, so a fresh sandbox's first command need not be `c-1`; also the agent's id of the command | `/v1` and the agent |
 
   The runner never sees a client's name or a task, and no frame carries one
-  (docs/engine.md: the guest knows no name of the broker's). Runner ids,
+  (docs/engine.md: the guest knows no name of the broker's). For
+  `share_base_image` it gets a key, the SHA-256 of the client's name (*A
+  shared base image*). Runner ids,
   sessions and the runner's name never reach a client.
 - **A value that cannot work is refused at load**, `--check-config` first: a
   number below or above what its key can mean, a socket's path that is
@@ -1646,6 +1648,46 @@ why.
   a trailing dot is refused under any profile, since each could make "the
   host" mean different things to the broker, git and the proxy.
 - Refused with `broker_refused`.
+
+### A shared base image
+
+`[clients.<name>] share_base_image`, a boolean that defaults to `false`.
+With it, every guest booted for that client (a create, a create from an
+environment, a resume) has its root disk as one read-only virtio-pmem device
+with DAX, in place of a disk of its own: the guest maps the host's cached
+copy of the image instead of reading it into its own memory. It is not
+always less memory. The guest's kernel needs about 64 MiB of the guest's own
+memory to describe the 4 GiB device, so an idle guest with the setting holds
+about 55 MiB more of the host's memory than one without, and has 64 MiB less
+for its work. It pays for guests that read a lot of the image, such as a
+compiler's toolchain: measured on a KVM host, about 217 MiB less host memory
+in a build. The memory each guest is admitted with does not change.
+
+The cost, in the operator's words: a copy of the base image on the runner's
+disk for each client with the setting on (about 1.6 GB, counted against the
+runner's `state_reserve_bytes`), and a known gap: **guests of that one client
+can tell which parts of the base image another of its guests is using**
+(which tools it runs, and when; never its workspace, uploads or memory).
+Guests that map one file can time each other's use of it (Flush+Reload).
+So each client gets its **own copy**, a separate file: no guest of another
+client, and none without the setting, ever opens it.
+
+The broker sends the runner the client's key, the SHA-256 of its name
+(`"share_base_image": "<64 hex>"`), at every create and start of that
+client's, and only to a runner whose health says `share_base_image: true`.
+A runner whose health does not say so (one from before the setting, a
+Mac's), or one that refuses the field, is not booted without it: the create
+or the resume is refused, `broker_upstream` (502), "this client's sandboxes
+boot from a shared base image (share_base_image), and this host's runner
+cannot do that, so the sandbox was not started. An operator's fix: a newer
+runner on Linux, or the setting off". The runner's health is read by the sweep, so a create
+before the broker's first read of it is refused too. The setting is read at
+each boot: turning it on or off applies to the next create or resume. The
+runner makes the client's copy at its first boot that needs it, checked
+against the image's hash (on a KVM host it took 16 to 27 s on a busy
+machine, and later creates 2.4 s); no room for it is the runner's `limit`, a
+refusal for room as any other (*Waiting for room*). The runner removes every
+copy when it starts (docs/runner.md, *A shared root*).
 
 ## Capabilities
 
@@ -3700,7 +3742,9 @@ client ids and may contain only configured grants.
 `default_grant_set` must
 name one of those sets. `secret_env_allow` and `uploads_secret_check` are
 described under *Secret-shape check*. The `audit_connections` boolean
-is described under *The audit* (HS-111); it defaults to false. Invalid values, unknown grant references, a
+is described under *The audit* (HS-111); it defaults to false. The
+`share_base_image` boolean is described under *A shared base image*; it
+defaults to false. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 `--check-config`, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:

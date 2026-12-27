@@ -199,6 +199,7 @@ mod tests {
             daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()),
             bundle: true,
             cap_enabled: true,
+            shared_root: false,
         };
         jail.build(&images.join("vmlinux"), &images.join("base.ext4"), &disk, Some(&bundle), slot, 1, 1024, &opts).unwrap();
         let m = |p: &Path| std::fs::metadata(p).unwrap();
@@ -213,6 +214,40 @@ mod tests {
         assert!(args.contains("hostside.daemon=/opt/bundle/bot-daemon"), "{args}");
         jail.remove().unwrap();
         assert!(bundle.exists(), "bundle source stays after jail removal");
+    }
+
+    #[test]
+    fn a_shared_root_links_the_file_it_is_given_and_writes_a_pmem_root() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("vms/v-3")).unwrap();
+        let images = state.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("vmlinux"), b"k").unwrap();
+        std::fs::write(images.join("base.ext4"), b"i").unwrap();
+        // The client's copy: another file than the configured image.
+        let copy = state.join("shared-images/k/base.ext4");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"i").unwrap();
+        let disk = state.join("vms/v-3/work.ext4");
+        std::fs::write(&disk, b"").unwrap();
+        let jail = Jail::new(&state, "v-3");
+        let slot = Slot { n: 0, vm_uid: 0, proxy_uid: 0, cap_uid: None, cid: 3 };
+        let opts = vmconfig::BootOpts { shared_root: true, ..vmconfig::BootOpts::default() };
+        jail.build(&images.join("vmlinux"), &copy, &disk, None, slot, 1, 512, &opts).unwrap();
+        let linked = std::fs::metadata(jail.root.join("rootfs.ext4")).unwrap();
+        assert_eq!(linked.ino(), std::fs::metadata(&copy).unwrap().ino());
+        assert_ne!(linked.ino(), std::fs::metadata(images.join("base.ext4")).unwrap().ino());
+        assert_eq!(linked.mode() & 0o777, 0o444);
+        let vm: serde_json::Value = serde_json::from_slice(&std::fs::read(jail.root.join("vm.json")).unwrap()).unwrap();
+        assert_eq!(vm["pmem"][0]["path_on_host"], "/rootfs.ext4");
+        assert_eq!(vm["pmem"][0]["root_device"], true);
+        assert_eq!(vm["pmem"][0]["read_only"], true);
+        assert_eq!(vm["drives"][0]["drive_id"], "work");
+        assert!(vm["boot-source"]["boot_args"].as_str().unwrap().contains("rootflags=dax"));
+        jail.remove().unwrap();
+        assert!(copy.exists());
     }
 
     #[test]

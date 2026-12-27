@@ -72,6 +72,12 @@ pub struct CreateBody {
     /// and serde's own `Option` reads `null` as absent.
     #[serde(default, deserialize_with = "given")]
     pub own: Option<serde_json::Value>,
+    /// The broker's key for the client (the SHA-256 of its name, 64 lower-case hex), when its
+    /// guests share one read-only copy of the image as their root (`share_base_image`).
+    /// Absent: the guest boots as ever. A runner that cannot (its health's
+    /// `share_base_image` false) refuses it.
+    #[serde(default)]
+    pub share_base_image: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +120,12 @@ pub struct StartBody {
     /// As `CreateBody::own`, read the same way ([`given`]): absent is none, a `null` given is refused.
     #[serde(default, deserialize_with = "given")]
     pub own: Option<serde_json::Value>,
+    /// The broker's key for the client (the SHA-256 of its name, 64 lower-case hex), when its
+    /// guests share one read-only copy of the image as their root (`share_base_image`).
+    /// Absent: the guest boots as ever. A runner that cannot (its health's
+    /// `share_base_image` false) refuses it.
+    #[serde(default)]
+    pub share_base_image: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -336,6 +348,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         own_grants: own_grants_of(b.cap_enabled, b.own_grants)?,
         audit_connections: b.audit_connections,
         own: own_part(b.own)?,
+        share_base_image: b.share_base_image,
     };
     to_its_end(async move { created(rt.create(req).await?) }).await
 }
@@ -355,6 +368,7 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         own_grants: own_grants_of(b.cap_enabled, b.own_grants)?,
         audit_connections: b.audit_connections,
         own: own_part(b.own)?,
+        share_base_image: b.share_base_image,
     };
     to_its_end(async move { ok(rt.start(&id, req).await?) }).await
 }

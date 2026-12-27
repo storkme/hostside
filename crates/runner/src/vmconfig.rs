@@ -17,6 +17,10 @@ pub struct VmConfig {
     #[serde(rename = "boot-source")]
     pub boot_source: BootSource,
     pub drives: Vec<Drive>,
+    /// The root as a virtio-pmem device (`share_base_image`): absent from the file when empty,
+    /// so a guest without it gets the vm.json it always had.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pmem: Vec<Pmem>,
     #[serde(rename = "machine-config")]
     pub machine_config: MachineConfig,
     pub vsock: Vsock,
@@ -34,6 +38,15 @@ pub struct Drive {
     pub path_on_host: String,
     pub is_root_device: bool,
     pub is_read_only: bool,
+}
+
+/// Firecracker's `pmem` entry. `read_only` makes its mapping of the file read-only.
+#[derive(Serialize, Debug)]
+pub struct Pmem {
+    pub id: &'static str,
+    pub path_on_host: String,
+    pub root_device: bool,
+    pub read_only: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -55,6 +68,10 @@ pub struct BootOpts {
     pub bundle: bool,
     pub cap_enabled: bool,
     pub new_workspace: bool,
+    /// The root is the jail's `/rootfs.ext4` as a read-only virtio-pmem device, mounted with
+    /// DAX (`share_base_image`), in place of the virtio-blk `rootfs` drive. The other drives
+    /// move up a letter: the workspace is `/dev/vda`, the bundle `/dev/vdb`.
+    pub shared_root: bool,
 }
 
 /// Validates a guest daemon entrypoint path: absolute, `<= 256` bytes,
@@ -85,17 +102,25 @@ pub fn boot_args_with(opts: &BootOpts) -> String {
     // the VM (the serial port is emulated), and the boot's information lines, some 290 of them, were about half a
     // second of a boot on a nested machine. They are in the guest's own `dmesg` while it runs. `quiet` (errors and
     // worse) measured 0.02 s faster and would hide the kernel's warnings as well.
-    let mut parts: Vec<String> = "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd \
-         ro root=/dev/vda init=/usr/local/bin/hostside-agent \
-         hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2"
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    //
+    // With a shared root there is no `root=` word of the runner's: Firecracker adds its own for
+    // a pmem root device (`root=/dev/pmem0`), and `rootflags=dax` has the kernel map the
+    // image's pages instead of copying them into the guest's memory. The workspace and the
+    // bundle are then the first and second virtio-blk drives.
+    let (root, work, bundle) = if opts.shared_root { ("rootflags=dax", "/dev/vda", "/dev/vdb") } else { ("root=/dev/vda", "/dev/vdb", "/dev/vdc") };
+    let mut parts: Vec<String> = format!(
+        "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd \
+         ro {root} init=/usr/local/bin/hostside-agent \
+         hostside.work={work} hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2"
+    )
+    .split_whitespace()
+    .map(str::to_string)
+    .collect();
     if opts.new_workspace {
         parts.push("hostside.new_workspace".to_string());
     }
     if opts.bundle {
-        parts.push("hostside.bundle=/dev/vdc".to_string());
+        parts.push(format!("hostside.bundle={bundle}"));
     }
     if let Some(path) = &opts.daemon_entrypoint {
         assert!(valid_daemon_entrypoint(path), "invalid daemon_entrypoint: {path:?}");
@@ -112,10 +137,14 @@ pub fn vm_config(slot: Slot, vcpus: u32, mem_mib: u32) -> VmConfig {
 }
 
 pub fn vm_config_with(slot: Slot, vcpus: u32, mem_mib: u32, opts: &BootOpts) -> VmConfig {
-    let mut drives = vec![
-        Drive { drive_id: "rootfs", path_on_host: "/rootfs.ext4".into(), is_root_device: true, is_read_only: true },
-        Drive { drive_id: "work", path_on_host: "/work.ext4".into(), is_root_device: false, is_read_only: false },
-    ];
+    let mut drives = Vec::new();
+    let mut pmem = Vec::new();
+    if opts.shared_root {
+        pmem.push(Pmem { id: "rootfs", path_on_host: "/rootfs.ext4".into(), root_device: true, read_only: true });
+    } else {
+        drives.push(Drive { drive_id: "rootfs", path_on_host: "/rootfs.ext4".into(), is_root_device: true, is_read_only: true });
+    }
+    drives.push(Drive { drive_id: "work", path_on_host: "/work.ext4".into(), is_root_device: false, is_read_only: false });
     if opts.bundle {
         drives.push(Drive {
             drive_id: "bundle",
@@ -127,6 +156,7 @@ pub fn vm_config_with(slot: Slot, vcpus: u32, mem_mib: u32, opts: &BootOpts) -> 
     VmConfig {
         boot_source: BootSource { kernel_image_path: "/vmlinux".into(), boot_args: boot_args_with(opts) },
         drives,
+        pmem,
         machine_config: MachineConfig { vcpu_count: vcpus, mem_size_mib: mem_mib, smt: false },
         vsock: Vsock { guest_cid: slot.cid, uds_path: "/v.sock".into() },
     }
@@ -167,6 +197,22 @@ mod tests {
         );
     }
 
+    /// A guest booted without a shared image gets this vm.json, byte for byte: the one the
+    /// runner wrote before `share_base_image` was there.
+    #[test]
+    fn vm_json_without_a_shared_image_is_pinned() {
+        let slot = Slot { n: 1, vm_uid: 900001, proxy_uid: 910001, cap_uid: None, cid: 4 };
+        assert_eq!(
+            to_json(&vm_config(slot, 2, 512)),
+            r#"{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":true},{"drive_id":"work","path_on_host":"/work.ext4","is_root_device":false,"is_read_only":false}],"machine-config":{"vcpu_count":2,"mem_size_mib":512,"smt":false},"vsock":{"guest_cid":4,"uds_path":"/v.sock"}}"#
+        );
+        let opts = BootOpts { new_workspace: true, daemon_entrypoint: Some("/opt/bundle/d".into()), bundle: true, cap_enabled: true, ..BootOpts::default() };
+        assert_eq!(
+            to_json(&vm_config_with(slot, 1, 1024, &opts)),
+            r#"{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 hostside.new_workspace hostside.bundle=/dev/vdc hostside.daemon=/opt/bundle/d hostside.cap=1081"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":true},{"drive_id":"work","path_on_host":"/work.ext4","is_root_device":false,"is_read_only":false},{"drive_id":"bundle","path_on_host":"/bundle.img","is_root_device":false,"is_read_only":true}],"machine-config":{"vcpu_count":1,"mem_size_mib":1024,"smt":false},"vsock":{"guest_cid":4,"uds_path":"/v.sock"}}"#
+        );
+    }
+
     #[test]
     fn boot_opts_extend_boot_args_and_drives() {
         let slot = Slot { n: 2, vm_uid: 900002, proxy_uid: 910002, cap_uid: Some(920002), cid: 5 };
@@ -175,6 +221,7 @@ mod tests {
             daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()),
             bundle: true,
             cap_enabled: true,
+            shared_root: false,
         };
         let args = boot_args_with(&opts);
         assert_eq!(
@@ -194,7 +241,27 @@ mod tests {
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot daemon"));
         assert!(!valid_daemon_entrypoint("/opt/../bot"));
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot\"daemon"), "a quote would take the next arguments into the value");
-        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true, new_workspace: false }).contains('"'));
+        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true, new_workspace: false, shared_root: false }).contains('"'));
         assert!(!valid_daemon_entrypoint(&format!("/{}", "a".repeat(256))));
+    }
+
+    #[test]
+    fn a_shared_root_is_a_read_only_pmem_device_and_the_drives_move_up() {
+        let slot = Slot { n: 1, vm_uid: 900001, proxy_uid: 910001, cap_uid: None, cid: 4 };
+        let opts = BootOpts { shared_root: true, ..BootOpts::default() };
+        assert_eq!(
+            to_json(&vm_config_with(slot, 2, 512, &opts)),
+            r#"{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro rootflags=dax init=/usr/local/bin/hostside-agent hostside.work=/dev/vda hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2"},"drives":[{"drive_id":"work","path_on_host":"/work.ext4","is_root_device":false,"is_read_only":false}],"pmem":[{"id":"rootfs","path_on_host":"/rootfs.ext4","root_device":true,"read_only":true}],"machine-config":{"vcpu_count":2,"mem_size_mib":512,"smt":false},"vsock":{"guest_cid":4,"uds_path":"/v.sock"}}"#
+        );
+        // With a bundle it is the second drive, and its name says so.
+        let opts = BootOpts { shared_root: true, bundle: true, cap_enabled: true, ..BootOpts::default() };
+        let args = boot_args_with(&opts);
+        assert!(args.ends_with("hostside.work=/dev/vda hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 hostside.bundle=/dev/vdb hostside.cap=1081"), "{args}");
+        assert_eq!(args.split_whitespace().filter(|w| w.starts_with("root=")).count(), 0, "Firecracker writes the root's word: {args}");
+        let v: serde_json::Value = serde_json::from_str(&to_json(&vm_config_with(slot, 1, 1024, &opts))).unwrap();
+        let drives = v["drives"].as_array().unwrap();
+        assert_eq!(drives.iter().map(|d| d["drive_id"].as_str().unwrap()).collect::<Vec<_>>(), ["work", "bundle"]);
+        assert!(drives.iter().all(|d| d["is_root_device"] == false));
+        assert_eq!(v["pmem"].as_array().unwrap().len(), 1);
     }
 }

@@ -437,8 +437,14 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
         // HS-111: the client's setting, to a runner whose health said it keeps records.
         audit_connections: ctx.app.audits_connections(&ctx.client, &runner.name),
         own_part,
+        share_base_image: ctx.app.asks_shared_image(&ctx.client),
     }
     .opts(a);
+    // Refused rather than booted without it: a runner whose health did not say it can boot
+    // from a shared image (one from before the setting, a Mac's) is not asked at all.
+    if guest_opts.share_base_image.is_some() && !ctx.app.runner_shares(&runner.name) {
+        return (started_ms, Err(RunnerError::CannotShare));
+    }
     let made = meta
         .timings
         .timed_both("runner", "boot", runner.create(&new.vm_id, plan.vcpus, plan.mem_mb, disk, &names, any_name, deadline_ms, guest_opts))

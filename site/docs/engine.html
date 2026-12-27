@@ -146,6 +146,12 @@ hostside.cap=1081 hostside.bundle=/dev/vdc hostside.daemon=/opt/bundle/agent-dae
 Firecracker adds words of its own when it starts the guest (<code>pci=off</code>, the
 root device again, and one <code>virtio_mmio.device=</code> word for each of the guest's
 devices), and the runner adds <code>hostside.new_workspace</code> for a workspace that is new.</p>
+<p>A guest whose client has <code>share_base_image</code> on boots its root from a
+read-only virtio-pmem device, mounted with DAX (docs/runner.md, <em>A shared
+root</em>). Its line has <code>rootflags=dax</code> instead of <code>root=/dev/vda</code>, and its
+workspace and bundle are the first and second disks:
+<code>hostside.work=/dev/vda</code>, <code>hostside.bundle=/dev/vdb</code>. The agent reads them
+from the line, so it needs no change for it.</p>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>default</th><th>meaning</th></tr></thead><tbody><tr><td><code>hostside.work</code></td><td><code>/dev/vdb</code></td><td>the workspace disk</td></tr><tr><td><code>hostside.port</code></td><td><code>2500</code></td><td>the vsock port the agent listens on</td></tr><tr><td><code>hostside.proxy</code></td><td><code>1080</code></td><td>the vsock port of the host's proxy, at CID <code>hostside.cid</code></td></tr><tr><td><code>hostside.cid</code></td><td><code>2</code></td><td>the host's CID: the only peer the agent obeys</td></tr><tr><td><code>hostside.bridge</code></td><td><code>127.0.0.1:1080</code></td><td>where the bridge listens; loopback alone</td></tr><tr><td><code>hostside.no_bridge</code></td><td></td><td>no bridge</td></tr><tr><td><code>hostside.new_workspace</code></td><td></td><td>bare word: the runner made this disk zero-filled for this create</td></tr><tr><td><code>hostside.cap</code></td><td></td><td>the host capability front's vsock port; the guest listener is <code>/run/hostside/cap.sock</code></td></tr><tr><td><code>hostside.bundle</code></td><td></td><td>an absolute block device mounted read-only at <code>/opt/bundle</code></td></tr><tr><td><code>hostside.daemon</code></td><td></td><td>an absolute entrypoint launched once at boot as uid 1000</td></tr></tbody></table></div>
 <p>The three <code>i8042.*</code> words are the kernel's own, and those of Firecracker's default command line. Without them a boot
 measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard controller's keyboard port

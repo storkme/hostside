@@ -177,6 +177,18 @@ profiles = ["deps-npm", "deps-e2e"]
 # of one version together before turning it on (SPEC.md, *Connection audit*;
 # ADR-0011).
 # audit_connections = true
+# Boot this client's sandboxes from one shared read-only copy of the base
+# image (the default: false). It pays for sandboxes that read a lot of the
+# image, such as a compiler's toolchain: about 217 MiB less host memory in a
+# build. An idle sandbox holds about 55 MiB more, and every sandbox has 64 MiB
+# less of its memory for its work (its kernel's map of the shared image). The
+# first create after a runner's start copies the image (16 to 27 s seen). The
+# cost: a copy of the base image on the runner's disk for this client (about
+# 1.6 GB), and this client's sandboxes can tell which parts of the base image
+# another of its sandboxes is using (which tools it runs, and when). Other
+# clients never share the copy. Needs a Linux runner of this version: on
+# another, a create or a resume is refused (SPEC.md, *A shared base image*).
+# share_base_image = true
 # No allow-all profile for the assistant.
 
 # Two clients, sharing a uid and a budget: the broker tells

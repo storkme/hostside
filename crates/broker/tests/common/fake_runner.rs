@@ -360,6 +360,9 @@ pub struct Fake {
     /// HS-111: what the health says of `connection_audit`; None leaves the field out (a runner
     /// older than it, which must never be sent `audit_connections`).
     pub connection_audit: Option<bool>,
+    /// What the health says of `share_base_image`; None leaves the field out, and a body that
+    /// carries the field is then refused in serde's words, as a runner from before it refuses it.
+    pub share_base_image: Option<bool>,
     /// What a create's or a start's does with `own`, a client's own capabilities (proposal 0013).
     pub own: Own,
     /// The next runner request answers with this status and body.
@@ -614,6 +617,7 @@ impl Default for Fake {
             limits: Limits::default(),
             kvm: Some(true),
             connection_audit: Some(true),
+            share_base_image: Some(true),
             own: Own::Take,
             fail_next: None,
             fail_next_raw: None,
@@ -1141,6 +1145,15 @@ fn older_own_grants(f: &FakeRef, jb: &Value) -> Result<(), Response> {
 /// else of the body is read: a runner from before the field refuses the call at its shape.
 /// `Take` leaves the field to `want_boot_opts`, judged as the runner judges it.
 fn own_part(f: &FakeRef, jb: &Value) -> Result<(), Response> {
+    // `share_base_image`: a runner from before it refuses the field at its shape; a Mac's,
+    // which knows it and cannot, in its own words.
+    if jb.get("share_base_image").is_some() {
+        match f.lock().unwrap().share_base_image {
+            None => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the body: Failed to deserialize the JSON body into the target type: unknown field `share_base_image`, expected one of `id`, `vcpus`")),
+            Some(false) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "share_base_image: this runner cannot boot a guest from a shared image")),
+            Some(true) => {}
+        }
+    }
     if jb.get("own").is_none() {
         return older_own_grants(f, jb);
     }
@@ -1405,6 +1418,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             // HS-111: whether the runner keeps connection records; left out as an older runner does.
             if let Some(audit) = g.connection_audit {
                 body["connection_audit"] = json!(audit);
+            }
+            if let Some(share) = g.share_base_image {
+                body["share_base_image"] = json!(share);
             }
             ok(body)
         }

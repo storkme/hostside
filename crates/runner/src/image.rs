@@ -24,6 +24,7 @@ pub struct Ident {
 
 impl Ident {
     pub fn of(path: &Path) -> std::io::Result<Ident> {
+        crate::os::off_the_async_thread();
         let m = std::fs::metadata(path)?;
         Ok(Ident { dev: m.dev(), ino: m.ino(), size: m.size(), mtime_sec: m.mtime(), mtime_nsec: m.mtime_nsec() })
     }

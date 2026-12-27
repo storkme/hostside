@@ -2948,6 +2948,7 @@ fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
         own_grants: vec![],
         audit_connections: false,
         own: None,
+        share_base_image: None,
     }
 }
 
@@ -3020,6 +3021,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
         own_grants: vec![],
                 audit_connections: false,
                 own: None,
+                share_base_image: None,
             };
             rt.start("v-1", req).await
         }
@@ -5715,4 +5717,164 @@ async fn every_listed_limit_is_the_runners() {
         assert_eq!((status as u64, json(&answer)), (row["status"].as_u64().unwrap(), want), "{call} over {limit}");
     }
     server.abort();
+}
+
+/// An image file of 4 MiB with data in two places, and its hash.
+fn shared_test_image(dir: &Path, data_mib: u64) -> (PathBuf, String) {
+    use std::os::unix::fs::FileExt;
+    let path = dir.join("base.ext4");
+    let f = std::fs::File::create(&path).unwrap();
+    f.set_len((4 + data_mib) << 20).unwrap();
+    f.write_all_at(b"an ext4 superblock, more or less", 1024).unwrap();
+    f.write_all_at(&vec![0x5au8; (data_mib << 20) as usize], 4 << 20).unwrap();
+    drop(f);
+    let hash = hostside_runner::image::sha256_file(&path).unwrap();
+    (path, hash)
+}
+
+/// The broker's key for a client: the SHA-256 of its name.
+fn share_key(client: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(client.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn shared_create_body(id: &str, client: Option<&str>) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&create_body(id, now_ms() + 60_000)).unwrap();
+    if let Some(c) = client {
+        v["share_base_image"] = serde_json::json!(if c.contains(' ') { c.to_string() } else { share_key(c) });
+    }
+    v.to_string()
+}
+
+fn shared_start_body(client: Option<&str>) -> String {
+    let mut v = serde_json::json!({"vcpus": 1, "mem_mib": 1024, "names": [], "deadline_ms": now_ms() + 60_000});
+    if let Some(c) = client {
+        v["share_base_image"] = serde_json::json!(share_key(c));
+    }
+    v.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_base_image_boots_from_the_clients_own_copy() {
+    use std::os::unix::fs::MetadataExt;
+    let images = tempfile::tempdir().unwrap();
+    let (image, hash) = shared_test_image(images.path(), 1);
+    let img = image.clone();
+    let (dir, rt, fake, server, sock) = setup_with("shared", Limits::default(), Some(8), move |c| c.image = img);
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["share_base_image"], true);
+    let last = || fake.state.boots.lock().unwrap().last().cloned().unwrap();
+
+    // A client with the setting: its own copy, as a shared root.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-1", Some("alice"))), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let alice = rt.shared.path_of(&share_key("alice"));
+    assert_eq!((last().image, last().shared_root), (alice.clone(), true));
+    assert!(alice.starts_with(dir.path().join("state/shared-images")));
+    assert!(!alice.to_string_lossy().contains("alice"), "the name is never a path");
+    assert!(alice.ends_with(format!("{}/base.ext4", share_key("alice"))));
+    assert_eq!(get(&sock, "v-1")["image"], hash.as_str(), "the copy's hash, which is the image's");
+    let (m, mi) = (std::fs::metadata(&alice).unwrap(), std::fs::metadata(&image).unwrap());
+    assert_ne!((m.dev(), m.ino()), (mi.dev(), mi.ino()), "a file of its own, never a link of the image");
+    assert_eq!(m.mode() & 0o7777, 0o444);
+    assert_eq!(std::fs::read(&alice).unwrap(), std::fs::read(&image).unwrap());
+
+    // Another guest of the same client: the same copy, not made again.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-2", Some("alice"))), &[]);
+    assert_eq!(status, 201);
+    assert_eq!((last().image, last().shared_root), (alice.clone(), true));
+    assert_eq!(rt.shared.made(), 1);
+
+    // Another client: a copy of its own.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-3", Some("bob"))), &[]);
+    assert_eq!(status, 201);
+    let bob = rt.shared.path_of(&share_key("bob"));
+    assert_ne!(bob, alice);
+    assert_eq!((last().image, last().shared_root), (bob.clone(), true));
+    assert_ne!(std::fs::metadata(&bob).unwrap().ino(), m.ino());
+    assert_eq!(rt.shared.made(), 2);
+
+    // A client without it boots as ever, from the configured image.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-4", None)), &[]);
+    assert_eq!(status, 201);
+    assert_eq!((last().image, last().shared_root), (image.clone(), false));
+    assert_eq!(get(&sock, "v-4")["image"], hash.as_str());
+
+    // A resume of a guest with the setting, and one whose client turned it off.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&shared_start_body(Some("alice"))), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!((last().image, last().shared_root), (alice.clone(), true));
+    assert_eq!(rt.shared.made(), 2);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&shared_start_body(None)), &[]);
+    assert_eq!(status, 200);
+    assert_eq!((last().image, last().shared_root), (image.clone(), false));
+
+    // The next runner's start removes every copy.
+    let next = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    next.reconcile();
+    assert!(!dir.path().join("state/shared-images").exists());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_base_image_is_refused_rather_than_ignored() {
+    let images = tempfile::tempdir().unwrap();
+    let (image, _) = shared_test_image(images.path(), 1);
+    let img = image.clone();
+    let (dir, _rt, fake, server, sock) = setup_with("shared-refused", Limits::default(), Some(8), move |c| c.image = img);
+    let code = |body: &[u8]| json(body)["error"]["code"].as_str().unwrap().to_string();
+    // A key that is not 64 hex (here a name): refused before anything is made.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-1", Some("a b"))), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()));
+    // A runner whose launcher cannot (a Mac's): its health says so, and the boot is refused.
+    fake.set(|b| b.no_shared_root = true);
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["share_base_image"], false);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-1", Some("alice"))), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()), "{}", String::from_utf8_lossy(&body));
+    assert!(json(&body)["error"]["message"].as_str().unwrap().contains("share_base_image"));
+    assert!(fake.state.boots.lock().unwrap().is_empty(), "nothing booted, from the drive or otherwise");
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    fake.set(|b| b.no_shared_root = false);
+    // An image that cannot be hashed: no copy can be checked, so none is made or booted.
+    std::fs::remove_file(&image).unwrap();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-1", Some("alice"))), &[]);
+    assert_eq!((status, code(&body)), (500, "internal".into()), "{}", String::from_utf8_lossy(&body));
+    assert!(fake.state.boots.lock().unwrap().is_empty());
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    server.abort();
+
+    // No room for the copy over the state's reserve: `limit`, as for a disk; nothing booted.
+    let images = tempfile::tempdir().unwrap();
+    let (image, _) = shared_test_image(images.path(), 64);
+    let probe = tempfile::tempdir().unwrap();
+    // The free space is the whole machine's: when others' writes move it by more than the 32 MiB
+    // between the two checks, the create meets another one (or none), and the try says nothing.
+    let mut met = Vec::new();
+    for _ in 0..20 {
+        let free = hostside_runner::os::statfs_available(probe.path()).unwrap();
+        let mut limits = Limits::default();
+        // Room for the disk's own check, not for the copy's 64 MiB over it.
+        limits.state_reserve_bytes = free.saturating_sub(32 << 20);
+        let img = image.clone();
+        let (dir, _rt, fake, server, sock) = setup_with("shared-room", limits, Some(8), move |c| c.image = img);
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&shared_create_body("v-1", Some("alice"))), &[]);
+        let text = String::from_utf8_lossy(&body).to_string();
+        if !(status == 429 && text.contains("copy of the image")) {
+            assert!(status == 201 || (status == 429 && code(&body) == "limit"), "{status} {text}");
+            met.push(text);
+            server.abort();
+            continue;
+        }
+        assert_eq!(code(&body), "limit");
+        assert!(fake.state.boots.lock().unwrap().is_empty(), "never booted from the ordinary drive instead");
+        assert!(!dir.path().join("state/vms/v-1").exists());
+        server.abort();
+        return;
+    }
+    panic!("no try was refused for the copy's room: {met:?}");
 }

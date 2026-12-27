@@ -52,9 +52,12 @@ pub struct BootRequest<'a> {
     pub audit_connections: bool,
     /// The guest's console lock: the console's reader takes it for each write.
     pub console_lock: console::Lock,
-    /// The configured image file (`cfg.image`): the real launcher links what its own config
-    /// says; the fake one reads this for the identity it reports.
+    /// The image file the jail links as `rootfs.ext4`: the configured one (`cfg.image`), or,
+    /// with `shared_root`, the client's own copy of it (`shared_image.rs`).
     pub image: &'a Path,
+    /// The root is `image` as a read-only virtio-pmem device with DAX (`share_base_image`).
+    /// Only ever asked of a launcher whose `shares_base_image` is true.
+    pub shared_root: bool,
     /// A create's boot: the console starts empty. A start's goes on after the last boot's.
     pub fresh_console: bool,
     pub new_workspace: bool,
@@ -226,6 +229,11 @@ pub trait GuestHandle: Send + Sync {
 }
 
 pub trait Launcher: Send + Sync {
+    /// Whether this launcher can boot a guest whose root is a shared read-only pmem device
+    /// (`BootRequest::shared_root`). The health says it; a request for it is refused otherwise.
+    fn shares_base_image(&self) -> bool {
+        false
+    }
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>>;
     /// Clears what a boot that stopped half-way (its task gone, so nothing undid it) left of a
     /// guest, or what a session left whose process would not die when it ended (asked again at
@@ -313,6 +321,8 @@ pub struct FakeBehaviours {
     pub connections: Collected,
     /// What a fake guest's end reads as its cgroup's `oom_kill`: None, not read.
     pub oom_kills: Option<u64>,
+    /// The fake launcher cannot boot from a shared image (a Mac's helper).
+    pub no_shared_root: bool,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -324,6 +334,9 @@ pub struct RecordedBoot {
     pub cap_enabled: bool,
     pub fresh_console: bool,
     pub new_workspace: bool,
+    /// The file the jail would link as the root, and whether it is a shared pmem root.
+    pub image: PathBuf,
+    pub shared_root: bool,
 }
 
 /// What the fake launcher and its guests share.
@@ -413,6 +426,10 @@ impl FakeLauncher {
 }
 
 impl Launcher for FakeLauncher {
+    fn shares_base_image(&self) -> bool {
+        !self.state.behaviours.lock().unwrap().no_shared_root
+    }
+
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>> {
         Box::pin(async move {
             let call_start = Instant::now();
@@ -423,6 +440,8 @@ impl Launcher for FakeLauncher {
                 cap_enabled: req.cap_enabled,
                 fresh_console: req.fresh_console,
                 new_workspace: req.new_workspace,
+                image: req.image.to_path_buf(),
+                shared_root: req.shared_root,
             });
             let b = self.state.behaviours.lock().unwrap().clone();
             tokio::time::sleep(b.boot_delay).await;

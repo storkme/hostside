@@ -543,8 +543,14 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
         // The field goes only to a runner whose health said it keeps records.
         audit_connections: next.audit_asked && ctx.app.runner_audit(&runner.name),
         own_part,
+        // The sandbox's client's setting now, whatever it was at the create.
+        share_base_image: ctx.app.asks_shared_image(&row.client),
     }
     .opts(a);
+    // As a create: refused rather than booted without it, the runner not asked.
+    if guest_opts.share_base_image.is_some() && !ctx.app.runner_shares(&runner.name) {
+        return Err(RunnerError::CannotShare);
+    }
     meta
         .timings
         .timed_both(
@@ -564,7 +570,7 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
 /// booted: the mark stays, to be settled.
 fn settle_refused_start(app: &App, row: &Row, e: &RunnerError) {
     let refused_before_boot = match e {
-        RunnerError::TooBig(_) | RunnerError::BeforeOwn => true,
+        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare => true,
         RunnerError::Refused { status, code, .. } => *status < 500 && code != "conflict",
         RunnerError::Unreachable(_) => false,
     };

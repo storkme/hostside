@@ -73,8 +73,8 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
         let applied_maybe = match &e {
             RunnerError::Refused { status, .. } => *status >= 500,
             RunnerError::Unreachable(_) => true,
-            // A names swap builds no body over the runner's limit, and carries no part.
-            RunnerError::TooBig(_) | RunnerError::BeforeOwn => false,
+            // A names swap builds no body over the runner's limit, carries no part, boots nothing.
+            RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare => false,
         };
         if applied_maybe {
             warn!(sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");

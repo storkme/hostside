@@ -477,11 +477,17 @@ impl HelperLauncher {
     async fn try_boot(&self, req: &BootRequest<'_>, jail: &Jail) -> Result<Booted, (BootKind, String)> {
         let (cfg, slot) = (&self.cfg, req.slot);
         let io_err = |e: io::Error| (BootKind::Io, e.to_string());
+        // libkrun has no pmem device: this launcher says so in the health, and the runtime
+        // refuses such a boot before it comes here. Refused here too, never booted without it.
+        if req.shared_root {
+            return Err((BootKind::Io, "this runner cannot boot a guest from a shared image".into()));
+        }
         let opts = crate::vmconfig::BootOpts {
             daemon_entrypoint: req.daemon_entrypoint.clone(),
             bundle: req.bundle.is_some(),
             cap_enabled: req.cap_enabled,
             new_workspace: req.new_workspace,
+            shared_root: false,
         };
         jail.build(&cfg.kernel, &cfg.image, req.disk, req.bundle, slot, req.vcpus, req.mem_mib, &opts).map_err(|e| (BootKind::Io, format!("the directory: {e}")))?;
         // To walk, not to list. The guest's own directory below is its uid's alone.

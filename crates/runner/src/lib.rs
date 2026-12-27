@@ -45,6 +45,7 @@ pub mod meta;
 pub mod proxy;
 pub mod records;
 pub mod runtime;
+pub mod shared_image;
 pub mod spawner;
 pub mod uids_lock;
 pub mod vmconfig;

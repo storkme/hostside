@@ -8,3 +8,8 @@ token@github.com  # contract/: the recorded refusal's made-up bearer at a public
 pnpm@9.15.0       # image/Dockerfile and the proof: a package manager and its version as a package.json's `packageManager` writes them, not an address
 security@hostside.dev  # SECURITY.md: the project's own address for vulnerability reports
 info@hostside.dev      # site/index.html footer: the project's own contact address
+my-project@1.0.0     # site/demo/: the film's made-up project, as npm prints it
+date-kit@2.8.1       # site/demo/: a made-up package and its version, not an address
+grid-kit@3.1.0       # site/demo/: the same
+hue-kit@1.4.2        # site/demo/: the same
+fast-widgets@1.4.1   # site/demo/: the same

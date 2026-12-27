@@ -1,0 +1,934 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>See hostside in action</title>
+<meta name="description" content="A hijacked npm update wipes a sandbox. The laptop doesn't notice, and the agent finishes the job from a server. A silent film, 53 seconds.">
+<link rel="canonical" href="https://hostside.dev/demo/">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="See hostside in action">
+<meta property="og:description" content="A hijacked npm update wipes a sandbox. The laptop doesn't notice, and the agent finishes the job from a server. A silent film, 53 seconds.">
+<meta property="og:url" content="https://hostside.dev/demo/">
+<meta property="og:image" content="https://hostside.dev/demo/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A laptop with a sandbox running beside its own terminal, and the words See it in action.">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+@font-face{font-family:"Atkinson Hyperlegible Next";src:url(../fonts/AtkinsonHyperlegibleNext-latin.woff2) format("woff2");font-weight:200 800}
+@font-face{font-family:"Atkinson Hyperlegible Mono";src:url(../fonts/AtkinsonHyperlegibleMono-latin.woff2) format("woff2");font-weight:200 800}
+:root{color-scheme:light dark;--paper:light-dark(#f8f7f2,#17191e);--ground:light-dark(#e7e4db,#23262d);--ink:light-dark(#24272e,#e4e4df);--muted:light-dark(#5e636d,#a2a6af);--rule:light-dark(#cfccc2,#3b3f49);--brand:light-dark(#8c3219,#dd7352);--case:light-dark(#b9b5a9,#4a4f5b);--vmbg:light-dark(#fffefa,#1b1e24);--teal:light-dark(#17706a,#5cc9ba);--sans:"Atkinson Hyperlegible Next",system-ui,sans-serif;--mono:"Atkinson Hyperlegible Mono",ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;overflow:hidden;color:var(--ink);font:16px var(--sans)}
+
+#field{position:absolute;inset:0;background:radial-gradient(var(--rule) .9px,transparent 1px) center/24px 24px;mask-image:linear-gradient(black 65%,transparent 98%)}
+#stage,#hand,#world,.machine,.lid,.term,.base,.wall,#parcel,#route,#phone{position:absolute;transform-origin:0 0}
+#stage,#hand{left:50%;top:50%}
+.machine{width:1424px;height:570px;perspective:2200px;perspective-origin:50% 98%}
+.tall .machine{width:700px;height:1164px}
+.lid{inset:-22px;transform-origin:50% 100%;border:2px solid #73767b;border-radius:34px;background:linear-gradient(120deg,#a4a7a7,#51545a 28%,#282d35 66%,#797c80);box-shadow:inset 0 2px 2px #fff9,0 20px 40px #1113}
+.lid:before{content:"";position:absolute;inset:5px;border-radius:28px;background:#181d24}
+.lid:after{content:"";position:absolute;z-index:0;inset:20px;border-radius:14px;background:repeating-linear-gradient(130deg,#8881 0 2px,transparent 2px 12px)}
+.base{left:-6%;width:112%;height:26px;top:calc(100% + 21px);border-radius:4px 4px 40px 40px;background:linear-gradient(#eef0ee,#aaaeb0 42%,#696d72);box-shadow:0 10px 13px #0003}
+.base:after{content:"";display:block;margin:auto;width:16%;height:10px;background:#73767b;border-radius:0 0 18px 18px}
+#server .lid{border-radius:14px;background:linear-gradient(#848992,#3c424e)}
+#server .lid:before{border-radius:10px}
+#server .base{left:-1.5%;width:103%;height:32px;border-radius:0 0 10px 10px;background:#484e58}
+#server .base:after{margin:8px 40px;height:16px;width:76%;background:repeating-linear-gradient(90deg,#171b21 0 6px,transparent 6px 13px)}
+#server .base:before{content:"";float:right;margin:10px 42px;height:11px;width:11px;border-radius:100%;background:#65e9b5;box-shadow:-24px 0 #65e9b5,-48px 0 #ffcf7d}
+.term{width:700px;height:570px;border-radius:13px;overflow:hidden;font:500 24px/31px var(--mono);background:#222833;color:#f6f4eb;transform-origin:center}
+.host{left:20px;top:20px;z-index:1}.wall{z-index:2}.host .viewport{width:666px;height:482px}#mac header{width:700px}#mac .host{background:linear-gradient(#343c49 55px,#222833 55px)}
+header{height:55px;display:flex;align-items:center;gap:18px;padding:0 22px;background:#343c49;font:650 24px var(--sans);letter-spacing:.01em}
+header small{margin-left:auto;font:500 20px var(--mono);opacity:.85}
+.traffic{margin-right:46px;width:13px;height:13px;border-radius:50%;background:#fc856f;box-shadow:22px 0 #ffd17b,44px 0 #81cbb5}
+.wall{left:728px;top:12px;height:586px;width:8px;background:#ce4b25;border-radius:5px;box-shadow:0 0 10px #e5482433}
+.tall .wall{left:12px;top:598px;width:716px;height:8px}
+#guest{background:var(--vmbg);color:var(--ink);box-shadow:inset 0 0 0 3px var(--teal);transform-origin:center}
+#guest header{background:#116961;color:white}
+.light{height:13px;width:13px;border-radius:50%;background:#98ffcf;box-shadow:0 0 0 6px #fff2}
+.hurt header{background:#a43118!important}.hurt .light{background:#ffad83}
+.dead header{background:#525961!important}.dead .light{background:#bbb}
+.dead .log,.dead .tests{filter:grayscale(1);opacity:.35}
+#guest.stopped .log{opacity:.62}
+#guest.stopped .light{background:#ffdb90}
+.viewport{position:absolute;top:70px;bottom:18px;left:17px;right:17px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end}
+.viewport:after{content:"";flex:auto}
+.log{flex:none;white-space:pre-wrap;overflow-wrap:anywhere}
+.row{padding:0 3px;min-height:31px;position:relative}
+.cmd{font-weight:700}
+.host .cmd{font-size:26px;line-height:39px;margin:7px 0;padding-left:9px}
+.host .cmd:before{content:"$ ";color:#86dfcb}
+.feature{background:linear-gradient(90deg,#ffcf7933,#ffcf7910);box-shadow:inset 5px 0 #ffce76}
+.host .feature:not(.past):before{background:#ffda8b;color:#222833;padding:0 5px;margin:0 8px 0 -7px;content:"$"}
+.host .prompt{font-size:28px;color:#86dfcb;padding:6px 9px}
+.feature strong{color:#ffda8b}
+.host .feature:before{color:#ffce76}
+.past{opacity:.72;background:none;box-shadow:none}
+.dim{color:#bcc4d2}.mint{color:#87e2c9}
+.good{color:var(--teal);font-weight:700}.bad{color:var(--brand);font-weight:700}
+.user{color:light-dark(#157544,#75dc8e)}.path{color:light-dark(#2458bb,#84adff)}
+.cursor{display:inline-block;width:.53em;height:1em;background:currentColor;vertical-align:-.16em}
+.agent{margin-top:11px;padding-left:34px}.agent:before{content:"●";position:absolute;left:3px;color:var(--teal)}
+.tests{display:flex;align-items:center;gap:7px;font:700 24px var(--mono);color:var(--teal)}
+#guest .tests{position:absolute;bottom:0;left:3px;right:3px;padding:15px 20px;background:var(--ground)}
+.tests i{flex:1;height:17px;border-radius:3px;background:currentColor}.tests i.fail{background:repeating-linear-gradient(120deg,var(--brand) 0 5px,transparent 5px 8px);border:1px solid var(--brand)}
+.tests b{margin-left:12px}
+#noise{position:absolute;inset:0;background:repeating-linear-gradient(#a9311916 0 2px,transparent 2px 6px),linear-gradient(transparent,#cc43152b)}
+#route{overflow:visible;color:var(--teal)}
+.location{position:absolute;width:100%;top:116%;text-align:center;font-weight:740;font-size:74px;letter-spacing:-.025em}
+.tall .location{top:auto;bottom:103%;font-size:56px}.tall #server .location{bottom:auto;top:106%}
+#flash{position:absolute;inset:0;background:#ffdfae;box-shadow:0 0 80px #ff6532}
+#black{position:absolute;inset:0;background:black;z-index:2;pointer-events:none}
+#seam{position:absolute;inset:0;background:linear-gradient(90deg,#116961 48%,#ffdc9e 48% 52%,#116961 52%);transform-origin:bottom}
+#guest .log .cmd{color:var(--ink)}
+#guest .cmd,#guest .prompt{font-size:22px}
+.agent.good{line-height:43px;font-size:28px;background:linear-gradient(90deg,#51bca42b,transparent)}
+.agent.good:before{font-size:23px}
+.hurt .log{color:var(--brand)}
+.hurt .log .bad{background:linear-gradient(90deg,#c33b1614,transparent)}
+#guest .log .alarm{background:#a43118;color:white}
+#guest .log .failure{background:#e4663426}
+#parcel{width:310px;height:316px;transform-origin:center;filter:drop-shadow(0 18px 12px #1114)}
+.file{position:absolute;inset:0;background:#12766c;color:white;clip-path:polygon(0 0,74% 0,100% 25%,100% 100%,0 100%);border-radius:16px;text-align:center;font:700 46px var(--mono);padding-top:174px}
+.file:before{content:"";position:absolute;top:0;right:0;width:26%;height:25%;background:#92d5c4;border-radius:0 0 0 16px}
+.file:after{content:"";position:absolute;left:88px;top:0;width:32px;height:124px;background:repeating-conic-gradient(#fdf9e8 0 25%,transparent 25% 50%) 0 0/32px 28px;border-bottom:22px solid #ffd48a}
+.file small{display:block;font:500 25px var(--sans)}
+#phone{width:470px;height:860px;background:#181c22;border-radius:69px;box-shadow:0 0 0 4px #71767e,0 26px 54px #0004;padding:15px;transform-origin:center}
+.screen{background:var(--vmbg);height:100%;border-radius:55px;padding:26px;font-size:25px;display:flex;flex-direction:column}
+.screen:before{content:"";margin:-10px auto 56px;background:#14171d;width:125px;height:34px;border-radius:32px}
+.screen:after{content:"";margin:29px auto -12px;background:var(--ink);width:138px;height:6px;border-radius:8px}
+.screen h2{font-size:40px;line-height:1.07;letter-spacing:-.035em;margin:24px 0 12px}
+.screen p{margin:24px 0;color:var(--muted)}
+.screen .tests{flex-wrap:wrap;gap:5px}.screen .tests b{width:100%;margin:12px 0}
+#touch{position:absolute;bottom:78px;right:81px;border-radius:50%;height:52px;width:52px;background:#ffffff60;border:3px solid #fff;box-shadow:0 0 0 1px #0002}
+#approve{margin-top:auto;text-align:center;background:var(--teal);color:var(--paper);padding:20px;border-radius:20px;font-weight:700;font-size:32px}
+#cap{position:absolute;bottom:3%;width:100%;text-align:center;font-size:3.28cqw;line-height:1.13;font-weight:690;letter-spacing:-.02em;text-wrap:balance}
+#cap span{display:inline-block;background:color-mix(in srgb,var(--paper) 58%,transparent);-webkit-backdrop-filter:blur(10px) saturate(1.5);backdrop-filter:blur(10px) saturate(1.5);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--paper) 70%,transparent),0 0 0 1px color-mix(in srgb,var(--ink) 9%,transparent),0 8px 26px -12px #0005;padding:.32em .8em .36em;border-radius:.6em;max-width:96%}
+#end{position:absolute;inset:0;background:var(--paper);display:grid;place-content:center;text-align:center}
+.mark{font-size:min(20cqw,30cqh);line-height:1;letter-spacing:-.05em;font-weight:800;display:flex;justify-content:center;align-items:center;overflow:hidden}
+.mark i{width:.05em;height:1.04em;background:var(--brand);margin:0 .07em;z-index:1}.mark span{font-weight:300}.mark b{font-weight:800}
+#end p{font-size:min(8cqw,7cqh);font-weight:700;margin:4cqh 0}
+#end small{font-size:clamp(14px,2cqw,30px);color:var(--muted);text-wrap:balance;padding:0 14px}
+/* The screen and its controls share a width. Only the screen is in the film. */
+body{height:100dvh;display:grid;place-items:center;background:var(--ground)}
+#player{display:grid;place-content:center;max-width:100%;background:transparent}
+#player:fullscreen{background:#10141b}
+main{position:relative;overflow:hidden;cursor:pointer;background:var(--paper);container-type:size}
+#cap em{display:block;font-size:.87em;font-style:normal;font-weight:550;color:var(--teal)}
+.tall #cap{font-size:5.6cqw;bottom:3%}
+#guest .tests{height:62px;font-size:26px}
+#guest .viewport{bottom:78px}
+#guest .log .instruction,.memory{background:light-dark(#ffebbf,#4e402b);padding:8px 12px 8px 36px;margin-top:10px;font-weight:700}
+.instruction:before,.working:before{content:"›";position:absolute;left:10px;color:var(--brand);font-weight:800}
+.memory:before{left:7px}
+.working{margin-top:9px;padding-left:35px;color:var(--teal)}
+.working .cursor{width:18px;height:27px;background:var(--teal)}
+.stopped .working .cursor{background:transparent;outline:4px solid currentColor;outline-offset:-4px}
+#guest .working{font-weight:700}
+#guest .working:before{font-size:28px}
+#guest.stopped header{background:#4b5360!important}
+.stopped #state{background:#ffda8b;color:#232933;padding:2px 12px;border-radius:6px;opacity:1;font-weight:750}
+#server .viewport{top:246px;height:306px}
+#grants{margin:19px;border:1px solid #68727d;border-radius:9px;color:#87e2c9;padding:12px 18px;background:#1a202a}
+#grants b{color:#ffda8b;font-size:22px}
+#board{position:absolute;inset:0;width:700px;height:570px}
+#night{position:absolute;left:50%;top:50%;transform-origin:0 0;overflow:hidden;width:1600px;height:900px;background:linear-gradient(#10172c,#244569 46%,#c18571 78%,#393446)}
+#night svg{display:block;width:100%;height:100%}
+#night:after{content:"";position:absolute;inset:15px;border-radius:102px;box-shadow:inset 0 0 0 13px #090e18,inset 0 0 0 17px #475569,inset 0 0 40px 15px #030916,0 0 0 150px #1d2635;pointer-events:none}
+#poster{position:absolute;inset:0;background:color-mix(in srgb,var(--paper) 68%,transparent);-webkit-backdrop-filter:blur(9px);backdrop-filter:blur(9px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5.4cqh;color:var(--ink)}
+#poster[hidden],button[hidden],nav[hidden]{display:none}
+#posterTitle{margin:0;font-size:min(7.6cqw,13cqh);line-height:1;font-weight:760;letter-spacing:-.04em;text-align:center}
+#poster small{font:500 max(13px,min(1.7cqw,3cqh)) var(--mono);color:var(--muted)}
+.tall #posterTitle{font-size:12cqw}
+button,select,input{font:inherit;color:inherit;cursor:pointer}
+button{border:none;background:none;display:grid;place-items:center;padding:0}
+#start{width:min(16cqh,25cqw);aspect-ratio:1;border-radius:50%;background:var(--brand);color:var(--paper);box-shadow:0 0 0 .8cqh color-mix(in srgb,var(--brand) 18%,transparent),0 1cqh 3cqh #0003}
+#start:hover{background:color-mix(in srgb,var(--brand) 86%,var(--ink))}
+#start svg{width:46%;margin-left:6%;fill:currentColor}
+nav{display:flex;align-items:center;gap:8px;height:56px;position:relative;padding:0 6px;color:var(--ink);transition:opacity .25s}
+:fullscreen nav{color:white;--rule:#657080;--brand:#ffbf62}
+nav button,nav select{width:44px;height:44px;border-radius:8px}
+nav button:hover,nav select:hover{background:#8882}
+nav svg{height:23px;width:23px;fill:currentColor}
+#speed{border:0;background:transparent;font-weight:700;appearance:none;text-align:center;text-align-last:center;width:59px}
+option{background:var(--paper);color:var(--ink)}
+#time{font:600 14px var(--mono);white-space:nowrap}
+#track{height:44px;position:relative;flex:1;display:flex;align-items:center;min-width:0}
+#rail{position:absolute;left:7px;right:7px;height:6px;border-radius:4px;background:var(--rule)}
+#progress{position:absolute;inset:0;background:var(--brand);transform-origin:0;border-radius:4px}
+#rail i{position:absolute;height:10px;top:-2px;width:2px;background:var(--ground);border-radius:3px}
+#knob{position:absolute;top:50%;transform:translate(-50%,-50%);background:var(--brand);width:14px;height:14px;border-radius:50%}
+#seek{margin:0;width:100%;position:relative;appearance:none;height:44px;background:none;touch-action:none}
+#seek::-webkit-slider-thumb{appearance:none;width:14px;height:14px;background:transparent}
+#seek::-moz-range-thumb{width:14px;height:14px;border:0;background:transparent}
+#seek::-moz-range-track{background:transparent}
+#hint{position:absolute;bottom:100%;width:max-content;max-width:85vw;transform:translateX(-50%);background:#141924;color:white;padding:7px 12px;border-radius:8px;font-size:15px;pointer-events:none;z-index:5}
+.idle nav{opacity:0;pointer-events:none}
+.idle main{cursor:none}
+:focus-visible{outline:3px solid var(--teal);outline-offset:-3px}
+:fullscreen :focus-visible{outline-color:#fff}
+@media(max-width:600px){
+ nav{gap:2px;padding:0 2px}
+ #time{font-size:12px;letter-spacing:-.04em}
+ #speed{width:48px;font-size:14px}
+}
+@media(prefers-reduced-motion:reduce){nav{transition:none}}
+</style></head><body>
+<div id="player"><main aria-label="hostside in action, a silent film">
+<div id="field"></div>
+<div id="stage"><div id="world">
+<div id="mac" class="machine"><div class="location">Your MacBook</div>
+ <div class="lid">
+  <div class="host term"><header><i class="traffic"></i>Your MacBook<small>my-project — zsh</small></header><div class="viewport"><div class="log"></div></div></div>
+  <div class="wall"></div>
+ </div><div class="base"></div>
+</div>
+<div id="server" class="machine"><div class="location">Cloud server</div>
+ <div class="lid">
+  <div class="host term"><header><i class="traffic"></i>Cloud server<small>Linux — bash</small></header>
+   <div id="grants"><b>Server grants · my-project</b><br>model<br>git.push<br>github.pr</div><div class="viewport"><div class="log"></div></div></div>
+  <div class="wall"></div>
+ </div><div class="base"></div>
+</div>
+<svg id="route" width="1" height="1"><path fill="none" stroke="currentColor" stroke-width="6" stroke-dasharray="15 19"/></svg>
+<div id="guest" class="term">
+ <header><i class="light"></i><span id="tag"></span><small id="state"></small></header>
+ <div class="viewport"><div class="log"></div></div>
+ <div class="tests"></div><div id="noise"></div><div id="seam"></div><div id="flash"></div>
+ <canvas id="board" width="1400" height="1140" aria-label="Last train home at 23:48, platform 3. Leaves in four minutes."></canvas>
+</div>
+<div id="parcel"><div class="file">work.hsb<small>Stopped microVM</small></div></div>
+</div>
+</div>
+<!-- Through the carriage window. Each moving layer is one wider, repeating strip. -->
+<div id="night" aria-hidden="true">
+<svg viewBox="0 0 1600 900">
+ <defs>
+  <radialGradient id="glow"><stop stop-color="#fff5c3" stop-opacity=".48"/><stop offset="1" stop-color="#ffdd9d" stop-opacity="0"/></radialGradient>
+  <linearGradient id="glass" x2=".2" y2="1"><stop stop-color="#cbd8dc" stop-opacity=".17"/><stop offset=".44" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="#000916" stop-opacity=".6"/></linearGradient>
+  <pattern id="lit" width="84" height="59" patternUnits="userSpaceOnUse">
+   <path fill="#304460" d="M0 0h84v59H0z"/>
+   <path fill="#f6c98d" d="M4 8h12v9H4zM25 8h12v9H25zM46 37h12v9H46z"/>
+   <path fill="#607895" d="M67 8h12v9H67zM4 37h12v9H4z"/>
+  </pattern>
+  <pattern id="houses" width="52" height="42" patternUnits="userSpaceOnUse">
+   <rect width="52" height="42" fill="#172439"/>
+   <path fill="#ffc678" d="M4 2h13v8H4zM30 22h13v8H30z"/>
+  </pattern>
+  <pattern id="skyline" width="1600" height="900" patternUnits="userSpaceOnUse">
+   <path fill="url(#lit)" d="M0 660V475h65v82h30V395h95v184h15v-80h115v-87h74v142h71v-74h80v96h53V364h108v181h55V426h68v111h103V340h85v170h60v-62h80v210h30V475h100v-71h38v100h55V358h88v164h38v-62h78v83h66v117z"/>
+   <path fill="#23324a" d="M140 395v-52h3v52m489-31v-88h4v88m745-6v-68h4v68"/>
+   <g fill="#ff9364"><circle cx="142" cy="342" r="4"/><circle cx="634" cy="276" r="4"/><circle cx="1383" cy="290" r="4"/></g>
+  </pattern>
+  <pattern id="neighbourhood" width="870" height="900" patternUnits="userSpaceOnUse">
+   <path fill="url(#houses)" d="M0 740V590h60l54-56 52 56h55V466h72v80h99v90h50l56-58 50 58h48V504h133v72h92v38h49v126z"/>
+   <path fill="#131e31" d="M0 677h870v223H0zM36 599l78-81 76 81h-28l-48-48-50 48zM210 456h95v21h-95zM580 490h163v22H580z"/>
+   <circle cx="362" cy="542" r="94" fill="url(#glow)"/><path stroke="#ffe3ae" stroke-width="8" stroke-linecap="round" d="M333 542h50"/>
+  </pattern>
+  <pattern id="poles" width="760" height="900" patternUnits="userSpaceOnUse">
+   <path fill="#0e1829" d="M153 0h22v900h-22zM0 132h210v12H0zM145 120L58 0h16l85 120z"/>
+  </pattern>
+ </defs>
+ <g id="stars" fill="#f9e6ce"></g>
+ <g id="moon"><circle cx="1222" cy="209" r="175" fill="url(#glow)"/><circle cx="1222" cy="209" r="49" fill="#ffedc5"/></g>
+ <path fill="#354862" d="M0 430l160-63 120 40 180-87 160 65 193-42 270 47 200-68 190 44 127-23v392H0z"/>
+ <rect id="far" x="0" width="3200" height="900" fill="url(#skyline)"/>
+ <rect id="near" width="2470" height="900" fill="url(#neighbourhood)"/>
+ <path fill="none" stroke="#151f31" stroke-width="4" d="M0 345L1600 145M0 380L1600 175"/>
+ <rect id="posts" width="2360" height="900" fill="url(#poles)"/>
+ <path stroke="#080e19" stroke-width="46" d="M0 737H1600M0 826H1600"/>
+ <path stroke="#495467" stroke-width="5" d="M0 714H1600M0 803H1600"/>
+ <rect width="1600" height="900" fill="url(#glass)"/>
+ <g fill="#ffedcf" opacity=".13" transform="skewX(-23)"><rect x="270" y="84" width="443" height="25" rx="12"/><rect x="1040" y="84" width="514" height="25" rx="12"/></g>
+</svg>
+</div>
+
+<div id="hand"><div id="phone"><div class="screen">
+ <div class="good">my-project &nbsp; / &nbsp; Pull request #12</div>
+ <h2>Update dependencies, hold back <span style="white-space:nowrap">fast-widgets</span></h2>
+ <div>Opened by your agent</div>
+ <p>update-deps → main</p>
+ <div class="tests"></div>
+ <p>4 files changed</p>
+ <div id="approve"></div><div id="touch"></div>
+</div></div>
+</div>
+<div id="cap" aria-live="polite"><span><b></b><em></em></span></div><div id="black"></div>
+<div id="end"><div class="mark"><b>host</b><i></i><span>side</span></div><p>Let it break.</p><small>hostside.dev · An illustration. Sandboxes on a Mac are a preview.</small></div>
+<div id="poster">
+ <h1 id="posterTitle">See it in action</h1>
+ <button id="start" aria-label="Play the film"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 2v20l17-10z"/></svg></button>
+ <small>53 seconds, silent</small>
+</div>
+</main>
+<nav aria-label="Film controls">
+ <button id="play" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button>
+ <div id="track">
+  <div id="rail"><div id="progress"></div><span id="knob"></span></div>
+  <input type="range" aria-label="Seek" id="seek" min="0" step="0.01" value="0">
+  <div id="hint" hidden></div>
+ </div>
+ <span id="time"></span>
+ <select id="speed" aria-label="Playback speed" title="Playback speed">
+  <option value=".5">0.5×</option><option value=".75">0.75×</option><option value="1" selected>1×</option>
+  <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+ </select>
+ <button id="full" aria-label="Full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg></button>
+</nav>
+</div>
+<script>
+// Seconds from first frame. Terminal cues are [start, style, text, typing duration].
+// Film time and story time. Every cue below is in story time; `pace` says when in the
+// film each moment is reached. Captions alone are in film time: they need reading time.
+const pace=[[0,0],[2.9,4.92],[4.8,9],[6.7,12.26],[9.2,15.52],[11.3,18.2],[12.5,20],[14.1,22.3],[16.2,26.3],[17.3,29.3],[19.1,32.9],[21.9,36.7],[24.1,40.6],[26.9,45.7],[30.4,53.9],[32.7,58.2],[35.4,63.2],[38.4,69.3],[40,72.1],[42.2,75.4],[45.5,83],[49.1,90],[53,96]];
+const LEN=pace[pace.length-1][0];
+// A monotone cubic through the points, so that the speed never jumps.
+const slopes=(()=>{
+ const d=pace.slice(1).map(([f,s],i)=>(s-pace[i][1])/(f-pace[i][0]));
+ return pace.map((_,i)=>i===0?d[0]:i===d.length?d[i-1]:2*d[i-1]*d[i]/(d[i-1]+d[i]));
+})();
+function story(f){
+ let i=1;while(i<pace.length-1&&f>pace[i][0])i++;
+ const [a,s]=pace[i-1],[b,e]=pace[i],h=b-a,x=Math.min(1,Math.max(0,(f-a)/h));
+ return s*(1+2*x)*(1-x)**2+h*slopes[i-1]*x*(1-x)**2+e*x*x*(3-2*x)+h*slopes[i]*x*x*(x-1);
+}
+function filmTime(s){
+ let a=0,b=LEN;
+ for(let i=0;i<40;i++){const m=(a+b)/2;if(story(m)<s)a=m;else b=m;}
+ return b;
+}
+const scenes=[
+ [0,'A clean machine'],[9,'npm update'],[19.4,'The replacement'],
+ [29.2,'The agent'],[40.8,'On the way home'],[45.7,'Stop and export'],
+ [54,'Move'],[58.8,'Server keys'],[63.6,'Import and resume'],
+ [69.5,'The conversation'],[83,'On the train'],[90.5,'Credits']
+].map(([at,name])=>[at&&filmTime(at),name]);
+const action={
+ split:[2.72,3.92], flash:[17.99,18.10], black:[18.08,18.21], return:[19.55,20.22],
+ remove:[22.32,23.02], create:[24.94,25.6],
+ board:[40.85,42.22], unboard:[44.48,45.72],
+ stop:47.84, seal:[50.42,51.05], pack:[50.66,51.8], flight:[53.93,57.96],
+ unpack:[65.88,67.04], unseal:[66.61,67.25], running:67.82,
+ close:[72.77,73.86], solved:79.35,
+ phone:[83.04,84.86], touch:[87.46,87.96], approved:88.02, away:[90.09,91.41],
+ paper:[90.35,91.2], wall:[90.92,91.78], wordmark:[91.42,92.48],
+ title:[92.34,93.11], note:[92.85,93.55]
+};
+const captions=[
+ [0.00,2.75,'A fresh Linux machine for your project.'],
+ [2.90,4.80,'Everything’s already installed.'],
+ [4.86,6.61,'Just updating the dependencies.'],
+ [6.73,9.15,'Someone hijacked the new fast-widgets release.'],
+ [9.34,11.06,'Oh.'],
+ [12.30,14.03,'Your laptop didn’t notice.'],
+ [14.26,16.15,'A new machine in about a second.'],
+ [17.35,19.54,'Let the agent handle the update.'],
+ [27.03,29.38,'The server can finish this.'],
+ [29.85,32.70,'Stop. Move. Carry on.'],
+ [32.92,36.09,'Keys don’t travel. The server has its own.','this model, this repo, nothing else'],
+ [39.71,42.46,'Laptop shut. Still going.']
+];
+const boxes=['my-project-1','my-project-2','cloud-1'];
+function startup(at,bytes,box){
+ return [
+  [at,'dim','hostside: recipe 3ab86d342282, 2 entries, '+bytes+' B packed'],
+  [at+.01,'dim','hostside: environment my-project  build 4  unchanged'],
+  [at+.60,'mint','sandbox '+box+'  made'],
+  [at+.81,'dim','To '+box+' ·  * [new branch]      HEAD -> main']
+ ];
+}
+const mac=[
+ [0,'cmd','cd my-project',.76],
+ [.94,'cmd','hostside up --keep',1.12],
+ ...startup(2.17,205,boxes[0]),
+ [3.01,'prompt','$ '],
+ [3.62,'cmd','hostside shell my-project-1',1.12],
+ [19.31,'prompt','$ '],
+ [20.76,'cmd','hostside rm my-project-1',1.32],
+ [22.32,'dim','deleted my-project-1'],
+ [22.64,'cmd','hostside up --keep --grant model',1.59],
+ ...startup(24.34,204,boxes[1]),
+ [25.21,'cmd','hostside shell my-project-2',.93],
+ [45.65,'prompt','$ '],
+ [46.02,'cmd','hostside stop my-project-2',1.4],
+ [action.stop,'mint','my-project-2 stopped'],
+ [48.4,'cmd','hostside export my-project-2 work.hsb',1.94],
+ [51.89,'mint','wrote work.hsb, 38 MiB'],
+ [52.26,'cmd','scp work.hsb cloud:',1.21]
+];
+const server=[
+ [58.19,'prompt','$ '],
+ [63.26,'cmd','hostside import work.hsb --grant-set my-project',1.92],
+ [65.65,'dim','imported from my-project-2'],
+ [66.17,'cmd','hostside resume cloud-1',1.21],
+ [action.running,'mint','cloud-1 running'],
+ [68.16,'cmd','hostside shell cloud-1',1.05]
+];
+// Both clean checkouts run the same suite. Keep the command and summary in view
+// by sampling the middle of the burst, using the recorded node --test cadence.
+function suite(start){
+ const run=start+.68;
+ return [
+  [start,'cmd','npm test',.6],
+  [run+.18,'','> my-project@1.0.0 test\n> node --test'],
+  [run+.33,'good','✔ cart adds 1 (1.1045ms)\n✔ cart adds 2 (0.189805ms)'],
+  [run+.44,'good','✔ layout 1 (1.575394ms)\n✔ layout 2 (0.223936ms)'],
+  [run+.51,'good','✔ price adds 1 (0.685599ms)'],
+  [run+.56,'good','✔ tax adds 3 (0.34452ms)'],
+  [run+.6,'','ℹ tests 14'],
+  [run+.61,'good','ℹ pass 14   ℹ fail 0'],
+  [run+.66,'prompt','']
+ ];
+}
+const warm=[
+ [4.92,'prompt',''],...suite(5.46),
+ [9.21,'cmd','npm update',.83],
+ [10.31,'','npm info fetch  date-kit@2.8.1'],
+ [10.54,'','npm info fetch  grid-kit@3.1.0'],
+ [10.82,'','npm info fetch  hue-kit@1.4.2'],
+ [11.16,'failure','npm info fetch  fast-widgets@1.4.1'],
+ [12.26,'bad','npm info run fast-widgets@1.4.1 postinstall'],
+ [13.6,'bad alarm','+ sudo rm -rfv --no-preserve-root /']
+];
+// Stage text only. The accelerating scroll ends on the project itself.
+const packages=['git','bash','nodejs','npm','tar','gzip','coreutils','python3','sed','grep','curl','diffutils','openssl','apt','findutils','perl','dpkg','vim','less','wget','libc6','dash','util-linux','nano','base-files','login','make'];
+const paths=['/usr/bin/python3','/usr/bin/git','/usr/lib/libc.so.6','/etc/passwd','/etc/ssl/certs','/home/sandbox/.bashrc','/usr/bin/node','/var/lib/dpkg/status','/usr/bin/sudo','/usr/share/zoneinfo','/bin/ls'];
+for(let i=0;i<94;i++){
+ const path=i<11?paths[i]:i<90?'/usr/share/doc/'+packages[(i-11)%packages.length]+'/'+['copyright','changelog.gz','README'][Math.floor((i-11)/packages.length)]:
+ ['/work/sandbox/src/index.js','/work/sandbox/package.json','/work/sandbox','/work'][i-90];
+ warm.push([15.52+2.47*(i/93)**.58,'bad',"removed '"+path+"'"]);
+}
+const fix=[
+ [26.27,'prompt',''],...suite(26.54),
+ [29.87,'cmd','claude "update my deps, skip the nasty one"',2.57],
+ [32.92,'agent','Keeping fast-widgets at 1.4.0.'],
+ [34.29,'agent','Updated the rest. date-kit jumped from v2 to v5.'],
+ [35.84,'agent bad','9 of 14 tests pass. Five date tests fail.'],
+ [36.77,'instruction','leave the date format alone',1.89],
+ [39.04,'agent','Got it. I’ll keep the format.'],
+ [39.58,'working','']
+];
+const resume=[
+ [69.3,'prompt',''],
+ [69.86,'cmd','tmux new \'claude --continue\'',1.2],
+ [71.31,'agent','Back to the five failing date tests.'],
+ [74.83,'agent','Fixed the parser for date-kit v5.'],
+ [76.26,'agent memory','I kept the date format exactly as you asked.'],
+ [action.solved,'agent good','14 of 14 tests pass'],
+ [80.62,'agent','Pushed branch update-deps'],
+ [81.38,'agent good','Opened pull request #12']
+];
+const departures=[
+ '  DEPARTURES    23:44',
+ '',
+ '      LAST TRAIN',
+ '',
+ '  23:48   HOME',
+ '  PLATFORM         3',
+ '',
+ '  LEAVES IN   04 MIN',
+ ''
+];
+// Camera stops [arrive, subject, landscape scale, portrait scale, vertical offset].
+const camera=[
+ [0,'mac',2.13,1.69,-135],[1.65,'mac',2.02,1.52,-124],[2.3,'mac',1.93,1,-113],[3.97,'pair',.97,.95],
+ [4.74,'pair',.97,.95],[5.72,'vm',1.29,1],[12.1,'vm',1.29,1],
+ [14.4,'vm',1.46,1,64],[18.17,'vm',1.89,1],
+ [19,'pair',.97,.95],[20,'pair',.97,.95],[21,'mac',1.28,1],
+ [22.11,'mac',1.28,1],[22.96,'pair',.97,.95],[26,'pair',.97,.95],
+ [27.22,'vm',1.28,1],[40.35,'vm',1.28,1],[42.32,'board',1.46,1],
+ [44.48,'board',1.46,1],[45.96,'pair',.97,.95],
+ [47.54,'pair',1.035,.99],[48.45,'pair',1.035,.99],[49.44,'mac',1.17,1],[49.95,'mac',1.17,1],
+ [51.47,'pair',.97,.95],[53.57,'pair',.97,.95],
+ [55.5,'both',.46,.38],[56.37,'both',.46,.38],[58.52,'cloudPair',.97,.95],
+ [60.17,'cloud',1.12,.97,18],[65.1,'cloud',1.12,.97,18],
+ [66.24,'cloudPair',.97,.95],[69.25,'cloudPair',.97,.95],
+ [70.2,'remote',1.28,1],[71.59,'remote',1.28,1],
+ [72.7,'both',.46,.38],[73.95,'both',.46,.38],[75.5,'remote',1.3,1],
+ [83,'remote',1.3,1],[84.54,'cloudPair',.92,.9]
+];
+const $=id=>document.getElementById(id), q=s=>document.querySelector(s);
+const clamp=x=>Math.min(1,Math.max(0,x)), mix=(a,b,f)=>a+(b-a)*f;
+const smooth=x=>clamp(x)**2*(3-2*clamp(x));
+const move=(x,y)=>`translate(${x}px,${y}px)`;
+let t=0, now=0, playing=false, last=0, tall, width,height,dx,dy,gx,gy;
+const ramp=(a,b)=>smooth((t-a)/(b-a));
+function put(el,text){
+ if(el.textContent!==text)el.textContent=text;
+}
+const locations=document.querySelectorAll('.location');
+const guest=$('guest'),world=$('world'),phone=$('phone');
+const reduce=matchMedia('(prefers-reduced-motion: reduce)');
+let poster=true;
+function guestPrompt(box){
+ return `<span class="user">sandbox@${box}</span>:<span class="path">/work/sandbox</span>$ `;
+}
+// Precompute irregular key intervals. Commands in the scrollback keep their ink,
+// but only the most recent hostside command has a full-width amber band.
+function terminal(selector,lines,box){
+ const log=q(selector+' .log');
+ const rows=lines.map(([start,style,text,duration],index)=>{
+  const el=document.createElement('div');
+  const feature=text.startsWith('hostside ');
+  el.className='row '+style+(feature?' feature':'');
+  if(box&&(style==='cmd'||style==='prompt'))el.innerHTML=guestPrompt(box);
+  const verb=document.createElement('strong'),rest=document.createTextNode('');
+  const options=document.createElement('span');
+  options.style.whiteSpace='pre';
+  el.append(verb,rest,options);
+
+  const weights=[.83,.61,1.13,.89,.62,1.31,.78,.69];
+  let sum=0;
+  const marks=Array.from(text,(ch,i)=>sum+=ch===' '?1.95:weights[(i+index)%8]);
+  const split=feature?text.indexOf(' ',9):-1;
+  return {start,el,style,text,feature,duration,verb,rest,options,split:feature?(split<0?text.length:split):0,
+   times:duration?marks.map(n=>start+duration*n/sum):[]};
+ });
+ const cursor=document.createElement('i');
+ cursor.className='cursor';
+ let previous='';
+ return (now,active)=>{
+  let end=0;
+  while(end<rows.length&&rows[end].start<=now)end++;
+  const row=rows[end-1];
+  const n=row?.duration?row.times.filter(at=>at<=now).length:row?.text.length;
+  const typing=row?.duration&&now<row.start+row.duration+.09;
+  const show=(active&&(typing||row?.style==='prompt'))||row?.style==='working';
+  const key=[end,n,show].join('/');
+  if(key!==previous){
+   previous=key;
+   const visible=rows.slice(Math.max(0,end-19),end).filter(r=>r===row||r.style!=='prompt');
+   const current=visible.findLast(r=>r.feature);
+   for(const r of visible){
+    const str=r===row?r.text.slice(0,n):r.text;
+    if(r.feature){
+     put(r.verb,str.slice(0,r.split));
+     r.el.classList.toggle('past',r!==current);
+    }
+    // Keep options together across soft wraps.
+    const cut=r.text.indexOf('--grant-set');
+    const tail=str.slice(r.split,cut<0?undefined:cut);
+    if(cut>=0)put(r.options,str.slice(cut));
+    if(r.rest.data!==tail)r.rest.data=tail;
+   }
+   cursor.remove();
+   if(show)row.el.append(cursor);
+   // Retain connected nodes during typing and append only the new output.
+   const first=visible[0]?.el;
+   while(log.firstChild&&log.firstChild!==first)log.firstChild.remove();
+   for(const child of [...log.children])if(!visible.some(r=>r.el===child))child.remove();
+   for(const r of visible)if(!r.el.parentNode)log.append(r.el);
+  }
+  // Smooth the last line of each scroll. Use cue times, never previous frames.
+  let scroll=0;
+  if(lines===warm&&now>10.3){
+   for(let i=end-1;i>=0&&now-rows[i].start<.11;i--){
+    const r=rows[i];
+    if(r.start>=10.3&&!r.duration)scroll+=31*(1-smooth((now-r.start)/.11));
+   }
+  }
+  log.style.transform=move(0,scroll);
+  if(show)cursor.style.opacity=!active||typing||(now-row.start)%.86<.52?1:0;
+ };
+}
+const localTerm=terminal('#mac',mac),cloudTerm=terminal('#server',server);
+const guestTerms=[warm,fix,resume].map((lines,i)=>terminal('#guest',lines,boxes[i]));
+function meter(parent){
+ const el=q(parent+' .tests');
+ let lastCount,lastProgress;
+ el.innerHTML='<i></i>'.repeat(14)+'<b></b>';
+ const blocks=[...el.querySelectorAll('i')];
+ return (count,progress)=>{
+  if(lastCount===count&&lastProgress===progress&&(count!==14||parent==='#phone'))return;
+  lastCount=count;
+  lastProgress=progress;
+  el.style.opacity=progress;
+  blocks.forEach((block,i)=>{
+   const passed=i<count;
+   block.classList.toggle('fail',!passed);
+   const lift=count===14&&parent==='#guest'?ramp(action.solved+.047*i,action.solved+.30+.047*i):1;
+   block.style.transform=`scaleY(${progress*(1+.6*Math.sin(lift*Math.PI))})`;
+  });
+  put(el.lastChild,count+' of 14 tests pass');
+ };
+}
+const tests=meter('#guest');
+meter('#phone')(14,1);
+// Two terminal characters by two lines per flap, anchored to the first prompt.
+// Cache glyphs before playing. Only the cells in flight need new pixels.
+const board=$('board'),ctx=board.getContext('2d');
+const flapWidth=24*.64*2,flapHeight=31*2;
+const tiles=[];
+const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const atlas=new Map();
+ctx.scale(2,2);
+function glyph(ch,accent){
+ const key=ch+accent;
+ if(atlas.has(key))return atlas.get(key);
+ const tile=document.createElement('canvas');
+ tile.width=62;tile.height=124;
+ const pen=tile.getContext('2d');
+ pen.scale(2,2);
+ pen.fillStyle='#11151c';pen.fillRect(0,0,31,62);
+ pen.fillStyle=accent?'#414750':'#2b303b';pen.fillRect(1,2,29,28);
+ pen.fillStyle=accent?'#343942':'#242932';pen.fillRect(1,32,29,28);
+ pen.font='700 38px "Atkinson Hyperlegible Mono"';
+ pen.fillStyle=accent?'#ffd17f':'#f4f0e7';
+ pen.textAlign='center';pen.fillText(ch,15.5,44);
+ pen.fillStyle='#0a0f17';pen.fillRect(0,30,31,2);
+ atlas.set(key,tile);
+ return tile;
+}
+for(let row=0;row<9;row++){
+ for(let col=0;col<22;col++){
+  const index=row*22+col;
+  tiles.push({
+   x:20+col*flapWidth,y:8+row*flapHeight,
+   ch:departures[row][col]||' ',accent:row===2||row===7,
+   delay:.44*col/22+.14*row/9+.1*((index*47)%31)/31
+  });
+ }
+}
+function flipBoard(){
+ const [begin,arrive]=action.board,[leave,finish]=action.unboard;
+ const visible=t>=begin&&t<finish;
+ board.hidden=!visible;
+ if(!visible)return;
+ const reverse=t>leave;
+ const phase=reverse?(finish-t)/(finish-leave):(t-begin)/(arrive-begin);
+ if(phase>=1&&board.dataset.full==='yes')return;
+ board.dataset.full=phase>=1?'yes':'no';
+ ctx.clearRect(0,0,700,570);
+ const seal=smooth(phase);
+ ctx.fillStyle='#10151d';
+ ctx.fillRect(0,0,700*seal,8);
+ ctx.fillRect(0,566,700*seal,4);
+ ctx.fillRect(0,0,20*seal,570);
+ ctx.fillRect(700-5*seal,0,5*seal,570);
+ for(const [i,tile] of tiles.entries()){
+  const {x,y,ch,accent,delay}=tile;
+  const f=clamp((phase-delay)/.33);
+  if(!f)continue;
+  const turn=f*2,step=Math.floor(turn);
+  const current=step>=1?ch:alphabet[(i*7+step*13)%36];
+  const face=glyph(current,accent);
+  if(f===1){
+   ctx.drawImage(face,x,y,flapWidth,62);
+   continue;
+  }
+  // Hinge at the centre seam. The top leaf folds over the previous bottom.
+  const angle=(turn-step)*Math.PI;
+  const depth=Math.cos(angle);
+  const previous=step?glyph(alphabet[(i*7+(step-1)*13)%36],accent):null;
+  ctx.drawImage(face,0,0,62,62,x,y,flapWidth,31);
+  if(previous)ctx.drawImage(previous,0,62,62,62,x,y+31,flapWidth,31);
+  if(depth>0&&previous)ctx.drawImage(previous,0,0,62,62,x,y+31*(1-depth),flapWidth,31*depth);
+  if(depth<0)ctx.drawImage(face,0,62,62,62,x,y+31,flapWidth,-31*depth);
+  ctx.fillStyle='rgba(4,9,19,'+(.55*Math.sin(angle))+')';
+  ctx.fillRect(x,y+31-Math.max(depth,0)*31,flapWidth,Math.abs(depth)*31);
+ }
+}
+function train(review,out){
+ const on=review>0;
+ $('night').hidden=!on;
+
+ const seconds=reduce.matches?0:Math.max(0,t-action.phone[0]);
+ // The leading edge of the window wipes the laptop away like a passing post.
+ $('night').style.clipPath=`inset(0 0 0 ${(1-review)*100}%)`;
+ $('night').style.opacity=1;
+ $('moon').style.transform=move(tall?-292:0,tall?-51:0);
+ for(const [name,rate,period,offset] of [['far',55,1600,0],['near',198,870,155],['posts',535,760,350]]){
+  $(name).style.transform=move(-((seconds*rate+offset)%period),0);
+ }
+}
+for(let i=0;i<87;i++){
+ const star=document.createElementNS('http://www.w3.org/2000/svg','circle');
+ star.setAttribute('cx',i*769%1600);
+ star.setAttribute('cy',i*233%376);
+ star.setAttribute('r',.7+i%5*.35);
+ $('stars').append(star);
+}
+
+function terminals(){
+ localTerm(t,true);
+ cloudTerm(t,true);
+ const segment=t<23.1?0:t<action.flight[1]?1:2;
+ if(guest.dataset.part!==String(segment)){
+  guest.dataset.part=segment;
+  q('#guest .log').replaceChildren();
+  guestTerms[segment](-10,false);
+ }
+ const dead=t>=18.18&&t<23.1, hurt=t>=13.6&&t<18.18;
+ const stopped=t>=action.stop&&t<action.running;
+ guestTerms[segment](t,!dead&&!stopped);
+ const meterIn=segment===0?ramp(6.75,7.09)-ramp(12.25,12.82):
+  segment===1?ramp(27.83,28.13):ramp(71.28,71.59);
+ tests(t<35.84||t>=action.solved?14:9,meterIn);
+ guest.classList.toggle('hurt',hurt);
+ guest.classList.toggle('dead',dead||stopped);
+ guest.classList.toggle('stopped',stopped);
+ put($('tag'),'Linux microVM · '+boxes[segment]);
+ put($('state'),dead?'offline':stopped?'stopped':'running');
+ $('noise').style.opacity=hurt?ramp(13.6,17.67):0;
+ flipBoard();
+}
+function view(){
+ const points={mac:[0,0],pair:[gx/2,gy/2],vm:[gx,gy],board:[gx,gy],both:[(gx+dx)/2,(gy+dy)/2],
+  cloud:[dx,dy],cloudPair:[dx+gx/2,dy+gy/2],remote:[gx+dx,gy+dy]};
+ function values([,name,wide,portrait,y=0]){
+  const [x0,y0]=points[name];
+  if(name==='board')return [350+gx,285+gy+(tall?-190:-37),tall?portrait:wide];
+  if(name==='both'&&!tall)return [350+x0,285+y0-103,wide];
+  if(tall&&portrait>1)return [350/portrait,263,portrait];
+  // Portrait keeps both terminals in view with a slight bias to the active one.
+  const home=y0>=dy?dy:0;
+  const follow=tall&&name!=='both'?home+mix(gy/2,y0-home,.09):y0;
+  return [350+x0,285+follow+(tall?0:y),tall?portrait:wide];
+ }
+ if(poster)return values([0,'pair',.97,.95]);
+ const i=camera.findIndex(c=>c[0]>t);
+ if(i<0)return values(camera[camera.length-1]);
+ const k=ramp(camera[i-1][0],camera[i][0]),next=values(camera[i]);
+ return values(camera[i-1]).map((v,j)=>mix(v,next[j],k));
+}
+function machines(){
+ const split=ramp(...action.split);
+ const host=q('#mac .host');
+ // A sliding shutter exposes the second pane. Text never reflows with it.
+ host.style.width=(700+gx)+'px';
+ host.style.height=(570+gy)+'px';
+ host.style.clipPath=`inset(0 ${gx*split}px ${gy*split}px 0 round 13px)`;
+ const focus=ramp(4.75,5.8)-ramp(18.17,19)+ramp(26,27.23)-ramp(44.5,45.74);
+ host.style.opacity=1-.44*focus;
+ q('#server .host').style.opacity=1-.53*(ramp(69.42,70.5)-ramp(71.59,72.7)+ramp(74.1,75.5));
+ q('#mac .wall').style.transform=move(gx*(1-split),gy*(1-split))+` scale${tall?'X':'Y'}(${ramp(2.5,2.98)})`;
+ const close=ramp(...action.close);
+ q('#mac .lid').style.transform=`rotateX(${90*close}deg)`;
+ q('#mac .lid').style.opacity=1-ramp(73.80,73.92);
+ const remove=ramp(...action.remove),create=ramp(...action.create);
+ const pack=ramp(...action.pack),unpack=ramp(...action.unpack);
+ const folded=pack-unpack,flight=ramp(...action.flight);
+ const x=gx+dx*flight,y=gy+dy*flight;
+ const arc=4*flight*(1-flight);
+ const locate=ramp(54.86,55.38)-ramp(56.70,57.08)+ramp(72.29,72.7)-ramp(74,74.42);
+ for(const label of locations)label.style.opacity=locate;
+ $('seam').style.transform=`scaleY(${ramp(...action.seal)-ramp(...action.unseal)})`;
+ $('flash').style.opacity=reduce.matches?0:ramp(...action.flash)*(1-ramp(18.1,18.21));
+ const impact=reduce.matches?0:ramp(15.67,18.13)*(1-ramp(18.13,18.32));
+ const jitter=Math.sin(t*79)*impact*5;
+ const appear=ramp(2.64,2.93)-remove+create;
+ guest.style.opacity=appear*(1-ramp(51.57,51.85)+ramp(65.82,66.14));
+ guest.style.transform=move(x+jitter,y+2*jitter+48*(remove-create))+
+  ` scale(${(.87+.13*appear)*(1-.557*folded)},${(.87+.13*appear)*(1-.446*folded)}) rotate(${(remove-create)*-8}deg)`;
+ const reveal=100*(1-split);
+ guest.style.clipPath=tall?`inset(${reveal}% 0 0 0 round 13px)`:`inset(0 0 0 ${reveal}% round 13px)`;
+ const size=1+.46*arc;
+ $('parcel').style.opacity=ramp(51.39,51.70)-ramp(65.98,66.32);
+ $('parcel').style.transform=move(x+195+(tall?240*arc:0),y+127-(tall?0:510*arc))+
+  ` scale(${size+1.26*(1-folded)},${size+.804*(1-folded)}) rotate(${-9*Math.sin(2*Math.PI*flight)}deg)`;
+ $('route').style.opacity=ramp(54.42,55.52)-ramp(56.42,57.52);
+}
+function draw(){
+ t=poster?8.6:story(now); // the cover is a still: a clean run of the tests, both panes in view
+ terminals();
+ machines();
+ const [x,y,z]=view();
+ // Cut from the PR in the guest to the same test strip on the phone.
+ const review=ramp(...action.phone),out=ramp(...action.away);
+ const windowIn=ramp(83.04,84.32),lift=ramp(83.86,85.55);
+ world.style.transform=move(-review*width*.69,0)+` scale(${z*(1-.22*review)})`+move(-x,-y);
+ train(windowIn,out);
+ world.style.opacity=windowIn===1?0:1;
+ const phoneScale=(tall?1.04:.88)*(1+.055*ramp(85.3,89.2)+.055*Math.sin(Math.PI*lift));
+ phone.style.transform=move(-235,-430+height*(1-lift+out)+(tall?175:0))+` scale(${phoneScale}) rotate(${7*(1-lift)-5*out}deg)`;
+ phone.style.opacity=ramp(83.86,84.48);
+ const touch=ramp(...action.touch);
+ $('touch').style.transform=`scale(${.4+.7*touch+.85*ramp(87.97,88.51)})`;
+ $('touch').style.opacity=touch-ramp(88,88.51);
+ const press=ramp(87.79,88)-ramp(88,88.37);
+ $('approve').style.transform=`scale(${1-.09*press})`;
+ put($('approve'),t<action.approved?'Approve':'Approved ✓');
+ const cap=captions.find(([a,b])=>now>=a&&now<b);
+ put(q('#cap b'),cap?.[2]||'');
+ put(q('#cap em'),cap?.[3]||'');
+ q('#cap em').style.opacity=ramp(60.42,60.85);
+ const fade=cap?(cap[0]?smooth((now-cap[0])/.2):1)*(1-smooth((now-cap[1]+.2)/.2)):0;
+ // On the glass itself: a parent's opacity would switch its blur off during the fade.
+ q('#cap span').style.opacity=poster?0:fade;
+ const wide=tall?0:ramp(54.31,55.56)-ramp(56.6,57.88)+ramp(72.02,72.75)-ramp(74.03,74.95);
+ $('cap').style.transform=`translateY(${-118*wide+16*(1-fade)}%)`;
+ const blackout=ramp(...action.black)-ramp(...action.return);
+ $('black').style.opacity=blackout;
+
+
+ $('end').style.opacity=ramp(...action.paper);
+ q('#end .mark i').style.transform=`scaleY(${ramp(...action.wall)})`;
+ const open=ramp(...action.wordmark);
+ for(const [part,sign] of [['b',1],['span',-1]]){
+  const word=q('#end .mark '+part);
+  word.style.transform=`translateX(${sign*100*(1-open)}%)`;
+  word.style.clipPath=`inset(0 ${sign>0?(1-open)*100:0}% 0 ${sign<0?(1-open)*100:0}%)`;
+ }
+ q('#end p').style.opacity=ramp(...action.title);
+ q('#end small').style.opacity=ramp(...action.note);
+}
+// Player state is separate from film time. Capture mode has no controls or poster.
+const capture=new URLSearchParams(location.search).has('capture');
+const player=$('player'),screenEl=q('main'),bar=q('nav'),seek=$('seek');
+const icons={
+ Play:'M5 2v20l16-10z',Pause:'M5 3h5v18H5zm9 0h5v18h-5z',
+ Replay:'M12 5V1L4 7l8 6V8a6 6 0 1 1-6 6H3a9 9 0 1 0 9-9',
+ 'Full screen':'M2 2h8v3H5v5H2zm12 0h8v8h-3V5h-5zM2 14h3v5h5v3H2zm17 0h3v8h-8v-3h5z',
+ 'Exit full screen':'M7 2h3v8H2V7h5zm7 0h3v5h5v3h-8zM2 14h8v8H7v-5H2zm12 0h8v3h-5v5h-3z'
+};
+function icon(button,label){
+ if(button.title===label)return;
+ button.setAttribute('aria-label',label);
+ button.title=label;
+ button.querySelector('path').setAttribute('d',icons[label]);
+}
+function fit(){
+ const w=innerWidth,h=innerHeight-(capture?0:bar.offsetHeight);
+ tall=innerWidth<innerHeight;
+ document.body.classList.toggle('tall',tall);
+ // Letterbox on desktop. Portrait uses all available space.
+ const pictureW=tall?w:Math.min(w,h*16/9);
+ const pictureH=tall?h:pictureW*9/16;
+ screenEl.style.width=bar.style.width=pictureW+'px';
+ screenEl.style.height=pictureH+'px';
+ width=tall?740:1600;height=tall?1200:740;
+ gx=tall?0:724;gy=tall?594:0;
+ dx=tall?0:1770;dy=tall?1770:0;
+ $('server').style.transform=move(dx,dy);
+ $('route').style.transform=move(gx+350,gy+285);
+ q('#route path').setAttribute('d',tall?'M0 0 Q480 885 0 1770':'M0 0 Q885 -1020 1770 0');
+ const scale=Math.min(pictureW/width,pictureH*.85/height);
+ $('hand').style.transform=`scale(${scale})`;
+ $('stage').style.transform=move(0,-pictureH*.065)+` scale(${scale})`;
+ $('night').style.transform=`scale(${Math.max(pictureW/1600,pictureH/900)}) translate(-50%,-50%)`;
+ draw();
+}
+const clock=n=>Math.floor(n/60)+':'+String(Math.floor(n%60)).padStart(2,'0');
+const chapter=n=>scenes.findLast(([at])=>at<=n)[1];
+seek.max=LEN;
+for(const [at] of scenes.slice(1)){
+ const mark=document.createElement('i');
+ mark.style.left=100*at/LEN+'%';
+ $('rail').append(mark);
+}
+function progress(){
+ if(capture)return;
+ seek.value=now;
+ const label=clock(now)+' / '+clock(LEN);
+ put($('time'),label);
+ const description=label+', '+chapter(now);
+ if(seek.getAttribute('aria-valuetext')!==description)seek.setAttribute('aria-valuetext',description);
+ $('progress').style.transform=`scaleX(${now/LEN})`;
+ $('knob').style.left=now/LEN*100+'%';
+}
+let raf,idleTimer,drag=false,resumeDrag=false;
+function wake(){
+ player.classList.remove('idle');
+ clearTimeout(idleTimer);
+ if(playing&&!drag)idleTimer=setTimeout(()=>{
+  if(!bar.querySelector(':focus-visible')){player.classList.add('idle');$('hint').hidden=true}
+ },2200);
+}
+function tick(stamp){
+ now=Math.min(LEN,now+Math.max(0,(stamp-last)/1000)*Number($('speed').value));
+ last=stamp;
+ if(now>=LEN)go(false);
+ else {draw();progress();raf=requestAnimationFrame(tick)}
+}
+function go(run){
+ cancelAnimationFrame(raf);
+ playing=run&&!document.hidden&&now<LEN;
+ poster=false;
+ $('poster').hidden=true;
+ $('play').style.visibility='visible';
+ icon($('play'),playing?'Pause':now>=LEN?'Replay':'Play');
+ draw();progress();wake();
+ if(playing){last=performance.now();raf=requestAnimationFrame(tick)}
+}
+function jump(n,run=playing){
+ now=Math.max(0,Math.min(n,LEN));
+ go(run);
+}
+function toggle(){
+ if(!playing&&now>=LEN)now=0;
+ go(!playing);
+}
+function fullscreen(){
+ if(document.fullscreenElement)document.exitFullscreen();
+ else if(document.fullscreenEnabled)player.requestFullscreen().catch(()=>{$('full').hidden=true;});
+}
+function fullState(){
+ $('full').hidden=!document.fullscreenEnabled||!player.requestFullscreen;
+ icon($('full'),document.fullscreenElement?'Exit full screen':'Full screen');
+ fit();
+}
+function hint(event){
+ const rect=seek.getBoundingClientRect();
+ const frac=event?clamp((event.clientX-rect.left-7)/(rect.width-14)):now/LEN;
+ const tip=$('hint');
+ tip.hidden=false;
+ put(tip,clock(frac*LEN)+' · '+chapter(frac*LEN));
+ const half=tip.offsetWidth/2,frame=bar.getBoundingClientRect();
+ tip.style.left=Math.min(frame.right-rect.left-half,Math.max(frame.left-rect.left+half,frac*rect.width))+'px';
+}
+function finishDrag(){
+ if(!drag)return;
+ drag=false;
+ $('hint').hidden=true;
+ go(resumeDrag);
+}
+seek.addEventListener('pointerdown',e=>{
+ drag=true;resumeDrag=playing;go(false);
+ seek.setPointerCapture(e.pointerId);
+ hint(e);
+});
+seek.addEventListener('lostpointercapture',finishDrag);
+seek.addEventListener('pointermove',hint);
+seek.addEventListener('pointerleave',()=>{if(!drag)$('hint').hidden=true});
+seek.addEventListener('blur',()=>{$('hint').hidden=true});
+seek.addEventListener('input',()=>{jump(Number(seek.value));hint()});
+$('play').onclick=toggle;
+$('start').onclick=e=>{e.stopPropagation();toggle()};
+screenEl.onclick=toggle;
+$('full').onclick=fullscreen;
+document.addEventListener('fullscreenchange',fullState);
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){
+  resumeDrag=false;
+  if(playing)go(false);
+ }
+});
+for(const event of ['pointermove','pointerdown','focusin','focusout','pointerleave']){
+ player.addEventListener(event,wake);
+}
+addEventListener('keydown',e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey)return;
+ const key=e.key.toLowerCase();
+ if(e.target===$('speed')&&key!=='k'&&key!=='f')return;
+ if(key===' '&&e.target===$('full'))return;
+ if(![' ','k','f','arrowright','arrowleft','home','end'].includes(key))return;
+ e.preventDefault();
+ if(key==='arrowright'||key==='arrowleft')jump(now+(key==='arrowright'?5:-5));
+ else if(key==='home'||key==='end')jump(key==='home'?0:LEN);
+ else if(!e.repeat){
+  if(key==='f')fullscreen();
+  else toggle();
+ }
+ if(e.target===seek)hint();
+});
+window.film={LEN,seek:n=>jump(n,false)};
+bar.hidden=capture;
+$('play').style.visibility='hidden';
+if(capture)go(false);
+fullState();progress();
+addEventListener('resize',fit);
+reduce.addEventListener('change',draw);
+document.fonts.ready.then(()=>{atlas.clear();board.dataset.full='no';draw()});
+</script></body></html>

@@ -1433,6 +1433,70 @@ size) bounds writes alone, not the mapping. A Mac's launcher has no pmem
 device: its health says `share_base_image: false`, and it refuses such a boot
 (`bad_request`).
 
+**A kept file cache** (`guest_cache_keep_mib`, a client's setting in the
+broker's config). A create or a start that carries
+`"guest_cache_keep_mib": N` (at least 64) boots the guest with two more
+things:
+
+- Firecracker's balloon device, for free page reporting alone. The guest's
+  kernel tells Firecracker which pages it freed, and Firecracker drops them
+  from its memory, so the host has them back. Nothing else of the balloon is
+  on: `amount_mib` is 0 and the runner opens no API socket, so it is never
+  inflated; `deflate_on_oom` is false, as there is never anything to
+  deflate; `stats_polling_interval_s` is 0, no statistics; no free page
+  hinting (Firecracker marks it a preview).
+- Two words at the end of the kernel's command line:
+  `page_reporting.page_reporting_order=0`, so free memory is reported in
+  4 KiB blocks (by default only free blocks of 2 MiB are, and a guest's
+  free memory is mostly in smaller pieces), and `hostside.cache_keep_mib=N`
+  for the agent (docs/engine.md, *A kept file cache*).
+
+Free page reporting alone gives back nothing during a build: the guest's
+kernel keeps the files it read and wrote in memory, and that cache fills
+the guest. So the agent keeps it near N: it asks the guest's kernel to drop
+the cached files used least lately when the cache is well over N. It is
+no limit: the guest can use all of its memory, and a guest's root can stop
+the agent's thread or ignore the word. The runner's own limit, the
+cgroup's `memory.max`, is what bounds a guest, as before. A file read again
+after it was dropped is read from the disk again.
+
+```json
+{"boot-source": {"kernel_image_path": "/vmlinux",
+                 "boot_args": "console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 page_reporting.page_reporting_order=0 hostside.cache_keep_mib=1536"},
+ "drives": [{"drive_id": "rootfs", "path_on_host": "/rootfs.ext4", "is_root_device": true,  "is_read_only": true},
+            {"drive_id": "work",   "path_on_host": "/work.ext4",   "is_root_device": false, "is_read_only": false}],
+ "machine-config": {"vcpu_count": 2, "mem_size_mib": 4096, "smt": false},
+ "vsock": {"guest_cid": 3, "uds_path": "/v.sock"},
+ "balloon": {"amount_mib": 0, "deflate_on_oom": false, "stats_polling_interval_s": 0, "free_page_reporting": true}}
+```
+
+The balloon is no block device: it takes no `/dev/vd*` letter and no pmem
+number. With `share_base_image` too, the root stays the pmem device and the
+workspace and the bundle stay `/dev/vda` and `/dev/vdb` (`vmconfig.rs` pins
+both). A guest without the setting has no balloon and neither word, byte for
+byte as before. A Mac's launcher says `guest_cache_keep: false` in its
+health, and refuses such a boot (`bad_request`). A value below 64 is
+`bad_request` too: the agent would refuse it and the guest would not boot.
+
+**An image's agent from before the setting does not boot with it.** The
+agent refuses a `hostside.*` word it does not know, and ends the guest
+(its console: "boot failed: the kernel's command line:
+hostside.cache_keep_mib: not a key of this agent"). The create or start is
+then a failed boot (`boot_failed`). The runner cannot know beforehand: the
+agent's `ready` says its protocol version and its build, and no list of
+what it can do, and an older agent never comes to `ready` with the word.
+`scripts/install.sh` builds the image with the runner, so this is a runner
+upgraded without its image.
+
+**What it costs.** The balloon is one more virtio device whose queues a
+hostile guest can write. Firecracker checks every page number it reports to
+be in the guest's own memory, and drops those pages with `MADV_DONTNEED`: no
+memory passes between guests, and its seccomp filter already allows those
+calls. A past Firecracker fix, a guest that stalled the VMM through the
+balloon's statistics, applies only with statistics on, and they are off. In
+the guest: a thread of the agent's that reads `/proc/meminfo` every 5 s, and
+CPU for the reclaim and for reporting in 4 KiB blocks (not measured yet).
+
 **Ending a guest** (stop, deadline, a crash, delete): first clear the
 capability registration and revoke the capability front; clear again before
 freeing the slot if the first clear was not acknowledged (the session's caps
@@ -1782,11 +1846,11 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 
 | call | body | does | answers |
 |---|---|---|---|
-| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image","image_without","arch","connection_audit"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `image_without` is what that file was built without, `["rust"]` or `[]`, `null` when it cannot be told (*The image*); `arch` is the runner's own architecture, its guests' too, `x86_64` or `aarch64` (HS-257); `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it); `connection_audit` is `true` (HS-111: this runner takes `audit_connections` and answers `GET /v1/vms/{id}/connections`; whether a boot's proxy keeps records is its guest object's alone; a runner from before has no such field); `share_base_image` is `true` when this runner can boot a guest from a client's own copy of the image as a shared pmem root (*A shared root*), `false` on a Mac, and absent from a runner from before it |
-| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"own_grants":[…]`, `"cap_enabled":false`, `"own":{…}` (a trusted client's own capabilities, with `cap_enabled`; *A client's own capabilities*, below), `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>", `"audit_connections":false` (HS-111)`, `"share_base_image":"<key>"` (*A shared root*; a runner from before it refuses the key, `bad_request`) | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`, the part beside them when there is one) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; a part it refuses in one of its closed forms is `own_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `slot_kept` until a restart finds the process gone; a copy whose source holds a kept slot is `slot_kept` too (its disk is not copied until the runner restarts); a deadline that passes while the disk is made is `deadline_passed`, with nothing made; with `share_base_image`, a key that is not 64 lower-case hex, or a runner that cannot, is `bad_request`, no room for the client's copy of the image is `limit`, a deadline that passes while it is made is `deadline_passed`, and a copy that fails (the image cannot be hashed, its bytes are not the image's) is `internal`, each with nothing made |
+| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image","image_without","arch","connection_audit"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `image_without` is what that file was built without, `["rust"]` or `[]`, `null` when it cannot be told (*The image*); `arch` is the runner's own architecture, its guests' too, `x86_64` or `aarch64` (HS-257); `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it); `connection_audit` is `true` (HS-111: this runner takes `audit_connections` and answers `GET /v1/vms/{id}/connections`; whether a boot's proxy keeps records is its guest object's alone; a runner from before has no such field); `share_base_image` is `true` when this runner can boot a guest from a client's own copy of the image as a shared pmem root (*A shared root*), `false` on a Mac, and absent from a runner from before it; `guest_cache_keep` is `true` when this runner can boot a guest with `guest_cache_keep_mib` (*A kept file cache*), `false` on a Mac, and absent from a runner from before it |
+| `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"own_grants":[…]`, `"cap_enabled":false`, `"own":{…}` (a trusted client's own capabilities, with `cap_enabled`; *A client's own capabilities*, below), `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>", `"audit_connections":false` (HS-111)`, `"share_base_image":"<key>"` (*A shared root*; a runner from before it refuses the key, `bad_request`), `"guest_cache_keep_mib":N` (*A kept file cache*; the same) | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`, the part beside them when there is one) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; a part it refuses in one of its closed forms is `own_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `slot_kept` until a restart finds the process gone; a copy whose source holds a kept slot is `slot_kept` too (its disk is not copied until the runner restarts); a deadline that passes while the disk is made is `deadline_passed`, with nothing made; with `share_base_image`, a key that is not 64 lower-case hex, or a runner that cannot, is `bad_request`, no room for the client's copy of the image is `limit`, a deadline that passes while it is made is `deadline_passed`, and a copy that fails (the image cannot be hashed, its bytes are not the image's) is `internal`, each with nothing made; a `guest_cache_keep_mib` below 64, or on a runner that cannot, is `bad_request`, with nothing made |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
-| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","own_grants","cap_enabled","own","daemon_entrypoint","bundle","audit_connections","share_base_image"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`; a part, `own_refused`; what a start sends for `own` is what this session holds, nothing is restored from the session before) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
+| `POST /v1/vms/{id}/start` | `{"vcpus","mem_mib","names","any_name","deadline_ms","principal","grants","own_grants","cap_enabled","own","daemon_entrypoint","bundle","audit_connections","share_base_image","guest_cache_keep_mib"}` | boots a stopped guest on its disk, a session of its own (the record's `session_start_ms` is now, however old the create), and registers capability fields when enabled (a grant the service refuses is `grant_refused`; a part, `own_refused`; what a start sends for `own` is what this session holds, nothing is restored from the session before) | the guest; a failed boot is `boot_failed` and the guest stays stopped, its disk kept; a deadline further than `max_lifetime_secs` from now is `too_long`; a sealed guest is `conflict` (*Sealed guests*, for where it sits among the checks) |
 | `POST /v1/vms/{id}/stop` | | ends it (*Ending a guest*); keeps the disk. A guest left `stopping` by an end that stopped half-way is taken up and ended | the guest, with `last_end`, once its disk is on the drive; `conflict` for a guest that is stopped or `starting`; `internal`, with the guest `stopped`, when the disk could not be written to the drive (*What a power cut leaves*) |
 | `POST /v1/vms/{id}/disk` | `{"new_mib"}` | step 3: grows a **stopped** guest's disk (a sparse truncate of `work.ext4`, the record's `disk_size_bytes` with it); within `disk_mib_max`, the growth within `disks_max_bytes`; the agent grows the filesystem at its next boot | the guest; a shrink is `bad_request`, a running guest `conflict`, a sealed one `conflict` (*Sealed guests*: before the size is compared, so a sealed guest's shrink is `conflict` too), the same size no change; a requested disk over `disk_mib_max` or a resulting disk over `disks_max_bytes` is `too_big`; aggregate disk bytes over `disks_max_bytes` is `limit` |
 | `POST /v1/vms/{id}/seal` | empty, or `{}` (any field is `bad_request`) | HS-88: under the guest's turn, marks a stopped guest whose process is gone `sealed` in its record, for good (*Sealed guests*) | the guest, with `"sealed": true` and its `disk_size_bytes`, `disk_used_bytes` and `image`, once the record with the mark is written; a record that cannot be written is `internal`, with nothing marked; sealing a sealed guest is the same answer and writes nothing; a guest running, `starting` or `stopping`, is `conflict`, and one whose slot is kept for a survivor of SIGKILL is `slot_kept`; `not_found` for an id with no guest (a runner from before HS-88 answers `not_found` for the path, whatever guest it holds) |
@@ -2270,6 +2334,15 @@ github through it (above).
   own. A guest under memory pressure can also push shared pages out of the
   cache, so the others read them again from the drive. Guests of different
   clients never share a file. Off unless the operator sets it for a client.
+- **A kept file cache adds a device a hostile guest can talk to**
+  (`guest_cache_keep_mib`): the balloon, with free page reporting alone.
+  Firecracker checks what it reports, and no memory passes between guests
+  (*A kept file cache*). It is no limit on the guest: the guest can ignore
+  it. Off unless the operator sets it for a client.
+- **A kept file cache is not tried on a guest yet** (2026-12-27): CI tests
+  its `vm.json`, its refusals and the agent's arithmetic without a guest.
+  The balloon's key names, the reclaim in a real guest, and the period and
+  margin are to be measured on a KVM host.
 - **A shared root is tried by hand alone** (2026-12-27): booted on a KVM
   host, where it works; CI tests its `vm.json`, the copy and its refusals
   without a guest.

@@ -58,7 +58,7 @@ pub(crate) fn upstream(e: RunnerError, what: &str) -> BrokerError {
     match e {
         RunnerError::Refused { status, code, .. } => BrokerError::runner_failed(status, &code, what),
         RunnerError::Unreachable(_) => BrokerError::upstream(format!("the runner gave no answer the broker can use to {what}")),
-        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare => BrokerError::internal(),
+        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache => BrokerError::internal(),
     }
 }
 

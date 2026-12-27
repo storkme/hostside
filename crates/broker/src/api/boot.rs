@@ -42,6 +42,8 @@ pub(super) struct Boot<'a> {
     pub own_part: Option<&'a runner::OwnBody>,
     /// The client's `share_base_image`, to a runner whose health said it can.
     pub share_base_image: bool,
+    /// The client's `guest_cache_keep_mib`, to a runner whose health said it can.
+    pub guest_cache_keep_mib: Option<u32>,
 }
 
 impl Boot<'_> {
@@ -66,6 +68,7 @@ impl Boot<'_> {
             audit_connections: self.audit_connections,
             own: self.own_part.cloned(),
             share_base_image: self.share_base_image.then(|| crate::hex(&crate::sha256(self.client.as_bytes()))),
+            guest_cache_keep_mib: self.guest_cache_keep_mib,
         }
     }
 }

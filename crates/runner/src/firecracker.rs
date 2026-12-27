@@ -72,6 +72,10 @@ impl Launcher for RealLauncher {
         true
     }
 
+    fn keeps_guest_cache(&self) -> bool {
+        true
+    }
+
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>> {
         Box::pin(async move { self.boot_inner(req).await.map(RealGuest::into_booted) })
     }
@@ -131,6 +135,7 @@ impl RealLauncher {
             cap_enabled: req.cap_enabled,
             new_workspace: req.new_workspace,
             shared_root: req.shared_root,
+            cache_keep_mib: req.cache_keep_mib,
         };
         // `req.image` is the configured image, or the client's own copy of it for a shared root.
         if let Err(e) = jail.build(&cfg.kernel, req.image, req.disk, req.bundle, req.slot, req.vcpus, req.mem_mib, &boot_opts) {
@@ -709,7 +714,7 @@ mod tests {
             ready_timeout: Duration::from_secs(1), disk: Path::new("work.ext4"),
             disk_size_bytes: 67_108_864, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, audit_connections: false, console_lock: console::new_lock(),
-            image: &cfg.image, fresh_console: true, new_workspace: true, shared_root: false,
+            image: &cfg.image, fresh_console: true, new_workspace: true, shared_root: false, cache_keep_mib: None,
         };
         let cmd = jailer_command(&cfg, &req, "hostside/guests");
         let args: Vec<_> = cmd.get_args().collect();

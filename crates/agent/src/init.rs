@@ -234,11 +234,16 @@ pub fn boot() -> ! {
         Err(e) => fail(format!("the vsock listener on port {}: {e}", cfg.port)),
     };
     log!("listening on vsock port {}; ready", listener.port());
+    let cache_keep_mib = cfg.cache_keep_mib;
     let state = Arc::new(State::new(cfg, work, start, start.elapsed().as_millis()));
     let _ = bridge;
     let _ = cap;
     cmd::boot(&state);
     crate::mem::watch();
+    // Only with the runner's word: without it no cgroup2 is mounted and nothing is reclaimed.
+    if let Some(mib) = cache_keep_mib {
+        crate::cache::start(mib);
+    }
     crate::serve::serve(listener, state)
 }
 

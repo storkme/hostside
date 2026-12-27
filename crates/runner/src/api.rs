@@ -78,6 +78,12 @@ pub struct CreateBody {
     /// `share_base_image` false) refuses it.
     #[serde(default)]
     pub share_base_image: Option<String>,
+    /// The client's `guest_cache_keep_mib`: the balloon device with free page reporting in
+    /// 4 KiB blocks, and the agent told to keep the guest's file cache near this many MiB.
+    /// Absent: the guest boots as ever. Below 64 it is refused, and so is it by a runner that
+    /// cannot (its health's `guest_cache_keep` false).
+    #[serde(default)]
+    pub guest_cache_keep_mib: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +132,12 @@ pub struct StartBody {
     /// `share_base_image` false) refuses it.
     #[serde(default)]
     pub share_base_image: Option<String>,
+    /// The client's `guest_cache_keep_mib`: the balloon device with free page reporting in
+    /// 4 KiB blocks, and the agent told to keep the guest's file cache near this many MiB.
+    /// Absent: the guest boots as ever. Below 64 it is refused, and so is it by a runner that
+    /// cannot (its health's `guest_cache_keep` false).
+    #[serde(default)]
+    pub guest_cache_keep_mib: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +361,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         audit_connections: b.audit_connections,
         own: own_part(b.own)?,
         share_base_image: b.share_base_image,
+        guest_cache_keep_mib: b.guest_cache_keep_mib,
     };
     to_its_end(async move { created(rt.create(req).await?) }).await
 }
@@ -369,6 +382,7 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         audit_connections: b.audit_connections,
         own: own_part(b.own)?,
         share_base_image: b.share_base_image,
+        guest_cache_keep_mib: b.guest_cache_keep_mib,
     };
     to_its_end(async move { ok(rt.start(&id, req).await?) }).await
 }

@@ -98,6 +98,13 @@ workspace and bundle are the first and second disks:
 `hostside.work=/dev/vda`, `hostside.bundle=/dev/vdb`. The agent reads them
 from the line, so it needs no change for it.
 
+A guest whose client has `guest_cache_keep_mib` set has two more words at
+the end of its line: `page_reporting.page_reporting_order=0` (the kernel's:
+free memory is reported to the host in 4 KiB blocks) and
+`hostside.cache_keep_mib=N` (the agent's: *A kept file cache*, below). An
+agent from before that word refuses it, as it refuses every `hostside.*`
+word it does not know, and the guest does not boot.
+
 | key | default | meaning |
 |---|---|---|
 | `hostside.work` | `/dev/vdb` | the workspace disk |
@@ -110,6 +117,7 @@ from the line, so it needs no change for it.
 | `hostside.cap` | | the host capability front's vsock port; the guest listener is `/run/hostside/cap.sock` |
 | `hostside.bundle` | | an absolute block device mounted read-only at `/opt/bundle` |
 | `hostside.daemon` | | an absolute entrypoint launched once at boot as uid 1000 |
+| `hostside.cache_keep_mib` | | keep the guest's file cache near this many MiB, at least 64 (*A kept file cache*) |
 
 The three `i8042.*` words are the kernel's own, and those of Firecracker's default command line. Without them a boot
 measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard controller's keyboard port
@@ -199,7 +207,8 @@ As PID 1, with no systemd, in order (each step timed on the console):
    is brought up by ioctl. The hostname is set to `sandbox`, the same in
    every guest (`sethostname`; the image's `/etc/hosts` has the name, so
    `sudo` resolves its host; a failure is logged and the boot goes on with
-   the kernel's `(none)`). No cgroupfs is mounted. When `hostside.bundle` is set,
+   the kernel's `(none)`). No cgroupfs is mounted, unless
+   `hostside.cache_keep_mib` is there (*A kept file cache*). When `hostside.bundle` is set,
    its device is mounted read-only at `/opt/bundle`, first as ext4 and then
    as squashfs if ext4 fails.
 7. The bridge, the capability listener, the reaper, the optional boot daemon,
@@ -226,6 +235,54 @@ The kernel's command line has since gained the three `i8042.*` words and `loglev
 on 2026-12-13 (1 vCPU, 512 MiB): kernel to init 0.18 s (one boot, from the guest's `dmesg`; the console no longer
 holds that line). A resume through the broker, request to answer, took 1.32 s before the two, about 0.9 s with the
 `i8042.*` words and 0.36 s with both (medians of ten, each step timed in turns against the one before it).
+
+### A kept file cache
+
+With `hostside.cache_keep_mib=N`, a thread of the agent's own
+(`crates/agent/src/cache.rs`) keeps the guest's file cache near N MiB. The
+runner adds the word with the balloon device's free page reporting
+(docs/runner.md, *A kept file cache*): what the guest's kernel frees goes
+back to the host. Without the thread a build fills the guest with cached
+files, and nothing is freed.
+
+- Every 5 s (`LOOK_EVERY`) it reads `/proc/meminfo`: `Active(file)` plus
+  `Inactive(file)`, less `Dirty` and `Writeback`. Files on tmpfs and shared
+  memory are not in it (they cannot be dropped: there is no swap), and
+  dirty pages would have to be written first.
+- When that is more than 128 MiB (`MARGIN`) over N, it asks the kernel to
+  reclaim the excess down to N: it writes a number of bytes to
+  `memory.reclaim` of the guest's root cgroup, 64 MiB (`STEP`) at most a
+  write, so no write stalls for long. It reads the cache again after each
+  write, and asks at most the excess it first saw. The kernel drops the
+  files used least lately; with no swap, only cached files and the kernel's
+  own caches can go.
+- cgroup2 is mounted at `/run/hostside/cgroup` for it, at its first try.
+  Nothing else mounts it at boot (the agent is init). Every process stays
+  in the root cgroup, which has no limit.
+- The kernel giving back less than asked (`EAGAIN`) ends the pass, and the
+  next look is in 30 s (`AFTER_SHORT`). Any other failure (no cgroup2, no
+  `memory.reclaim`) is said once on the console and tried again every 60 s
+  (`AFTER_FAILURE`). The console says when the thread starts and when the
+  first reclaim is done. Nothing in it can stop the agent.
+
+It is **no limit**. Nothing writes `memory.high` or `memory.max`, and
+nothing is killed or slowed: the guest's programs can use all of its memory,
+and the cache grows again between two looks. The guest's root can stop the
+thread or undo what it does. A file read again after it was dropped is read
+from the disk again.
+
+**How the period and the margin were chosen.** The kernel drops the files
+used least lately, so files a job reads again and again are dropped only
+when they do not fit in N; no period or margin helps then, a larger N does.
+The margin keeps a cache that stays just over N from being trimmed at each
+look: each pass frees at least 128 MiB, two writes. It is a fixed number and
+not a share of N, so a small N does not mean a pass at every look. A build
+writes tens of MiB a second, so with a look every 5 s the cache passes N by
+a few hundred MiB at most. The spike of 2026-12-26 dropped the whole cache
+every 10 s, and that may have slowed a small build, while every 30 s did not
+seem to; a pass here drops only the excess, the oldest files first, so it
+can look more often. Both are guesses, named so that they can be measured
+and changed.
 
 ## The protocol
 

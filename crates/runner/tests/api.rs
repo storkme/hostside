@@ -2948,7 +2948,7 @@ fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
         own_grants: vec![],
         audit_connections: false,
         own: None,
-        share_base_image: None,
+        share_base_image: None, guest_cache_keep_mib: None,
     }
 }
 
@@ -3021,7 +3021,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
         own_grants: vec![],
                 audit_connections: false,
                 own: None,
-                share_base_image: None,
+                share_base_image: None, guest_cache_keep_mib: None,
             };
             rt.start("v-1", req).await
         }
@@ -5877,4 +5877,110 @@ async fn share_base_image_is_refused_rather_than_ignored() {
         return;
     }
     panic!("no try was refused for the copy's room: {met:?}");
+}
+
+/// A create's body with `guest_cache_keep_mib` set to `keep` (any JSON), or without it.
+fn cache_create_body(id: &str, keep: Option<serde_json::Value>, share: Option<&str>) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&create_body(id, now_ms() + 60_000)).unwrap();
+    if let Some(k) = keep {
+        v["guest_cache_keep_mib"] = k;
+    }
+    if let Some(c) = share {
+        v["share_base_image"] = serde_json::json!(share_key(c));
+    }
+    v.to_string()
+}
+
+fn cache_start_body(keep: Option<u32>) -> String {
+    let mut v = serde_json::json!({"vcpus": 1, "mem_mib": 1024, "names": [], "deadline_ms": now_ms() + 60_000});
+    if let Some(k) = keep {
+        v["guest_cache_keep_mib"] = serde_json::json!(k);
+    }
+    v.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_cache_keep_reaches_the_boot_at_a_create_and_a_start() {
+    let images = tempfile::tempdir().unwrap();
+    let (image, _) = shared_test_image(images.path(), 1);
+    let img = image.clone();
+    let (_dir, rt, fake, server, sock) = setup_with("cache-keep", Limits::default(), Some(8), move |c| c.image = img);
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["guest_cache_keep"], true);
+    let last = || fake.state.boots.lock().unwrap().last().cloned().unwrap();
+
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-1", Some(serde_json::json!(1536)), None)), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert_eq!((last().cache_keep_mib, last().shared_root), (Some(1536), false));
+    // The least that is taken.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-2", Some(serde_json::json!(64)), None)), &[]);
+    assert_eq!(status, 201);
+    assert_eq!(last().cache_keep_mib, Some(64));
+    // Without it, and with a JSON null (absent, as for every optional field): as ever.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-3", None, None)), &[]);
+    assert_eq!(status, 201);
+    assert_eq!(last().cache_keep_mib, None);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-4", Some(serde_json::Value::Null), None)), &[]);
+    assert_eq!(status, 201);
+    assert_eq!(last().cache_keep_mib, None);
+    // With a shared root: both reach the boot.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-5", Some(serde_json::json!(512)), Some("alice"))), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert_eq!((last().cache_keep_mib, last().shared_root), (Some(512), true));
+    assert_eq!(last().image, rt.shared.path_of(&share_key("alice")));
+
+    // A start carries the setting of its own call, never the create's.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&cache_start_body(None)), &[]);
+    assert_eq!(status, 200);
+    assert_eq!((last().id.as_str(), last().cache_keep_mib), ("v-1", None));
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&cache_start_body(Some(2048))), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!((last().id.as_str(), last().cache_keep_mib), ("v-1", Some(2048)));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_cache_keep_is_refused_rather_than_ignored() {
+    let (dir, _rt, fake, server, sock) = setup("cache-keep-refused", Limits::default(), Some(8));
+    let code = |body: &[u8]| json(body)["error"]["code"].as_str().unwrap().to_string();
+    let message = |body: &[u8]| json(body)["error"]["message"].as_str().unwrap().to_string();
+    // Below the least, and what is no number of MiB: refused before anything is made.
+    for bad in [serde_json::json!(63), serde_json::json!(0), serde_json::json!(-1), serde_json::json!("1024"), serde_json::json!(1.5)] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-1", Some(bad.clone()), None)), &[]);
+        assert_eq!((status, code(&body)), (400, "bad_request".into()), "{bad}: {}", String::from_utf8_lossy(&body));
+        assert!(message(&body).contains("guest_cache_keep_mib"), "{bad}: {}", message(&body));
+    }
+    assert!(fake.state.boots.lock().unwrap().is_empty());
+    assert!(!dir.path().join("state/vms/v-1").exists());
+
+    // A runner whose launcher cannot (a Mac's): its health says so, and a create is refused.
+    fake.set(|b| b.no_cache_keep = true);
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["guest_cache_keep"], false);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&cache_create_body("v-1", Some(serde_json::json!(1024)), None)), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()), "{}", String::from_utf8_lossy(&body));
+    assert!(message(&body).contains("guest_cache_keep_mib"));
+    assert!(fake.state.boots.lock().unwrap().is_empty(), "nothing booted without it");
+    assert!(!dir.path().join("state/vms/v-1").exists());
+
+    // A start too: the guest stays stopped, and is not booted without the setting.
+    fake.set(|b| b.no_cache_keep = false);
+    let (status, _) = create(&sock, "v-2", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-2/stop", None, &[]);
+    assert_eq!(status, 200);
+    fake.set(|b| b.no_cache_keep = true);
+    let boots = fake.state.boots.lock().unwrap().len();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-2/start", Some(&cache_start_body(Some(1024))), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(fake.state.boots.lock().unwrap().len(), boots);
+    assert_eq!(get(&sock, "v-2")["state"], "stopped");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-2/start", Some(&cache_start_body(Some(63))), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()));
+    assert_eq!(fake.state.boots.lock().unwrap().len(), boots);
+    server.abort();
 }

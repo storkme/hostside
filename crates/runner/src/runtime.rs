@@ -33,6 +33,9 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// default `halt_grace_secs`. A guest not ended by then ends with the runner, as at a kill.
 pub const STOP_BOUND: Duration = Duration::from_secs(30);
 /// What a create or a start is told while the runner stops.
+/// The least `guest_cache_keep_mib` a create or start may ask, as the broker's config and the
+/// guest agent read it.
+pub const CACHE_KEEP_MIN_MIB: u32 = 64;
 const STOPPING: &str = "the runner is stopping";
 /// The log's word for a stopped guest's disk that could not be put on the drive.
 const NOT_SYNCED: &str = "the disk could not be written to the drive: a power cut, or the drive's fault, may have cost what the last session wrote";
@@ -106,6 +109,9 @@ pub struct CreateReq {
     /// `share_base_image`: the broker's key for the client whose guests share one read-only
     /// copy of the image, as a pmem root (`shared_image.rs`). None boots as ever.
     pub share_base_image: Option<String>,
+    /// `guest_cache_keep_mib`: the balloon's free page reporting, and the agent told to keep
+    /// the guest's file cache near this many MiB. None boots as ever.
+    pub guest_cache_keep_mib: Option<u32>,
 }
 
 impl CreateReq {
@@ -125,6 +131,7 @@ impl CreateReq {
             audit_connections: self.audit_connections,
             own: self.own,
             share_base_image: self.share_base_image,
+            guest_cache_keep_mib: self.guest_cache_keep_mib,
         };
         (self.id, self.disk, self.deadline_ms, start)
     }
@@ -149,6 +156,8 @@ pub struct StartReq {
     pub own: Option<OwnPart>,
     /// As `CreateReq::share_base_image`.
     pub share_base_image: Option<String>,
+    /// As `CreateReq::guest_cache_keep_mib`.
+    pub guest_cache_keep_mib: Option<u32>,
 }
 
 /// What one boot runs with, checked, from a create's request or a start's
@@ -176,6 +185,8 @@ struct BootSpec {
     new_workspace: bool,
     /// The key of the client whose own copy of the image is the root (`share_base_image`).
     share_base_image: Option<String>,
+    /// `guest_cache_keep_mib`, checked: at least [`CACHE_KEEP_MIN_MIB`].
+    cache_keep_mib: Option<u32>,
 }
 
 /// Why [`Runtime::register_and_boot`] left no running guest. Its caller holds the slot still.
@@ -263,6 +274,9 @@ pub struct Health {
     /// This runner can boot a guest from a client's own copy of the image as a shared
     /// read-only pmem root: a create or start may ask `share_base_image`. False on a Mac.
     pub share_base_image: bool,
+    /// This runner can boot a guest with the balloon's free page reporting and the agent's
+    /// cache word: a create or start may ask `guest_cache_keep_mib`. False on a Mac.
+    pub guest_cache_keep: bool,
 }
 
 pub struct Runtime {
@@ -769,6 +783,7 @@ impl Runtime {
             image_without: self.image.without(),
             connection_audit: true,
             share_base_image: self.launcher.shares_base_image(),
+            guest_cache_keep: self.launcher.keeps_guest_cache(),
         }
     }
 
@@ -1010,6 +1025,15 @@ impl Runtime {
                 return Err(ApiError::bad_request("share_base_image: this runner cannot boot a guest from a shared image"));
             }
         }
+        if let Some(mib) = req.guest_cache_keep_mib {
+            // The agent refuses a smaller word and the guest would not boot: refused here first.
+            if mib < CACHE_KEEP_MIN_MIB {
+                return Err(ApiError::bad_request(format!("guest_cache_keep_mib is at least {CACHE_KEEP_MIN_MIB}")));
+            }
+            if !self.launcher.keeps_guest_cache() {
+                return Err(ApiError::bad_request("guest_cache_keep_mib: this runner cannot boot a guest with it"));
+            }
+        }
         let deadline = Self::deadline_at(req.deadline_ms)?;
         Ok(BootSpec {
             vcpus: req.vcpus,
@@ -1027,6 +1051,7 @@ impl Runtime {
             fresh_console,
             new_workspace,
             share_base_image: req.share_base_image,
+            cache_keep_mib: req.guest_cache_keep_mib,
         })
     }
 
@@ -1052,6 +1077,7 @@ impl Runtime {
             console_lock: guest.console_lock.clone(),
             image: shared.as_ref().map_or(&self.cfg.image, |c| &c.path),
             shared_root: shared.is_some(),
+            cache_keep_mib: spec.cache_keep_mib,
             fresh_console: spec.fresh_console,
             new_workspace: spec.new_workspace,
         };
@@ -2599,7 +2625,7 @@ mod tests {
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, principal: None, grants: serde_json::Value::Null,
             own_grants: vec![], audit_connections: false, own: None,
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         }).await.unwrap();
         rt.stop("disk").await.unwrap();
         let guest = rt.get("disk").unwrap();
@@ -2610,7 +2636,7 @@ mod tests {
             vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
             daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
             grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         }).await.is_err());
         let disk = crate::os::stat(&guest.disk).unwrap();
         assert_eq!(disk.mode, 0o600);
@@ -2632,7 +2658,7 @@ mod tests {
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, principal: None, grants: serde_json::Value::Null,
             own_grants: vec![], audit_connections: false, own: None,
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         }).await.unwrap();
         rt.stop("src").await.unwrap();
         let guest = rt.get("src").unwrap();
@@ -2647,7 +2673,7 @@ mod tests {
                     vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
                     daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
                     grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
-                    share_base_image: None,
+                    share_base_image: None, guest_cache_keep_mib: None,
                 }).await
             }
         });
@@ -2697,13 +2723,13 @@ mod tests {
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, principal: None, grants: serde_json::Value::Null,
             own_grants: vec![], audit_connections: false, own: None,
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         let start = || StartReq {
             vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms,
             daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None,
             grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None,
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         rt.create(create("src")).await.unwrap();
         let guest = rt.get("src").unwrap();
@@ -2777,7 +2803,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         fake.set(|b| b.no_counters = true); // the proxy is gone by the time the end is taken up
         // Which session the record's end is (this one's, the one before, one from a record that
@@ -2856,7 +2882,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         rt.create(req).await.unwrap();
         rt.stop("g").await.unwrap();
@@ -2920,7 +2946,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2968,7 +2994,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
@@ -2998,7 +3024,7 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
-        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None }).await.unwrap();
+        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None, guest_cache_keep_mib: None }).await.unwrap();
         let guest = rt.get("g").unwrap();
         let _held = guest.turn.lock().await;
         let said = |r: Result<Arc<Live>, ApiError>| r.err().map(|e| (e.reason.unwrap(), e.message));
@@ -3028,14 +3054,14 @@ mod tests {
         let rt = Runtime::new(cfg, launcher.clone());
         rt.reconcile();
         let deadline_ms = now_ms() + 60_000;
-        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None };
+        let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None, guest_cache_keep_mib: None };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
         rt.create(create("copy", DiskSpec::CopyOf("src".into()))).await.unwrap();
         rt.stop("copy").await.unwrap();
         rt.create(create("grown", DiskSpec::GrownCopyOf("src".into(), 128))).await.unwrap();
         rt.stop("grown").await.unwrap();
-        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None }).await.unwrap();
+        rt.start("src", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None, guest_cache_keep_mib: None }).await.unwrap();
         let boots = launcher.state.boots.lock().unwrap();
         assert_eq!(boots.iter().map(|b| b.new_workspace).collect::<Vec<_>>(), [true, false, false, false]);
     }
@@ -3064,7 +3090,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         rt.create(create("g", DiskSpec::New(64))).await.unwrap();
         rt.stop("g").await.unwrap();
@@ -3082,7 +3108,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         type Call = tokio::task::JoinHandle<Result<(), ApiError>>;
         let spawn = |f: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send>>| -> Call { tokio::spawn(f) };
@@ -3157,7 +3183,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         let made = rt.image.made();
         assert_eq!(rt.create(req("a")).await.unwrap().meta.image, Some(hex(b"image A")));
@@ -3203,7 +3229,7 @@ mod tests {
             own: None,
             principal: None,
             grants: serde_json::Value::Null, own_grants: vec![],
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
@@ -3430,7 +3456,7 @@ mod tests {
         let text = format!("{req:?}");
         assert!(text.contains("OwnPart(..)"), "it says a part is there, and no more: {text}");
         assert!(!text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example") && !text.contains("search"), "{text}");
-        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part, share_base_image: None });
+        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part, share_base_image: None, guest_cache_keep_mib: None });
         assert!(text.contains("OwnPart(..)") && !text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example"), "{text}");
         assert_eq!(format!("{:?}", OwnPart::of_body(Some(serde_json::json!({"keys": {"k": "OWN-DEBUG-KEY-7b1e"}}))).unwrap()), "Some(OwnPart(..))");
     }
@@ -3450,7 +3476,7 @@ mod tests {
             grants: serde_json::Value::Null, own_grants: vec![],
             audit_connections: false,
             own,
-            share_base_image: None,
+            share_base_image: None, guest_cache_keep_mib: None,
         }
     }
 }

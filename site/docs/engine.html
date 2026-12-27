@@ -152,7 +152,13 @@ root</em>). Its line has <code>rootflags=dax</code> instead of <code>root=/dev/v
 workspace and bundle are the first and second disks:
 <code>hostside.work=/dev/vda</code>, <code>hostside.bundle=/dev/vdb</code>. The agent reads them
 from the line, so it needs no change for it.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>default</th><th>meaning</th></tr></thead><tbody><tr><td><code>hostside.work</code></td><td><code>/dev/vdb</code></td><td>the workspace disk</td></tr><tr><td><code>hostside.port</code></td><td><code>2500</code></td><td>the vsock port the agent listens on</td></tr><tr><td><code>hostside.proxy</code></td><td><code>1080</code></td><td>the vsock port of the host's proxy, at CID <code>hostside.cid</code></td></tr><tr><td><code>hostside.cid</code></td><td><code>2</code></td><td>the host's CID: the only peer the agent obeys</td></tr><tr><td><code>hostside.bridge</code></td><td><code>127.0.0.1:1080</code></td><td>where the bridge listens; loopback alone</td></tr><tr><td><code>hostside.no_bridge</code></td><td></td><td>no bridge</td></tr><tr><td><code>hostside.new_workspace</code></td><td></td><td>bare word: the runner made this disk zero-filled for this create</td></tr><tr><td><code>hostside.cap</code></td><td></td><td>the host capability front's vsock port; the guest listener is <code>/run/hostside/cap.sock</code></td></tr><tr><td><code>hostside.bundle</code></td><td></td><td>an absolute block device mounted read-only at <code>/opt/bundle</code></td></tr><tr><td><code>hostside.daemon</code></td><td></td><td>an absolute entrypoint launched once at boot as uid 1000</td></tr></tbody></table></div>
+<p>A guest whose client has <code>guest_cache_keep_mib</code> set has two more words at
+the end of its line: <code>page_reporting.page_reporting_order=0</code> (the kernel's:
+free memory is reported to the host in 4 KiB blocks) and
+<code>hostside.cache_keep_mib=N</code> (the agent's: <em>A kept file cache</em>, below). An
+agent from before that word refuses it, as it refuses every <code>hostside.*</code>
+word it does not know, and the guest does not boot.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>default</th><th>meaning</th></tr></thead><tbody><tr><td><code>hostside.work</code></td><td><code>/dev/vdb</code></td><td>the workspace disk</td></tr><tr><td><code>hostside.port</code></td><td><code>2500</code></td><td>the vsock port the agent listens on</td></tr><tr><td><code>hostside.proxy</code></td><td><code>1080</code></td><td>the vsock port of the host's proxy, at CID <code>hostside.cid</code></td></tr><tr><td><code>hostside.cid</code></td><td><code>2</code></td><td>the host's CID: the only peer the agent obeys</td></tr><tr><td><code>hostside.bridge</code></td><td><code>127.0.0.1:1080</code></td><td>where the bridge listens; loopback alone</td></tr><tr><td><code>hostside.no_bridge</code></td><td></td><td>no bridge</td></tr><tr><td><code>hostside.new_workspace</code></td><td></td><td>bare word: the runner made this disk zero-filled for this create</td></tr><tr><td><code>hostside.cap</code></td><td></td><td>the host capability front's vsock port; the guest listener is <code>/run/hostside/cap.sock</code></td></tr><tr><td><code>hostside.bundle</code></td><td></td><td>an absolute block device mounted read-only at <code>/opt/bundle</code></td></tr><tr><td><code>hostside.daemon</code></td><td></td><td>an absolute entrypoint launched once at boot as uid 1000</td></tr><tr><td><code>hostside.cache_keep_mib</code></td><td></td><td>keep the guest's file cache near this many MiB, at least 64 (<em>A kept file cache</em>)</td></tr></tbody></table></div>
 <p>The three <code>i8042.*</code> words are the kernel's own, and those of Firecracker's default command line. Without them a boot
 measured on a nested machine spends 0.4 to 0.5 s between finding the keyboard controller's keyboard port
 and registering the keyboard; <code>i8042.dumbkbd</code> alone (the kernel only reads from the keyboard) takes that away, and
@@ -240,7 +246,8 @@ overlay, so it lasts with the workspace and is bounded by its size. <code>lo</co
 is brought up by ioctl. The hostname is set to <code>sandbox</code>, the same in
 every guest (<code>sethostname</code>; the image's <code>/etc/hosts</code> has the name, so
 <code>sudo</code> resolves its host; a failure is logged and the boot goes on with
-the kernel's <code>(none)</code>). No cgroupfs is mounted. When <code>hostside.bundle</code> is set,
+the kernel's <code>(none)</code>). No cgroupfs is mounted, unless
+<code>hostside.cache_keep_mib</code> is there (<em>A kept file cache</em>). When <code>hostside.bundle</code> is set,
 its device is mounted read-only at <code>/opt/bundle</code>, first as ext4 and then
 as squashfs if ext4 fails.</li>
 <li>The bridge, the capability listener, the reaper, the optional boot daemon,
@@ -265,6 +272,51 @@ slow end); Firecracker RSS at <code>ready</code> 74 MB; <code>halt</code> to the
 on 2026-12-13 (1 vCPU, 512 MiB): kernel to init 0.18 s (one boot, from the guest's <code>dmesg</code>; the console no longer
 holds that line). A resume through the broker, request to answer, took 1.32 s before the two, about 0.9 s with the
 <code>i8042.*</code> words and 0.36 s with both (medians of ten, each step timed in turns against the one before it).</p>
+<h3 id="a-kept-file-cache">A kept file cache</h3>
+<p>With <code>hostside.cache_keep_mib=N</code>, a thread of the agent's own
+(<code>crates/agent/src/cache.rs</code>) keeps the guest's file cache near N MiB. The
+runner adds the word with the balloon device's free page reporting
+(docs/runner.md, <em>A kept file cache</em>): what the guest's kernel frees goes
+back to the host. Without the thread a build fills the guest with cached
+files, and nothing is freed.</p>
+<ul>
+<li>Every 5 s (<code>LOOK_EVERY</code>) it reads <code>/proc/meminfo</code>: <code>Active(file)</code> plus
+<code>Inactive(file)</code>, less <code>Dirty</code> and <code>Writeback</code>. Files on tmpfs and shared
+memory are not in it (they cannot be dropped: there is no swap), and
+dirty pages would have to be written first.</li>
+<li>When that is more than 128 MiB (<code>MARGIN</code>) over N, it asks the kernel to
+reclaim the excess down to N: it writes a number of bytes to
+<code>memory.reclaim</code> of the guest's root cgroup, 64 MiB (<code>STEP</code>) at most a
+write, so no write stalls for long. It reads the cache again after each
+write, and asks at most the excess it first saw. The kernel drops the
+files used least lately; with no swap, only cached files and the kernel's
+own caches can go.</li>
+<li>cgroup2 is mounted at <code>/run/hostside/cgroup</code> for it, at its first try.
+Nothing else mounts it at boot (the agent is init). Every process stays
+in the root cgroup, which has no limit.</li>
+<li>The kernel giving back less than asked (<code>EAGAIN</code>) ends the pass, and the
+next look is in 30 s (<code>AFTER_SHORT</code>). Any other failure (no cgroup2, no
+<code>memory.reclaim</code>) is said once on the console and tried again every 60 s
+(<code>AFTER_FAILURE</code>). The console says when the thread starts and when the
+first reclaim is done. Nothing in it can stop the agent.</li>
+</ul>
+<p>It is <strong>no limit</strong>. Nothing writes <code>memory.high</code> or <code>memory.max</code>, and
+nothing is killed or slowed: the guest's programs can use all of its memory,
+and the cache grows again between two looks. The guest's root can stop the
+thread or undo what it does. A file read again after it was dropped is read
+from the disk again.</p>
+<p><strong>How the period and the margin were chosen.</strong> The kernel drops the files
+used least lately, so files a job reads again and again are dropped only
+when they do not fit in N; no period or margin helps then, a larger N does.
+The margin keeps a cache that stays just over N from being trimmed at each
+look: each pass frees at least 128 MiB, two writes. It is a fixed number and
+not a share of N, so a small N does not mean a pass at every look. A build
+writes tens of MiB a second, so with a look every 5 s the cache passes N by
+a few hundred MiB at most. The spike of 2026-12-26 dropped the whole cache
+every 10 s, and that may have slowed a small build, while every 30 s did not
+seem to; a pass here drops only the excess, the oldest files first, so it
+can look more often. Both are guesses, named so that they can be measured
+and changed.</p>
 <h2 id="the-protocol">The protocol</h2>
 <p>One vsock port (<code>hostside.port</code>), one connection per operation. The agent
 <strong>obeys the host alone</strong>: a connection from any CID but <code>hostside.cid</code> is closed
@@ -817,6 +869,7 @@ guest since 2026-11-29.</em></p>
 <li class="toc-2"><a href="#what-it-is">What it is</a></li>
 <li class="toc-2"><a href="#the-image">The image</a></li>
 <li class="toc-2"><a href="#the-boot">The boot</a></li>
+<li class="toc-3"><a href="#a-kept-file-cache">A kept file cache</a></li>
 <li class="toc-2"><a href="#the-protocol">The protocol</a></li>
 <li class="toc-3"><a href="#exec">exec</a></li>
 <li class="toc-3"><a href="#filesput">files_put</a></li>

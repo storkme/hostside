@@ -647,6 +647,18 @@ impl App {
         self.last_health(runner, |h| h.share_base_image).unwrap_or(false)
     }
 
+    /// Whether the runner's health said it can boot a guest with `guest_cache_keep_mib`, at the
+    /// sweep's last read of it: false before the first read, and for a runner from before the
+    /// field or a Mac's.
+    pub(crate) fn runner_keeps_cache(&self, runner: &str) -> bool {
+        self.last_health(runner, |h| h.guest_cache_keep).unwrap_or(false)
+    }
+
+    /// The operator's `guest_cache_keep_mib` for this client; None when it is not set.
+    pub(crate) fn cache_keep_of(&self, client: &str) -> Option<u32> {
+        self.cfg.clients.get(client).and_then(|c| c.guest_cache_keep_mib)
+    }
+
     /// Whether the operator set `share_base_image` for this client.
     pub(crate) fn asks_shared_image(&self, client: &str) -> bool {
         self.cfg.clients.get(client).is_some_and(|c| c.share_base_image)

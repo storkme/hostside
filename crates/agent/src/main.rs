@@ -7,6 +7,7 @@
 //! it only says so.
 
 mod bridge;
+mod cache;
 mod cap;
 mod cmdline;
 mod cmd;

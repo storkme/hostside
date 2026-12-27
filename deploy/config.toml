@@ -191,6 +191,16 @@ profiles = ["deps-npm", "deps-e2e"]
 # clients never share the copy. Needs a Linux runner of this version: on
 # another, a create or a resume is refused (SPEC.md, *A shared base image*).
 # share_base_image = true
+# Hand the memory a sandbox frees back to the host, and keep its cache of
+# files near this many MiB (off unless set; at least 64). The sandbox's agent
+# asks its kernel to drop the files it used least lately when the cache is
+# well over the amount. A file read again after that is read from the disk
+# again, so choose an amount above what the job reads again and again. It is
+# no limit: the sandbox can still use all of its memory, and can ignore it.
+# It adds one more virtio device (the balloon) a hostile sandbox can talk to.
+# Needs a Linux runner and a guest image of this version: on an older runner
+# or a Mac's, a create or a resume is refused (SPEC.md, *A kept file cache*).
+# guest_cache_keep_mib = 1536
 # No allow-all profile for the assistant.
 
 # Two clients, sharing a uid and a budget: the broker tells

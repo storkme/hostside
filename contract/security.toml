@@ -216,6 +216,18 @@ status = "enforced"
 tests = ["crates/agent/src/connect.rs::h13_reserved_tcp_ports_are_refused", "crates/broker/tests/sec_fixes.rs::the_capability_gateways_port_is_refused_as_a_stream_target"]
 
 [[contract]]
+id = "SEC-VM-08"
+domain = "vm"
+claim = "A guest has the balloon device only when its client set guest_cache_keep_mib, and then for free page reporting alone: never inflated, no statistics, no free page hinting."
+attacker = ["guest_root"]
+docs = ["SPEC.md", "docs/runner.md"]
+enforcers = ["crates/runner/src/vmconfig.rs", "crates/runner/src/runtime.rs", "crates/broker/src/api/boot.rs"]
+oracle = "vm.json without the setting has no balloon key, byte for byte as before; with it, the balloon entry is amount_mib 0, deflate_on_oom false, stats_polling_interval_s 0, free_page_reporting true, and nothing else."
+status = "enforced"
+tests = ["crates/runner/src/vmconfig.rs::vm_json_without_a_shared_image_is_pinned", "crates/runner/src/vmconfig.rs::no_cache_keep_no_balloon", "crates/runner/src/vmconfig.rs::a_cache_keep_adds_the_balloon_and_two_words", "crates/runner/tests/api.rs::guest_cache_keep_is_refused_rather_than_ignored", "crates/broker/tests/guest_cache_keep.rs::the_setting_off_sends_no_field"]
+exceptions = ["The balloon is one more virtio device whose queues a hostile guest can write. Firecracker checks each reported page to be in that guest's memory. The guest can ignore free page reporting and the agent's cache word: it is no limit."]
+
+[[contract]]
 id = "SEC-NET-01"
 domain = "network"
 claim = "Guest egress accepts only hostnames on TCP port 443."

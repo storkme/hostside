@@ -15,6 +15,7 @@
 //! | `hostside.cap` | | optional vsock port of the host's capability front (`1081`) |
 //! | `hostside.bundle` | | optional read-only bundle block device mounted at `/opt/bundle` |
 //! | `hostside.daemon` | | optional daemon entrypoint launched at boot as the sandbox user (uid 1000) |
+//! | `hostside.cache_keep_mib` | | optional: keep the guest's file cache near this many MiB, at least 64 (`cache.rs`) |
 //!
 //! There is no privilege boundary between the guest's users (ADR-0004): every
 //! process in a guest can use that guest's capabilities.
@@ -35,6 +36,7 @@ pub struct Config {
     pub cap_port: Option<u32>,
     pub bundle_dev: Option<String>,
     pub daemon_entrypoint: Option<String>,
+    pub cache_keep_mib: Option<u32>,
 }
 
 impl Default for Config {
@@ -49,6 +51,7 @@ impl Default for Config {
             cap_port: None,
             bundle_dev: None,
             daemon_entrypoint: None,
+            cache_keep_mib: None,
         }
     }
 }
@@ -116,6 +119,10 @@ pub fn parse(cmdline: &str) -> Result<Config, String> {
                     return Err(bad("an absolute path of at most 256 printable non-whitespace ASCII bytes without '..'"));
                 }
                 cfg.daemon_entrypoint = Some(value.to_string());
+            }
+            "hostside.cache_keep_mib" => {
+                let mib = value.parse::<u32>().ok().filter(|m| *m >= crate::cache::KEEP_MIN_MIB);
+                cfg.cache_keep_mib = Some(mib.ok_or_else(|| bad("a number of MiB, at least 64"))?);
             }
             _ => return Err(format!("{key}: not a key of this agent")),
         }
@@ -232,6 +239,18 @@ mod tests {
                 .as_deref(),
             Some(max_daemon.as_str())
         );
+    }
+
+    #[test]
+    fn cache_keep_key() {
+        assert_eq!(parse("").unwrap().cache_keep_mib, None);
+        assert_eq!(parse("hostside.cache_keep_mib=64").unwrap().cache_keep_mib, Some(64));
+        assert_eq!(parse("page_reporting.page_reporting_order=0 hostside.cache_keep_mib=1536").unwrap().cache_keep_mib, Some(1536));
+        for bad in ["63", "0", "-1", "", "1.5", "1G", "4294967296"] {
+            assert!(parse(&format!("hostside.cache_keep_mib={bad}")).is_err(), "{bad}");
+        }
+        // A bare word with no value is the kernel's, as for every key.
+        assert_eq!(parse("hostside.cache_keep_mib").unwrap().cache_keep_mib, None);
     }
 
     /// The keys of before the rename are not this agent's: it reads them as it reads any

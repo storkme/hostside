@@ -288,6 +288,11 @@ pub struct Health {
     /// false on a Mac.
     #[serde(default)]
     pub share_base_image: Option<bool>,
+    /// The runner can boot a guest with the balloon's free page reporting and the agent's cache
+    /// word: a create or a start may carry `guest_cache_keep_mib`. Absent from an older runner;
+    /// false on a Mac.
+    #[serde(default)]
+    pub guest_cache_keep: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -309,6 +314,8 @@ pub struct GuestOpts<'a> {
     /// 64 lower-case hex, never the name (the runner keys the client's copy of the image by
     /// it). Sent only to a runner whose health said it can.
     pub share_base_image: Option<String>,
+    /// The client's `guest_cache_keep_mib`. Sent only to a runner whose health said it can.
+    pub guest_cache_keep_mib: Option<u32>,
 }
 
 /// A create's or a resume's `own`, the client's own capabilities (proposal 0013; docs/cap.md,
@@ -374,6 +381,9 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
     if let Some(client) = opts.share_base_image {
         obj.insert("share_base_image".into(), json!(client));
     }
+    if let Some(mib) = opts.guest_cache_keep_mib {
+        obj.insert("guest_cache_keep_mib".into(), json!(mib));
+    }
 }
 
 /// The words of serde's refusal of the `own_grants` field by a runner from before it (HS-206).
@@ -419,6 +429,10 @@ pub enum RunnerError {
     /// its health did not say it can (an older runner, a Mac's), or it refused the field.
     /// Nothing was booted, and never without the setting.
     CannotShare,
+    /// The client's `guest_cache_keep_mib` is set and this runner cannot boot with it: its
+    /// health did not say it can (an older runner, a Mac's), or it refused the field. Nothing
+    /// was booted, and never without the setting.
+    CannotKeepCache,
 }
 
 /// The `where` and `word` of an `own_refused` answer (the former may carry a capability's
@@ -445,6 +459,7 @@ impl std::fmt::Debug for RunnerError {
             RunnerError::TooBig(_) => f.write_str("TooBig"),
             RunnerError::BeforeOwn => f.write_str("BeforeOwn"),
             RunnerError::CannotShare => f.write_str("CannotShare"),
+            RunnerError::CannotKeepCache => f.write_str("CannotKeepCache"),
         }
     }
 }
@@ -462,6 +477,7 @@ impl RunnerError {
             RunnerError::TooBig(_) => ("too_big", None),
             RunnerError::BeforeOwn => ("before_own", None),
             RunnerError::CannotShare => ("cannot_share", None),
+            RunnerError::CannotKeepCache => ("cannot_keep_cache", None),
         }
     }
 
@@ -703,6 +719,7 @@ impl Runner {
     async fn boot(&self, method: Method, path: &str, body: Value) -> Result<Guest, RunnerError> {
         let carried_own = body.get("own").is_some();
         let carried_share = body.get("share_base_image").is_some();
+        let carried_cache = body.get("guest_cache_keep_mib").is_some();
         let grants = grants_sent(&body);
         let bytes = Bytes::from(body.to_string());
         if bytes.len() > BODY_MAX {
@@ -713,6 +730,7 @@ impl Runner {
             // A runner that refused the field (one from before it, in serde's words; one that
             // cannot, in its own): what the host lacks, as when its health says so.
             RunnerError::Refused { ref code, ref message, .. } if carried_share && code == "bad_request" && message.contains("share_base_image") => RunnerError::CannotShare,
+            RunnerError::Refused { ref code, ref message, .. } if carried_cache && code == "bad_request" && message.contains("guest_cache_keep_mib") => RunnerError::CannotKeepCache,
             e if carried_own => e.closed_for_own(&grants),
             e => e.before_own_grants(),
         })
@@ -1147,6 +1165,10 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
         RunnerError::CannotShare => {
             warn!(what, "the client's share_base_image is on and this host's runner cannot boot from a shared image: refused, nothing booted");
             BrokerError::runner_cannot_share()
+        }
+        RunnerError::CannotKeepCache => {
+            warn!(what, "the client's guest_cache_keep_mib is set and this host's runner cannot boot with it: refused, nothing booted");
+            BrokerError::runner_cannot_keep_cache()
         }
         RunnerError::Refused { status, code, message, grant, own: _, reason, over } => match code.as_str() {
             "deadline_passed" => {

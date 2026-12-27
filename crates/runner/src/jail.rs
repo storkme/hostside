@@ -200,6 +200,7 @@ mod tests {
             bundle: true,
             cap_enabled: true,
             shared_root: false,
+            cache_keep_mib: None,
         };
         jail.build(&images.join("vmlinux"), &images.join("base.ext4"), &disk, Some(&bundle), slot, 1, 1024, &opts).unwrap();
         let m = |p: &Path| std::fs::metadata(p).unwrap();

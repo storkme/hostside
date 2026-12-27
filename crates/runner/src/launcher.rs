@@ -58,6 +58,10 @@ pub struct BootRequest<'a> {
     /// The root is `image` as a read-only virtio-pmem device with DAX (`share_base_image`).
     /// Only ever asked of a launcher whose `shares_base_image` is true.
     pub shared_root: bool,
+    /// `guest_cache_keep_mib`: the balloon device with free page reporting, and the agent told
+    /// to keep the guest's file cache near this many MiB. Only ever asked of a launcher whose
+    /// `keeps_guest_cache` is true.
+    pub cache_keep_mib: Option<u32>,
     /// A create's boot: the console starts empty. A start's goes on after the last boot's.
     pub fresh_console: bool,
     pub new_workspace: bool,
@@ -234,6 +238,12 @@ pub trait Launcher: Send + Sync {
     fn shares_base_image(&self) -> bool {
         false
     }
+    /// Whether this launcher can boot a guest with the balloon's free page reporting and the
+    /// agent's cache word (`BootRequest::cache_keep_mib`). The health says it; a request for it
+    /// is refused otherwise.
+    fn keeps_guest_cache(&self) -> bool {
+        false
+    }
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>>;
     /// Clears what a boot that stopped half-way (its task gone, so nothing undid it) left of a
     /// guest, or what a session left whose process would not die when it ended (asked again at
@@ -323,6 +333,8 @@ pub struct FakeBehaviours {
     pub oom_kills: Option<u64>,
     /// The fake launcher cannot boot from a shared image (a Mac's helper).
     pub no_shared_root: bool,
+    /// The fake launcher cannot boot with `guest_cache_keep_mib` (a Mac's helper).
+    pub no_cache_keep: bool,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -337,6 +349,8 @@ pub struct RecordedBoot {
     /// The file the jail would link as the root, and whether it is a shared pmem root.
     pub image: PathBuf,
     pub shared_root: bool,
+    /// The boot's `guest_cache_keep_mib`.
+    pub cache_keep_mib: Option<u32>,
 }
 
 /// What the fake launcher and its guests share.
@@ -430,6 +444,10 @@ impl Launcher for FakeLauncher {
         !self.state.behaviours.lock().unwrap().no_shared_root
     }
 
+    fn keeps_guest_cache(&self) -> bool {
+        !self.state.behaviours.lock().unwrap().no_cache_keep
+    }
+
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>> {
         Box::pin(async move {
             let call_start = Instant::now();
@@ -442,6 +460,7 @@ impl Launcher for FakeLauncher {
                 new_workspace: req.new_workspace,
                 image: req.image.to_path_buf(),
                 shared_root: req.shared_root,
+                cache_keep_mib: req.cache_keep_mib,
             });
             let b = self.state.behaviours.lock().unwrap().clone();
             tokio::time::sleep(b.boot_delay).await;

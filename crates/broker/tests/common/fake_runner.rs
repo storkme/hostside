@@ -363,6 +363,9 @@ pub struct Fake {
     /// What the health says of `share_base_image`; None leaves the field out, and a body that
     /// carries the field is then refused in serde's words, as a runner from before it refuses it.
     pub share_base_image: Option<bool>,
+    /// What the health says of `guest_cache_keep`; None leaves the field out, and a body that
+    /// carries `guest_cache_keep_mib` is then refused in serde's words, as a runner from before it.
+    pub guest_cache_keep: Option<bool>,
     /// What a create's or a start's does with `own`, a client's own capabilities (proposal 0013).
     pub own: Own,
     /// The next runner request answers with this status and body.
@@ -618,6 +621,7 @@ impl Default for Fake {
             kvm: Some(true),
             connection_audit: Some(true),
             share_base_image: Some(true),
+            guest_cache_keep: Some(true),
             own: Own::Take,
             fail_next: None,
             fail_next_raw: None,
@@ -1154,6 +1158,14 @@ fn own_part(f: &FakeRef, jb: &Value) -> Result<(), Response> {
             Some(true) => {}
         }
     }
+    // `guest_cache_keep_mib`, the same way.
+    if jb.get("guest_cache_keep_mib").is_some() {
+        match f.lock().unwrap().guest_cache_keep {
+            None => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the body: Failed to deserialize the JSON body into the target type: unknown field `guest_cache_keep_mib`, expected one of `id`, `vcpus`")),
+            Some(false) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "guest_cache_keep_mib: this runner cannot boot a guest with it")),
+            Some(true) => {}
+        }
+    }
     if jb.get("own").is_none() {
         return older_own_grants(f, jb);
     }
@@ -1421,6 +1433,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             }
             if let Some(share) = g.share_base_image {
                 body["share_base_image"] = json!(share);
+            }
+            if let Some(keep) = g.guest_cache_keep {
+                body["guest_cache_keep"] = json!(keep);
             }
             ok(body)
         }

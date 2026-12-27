@@ -356,6 +356,14 @@ pub struct ClientCfg {
     /// refused, never booted without it.
     #[serde(default)]
     pub share_base_image: bool,
+    /// Keep the file cache of this client's guests near this many MiB, and hand memory the
+    /// guest frees back to the host (the balloon device's free page reporting, in 4 KiB
+    /// blocks). The guest's agent asks its kernel to drop the cached files used least lately
+    /// when the cache is well over the amount. It is no limit: the guest can use all of its
+    /// memory. At least 64. Off when absent. A create or a resume on a runner whose health does
+    /// not say it can (an older runner, a Mac's) is refused, never booted without it.
+    #[serde(default)]
+    pub guest_cache_keep_mib: Option<u32>,
     /// One extend's most. 10 min when absent (2026-12-06).
     #[serde(default = "default_extend_max_ms")]
     pub extend_max_ms: u64,
@@ -1781,6 +1789,7 @@ impl Config {
             row(key("timeout_max_ms"), int(a.timeout_max_ms), 1, NONE, ": it is a session's whole lifetime, and 0 leaves no time to make a sandbox in");
             row(key("idle_secs"), a.idle_secs, 0, NONE, " (0 disables idle stop)");
             row(key("persistent_unused_secs"), a.persistent_unused_secs, 0, FAR, " (0: idle time alone never deletes)");
+            row(key("guest_cache_keep_mib"), a.guest_cache_keep_mib.map(i64::from), 64, NONE, " (leave it out for off)");
         }
         row("limits.clone_secs".into(), int(self.limits.clone_secs), 1, FAR, ": it is how long a create's git clone may take");
         row("audit.retention_days".into(), Some(self.audit.retention_days.into()), 1, NONE, ": the audit's rows are pruned after it, and 0 would keep none");
@@ -3031,6 +3040,20 @@ mod tests {
         assert!(!off.clients["assistant"].share_base_image);
         let err = Config::parse(&format!("{BASE}\nshare_base_image = \"yes\"\n")).unwrap_err();
         assert!(err.contains("share_base_image"), "{err}");
+    }
+
+    #[test]
+    fn guest_cache_keep_mib_is_off_by_default_and_at_least_64() {
+        assert_eq!(Config::parse(BASE).unwrap().clients["assistant"].guest_cache_keep_mib, None);
+        let on = Config::parse(&format!("{BASE}\nguest_cache_keep_mib = 1536\n")).unwrap();
+        assert_eq!(on.clients["assistant"].guest_cache_keep_mib, Some(1536));
+        assert_eq!(Config::parse(&format!("{BASE}\nguest_cache_keep_mib = 64\n")).unwrap().clients["assistant"].guest_cache_keep_mib, Some(64));
+        for bad in ["63", "0", "-1", "\"1024\"", "1.5", "true", "4294967296"] {
+            let err = Config::parse(&format!("{BASE}\nguest_cache_keep_mib = {bad}\n")).unwrap_err();
+            assert!(err.contains("guest_cache_keep_mib"), "{bad}: {err}");
+        }
+        let err = Config::parse(&format!("{BASE}\nguest_cache_keep_mib = 63\n")).unwrap_err();
+        assert!(err.contains("at least 64"), "{err}");
     }
 
     #[test]

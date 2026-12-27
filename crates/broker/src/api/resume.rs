@@ -547,11 +547,15 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
         own_part,
         // The sandbox's client's setting now, whatever it was at the create.
         share_base_image: ctx.app.asks_shared_image(&row.client),
+        guest_cache_keep_mib: ctx.app.cache_keep_of(&row.client),
     }
     .opts(a);
     // As a create: refused rather than booted without it, the runner not asked.
     if guest_opts.share_base_image.is_some() && !ctx.app.runner_shares(&runner.name) {
         return Err(RunnerError::CannotShare);
+    }
+    if guest_opts.guest_cache_keep_mib.is_some() && !ctx.app.runner_keeps_cache(&runner.name) {
+        return Err(RunnerError::CannotKeepCache);
     }
     meta
         .timings
@@ -572,7 +576,7 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
 /// booted: the mark stays, to be settled.
 fn settle_refused_start(app: &App, row: &Row, e: &RunnerError) {
     let refused_before_boot = match e {
-        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare => true,
+        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache => true,
         RunnerError::Refused { status, code, .. } => *status < 500 && code != "conflict",
         RunnerError::Unreachable(_) => false,
     };

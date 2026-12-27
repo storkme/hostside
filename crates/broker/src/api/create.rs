@@ -440,12 +440,17 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
         audit_connections: ctx.app.audits_connections(&ctx.client, &runner.name),
         own_part,
         share_base_image: ctx.app.asks_shared_image(&ctx.client),
+        guest_cache_keep_mib: ctx.app.cache_keep_of(&ctx.client),
     }
     .opts(a);
     // Refused rather than booted without it: a runner whose health did not say it can boot
     // from a shared image (one from before the setting, a Mac's) is not asked at all.
     if guest_opts.share_base_image.is_some() && !ctx.app.runner_shares(&runner.name) {
         return (started_ms, Err(RunnerError::CannotShare));
+    }
+    // The same for `guest_cache_keep_mib`: never booted without it.
+    if guest_opts.guest_cache_keep_mib.is_some() && !ctx.app.runner_keeps_cache(&runner.name) {
+        return (started_ms, Err(RunnerError::CannotKeepCache));
     }
     let made = meta
         .timings

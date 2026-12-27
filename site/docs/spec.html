@@ -1611,6 +1611,54 @@ against the image's hash (on a KVM host it took 16 to 27 s on a busy
 machine, and later creates 2.4 s); no room for it is the runner's <code>limit</code>, a
 refusal for room as any other (<em>Waiting for room</em>). The runner removes every
 copy when it starts (docs/runner.md, <em>A shared root</em>).</p>
+<h3 id="a-kept-file-cache">A kept file cache</h3>
+<p><code>[clients.&lt;name&gt;] guest_cache_keep_mib</code>, a number of MiB, at least 64. Off
+when it is absent, the default. With it, every guest booted for that client
+(a create, a create from an environment, a resume) hands memory it frees
+back to the host, and keeps its cache of files near that amount:</p>
+<ul>
+<li>The guest gets Firecracker's balloon device with free page reporting, in
+4 KiB blocks: memory the guest's kernel frees goes back to the host. Only
+that: the balloon is never inflated, and the guest is never made smaller.</li>
+<li>The guest's agent asks its kernel to drop the cached files it used least
+lately when they are well over the amount (docs/engine.md, <em>A kept file
+cache</em>). Without that, a build fills the guest's memory with cached files,
+and nothing is freed.</li>
+</ul>
+<p>What it means, in the operator's words:</p>
+<ul>
+<li>A file read again after it was dropped is <strong>read from the disk again</strong>. A
+job that reads more files again and again than the amount holds is slower.
+Choose the amount above what the job reads again and again.
+Measured on a Rust build in 4 GiB guests that kept 1.5 GiB, two runs
+beside a guest without the setting: the build took 4 to 6% longer. A
+small second build a minute later took 32 s against 26 s (one run).
+After the build the guest held about 2 GiB of the host's memory, and the
+one without the setting 4 GiB.</li>
+<li>It is <strong>no limit</strong> on the guest. The guest can use all of its memory, and
+a guest's root can ignore the setting. The memory each guest is admitted
+with does not change, and neither does the runner's limit on it.</li>
+<li>The guest has <strong>one more virtio device a hostile guest can talk to</strong>: the
+balloon. Firecracker checks every page the guest reports to be in that
+guest's memory; no memory passes between guests.</li>
+</ul>
+<p>The broker sends the runner the amount (<code>"guest_cache_keep_mib": N</code>), at
+every create and start of that client's, and only to a runner whose health
+says <code>guest_cache_keep: true</code>. A runner whose health does not say so (one
+from before the setting, a Mac's), or one that refuses the field, is not
+booted without it: the create or the resume is refused, <code>broker_upstream</code>
+(502), "this client's sandboxes boot with a kept file cache
+(guest_cache_keep_mib), and this host's runner cannot do that, so the
+sandbox was not started. An operator's fix: a newer runner on Linux, or the
+setting off". A create before the broker's first read of the health is
+refused too. A broker from before the setting sends nothing, and a newer
+runner boots as before. The setting is read at each boot: a change applies
+to the next create or resume. It works with <code>share_base_image</code>.</p>
+<p>The guest's image must have an agent of the same version or later. An older
+agent refuses the word it does not know and the guest does not boot: the
+create or resume fails as a failed boot. The runner cannot tell beforehand
+(the agent's <code>ready</code> says no list of what it can do). <code>scripts/install.sh</code>
+builds the image with the runner.</p>
 <h2 id="capabilities">Capabilities</h2>
 <p>Grants are opaque names configured per client. The broker resolves a selected
 name to its configured <code>scope</code> and <code>limits</code> and sends that object to the
@@ -3449,7 +3497,8 @@ name one of those sets. <code>secret_env_allow</code> and <code>uploads_secret_c
 described under <em>Secret-shape check</em>. The <code>audit_connections</code> boolean
 is described under <em>The audit</em> (HS-111); it defaults to false. The
 <code>share_base_image</code> boolean is described under <em>A shared base image</em>; it
-defaults to false. Invalid values, unknown grant references, a
+defaults to false. <code>guest_cache_keep_mib</code> is described under <em>A kept file
+cache</em>; it is off when absent. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 <code>--check-config</code>, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:
@@ -4894,6 +4943,7 @@ applies in the body.</em></p>
 <li class="toc-3"><a href="#other-request-rules">Other request rules</a></li>
 <li class="toc-2"><a href="#what-the-broker-asks-of-the-runner-on-create">What the broker asks of the runner on create</a></li>
 <li class="toc-3"><a href="#a-shared-base-image">A shared base image</a></li>
+<li class="toc-3"><a href="#a-kept-file-cache">A kept file cache</a></li>
 <li class="toc-2"><a href="#capabilities">Capabilities</a></li>
 <li class="toc-3"><a href="#narrowing-a-grants-scope">Narrowing a grant's scope</a></li>
 <li class="toc-3"><a href="#limits-for-one-sandbox">Limits for one sandbox</a></li>

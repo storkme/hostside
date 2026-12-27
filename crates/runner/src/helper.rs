@@ -482,12 +482,17 @@ impl HelperLauncher {
         if req.shared_root {
             return Err((BootKind::Io, "this runner cannot boot a guest from a shared image".into()));
         }
+        // The same for `guest_cache_keep_mib`: this launcher's health says it cannot.
+        if req.cache_keep_mib.is_some() {
+            return Err((BootKind::Io, "this runner cannot boot a guest with guest_cache_keep_mib".into()));
+        }
         let opts = crate::vmconfig::BootOpts {
             daemon_entrypoint: req.daemon_entrypoint.clone(),
             bundle: req.bundle.is_some(),
             cap_enabled: req.cap_enabled,
             new_workspace: req.new_workspace,
             shared_root: false,
+            cache_keep_mib: None,
         };
         jail.build(&cfg.kernel, &cfg.image, req.disk, req.bundle, slot, req.vcpus, req.mem_mib, &opts).map_err(|e| (BootKind::Io, format!("the directory: {e}")))?;
         // To walk, not to list. The guest's own directory below is its uid's alone.

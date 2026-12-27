@@ -24,6 +24,10 @@ pub struct VmConfig {
     #[serde(rename = "machine-config")]
     pub machine_config: MachineConfig,
     pub vsock: Vsock,
+    /// The balloon device, for free page reporting alone (`guest_cache_keep_mib`): absent from
+    /// the file when None, so a guest without the setting gets the vm.json it always had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<Balloon>,
 }
 
 #[derive(Serialize, Debug)]
@@ -49,6 +53,28 @@ pub struct Pmem {
     pub read_only: bool,
 }
 
+/// Firecracker's `balloon` entry, used for one thing: the guest's kernel tells Firecracker
+/// which pages it freed (free page reporting), and Firecracker drops them from its memory.
+/// Nothing else of the balloon is on.
+/// - `amount_mib` 0: never inflated. The runner opens no API socket, so nobody can inflate it
+///   later either.
+/// - `deflate_on_oom` false: there is never anything to deflate. False also keeps the guest's
+///   driver from hooking the guest's out-of-memory path for it.
+/// - `stats_polling_interval_s` 0: no statistics. A past Firecracker fix was for a guest that
+///   stalled the VMM through them.
+/// - No free page hinting: Firecracker marks it a preview.
+#[derive(Serialize, Debug)]
+pub struct Balloon {
+    pub amount_mib: u32,
+    pub deflate_on_oom: bool,
+    pub stats_polling_interval_s: u32,
+    pub free_page_reporting: bool,
+}
+
+impl Balloon {
+    pub const REPORTING_ONLY: Balloon = Balloon { amount_mib: 0, deflate_on_oom: false, stats_polling_interval_s: 0, free_page_reporting: true };
+}
+
 #[derive(Serialize, Debug)]
 pub struct MachineConfig {
     pub vcpu_count: u32,
@@ -72,6 +98,10 @@ pub struct BootOpts {
     /// DAX (`share_base_image`), in place of the virtio-blk `rootfs` drive. The other drives
     /// move up a letter: the workspace is `/dev/vda`, the bundle `/dev/vdb`.
     pub shared_root: bool,
+    /// `guest_cache_keep_mib`: the balloon device with free page reporting, reported in 4 KiB
+    /// blocks, and the agent told to keep the guest's file cache near this many MiB.
+    /// None: no balloon, and the command line as it always was.
+    pub cache_keep_mib: Option<u32>,
 }
 
 /// Validates a guest daemon entrypoint path: absolute, `<= 256` bytes,
@@ -129,6 +159,13 @@ pub fn boot_args_with(opts: &BootOpts) -> String {
     if opts.cap_enabled {
         parts.push(format!("hostside.cap={CAP_PORT}"));
     }
+    if let Some(mib) = opts.cache_keep_mib {
+        // The kernel reports free memory in blocks of 2 MiB by default, and memory free in
+        // smaller pieces is never reported. Order 0 is 4 KiB: the spike of 2026-12-26 measured
+        // 310 MiB held after a build against about 1 GiB with the default.
+        parts.push("page_reporting.page_reporting_order=0".to_string());
+        parts.push(format!("hostside.cache_keep_mib={mib}"));
+    }
     parts.join(" ")
 }
 
@@ -159,6 +196,8 @@ pub fn vm_config_with(slot: Slot, vcpus: u32, mem_mib: u32, opts: &BootOpts) -> 
         pmem,
         machine_config: MachineConfig { vcpu_count: vcpus, mem_size_mib: mem_mib, smt: false },
         vsock: Vsock { guest_cid: slot.cid, uds_path: "/v.sock".into() },
+        // The balloon is no block device: it takes no `/dev/vd*` letter, and no pmem number.
+        balloon: opts.cache_keep_mib.map(|_| Balloon::REPORTING_ONLY),
     }
 }
 
@@ -222,6 +261,7 @@ mod tests {
             bundle: true,
             cap_enabled: true,
             shared_root: false,
+            cache_keep_mib: None,
         };
         let args = boot_args_with(&opts);
         assert_eq!(
@@ -241,7 +281,7 @@ mod tests {
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot daemon"));
         assert!(!valid_daemon_entrypoint("/opt/../bot"));
         assert!(!valid_daemon_entrypoint("/opt/bundle/bot\"daemon"), "a quote would take the next arguments into the value");
-        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true, new_workspace: false, shared_root: false }).contains('"'));
+        assert!(!boot_args_with(&BootOpts { daemon_entrypoint: Some("/opt/bundle/bot-daemon".into()), bundle: true, cap_enabled: true, new_workspace: false, shared_root: false, cache_keep_mib: None }).contains('"'));
         assert!(!valid_daemon_entrypoint(&format!("/{}", "a".repeat(256))));
     }
 
@@ -263,5 +303,42 @@ mod tests {
         assert_eq!(drives.iter().map(|d| d["drive_id"].as_str().unwrap()).collect::<Vec<_>>(), ["work", "bundle"]);
         assert!(drives.iter().all(|d| d["is_root_device"] == false));
         assert_eq!(v["pmem"].as_array().unwrap().len(), 1);
+    }
+
+    /// `guest_cache_keep_mib`: the balloon with free page reporting alone, the 4 KiB order and
+    /// the agent's word, after every other word. Pinned byte for byte.
+    #[test]
+    fn a_cache_keep_adds_the_balloon_and_two_words() {
+        let slot = Slot { n: 1, vm_uid: 900001, proxy_uid: 910001, cap_uid: None, cid: 4 };
+        let opts = BootOpts { cache_keep_mib: Some(1536), ..BootOpts::default() };
+        assert_eq!(
+            to_json(&vm_config_with(slot, 2, 4096, &opts)),
+            r#"{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro root=/dev/vda init=/usr/local/bin/hostside-agent hostside.work=/dev/vdb hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 page_reporting.page_reporting_order=0 hostside.cache_keep_mib=1536"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":true},{"drive_id":"work","path_on_host":"/work.ext4","is_root_device":false,"is_read_only":false}],"machine-config":{"vcpu_count":2,"mem_size_mib":4096,"smt":false},"vsock":{"guest_cid":4,"uds_path":"/v.sock"},"balloon":{"amount_mib":0,"deflate_on_oom":false,"stats_polling_interval_s":0,"free_page_reporting":true}}"#
+        );
+    }
+
+    /// Both settings: the root is still the pmem device, the workspace and the bundle still
+    /// `/dev/vda` and `/dev/vdb`. The balloon takes no drive letter.
+    #[test]
+    fn a_cache_keep_with_a_shared_root_moves_no_drive() {
+        let slot = Slot { n: 1, vm_uid: 900001, proxy_uid: 910001, cap_uid: None, cid: 4 };
+        let opts = BootOpts { shared_root: true, bundle: true, cap_enabled: true, cache_keep_mib: Some(64), ..BootOpts::default() };
+        assert_eq!(
+            to_json(&vm_config_with(slot, 1, 1024, &opts)),
+            r#"{"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 loglevel=5 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd ro rootflags=dax init=/usr/local/bin/hostside-agent hostside.work=/dev/vda hostside.port=2500 hostside.proxy=1080 hostside.bridge=127.0.0.1:1080 hostside.cid=2 hostside.bundle=/dev/vdb hostside.cap=1081 page_reporting.page_reporting_order=0 hostside.cache_keep_mib=64"},"drives":[{"drive_id":"work","path_on_host":"/work.ext4","is_root_device":false,"is_read_only":false},{"drive_id":"bundle","path_on_host":"/bundle.img","is_root_device":false,"is_read_only":true}],"pmem":[{"id":"rootfs","path_on_host":"/rootfs.ext4","root_device":true,"read_only":true}],"machine-config":{"vcpu_count":1,"mem_size_mib":1024,"smt":false},"vsock":{"guest_cid":4,"uds_path":"/v.sock"},"balloon":{"amount_mib":0,"deflate_on_oom":false,"stats_polling_interval_s":0,"free_page_reporting":true}}"#
+        );
+    }
+
+    /// Without the setting there is no balloon and neither word, whatever else is on.
+    #[test]
+    fn no_cache_keep_no_balloon() {
+        let slot = Slot { n: 1, vm_uid: 900001, proxy_uid: 910001, cap_uid: None, cid: 4 };
+        for shared_root in [false, true] {
+            let opts = BootOpts { shared_root, bundle: true, cap_enabled: true, new_workspace: true, ..BootOpts::default() };
+            let text = to_json(&vm_config_with(slot, 1, 1024, &opts));
+            assert!(!text.contains("balloon"), "{text}");
+            assert!(!text.contains("page_reporting"), "{text}");
+            assert!(!text.contains("cache_keep"), "{text}");
+        }
     }
 }

@@ -40,14 +40,15 @@ pub(super) async fn stop(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Respons
     let mut live = None;
     let mut failed = false;
     if row.status == "running" {
-        let (u, reason, guest) = meta.timings.timed("runner", app.stop_session(&row, crate::end::STOP)).await?;
+        // The client's own stop: no notice, and `stop` on its row, unless the guest had ended on its own.
+        let (u, why, guest) = meta.timings.timed("runner", app.stop_session(&row, crate::end::STOP, Some(crate::stopped::STOP))).await?;
         usage = u;
         live = Some(Live::of(&guest));
         failed = guest.stop_failed;
-        // A guest that had already ended on its own (its deadline, a
-        // crash) is told of as the sweep would.
-        if let Some(r) = reason.filter(|r| r != "halt") {
-            app.notice_ended(&row, &r);
+        // A guest that this stop did not end (its deadline, a crash, an earlier stop that got no
+        // answer) is told of as the sweep would, with the row's word.
+        if let Some(word) = why.filter(|w| *w != crate::stopped::STOP) {
+            app.notice_stopped(&row, word);
         }
         app.spawn_after_stop(app.row(row.id)?);
     } else if row.status == "stopped" {

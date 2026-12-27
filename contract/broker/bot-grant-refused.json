@@ -145,6 +145,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": 604800000,
         "status": "running",
+        "stopped_reason": null,
         "task": "push",
         "timeout_ms": 300000,
         "vcpus": 1,
@@ -190,6 +191,7 @@
         },
         "snapshot_expiry_ms": 604800000,
         "status": "stopped",
+        "stopped_reason": "stop",
         "task": "push",
         "timeout_ms": 300000,
         "usage": {

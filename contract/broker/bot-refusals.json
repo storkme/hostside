@@ -34,6 +34,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": 604800000,
         "status": "running",
+        "stopped_reason": null,
         "task": "one",
         "timeout_ms": 300000,
         "vcpus": 1,
@@ -175,6 +176,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": null,
         "status": "running",
+        "stopped_reason": null,
         "task": "two",
         "timeout_ms": 300000,
         "vcpus": 1,
@@ -240,6 +242,7 @@
         },
         "snapshot_expiry_ms": 604800000,
         "status": "stopped",
+        "stopped_reason": "stop",
         "task": "one",
         "timeout_ms": 300000,
         "usage": {
@@ -790,6 +793,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": null,
         "status": "stopped",
+        "stopped_reason": "stop",
         "task": "two",
         "timeout_ms": 300000,
         "usage": {
@@ -882,6 +886,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": 604800000,
         "status": "running",
+        "stopped_reason": null,
         "task": "one",
         "timeout_ms": 300000,
         "vcpus": 1,
@@ -923,6 +928,7 @@
         },
         "snapshot_expiry_ms": 604800000,
         "status": "stopped",
+        "stopped_reason": "stop",
         "task": "one",
         "timeout_ms": 300000,
         "usage": {
@@ -1012,6 +1018,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": null,
         "status": "stopped",
+        "stopped_reason": "stop",
         "task": "short",
         "timeout_ms": 60000,
         "usage": {

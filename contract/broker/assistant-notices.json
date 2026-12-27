@@ -32,6 +32,7 @@
         "snapshot": null,
         "snapshot_expiry_ms": null,
         "status": "running",
+        "stopped_reason": null,
         "task": "e2e",
         "timeout_ms": 300000,
         "vcpus": 1,

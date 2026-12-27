@@ -128,6 +128,18 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// A sandbox's status, with why it is stopped where the broker says (`stopped (crash)`,
+/// `stopped (out_of_memory)`, `stopped (timeout)`, `stopped (stop)` for your own stop, ...):
+/// SPEC.md, *The sandbox object*. A broker from before the field sends no reason, and the
+/// status stands alone.
+fn status_text(b: &Value) -> String {
+    let status = s(b, "status");
+    match b.get("stopped_reason").and_then(Value::as_str) {
+        Some(r) if !r.is_empty() && status == "stopped" => format!("{status} ({r})"),
+        _ => status.to_string(),
+    }
+}
+
 /// The client's name.
 fn client_of(v: &Value) -> &str {
     v.get("client").and_then(Value::as_str).unwrap_or("")
@@ -390,7 +402,7 @@ fn sandboxes_styled(v: &Value, styled: bool) -> String {
         };
         rows.push(vec![
             hostside_client::display::escape_display(s(b, "name")),
-            hostside_client::display::escape_display(s(b, "status")),
+            hostside_client::display::escape_display(&status_text(b)),
             network_text(b),
             match (b.get("persistent").and_then(Value::as_bool) == Some(true), b.get("protected").and_then(Value::as_bool) == Some(true)) {
                 (_, true) => "protected",
@@ -425,7 +437,7 @@ pub fn sandbox(b: &Value) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut add = |k: &str, v: String| rows.push(vec![k.to_string(), v]);
     add("name", s(b, "name").into());
-    add("status", s(b, "status").into());
+    add("status", status_text(b));
     if !s(b, "task").is_empty() {
         add("task", s(b, "task").into());
     }
@@ -937,6 +949,33 @@ mod tests {
     }
 
     use super::*;
+
+    /// A stopped sandbox's status says why, in `show`'s line and `ls`'s column, from the
+    /// broker's `stopped_reason` alone; with none (a running one, a broker from before the
+    /// field, a word the broker does not give), the status stands alone.
+    #[test]
+    fn a_stopped_sandboxs_status_says_why() {
+        let b = |status: &str, reason: Option<&str>| match reason {
+            Some(r) => json!({"name": "sw-dev-1", "status": status, "stopped_reason": r}),
+            None => json!({"name": "sw-dev-1", "status": status, "stopped_reason": null}),
+        };
+        let words = |l: String| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        let show = |b: &Value| words(sandbox(b).lines().find(|l| l.starts_with("status")).unwrap().to_string());
+        let ls = |b: &Value| words(sandboxes_styled(&json!({"sandboxes": [b]}), false).lines().nth(1).unwrap().to_string());
+        assert_eq!(show(&b("stopped", Some("out_of_memory"))), "status stopped (out_of_memory)");
+        assert!(ls(&b("stopped", Some("crash"))).starts_with("sw-dev-1 stopped (crash) "), "{:?}", ls(&b("stopped", Some("crash"))));
+        for status in ["running", "starting", "gone"] {
+            assert_eq!(show(&b(status, Some("crash"))), format!("status {status}"), "a reason is shown of a stopped sandbox alone");
+            assert_eq!(show(&b(status, None)), format!("status {status}"));
+        }
+        assert_eq!(show(&b("stopped", None)), "status stopped", "a broker from before the field, or an end it has no word for");
+        assert!(ls(&b("stopped", None)).starts_with("sw-dev-1 stopped "), "no reason, no parenthesis");
+        // The reason is the broker's word, escaped as every cell is.
+        let hostile = json!({"name": "sw-dev-1", "status": "stopped", "stopped_reason": "x\u{1b}[2J\u{202e}\ny"});
+        for out in [show(&hostile), ls(&hostile)] {
+            assert!(!out.contains('\u{1b}') && !out.contains('\u{202e}') && !out.contains("\ny"), "{out:?}");
+        }
+    }
 
     #[test]
     fn the_status_names_its_client() {

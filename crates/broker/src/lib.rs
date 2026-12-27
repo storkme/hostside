@@ -99,6 +99,32 @@ pub mod end {
     ];
 }
 
+/// Why a sandbox is `stopped`, as its object's `stopped_reason` and its `stopped` notice's
+/// `reason` say it: the notice's words, and `stop`, the client's own stop's alone (it sends no
+/// notice). Closed words; [`App::stopped_word`] is the one that decides both, so they never
+/// disagree. An end the broker has no word for has `null`.
+pub mod stopped {
+    /// The runner's deadline ran out (`end::TIMEOUT`).
+    pub const TIMEOUT: &str = crate::end::TIMEOUT;
+    /// The sweep's idle stop (`end::IDLE`).
+    pub const IDLE: &str = crate::end::IDLE;
+    /// The sweep's: a network it would not cut, a write the broker did not take, a halt the
+    /// broker did not make (`end::HALT`, `end::CUT_NETWORK`).
+    pub const SWEEP: &str = "sweep";
+    /// The guest ended on its own (`end::CRASH`).
+    pub const CRASH: &str = crate::end::CRASH;
+    /// The host's OOM killer (`end::OUT_OF_MEMORY`).
+    pub const OUT_OF_MEMORY: &str = crate::end::OUT_OF_MEMORY;
+    /// The runner restarted (`end::HOST_RESTART`).
+    pub const HOST_RESTART: &str = crate::end::HOST_RESTART;
+    /// An operator's stop, or a revoke's fallback stop (`end::CONTROL`).
+    pub const CONTROL: &str = crate::end::CONTROL;
+    /// The client's own `POST …/stop` (`end::STOP`), which sends no notice.
+    pub const STOP: &str = crate::end::STOP;
+
+    pub const ALL: &[&str] = &[TIMEOUT, IDLE, SWEEP, CRASH, OUT_OF_MEMORY, HOST_RESTART, CONTROL, STOP];
+}
+
 pub struct App {
     pub cfg: Config,
     db: Mutex<Db>,
@@ -1348,6 +1374,47 @@ impl App {
         }
     }
 
+    /// The `reason` of the `stopped` notice for an end the runner reports as `reason`, and so
+    /// the word of [`stopped`](crate::stopped) it is told by: a deadline is `timeout`, a crash or
+    /// a kill at the grace's end is `crash`, the host's OOM killer is `out_of_memory`, a runner's
+    /// restart is `host_restart`, and a halt the broker did not make is `sweep`. `None` for a word
+    /// the broker does not know (a runner from after it), and for none: no notice is sent.
+    pub(crate) fn runner_word(reason: &str) -> Option<&'static str> {
+        match reason {
+            "deadline" => Some(stopped::TIMEOUT),
+            "crash" | "killed" => Some(stopped::CRASH),
+            "out_of_memory" => Some(stopped::OUT_OF_MEMORY),
+            "runner_restart" => Some(stopped::HOST_RESTART),
+            "halt" => Some(stopped::SWEEP),
+            _ => None,
+        }
+    }
+
+    /// Why a row this stop leaves `stopped` is stopped: its `stopped_reason`, and the `reason`
+    /// of the notice the stop sends, which the caller sends with this word and no other, so the
+    /// two cannot disagree. `told` is the caller's own word for a guest it stopped (`idle`,
+    /// `sweep`, `control`; `stop` for the client's own stop, which sends none; none for a delete).
+    /// `own_end` says no stop was asked: the sweep found the guest stopped, and the end is the
+    /// guest's to name. So:
+    /// - the runner's `last_end` names an end of the guest's own or under it (a deadline, a crash,
+    ///   the OOM killer, a restart): that word ([`App::runner_word`]), whichever call sees it, a
+    ///   client's stop included, so a crash is never shown as `stop`;
+    /// - a `halt`, the broker's own stop: `told`; and so is a `killed` after a stop that was
+    ///   asked here, whose grace ran out: it was meant, and is not a crash to start again after;
+    /// - a word the broker does not know (a runner from after it): `None`, whoever asked, for the
+    ///   broker cannot say it was its own stop (the metric says `other`);
+    /// - no `last_end` at all: `told` for a stop the broker made and the runner answered, `None`
+    ///   for an end nobody named.
+    pub(crate) fn stopped_word(told: Option<&'static str>, own_end: bool, guest: Option<&runner::Guest>) -> Option<&'static str> {
+        match guest.and_then(|g| g.last_end.as_ref()).map(|e| e.reason.as_str()) {
+            Some("halt") => told,
+            Some("killed") if !own_end => told,
+            Some(r) => Self::runner_word(r),
+            None if own_end => None,
+            None => told,
+        }
+    }
+
     /// The structured line paired with every counted session end. `reason` keeps the runner's
     /// word only when recognized; `cause` is the closed end vocabulary used by the metric.
     fn log_stopped(sandbox: Option<&str>, guest_id: Option<&str>, cause: &'static str, guest: Option<&runner::Guest>) {
@@ -1378,18 +1445,19 @@ impl App {
     }
 
     /// A guest the runner says ended (a stop, a deadline, a crash): the row
-    /// to stopped exactly once per session, its usage ledgered, its kept
+    /// to stopped exactly once per session, with why ([`App::stopped_word`]), its usage ledgered, its kept
     /// workspace's size and expiry recorded, its running commands lost, and
     /// the end counted under `cause` (`end_reason`). Returns whether this
     /// call made the transition.
-    pub(crate) fn stopped(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
-        self.stopped_held(row, sid, guest, cause, false, connections)
+    pub(crate) fn stopped(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, told: Option<&'static str>, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
+        self.stopped_held(row, sid, guest, cause, Self::stopped_word(told, true, guest), false, connections)
     }
 
     /// `stopped`, the row's hold set in the write that records the stop when `hold`.
     /// `connections` is what `connections_of` read of the guest's records (HS-111): `None`
     /// for a session that kept none, and for one whose records could not be read, which
-    /// `session_ended` then records as lost.
+    /// `session_ended` then records as lost. `why` is the row's `stopped_reason`, as
+    /// [`App::stopped_word`] gives it; a caller that sends a notice sends that word.
     ///
     /// `Ok(true)`: this call made the transition, end and rows together. `Ok(false)`: the row
     /// no longer ran the session (another path recorded its end, or it changed meanwhile);
@@ -1398,7 +1466,7 @@ impl App {
     /// let the guest or its records go after a stop (a delete, a start) must not take the
     /// `Err` for a stop that succeeded.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stopped_held(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, hold: bool, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
+    pub(crate) fn stopped_held(&self, row: &Row, sid: &str, guest: Option<&runner::Guest>, cause: &'static str, why: Option<&'static str>, hold: bool, connections: Option<&runner::Connections>) -> rusqlite::Result<bool> {
         let db = self.db();
         let t = now_ms();
         let end = guest.and_then(|g| g.last_end.as_ref());
@@ -1409,7 +1477,7 @@ impl App {
         // transaction is rolled back as it is dropped).
         let done: rusqlite::Result<Option<Ended>> = (move || {
             let tx = db.conn.unchecked_transaction()?;
-            match db.mark_stopped(row.id, sid, t, hold)? {
+            match db.mark_stopped(row.id, sid, t, hold, why)? {
                 true => {
                     for id in &lost {
                         self.command_ended(&db, id);
@@ -1476,8 +1544,11 @@ impl App {
             let tx = db.conn.unchecked_transaction()?;
             let recorded = db.session_end_recorded(&row.name, sid)?;
             // HS-251: the mark goes with the end, in this one transaction, whichever arm runs.
-            // A boot whose answer was lost ran on the image the guest now names (HS-257).
-            db.stray_boot_settled(row.id, guest.image.as_deref())?;
+            // A boot whose answer was lost ran on the image the guest now names (HS-257). The row keeps
+            // why that end stopped it, as any end's stop does: the stray's is its last session, and a
+            // `gone` row's word shows once it comes back `stopped`.
+            let why = Self::stopped_word(Some(stopped::SWEEP), true, Some(guest));
+            db.stray_boot_settled(row.id, guest.image.as_deref(), why)?;
             let ended = match recorded {
                 true => None,
                 false => Some(self.session_ended(&db, row, sid, cause, Some(guest), connections)?),
@@ -1500,7 +1571,8 @@ impl App {
     }
 
     /// Stop a row's guest for the client's stop and for every delete: the
-    /// runner ends it and answers its `last_end`; the row is stopped and the
+    /// runner ends it and answers its `last_end`; the row is stopped, with why
+    /// ([`App::stopped_word`]`: `told` for a halt), and the
     /// usage ledgered once, the end counted under `cause`. The answer's
     /// `usage` and the end's reason come back.
     ///
@@ -1509,13 +1581,15 @@ impl App {
     /// refuses that stop (`conflict`, docs/runner.md), so the guest is read,
     /// and its `last_end` is the end recorded, as the sweep would record it
     /// (HS-96). The reason that comes back is then that end's: the guest's own,
-    /// or `halt` when an earlier stop that got no answer was what ended it.
+    /// or `halt` when an earlier stop that got no answer was what ended it. With it comes the
+    /// word the row keeps ([`App::stopped_word`]).
     pub(crate) async fn stop_session(
         &self,
         row: &Row,
         cause: &'static str,
-    ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
-        self.stop_session_held(row, cause, false, true).await
+        told: Option<&'static str>,
+    ) -> Result<(Value, Option<&'static str>, runner::Guest), BrokerError> {
+        self.stop_session_held(row, cause, told, false, true).await
     }
 
     /// `stop_session`, with the hold recorded by the stop's own write when
@@ -1527,13 +1601,16 @@ impl App {
         &self,
         row: &Row,
         cause: &'static str,
+        told: Option<&'static str>,
         hold: bool,
         take_ended: bool,
-    ) -> Result<(Value, Option<String>, runner::Guest), BrokerError> {
+    ) -> Result<(Value, Option<&'static str>, runner::Guest), BrokerError> {
         let runner = self.runner_of(row)?;
         let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
-        let guest = match runner.stop(&id).await {
-            Ok(g) => g,
+        // A stop the runner refused because the guest had ended is read back: its `last_end`
+        // names the end, as a stop's answer does.
+        let (guest, already_ended) = match runner.stop(&id).await {
+            Ok(g) => (g, false),
             Err(e) => {
                 // `conflict` is the runner's word for a guest it will not stop because it
                 // is not running. Only one that reads back `stopped` is an end to record;
@@ -1547,13 +1624,12 @@ impl App {
                     return Err(BrokerError::not_running(row));
                 }
                 match seen {
-                    Some(g) if g.state == "stopped" => g,
+                    Some(g) if g.state == "stopped" => (g, true),
                     _ => return Err(self.runner_err(row, e, "a stop")),
                 }
             }
         };
         let sid = row.session_id.clone().unwrap_or_default();
-        let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
         // HS-111: the records of a session that kept them, read while the guest is stopped
         // and before the row is stopped, which writes their rows exactly once with the end.
         let connections = self.connections_of(row, runner, &guest).await;
@@ -1561,9 +1637,15 @@ impl App {
         // or a stop asked again), so this is not answered as a stop that succeeded, which a
         // delete or a start would follow by letting the guest and its records go (HS-111).
         // `Ok(false)`: the row no longer ran the session, its end recorded by another path.
-        self.stopped_held(row, &sid, Some(&guest), cause, hold, connections.as_ref()).map_err(|_| BrokerError::internal())?;
+        // A stop the runner refused did not end it: the word is the one the sweep would have
+        // written had it come first, `sweep` for a halt (a stop that got no answer).
+        let why = match already_ended {
+            true => Self::stopped_word(told.map(|_| stopped::SWEEP), true, Some(&guest)),
+            false => Self::stopped_word(told, false, Some(&guest)),
+        };
+        self.stopped_held(row, &sid, Some(&guest), cause, why, hold, connections.as_ref()).map_err(|_| BrokerError::internal())?;
         let usage = Self::usage_json(&guest.last_end.as_ref().and_then(|e| e.usage.clone()));
-        Ok((usage, reason, guest))
+        Ok((usage, why, guest))
     }
 
     /// Whether the row's guest is `stopped`, after the runner refused a call with the `conflict`
@@ -1670,12 +1752,13 @@ impl App {
     /// Fail closed: the guest may hold a network or grants its row does not say, so it is
     /// stopped, the client told (`reason`: `sweep`, or `control` for an operator's revoke), and
     /// a sandbox that is not persistent deleted. `false`: this call did not stop it (`stop_row`),
-    /// and nothing was said; what that means is the caller's to log and answer.
+    /// and nothing was said; what that means is the caller's to log and answer. The notice says
+    /// the row's word, which is `reason` unless the runner's answer names an end of the guest's own.
     pub(crate) async fn stop_fail_closed(&self, row: &Row, reason: &'static str) -> bool {
-        if !self.stop_row(row, end::CUT_NETWORK).await {
+        let Some(word) = self.stop_row(row, end::CUT_NETWORK, Some(reason)).await else {
             return false;
-        }
-        let body = json!({"type": "stopped", "reason": reason, "sandbox": row.name, "persistent": row.persistent});
+        };
+        let body = json!({"type": "stopped", "reason": word, "sandbox": row.name, "persistent": row.persistent});
         self.notice(&row.client, body);
         self.after_stop(row).await;
         true
@@ -1683,43 +1766,41 @@ impl App {
 
     /// The broker's own stops (the sweep's, a fail-closed stop, the control
     /// socket's), which only need to know whether this call stopped the guest.
-    /// Each caller then tells the client that the broker stopped it (`idle`,
+    /// Each caller then tells the client that the broker stopped it (`told`: `idle`,
     /// `sweep`, `control`), which would be false of a guest that had ended on
     /// its own. So a stop the runner refuses for a stopped guest is a stop
     /// that failed here: that end comes to the row by the sweep, with its own
-    /// reason and notice, as the callers are written to expect.
-    pub(crate) async fn stop_row(&self, row: &Row, cause: &'static str) -> bool {
-        self.stop_row_held(row, cause, false).await
+    /// reason and notice, as the callers are written to expect. `Some(word)`:
+    /// stopped, and the word the row keeps ([`App::stopped_word`]), which the caller's notice says.
+    pub(crate) async fn stop_row(&self, row: &Row, cause: &'static str, told: Option<&'static str>) -> Option<&'static str> {
+        self.stop_row_held(row, cause, told, false).await
     }
 
-    pub(crate) async fn stop_row_held(&self, row: &Row, cause: &'static str, hold: bool) -> bool {
-        match self.stop_session_held(row, cause, hold, false).await {
-            Ok(_) => true,
+    pub(crate) async fn stop_row_held(&self, row: &Row, cause: &'static str, told: Option<&'static str>, hold: bool) -> Option<&'static str> {
+        match self.stop_session_held(row, cause, told, hold, false).await {
+            Ok((_, why, _)) => why,
             Err(e) if e.code == "broker_not_running" => {
                 info!(sandbox = %row.name, "not stopped: the guest had ended on its own; the sweep records its end");
-                false
+                None
             }
             Err(e) => {
                 warn!(sandbox = %row.name, code = e.code, "stop failed");
-                false
+                None
             }
         }
     }
 
     /// The `stopped` notice for a guest that ended on its own, by the
-    /// runner's reason: a deadline is `timeout`, a crash or a kill at the
-    /// grace's end is `crash`, the host's OOM killer is `out_of_memory`, a
-    /// runner's restart is `host_restart`, and a halt the broker did not make
-    /// is `sweep`.
+    /// runner's reason: [`App::runner_word`], which is also the word the row keeps
+    /// ([`App::stopped_word`]), so notice and row agree. Nothing for a reason the broker does not
+    /// know.
     pub(crate) fn notice_ended(&self, row: &Row, reason: &str) {
-        let reason = match reason {
-            "deadline" => "timeout",
-            "crash" | "killed" => "crash",
-            "out_of_memory" => "out_of_memory",
-            "runner_restart" => "host_restart",
-            "halt" => "sweep",
-            _ => return,
-        };
+        let Some(word) = Self::runner_word(reason) else { return };
+        self.notice_stopped(row, word);
+    }
+
+    /// The `stopped` notice with the row's own word.
+    pub(crate) fn notice_stopped(&self, row: &Row, reason: &'static str) {
         let body = json!({"type": "stopped", "reason": reason, "sandbox": row.name, "persistent": row.persistent});
         self.notice(&row.client, body);
     }
@@ -1799,7 +1880,7 @@ impl App {
         // whatever it could not, the delete goes on.
         let _ = crate::sweep::settle_boot_asked(self, row).await;
         if row.status == "running" {
-            let _ = self.stop_session(row, cause).await?;
+            let _ = self.stop_session(row, cause, None).await?;
         }
         let runner = self.runner_of(row)?;
         let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
@@ -2872,6 +2953,74 @@ mod tests {
         assert_eq!(saved["scopes"], serde_json::json!({"git": {"repos": ["a/b"]}}));
         assert!(saved.get("from").is_some() && saved["from"].is_null());
         assert_eq!(saved["allow_truncated"], true);
+    }
+
+    /// The one function that decides the row's `stopped_reason` and the notice's `reason`: the
+    /// runner's word for an end of the guest's own by whichever call sees it, the caller's for
+    /// a halt, nothing for an end the guest named and the broker cannot say. Where the metric
+    /// has the word (`end_reason`), it is the same.
+    #[test]
+    fn stopped_word_is_the_notices_word_and_the_metrics_where_it_has_one() {
+        use super::stopped;
+        use super::App;
+        let (runner_word, stopped_word) = (App::runner_word, App::stopped_word);
+        let guest = |reason: Option<&str>| super::runner::Guest {
+            id: "v-1".into(), state: "stopped".into(), vcpus: 1, mem_mib: 1,
+            disk_size_bytes: 1, disk_used_bytes: 1, started_ms: None, deadline_ms: None,
+            boot_ms: None, work: None,
+            last_end: reason.map(|r| super::runner::LastEnd { reason: r.into(), at_ms: 0, usage: None }),
+            image: None, sealed: false, audit_connections: false, stop_failed: false,
+        };
+        assert_eq!(runner_word("deadline"), Some(stopped::TIMEOUT));
+        assert_eq!(runner_word("killed"), Some(stopped::CRASH));
+        assert_eq!(runner_word("halt"), Some(stopped::SWEEP));
+        assert_eq!(runner_word("quantum"), None, "a runner from after the broker");
+        assert_eq!(runner_word(""), None);
+        for (cause, told, reason, own_end, want) in [
+            // The client's own stop: `stop` for a halt it made; the guest's own end when it finds one.
+            (super::end::STOP, Some(stopped::STOP), Some("halt"), false, Some(stopped::STOP)),
+            (super::end::STOP, Some(stopped::STOP), Some("crash"), true, Some(stopped::CRASH)),
+            (super::end::STOP, Some(stopped::STOP), Some("crash"), false, Some(stopped::CRASH)),
+            (super::end::STOP, Some(stopped::STOP), Some("deadline"), true, Some(stopped::TIMEOUT)),
+            (super::end::STOP, Some(stopped::STOP), Some("quantum"), true, None),
+            (super::end::STOP, Some(stopped::STOP), None, false, Some(stopped::STOP)),
+            // The sweep finds a stopped guest the runner names no end of: the row says nothing.
+            (super::end::HALT, Some(stopped::SWEEP), None, true, None),
+            // A stop whose grace ran out was asked for all the same; one the sweep finds is a crash.
+            (super::end::STOP, Some(stopped::STOP), Some("killed"), false, Some(stopped::STOP)),
+            (super::end::CONTROL, Some(stopped::CONTROL), Some("killed"), false, Some(stopped::CONTROL)),
+            (super::end::HALT, Some(stopped::SWEEP), Some("killed"), true, Some(stopped::CRASH)),
+            // An operator's stop that met a crash.
+            (super::end::CONTROL, Some(stopped::CONTROL), Some("crash"), false, Some(stopped::CRASH)),
+            // A delete's stop: its row goes, and says nothing.
+            (super::end::DELETE, None, Some("halt"), false, None),
+            // The sweep's record of an end: a halt it did not make is `sweep`.
+            (super::end::HALT, Some(stopped::SWEEP), Some("halt"), true, Some(stopped::SWEEP)),
+            (super::end::HALT, Some(stopped::SWEEP), Some("runner_restart"), true, Some(stopped::HOST_RESTART)),
+            (super::end::HALT, Some(stopped::SWEEP), Some("quantum"), true, None),
+            // Idle, a cut the runner refused, an operator's: their own words for a halt.
+            (super::end::IDLE, Some(stopped::IDLE), Some("halt"), false, Some(stopped::IDLE)),
+            (super::end::CUT_NETWORK, Some(stopped::CONTROL), Some("halt"), false, Some(stopped::CONTROL)),
+            (super::end::CONTROL, Some(stopped::CONTROL), Some("halt"), false, Some(stopped::CONTROL)),
+        ] {
+            let g = guest(reason);
+            assert_eq!(stopped_word(told, own_end, Some(&g)), want, "{cause}, {:?}, own_end {own_end}", reason);
+            // Where the metric has a word for the end, it is this one.
+            let metric = App::end_reason(cause, Some(&g));
+            // (the metric counts a kill at the grace's end as a crash, whoever asked for the stop).
+            if want.is_some() && stopped::ALL.contains(&metric) && reason != Some("killed") {
+                assert_eq!(want, Some(metric), "{cause}, {:?}: the metric says {metric}", reason);
+            }
+        }
+        // No guest at all: the caller's word for a stop the broker made (a delete's row says nothing).
+        assert_eq!(stopped_word(Some(stopped::IDLE), false, None), Some(stopped::IDLE));
+        assert_eq!(stopped_word(Some(stopped::SWEEP), true, None), None);
+        assert_eq!(stopped_word(None, false, None), None);
+        // Every word is the notice's, or `stop`; the metric's words that are not (delete, stray,
+        // gone, cut_network, halt, create_*) are not the field's.
+        for w in stopped::ALL {
+            assert!(w != &"halt" && w != &"stray" && w != &"delete" && w != &"gone", "{w}");
+        }
     }
 
     #[test]

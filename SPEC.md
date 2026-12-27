@@ -395,7 +395,7 @@ and the steps' times are kept as histograms (*Metrics*).
  "timeout_ms": 600000, "base": "<64 hex>", "work_free_bytes": 1963982848, "mem_available_bytes": 390000000,
  "mem_peak_bytes": 402000000,
  "created_at": "…", "last_used_at": "…", "expires_at": "…",
- "snapshot": null, "snapshot_expiry_ms": null}
+ "snapshot": null, "snapshot_expiry_ms": null, "stopped_reason": null}
 ```
 
 A sandbox with a grant that has a time limit also has `"until": {"<name>":
@@ -418,6 +418,36 @@ answer, the list, a show and `/v1/status`.
   `gone`. **Create returns 201 only once the guest runs** and its workspace
   is ready (the runner answers once the agent said `ready`), so `starting`
   shows only in list and status while a create is in flight.
+- `stopped_reason` says why a `stopped` sandbox is stopped, and is `null` in
+  every other status (a `gone` sandbox's included). It is in every object: a
+  create's, a get, the list, `/v1/status` and a stop's answer. Its words are
+  those of the `stopped` notice's `reason` (*Notices*): `timeout`, `idle`,
+  `sweep`, `crash`, `out_of_memory`, `host_restart` and `control`, and `stop`
+  for the client's own `POST …/stop`, which sends no notice. One function
+  decides the notice's reason and this word, so they are never two. A stop
+  that finds the guest had ended on its own has the guest's own end, as the
+  `hostside_guest_ends_total` metric has it (`crash`, not `stop`), whichever
+  of the sweep and the client's call sees it first; one that finds a halt no
+  answered stop explains says `sweep`, as the sweep would. A stop that ended
+  the guest itself keeps its own word though the grace ran out and the guest
+  was killed (the metric counts that as `crash`). When the runner's answer to
+  such a stop was lost, the sweep finds a killed guest, cannot say who asked,
+  and row and notice say `crash`, as the notice always did: a client that
+  asked for a stop itself should not take a `crash` after it for one. A guest the runner has
+  stopped that the row still says runs (the sweep has not yet recorded the
+  end) is `stopped` with that end's word, and `null` when the runner's end is
+  a halt or a kill at the end of a stop's grace: whose stop it was is the
+  broker's to say, and it may be under way. It is kept in the database
+  with the row, so a restart of the broker keeps it, and a resume clears it. It is
+  `null` for a sandbox stopped by a broker from before the field, for an end
+  whose reason the broker does not know (a runner from after it), and for a
+  sandbox that a delete stops, which is then deleted. A
+  `gone` sandbox that comes back `stopped` (*A sandbox that comes back*) has
+  the word of the last session's end, as the sweep recorded it. An older
+  runner beside this broker is handled: it says `crash` for an out-of-memory
+  end, and `crash` is then the word. A client that is sent a word it does not
+  know should read it as "stopped, cause unknown". The control socket's fleet list has
+  it too (*Control socket*), with the same words.
 - `timeout_ms` is the length a session of this sandbox gets, in milliseconds,
   from its boot: the create's (clamped as a create clamps it), or the last
   resume's that gave one (*Resume*). It is the length a boot gives a session
@@ -4330,7 +4360,10 @@ notice is its own business.
     `host_restart` (the runner restarted) or `control` (an operator's
     stop, or a revoke's fallback stop: *Control socket*);
     a `control` stop of a held sandbox has `"held": true`, and the field is
-    left out of every other `stopped` notice;
+    left out of every other `stopped` notice. The reason is the word the
+    sandbox object's `stopped_reason` has (*The sandbox object*), decided by
+    one function, so a client that missed the notice reads the same from the
+    object; the client's own stop sends no notice, and its object says `stop`;
   - `environment_deleted` (*Environments*), with no `sandbox`:
     `environment` (its name), `build` (the build deleted) and a `reason` of
     `disk_pressure` (the sweep's delete), `sweep` (its disk was gone from its
@@ -4847,7 +4880,7 @@ exactly what it was.
 
 | call | what it does |
 |---|---|
-| `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, `profiles` and `profile` (by the key rule of *Profiles that compose*), `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `created`, `last_used`, `allow` when it has hosts of its own (*A client's own hosts*), `own` when the sandbox holds own capabilities, running or stopped, the names sorted as the sandbox object says them (*A client's own capabilities*), and `net_since` (null on `deny-all` alone or stopped); a held `gone` one is not in `hostsided ps` |
+| `GET /control/v1/sandboxes` | the fleet: every client's sandboxes that are not deleted, newest first, with name, client, status, `profiles` and `profile` (by the key rule of *Profiles that compose*), `grants`, `persistent`, `tainted`, `revoked`, `held`, `protected`, runner, `mem_mb`, `disk_mb` (`mem_mib` and `disk_mib` beside them, the same value, as in every sandbox object), `stopped_reason` (the sandbox object's, *The sandbox object*: `null` unless `stopped`), `created`, `last_used`, `allow` when it has hosts of its own (*A client's own hosts*), `own` when the sandbox holds own capabilities, running or stopped, the names sorted as the sandbox object says them (*A client's own capabilities*), and `net_since` (null on `deny-all` alone or stopped); a held `gone` one is not in `hostsided ps` |
 | `POST /control/v1/sandboxes/{name}/revoke` | network and capabilities revoked. A running sandbox: its proxy list is swapped to `deny-all` and its grants to `{}`, and the grants call is `PUT /v1/vms/{id}/grants` with `{"grants": {}, "own_grants": [], "revoke": true}` when capabilities are enabled, grants are present, or own names are present, which has the runner take the session's own capabilities back with its grants; a sandbox made without capabilities has no registration and is sent no grants call (its proxy list is still swapped to `deny-all`) (a runner from before the field refuses `revoke` as unknown, `bad_request`, which is a failure of the call as any other); the network swap kills open tunnels and the grant swap cuts capability streams. The revoked mark, the empty grants and the deny-all profile are written in one statement before the runner calls (HS-206). The row's own names are cleared when the whole revoke is confirmed (the network swap and the grants call both) or when the guest stops; a confirmed revoke whose clearing the database does not take is recorded and told as any other, and answered `broker_internal` (500): the revoke asked again clears them. If either call is not confirmed the guest is stopped instead; if that stop fails too, the names stay on the row and stay visible while it runs (even where the grants call itself was answered). Any later end of a revoked sandbox's session, an ordinary stop, its deadline or the sweep's, a failure, its guest found gone or a delete, clears its names, and takes any of them out of its stored grants. While it runs, a revoked sandbox is granted none of its client's capabilities it was not granted already (`PUT …/grants`, and a resume of it that names grants, are `broker_widen`; a resume that names none changes nothing), and takes no fresh keys (`PUT …/own/keys` is `broker_refused`). A stopped one: its stored profiles are forced to `deny-all` (a list of one) and its stored grants to `[]`, so the next resume starts shut; nothing is sent to the runner. One whose guest had ended on its own before the sweep recorded it (the runner's `conflict`, and the guest reads as ended) is answered as a stopped one, `"stopped": false`: its end is recorded at once under its own reason, with its own notice. Otherwise, if either runner update fails, including any grants refusal, the guest is stopped instead (fail closed). The `revoked` mark is sticky. At its start, before any socket is bound, the broker revokes every running sandbox marked revoked again, by the same path, so that a revoke cut short by the broker dying takes effect (HS-208); the start waits 10 seconds for them at most, and what a slow runner has not answered by then goes on beside the listeners; one that fails (the runner took neither the calls nor a stop) does not stop the start, is logged, and is tried again by the sweep once its runner answers. So is an operator's revoke that fails while the broker runs (*A revoke that fails*, below). |
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is then the broker's to delete (*Resume*). With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). A stop of a running row whose guest already stopped on its own before the sweep recorded it answers 200 with `{"sandbox", "client", "status": "stopped", "changed": true, "held": <bool>}`: the hold is kept, the session's usage is ledgered at once as the sweep would have ledgered it, and the client is sent the guest's own `stopped` notice with the end's reason (`timeout`, `crash`, `out_of_memory`, `host_restart`, `sweep`), with the end recorded as the guest's (`"end": "halt"`, or the word its end gives, rather than `"control"`) and the audit row's `was: "running"`, `guest_already_stopped: true` and `end_reason`; before this, the stop answered `broker_upstream` (502) and held and ledgered nothing. The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The mark and that period are written together or not at all, for a release too: a write the database does not take is `broker_internal` (500), with the sandbox still protected (or held) and no `warning` sent. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |

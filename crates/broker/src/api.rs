@@ -485,6 +485,10 @@ struct Live {
     work_free_bytes: Option<u64>,
     mem_available_bytes: Option<u64>,
     mem_peak_bytes: Option<u64>,
+    /// How a guest the runner has stopped ended, in the `stopped_reason` words, when it ended on
+    /// its own or under the runner (never a `halt` or a `killed`: whose stop that was is the
+    /// broker's to say, and the stop may be under way).
+    ended: Option<&'static str>,
 }
 
 impl Live {
@@ -492,6 +496,7 @@ impl Live {
         Live {
             missing: false,
             state: Some(g.state.clone()),
+            ended: g.last_end.as_ref().filter(|e| e.reason != "halt" && e.reason != "killed").and_then(|e| crate::App::runner_word(&e.reason)),
             disk_used_bytes: Some(g.disk_used_bytes),
             work_free_bytes: None,
             mem_available_bytes: None,
@@ -518,6 +523,19 @@ fn shown_status(r: &Row, live: Option<&Live>) -> &'static str {
         "running" => "running",
         "stopped" => "stopped",
         _ => "gone",
+    }
+}
+
+/// `stopped_reason` of the object: the row's, once the end is recorded. A guest the runner has
+/// stopped that the row still says runs (the sweep has not seen it) has the guest's own end, as
+/// the sweep will record it, or none.
+fn stopped_reason(r: &Row, live: Option<&Live>, shown: &str) -> Option<String> {
+    if shown != "stopped" {
+        return None;
+    }
+    match r.status.as_str() {
+        "stopped" => r.stopped_reason.clone(),
+        _ => live.and_then(|l| l.ended).map(str::to_string),
     }
 }
 
@@ -604,6 +622,8 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     let expires = r.expires_ms.filter(|_| status == "running").map(ms);
     let mut o = json!({
         "name": r.name, "task": r.task, "status": status,
+        // Why it is stopped, when it is (`null` otherwise): the `stopped` notice's `reason`, or `stop`.
+        "stopped_reason": stopped_reason(r, live, status),
         "persistent": r.persistent, "vcpus": r.vcpus,
         "cwd": r.cwd.clone().unwrap_or_else(|| rules::SANDBOX_CWD.to_string()),
         "created_at": rfc3339(r.created), "last_used_at": rfc3339(r.last_used),
@@ -1942,6 +1962,7 @@ mod tests {
             describe: None,
             boot_asked_ms: None,
             base: None,
+            stopped_reason: None,
         }
     }
 

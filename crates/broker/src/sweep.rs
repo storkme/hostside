@@ -7,7 +7,7 @@
 
 use crate::db::{EndRecord, Env, Row, LIVE};
 use crate::audit::kind;
-use crate::{end, month, runner, App};
+use crate::{end, month, runner, stopped, App};
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -617,7 +617,8 @@ async fn record_end(app: &App, now: &Row, r: &runner::Runner, g: &runner::Guest)
     let sid = now.session_id.clone().unwrap_or_default();
     let reason = g.last_end.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
     let connections = app.connections_of(now, r, g).await;
-    let recorded = app.stopped(now, &sid, Some(g), end::HALT, connections.as_ref()).unwrap_or(false);
+    // A halt the broker did not make is the sweep's, and the row says so.
+    let recorded = app.stopped(now, &sid, Some(g), end::HALT, Some(stopped::SWEEP), connections.as_ref()).unwrap_or(false);
     if recorded {
         app.notice_ended(now, &reason);
         app.after_stop(now).await;
@@ -1161,10 +1162,15 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
         let idle_secs = eff_idle(app, &row);
         let idle = now - row.last_used;
         if idle_secs > 0 && idle >= idle_secs && !busy(app, &row) {
-            if app.stop_row(&row, end::IDLE).await {
+            // The notice says the row's word: `idle`, unless the runner's answer names an end of
+            // the guest's own (a crash whose end it took up), which is then the word.
+            if let Some(word) = app.stop_row(&row, end::IDLE, Some(stopped::IDLE)).await {
                 act(app, "idle_stop");
-                let body = json!({"type": "stopped", "reason": "idle", "sandbox": row.name,
-                                  "persistent": row.persistent, "idle_min": idle / 60});
+                let mut body = json!({"type": "stopped", "reason": word, "sandbox": row.name,
+                                      "persistent": row.persistent});
+                if word == stopped::IDLE {
+                    body["idle_min"] = json!(idle / 60);
+                }
                 app.notice(&row.client, body);
                 app.after_stop(&row).await;
             }

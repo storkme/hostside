@@ -307,6 +307,12 @@ each granted name with who supplied it: `a.read (host)` for a grant of the
 host's menu, `notes (client)` for one of your own capabilities (the
 sandbox's `own`, which `show` lists on its `own` line too: SPEC.md, *A
 client's own capabilities*).
+A stopped sandbox's status says why, in `ls` and in `show`'s `status` line:
+`stopped (crash)`, `stopped (out_of_memory)`, `stopped (timeout)`,
+`stopped (idle)`, and `stopped (stop)` for a stop of your own. It is the
+broker's `stopped_reason` (SPEC.md, *The sandbox object*), which `--json`
+prints as it is. A sandbox that a broker from before the field stopped has no
+reason, and says `stopped` alone.
 `ls`'s `EXPIRES` is when the sandbox next goes away by itself: a running one
 stops then, and a kept, stopped one is deleted then (its kept disk's expiry).
 `-` means it has no expiry; a kept disk with none can still be reclaimed

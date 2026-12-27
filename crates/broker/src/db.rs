@@ -200,6 +200,10 @@ const ADDED: &[(&str, &str, &str)] = &[
     // boot whose answer was lost: the audit's rows are pruned, so its silence proves nothing.
     ("sandboxes", "boot_asked_ms", "INTEGER"),
     ("sandboxes", "base", "TEXT"),
+    // Why a `stopped` row is stopped: the `reason` of its `stopped` notice, or `stop` for the
+    // client's own. NULL for every other status, and for a row a broker from before the column
+    // stopped, as it is for an end the broker has no word for.
+    ("sandboxes", "stopped_reason", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -298,6 +302,11 @@ pub struct Row {
     pub boot_asked_ms: Option<i64>,
     /// The image its last boot ran on (HS-257), as the runner's guest object named it.
     pub base: Option<String>,
+    /// Why it is `stopped` ([`crate::stopped`]): the `reason` of its `stopped` notice, `stop` for
+    /// the client's own stop, which sends none. Read only of a `stopped` row ([`crate::api::object`]):
+    /// a row that runs again clears it ([`Db::resumed`]), and one a broker from before the column
+    /// stopped has none.
+    pub stopped_reason: Option<String>,
 }
 
 impl Row {
@@ -411,7 +420,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base, stopped_reason";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -461,6 +470,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         describe: r.get(42)?,
         boot_asked_ms: r.get(44)?,
         base: r.get(45)?,
+        stopped_reason: r.get(46)?,
     })
 }
 
@@ -1116,19 +1126,22 @@ impl Db {
     }
 
     /// A stray guest's end is recorded in the caller's transaction: the row has the image the
-    /// guest names (HS-257), and a boot's mark, if there is one, goes (HS-251).
-    pub fn stray_boot_settled(&self, id: i64, image: Option<&str>) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL, base = ?2 WHERE id = ?1", params![id, image])?;
+    /// guest names (HS-257), a boot's mark, if there is one, goes (HS-251), and the row keeps why
+    /// that end stopped it ([`Row::stopped_reason`]): the stray's is its last session, a `gone`
+    /// row's included, for when it comes back `stopped` ([`Db::come_back`]).
+    pub fn stray_boot_settled(&self, id: i64, image: Option<&str>, reason: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET boot_asked_ms = NULL, base = ?2, stopped_reason = ?3 WHERE id = ?1", params![id, image, reason])?;
         Ok(())
     }
 
     /// A resume's guest runs, booted or running already: the row says so, and a boot's mark is
-    /// settled (HS-251). Its caller's transaction holds the names and grants too (HS-206).
+    /// settled (HS-251). Its caller's transaction holds the names and grants too (HS-206). The row
+    /// is not stopped, so it has no word for why ([`Row::stopped_reason`]).
     pub fn resumed(&self, id: i64, r: &Resumed) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
-             timeout_ms = COALESCE(?12, timeout_ms), task = COALESCE(?13, task), boot_asked_ms = NULL WHERE id = ?9",
+             timeout_ms = COALESCE(?12, timeout_ms), task = COALESCE(?13, task), boot_asked_ms = NULL, stopped_reason = NULL WHERE id = ?9",
             params![r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked, r.timeout_ms, r.task],
         )?;
         Ok(())
@@ -1477,13 +1490,15 @@ impl Db {
     /// running -> stopped, once per session. Returns whether this call made the
     /// transition, so usage is recorded exactly once whoever notices the stop.
     /// With `hold`, the operator's hold is set in the same statement. The client's capability
-    /// names are kept (proposal 0016, `R-111`).
-    pub fn mark_stopped(&self, id: i64, sid: &str, ended_ms: i64, hold: bool) -> rusqlite::Result<bool> {
+    /// names are kept (proposal 0016, `R-111`). `reason` is why it is stopped ([`Row::stopped_reason`]),
+    /// written with the status, in the same statement: a `stopped` row never lacks its word while
+    /// the end is told of, nor carries the one before.
+    pub fn mark_stopped(&self, id: i64, sid: &str, ended_ms: i64, hold: bool, reason: Option<&str>) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             "UPDATE sandboxes SET status = 'stopped', net_since = NULL, net_warned = 0,
-                    held = held OR ?3
+                    held = held OR ?3, stopped_reason = ?4
              WHERE id = ?1 AND session_id = ?2 AND status = 'running'",
-            params![id, sid, hold],
+            params![id, sid, hold, reason],
         )?;
         if n == 1 {
             self.lose_commands(id, sid, ended_ms)?;
@@ -2242,6 +2257,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
                 ),
                 ("running", "deps-npm", Some(99000), None, false, false, false, false, false, None, None, None)
             );
+            // A row a broker from before `stopped_reason` (HS-340) stopped reads as saying nothing of why.
+            assert_eq!(r.stopped_reason, None);
             assert_eq!(db.tag().len(), 6);
             if tag.is_empty() {
                 tag = db.tag();
@@ -2269,6 +2286,45 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stopped row keeps why, in the write that stops it, once per session: a second
+    /// `mark_stopped` of the same session writes nothing, not the word either. It stays across an
+    /// open, goes when the row runs again, and a `gone` row that comes back `stopped` keeps it.
+    #[test]
+    fn a_stopped_row_keeps_why_once_and_loses_it_when_it_runs_again() {
+        let dir = std::env::temp_dir().join(format!("sbx-why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
+        let db = Db::open(&path).unwrap();
+        let r = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
+        assert!(db.mark_stopped(r.id, "sbx_1", 40, false, Some("crash")).unwrap());
+        assert!(!db.mark_stopped(r.id, "sbx_1", 41, false, Some("stop")).unwrap(), "once per session");
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("crash"));
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("crash"), "across an open");
+        // Gone and back: the word stays, as the row does.
+        assert_eq!(db.mark_gone(r.id).unwrap(), (0, 1));
+        assert!(db.come_back(r.id, None).unwrap().is_empty());
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("crash"));
+        // A stray's end is the row's last session: the row says so, stopped or gone.
+        db.stray_boot_settled(r.id, None, Some("sweep")).unwrap();
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("sweep"));
+        // Running again, the row has no word; stopping it once more writes the new end's.
+        db.set_status(r.id, "running").unwrap();
+        let resumed = Resumed {
+            sid: Some("sbx_2"), profile: "deny-all", names: None, now: 50, net_since: None, net_warned: 0, started_ms: Some(50),
+            expires_ms: Some(99000), work: Some("rw"), audit_asked: false, timeout_ms: None, task: None,
+        };
+        db.resumed(r.id, &resumed).unwrap();
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason, None);
+        assert!(db.mark_stopped(r.id, "sbx_2", 60, false, Some("stop")).unwrap());
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("stop"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A database from before the `own` column (proposal 0013, stage 2) opens with it, and a row
     /// that ran then reads as keeping no names; a row's names are kept across an open; and every
     /// way a row leaves `running` keeps them (`stopped` by [`Db::mark_stopped`], the others by
@@ -2290,7 +2346,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let kept = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
         assert_eq!((kept.own.as_deref(), kept.own_names()), (Some(r#"["own.weather","own.search"]"#), names.clone()));
         // The names stay with a running row that is marked stopped (proposal 0016, `R-111`).
-        assert!(db.mark_stopped(r.id, "sbx_1", 40, false).unwrap());
+        assert!(db.mark_stopped(r.id, "sbx_1", 40, false, None).unwrap());
         assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().own_names(), names);
         // And with every other status a row leaves running for.
         for status in ["deleted", "gone", "failed", "stopped"] {
@@ -2672,7 +2728,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             (c.status.as_str(), c.exit_code, c.oom, c.ended_ms),
             ("finished", Some(0), true, Some(9))
         );
-        assert!(db.mark_stopped(1, "s-3", 11, false).unwrap());
+        assert!(db.mark_stopped(1, "s-3", 11, false, None).unwrap());
         let c = db.command_on("c-4", 1).unwrap().unwrap();
         assert_eq!((c.status.as_str(), c.ended_ms), ("lost", Some(11)));
         assert!(c.timed_out, "an end another hand writes keeps the mark");

@@ -167,6 +167,8 @@ fn controlled(r: &Row) -> Value {
         "name": r.name,
         "client": r.client,
         "status": r.status,
+        // Why it is stopped, as the sandbox object on `/v1` says it: `null` unless `stopped`.
+        "stopped_reason": r.stopped_reason.as_deref().filter(|_| r.status == "stopped"),
         "grants": r.grant_names(),
         "persistent": r.persistent,
         "tainted": r.tainted,
@@ -695,20 +697,26 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
     let sid = row.session_id.clone().unwrap_or_default();
     let reason = guest.last_end.as_ref().map(|e| e.reason.clone());
     let connections = app.connections_of(&row, runner, &guest).await;
-    if app.stopped_held(&row, &sid, Some(&guest), if already_ended { end::HALT } else { end::CONTROL }, hold, connections.as_ref()).is_err() {
+    // Why the row is stopped, and what the client is told: one word for both. The guest's own
+    // end where the runner names one the broker knows (a halt the broker did not make is the
+    // sweep's, as the sweep says it), else `control`.
+    let why = match already_ended {
+        true => App::runner_word(reason.as_deref().unwrap_or_default()).or(Some(end::CONTROL)),
+        // The runner took the stop, and the guest may have crashed before it got to it.
+        false => App::stopped_word(Some(end::CONTROL), false, Some(&guest)).or(Some(end::CONTROL)),
+    };
+    if app.stopped_held(&row, &sid, Some(&guest), if already_ended { end::HALT } else { end::CONTROL }, why, hold, connections.as_ref()).is_err() {
         return Err(BrokerError::internal());
     }
-    if already_ended && reason.as_deref().is_some_and(|r| matches!(r, "deadline" | "crash" | "out_of_memory" | "killed" | "runner_restart" | "halt")) {
-        // The guest's own end, said as the sweep says it (`timeout`, `crash`, `out_of_memory`, `host_restart`).
-        app.notice_ended(&row, reason.as_deref().unwrap_or_default());
-    } else {
-        let mut body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,
-                              "persistent": row.persistent});
-        if hold {
-            body["held"] = json!(true);
-        }
-        app.notice(&row.client, body);
+    // The notice says the row's word, and no other: the guest's own end (`timeout`, `crash`,
+    // `out_of_memory`, `host_restart`, `sweep`) as the sweep says it, else `control`.
+    let word = why.unwrap_or(end::CONTROL);
+    let mut body = json!({"type": "stopped", "reason": word, "sandbox": row.name,
+                          "persistent": row.persistent});
+    if hold && word == end::CONTROL {
+        body["held"] = json!(true);
     }
+    app.notice(&row.client, body);
     app.after_stop(&row).await;
     let mut details = json!({"by": "control"});
     if hold {

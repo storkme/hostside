@@ -62,15 +62,21 @@ pub struct Splitter {
 
 impl Splitter {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        // What was kept has no newline in it: only the chunk is looked through, and the whole
+        // lines go from the front once, not one at a time.
+        let mut from = self.buf.len();
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=i).collect();
-            let line = &line[..line.len() - 1];
+        let mut start = 0;
+        while let Some(i) = self.buf[from..].iter().position(|b| *b == b'\n') {
+            let line = &self.buf[start..from + i];
             if !line.iter().all(u8::is_ascii_whitespace) {
                 out.push(line.to_vec());
             }
+            from += i + 1;
+            start = from;
         }
+        self.buf.drain(..start);
         out
     }
 
@@ -217,6 +223,18 @@ mod tests {
         assert_eq!(s.push(b":2}"), Vec::<Vec<u8>>::new());
         assert_eq!(s.rest(), Some(br#"{"y":2}"#.to_vec()));
         assert_eq!(s.rest(), None);
+    }
+
+    /// Many lines in one chunk, cut at every place: the same lines, and the same rest.
+    #[test]
+    fn lines_do_not_depend_on_where_the_reads_fall() {
+        let text = b"a\n\n  \nbb\nccc\n\ndddd";
+        for size in 1..=text.len() {
+            let mut s = Splitter::default();
+            let got: Vec<Vec<u8>> = text.chunks(size).flat_map(|c| s.push(c)).collect();
+            assert_eq!(got, [b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()], "reads of {size}");
+            assert_eq!(s.rest(), Some(b"dddd".to_vec()), "reads of {size}");
+        }
     }
 
     #[test]

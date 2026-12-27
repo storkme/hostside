@@ -65,9 +65,9 @@ attacker = ["guest_root"]
 docs = ["docs/engine.md"]
 enforcers = ["crates/agent/src/serve.rs"]
 oracle = "A connection from a non-host vsock CID is closed before a request."
-status = "known_gap"
-tests = []
-exceptions = ["No direct automated test or proof is recorded for this whole claim; enforcement is not established by this registry."]
+status = "enforced"
+tests = ["crates/agent/src/serve.rs::only_the_hosts_cid_is_spoken_to"]
+exceptions = ["The peer's CID is the kernel's word (getpeername on a real vsock); the test hands the check a CID."]
 
 [[contract]]
 id = "SEC-ISO-01"

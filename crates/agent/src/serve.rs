@@ -19,6 +19,7 @@
 //! | `halt` | answered `halting`; the guest ends |
 //! | anything else | `error unknown_frame`; closed |
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use hostside_proto::proto::{self, code, parse, ty, Pong, Ready};
@@ -35,35 +36,39 @@ use crate::vsock::{Listener, Stream};
 pub const CONNECTIONS: usize = 256;
 
 pub fn serve(listener: Listener, state: Arc<State>) -> ! {
-    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let live = Arc::new(AtomicUsize::new(0));
     loop {
         match listener.accept() {
-            Ok((stream, cid)) => {
-                if cid != state.cfg.host_cid {
-                    crate::log!("a connection from cid {cid} closed unread");
-                    continue;
-                }
-                if live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= CONNECTIONS {
-                    live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    crate::log!("a connection closed at the cap ({CONNECTIONS})");
-                    continue;
-                }
-                let state = Arc::clone(&state);
-                let held = Arc::clone(&live);
-                let spawned = std::thread::Builder::new().spawn(move || {
-                    handle(stream, state);
-                    held.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                });
-                if spawned.is_err() {
-                    live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
+            Ok((stream, cid)) => admit(stream, cid, &state, &live),
             Err(e) => {
                 crate::log!("accept: {}", e.kind());
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+    }
+}
+
+/// One accepted connection: closed unread unless it is the host's (and before it counts for
+/// anything), closed at the cap, else given a thread of its own.
+fn admit(stream: Stream, cid: u32, state: &Arc<State>, live: &Arc<AtomicUsize>) {
+    if cid != state.cfg.host_cid {
+        crate::log!("a connection from cid {cid} closed unread");
+        return;
+    }
+    if live.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS {
+        live.fetch_sub(1, Ordering::SeqCst);
+        crate::log!("a connection closed at the cap ({CONNECTIONS})");
+        return;
+    }
+    let state = Arc::clone(state);
+    let held = Arc::clone(live);
+    let spawned = std::thread::Builder::new().spawn(move || {
+        handle(stream, state);
+        held.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        live.fetch_sub(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -181,6 +186,44 @@ fn work_bytes() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+
+    /// SEC-ID-06: a peer that is not the host gets the end of the stream and not one byte, not
+    /// even `ready`, whatever it sent; and it takes no place under the cap.
+    #[test]
+    fn only_the_hosts_cid_is_spoken_to() {
+        let cfg = crate::cmdline::Config::default();
+        let host = cfg.host_cid;
+        let state = Arc::new(State::new(cfg, crate::state::Work::None, std::time::Instant::now(), 0));
+        let live = Arc::new(AtomicUsize::new(0));
+        for cid in [0, 1, 3, host + 1, u32::MAX] {
+            assert_ne!(cid, host);
+            let (ours, mut theirs) = Stream::pair().unwrap();
+            admit(ours, cid, &state, &live);
+            assert_eq!(live.load(Ordering::SeqCst), 0, "cid {cid} was counted");
+            let mut got = Vec::new();
+            theirs.read_to_end(&mut got).unwrap();
+            assert!(got.is_empty(), "cid {cid} was told {got:?}");
+        }
+        // The host, on the same listener: `ready` comes, and its going gives the place back.
+        let (ours, mut theirs) = Stream::pair().unwrap();
+        admit(ours, host, &state, &live);
+        let mut first = [0; 1];
+        theirs.read_exact(&mut first).unwrap();
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(theirs);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while live.load(Ordering::SeqCst) != 0 {
+            assert!(std::time::Instant::now() < until, "the place was not given back");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // At the cap the host's own is closed unread too, and the count stands.
+        live.store(CONNECTIONS, Ordering::SeqCst);
+        let (ours, mut theirs) = Stream::pair().unwrap();
+        admit(ours, host, &state, &live);
+        assert_eq!(theirs.read(&mut first).unwrap(), 0);
+        assert_eq!(live.load(Ordering::SeqCst), CONNECTIONS);
+    }
 
     /// The refusal names the type and its number: a number this agent does not know is
     /// a frame younger than the agent (an image older than its host), and the host's log

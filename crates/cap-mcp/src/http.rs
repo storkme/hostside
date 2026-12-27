@@ -184,9 +184,10 @@ pub fn read_response<R: BufRead>(r: &mut R, head_request: bool, limit: usize) ->
         .and_then(|s| s.parse().ok())
         .filter(|_| version.starts_with("HTTP/1."))
         .ok_or_else(|| format!("the gateway's answer is not HTTP: {:?}", shown(&status_line)))?;
-    let mut chunked = false;
+    let mut codings = None;
     let mut length: Option<u64> = None;
     let mut refusal = None;
+    let mut encoding = None;
     loop {
         let line = head_line(r, &mut budget)?;
         if line.is_empty() {
@@ -197,9 +198,22 @@ pub fn read_response<R: BufRead>(r: &mut R, head_request: bool, limit: usize) ->
         };
         let value = value.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = value.rsplit(',').next().unwrap_or("").trim().eq_ignore_ascii_case("chunked");
+            // Repeated headers are one list, as if joined by commas.
+            codings = Some(codings.map_or_else(|| value.to_string(), |was: String| format!("{was}, {value}")));
         } else if name.eq_ignore_ascii_case("content-length") {
-            length = Some(value.parse().map_err(|_| format!("a malformed Content-Length: {:?}", shown(value)))?);
+            let n: u64 = value
+                .parse()
+                .ok()
+                .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| format!("a malformed Content-Length: {:?}", shown(value)))?;
+            if length.is_some_and(|was| was != n) {
+                return Err("conflicting Content-Length headers".into());
+            }
+            length = Some(n);
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            if !value.is_empty() && !value.eq_ignore_ascii_case("identity") {
+                encoding = Some(shown(value));
+            }
         } else if name.eq_ignore_ascii_case("capability-refusal") {
             refusal = Some(value.to_string());
         }
@@ -207,6 +221,17 @@ pub fn read_response<R: BufRead>(r: &mut R, head_request: bool, limit: usize) ->
     let mut resp = Response { status, refusal, body: Vec::new(), cut: false, broken: None };
     if head_request || status / 100 == 1 || status == 204 || status == 304 {
         return Ok(resp);
+    }
+    // Chunked, once and alone: under any other coding the body is not the bytes it stands for.
+    let chunked = match codings {
+        None => false,
+        Some(c) if c.eq_ignore_ascii_case("chunked") => true,
+        Some(c) => return Err(format!("the answer (HTTP {status}) has an unsupported Transfer-Encoding: {:?}", shown(&c))),
+    };
+    // The gateway sends an upstream's encoding on, and nothing here undoes one: a compressed body
+    // would be read as text.
+    if let Some(encoding) = encoding {
+        return Err(format!("the answer (HTTP {status}) has an unsupported Content-Encoding: {encoding:?}"));
     }
     let framing = if chunked {
         Framing::Chunked
@@ -387,6 +412,27 @@ mod tests {
         assert!(r.broken.is_some());
         let r = read(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n", 100).unwrap();
         assert!(r.broken.as_deref().unwrap().contains("malformed chunk size"));
+    }
+
+    #[test]
+    fn a_body_that_would_be_read_wrong_is_an_error() {
+        for (head, why) in [
+            ("Content-Length: 5\r\nContent-Length: 6", "conflicting Content-Length"),
+            ("Content-Length: +5", "malformed Content-Length"),
+            ("Transfer-Encoding: gzip", "unsupported Transfer-Encoding"),
+            ("Transfer-Encoding: gzip, chunked", "unsupported Transfer-Encoding"),
+            ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "unsupported Transfer-Encoding: \"chunked, chunked\""),
+            ("Content-Length: 5\r\nContent-Encoding: gzip", "(HTTP 200) has an unsupported Content-Encoding: \"gzip\""),
+        ] {
+            let e = read(format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\nhello").as_bytes(), 100).map(|r| r.status).unwrap_err();
+            assert!(e.contains(why), "{head}: {e}");
+        }
+        for head in ["Content-Length: 5\r\nContent-Length: 5", "content-encoding: Identity", "Content-Encoding:"] {
+            assert_eq!(read(format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\nhello").as_bytes(), 100).unwrap().body, b"hello", "{head}");
+        }
+        assert_eq!(read(b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\n\r\n", 100).unwrap().status, 204, "no body to misread");
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Encoding: gzip\r\n\r\n";
+        assert_eq!(read_response(&mut Cursor::new(head.to_vec()), true, 100).unwrap().status, 200, "nor in a HEAD's answer");
     }
 
     #[test]

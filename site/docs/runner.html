@@ -729,7 +729,7 @@ Firecracker, no jailer and no cgroups, so each guest is one process of <code>hos
 Hypervisor.framework), and <a href="https://github.com/storkme/hostside/blob/main/crates/vm/CONTRACT.md">its contract</a> says what the two hold each other to. There is one
 way on each system and so no setting for it: a Mac's <code>runner.toml</code> has <code>vm_helper</code>, the path of <code>hostside-vm</code>, where
 Linux's has <code>jailer</code> and <code>firecracker</code>, and each refuses the other's.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>what holds it</th><th>on Linux</th><th>on a Mac</th></tr></thead><tbody><tr><td>who a guest's VMM is</td><td>a uid of its own, in the jailer's chroot</td><td>a uid of its own, in a Seatbelt profile that names its disks and its three sockets</td></tr><tr><td>the proxy and the front</td><td>a uid of its own, no capabilities, <code>no_new_privs</code></td><td>a uid of its own, in a Seatbelt profile</td></tr><tr><td>memory</td><td><code>memory.max</code></td><td><code>taskpolicy -m</code>: the kernel kills what passes it. A page that the guest and a device both touched counts twice, so the VMM's limit there is twice the guest's memory and overhead; the runner's look (below) counts each page once, and holds it to the guest's memory and overhead</td></tr><tr><td>CPU, tasks</td><td><code>cpu.max</code>, <code>pids.max</code></td><td>the runner looks four times a second and kills what over ten seconds used more than its guest's CPUs and two for the devices (two in all for the proxy and the front), or, for a VMM, has more threads than its guest's CPUs and 32 (64 in all for the proxy and the front): it bounds how long, not how much at once.</td></tr><tr><td>the disk's size</td><td>Firecracker, in its jail</td><td><code>RLIMIT_FSIZE</code>, set before the VMM starts, and the same look</td></tr><tr><td>the runner's end</td><td>the parent-death signal, the unit's cgroup</td><td>the VMM holds a pipe of the runner's, and ends with it</td></tr><tr><td>what a dead runner left</td><td>its cgroups are killed</td><td>every process of the slots' uids is</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>what holds it</th><th>on Linux</th><th>on a Mac</th></tr></thead><tbody><tr><td>who a guest's VMM is</td><td>a uid of its own, in the jailer's chroot</td><td>a uid of its own, in a Seatbelt profile that names its disks and its three sockets</td></tr><tr><td>the proxy and the front</td><td>a uid of its own, no capabilities, <code>no_new_privs</code></td><td>a uid of its own, in a Seatbelt profile</td></tr><tr><td>memory</td><td><code>memory.high</code>, <code>memory.max</code></td><td><code>taskpolicy -m</code>: the kernel kills what passes it. A page that the guest and a device both touched counts twice, so the VMM's limit there is twice the guest's memory and overhead; the runner's look (below) counts each page once, and holds it to the guest's memory and overhead</td></tr><tr><td>CPU, tasks</td><td><code>cpu.max</code>, <code>pids.max</code></td><td>the runner looks four times a second and kills what over ten seconds used more than its guest's CPUs and two for the devices (two in all for the proxy and the front), or, for a VMM, has more threads than its guest's CPUs and 32 (64 in all for the proxy and the front): it bounds how long, not how much at once.</td></tr><tr><td>the disk's size</td><td>Firecracker, in its jail</td><td><code>RLIMIT_FSIZE</code>, set before the VMM starts, and the same look</td></tr><tr><td>the runner's end</td><td>the parent-death signal, the unit's cgroup</td><td>the VMM holds a pipe of the runner's, and ends with it</td></tr><tr><td>what a dead runner left</td><td>its cgroups are killed</td><td>every process of the slots' uids is</td></tr></tbody></table></div>
 <p>The guests' directories are in <code>&lt;state_dir&gt;.vm</code>, beside the state directory and on its volume, and each guest's uid must be
 able to walk there and to <code>vm_helper</code>; <code>--check-config</code> says which directory is shut. The state directory stays <code>0700</code>.</p>
 <p><strong>One runner for its uids.</strong> A starting runner ends whatever runs under its slots' uids, so it first takes a lock on all of
@@ -1242,10 +1242,22 @@ guest's turn first records its own reason: <code>halt</code>, <code>deadline</co
 <pre tabindex="0"><code>jailer --id &lt;id&gt; --exec-file &lt;firecracker&gt; --uid &lt;vm uid&gt; --gid &lt;vm uid&gt;
        --chroot-base-dir &lt;state_dir&gt;/jail --cgroup-version 2
        --parent-cgroup &lt;own cgroup, relative&gt;/guests
+       --cgroup memory.high=&lt;memory.max less an eighth of vmm_overhead_mib; see below&gt;
        --cgroup memory.max=&lt;mem_mib + vmm_overhead_mib&gt; --cgroup pids.max=64
        --resource-limit fsize=&lt;admitted disk size in bytes&gt;
        -- --config-file /vm.json --no-api
 </code></pre>
+<p>The guest's cgroup also holds the host's page cache for its disk. A guest
+that has touched all of its memory leaves only <code>vmm_overhead_mib</code> for that,
+and a burst of writes fills it with pages that must reach the disk before
+they can be dropped. At <code>memory.high</code> the writer waits for the disk. Without
+it, a host kernel with the multi-gen LRU (<code>/sys/kernel/mm/lru_gen/enabled</code>)
+and a busy disk killed such a guest, however much memory the host had free.
+<code>vmm_overhead_mib</code> must also hold what cannot be dropped: the host's page
+tables, 4 MiB for each GiB of the guest, and up to 16 MiB for Firecracker
+and the kernel. <code>memory.high</code> is never below that, since it would slow the
+guest for good. With the default of 128 the wait shrinks from 24 GiB of
+guest memory and is gone at 28: raise the overhead for such guests.</p>
 <p>Not <code>--daemonize</code> (it would send the console to <code>/dev/null</code>). Stdin is a
 pipe the runner holds open and never writes to (Firecracker v1.18 takes a
 tty or a FIFO alone as serial input and simply ignores a pipe: nothing is
@@ -1480,8 +1492,8 @@ process, the clock and the deadline, so a guest that ends on its own is
 the guest's cgroup is removed, the runner reads <code>oom_kill</code> from the cgroup's
 <code>memory.events</code>. Only the guest's Firecracker runs there. A count of 1 or
 more makes the <code>crash</code> an <code>out_of_memory</code>. The file is hierarchical, so a
-kill for the guest's own <code>memory.max</code> counts, and so does a kill for the
-unit's <code>MemoryMax</code>. No other reason changes: a stop whose halt the guest
+kill for the guest's own <code>memory.max</code> counts, even with memory free on the
+host, and so does a kill for the unit's <code>MemoryMax</code>. No other reason changes: a stop whose halt the guest
 answered stays <code>halt</code>, and a grace run out stays <code>killed</code>. A count that
 cannot be read (no file, no line, a number that does not parse) leaves
 <code>crash</code>: never a guess. The guest's own OOM killer, inside the VM, is not this:

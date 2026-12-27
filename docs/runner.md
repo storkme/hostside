@@ -727,7 +727,7 @@ Linux's has `jailer` and `firecracker`, and each refuses the other's.
 |---|---|---|
 | who a guest's VMM is | a uid of its own, in the jailer's chroot | a uid of its own, in a Seatbelt profile that names its disks and its three sockets |
 | the proxy and the front | a uid of its own, no capabilities, `no_new_privs` | a uid of its own, in a Seatbelt profile |
-| memory | `memory.max` | `taskpolicy -m`: the kernel kills what passes it. A page that the guest and a device both touched counts twice, so the VMM's limit there is twice the guest's memory and overhead; the runner's look (below) counts each page once, and holds it to the guest's memory and overhead |
+| memory | `memory.high`, `memory.max` | `taskpolicy -m`: the kernel kills what passes it. A page that the guest and a device both touched counts twice, so the VMM's limit there is twice the guest's memory and overhead; the runner's look (below) counts each page once, and holds it to the guest's memory and overhead |
 | CPU, tasks | `cpu.max`, `pids.max` | the runner looks four times a second and kills what over ten seconds used more than its guest's CPUs and two for the devices (two in all for the proxy and the front), or, for a VMM, has more threads than its guest's CPUs and 32 (64 in all for the proxy and the front): it bounds how long, not how much at once. |
 | the disk's size | Firecracker, in its jail | `RLIMIT_FSIZE`, set before the VMM starts, and the same look |
 | the runner's end | the parent-death signal, the unit's cgroup | the VMM holds a pipe of the runner's, and ends with it |
@@ -1285,10 +1285,23 @@ does not outlive its proxy**: a proxy that ends while its
    jailer --id <id> --exec-file <firecracker> --uid <vm uid> --gid <vm uid>
           --chroot-base-dir <state_dir>/jail --cgroup-version 2
           --parent-cgroup <own cgroup, relative>/guests
+          --cgroup memory.high=<memory.max less an eighth of vmm_overhead_mib; see below>
           --cgroup memory.max=<mem_mib + vmm_overhead_mib> --cgroup pids.max=64
           --resource-limit fsize=<admitted disk size in bytes>
           -- --config-file /vm.json --no-api
    ```
+
+   The guest's cgroup also holds the host's page cache for its disk. A guest
+   that has touched all of its memory leaves only `vmm_overhead_mib` for that,
+   and a burst of writes fills it with pages that must reach the disk before
+   they can be dropped. At `memory.high` the writer waits for the disk. Without
+   it, a host kernel with the multi-gen LRU (`/sys/kernel/mm/lru_gen/enabled`)
+   and a busy disk killed such a guest, however much memory the host had free.
+   `vmm_overhead_mib` must also hold what cannot be dropped: the host's page
+   tables, 4 MiB for each GiB of the guest, and up to 16 MiB for Firecracker
+   and the kernel. `memory.high` is never below that, since it would slow the
+   guest for good. With the default of 128 the wait shrinks from 24 GiB of
+   guest memory and is gone at 28: raise the overhead for such guests.
 
    Not `--daemonize` (it would send the console to `/dev/null`). Stdin is a
    pipe the runner holds open and never writes to (Firecracker v1.18 takes a
@@ -1541,8 +1554,8 @@ process, the clock and the deadline, so a guest that ends on its own is
 the guest's cgroup is removed, the runner reads `oom_kill` from the cgroup's
 `memory.events`. Only the guest's Firecracker runs there. A count of 1 or
 more makes the `crash` an `out_of_memory`. The file is hierarchical, so a
-kill for the guest's own `memory.max` counts, and so does a kill for the
-unit's `MemoryMax`. No other reason changes: a stop whose halt the guest
+kill for the guest's own `memory.max` counts, even with memory free on the
+host, and so does a kill for the unit's `MemoryMax`. No other reason changes: a stop whose halt the guest
 answered stays `halt`, and a grace run out stays `killed`. A count that
 cannot be read (no file, no line, a number that does not parse) leaves
 `crash`: never a guess. The guest's own OOM killer, inside the VM, is not this:

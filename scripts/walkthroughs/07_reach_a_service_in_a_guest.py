@@ -5,27 +5,30 @@ The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
 `Connection: upgrade` and `Upgrade: hostside-stream` on the client's socket answers 101, and from there the connection is raw
 bytes both ways, one connection to the service. The walkthrough writes a plain HTTP/1.0 GET to it and reads the answer with
-a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
+a bound on the bytes (a stream is not byte-capped), then puts `hostside forward` in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
 client's half-close has to travel (the broker sends the guest a finish), so the walkthrough sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
     python3 scripts/walkthroughs/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+`hostside` is the one in $HOSTSIDE_BIN_DIR, as the stack's binaries are, else target/release's, else the one on the PATH.
 """
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from wlib import Unix, expect, open_stack, request, say
 
 stack = open_stack()
 PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
-FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hostside_forward.py")
+BUILT = os.path.join(os.environ.get("HOSTSIDE_BIN_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "target", "release"), "hostside")
+HOSTSIDE = BUILT if os.path.exists(BUILT) else shutil.which("hostside")
+expect(HOSTSIDE, "the `hostside` command is there, for its `forward`", f"neither {BUILT} nor one on the PATH")
 UPGRADE = {"Connection": "upgrade", "Upgrade": "hostside-stream"}
 N = 256 * 256                                                          # the half-close check's bytes: 64 KiB, every value 256 times
 PAYLOAD = bytes(range(256)) * 256
@@ -167,23 +170,23 @@ with stack.sandbox(task="walkthrough-service") as sb:                 # deny-all
         expect(st == 403 and code == "broker_refused", "the broker: a Unix socket outside /run/ and /work/", f"{st} {out}")
         say(f"  {st} {out}")
 
-        say("\nthrough scripts/hostside_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
+        say("\nthrough `hostside forward`, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
         with tempfile.TemporaryDirectory() as tmp:
             listen, log, tcp_log = os.path.join(tmp, "forward.sock"), os.path.join(tmp, "forwarder.log"), os.path.join(tmp, "forwarder-tcp.log")
-            fwd = [sys.executable, FORWARDER, "--sock", stack.api_sock, "--sandbox", sb.name]
-            for where, why in (("0.0.0.0:0", "a loopback address only"), ("127.0.0.1:70000", "a port 0..65535")):
-                r = subprocess.run(fwd + ["--port", str(PORT), "--listen-tcp", where], capture_output=True, text=True)
+            fwd = [HOSTSIDE, "--sock", stack.api_sock, "forward", sb.name]
+            for where, why in (("0.0.0.0:0", "a loopback address only"), ("127.0.0.1:70000", "a port 0-65535")):
+                r = subprocess.run(fwd + [str(PORT), "--listen-tcp", where], capture_output=True, text=True)
                 expect(r.returncode != 0 and why in r.stderr, f"the forwarder itself refuses to listen on {where}", r.stderr.strip()[-200:])
             with open(log, "w") as out:
-                p = subprocess.Popen(fwd + ["--port", str(PORT), "--listen-unix", listen], stdout=out, stderr=subprocess.STDOUT)
+                p = subprocess.Popen(fwd + [str(PORT), "--listen-unix", listen], stdout=out, stderr=subprocess.STDOUT)
             # The second listens on TCP, port 0: the system picks the port, and the forwarder's log says which. localhost,
             # in any case, is 127.0.0.1.
             with open(tcp_log, "w") as out:
-                q = subprocess.Popen(fwd + ["--port", str(PORT + 1), "--listen-tcp", "LOCALHOST:0"], stdout=out, stderr=subprocess.STDOUT)
+                q = subprocess.Popen(fwd + [str(PORT + 1), "--listen-tcp", "LOCALHOST:0"], stdout=out, stderr=subprocess.STDOUT)
             try:
                 for _ in range(100):                              # each says where it listens once it listens
                     text, text_unix = open(tcp_log).read(), open(log).read()
-                    m = re.search(r"^hostside_forward\.py: 127\.0\.0\.1:(\d+) -> ", text, re.M)
+                    m = re.search(r"\b127\.0\.0\.1:(\d+) -> ", text, re.M)
                     if (m and f"{listen} -> " in text_unix) or p.poll() is not None or q.poll() is not None:
                         break
                     time.sleep(0.1)

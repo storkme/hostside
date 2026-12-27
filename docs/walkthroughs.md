@@ -8,8 +8,8 @@ is not checked by anything. Walkthrough 6 is opt-in and apart: it makes real req
 so `run_all.py` never runs it and it does nothing unless it is started on purpose.
 
 The scripts need the held stack below. The steps of walkthroughs 6 and 7 do not need its grants, though: on an ordinary client with no grants
-they work as `hostside` commands (`hostside new`, `hostside profile`, `hostside run`; and `hostside forward BOX PORT`, which does what
-`scripts/hostside_forward.py` does in walkthrough 7), within the client's own size limits, which may be smaller than the 2 vCPUs, 4 GB and 24 GB disk walkthrough 6 asks for.
+they work as `hostside` commands (`hostside new`, `hostside profile`, `hostside run`; and `hostside forward BOX PORT`, which
+walkthrough 7 runs too), within the client's own size limits, which may be smaller than the 2 vCPUs, 4 GB and 24 GB disk walkthrough 6 asks for.
 
 The names the walkthroughs use (`jira.mcp`, `tools.mcp`, the grant sets `read`, `work`, `tools`, `think`, `agent`) are
 the held stack's own, not a recommended interface; a deployment names its own. The held stack itself is described in
@@ -540,7 +540,7 @@ client's socket answers `101`, and from there the connection is raw bytes in bot
 The walkthrough writes a plain HTTP/1.0 request to it, ends its half, and reads the answer with a bound on the bytes.
 Then a second service, on another port, that reads until EOF and answers with the count of bytes it read: the walkthrough
 sends N bytes, ends its half, and expects N back, which shows that the client's half-close reached the service (the
-broker sends the guest a finish). Then [scripts/hostside_forward.py](../scripts/hostside_forward.py) listens on a socket of its
+broker sends the guest a finish). Then `hostside forward` ([cli.md](cli.md)) listens on a socket of its
 own and opens a stream per connection, so an ordinary client (curl, a browser, a database client) uses the service
 without knowing the broker is there: two requests over its Unix socket, and the half-close check once more over its
 TCP one (port 0: the system's pick, which its log says). It waits for the services to listen with a check command in
@@ -557,27 +557,30 @@ The service is `python3 -m http.server` on the guest's own loopback (127.0.0.1:8
 serving a file under /work. The host reaches it through the broker: POST /v1/sandboxes/<name>/stream?port=8080 with
 `Connection: upgrade` and `Upgrade: hostside-stream` on the client's socket answers 101, and from there the connection is raw
 bytes both ways, one connection to the service. The walkthrough writes a plain HTTP/1.0 GET to it and reads the answer with
-a bound on the bytes (a stream is not byte-capped), then puts scripts/hostside_forward.py in front of the same service for an
+a bound on the bytes (a stream is not byte-capped), then puts `hostside forward` in front of the same service for an
 ordinary client. A second service, on another port, reads until EOF and answers with the count of bytes it read: the
 client's half-close has to travel (the broker sends the guest a finish), so the walkthrough sends N bytes, ends its half,
 and expects N back, directly and through the forwarder. The sandbox is on deny-all, the default profile, with no
 grants: the service has the sandbox's network, which is none.
     python3 scripts/walkthroughs/07_reach_a_service_in_a_guest.py --dir "$HOSTSIDE_HOLD_DIR"
+`hostside` is the one in $HOSTSIDE_BIN_DIR, as the stack's binaries are, else target/release's, else the one on the PATH.
 """
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from wlib import Unix, expect, open_stack, request, say
 
 stack = open_stack()
 PORT, TEXT, LIMIT = 8080, "hello from inside the sandbox\n", 65536   # LIMIT: the most this client reads of a service it does not trust
-FORWARDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hostside_forward.py")
+BUILT = os.path.join(os.environ.get("HOSTSIDE_BIN_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "target", "release"), "hostside")
+HOSTSIDE = BUILT if os.path.exists(BUILT) else shutil.which("hostside")
+expect(HOSTSIDE, "the `hostside` command is there, for its `forward`", f"neither {BUILT} nor one on the PATH")
 UPGRADE = {"Connection": "upgrade", "Upgrade": "hostside-stream"}
 N = 256 * 256                                                          # the half-close check's bytes: 64 KiB, every value 256 times
 PAYLOAD = bytes(range(256)) * 256
@@ -719,23 +722,23 @@ with stack.sandbox(task="walkthrough-service") as sb:                 # deny-all
         expect(st == 403 and code == "broker_refused", "the broker: a Unix socket outside /run/ and /work/", f"{st} {out}")
         say(f"  {st} {out}")
 
-        say("\nthrough scripts/hostside_forward.py, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
+        say("\nthrough `hostside forward`, as an ordinary client (http.client over its Unix socket; a socket over its TCP one):")
         with tempfile.TemporaryDirectory() as tmp:
             listen, log, tcp_log = os.path.join(tmp, "forward.sock"), os.path.join(tmp, "forwarder.log"), os.path.join(tmp, "forwarder-tcp.log")
-            fwd = [sys.executable, FORWARDER, "--sock", stack.api_sock, "--sandbox", sb.name]
-            for where, why in (("0.0.0.0:0", "a loopback address only"), ("127.0.0.1:70000", "a port 0..65535")):
-                r = subprocess.run(fwd + ["--port", str(PORT), "--listen-tcp", where], capture_output=True, text=True)
+            fwd = [HOSTSIDE, "--sock", stack.api_sock, "forward", sb.name]
+            for where, why in (("0.0.0.0:0", "a loopback address only"), ("127.0.0.1:70000", "a port 0-65535")):
+                r = subprocess.run(fwd + [str(PORT), "--listen-tcp", where], capture_output=True, text=True)
                 expect(r.returncode != 0 and why in r.stderr, f"the forwarder itself refuses to listen on {where}", r.stderr.strip()[-200:])
             with open(log, "w") as out:
-                p = subprocess.Popen(fwd + ["--port", str(PORT), "--listen-unix", listen], stdout=out, stderr=subprocess.STDOUT)
+                p = subprocess.Popen(fwd + [str(PORT), "--listen-unix", listen], stdout=out, stderr=subprocess.STDOUT)
             # The second listens on TCP, port 0: the system picks the port, and the forwarder's log says which. localhost,
             # in any case, is 127.0.0.1.
             with open(tcp_log, "w") as out:
-                q = subprocess.Popen(fwd + ["--port", str(PORT + 1), "--listen-tcp", "LOCALHOST:0"], stdout=out, stderr=subprocess.STDOUT)
+                q = subprocess.Popen(fwd + [str(PORT + 1), "--listen-tcp", "LOCALHOST:0"], stdout=out, stderr=subprocess.STDOUT)
             try:
                 for _ in range(100):                              # each says where it listens once it listens
                     text, text_unix = open(tcp_log).read(), open(log).read()
-                    m = re.search(r"^hostside_forward\.py: 127\.0\.0\.1:(\d+) -> ", text, re.M)
+                    m = re.search(r"\b127\.0\.0\.1:(\d+) -> ", text, re.M)
                     if (m and f"{listen} -> " in text_unix) or p.poll() is not None or q.poll() is not None:
                         break
                     time.sleep(0.1)
@@ -780,8 +783,8 @@ the reserved directories `/run/hostside` and `/work/.sb`, with anything under th
 `/run/hostside/cap.sock`, the guest's end of every capability call; `/work/.sb` is the agent's too, root's `0700`, where
 uploads are staged, the overlay's upper lives and commands keep their logs); and a Unix socket outside `/run/` and
 `/work/`, `403 broker_refused`. The guest's agent: a port nothing listens on, which comes back `502 broker_upstream`
-(`could not connect to the guest target`: the agent's `io_error`, a failure of the guest, not a refusal). And the
-forwarder itself: a listener on anything but loopback, or on a port no TCP has.
+(`could not connect to the guest target`: the agent's `io_error`, a failure of the guest, not a refusal). And
+`hostside forward` itself: a listener on anything but loopback, or on a port no TCP has.
 
 **Limits.** A stream is opened by the host, and only by a caller of the client's own socket: the guest cannot open
 one toward the host (its ways out are its proxy, by name, under its profile, and, where it has grants,

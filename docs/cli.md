@@ -1952,8 +1952,7 @@ The limits:
 **`forward BOX TARGET [--listen-tcp ADDR | --listen-unix PATH]`**: a local
 listener whose every connection is a stream of its own (`POST …/stream`) to
 `TARGET` in the sandbox: a TCP port on the guest's loopback (neither 1080 nor
-2500), or a Unix socket's path under `/work/` or `/run/`. It does what
-[scripts/hostside_forward.py](../scripts/hostside_forward.py) does: half-close travels
+2500), or a Unix socket's path under `/work/` or `/run/`. Half-close travels
 both ways, and both sockets are closed however a stream ends. Anyone who can
 connect to the listener reaches the service, so `--listen-tcp` takes loopback
 addresses alone (`127.0.0.1:PORT`, `[::1]:PORT`, `localhost`; port 0 picks

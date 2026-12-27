@@ -423,11 +423,12 @@ async fn a_shorter_put_wakes_the_waiters_to_the_new_time() {
     // And a longer one keeps them waiting: they read the new end, not the old.
     let h = start_ctl().await;
     h.app.set_wait_recheck_interval(Duration::from_secs(3600));
-    assert_eq!(put(&h, json!({"for_secs": 1})).await.status, 200);
+    // Not 1: the end is kept in whole seconds, so that could be over before the create is queued.
+    assert_eq!(put(&h, json!({"for_secs": 3})).await.status, 200);
     let waiter = spawn_create(&h, "assistant", json!({"wait_ms": 600000}));
     wait_queued(&h, 1).await;
     assert_eq!(put(&h, json!({"for_secs": 3600})).await.status, 200);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     assert!(!waiter.is_finished(), "the end moved out, and the waiter is still waiting");
     assert_eq!(boots(&h), 0);
     off(&h).await;

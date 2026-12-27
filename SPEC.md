@@ -418,7 +418,7 @@ answer, the list, a show and `/v1/status`.
   `gone`. **Create returns 201 only once the guest runs** and its workspace
   is ready (the runner answers once the agent said `ready`), so `starting`
   shows only in list and status while a create is in flight.
-- `stopped_reason` says why a `stopped` sandbox is stopped, and is `null` in
+- `stopped_reason` (from 0.7.0) says why a `stopped` sandbox is stopped, and is `null` in
   every other status (a `gone` sandbox's included). It is in every object: a
   create's, a get, the list, `/v1/status` and a stop's answer. Its words are
   those of the `stopped` notice's `reason` (*Notices*): `timeout`, `idle`,
@@ -953,7 +953,7 @@ the key has neither key and every key below, as before.
 
 ```json
 {
-  "version": "0.6.0",
+  "version": "0.7.0",
   "commit": "7d36640",
   "arch": "x86_64",
   "base": "<64 hex>",

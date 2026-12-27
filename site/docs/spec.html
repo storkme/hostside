@@ -445,7 +445,7 @@ answer, the list, a show and <code>/v1/status</code>.</p>
 <code>gone</code>. <strong>Create returns 201 only once the guest runs</strong> and its workspace
 is ready (the runner answers once the agent said <code>ready</code>), so <code>starting</code>
 shows only in list and status while a create is in flight.</li>
-<li><code>stopped_reason</code> says why a <code>stopped</code> sandbox is stopped, and is <code>null</code> in
+<li><code>stopped_reason</code> (from 0.7.0) says why a <code>stopped</code> sandbox is stopped, and is <code>null</code> in
 every other status (a <code>gone</code> sandbox's included). It is in every object: a
 create's, a get, the list, <code>/v1/status</code> and a stop's answer. Its words are
 those of the <code>stopped</code> notice's <code>reason</code> (<em>Notices</em>): <code>timeout</code>, <code>idle</code>,
@@ -935,7 +935,7 @@ own hosts</em>), and leaves out
 <code>profile_rule</code> and each cap it has no limit of its own for; a client without
 the key has neither key and every key below, as before.</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span>
-  <span class="hl-key">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0.6.0"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0.7.0"</span><span class="hl-punct">,</span>
   <span class="hl-key">"commit"</span><span class="hl-punct">:</span> <span class="hl-string">"7d36640"</span><span class="hl-punct">,</span>
   <span class="hl-key">"arch"</span><span class="hl-punct">:</span> <span class="hl-string">"x86_64"</span><span class="hl-punct">,</span>
   <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span>

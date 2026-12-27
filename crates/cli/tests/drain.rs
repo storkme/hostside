@@ -175,7 +175,9 @@ async fn wait_returns_when_nothing_runs_any_more_and_stops_nothing() {
 async fn wait_exits_non_zero_when_the_time_runs_out_first() {
     let h = start_ctl().await;
     let a = h.create("assistant", json!({})).await;
-    let o = hs(&h.csock(), &["drain", "--wait", "--for", "1s"]).await;
+    // The broker keeps the end in whole seconds, so a drain may end up to a second early: with 1s
+    // it can be over before its first answer.
+    let o = hs(&h.csock(), &["drain", "--wait", "--for", "3s"]).await;
     assert_eq!(o.code, 1, "{o:?}");
     assert!(o.stderr.contains("the switch is off") && o.stderr.contains("with 1 still running") && o.stderr.contains("nothing was stopped"), "{o:?}");
     assert!(o.stdout.contains("1 still running"), "{o:?}");

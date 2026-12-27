@@ -522,9 +522,28 @@ dir_has_unmanaged() {
     has_other_entries "$1" "${names[@]}"
 }
 
+# The programs this script installs under /opt, in the order it installs them. This list and
+# PATH_LINKS are the only ones: the checks before an install, the scan for an earlier one, the
+# install and the uninstall all go by them. Each is target/release's program of the same name,
+# but for Firecracker's two, jailer and firecracker.
+OPT_DIRS=(/opt/hostside /opt/hostside-runner /opt/hostside-gateway)
+OPT_PROGRAMS=(
+    /opt/hostside/hostsided
+    /opt/hostside/hostside-check
+    /opt/hostside-runner/hostside-runner
+    /opt/hostside-runner/hostside-proxy
+    /opt/hostside-runner/hostside-gateway-front
+    /opt/hostside-runner/jailer
+    /opt/hostside-runner/firecracker
+    /opt/hostside-gateway/hostside-gateway
+)
 # The programs this script puts on PATH in /usr/local/bin, each with its own checksum record
 # in /usr/local/lib/hostside (NAME.sha256).
 PATH_LINKS=(hostside hostside-check)
+
+# Every program's path, and the names of the checksum records.
+PROGRAMS=("${OPT_PROGRAMS[@]}" "${PATH_LINKS[@]/#//usr/local/bin/}")
+PATH_RECORDS=("${PATH_LINKS[@]/%/.sha256}")
 
 # True when /usr/local/bin/NAME ($1) is the one this script installed: the record exists as a
 # regular file (not a symlink), its hash equals the binary's, and the binary itself is a regular
@@ -2238,8 +2257,11 @@ run_install() {
         problems+=("missing required command: sha256sum")
     fi
 
-    local bin
-    for bin in hostsided hostside-runner hostside-proxy hostside-gateway-front hostside-gateway hostside-check hostside; do
+    # Each program cargo builds, once. No pipeline: one that failed would check nothing.
+    local bin seen=" jailer firecracker "
+    for bin in "${PROGRAMS[@]##*/}"; do
+        case "$seen" in *" ${bin} "*) continue ;; esac
+        seen+="${bin} "
         if [ ! -f "${target_release}/${bin}" ]; then
             if [ -n "$RELEASE_VERSION" ]; then
                 problems+=("the download is incomplete: ${target_release}/${bin} is not there; unpack it again")
@@ -2342,16 +2364,7 @@ run_install() {
         /etc/systemd/system/hostsided.service \
         /etc/systemd/system/hostside-runner.service \
         /etc/systemd/system/hostside-gateway.service \
-        /opt/hostside/hostsided \
-        /opt/hostside/hostside-check \
-        /opt/hostside-runner/hostside-runner \
-        /opt/hostside-runner/hostside-proxy \
-        /opt/hostside-runner/hostside-gateway-front \
-        /opt/hostside-runner/jailer \
-        /opt/hostside-runner/firecracker \
-        /opt/hostside-gateway/hostside-gateway \
-        /usr/local/bin/hostside \
-        /usr/local/bin/hostside-check \
+        "${PROGRAMS[@]}" \
         /etc/sysusers.d/hostside.conf \
         /etc/tmpfiles.d/hostside.conf \
         /etc/tmpfiles.d/hostside-gateway.conf \
@@ -2469,18 +2482,15 @@ run_install() {
     fi
 
     # 2. Binaries (always upgraded in place).
-    ensure_dir 0755 root root /opt/hostside
-    ensure_dir 0755 root root /opt/hostside-runner
-    ensure_dir 0755 root root /opt/hostside-gateway
-    ensure_dir 0755 root root /usr/local/bin
-    install_upgrade 0755 "${target_release}/hostsided" /opt/hostside/hostsided
-    install_upgrade 0755 "${target_release}/hostside-check" /opt/hostside/hostside-check
-    install_upgrade 0755 "${target_release}/hostside-runner" /opt/hostside-runner/hostside-runner
-    install_upgrade 0755 "${target_release}/hostside-proxy" /opt/hostside-runner/hostside-proxy
-    install_upgrade 0755 "${target_release}/hostside-gateway-front" /opt/hostside-runner/hostside-gateway-front
-    install_upgrade 0755 "${fc_dir}/jailer-${FC_VERSION}-${FC_ARCH}" /opt/hostside-runner/jailer
-    install_upgrade 0755 "${fc_dir}/firecracker-${FC_VERSION}-${FC_ARCH}" /opt/hostside-runner/firecracker
-    install_upgrade 0755 "${target_release}/hostside-gateway" /opt/hostside-gateway/hostside-gateway
+    for p in "${OPT_DIRS[@]}" /usr/local/bin; do
+        ensure_dir 0755 root root "$p"
+    done
+    for p in "${OPT_PROGRAMS[@]}"; do
+        case "$p" in
+            */jailer | */firecracker) install_upgrade 0755 "${fc_dir}/${p##*/}-${FC_VERSION}-${FC_ARCH}" "$p" ;;
+            *) install_upgrade 0755 "${target_release}/${p##*/}" "$p" ;;
+        esac
+    done
     for name in "${PATH_LINKS[@]}"; do
         case " ${foreign_links} " in
             *" ${name} "*)
@@ -2674,18 +2684,8 @@ run_uninstall() {
         hostside-runner.service
     )
     local managed_files=(
-        /opt/hostside/hostsided
-        /opt/hostside/hostside-check
-        /opt/hostside-runner/hostside-runner
-        /opt/hostside-runner/hostside-proxy
-        /opt/hostside-runner/hostside-gateway-front
-        /opt/hostside-runner/jailer
-        /opt/hostside-runner/firecracker
-        /opt/hostside-gateway/hostside-gateway
-        /usr/local/bin/hostside
-        /usr/local/bin/hostside-check
-        /usr/local/lib/hostside/hostside.sha256
-        /usr/local/lib/hostside/hostside-check.sha256
+        "${PROGRAMS[@]}"
+        "${PATH_RECORDS[@]/#//usr/local/lib/hostside/}"
         /etc/systemd/system/hostsided.service
         /etc/systemd/system/hostside-runner.service
         /etc/systemd/system/hostside-gateway.service
@@ -2693,18 +2693,17 @@ run_uninstall() {
         /etc/tmpfiles.d/hostside-gateway.conf
         /etc/sysusers.d/hostside.conf
     )
-    local managed_opt_dirs=(
-        /opt/hostside
-        /opt/hostside-runner
-        /opt/hostside-gateway
-    )
+    local managed_opt_dirs=("${OPT_DIRS[@]}")
     # The managed files in each of them, space-separated, in the same order: the
     # directory goes once nothing else is in it.
-    local managed_opt_names=(
-        "hostsided hostside-check"
-        "hostside-runner hostside-proxy hostside-gateway-front jailer firecracker"
-        "hostside-gateway"
-    )
+    local managed_opt_names=() dir names p
+    for dir in "${OPT_DIRS[@]}"; do
+        names=""
+        for p in "${OPT_PROGRAMS[@]}"; do
+            if [ "${p%/*}" = "$dir" ]; then names+="${p##*/} "; fi
+        done
+        managed_opt_names+=("$names")
+    done
     local kept_paths=(
         /etc/hostside
         /etc/hostside-gateway
@@ -2744,9 +2743,9 @@ run_uninstall() {
         # The inner links first, the files of an old install, then the links that stand for its directories.
         managed_files+=(/opt/hostside/sandbox-broker /opt/hostside-runner/sb-runner /opt/hostside-runner/sb-proxy
             /opt/hostside-runner/sb-cap-front /opt/hostside-gateway/sb-cap)
-        managed_opt_names[0]="hostsided hostside-check sandbox-broker"
-        managed_opt_names[1]="hostside-runner hostside-proxy hostside-gateway-front jailer firecracker sb-runner sb-proxy sb-cap-front"
-        managed_opt_names[2]="hostside-gateway sb-cap"
+        managed_opt_names[0]+="sandbox-broker"
+        managed_opt_names[1]+="sb-runner sb-proxy sb-cap-front"
+        managed_opt_names[2]+="sb-cap"
         managed_files+=("${OLD_FILES[@]}" /etc/tmpfiles.d/hostside-compat.conf)
         for cpath in /opt/sandbox-broker /opt/sb-runner /opt/sb-cap; do
             if [ -L "${ROOT}${cpath}" ]; then
@@ -2805,7 +2804,7 @@ run_uninstall() {
             purge_plan+=("${dst} (if empty)")
         fi
         dst="${ROOT}/usr/local/lib/hostside"
-        if [ -d "$dst" ] && [ ! -L "$dst" ] && ! dir_has_unmanaged "$dst" "hostside.sha256 hostside-check.sha256"; then
+        if [ -d "$dst" ] && [ ! -L "$dst" ] && ! dir_has_unmanaged "$dst" "${PATH_RECORDS[*]}"; then
             purge_plan+=("${dst} (if empty)")
         fi
         for rel in "${kept_paths[@]}" "${runtime_dirs[@]}"; do
@@ -2946,7 +2945,7 @@ run_uninstall() {
         if [ "$DRY_RUN" -eq 1 ]; then
             printf '[dry-run] rmdir %s (if empty)\n' "$dst"
         fi
-        if dir_has_unmanaged "$dst" "hostside.sha256 hostside-check.sha256"; then
+        if dir_has_unmanaged "$dst" "${PATH_RECORDS[*]}"; then
             kept_nonempty_dirs+=("$dst")
         elif [ "$DRY_RUN" -eq 0 ] && ! rmdir "$dst" 2>/dev/null; then
             kept_nonempty_dirs+=("$dst")

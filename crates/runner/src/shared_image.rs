@@ -409,6 +409,8 @@ mod tests {
         assert_eq!(m.nlink(), 1);
         assert_eq!(m.mode() & 0o7777, 0o444);
         assert_eq!(m.uid(), crate::os::euid());
+        // APFS keeps no hole this small, and only Linux shares an image (`shares_base_image`).
+        #[cfg(target_os = "linux")]
         assert!(m.blocks() * 512 <= 2 << 20, "two chunks of data, the rest holes: {} bytes", m.blocks() * 512);
         assert_eq!(std::fs::metadata(state.join(DIR)).unwrap().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(c.path.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
@@ -534,8 +536,12 @@ mod tests {
         let hash = crate::image::sha256_file(&path).unwrap();
         let s = SharedImages::new(&dir.path().join("state"), path.clone());
         let c = s.ensure(&key("alice"), &hash, 1, later()).await.unwrap();
-        let used = std::fs::metadata(&c.path).unwrap().blocks() * 512;
-        assert!(used <= 16 * 2 * BLOCK, "a 4 KiB block a byte: {used} bytes");
+        // Not on APFS, as above.
+        #[cfg(target_os = "linux")]
+        {
+            let used = std::fs::metadata(&c.path).unwrap().blocks() * 512;
+            assert!(used <= 16 * 2 * BLOCK, "a 4 KiB block a byte: {used} bytes");
+        }
         assert_eq!(std::fs::read(&c.path).unwrap(), std::fs::read(&path).unwrap());
         // A reservation of exactly the bound is enough for the whole copy.
         let m = std::fs::metadata(&path).unwrap();

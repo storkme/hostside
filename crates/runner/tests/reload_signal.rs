@@ -64,9 +64,15 @@ fn off_host(path: &Path) -> Hashed {
     }
 }
 
+/// The programs that run a guest, as this system's file names them.
+#[cfg(target_os = "linux")]
+const VMM: &str = "jailer = \"/opt/fc/jailer\"\nfirecracker = \"/opt/fc/firecracker\"\n";
+#[cfg(target_os = "macos")]
+const VMM: &str = "vm_helper = \"/opt/hostside-runner/hostside-vm\"\n";
+
 fn text(dir: &Path, slots: u16) -> String {
     format!(
-        "listen = {{ path = {:?}, uid = \"0\" }}\nstate_dir = {:?}\njailer = \"/opt/fc/jailer\"\nfirecracker = \"/opt/fc/firecracker\"\nproxy = \"/opt/hostside-runner/hostside-proxy\"\nkernel = \"/var/lib/hostside/vmlinux\"\nimage = \"/var/lib/hostside/sandbox-base.ext4\"\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\n[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n",
+        "listen = {{ path = {:?}, uid = \"0\" }}\nstate_dir = {:?}\n{VMM}proxy = \"/opt/hostside-runner/hostside-proxy\"\nkernel = \"/var/lib/hostside/vmlinux\"\nimage = \"/var/lib/hostside/sandbox-base.ext4\"\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\n[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n",
         dir.join("run").join("api.sock"),
         dir.join("state"),
     )

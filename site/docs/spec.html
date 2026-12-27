@@ -478,7 +478,7 @@ holds on the runner. While it runs, <code>work_free_bytes</code> and
 not answer within 2 s, or within 250 ms in a list and <code>GET /v1/status</code>
 (which ask all their running guests at once, so silent ones cost the call
 250 ms together, not each).</li>
-<li><code>mem_peak_bytes</code> is the most memory the sandbox needed at once in this
+<li><code>mem_peak_bytes</code> (from 0.6.0) is the most memory the sandbox needed at once in this
 session, in bytes: the guest's total less what it had available, so files
 it had cached and could have dropped do not count. The agent looks once a
 second, so a shorter need can be missed. If the guest's kernel killed a
@@ -903,7 +903,7 @@ own hosts</em>), and leaves out
 <code>profile_rule</code> and each cap it has no limit of its own for; a client without
 the key has neither key and every key below, as before.</p>
 <pre tabindex="0"><code class="language-json"><span class="hl-punct">{</span>
-  <span class="hl-key">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0.5.0"</span><span class="hl-punct">,</span>
+  <span class="hl-key">"version"</span><span class="hl-punct">:</span> <span class="hl-string">"0.6.0"</span><span class="hl-punct">,</span>
   <span class="hl-key">"commit"</span><span class="hl-punct">:</span> <span class="hl-string">"7d36640"</span><span class="hl-punct">,</span>
   <span class="hl-key">"arch"</span><span class="hl-punct">:</span> <span class="hl-string">"x86_64"</span><span class="hl-punct">,</span>
   <span class="hl-key">"base"</span><span class="hl-punct">:</span> <span class="hl-string">"&lt;64 hex&gt;"</span><span class="hl-punct">,</span>

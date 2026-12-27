@@ -453,7 +453,7 @@ answer, the list, a show and `/v1/status`.
   not answer within 2 s, or within 250 ms in a list and `GET /v1/status`
   (which ask all their running guests at once, so silent ones cost the call
   250 ms together, not each).
-- `mem_peak_bytes` is the most memory the sandbox needed at once in this
+- `mem_peak_bytes` (from 0.6.0) is the most memory the sandbox needed at once in this
   session, in bytes: the guest's total less what it had available, so files
   it had cached and could have dropped do not count. The agent looks once a
   second, so a shorter need can be missed. If the guest's kernel killed a
@@ -921,7 +921,7 @@ the key has neither key and every key below, as before.
 
 ```json
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "commit": "7d36640",
   "arch": "x86_64",
   "base": "<64 hex>",

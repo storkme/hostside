@@ -1095,5 +1095,27 @@
       "content_type": "application/json",
       "status": 403
     }
+  },
+  {
+    "request": {
+      "body_json": {},
+      "client": "chatbot-a",
+      "listener": "unix",
+      "method": "POST",
+      "path": "/v1/sandboxes",
+      "query": {}
+    },
+    "response": {
+      "body_json": {
+        "error": {
+          "cap": "draining",
+          "code": "broker_quota",
+          "message": "this host starts no new sandboxes until 2026-11-08T12:00:00Z (draining); the operator says: kernel upgrade, back by 14:00",
+          "until": "2026-11-08T12:00:00Z"
+        }
+      },
+      "content_type": "application/json",
+      "status": 403
+    }
   }
 ]

@@ -92,6 +92,10 @@ impl Error {
             ("broker_quota", Some("running"), _, _) => {
                 Some("the cap is the budget group's; hostside ls lists yours; a place frees when one ends")
             }
+            // The operator's drain: not a full host. The time it ends is in the refusal's own line.
+            ("broker_quota", Some("draining"), _, _) => {
+                Some("the host's operator has stopped new sandboxes for now; give --wait DURATION (on new, resume and up) to wait until it ends")
+            }
             ("broker_quota", Some("workspaces"), _, _) => {
                 Some(
                     "a workspace is a sandbox or an environment; hostside ls and hostside environment ls list yours; removing one frees a place",

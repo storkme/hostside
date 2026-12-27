@@ -184,7 +184,8 @@ already names the step (<code>… is stopped; resume it first</code>) carries no
 running cap says it is the budget group's, that <code>hostside ls</code> lists yours,
 and that a place frees when one ends; the same cap when calls are already
 waiting for a place, or a wait ran out, at <code>--wait DURATION</code> (on <code>new</code>,
-<code>resume</code> and <code>up</code>) instead; the workspaces cap says a workspace is a sandbox
+<code>resume</code> and <code>up</code>) instead; the drain cap (<code>cap: draining</code>) says the operator has stopped new sandboxes
+for now and that <code>--wait DURATION</code> waits until it ends; the workspaces cap says a workspace is a sandbox
 or an environment, that <code>hostside ls</code> and <code>hostside environment ls</code> list
 yours, and that removing one frees a place; a CPU cap says it is the host's
 budget and the operator's to raise; a sandbox that is not there points at
@@ -301,8 +302,10 @@ on several profiles is held to the smallest of their limits. A broker from befor
 </code></pre>
 <p> It also prints your waiting creates and
 resumes (with the sandbox name for a resume), what room each waits for —
-<code>for running</code>, <code>for capacity</code>, or <code>for disk</code> when the room it lacks is the host's disks — its
-arrival time, wait deadline and how many calls are ahead of it.</p>
+<code>for running</code>, <code>for capacity</code>, <code>for disk</code> when the room it lacks is the host's disks, or <code>for draining</code> when
+the operator has stopped new sandboxes (<em>drain</em>, below) — its
+arrival time, wait deadline and how many calls are ahead of it. While the operator's drain is on it prints a
+<code>draining</code> line with the time it ends, since when, and the operator's reason; none when it is off.</p>
 <p>It prints <code>trusted  yes</code> for a trusted client (SPEC.md, <em>Trusted clients</em>) and <code>trusted  no</code> for any other. For a trusted client it prints
 a <code>profile rule</code> line only when its config writes <code>widen</code>, and each limit the client has none of its own
 for says where the limit is instead of a number: <code>the host's</code> for <code>vcpus a sandbox</code>, <code>memory a sandbox</code>, <code>disk a sandbox</code> and <code>session at most</code> (the
@@ -805,6 +808,34 @@ the one line <code>changed</code> prints, with <code>protected</code> at its end
 <pre tabindex="0"><code class="language-sh">hostside stop sw-dev-1 <span class="hl-punct">&amp;&amp;</span> hostside protect sw-dev-1
 hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
+</code></pre>
+<p><strong><code>drain [--for DURATION] [--reason TEXT] [--wait]</code></strong>, <strong><code>drain --off</code></strong>: the
+operator's switch that starts no new sandboxes, so that a host empties before an upgrade
+(SPEC.md, <em>Draining a host</em>). It is the operator's, and speaks to the broker's <em>control</em>
+socket, not yours: the socket is <code>--sock PATH</code>, else <code>$HOSTSIDE_CONTROL_SOCK</code>, and nothing
+else; <code>$HOSTSIDE_SOCK</code> is a client's socket and is never used. The path is <code>[control] listen</code>
+in the broker's config. With neither, it is a usage error (exit 2) that says both. A socket
+that is not there, or refuses, is said with its path and that either the broker is not
+running or it has no <code>[control]</code>; a client's socket given by mistake is told so (the broker
+answers 404); a broker from before the switch says it has none. It takes no <code>ssh://</code> address.</p>
+<p><code>hostside drain</code> turns it on for <code>--for</code> (a duration of whole seconds, 1s to 24h; an hour when
+left out), with <code>--reason</code> (at most 200 characters, no control characters), which every client
+sees in <code>hostside status</code> and in the refusal. A second <code>drain</code> replaces the time and the
+reason. While it is on a create and a resume that boots are refused (<code>cap: draining</code>, with
+<code>until</code>), or wait with <code>--wait DURATION</code> until it ends; sandboxes that run go on, with their
+commands, uploads, extends and stops. It ends by itself at its time, a restart of the
+broker included. <code>drain --off</code> turns it off at once; with it off already, it says so and
+exits 0. It prints a line, <code>draining until 2026-12-27T14:00:00Z (kernel upgrade); 3 running</code>,
+or <code>not draining; 0 running</code>. When a runner does not list its guests, or has not answered for a resume, the broker cannot tell what runs (<code>running</code> is <code>null</code>), and the line says <code>cannot tell what runs</code> in place of the number. With <code>--json</code>, the broker's answer as it came, <code>null</code> included.</p>
+<p>With <code>--wait</code>, it then looks every two seconds, prints <code>N still running: NAME (CLIENT), …</code> each
+time what runs changes, and exits 0 with <code>nothing runs any more</code>, only while the switch is
+on and nothing runs. It exits 1 when the answer says the switch is off before that (its time
+ran out, or another <code>drain --off</code>), and says so, with what still runs if that is known. When
+the broker cannot tell what runs it says so once, names nothing, and goes on waiting; if the
+switch ends meanwhile it exits 1. It never stops a sandbox. Ctrl-C ends the waiting and leaves the switch on. With <code>--json</code>, each answer that
+changes is one line.</p>
+<pre tabindex="0"><code class="language-sh">hostside --sock /run/hostside/control/api.sock drain --for 2h --reason <span class="hl-string">'kernel upgrade'</span> --wait
+hostside drain --off     <span class="hl-comment"># HOSTSIDE_CONTROL_SOCK is set</span>
 </code></pre>
 <p><strong><code>export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]</code></strong> and <strong><code>import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]</code></strong>: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (<code>.hsb</code>, gzip-compressed PAX tar, mode <code>0600</code>), carrying uncommitted work, coding-agent logs and installed packages. <a href="moving.html">moving.md</a> is the walk through it.</p>
 <pre tabindex="0"><code class="language-console"><span class="hl-punct">$</span> hostside stop sw-dev-4

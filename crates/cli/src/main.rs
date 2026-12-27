@@ -6,6 +6,7 @@
 mod args;
 mod bundle;
 mod dial;
+mod drain;
 mod forward;
 mod built;
 mod made;
@@ -1472,6 +1473,10 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
         let supply = BuildSupply::new(supply::Whose::Checkout(checkout_of(dir)), approval_host(g), trust.as_deref(), *allow_open_key_file, None);
         return Ok(environment_build(g, name, dir, *if_changed, *wait_ms, source.as_deref().map(hostside_client::recipe::Source::Given), g.json, &supply).await);
     }
+    // The operator's switch: the control socket, never the client's.
+    if let Cmd::Drain { for_secs, reason, wait, off } = &cmd {
+        return Ok(drain::run(g, *for_secs, reason.clone(), *wait, *off).await);
+    }
     // The caller's own file: no broker is asked (proposal 0016, `R-109`).
     if let Some(code) = on_the_callers_file(&cmd, g.json)? {
         return Ok(code);
@@ -1505,6 +1510,7 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     }
     match cmd {
         Cmd::Schema | Cmd::Completions { .. } => unreachable!("answered before a socket is looked for"),
+        Cmd::Drain { .. } => unreachable!("answered on the control socket, before a client's is looked for"),
         Cmd::Status => show!(Method::GET, "/v1/status", None, show::status),
         Cmd::Ls { quiet } => {
             let (v, bytes) = c.json(Method::GET, "/v1/sandboxes", None).await?;

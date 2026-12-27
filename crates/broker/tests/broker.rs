@@ -2645,6 +2645,7 @@ async fn status_has_the_stable_keys() {
             "client",
             "commit",
             "default_grant_set",
+            "draining",
             "grant_sets",
             "grants",
             "profile_networks",

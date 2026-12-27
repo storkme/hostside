@@ -2,6 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row as SqlRow};
 use std::collections::HashMap;
+use crate::drain::Drain;
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -145,6 +146,14 @@ CREATE TABLE IF NOT EXISTS disks_to_delete (
     runner     TEXT NOT NULL,
     since_ms   INTEGER NOT NULL,
     logs_until INTEGER
+);
+-- The operator's drain switch (SPEC.md, *Draining a host*): at most one row. Unix seconds. The
+-- switch is on while now is before `until`; a row past its time is as good as none.
+CREATE TABLE IF NOT EXISTS drain (
+    id     INTEGER PRIMARY KEY CHECK (id = 1),
+    since  INTEGER NOT NULL,
+    until  INTEGER NOT NULL,
+    reason TEXT
 );
 ";
 
@@ -700,6 +709,11 @@ pub struct Db {
     pub resuming: HashMap<i64, (String, i64)>,
     /// Open streams per row; a sandbox with any is not idle.
     pub inflight: HashMap<i64, u32>,
+    /// The drain switch's row, kept beside the table so that an admission, under this lock, reads
+    /// no file (`drain_on`). Written only with the table (`set_drain`, `clear_drain`).
+    drain: Option<Drain>,
+    /// Counts the times the switch went on: the same number twice says it was never off between.
+    drain_epoch: u64,
     /// A truncate of the write-ahead log after an env was cleared could not finish (a reader
     /// held the log): the sweep tries again each pass ([`Db::wipe_wal_owed`]).
     pub wal_owed: std::sync::atomic::AtomicBool,
@@ -891,10 +905,17 @@ impl Db {
             "INSERT INTO meta (key, value) VALUES ('build_counter', '0') ON CONFLICT (key) DO NOTHING",
             [],
         )?;
+        let drain = conn
+            .query_row("SELECT since, until, reason FROM drain WHERE id = 1", [], |r| {
+                Ok(Drain { since: r.get(0)?, until: r.get(1)?, reason: r.get(2)? })
+            })
+            .optional()?;
         Ok(Db {
             conn,
             resuming: HashMap::new(),
             inflight: HashMap::new(),
+            drain,
+            drain_epoch: 0,
             wal_owed: std::sync::atomic::AtomicBool::new(wal_owed),
             touch_waited: std::cell::Cell::new(None),
             #[cfg(feature = "test-hooks")]
@@ -1589,6 +1610,76 @@ impl Db {
         Ok(all
             .filter(|(a, _)| mine(a))
             .fold((0, 0), |(n, s), (_, v)| (n + 1, s + v)))
+    }
+
+    /// The sandboxes that run or boot now, by runner (`""` for a row with none): the rows that
+    /// say `starting` or `running`, and the resumes in flight whose rows do not say so yet. What
+    /// `active` counts, but for the runner and for every client.
+    pub fn active_by_runner(&self) -> rusqlite::Result<std::collections::BTreeMap<String, i64>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut st = self.conn.prepare(&format!("SELECT COALESCE(runner, '') FROM sandboxes WHERE {ACTIVE}"))?;
+        for runner in st.query_map([], |r| r.get::<_, String>(0))? {
+            *out.entry(runner?).or_insert(0) += 1;
+        }
+        for id in self.resuming.keys() {
+            let found: Option<(String, bool)> = self
+                .conn
+                .query_row(&format!("SELECT COALESCE(runner, ''), {ACTIVE} FROM sandboxes WHERE id = ?1"), params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            // A resume whose row already says running is counted once, as a row.
+            if let Some((runner, false)) = found {
+                *out.entry(runner).or_insert(0) += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether a boot was asked of a runner for a sandbox the table has `stopped`, with no resume
+    /// in flight, and what came of it is not settled (HS-251): the runner may still boot it. The
+    /// sweep settles it.
+    pub fn boot_unsettled(&self) -> rusqlite::Result<bool> {
+        let mut st = self.conn.prepare("SELECT id FROM sandboxes WHERE status = 'stopped' AND boot_asked_ms IS NOT NULL")?;
+        for id in st.query_map([], |r| r.get::<_, i64>(0))? {
+            if !self.resuming.contains_key(&id?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The drain switch, if it is on at `now` (Unix seconds): its row, and `now` before its end.
+    pub fn drain_on(&self, now: i64) -> Option<&Drain> {
+        self.drain.as_ref().filter(|d| now < d.until)
+    }
+
+    /// Which switching-on the switch that is on at `now` belongs to. A PUT that replaces the end
+    /// or the reason goes on with the same one.
+    pub fn drain_epoch_on(&self, now: i64) -> Option<u64> {
+        self.drain_on(now).map(|_| self.drain_epoch)
+    }
+
+    /// Turns the switch on, or replaces its end and reason. The row and what `drain_on` reads
+    /// change together: the cache only once the row is written.
+    pub fn set_drain(&mut self, d: Drain) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO drain (id, since, until, reason) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET since = ?1, until = ?2, reason = ?3",
+            params![d.since, d.until, d.reason],
+        )?;
+        // A switch that stays on keeps its `since`. One that was off, or ran out, has another
+        // row or none here.
+        if self.drain.as_ref().map(|was| was.since) != Some(d.since) {
+            self.drain_epoch += 1;
+        }
+        self.drain = Some(d);
+        Ok(())
+    }
+
+    /// Turns the switch off, and takes a row that ran out out of the table too.
+    pub fn clear_drain(&mut self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM drain WHERE id = 1", [])?;
+        self.drain = None;
+        Ok(())
     }
 
     /// The client's kept sandboxes that count against `max_persistent`: a protected one counts

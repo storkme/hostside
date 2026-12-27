@@ -15,6 +15,7 @@ pub mod audit;
 pub mod config;
 pub mod control;
 mod db;
+pub mod drain;
 mod grant_time;
 pub mod error;
 pub mod narrow;
@@ -148,6 +149,10 @@ pub struct App {
     /// For the tests: a pause (ms) between a resume's check of the running cap and its claim.
     #[cfg(feature = "test-hooks")]
     resume_pause_ms: std::sync::atomic::AtomicU64,
+    /// For the tests: the next admission (a create's row, a resume's claim) tells the first end it
+    /// has been judged, and waits, under the database guard, for the second.
+    #[cfg(feature = "test-hooks")]
+    admission_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Wait queue re-check interval (30 s unless a test sets it).
     #[cfg(feature = "test-hooks")]
     wait_recheck_ms: std::sync::atomic::AtomicU64,
@@ -330,6 +335,8 @@ impl App {
             network_read_ms: std::sync::atomic::AtomicU64::new(sweep::NETWORK_READ_WAIT.as_millis() as u64),
             #[cfg(feature = "test-hooks")]
             wait_join_gate: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            admission_gate: Default::default(),
             env_locks: Default::default(),
             healths: Default::default(),
             counts_seen: Default::default(),
@@ -500,6 +507,24 @@ impl App {
         }
         #[cfg(not(feature = "test-hooks"))]
         sweep::NETWORK_READ_WAIT
+    }
+
+    /// For the tests: the next create's or resume's admission, once it has passed the caps and
+    /// before it writes its place, sends on `reached` and waits on `release`, holding the database
+    /// guard (so that nothing else is judged or written meanwhile).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn gate_next_admission(&self, reached: std::sync::mpsc::Sender<()>, release: std::sync::mpsc::Receiver<()>) {
+        *self.admission_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((reached, release));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn admission_gate(&self) {
+        let gate = self.admission_gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((reached, release)) = gate {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
     }
 
     #[cfg(feature = "test-hooks")]
@@ -993,6 +1018,7 @@ impl App {
         arrival: u64,
     ) -> Result<(), BrokerError> {
         use error::{cap, scope};
+        self.check_drain(db)?;
         let running_waiting = self.check_running(db, client, arrival)?;
         // `None`: a trusted client with no count (SPEC.md, *Trusted clients*).
         if let Some(max) = self.client(client).max_persistent().filter(|_| new_persistent) {
@@ -1081,6 +1107,7 @@ impl App {
     /// Caps for a resume: the running count and the CPU budgets (a resume
     /// adds no workspace).
     pub(crate) fn check_resume_caps(&self, db: &Db, client: &str, runner: &str, arrival: u64) -> Result<(), BrokerError> {
+        self.check_drain(db)?;
         let running_waiting = self.check_running(db, client, arrival)?;
         self.check_queues(running_waiting, runner, arrival)
     }
@@ -2643,6 +2670,17 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         }
     }
 
+    // A drain a restart found on (SPEC.md, *Draining a host*): it holds until its time. Without
+    // `[control]` nothing can end it sooner, which is said.
+    let drain = app.db().drain_on(now()).cloned();
+    if let Some(d) = drain {
+        if app.cfg.control.is_none() {
+            warn!(until = %rfc3339(d.until), reason = ?d.reason, "a drain is on and config has no [control]: nothing new boots until it ends by itself, and nothing can end it sooner");
+        } else {
+            info!(until = %rfc3339(d.until), reason = ?d.reason, "a drain is on: nothing new boots until it ends");
+        }
+    }
+
     // A revoke a crash cut short, before any socket can carry a call.
     control::revoke_at_start(&app).await.map_err(|e| format!("revoked sandboxes not read: {e}"))?;
 
@@ -2704,7 +2742,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             warn!(uid, clients = %sharing.join(", "), "the control socket's uid is a client's uid too (share_client_uid = true): the processes of that uid may reach the control socket");
         }
         info!(socket = %path.display(), uid, "listening (control unix)");
-        for action in ["revoke", "revoke_stop", "stop", "release", "unprotect", "environment_delete"] {
+        for action in ["revoke", "revoke_stop", "stop", "release", "unprotect", "environment_delete", "drain", "drain_off"] {
             app.metrics.add("hostside_control_actions_total", &[("action", action)], 0);
         }
         app.metrics.add("hostside_guest_ends_total", &[("reason", end::CONTROL)], 0);
@@ -2722,6 +2760,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             get(move || async move {
                 m.note_long_calls();
                 m.note_waiting_calls();
+                m.note_draining();
                 m.metrics.render()
             }),
         );

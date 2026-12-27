@@ -852,6 +852,16 @@ pub fn status(v: &Value) -> String {
             add(&label, format!("for {waits_for}; arrived {arrived}; deadline {until}; {ahead} ahead"));
         }
     }
+    // The operator's drain (`null` when off; an older broker has no key): nothing new boots until
+    // `until`, and the operator's reason is what they wrote.
+    if let Some(d) = v.get("draining").filter(|d| d.is_object()) {
+        let text = |k: &str| d.get(k).and_then(Value::as_str).map(hostside_client::display::escape_display);
+        let mut line = format!("no new sandboxes until {}; since {}", text("until").unwrap_or_else(|| "-".into()), text("since").unwrap_or_else(|| "-".into()));
+        if let Some(reason) = text("reason") {
+            line += &format!("; {reason}");
+        }
+        add("draining", line);
+    }
     let n = v.get("sandboxes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
     add("sandboxes", n.to_string());
     table(&rows)
@@ -871,7 +881,7 @@ mod tests {
         }
         let mut sandbox = json!({"name":"a","status":"a","task":"a","profile":"a","profiles":["a"],"allow":["a"],"grants":["a"],"own":["a"],"cwd":"a","created_at":"a","last_used_at":"a","expires_at":"a","snapshot":{"expires_at":"a"},"environment":{"name":"a","build":1}});
         let mut environment = json!({"name":"a","made_from":"a","base":"a","recipe":"a","from":{"name":"a","build":1},"sandbox":{"profile":"a","profiles":["a"],"allow":["a"],"grants":["a"],"wants":["a"],"grant_set":"a","describe":{"a":"a"}}});
-        let mut status_answer = json!({"client":"a","budget":"a","profile_rule":"a","profiles":["a"],"grants":["a"],"grant_sets":{"a":["a"]},"default_grant_set":"a","waiting":[{"kind":"a","sandbox":"a","waits_for":"a","arrived_at":"a","wait_until":"a"}]});
+        let mut status_answer = json!({"client":"a","budget":"a","profile_rule":"a","profiles":["a"],"grants":["a"],"grant_sets":{"a":["a"]},"default_grant_set":"a","waiting":[{"kind":"a","sandbox":"a","waits_for":"a","arrived_at":"a","wait_until":"a"}],"draining":{"since":"a","until":"a","reason":"a"}});
         let mut cmd = json!({"id":"a","status":"a","signal":"a","started_at":"a","ended_at":"a"});
         let mut notice = json!({"type":"a","sandbox":"a","action":"a","at":"a","detail":"a"});
         for v in [&mut sandbox, &mut environment, &mut status_answer, &mut cmd, &mut notice] { fill(v); }
@@ -946,6 +956,13 @@ mod tests {
         assert!(printed.contains("waiting resume sw-c-1") && printed.contains("for capacity") && printed.contains("2 ahead"), "{printed}");
         assert!(printed.contains("for disk"), "the host's disks being full says disk (HS-232): {printed}");
         assert!(!status(&json!({"waiting": []})).contains("waiting"));
+        // The operator's drain: a line while it is on, none when it is `null` or from a broker before it.
+        let on = status(&json!({"client": "dev", "draining": {"since": "2026-12-27T12:00:00Z", "until": "2026-12-27T14:00:00Z", "reason": "kernel\u{1b}[2J"}}));
+        assert!(on.contains("draining") && on.contains("no new sandboxes until 2026-12-27T14:00:00Z; since 2026-12-27T12:00:00Z; kernel") && !on.contains('\u{1b}'), "{on}");
+        let no_reason = status(&json!({"client": "dev", "draining": {"since": "s", "until": "u", "reason": null}}));
+        assert!(no_reason.contains("no new sandboxes until u; since s") && !no_reason.contains("u; since s;"), "{no_reason}");
+        assert!(!status(&json!({"client": "dev", "draining": null})).contains("draining"));
+        assert!(!status(&json!({"client": "dev"})).contains("draining"));
         assert!(!status(&json!({})).contains("waiting"));
     }
     use serde_json::json;

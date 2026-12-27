@@ -872,14 +872,18 @@ impl<'a> RoomWait<'a> {
         };
         let key = match cap {
             crate::error::cap::RUNNING => crate::waiting::WaitFor::Running(app.cfg.budget_name(&self.ctx.client).to_string()),
-            crate::error::cap::CAPACITY => crate::waiting::WaitFor::Capacity(self.runner.to_string()),
+            // The operator's drain waits in the queue a full host has.
+            crate::error::cap::CAPACITY | crate::error::cap::DRAINING => crate::waiting::WaitFor::Capacity(self.runner.to_string()),
             _ => return Err(e),
         };
+        let draining = cap == crate::error::cap::DRAINING;
+        let drain = e.drain.clone();
+        let waited = |elapsed| waited_out(cap, scope, elapsed, drain.as_ref());
         if meta.gone.load(Ordering::SeqCst) {
             return Err(BrokerError::client_gone());
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(waited_out(cap, scope, self.arrived.elapsed()));
+            return Err(waited(self.arrived.elapsed()));
         }
         if self.slot.is_none() {
             self.slot = Some(app.long_call(&self.ctx.client)?);
@@ -887,10 +891,11 @@ impl<'a> RoomWait<'a> {
         let mut newly_queued = false;
         if let Some(p) = self.place.as_mut() {
             if p.entry.waits_for != key {
-                p.move_to(key.clone(), e.waits_disk);
+                p.move_to(key.clone(), e.waits_disk, draining);
                 newly_queued = true;
             } else {
                 p.entry.waits_disk.store(e.waits_disk, Ordering::SeqCst);
+                p.entry.waits_drain.store(draining, Ordering::SeqCst);
             }
         } else {
             #[cfg(feature = "test-hooks")]
@@ -904,33 +909,49 @@ impl<'a> RoomWait<'a> {
                 self.arrived_wall,
                 deadline,
                 e.waits_disk,
+                draining,
             );
             self.place = Some(crate::waiting::QueuePlace::new(&app.waiting, entry));
             newly_queued = true;
         }
         let entry = &self.place.as_ref().expect("queue place").entry;
         if tokio::time::Instant::now() >= deadline {
-            return Err(waited_out(cap, scope, self.arrived.elapsed()));
+            return Err(waited(self.arrived.elapsed()));
         }
         // The call is in its queue before it checks whether it may try again.
         // A wake delivered during this check is retained by Notify's permit.
         if newly_queued && app.waiting.is_head(&key, self.arrival) {
             return Ok(());
         }
-        let mut wake = wait_for_room(entry, app.wait_recheck_interval(), meta.hangup.clone()).await;
+        // A call refused by the drain also wakes when the drain's time is out, whatever else
+        // happens: nothing else need tell the queue.
+        let mut drain_ends = drain.as_ref().map(|(until, _)| drain_end(*until));
+        let mut wake = wait_for_room(entry, app.wait_recheck_interval(), meta.hangup.clone(), drain_ends).await;
         // A call that is not first and wakes on its timer waits again without an attempt: an attempt
         // takes the client's locks and writes before the queue check, and a call behind takes none.
-        while matches!(wake, RoomWake::Recheck) && !app.waiting.is_head(&key, self.arrival) {
+        while matches!(wake, RoomWake::Recheck | RoomWake::DrainEnded) && !app.waiting.is_head(&key, self.arrival) {
             #[cfg(feature = "test-hooks")]
             app.waiting.count_not_first_timer_wake();
-            wake = wait_for_room(entry, app.wait_recheck_interval(), meta.hangup.clone()).await;
+            if matches!(wake, RoomWake::DrainEnded) {
+                // Its time has passed: waiting for it again would end at once, and for ever.
+                drain_ends = None;
+            }
+            wake = wait_for_room(entry, app.wait_recheck_interval(), meta.hangup.clone(), drain_ends).await;
         }
         match wake {
-            RoomWake::Deadline => Err(waited_out(cap, scope, self.arrived.elapsed())),
+            RoomWake::Deadline => Err(waited(self.arrived.elapsed())),
             RoomWake::Gone => Err(BrokerError::client_gone()),
-            RoomWake::Notified | RoomWake::Recheck => Ok(()),
+            RoomWake::Notified | RoomWake::Recheck | RoomWake::DrainEnded => Ok(()),
         }
     }
+}
+
+/// When the clock says a drain that ends at `until` (Unix seconds) has ended, on the monotonic
+/// clock a wait is measured by. A little past it, so that the time has passed when the call
+/// looks again.
+fn drain_end(until: i64) -> tokio::time::Instant {
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(until.max(0) as u64) + Duration::from_millis(20);
+    tokio::time::Instant::now() + at.duration_since(std::time::SystemTime::now()).unwrap_or_default()
 }
 
 fn parse_wait_ms(m: &Map<String, Value>) -> Result<Option<u64>, BrokerError> {
@@ -943,9 +964,13 @@ fn parse_wait_ms(m: &Map<String, Value>) -> Result<Option<u64>, BrokerError> {
     }
 }
 
-/// The refusal of a call whose `wait_ms` ran out before there was room.
-fn waited_out(cap: &'static str, scope: Option<&'static str>, elapsed: Duration) -> BrokerError {
+/// The refusal of a call whose `wait_ms` ran out before there was room. `drain` is the last
+/// draining refusal's end and reason, for a call that was waiting on the drain.
+fn waited_out(cap: &'static str, scope: Option<&'static str>, elapsed: Duration, drain: Option<&(i64, Option<String>)>) -> BrokerError {
     let rounded = (elapsed.as_secs_f64()).round() as u64;
+    if let (crate::error::cap::DRAINING, Some((until, reason))) = (cap, drain) {
+        return BrokerError::draining_waited(rounded, *until, reason.as_deref());
+    }
     let msg = if cap == crate::error::cap::RUNNING {
         format!("waited {rounded} s and this budget still has no running place free")
     } else {
@@ -959,13 +984,15 @@ enum RoomWake {
     Deadline,
     Gone,
     Recheck,
+    /// The operator's drain, which the call was refused by, has run out its time.
+    DrainEnded,
 }
 
 /// Waits until the call's queue wakes it, its deadline passes, or the client hangs up. The slow
 /// timer wakes it too (`RoomWake::Recheck`), first or not: a wake-up can be lost, and a call behind
 /// may have become first without one. Whether a timer wake leads to an attempt is the caller's
 /// decision: a call that is still not first waits again without one (`RoomWait::wait`).
-async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, hangup: watch::Receiver<()>) -> RoomWake {
+async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, hangup: watch::Receiver<()>, drain_ends: Option<tokio::time::Instant>) -> RoomWake {
     let wake = entry.wake.notified();
     tokio::pin!(wake);
     wake.as_mut().enable();
@@ -975,6 +1002,7 @@ async fn wait_for_room(entry: &Arc<crate::waiting::Entry>, recheck: Duration, ha
         _ = tokio::time::sleep_until(entry.wait_until) => RoomWake::Deadline,
         _ = async { while hangup.changed().await.is_ok() {} } => RoomWake::Gone,
         _ = &mut wake => RoomWake::Notified,
+        _ = async { match drain_ends { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => RoomWake::DrainEnded,
         _ = tokio::time::sleep(recheck) => RoomWake::Recheck,
     }
 }

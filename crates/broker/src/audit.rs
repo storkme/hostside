@@ -43,7 +43,11 @@ pub mod kind {
     /// row, when any were omitted.
     pub const CONNECTION_TOTAL: &str = "connection_total";
 
-    pub const ALL: [&str; 19] = [
+    /// The operator's drain switch turned on, replaced or off (control socket only; its row's
+    /// client is `drain::AUDIT_CLIENT`).
+    pub const DRAIN: &str = "drain";
+
+    pub const ALL: [&str; 20] = [
         COMMAND,
         FILES_PUT,
         FILES_GET,
@@ -63,6 +67,7 @@ pub mod kind {
         ENVIRONMENT_DELETE,
         CONNECTION,
         CONNECTION_TOTAL,
+        DRAIN,
     ];
 }
 

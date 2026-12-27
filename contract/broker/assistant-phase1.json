@@ -250,6 +250,7 @@
         "client": "assistant",
         "commit": null,
         "default_grant_set": null,
+        "draining": null,
         "grant_sets": {},
         "grants": [],
         "profile_networks": {
@@ -422,6 +423,7 @@
         "client": "assistant",
         "commit": null,
         "default_grant_set": null,
+        "draining": null,
         "grant_sets": {},
         "grants": [],
         "profile_networks": {

@@ -46,6 +46,10 @@ pub(crate) struct Entry {
     /// HS-232. `/v1/status`'s `waits_for` says `disk` while it is set, `capacity` else
     /// ([`Entry::waits_word`]); the gauge keeps the cap's word (`counts`).
     pub(crate) waits_disk: AtomicBool,
+    /// The last refusal was the operator's drain (`cap: "draining"`): a label as `waits_disk` is,
+    /// on a call in a capacity queue. `/v1/status` says `draining` while it is set; the gauge
+    /// keeps the cap's word.
+    pub(crate) waits_drain: AtomicBool,
     pub(crate) arrived_at: Instant,
     pub(crate) arrived_wall: SystemTime,
     pub(crate) wait_until: Instant,
@@ -73,6 +77,7 @@ impl Entry {
     pub(crate) fn waits_word(&self) -> &'static str {
         match self.waits_for {
             WaitFor::Running(_) => crate::error::cap::RUNNING,
+            WaitFor::Capacity(_) if self.waits_drain.load(Ordering::SeqCst) => crate::error::cap::DRAINING,
             WaitFor::Capacity(_) if self.waits_disk.load(Ordering::SeqCst) => "disk",
             WaitFor::Capacity(_) => crate::error::cap::CAPACITY,
         }
@@ -128,6 +133,7 @@ impl Queues {
         arrived_wall: SystemTime,
         wait_until: Instant,
         waits_disk: bool,
+        waits_drain: bool,
     ) -> Arc<Entry> {
         let entry = Arc::new(Entry {
             arrival,
@@ -135,6 +141,7 @@ impl Queues {
             kind,
             waits_for: key.clone(),
             waits_disk: AtomicBool::new(matches!(key, WaitFor::Capacity(_)) && waits_disk),
+            waits_drain: AtomicBool::new(matches!(key, WaitFor::Capacity(_)) && waits_drain),
             arrived_at,
             arrived_wall,
             wait_until,
@@ -178,6 +185,17 @@ impl Queues {
         }
     }
 
+    /// Wakes the head of every runner's capacity queue: the operator's drain changed (turned on,
+    /// replaced or off), and a call that waits for its end reads the new time.
+    pub(crate) fn wake_capacity_heads(&self) {
+        let s = self.state();
+        for q in s.capacity.values() {
+            if let Some(entry) = first(q) {
+                entry.wake.notify_one();
+            }
+        }
+    }
+
     pub(crate) fn leave(&self, key: &WaitFor, arrival: u64) {
         let mut s = self.state();
         let queues = Self::queues(&mut s, key);
@@ -217,7 +235,7 @@ impl Queues {
         }
     }
 
-    fn move_entry(&self, entry: &Arc<Entry>, key: WaitFor, waits_disk: bool) -> Arc<Entry> {
+    fn move_entry(&self, entry: &Arc<Entry>, key: WaitFor, waits_disk: bool, waits_drain: bool) -> Arc<Entry> {
         let mut s = self.state();
         let old = entry.waits_for.clone();
         let old_queues = Self::queues(&mut s, &old);
@@ -233,6 +251,7 @@ impl Queues {
             kind: old_entry.kind.clone(),
             waits_for: key.clone(),
             waits_disk: AtomicBool::new(matches!(key, WaitFor::Capacity(_)) && waits_disk),
+            waits_drain: AtomicBool::new(matches!(key, WaitFor::Capacity(_)) && waits_drain),
             arrived_at: old_entry.arrived_at,
             arrived_wall: old_entry.arrived_wall,
             wait_until: old_entry.wait_until,
@@ -320,11 +339,11 @@ impl<'a> QueuePlace<'a> {
         Self { queues, entry }
     }
 
-    pub(crate) fn move_to(&mut self, key: WaitFor, waits_disk: bool) {
+    pub(crate) fn move_to(&mut self, key: WaitFor, waits_disk: bool, waits_drain: bool) {
         if self.entry.waits_for == key {
             return;
         }
-        self.entry = self.queues.move_entry(&self.entry, key, waits_disk);
+        self.entry = self.queues.move_entry(&self.entry, key, waits_disk, waits_drain);
     }
 }
 

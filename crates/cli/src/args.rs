@@ -1184,6 +1184,44 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Start no new sandboxes on the host, so that it empties before an upgrade (the operator's)",
+        long_about = "The operator's drain switch, on the broker's control socket: while it is on, \
+                      nothing new boots on the host (a create, a resume, an environment build's \
+                      create); sandboxes that run go on, with their commands, uploads, extends and \
+                      stops. A call with --wait waits for the switch to end; one without is \
+                      refused with `cap: draining` and the time it ends. It ends by itself after \
+                      --for (an hour when not given, a day at most).\n\
+                      \n\
+                      hostside --sock /run/hostside/control/api.sock drain --for 2h --reason 'kernel upgrade' --wait\n\
+                      hostside drain --off\n\
+                      \n\
+                      The socket is the control socket, from --sock, else $HOSTSIDE_CONTROL_SOCK: \
+                      the path `[control] listen` names in the broker's config. $HOSTSIDE_SOCK is a \
+                      client's socket and is never used. The reason is shown to every client. \
+                      With --wait, drain prints what still runs as it changes and exits 0 when \
+                      nothing runs any more, or 1 when the time runs out first; it never stops a \
+                      sandbox. Without --for, --reason or --off, drain turns the switch on for an hour.",
+        after_long_help = "Exit status: 0 done (with --wait: nothing runs any more); 1 the broker refused, or could not be reached, or (with --wait) the time ran out with sandboxes still running; 2 a usage error, \
+                          and no control socket named."
+    )]
+    Drain {
+        #[arg(
+            long = "for",
+            value_name = "DURATION",
+            value_parser = duration_ms,
+            conflicts_with = "off",
+            help = "how long the switch stays on (1s to 24h, whole seconds; 1h when not given)"
+        )]
+        for_ms: Option<u64>,
+        #[arg(long, value_name = "TEXT", conflicts_with = "off", help = "why, for the clients to read (200 characters at most, no control characters)")]
+        reason: Option<String>,
+        #[arg(long, conflicts_with = "off", help = "wait until nothing runs any more, printing what still runs as it changes")]
+        wait: bool,
+        #[arg(long, help = "turn the switch off")]
+        off: bool,
+    },
+
+    #[command(
         about = "Stop the sandbox (a kept one keeps its workspace)",
         long_about = "Stops the sandbox and prints what its session used, as `sw-dev-1 \
                       stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`. The two \
@@ -2150,6 +2188,8 @@ pub enum Cmd {
     Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, for_ms: Option<u64>, own: OwnArgs },
     Protect { name: String },
     Unprotect { name: String },
+    /// `drain`: the operator's switch on the control socket. `for_secs` is `--for`, in whole seconds.
+    Drain { for_secs: Option<u64>, reason: Option<String>, wait: bool, off: bool },
     Stop { name: String },
     Export(ExportOpts),
     Import(ImportOpts),
@@ -2545,6 +2585,7 @@ impl Commands {
             Commands::Resume { name, .. } => vec![box_of(&["resume"], name)],
             Commands::Protect { name } => vec![box_of(&["protect"], name)],
             Commands::Unprotect { name } => vec![box_of(&["unprotect"], name)],
+            Commands::Drain { .. } => Vec::new(),
             Commands::Stop { name } => vec![box_of(&["stop"], name)],
             Commands::Export { name, .. } => vec![box_of(&["export"], name)],
             Commands::Import(_) => Vec::new(),
@@ -2622,6 +2663,17 @@ impl Commands {
             }
             Commands::Protect { name } => Cmd::Protect { name },
             Commands::Unprotect { name } => Cmd::Unprotect { name },
+            Commands::Drain { for_ms, reason, wait, off } => {
+                // Whole seconds, 1 s to a day: the broker's own rule, said here before anything is sent.
+                let for_secs = match for_ms {
+                    Some(ms) if ms % 1000 != 0 || !(1000..=86_400_000).contains(&ms) => {
+                        return Err(usage(root, "drain", ErrorKind::InvalidValue, "--for is from 1s to 24h, in whole seconds"));
+                    }
+                    Some(ms) => Some(ms / 1000),
+                    None => None,
+                };
+                Cmd::Drain { for_secs, reason, wait, off }
+            }
             Commands::Stop { name } => Cmd::Stop { name },
             Commands::Export { name, file, with_caches, exclude, labels, force, max_size } => {
                 Cmd::Export(ExportOpts { name, file, with_caches, exclude, labels, force, max_size })
@@ -2716,7 +2768,7 @@ const NOTICES_COMMANDS: &[&str] = &["ack"];
 const ALIASES: &[&str] = &["start", "env"];
 
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "stop",
+    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "drain", "stop",
     "export", "import", "rm", "environment", "git", "forward", "shell", "schema", "completions", "help", "capabilities",
 ];
 

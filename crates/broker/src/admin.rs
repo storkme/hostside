@@ -438,6 +438,14 @@ fn what_base(r: &AuditRow) -> String {
             out
         }
         kind::RELEASE => format!("hold released{}", if d["by"] == "control" { " (by control)" } else { "" }),
+        kind::DRAIN if d["on"] == true => {
+            let mut out = format!("drain {} until {}", if d["replaced"] == true { "replaced" } else { "on" }, text(&d["until"]));
+            if let Some(r) = d["reason"].as_str() {
+                out += &format!(", reason {}", clean(r));
+            }
+            out + " (by control)"
+        }
+        kind::DRAIN => format!("drain off (by control), it was until {}", text(&d["until"])),
         kind::ENVIRONMENT_PUT => {
             let mut out = format!("environment {} build {}", text(&d["environment"]), text(&d["build"]));
             if let Some(old) = d.get("replaced") {

@@ -713,6 +713,7 @@
         "client": "chatbot-a",
         "commit": null,
         "default_grant_set": null,
+        "draining": null,
         "grant_sets": {},
         "grants": [],
         "profile_networks": {

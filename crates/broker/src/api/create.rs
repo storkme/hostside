@@ -364,6 +364,8 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
     // own: the runner takes `own` only with `cap_enabled`.
     let cap_enabled = a.has_caps() || own_part.is_some();
     app.check_caps(&db, &ctx.client, plan.persistent, arrival)?;
+    #[cfg(feature = "test-hooks")]
+    app.admission_gate();
     let n = db.next_id()?;
     let vm_id = format!("v-{}-{n}", db.tag());
     let s = db.next_id()?;

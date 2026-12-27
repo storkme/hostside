@@ -52,6 +52,13 @@ struct Rec<'h> {
     steps: Vec<Value>,
 }
 
+/// The times in a sentence (`2026-12-27T14:00:00Z`) as the pinned one.
+fn pin_times(text: &str) -> String {
+    static TIME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = TIME.get_or_init(|| regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z").expect("a time's shape"));
+    re.replace_all(text, "2026-11-08T12:00:00Z").into_owned()
+}
+
 /// Broker-made times are pinned so the files are stable (every date, and
 /// a command's measured `duration_ms`).
 fn pin(v: &mut Value) {
@@ -60,8 +67,12 @@ fn pin(v: &mut Value) {
             let exit_line = o.contains_key("exit_code");
             for (k, x) in o.iter_mut() {
                 match (k.as_str(), x.is_string()) {
-                    ("at" | "created_at" | "last_used_at" | "expires_at" | "started_at" | "ended_at", true) => {
+                    ("at" | "created_at" | "last_used_at" | "expires_at" | "started_at" | "ended_at" | "until", true) => {
                         *x = json!("2026-11-08T12:00:00Z")
+                    }
+                    // A time the broker puts in a sentence (a drain's end in a refusal's message).
+                    ("message", true) => {
+                        *x = json!(pin_times(x.as_str().unwrap_or("")));
                     }
                     // A day after, as the default retention has it.
                     ("logs_until", true) => *x = json!("2026-11-09T12:00:00Z"),
@@ -696,6 +707,14 @@ async fn bot_refusals() {
     h2.stop(me, &n).await;
     rec2.step(me, post("/v1/sandboxes", json!({}))).await;
     rec.steps.extend(rec2.steps);
+    // The operator's drain switch is on: a create is refused with its own word and `until`, and the
+    // client's status shows the switch (`start_ctl`'s control socket turns it on; it is not recorded).
+    let h3 = start_ctl_with(|s| s).await;
+    let r = h3.ctl("PUT", "/control/v1/drain", Some(json!({"reason": "kernel upgrade, back by 14:00", "for_secs": 3600}))).await;
+    assert_eq!(r.status, 200);
+    let mut rec3 = Rec::new(&h3);
+    rec3.step(me, post("/v1/sandboxes", json!({}))).await;
+    rec.steps.extend(rec3.steps);
     rec.finish("bot-refusals");
 }
 

@@ -64,6 +64,15 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
             let (app, name) = (app.clone(), name.to_string());
             to_its_end(async move { stop(&app, &name, body).await }).await
         }
+        (Method::GET, ["control", "v1", "drain"]) => crate::drain::get(&app, body).await,
+        (Method::PUT, ["control", "v1", "drain"]) => {
+            let app = app.clone();
+            to_its_end(async move { crate::drain::put(&app, body).await }).await
+        }
+        (Method::DELETE, ["control", "v1", "drain"]) => {
+            let app = app.clone();
+            to_its_end(async move { crate::drain::delete(&app, body).await }).await
+        }
         (Method::GET, ["control", "v1", "environments"]) => environments(&app),
         (Method::DELETE, ["control", "v1", "environments", client, name]) => {
             let (app, client, name) = (app.clone(), client.to_string(), name.to_string());
@@ -807,7 +816,7 @@ pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, row: &Row,
 
 /// The body a Part A call takes: empty, or `{}` — nothing else, so a field
 /// a later Part adds cannot pass quietly for an old client's no-op.
-async fn no_fields(body: Body) -> Result<(), BrokerError> {
+pub(crate) async fn no_fields(body: Body) -> Result<(), BrokerError> {
     let b = crate::api::body_bytes(body, 4096, "a control call's body is empty or {}").await?;
     if b.is_empty() {
         return Ok(());

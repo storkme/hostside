@@ -382,6 +382,8 @@ d /run/hostside/control 0750 hostside root -
 
 The uid is the operator's or a warden account's, never a client's (the broker refuses a client's uid unless `share_client_uid = true` is in `[control]`, for a machine where every listener runs as one uid), and the path is no client's. A stop deletes a non-persistent sandbox, as any stop does, and only a kept one can be held. To cut a running sandbox's network and keep it, use `revoke`: the guest stays up on `deny-all`, unless the runner refuses the change, and then it is stopped (a non-persistent one is deleted). With `stop_holds` (the default; `false` turns it off), a stop of a kept sandbox holds it: the client's resume and delete are refused with `broker_held` until `hostsided control release <sandbox>`, and the sweep does not delete it. `hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>` (the last lifts a client's protection of a template, so the client can resume and delete it again), run as that uid, finds the socket in the config (or `--socket PATH`).
 
+Before an upgrade, `hostside --sock /run/hostside/control/api.sock drain --for 2h --reason 'kernel upgrade' --wait` (or the same with `HOSTSIDE_CONTROL_SOCK` set) starts no new sandboxes, so that the host empties: every client sees the reason and the time in `hostside status`, a create is refused with `cap: draining` (or waits, with `--wait`), and the command returns when nothing runs. It stops no sandbox, and ends by itself after `--for` (an hour when left out, a day at most); `hostside drain --off` ends it now. SPEC.md, *Draining a host*, has the rest.
+
 **Check it:** the broker's check prints a `control: /run/hostside/control/api.sock` line.
 
 ## 8. A trusted client: your own tool on your own machine

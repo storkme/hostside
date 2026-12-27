@@ -274,6 +274,18 @@ const TABLE: &[(&str, Io)] = &[
         },
     ),
     (
+        "drain",
+        Io {
+            human: "one line: `draining until TIME (REASON); N running` or `not draining; N running`; with --wait, then a line each time what runs changes (`2 still running: sw-a-1 (client), ...`), and `nothing runs any more` at the end",
+            json: "the control socket's answer as it came, `{draining, since, until, reason, running}`; with --wait, one line each time it changes",
+            ends: &[
+                (Code(0), "done (with --wait: nothing runs any more)"),
+                (Code(EXIT_REFUSED), "the broker refused, or could not be reached on the control socket; with --wait, the time ran out with sandboxes still running (none was stopped)"),
+                (Code(2), "a usage error, on stderr; also no control socket named (neither --sock nor $HOSTSIDE_CONTROL_SOCK)"),
+            ],
+        },
+    ),
+    (
         "stop",
         Io {
             human: "one line: `BOX stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net in 12 KiB, net out 7.4 KiB`, then `; workspace kept` or `; not kept: the host will delete it`; on stderr, a line of advice when its memory was clearly too small or too large",

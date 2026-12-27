@@ -45,6 +45,8 @@ socket = "/run/hostside-runner/api.sock"
 # <sandbox>|release <sandbox>|unprotect <sandbox>` and the warden's fleet
 # list, live revoke and emergency stop. `release` clears a stop's hold;
 # `unprotect` lifts a client's protection of a sandbox.
+# `hostside drain` (with --sock set to this socket, or $HOSTSIDE_CONTROL_SOCK)
+# starts no new sandboxes until its time, so that the host empties for an upgrade.
 # Its uid is the operator's or a dedicated warden account's (root here),
 # never a client's: a client's uid is refused unless share_client_uid = true
 # (for a machine where every listener is one uid). The path is a listener of

@@ -106,7 +106,8 @@ already names the step (`… is stopped; resume it first`) carries none. The
 running cap says it is the budget group's, that `hostside ls` lists yours,
 and that a place frees when one ends; the same cap when calls are already
 waiting for a place, or a wait ran out, at `--wait DURATION` (on `new`,
-`resume` and `up`) instead; the workspaces cap says a workspace is a sandbox
+`resume` and `up`) instead; the drain cap (`cap: draining`) says the operator has stopped new sandboxes
+for now and that `--wait DURATION` waits until it ends; the workspaces cap says a workspace is a sandbox
 or an environment, that `hostside ls` and `hostside environment ls` list
 yours, and that removing one frees a place; a CPU cap says it is the host's
 budget and the operator's to raise; a sandbox that is not there points at
@@ -264,8 +265,10 @@ profiles          deny-all   no network
 ```
  It also prints your waiting creates and
 resumes (with the sandbox name for a resume), what room each waits for —
-`for running`, `for capacity`, or `for disk` when the room it lacks is the host's disks — its
-arrival time, wait deadline and how many calls are ahead of it.
+`for running`, `for capacity`, `for disk` when the room it lacks is the host's disks, or `for draining` when
+the operator has stopped new sandboxes (*drain*, below) — its
+arrival time, wait deadline and how many calls are ahead of it. While the operator's drain is on it prints a
+`draining` line with the time it ends, since when, and the operator's reason; none when it is off.
 
 It prints `trusted  yes` for a trusted client (SPEC.md, *Trusted clients*) and `trusted  no` for any other. For a trusted client it prints
 a `profile rule` line only when its config writes `widen`, and each limit the client has none of its own
@@ -889,6 +892,39 @@ the one line `changed` prints, with `protected` at its end while it is.
 hostside stop sw-dev-1 && hostside protect sw-dev-1
 hostside new --from sw-dev-1
 hostside unprotect sw-dev-1
+```
+
+**`drain [--for DURATION] [--reason TEXT] [--wait]`**, **`drain --off`**: the
+operator's switch that starts no new sandboxes, so that a host empties before an upgrade
+(SPEC.md, *Draining a host*). It is the operator's, and speaks to the broker's *control*
+socket, not yours: the socket is `--sock PATH`, else `$HOSTSIDE_CONTROL_SOCK`, and nothing
+else; `$HOSTSIDE_SOCK` is a client's socket and is never used. The path is `[control] listen`
+in the broker's config. With neither, it is a usage error (exit 2) that says both. A socket
+that is not there, or refuses, is said with its path and that either the broker is not
+running or it has no `[control]`; a client's socket given by mistake is told so (the broker
+answers 404); a broker from before the switch says it has none. It takes no `ssh://` address.
+
+`hostside drain` turns it on for `--for` (a duration of whole seconds, 1s to 24h; an hour when
+left out), with `--reason` (at most 200 characters, no control characters), which every client
+sees in `hostside status` and in the refusal. A second `drain` replaces the time and the
+reason. While it is on a create and a resume that boots are refused (`cap: draining`, with
+`until`), or wait with `--wait DURATION` until it ends; sandboxes that run go on, with their
+commands, uploads, extends and stops. It ends by itself at its time, a restart of the
+broker included. `drain --off` turns it off at once; with it off already, it says so and
+exits 0. It prints a line, `draining until 2026-12-27T14:00:00Z (kernel upgrade); 3 running`,
+or `not draining; 0 running`. When a runner does not list its guests, or has not answered for a resume, the broker cannot tell what runs (`running` is `null`), and the line says `cannot tell what runs` in place of the number. With `--json`, the broker's answer as it came, `null` included.
+
+With `--wait`, it then looks every two seconds, prints `N still running: NAME (CLIENT), …` each
+time what runs changes, and exits 0 with `nothing runs any more`, only while the switch is
+on and nothing runs. It exits 1 when the answer says the switch is off before that (its time
+ran out, or another `drain --off`), and says so, with what still runs if that is known. When
+the broker cannot tell what runs it says so once, names nothing, and goes on waiting; if the
+switch ends meanwhile it exits 1. It never stops a sandbox. Ctrl-C ends the waiting and leaves the switch on. With `--json`, each answer that
+changes is one line.
+
+```sh
+hostside --sock /run/hostside/control/api.sock drain --for 2h --reason 'kernel upgrade' --wait
+hostside drain --off     # HOSTSIDE_CONTROL_SOCK is set
 ```
 
 **`export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]`** and **`import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]`**: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (`.hsb`, gzip-compressed PAX tar, mode `0600`), carrying uncommitted work, coding-agent logs and installed packages. [moving.md](moving.md) is the walk through it.

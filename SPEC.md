@@ -972,6 +972,7 @@ the key has neither key and every key below, as before.
     "disk_mib_max": 4096,
     "workspaces_max": 17
   },
+  "draining": null,
   "waiting": [
     {"kind": "create", "waits_for": "running",
      "arrived_at": "2026-12-14T12:00:00Z",
@@ -1061,10 +1062,11 @@ the key has neither key and every key below, as before.
   hosts.
 - `waiting` is this client's calls waiting for room. Each has `kind`
   (`"create"` or `"resume"`); `sandbox` on a resume only; `waits_for`
-  (`"running"`, `"capacity"`, or `"disk"` — the last when the room it lacks
+  (`"running"`, `"capacity"`, `"disk"` — the last when the room it lacks
   is the host's total disk, HS-232: the runner refused the call for the disks
   it holds, stopped sandboxes and environments included, and only deleting a
-  sandbox or an environment frees that); `arrived_at`, when the broker accepted the
+  sandbox or an environment frees that — or `"draining"`, when the operator's
+  drain switch is what it waits for, *Draining a host*); `arrived_at`, when the broker accepted the
   call and therefore the time that orders the queue; `wait_until`,
   `arrived_at` plus `wait_ms`; and `ahead`, the number already before it in
   that queue, including other clients but naming none of them. `arrived_at`
@@ -1072,6 +1074,11 @@ the key has neither key and every key below, as before.
   use: absolute times in this API are `*_at`/`*_until` strings, and `*_ms`
   are durations. They are not Unix-millisecond numbers. It is `[]` when the
   client has none.
+- `draining` is the operator's drain switch (*Draining a host*), shown to every
+  client, and always there: `null` when it is off, else `{"since", "until",
+  "reason"}`, times as strings in the format `arrived_at` uses and `reason`
+  `null` when the operator gave none. While it is on, a create and a resume
+  that boots are refused with `cap: "draining"`.
 - `trusted` (*since HS-152*) is `true` for a client with `trusted = true`,
   and absent for any other. With it, `profile_rule` is absent unless the
   client's `widen` is written (with none, no change of that client's is
@@ -1136,12 +1143,12 @@ which may name a path of its host's, stays in the broker's log).
 
 `broker_quota`'s **`cap`** is a closed word: `running`, `persistent`,
 `workspaces`, `disk`, `mem`, `cpu_day`, `cpu_month`, `lifetime`,
-`long_calls`, `detached`, `capacity`, `protected`, `environments`;
+`long_calls`, `detached`, `capacity`, `draining`, `protected`, `environments`;
 `running`, `persistent`, `protected`, `environments`, `workspaces`,
 `cpu_day` and `cpu_month` carry **`scope`**, `client` or `group`.
 `environments`: the client holds `environments_max` environments already,
 and the `PUT` names a new one (*Environments*). `capacity`: the host has no room now (the runner's `limit`): wait; where the runner's answer names the host's total disk as the room it lacks, the message is `this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room`, since a sandbox ending frees no disk (*Refusals*, the runner's `limit`).
-`detached`: the guest already runs eight detached commands (a `/v1`
+`draining`: the operator's drain switch is on and nothing new boots until `until`, a time (RFC 3339) in the refusal beside `cap`; its message shows the operator's reason (*Draining a host*). `detached`: the guest already runs eight detached commands (a `/v1`
 detach is refused; an attached command at the limit runs as a plain exec
 instead, whose connection is its life). `disk` and `mem`: the size asked for is over
 the agent's cap.
@@ -1193,10 +1200,12 @@ is `broker_bad_request`: `wait_ms must be a whole number from 1 to
 ahead of it, its admission is unchanged.
 
 Only a create or resume that would be refused with `broker_quota`,
-`cap: "running"` or `cap: "capacity"`, waits. Every other refusal answers at
+`cap: "running"`, `cap: "capacity"` or `cap: "draining"`, waits. Every other refusal answers at
 once. There is one `running` queue for each budget (the refusal's
 `scope: "group"`) and one `capacity` queue for each runner. A client with no
-budget has no running cap and therefore never waits for one. A call whose
+budget has no running cap and therefore never waits for one. A call refused
+by the operator's drain switch waits in the runner's `capacity` queue too, and
+its `/v1/status` waiting row says `draining` (*Draining a host*). A call whose
 runner refusal named the host's total disk (`reason: "disks_full"`) waits in
 that runner's capacity queue too, and its `/v1/status` waiting row says
 `disk`: the same order and cap, and the same wake when room on the runner
@@ -4427,6 +4436,7 @@ notice is its own business.
   `runner`, `since_ms`, and `logs_until` (the environment's, sent as each
   try's `keep_until_ms` while it is still to come). Its row goes once the
   runner has deleted the disk, or answered `not_found` for it.
+- `drain`: the operator's drain switch (*Draining a host*), at most one row: `since`, `until` (unix seconds) and `reason` (text or null). The switch is on while now is before `until`; a row past its time is as good as none, and is taken out at the next call that turns the switch off.
 - `audit`: the private audit (*The audit*): id, `at` (unix ms), client,
   sandbox name, `kind`, `cmd` (a command's id, for its row) and JSON
   `details`. Pruned after `audit.retention_days`.
@@ -4677,6 +4687,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `own_keys` | a successful key renewal: `upstreams`, the renewed upstream names sorted; never keys (*A client's own capabilities*) |
 | `stream` | the target `unix` path or `port`; never its bytes |
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
+| `drain` | the operator's drain switch turned on, replaced or off (*Draining a host*); its client is `(control)` and its `sandbox` null: `by: "control"`, `on` (true or false), `since`, `until` (RFC 3339), `reason` (text or null), and `for_secs` and `replaced: true` where they apply. A switch that ran out by itself writes no row |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
 - **Never kept**: command output, file contents, env values (their names
@@ -4841,6 +4852,7 @@ exactly what it was.
 | `POST /control/v1/sandboxes/{name}/stop` | the emergency stop: any running sandbox, from outside the client. A non-persistent one is then the broker's to delete (*Resume*). With `stop_holds` (the default) a persistent one is also **held**: see below. A persistent sandbox that is already stopped is held as it lies (`changed: false`, `held: true`). A stop of a running row whose guest already stopped on its own before the sweep recorded it answers 200 with `{"sandbox", "client", "status": "stopped", "changed": true, "held": <bool>}`: the hold is kept, the session's usage is ledgered at once as the sweep would have ledgered it, and the client is sent the guest's own `stopped` notice with the end's reason (`timeout`, `crash`, `out_of_memory`, `host_restart`, `sweep`), with the end recorded as the guest's (`"end": "halt"`, or the word its end gives, rather than `"control"`) and the audit row's `was: "running"`, `guest_already_stopped: true` and `end_reason`; before this, the stop answered `broker_upstream` (502) and held and ledgered nothing. The answer carries `held`. |
 | `POST /control/v1/sandboxes/{name}/unprotect` | the operator's override of a client's protect (*Protected sandboxes*): clears `protected` under the sandbox's turn, any client's, and the sandbox is then under the normal kept-sandbox rules again; no expiry is restored. The client's `max_persistent` is **not** asked, so a client left over it cannot keep another sandbox until it is under. As a release does for a held sandbox, it gives one that is past its unused days (`persistent_unused_secs` above 0) a full warning period from then, with the `warning` sent at once, rather than leaving it to an unwarned delete at the next sweep. The mark and that period are written together or not at all, for a release too: a write the database does not take is `broker_internal` (500), with the sandbox still protected (or held) and no `warning` sent. The answer is `{"client", "sandbox", "status", "protected": false, "changed"}`, with `changed` true only if it was protected; an unprotected sandbox is a no-op (200, nothing written), an unknown name `broker_not_found` (404) and a deleted one `broker_conflict` (409), as the other calls. |
 | `POST /control/v1/sandboxes/{name}/release` | clears the hold. The answer is `{"client", "sandbox", "status", "held": false, "changed"}`, with `changed` true only if it was held. |
+| `GET /control/v1/drain`, `PUT /control/v1/drain`, `DELETE /control/v1/drain` | the drain switch: nothing new boots while it is on (*Draining a host*). The answer of all three is the state, `{"draining", "since", "until", "reason", "running"}` |
 | `GET /control/v1/environments` | every client's environments (*Environments*), by client and then name: `{"environments": [{"client", "name", "build", "built_ms", "runner", "disk_mib", "disk_used_bytes"}…]}` (a new list, so its size has the new name alone). Its defaults, its record and its `recipe` are its client's, and are not in it |
 | `DELETE /control/v1/environments/{client}/{name}` | the operator's delete of one environment, named `<client>/<name>` since a name is unique only within its client: as its client's `DELETE` does (*Environments*), under that client's environments lock, waiting for the creates from it in flight. The answer is `{"client", "environment", "build", "deleted": true}` (200), with the build it deleted; a `{client}` that is not a client's name (`^[A-Za-z0-9_-]+$`, 128 at most, as the config's rule) or a `{name}` off the environment rule is `400`, before any lock, and an environment that client does not hold, a client the config does not have included, `broker_not_found` (404), read under the lock after its wait. One whose disk is on a runner the config no longer has is `broker_upstream`, as for the client's `DELETE`. The disk's delete keeps its console as every delete of an environment's disk does (*Environments*, *Consoles*), and the call holds the client's environments lock until that delete is answered or given up on. The client is sent `environment_deleted` (reason `control`) |
 
@@ -4909,7 +4921,7 @@ Everything the socket does is kept in the private audit (*The audit*) with
 `"by": "control"`: a `profile` row for a swap or a forced close, a `grants`
 row when stored grants or the session's own capabilities were cut (the
 latter's names as `own_revoked`, *The audit*), and a `stop` row for a stop (`reason:
-"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox, `own_revoked` with the names a fallback took from the session), a `release` row for a release that cleared a hold, a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one, and an `environment_delete` row for an environment's delete. The client hears the usual
+"revoke_fallback"` when it was the fallback, `held: true` when the stop held the sandbox, `own_revoked` with the names a fallback took from the session), a `release` row for a release that cleared a hold, a `protect` row (`protected: false`, `was: true`) for an unprotect that changed one, a `drain` row for the drain switch turned on, replaced or off, and an `environment_delete` row for an environment's delete. The client hears the usual
 notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`),
 `stopped` (reason `control`) or `environment_deleted` (reason `control`).
 
@@ -4976,6 +4988,30 @@ keys, `sandboxes` and `environments`. `rm-environment` takes one argument,
 `<client>/<name>`, and prints one line (`deleted environment
 <client>/<name>, build <n>`). Anything from 400 up, or a socket that will not
 answer, is a non-zero exit with the reason on stderr.
+
+### Draining a host
+
+An upgrade needs a host with nothing on it. The drain switch makes the host start no new sandboxes, so that those that run end in their own time, and the operator waits for them. It is the operator's: the three calls are on the control socket alone (a client's socket has none of them, and answers `404`, as it does for the rest of `/control/v1`). It stops nothing: running sandboxes run on, with their commands, uploads, extends and stops.
+
+| call | |
+|---|---|
+| `PUT /control/v1/drain` | turns the switch on. The body is `{"reason": text, "for_secs": n}`, each key optional (an empty body is both left out). `for_secs` is a whole number from 1 to 86400, and 3600 when left out. `reason` is at most 200 characters with no control character. Anything else (a number out of range, a wrong type, an unknown key, a reason too long or with a control character) is `broker_bad_request` (400), and nothing changes. A second `PUT` while the switch is on replaces its end and its reason, and keeps its `since`: a `PUT` with no `reason` takes the old one away |
+| `DELETE /control/v1/drain` | turns it off. With the switch off already, it is a 200 with the same body, and nothing is written |
+| `GET /control/v1/drain` | the state, and changes nothing |
+
+Each answer is `{"draining": bool, "since": text or null, "until": text or null, "reason": text or null, "running": n or null}`, every key always there, the middle three `null` when the switch is off. The times are RFC 3339 UTC strings, whole seconds, as a notice's `at`. `running` is how many sandboxes run or boot now, counted when the call is answered and not from the last sweep: for each configured runner, the larger of the rows of the table that say `starting` or `running` (a resume in flight included) and the runner's own list of its guests of this database's tag that are not `stopped`, added up. A runner that does not answer its list leaves the number unknown, since the table alone may miss a guest (the sweep can fail an abandoned `starting` row before it has listed the runner): `running` is then `null`, on `GET`, `PUT` and `DELETE`, never a number from the table alone, and the log says which runner. It is `null` too while a resume asked a runner for a boot and the answer was lost: the runner may still boot that guest, and shows it stopped until then. The sweep settles such a boot, and the count is a number again. The sandboxes are counted first and the switch is read after, in `GET` and in `PUT`. When the switch is on at that reading but was not on, by the same turning-on, before the count, the count is taken again (a boot may have been let in meanwhile), and is `null` after the third. So `draining: true` with `running: 0` says that nothing ran and nothing could start, and a `PUT` whose own time ran out during a slow list answers `draining: false` (the middle three `null`).
+
+**It ends by itself.** `until` is written in the database with `since` and `reason`, so a restart of the broker in the middle keeps the switch and its end. At `until` the switch is off, with no call: `GET /v1/status`, the refusals and the metric read the one time. A broker started with no `[control]` has no call to turn the switch on or off, but one a config before it left in the database holds until its time (the start's log says so, and that nothing can end it sooner).
+
+**What it refuses.** While the switch is on, nothing boots: a create (from an environment, a copy of a stopped sandbox, a `source.git` one, and so an import and an environment build, which are creates) and a resume of a stopped sandbox. A resume of a sandbox that runs boots nothing, and is as it was, as is every other call on a running sandbox, a stop and a delete too. A boot admitted before the switch goes on. A call that does not wait is refused at once: `broker_quota` (403), as a full host's, with **`cap: "draining"`** in place of `capacity` and **`until`**, the time the switch ends (RFC 3339), beside `cap`; a client can tell "an upgrade, back soon" from "full". The message names that time, and **shows the operator's `reason` to the client**, as `/v1/status` does: it is text the operator chose for clients to read, so it holds nothing private. The drain is judged before the other caps.
+
+**A call with `wait_ms`** waits in the queue a full host has (*Waiting for room*), the runner's `capacity` queue, first come first served, and goes on when the switch ends, whether by its time or by `DELETE`. `/v1/status`'s `waiting` row says `waits_for: "draining"` for it (`hostside_waiting_calls` keeps `capacity`). The queue wakes by itself at the switch's time, with nothing else happening; a `PUT` or a `DELETE` wakes it at once to the new time. When its `wait_ms` runs out first, the call answers the last refusal it waited on: `broker_quota`, `cap: "draining"`, `until`, and the message `waited N s and this host is still draining, until …`. A call that waited for a running place and finds the switch on when the place is free waits for the switch then.
+
+**No create slips through between the switch and a boot.** A create's `starting` row and a resume's claim are written under the same hold of the database as the check of the switch, and `PUT` writes the switch under that hold. So a call either saw the switch on and was refused, or has its row before the `PUT` is answered, and the `running` of the answer counts it: the answer never says less than what was admitted before it.
+
+**To everyone.** `GET /v1/status` has a key `draining`, always there: `null` when the switch is off, else `{"since", "until", "reason"}` (`reason` `null` when none was given), the same times. `hostside status` prints a `draining` line while it is on. The gauge `hostside_draining` is 1 while the switch is on and 0 otherwise, read when `/metrics` is, from the same time the refusals are judged by.
+
+**The operator's command** is `hostside drain [--for DURATION] [--reason TEXT] [--wait]` and `hostside drain --off` (docs/cli.md, *drain*). It speaks to the control socket, from `--sock`, else `$HOSTSIDE_CONTROL_SOCK`, and never `$HOSTSIDE_SOCK`. With `--wait` it exits 0 only on an answer with `draining: true` and `running: 0`; an answer of `draining: false` first (the time ran out, or someone turned it off) is exit 1, whatever runs; a `running` of `null` is not known, so it keeps waiting, says so once, and names nothing; and if the switch ends with it, that is exit 1.
 
 ## Metrics
 
@@ -5115,7 +5151,9 @@ not counted. A `warned` count is not a refusal and is not in it. No name is a la
 socket did (*Control socket*), at 0 from the start when `[control]` is
 configured: `revoke` (a swap to `deny-all`, or a stopped sandbox's stored
 profile forced closed), `revoke_stop` (a revoke whose swap the runner
-refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox), `release` (a hold cleared), `unprotect` (a protect cleared) and `environment_delete` (an environment deleted).
+refused, and the fallback's stop), `stop` (the emergency stop, including one that only holds an already stopped sandbox), `release` (a hold cleared), `unprotect` (a protect cleared), `environment_delete` (an environment deleted), `drain` (the drain switch turned on, or replaced) and `drain_off` (turned off, from on).
+
+`hostside_draining` is a gauge, 1 while the drain switch is on (*Draining a host*) and 0 otherwise, whatever `[control]` says; it is read when `/metrics` is, and agrees with what `/v1/status` shows and the creates and resumes are refused by.
 
 `hostside_create_seconds{client}` is a histogram (`_bucket{le=…}`,
 `_sum`, `_count`; `le` 1, 2, 3, 5, 10, 30, 60 and `+Inf`) of a create's time

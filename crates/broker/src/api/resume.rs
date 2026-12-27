@@ -415,6 +415,8 @@ fn take_place<'a>(call: &Call<'a>, meta: &Meta, row: &Row, runner: &str) -> Resu
     app.check_resume_caps(&db, &row.client, row.runner.as_deref().unwrap_or(runner), arrival)?;
     #[cfg(feature = "test-hooks")]
     app.resume_pause();
+    #[cfg(feature = "test-hooks")]
+    app.admission_gate();
     db.resuming.insert(row.id, (row.client.clone(), row.vcpus));
     drop(db);
     meta.admit(app, 1);

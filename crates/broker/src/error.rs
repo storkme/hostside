@@ -24,6 +24,8 @@ pub mod cap {
     pub const LONG_CALLS: &str = "long_calls";
     pub const DETACHED: &str = "detached";
     pub const CAPACITY: &str = "capacity";
+    /// The operator's drain switch is on: nothing new boots until it ends (`crate::drain`).
+    pub const DRAINING: &str = "draining";
     /// The client holds `environments_max` environments, and a `PUT` names a new one (HS-88).
     pub const ENVIRONMENTS: &str = "environments";
 
@@ -41,6 +43,7 @@ pub mod cap {
         LONG_CALLS,
         DETACHED,
         CAPACITY,
+        DRAINING,
         ENVIRONMENTS,
     ];
 }
@@ -173,6 +176,10 @@ pub struct Refusal {
     /// `/v1/status`'s waiting row says `disk` where a capacity wait says `capacity`. The
     /// refusal's code and cap are the general ones either way.
     pub waits_disk: bool,
+    /// For `cap: "draining"`: when the drain ends (Unix seconds, the body's `until`) and the
+    /// operator's reason, which the message carries and the body has no key for. A call that
+    /// waits reads it for its timer, and for the refusal it gives when its time is up.
+    pub drain: Option<(i64, Option<String>)>,
 }
 
 impl std::ops::Deref for BrokerError {
@@ -236,6 +243,7 @@ impl BrokerError {
             grant: None,
             own: None,
             waits_disk: false,
+            drain: None,
         }))
     }
     /// An operator's stop holds the sandbox: the client may neither resume nor
@@ -369,6 +377,24 @@ impl BrokerError {
     pub fn quota_cap(msg: impl Into<String>, cap: &'static str, scope: Option<&'static str>) -> Self {
         let mut e = Self::quota(msg);
         e.cap = Some((cap, scope));
+        e
+    }
+    /// The operator's drain is on (SPEC.md, *Draining a host*): `broker_quota` as a full host's,
+    /// `cap: "draining"` in its place, and `until`, when it ends. The operator's reason is in the
+    /// message, for the client to read.
+    pub fn draining(until: i64, reason: Option<&str>) -> Self {
+        Self::draining_text(format!("this host starts no new sandboxes until {} (draining)", crate::rfc3339(until)), until, reason)
+    }
+    /// A draining refusal of a call whose `wait_ms` ran out, with the last one's `until` and reason.
+    pub fn draining_waited(secs: u64, until: i64, reason: Option<&str>) -> Self {
+        Self::draining_text(format!("waited {secs} s and this host is still draining, until {}", crate::rfc3339(until)), until, reason)
+    }
+    fn draining_text(mut msg: String, until: i64, reason: Option<&str>) -> Self {
+        if let Some(r) = reason {
+            msg += &format!("; the operator says: {r}");
+        }
+        let mut e = Self::quota_cap(msg, cap::DRAINING, None);
+        e.drain = Some((until, reason.map(str::to_string)));
         e
     }
     pub fn too_large(msg: impl Into<String>) -> Self {
@@ -510,6 +536,9 @@ impl BrokerError {
             if let Some(s) = scope {
                 e["scope"] = json!(s);
             }
+        }
+        if let Some((until, _)) = &self.drain {
+            e["until"] = json!(crate::rfc3339(*until));
         }
         if let Some(r) = &self.reason {
             e["reason"] = json!(r);

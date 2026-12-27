@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page not found · hostside</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+  /* GitHub Pages serves this page at whatever address was missing, however deep,
+     so every address in it starts from the site's root. */
+  @font-face { font-family: "Atkinson Hyperlegible Next"; src: url("/fonts/AtkinsonHyperlegibleNext-latin.woff2") format("woff2"); font-weight: 200 800; font-style: normal; font-display: swap; }
+  :root { color-scheme: light; --paper: #f8f7f2; --ink: #24272e; --muted: #5e636d; --brand: #8c3219; --card: #f8f7f2; }
+  @media (prefers-color-scheme: dark) { :root { color-scheme: dark; --paper: #17191e; --ink: #e4e4df; --muted: #a2a6af; --brand: #dd7352; --card: #e7e4db; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100svh; display: grid; grid-template-rows: auto 1fr; background: var(--paper); color: var(--ink); font: 400 18px/1.5 "Atkinson Hyperlegible Next", system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: inherit; }
+  a:hover { color: var(--brand); }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+  header { padding: 20px clamp(20px, 4vw, 48px); }
+  .wm { display: inline-flex; align-items: center; font-size: 26px; line-height: 1; letter-spacing: -.045em; text-decoration: none; }
+  .wm b { font-weight: 700; }
+  .wm i { font-style: normal; font-weight: 300; }
+  .wm span { width: 2px; height: 1.1em; margin: 0 .11em; background: var(--brand); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); align-items: center; gap: clamp(20px, 5vw, 72px); width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 clamp(20px, 4vw, 48px) 9vh; }
+  h1 { margin: 0; font-size: clamp(30px, 4.4vw, 50px); font-weight: 700; line-height: 1.08; letter-spacing: -.022em; text-wrap: balance; }
+  h1 span { display: block; font-size: 2.9em; line-height: .95; letter-spacing: -.045em; }
+  main p { margin: 22px 0 0; }
+  main p a + a { margin-left: 22px; }
+  figure { margin: 0; }
+  svg { display: block; width: auto; height: auto; max-width: 100%; max-height: 66vh; margin: 0 auto; background: var(--card); border-radius: 6px; }
+  figcaption { margin-top: 10px; text-align: center; font-size: 15px; color: var(--muted); }
+  @media (max-width: 700px) {
+    main { grid-template-columns: minmax(0, 1fr); align-content: center; gap: 28px; text-align: center; padding-bottom: 6vh; }
+    figure { order: -1; }
+    svg { max-height: 46vh; }
+  }
+  /* At rest it is the drawing as made. It looks left, looks right, and blinks. */
+  @media (prefers-reduced-motion: no-preference) {
+    /* pivots measured on the shape itself: the neck, and the middle of the eyes */
+    .head { transform-box: fill-box; transform-origin: 50% 82%; animation: look 11s ease-in-out infinite; }
+    .eyes { transform-box: fill-box; transform-origin: 50% 50%; animation: blink 11s linear infinite; }
+  }
+  @keyframes look {
+    0%, 22%, 48%, 60%, 86%, 100% { transform: none; }
+    27%, 42% { transform: translateX(-10px) rotate(-6deg); }
+    66%, 80% { transform: translateX(10px) rotate(6deg); }
+  }
+  @keyframes blink {
+    0%, 12%, 14.4%, 33%, 35.4%, 72%, 74.4%, 100% { transform: none; }
+    13%, 13.4%, 34%, 34.4%, 73%, 73.4% { transform: scaleY(.04); }
+  }
+</style>
+</head>
+<body>
+<header><a class="wm" href="/" aria-label="hostside, home"><b>host</b><span></span><i>side</i></a></header>
+<main>
+  <div>
+    <h1><span>404.</span> Has anyone seen a page?</h1>
+    <p><a href="/">Home</a> <a href="/docs/">Docs</a></p>
+  </div>
+  <figure>
+    <!-- Three agents, each in a sandbox of its own, were given this brief: "Draw a
+         horse for the 404 page. SVG. Under 1 KB. It should look a little lost."
+         We went with this one. Its shapes are as the agent drew them; the
+         grouping is ours, to move them. -->
+    <svg width="625" height="640" viewBox="62 28 256 262" role="img" aria-label="A horse, supposedly. It has the face of a furious owl."><g fill="#9b6848" stroke="#49382f" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M126 180Q103 211 112 252l-4 25h17l8-48 9 47h17l-5-49q22 10 55 4l-2 44h17l8-49 9 49h17l-3-61q20-26 9-50z"/></g><g class="head"><g fill="#9b6848" stroke="#49382f" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M123 180q-22-31-2-55l-5-36 27 21q25-13 47-1l20-24 5 36q22 30 0 59l-26 17-43-2z"/><path d="M147 104l-17-37 33 26M186 101l27-32-7 43" fill="#b77d57"/><path d="M119 123q-15 39 8 54l8-19 13 21q18-10 19-35zM202 118q15 35-4 54l-7-19-15 22q-17-9-18-34z" fill="#f0d3aa"/><path d="M127 115q8-8 17 0M181 115q9-8 16 0" fill="none"/><path class="eyes" d="M130 131q6-6 11 0M184 130q6-6 11 0" fill="#302923"/><path d="M145 159q22-13 43 0-21 19-43 0" fill="#d98f76"/><path d="M140 98q-16 19-3 32M163 92q-4 24 2 33M182 96q14 12 9 28" fill="none"/></g><path d="M104 101q-22-17-11-34M217 78q18-13 16-29" fill="none" stroke="#49382f" stroke-width="5" stroke-linecap="round"/></g></svg>
+    <figcaption>Horse drawn by an agent. Nobody helped. <a href="/horses/">Watch how it got the job</a></figcaption>
+  </figure>
+</main>
+</body>
+</html>

@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Three horses · hostside</title>
+<meta name="description" content="Three agents, three sandboxes, one brief: draw a horse for the 404 page. A silent film, 47 seconds.">
+<link rel="canonical" href="https://hostside.dev/horses/">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="hostside">
+<meta property="og:title" content="Three horses">
+<meta property="og:description" content="Three agents, three sandboxes, one brief: draw a horse for the 404 page. A silent film, 47 seconds.">
+<meta property="og:url" content="https://hostside.dev/horses/">
+<meta property="og:image" content="https://hostside.dev/horses/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A brown horse with the face of a furious owl, beside the words: We went with this one.">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+@font-face{font-family:Next;src:url(../fonts/AtkinsonHyperlegibleNext-latin.woff2) format('woff2');font-weight:200 800}
+@font-face{font-family:Mono;src:url(../fonts/AtkinsonHyperlegibleMono-latin.woff2) format('woff2');font-weight:200 800}
+:root{--ink:#161514;--red:#e93513;--page:#eeeDE9;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--page:#111}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);height:100vh;height:100dvh;display:grid;place-items:center;font-family:Next,sans-serif;color:var(--ink)}
+#player{width:100%;height:100%;display:grid;place-items:center;overflow:hidden;position:relative;isolation:isolate}
+#player:fullscreen{background:#111}
+#picture{width:min(100vw,177.7778vh);width:min(100vw,177.7778dvh);aspect-ratio:16/9;position:relative;background:white;overflow:hidden;container-type:inline-size;touch-action:manipulation;user-select:none}
+@media(max-aspect-ratio:4/5){#picture{width:min(100vw,46.2085vh);width:min(100vw,46.2085dvh);aspect-ratio:780/1688}}
+#frame{display:block;width:100%;height:100%;font-family:Next,sans-serif;fill:var(--ink);font-variant-ligatures:none;text-rendering:geometricPrecision}
+.mono{font-family:Mono,monospace;font-variant-ligatures:none}
+.heavy{letter-spacing:-.034em;font-weight:800}
+.red{fill:var(--red)}
+.ink{fill:var(--ink)}
+.paper{fill:white;stroke:var(--ink);stroke-width:3}
+.rule{stroke:var(--ink);stroke-width:3;fill:none}
+button,input{color:inherit;cursor:pointer;touch-action:manipulation}
+button{border:0;background:none;display:grid;place-items:center;padding:0}
+button:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+[hidden]{display:none!important}
+#start{position:absolute;top:70%;left:50.8%;display:flex;gap:1.35cqw;font:600 1.8cqw Mono,monospace;line-height:1;border-radius:80px;padding-right:1cqw}
+#start svg{width:8.6cqw;height:8.6cqw;fill:var(--red)}
+#start:hover svg{fill:var(--ink)}
+@media(max-aspect-ratio:4/5){#start{top:80%;left:50%;transform:translateX(-50%);font-size:5cqw;gap:4cqw}#start svg{width:24cqw;height:24cqw}}
+#controls{position:absolute;inset:auto 0 0;height:clamp(38px,4.2cqw,70px);padding:0 1.3%;background:white;display:flex;align-items:center;gap:clamp(2px,1cqw,16px);transition:opacity .2s;border-top:1px solid #16151429}
+#controls button{height:85%;width:clamp(36px,3.6cqw,56px);border-radius:50%}
+#controls button:hover{color:var(--red)}
+@media(max-aspect-ratio:4/5){#controls{height:48px}#controls button{width:40px}}
+#controls svg{width:55%;height:55%;fill:currentColor}
+#clock{font:550 clamp(12px,1.4cqw,20px) Mono,monospace;white-space:nowrap}
+#track{flex:1;position:relative;height:80%;margin:0 1.2%}
+#trackLine{position:absolute;top:calc(50% - 2px);height:4px;background:#d7d5d1;left:6px;right:6px}
+#progress{height:100%;background:var(--red);transform-origin:left}
+#trackLine i{position:absolute;top:-2px;height:8px;width:2px;background:white}
+#scrub{position:absolute;inset:0;margin:0;width:100%;height:100%;appearance:none;background:transparent;accent-color:var(--red)}
+#scrub::-webkit-slider-thumb{appearance:none;background:var(--red);width:12px;height:12px;border-radius:50%}
+#scrub::-moz-range-thumb{background:var(--red);width:12px;height:12px;border-radius:50%;border:none}
+#chapter{position:absolute;bottom:110%;background:var(--ink);color:white;padding:5px 9px;white-space:nowrap;transform:translateX(-50%);font-size:14px;pointer-events:none}
+#picture.quiet{cursor:none}
+.quiet #controls{opacity:0;pointer-events:none}
+.capture #controls{display:none}
+@media(prefers-reduced-motion:reduce){#controls{transition:none}}
+.sr{position:absolute;height:1px;width:1px;overflow:hidden;clip-path:inset(50%)}
+</style>
+</head>
+<body>
+<main id="player" aria-label="hostside: three horses, silent film" aria-describedby="description">
+  <div id="picture">
+    <svg id="frame" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+    <button id="start" aria-keyshortcuts="Space K" aria-label="Play three horses"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="50"/><path fill="white" d="M40 28L74 50L40 72Z"/></svg>0:47</button>
+    <div id="controls" role="group" aria-label="Playback" hidden>
+      <button id="toggle" aria-keyshortcuts="Space K" aria-label="Play" title="Play (Space or K)"><svg viewBox="0 0 24 24"><path id="state"/></svg></button>
+      <div id="track"><div id="trackLine"><div id="progress"></div></div><output id="chapter" hidden></output><input id="scrub" type="range" min="0" step="0.01" value="0" aria-label="Seek"></div>
+      <span id="clock"></span>
+      <button id="replay" aria-label="Replay" title="Replay"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.25" d="M5 10a8 8 0 1 1 1 7M5 3v7h7"/></svg></button>
+      <button id="full" aria-keyshortcuts="F" aria-label="Full screen" title="Full screen (F)"><svg viewBox="0 0 24 24"><path id="corners" fill="none" stroke="currentColor" stroke-width="2.4"/></svg></button>
+    </div>
+  </div>
+  <p id="description" class="sr">We went with this one. A furious, catlike horse blinks. Earlier that afternoon, the 404 page had no picture. The brief: Draw a horse for the 404 page. SVG. Under 1 KB. It should look a little lost. Three runs of hostside up give three agents a Linux machine each from one commit. They write public/horse.svg independently. The original checkout stays unchanged. A horse with a floating nostril, a worried donkey, and the furious one. The pointer rests on the donkey, then picks the third. Two hostside rm commands delete the other machines. The finished page: 404. Has anyone seen a page? hostside.dev. Open source, alpha, runs on your own Linux hardware. Horses drawn by real agents. Nobody helped.</p>
+</main>
+<script>
+'use strict';
+// Verbatim files, including their final newlines. Drawing, terminal and byte
+// counter all read the same copy. No fetching, even with a file: URL.
+const files = [
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f5f1e8"/>
+<line x1="40" y1="250" x2="360" y2="250" stroke="#b9ae98" stroke-width="3" stroke-dasharray="6 14" stroke-linecap="round"/>
+<g fill="#7a4e2d" stroke="#7a4e2d" stroke-linecap="round">
+<ellipse cx="170" cy="160" rx="72" ry="34"/>
+<path d="M215 140 L245 88 L268 80 L266 112 L240 168 Z"/>
+<ellipse cx="290" cy="88" rx="28" ry="13" transform="rotate(-30 290 88)"/>
+<path d="M276 80 L268 58 L290 72 Z"/>
+<path d="M98 150 C78 150 70 170 80 192" fill="none" stroke-width="6"/>
+<line x1="132" y1="184" x2="126" y2="242" stroke-width="10"/>
+<line x1="152" y1="188" x2="158" y2="246" stroke-width="10"/>
+<line x1="196" y1="188" x2="190" y2="244" stroke-width="10"/>
+<line x1="222" y1="184" x2="238" y2="214" stroke-width="10"/>
+</g>
+<circle cx="312" cy="98" r="4" fill="#5a3a1f"/>
+<circle cx="296" cy="82" r="2.5" fill="#2b1d10"/>
+</svg>
+`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<ellipse cx="200" cy="264" rx="110" ry="10" fill="#ccb"/>
+<g stroke="#753" stroke-width="14">
+<path d="M150 196v64M242 196v64"/>
+<path d="M134 166Q104 206 122 228c10 4 20-5 14-14" stroke-width="9"/>
+</g>
+<g fill="#975">
+<ellipse cx="205" cy="185" rx="80" ry="47"/>
+<path d="M250 205 300 112 328 122 286 218Z"/>
+<path d="M299 100 291 74 312 94Z"/>
+<path d="M312 95Q332 79 340 91Q332 105 312 99Z"/>
+<ellipse cx="316" cy="112" rx="30" ry="22" transform="rotate(-18 316 112)"/>
+</g>
+<path d="M172 200v60M256 198l8 62" stroke="#975" stroke-width="14"/>
+<path d="M288 132q-10 12-4 26M300 118q-10 12-4 26" stroke="#753" stroke-width="6"/>
+<ellipse cx="342" cy="120" rx="14" ry="11" fill="#b96"/>
+<circle cx="310" cy="106" r="6.5" fill="#fff"/>
+<circle cx="312" cy="108" r="3"/>
+<path d="M300 99l13 4" stroke="#542" stroke-width="2.5"/>
+<circle cx="350" cy="64" r="3" fill="#aa9"/>
+<circle cx="362" cy="52" r="4.5" fill="#aa9"/>
+</svg>
+`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g fill="#9b6848" stroke="#49382f" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M126 180Q103 211 112 252l-4 25h17l8-48 9 47h17l-5-49q22 10 55 4l-2 44h17l8-49 9 49h17l-3-61q20-26 9-50z"/><path d="M123 180q-22-31-2-55l-5-36 27 21q25-13 47-1l20-24 5 36q22 30 0 59l-26 17-43-2z"/><path d="M147 104l-17-37 33 26M186 101l27-32-7 43" fill="#b77d57"/><path d="M119 123q-15 39 8 54l8-19 13 21q18-10 19-35zM202 118q15 35-4 54l-7-19-15 22q-17-9-18-34z" fill="#f0d3aa"/><path d="M127 115q8-8 17 0M181 115q9-8 16 0" fill="none"/><path d="M130 131q6-6 11 0M184 130q6-6 11 0" fill="#302923"/><path d="M145 159q22-13 43 0-21 19-43 0" fill="#d98f76"/><path d="M140 98q-16 19-3 32M163 92q-4 24 2 33M182 96q14 12 9 28" fill="none"/></g><path d="M104 101q-22-17-11-34M217 78q18-13 16-29" fill="none" stroke="#49382f" stroke-width="5" stroke-linecap="round"/></svg>
+`];
+const sizes = files.map(file => new TextEncoder().encode(file).length);
+const LEN = 47, pathName = 'public/horse.svg';
+const chapters = [[0,'The choice'],[3,'Earlier'],[5.4,'The brief'],[10.6,'One commit'],[15.6,'Three agents'],[21.2,'my-site-1'],[25.35,'my-site-2'],[29.65,'my-site-3'],[34.65,'The decision'],[40.6,'404'],[43.5,'hostside']];
+const $ = sel => document.querySelector(sel);
+const frame = $('#frame');
+const portrait = matchMedia('(max-aspect-ratio:4/5)');
+const reduced = matchMedia('(prefers-reduced-motion:reduce)');
+let tall, W, H, margin;
+const clamp = x => Math.max(0,Math.min(1,x));
+const mix = (a,b,p) => a+(b-a)*p;
+const ramp = (t,a,b) => clamp((t-a)/(b-a));
+function ease(t,a,b){ const p=ramp(t,a,b); return p*p*(3-2*p); }
+function move(t,a,b){ return reduced.matches ? +(t >= (a+b)/2) : ease(t,a,b); }
+function attr(el,key,value){ if(el.getAttribute(key)!==String(value)) el.setAttribute(key,value); }
+function show(el,on){ attr(el,'display',on?'inline':'none'); }
+function content(el,s){ if(el.textContent!==s) el.textContent=s; }
+function place(el,x=0,y=0,s=1,angle=0){attr(el,'transform',`translate(${x} ${y}) scale(${s}) rotate(${angle})`)}
+function group(parent,markup=''){
+  const el=document.createElementNS(frame.namespaceURI,'g');
+  el.innerHTML=markup;
+  parent.append(el);
+  return el;
+}
+function label(x,y,size,words,style='heavy',align='start',weight=500){
+  return `<text class="${style}" x="${x}" y="${y}" font-size="${size}" text-anchor="${align}" font-weight="${weight}">${words}</text>`;
+}
+function mono(x,y,size,words,align='start',weight=500,red=false){
+  return label(x,y,size,words,red?'mono red':'mono',align,weight);
+}
+const rect=(x,y,w,h,fill='white')=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}"/>`;
+const rule=(x,y,w)=>`<path class="rule" d="M${x} ${y}h${w}"/>`;
+const paper=(w,h)=>`<rect class="paper" width="${w}" height="${h}"/>`;
+const terminal=(x,y)=>`<path transform="translate(${x} ${y})" d="M0 -12L13 0L0 12M18 12h17" fill="none" stroke="currentColor" stroke-width="5"/>`;
+const red='var(--red)', ink='var(--ink)', em=.632; // Mono advance
+
+// Keep each original viewBox in its own coordinate system. In particular,
+// the two paths with no explicit fill in b.svg inherit SVG black, not our ink.
+function drawing(parent,index){
+  const root=group(parent,files[index]);
+  const svg=root.firstElementChild;
+  attr(svg,'width',400); attr(svg,'height',300); attr(svg,'fill','black');
+  const parts=[...svg.querySelectorAll('path,rect,line,circle,ellipse')];
+  function pose(blink=0,look=0){
+    // Move the whole head, then the facial features a little further. The
+    // eyelids are the eye path itself closing down against the cheeks.
+    const head=`translate(${look*11} ${blink*4}) rotate(${look*6} 166 182)`;
+    for(let i=1;i<parts.length;i++){
+      let tr=head;
+      if(i===3) tr+=` translate(${look*2} ${-blink*4})`;
+      if(i===4) tr+=` translate(${look*5} ${blink*13})`;
+      if(i===5) tr+=` translate(${look*6} ${132+4*blink}) scale(1 ${1-.98*blink}) translate(0 -132)`;
+      if(i===6) tr+=` translate(${look*9} 0)`;
+      if(blink||look)attr(parts[i],'transform',tr);else parts[i].removeAttribute('transform');
+    }
+  }
+  return {root,parts,pose};
+}
+const blink=(t,a)=>ease(t,a,a+.09)-ease(t,a+.185,a+.30);
+function opening(stage){
+  const c=drawing(stage,2);
+  if(tall) place(c.root,-214,-46,3.35); else place(c.root,-134,-49,2.74);
+  const title=group(stage,tall ?
+    label(390,1060,107,'We went','heavy','middle')+label(390,1166,107,'with this one.','heavy','middle') :
+    label(724,204,154,'We went')+label(724,350,154,'with this')+label(724,496,154,'one.'));
+  return t=>{
+    const settle=move(t,0,.5);
+    place(title,0,settle*(tall?114:100));
+    c.pose(blink(t,1.24));
+  };
+}
+
+function website(stage,finished){
+  const page=group(stage,`<path d="M${margin+24} 31l-19 19 19 19m36-38 19 19-19 19M${W-margin} 47a19 19 0 1 0-3 16m3-35v19h-19" fill="none" stroke="currentColor" stroke-width="4"/>`+
+    mono(W/2,61,tall?32:29,'my-site.test/404','middle')+rule(0,100,W));
+  const x=tall?390:100, align=tall?'middle':'start';
+  group(page,label(x,tall?412:401,tall?249:275,'404.','heavy',align)+
+    label(x,tall?530:511,88,'Has anyone','heavy',align)+label(x,tall?614:596,88,'seen a page?','heavy',align));
+  const cx=tall?390:1040, cy=tall?1060:420;
+  if(finished){
+    const c=drawing(page,2);
+    const s=tall?2.8:2.28;
+    place(c.root,cx-180*s,cy-163*s,s);
+    return t=>{
+      const turn=move(t,40.83,41.40)-2*move(t,41.68,42.51)+move(t,42.98,43.42);
+      c.pose(blink(t,42.94),reduced.matches?0:turn);
+    };
+  }
+  const blank=group(page,`<rect x="-268" y="-230" width="536" height="460" fill="none" stroke="#bdbab5" stroke-width="4" stroke-dasharray="13 12"/>
+    <g fill="none" stroke="#888681" stroke-width="6"><path d="M-50 37v-74H50V37zM-50 25l31-30L5 20l18-17 27 27"/><circle cx="17" cy="-15" r="7"/></g>`);
+  place(blank,cx,tall?cy:cy-10,tall?1.17:.94);
+  const caption=group(stage,rect(-268,-38,536,76,ink)+label(0,12,34,'Earlier that afternoon','mono','middle',550));
+  attr(caption,'fill','white');
+  place(caption,W/2,tall?1458:691);
+  const brief=group(stage);
+  const width=tall?700:1232, height=tall?565:445;
+  group(brief,rect(12,12,width,height,ink)+paper(width,height)+terminal(43,50)+mono(106,62,37,'The brief','start',700)+rule(0,100,width));
+  const lines=tall?['Draw a horse for','the 404 page.','SVG. Under 1 KB.','It should look a','little lost.']:
+    ['Draw a horse for the 404 page.','SVG. Under 1 KB.','It should look a little lost.'];
+  const size=tall?52:57, step=tall?80:92;
+  const text=lines.map((line,i)=>group(brief,mono(44,204+i*step,size,'')).firstChild);
+  const caret=group(brief,rect(0,-size*.79,size*.52,size,red));
+  const phrase=lines.join(' ');
+  return t=>{
+    const up=move(t,5.35,5.92);
+    attr(page,'opacity',1-.83*up); show(caption,t<5.4);
+    place(brief,(W-width)/2,mix(H+30,(H-height)/2,up));
+    let n=Math.floor(30*ramp(t,5.93,7.25)+16*ramp(t,7.39,8.13)+(phrase.length-46)*ramp(t,8.28,9.72));
+    for(let i=0;i<lines.length;i++){
+      const str=lines[i].slice(0,Math.max(0,n));
+      content(text[i],str);
+      if(n>=0) place(caret,47+em*size*str.length,204+i*step);
+      n-=lines[i].length+1;
+    }
+    show(caret,t<9.95||t>10.27);
+  };
+}
+
+// A command is always set in the same face, with a live block cursor. Unlike
+// the file excerpts, commands stay on screen once they've been entered.
+function command(parent,x,y,size,line,a,b){
+  const node=group(parent,mono(0,0,size,'$','start',700,true)+mono(2*em*size,0,size,'','start',800));
+  place(node,x,y);
+  const text=node.lastChild;
+  const cursor=group(node,rect(0,-size*.78,size*.49,size*.96,red));
+  return t=>{
+    show(node,t>=a);
+    const sub=line.slice(0,Math.floor(ramp(t,a,b)*line.length));
+    content(text,sub); show(cursor,t<b);
+    place(cursor,(2+sub.length)*em*size+3,0);
+  };
+}
+const commit=(x,y)=>`<g transform="translate(${x} ${y})" fill="none" stroke="currentColor" stroke-width="4"><path d="M-26 0h15m22 0h15"/><circle r="11"/></g>`;
+function heading(parent,first,second){
+  const lineBreak=tall?`x="${margin}" y="219"`:'dx="20"';
+  const node=group(parent,label(margin,tall?130:115,tall?87:74,`${first}<tspan ${lineBreak}>${second}</tspan>`));
+  return {node,end:node.querySelector('tspan')};
+}
+// Wrap a window onto each file without relying on any live layout reads.
+function rowsOfCode(file,columns){
+  const lines=[];
+  for(const tag of file.match(/<[^>]+>/g)){
+    let rest=tag;
+    while(rest.length>columns){
+      const space=rest.lastIndexOf(' ',columns);
+      const wrap=space>columns/2?space:columns;
+      lines.push(rest.slice(0,wrap));
+      rest=rest.slice(wrap).trimStart();
+    }
+    lines.push(rest);
+  }
+  return lines;
+}
+function machine(parent,i,width,sheetY){
+  const x=tall?margin:margin+i*(width+24);
+  const y=tall?713+i*248:457;
+  const top=tall?428+i*367:299;
+  const h=tall?210:215, bottom=tall?332:420;
+  const machine=group(parent,rect(7,7,width,h,ink)+paper(width,h));
+  const arrow=group(parent,'<path class="rule" d="M0 0v43m-12-12 12 12 12-12"/>');
+  const [shadow,box]=machine.children;
+  group(machine,mono(29,60,tall?47:40,`my-site-${i+1}`,'start',750,true)+rule(0,87,width));
+  const hash=group(machine,commit(56,151)+mono(103,165,40,'b7baa90'));
+  const agent=group(machine,label(width-28,58,tall?37:29,`Agent ${i+1}`,'','end',650));
+  const filename=group(machine,mono(28,157,tall?47:36,'','start',750)).firstChild;
+  const size=tall?30:23, maxRows=tall?3:6, cols=Math.floor((width-62)/(size*em))-1;
+  const lines=rowsOfCode(files[i].slice(files[i].indexOf(i===0?'<ellipse':'<path')),cols);
+  const source=group(machine);
+  attr(source,'fill','#4a4845');
+  const text=Array.from({length:maxRows},(_,j)=>group(source,mono(29,215+j*(tall?41:34),size,'')).firstChild);
+  const cursor=group(machine,rect(0,-.77,.53,.94,red));
+  const launch=11.72+i;
+  return (t,edit)=>{
+    const fly=move(t,launch,launch+.94);
+    const s=mix(tall ? .96 : .8,1,fly);
+    const tx=x+(1-s)*width/2;
+    const ty=mix(mix(tall?y-249:sheetY+33,y,fly),top,edit);
+    place(machine,tx,ty,s,(1-fly)*(i-1)*(tall?1.5:5));
+    show(machine,fly>0);
+    attr(box,'height',mix(h,bottom,edit));
+    attr(shadow,'height',mix(h,bottom,edit));
+    show(arrow,!tall&&fly>.92); place(arrow,x+width/2,mix(390,260,edit),mix(.88,.67,edit));
+    show(hash,edit<.45);
+    show(agent,t>=16.02+.11*i);
+    const path=pathName.slice(0,Math.floor(pathName.length*ramp(t,16.89,17.76)));
+    content(filename,path);
+    const typing=t>=18.03;
+    show(source,typing);
+    show(cursor,t>=16.49);
+    if(!typing){place(cursor,31+path.length*em*(tall?47:36),157,tall?47:36);return;}
+    let chars=Math.floor((t-18.03)*[51,44,58][i]);
+    let end=0;
+    while(end<lines.length-1 && chars>lines[end].length) chars-=lines[end++].length;
+    const first=Math.max(0,end-maxRows+1);
+    for(let j=0;j<maxRows;j++){
+      const k=first+j;
+      content(text[j],k>end?'':k===end?lines[k].slice(0,chars):lines[k]);
+    }
+    place(cursor,30+chars*size*em,215+(end-first)*(tall?41:34),size);
+  };
+}
+function work(stage){
+  const width=W-2*margin, col=tall?width:(width-48)/3;
+  const sheetY=tall?288:163;
+  const start=heading(stage,'One commit.','Three machines.');
+  const seconds=group(start.node,tall?mono(W/2,1540,39,'About a second each.','middle'):mono(W-margin,109,28,'About 1s each.','end'));
+  const agents=heading(stage,'Three agents.','Same brief.');
+  const isolation=heading(stage,'Same path.','Separate files.');
+  // Feed the next sheet out from behind the last one in portrait.
+  const boxes=[2,1,0].map(i=>machine(stage,i,col,sheetY)).reverse();
+  const checkout=group(stage,paper(width,tall?367:208));
+  place(checkout,margin,sheetY);
+  const panel=checkout.firstChild;
+  const repo=group(checkout,commit(53,46)+mono(97,59,38,'my-site','start',700)+mono(299,58,32,'b7baa90'));
+  const original=group(checkout,label(width-30,58,tall?27:35,'Your checkout','','end',650));
+  const clean=group(checkout,label(width-30,58,tall?33:35,tall?'Checkout unchanged.':'Your checkout is unchanged.','','end',650));
+  const entries=group(checkout,rule(0,90,width));
+  const jobs=[0,1,2].map(i=>command(entries,tall?45:27+i*(col+24),tall?167+84*i:165,tall?53:44,'hostside up',11.02+i,11.72+i));
+  return t=>{
+    const edit=move(t,15.59,16.18);
+    show(start.node,t<15.8); show(start.end,t>=11.72); show(seconds,t>=12.65);
+    show(agents.node,t>=15.8&&t<18.92); show(agents.end,t>16.55);
+    show(isolation.node,t>=18.92);
+    attr(panel,'height',mix(tall?367:208,90,edit));
+    show(entries,edit===0); show(original,edit<.5); show(clean,edit>=.5);
+    if(tall) show(repo.lastChild,edit<.5);
+    for(let i=0;i<3;i++){jobs[i](t);boxes[i](t,edit);}
+  };
+}
+
+// A close-up of each of the three concurrent writes. Cue points are local
+// seconds at the ends of the actual SVG elements, in document order.
+const cues=[
+  [.12,.39,.78,1.04,1.28,1.43,1.66,1.81,1.96,2.11,2.26,2.55,2.76],
+  [.26,.51,.74,1.08,1.33,1.46,1.58,1.79,1.97,2.14,2.30,2.43,2.55,2.66,2.82,2.98],
+  [1.02,1.77,2.14,2.68,2.87,3.07,3.33,3.62,3.86]
+];
+function trace(el){
+  const len=el.getTotalLength();
+  const stroke=el.closest('[stroke]');
+  const fill=el.closest('[fill]').getAttribute('fill');
+  const dashed=el.hasAttribute('stroke-dasharray');
+  return p=>{
+    if(p===0){attr(el,'style','visibility:hidden');return;}
+    if(p===1||el.tagName==='rect'){el.removeAttribute('style');return;}
+    if(dashed){attr(el,'style',`clip-path:inset(0 ${100-100*p}% 0 0)`);return;}
+    const outline=stroke?'':`stroke:${fill};`;
+    attr(el,'style',`${outline}stroke-dasharray:${len};stroke-dashoffset:${len*(1-ramp(p,0,.89))};fill-opacity:${ease(p,.51,1)}`);
+  };
+}
+function closeUp(parent,i){
+  const sheet=group(parent,rect(0,0,W,H,i===0?'#f5f1e8':'white'));
+  const top=tall?240:101, base=tall?1288:638;
+  const header=group(sheet,mono(margin,tall?123:68,tall?61:45,`my-site-${i+1}`,'start',750,true)+
+    mono(tall?margin:W-margin,tall?199:67,tall?42:37,pathName,tall?'start':'end',600)+
+    rule(margin,top,W-2*margin));
+  const footer=group(sheet,rule(margin,base,W-2*margin));
+  const art=drawing(sheet,i);
+  sheet.append(header,footer);
+  const scale=tall?[2.08,2.42,3.32][i]:[2.38,2.19,2.12][i];
+  const cx=[200,228,180][i], cy=[154,161,163][i];
+  const plot=art.parts.map(trace);
+  const tags=[...files[i].matchAll(/<(?:rect|ellipse|circle|line|path)\b[^>]*>/g)];
+  const baseline=tall?1373:710;
+  const code=group(footer,mono(margin,baseline,tall?33:30,'')).firstChild;
+  const count=group(footer,mono(W-margin,tall?1502:713,tall?57:41,'','end',750)).firstChild;
+  const caret=group(footer,rect(0,-24,15,31,red));
+  const ends=cues[i];
+  return (t,x,closing)=>{
+    place(sheet,x,0);
+    show(sheet,Math.abs(x)<W);
+    if(Math.abs(x)>=W)return;
+    const offset=closing*H*.7;
+    place(header,0,-offset);
+    place(footer,0,offset);
+    // Match the last horse into the contact sheet without a cut.
+    const small=plate(2);
+    const s=mix(scale,small.w/400,closing);
+    place(art.root,mix(W/2-scale*cx,small.x,closing),mix((top+base)/2-scale*cy,small.y,closing),s);
+    if(i===2) art.pose(blink(t,4.31));
+    let n=0;
+    while(n<ends.length && t>=ends[n]) n++;
+    const p=n===ends.length?1:ramp(t,ends[n-1]||0,ends[n]);
+    plot.forEach((draw,j)=>draw(j<n?1:j===n?p:0));
+    // Jump over the group tags between marks. All three files are ASCII.
+    const tag=tags[n];
+    const bytes=tag?tag.index+Math.ceil(tag[0].length*p):sizes[i];
+    const fragment=tag?files[i].slice(tag.index,bytes).slice(tall?-31:-51):'</svg>';
+    content(code,fragment);
+    place(caret,margin+fragment.length*em*(tall?33:30)+3,baseline);
+    show(caret,n<ends.length);
+    content(count,bytes+' bytes');
+  };
+}
+function plate(i){
+  // Put the two contenders at opposite ends of the table.
+  const slot=[1,0,2][i];
+  const w=tall?432:412;
+  return {x:tall?50:60+slot*454,y:tall?80+slot*405:129,w,h:w*.75};
+}
+function mount(stage,i){
+  const {x,y,w,h}=plate(i);
+  const sheet=group(stage);
+  if(i!==2) place(drawing(sheet,i).root,0,0,w/400);
+  const marks=group(sheet,`<path class="rule" d="M0 17V0H17M${w-17} 0h17v17M${w} ${h-17}v17h-17M17 ${h}H0v-17"/>`);
+  const tx=tall?w+44:w/2, anchor=tall?'start':'middle';
+  group(sheet,mono(tx,tall?144:h+89,tall?38:43,`my-site-${i+1}`,anchor,750,true)+
+    mono(tx,tall?204:h+147,34,sizes[i]+' bytes',anchor));
+  return (t,enter)=>{
+    const remove=i===0?39.06:39.98;
+    const gone=i===2?0:move(t,remove,remove+.16);
+    const travel=i===2?0:1-ramp(enter,.23,1);
+    show(sheet,enter>0 && gone<1);
+    if(i===2)attr(sheet,'opacity',ramp(enter,.79,1));
+    place(sheet,x+gone*w/2-(tall?0:travel*980),y+gone*h/2-(tall?travel*930:0),1-gone);
+    if(i===2){
+      const picked=t>=38.1;
+      const scale=1-.07*move(t,38.07,38.23);
+      place(marks,w*(1-scale)/2,h*(1-scale)/2,scale);
+      marks.firstChild.style.stroke=picked?red:ink;
+      marks.firstChild.style.strokeWidth=picked?7:3;
+    }
+  };
+}
+function competition(stage){
+  const closeups=[0,1,2].map(i=>closeUp(stage,i));
+  const mounts=[0,1,2].map(i=>mount(stage,i));
+  const rm1=command(stage,margin,tall?1400:707,tall?45:41,'hostside rm my-site-1',38.30,39.06);
+  const rm2=command(stage,tall?margin:757,tall?1504:707,tall?45:41,'hostside rm my-site-2',39.22,39.98);
+  const cursor=group(stage,`<path d="M0 0L9 84 30 63 47 97 64 88 46 55 76 51Z" fill="${red}" stroke="white" stroke-width="5" stroke-linejoin="round"/>`);
+  return t=>{
+    const slide=move(t,25.13,25.55)+move(t,29.43,29.85);
+    const closing=move(t,34.57,35.17);
+    closeups[0](t-21.2,-slide*W,0);
+    closeups[1](t-25.46,(1-slide)*W,0);
+    closeups[2](t-29.78,(2-slide)*W,closing);
+    mounts.forEach(draw=>draw(t,closing));
+    // Come to a full stop on the donkey. No drift during the decision.
+    const approach=move(t,35.11,35.61);
+    const choice=move(t,37.44,37.96);
+    const click=1-.23*(ease(t,38.03,38.12)-ease(t,38.12,38.25));
+    const x=mix(tall?233:267,tall?287:1196,choice);
+    const y=mix(tall?280:333,tall?1124:348,choice);
+    const arc=Math.sin(choice*Math.PI);
+    place(cursor,mix(tall?W+35:W*.4,x,approach)+(tall?arc*73:0),mix(tall?H*.285:H+35,y,approach)+(tall?0:arc*92),click);
+    show(cursor,t>35.1&&t<38.33);
+    rm1(t);rm2(t);
+  };
+}
+function endCard(stage){
+  const x=W/2, y=tall?617:304;
+  const size=tall?165:212;
+  group(stage,label(x-25,y,size,'host','heavy','end')+rect(x-6,y-size*.785,12,size*.91,red)+
+    label(x+26,y,size,'side','','start',300)+
+    label(x,tall?770:424,tall?46:59,'A Linux machine for each agent.','','middle',550)+
+    `<a href="../" aria-label="hostside.dev">${mono(x,tall?955:553,tall?59:46,'hostside.dev','middle',700,true)}</a>`);
+  const small=tall?32:28;
+  group(stage,label(x,tall?1336:653,small,'Horses drawn by real agents. Nobody helped.','','middle')+
+    (tall?label(x,1425,small,'An illustration. Open source, alpha,','','middle')+label(x,1470,small,'runs on your own Linux hardware.','','middle'):
+      label(x,699,small,'An illustration. Open source, alpha, runs on your own Linux hardware.','','middle')));
+  return ()=>{};
+}
+let cuts;
+function compose(){
+  tall=portrait.matches; W=tall?780:1440; H=tall?1688:810; margin=tall?44:60;
+  attr(frame,'viewBox',`0 0 ${W} ${H}`);
+  frame.innerHTML=rect(0,0,W,H);
+  cuts=[[0,opening],[3,website],[10.6,work],[21.2,competition],[40.6,g=>website(g,true)],[43.5,endCard]].map(([start,build])=>{
+    const scene=group(frame);
+    return {start,scene,render:build(scene)};
+  });
+}
+function draw(t){
+  cuts.forEach(({start,scene,render},i)=>{
+    const active=t>=start && (!cuts[i+1]||t<cuts[i+1].start);
+    show(scene,active);
+    if(active) render(t);
+  });
+}
+
+// Player. The clock never drives a CSS animation in the picture; transport,
+// frame export and a change of orientation all call the same draw(t).
+const player=$('#player'),picture=$('#picture'),start=$('#start'),controls=$('#controls');
+const toggle=$('#toggle'),scrub=$('#scrub'),chapter=$('#chapter'),clock=$('#clock');
+const progress=$('#progress'),full=$('#full');
+let time=0, playing=false, origin=0, raf, hideTimer, resume=false;
+const timestamp=t=>'0:'+String(Math.floor(t)).padStart(2,'0');
+const chapterAt=t=>chapters.filter(([at])=>t>=at).at(-1)[1];
+scrub.max=LEN;
+for(const [at] of chapters.slice(1)){
+  const tick=document.createElement('i');tick.style.left=at/LEN*100+'%';$('#trackLine').append(tick);
+}
+function setTime(t){
+  time=Math.max(0,Math.min(LEN,t));
+  origin=performance.now()-time*1000;
+  paint();
+}
+function paint(){
+  draw(time);
+  scrub.value=time;
+  progress.style.transform=`scaleX(${time/LEN})`;
+  content(clock,timestamp(time)+' / '+timestamp(LEN));
+  attr(scrub,'aria-valuetext',timestamp(time)+' — '+chapterAt(time));
+}
+function wake(){
+  picture.classList.remove('quiet','capture');clearTimeout(hideTimer);
+  if(playing)hideTimer=setTimeout(()=>{
+    if(playing&&!controls.querySelector(':focus-visible')&&!scrub.matches(':hover'))picture.classList.add('quiet');
+  },1700);
+}
+function tick(now){
+  time=Math.min(LEN,Math.max(0,(now-origin)/1000));
+  paint();
+  if(time<LEN)raf=requestAnimationFrame(tick);else run(false);
+}
+function run(on){
+  cancelAnimationFrame(raf);
+  playing=on;
+  const focus=start.matches(':focus-visible');
+  start.hidden=true; controls.hidden=false;
+  if(focus)toggle.focus({preventScroll:true});
+  attr($('#state'),'d',on?'M5 3h5v18H5zM14 3h5v18h-5z':'M5 2L22 12 5 22Z');
+  toggle.title=(on?'Pause':'Play')+' (Space or K)';
+  attr(toggle,'aria-label',on?'Pause':'Play');
+  wake();
+  if(on){
+    if(time>=LEN)setTime(0);
+    origin=performance.now()-1000*time;
+    raf=requestAnimationFrame(tick);
+  }
+}
+function fullscreen(){
+  if(document.fullscreenElement)document.exitFullscreen();
+  else if(!full.hidden)player.requestFullscreen().catch(()=>{full.hidden=true;});
+}
+function sizeIcon(){
+  const expanded=!!document.fullscreenElement;
+  attr($('#corners'),'d',expanded?'M3 9h6V3M15 3v6h6M9 21v-6H3M21 15h-6v6':'M3 9V3h6m6 0h6v6M9 21H3v-6m18 0v6h-6');
+  const label=expanded?'Exit full screen':'Full screen';
+  full.title=label+' (F)';attr(full,'aria-label',label);
+}
+full.hidden=!document.fullscreenEnabled||!player.requestFullscreen;
+full.onclick=fullscreen; document.addEventListener('fullscreenchange',sizeIcon);
+picture.onclick=e=>{if(!controls.contains(e.target)&&!e.target.closest('a'))run(!playing);};
+toggle.onclick=()=>run(!playing);
+$('#replay').onclick=()=>{setTime(0);run(true);};
+function preview(e){
+  const bounds=scrub.getBoundingClientRect();
+  const at=clamp((e.clientX-bounds.left)/bounds.width);
+  chapter.hidden=false; chapter.style.left=mix(.14,.86,at)*100+'%';
+  content(chapter,timestamp(at*LEN)+' · '+chapterAt(at*LEN));
+}
+scrub.onpointermove=preview;
+scrub.onpointerdown=e=>{
+  scrub.setPointerCapture(e.pointerId);resume=playing;run(false);preview(e);
+};
+scrub.oninput=()=>{setTime(+scrub.value);wake();};
+scrub.onlostpointercapture=()=>{chapter.hidden=true;if(resume)run(true);resume=false;};
+scrub.onpointerleave=()=>{chapter.hidden=true;};
+for(const name of ['focusin','focusout','pointermove','pointerdown','pointerleave'])picture.addEventListener(name,wake);
+document.addEventListener('visibilitychange',()=>{if(document.hidden){resume=false;if(playing)run(false);}});
+document.addEventListener('keydown',e=>{
+  if(e.altKey||e.ctrlKey||e.metaKey)return;
+  const k=e.key.toLowerCase();
+  if(k===' '&&e.target instanceof HTMLButtonElement)return;
+  if(k===' '||k==='k')run(!playing);
+  else if(k==='f')fullscreen();
+  else if(k==='arrowleft'||k==='arrowright'){
+    if(!start.hidden)run(false);
+    setTime(time+(k==='arrowleft'?-5:5));wake();
+  }else return;
+  e.preventDefault();
+});
+compose();sizeIcon();paint();
+portrait.onchange=()=>{compose();paint();};reduced.onchange=paint;
+window.film={LEN,seek(t){
+  run(false);
+  picture.classList.add('capture');
+  // Invalidate the complete sheet on export. Partial repaints in Chromium
+  // otherwise round a few antialiased edge pixels differently on reverse seeks.
+  const background=frame.firstChild;
+  background.replaceWith(background.cloneNode());
+  setTime(t);
+}};
+</script>
+</body>
+</html>

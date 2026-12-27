@@ -570,7 +570,8 @@ class SiteIntegrityTest(unittest.TestCase):
                     )
                     if path_part.endswith("/"):
                         joined = posixpath.join(joined, "index.html")
-                    target = (SITE_DIR / joined).resolve()
+                    # "/docs/" starts from the site's root, whichever page it is on.
+                    target = (SITE_DIR / joined.lstrip("/")).resolve()
                     if target.is_dir():
                         target = (target / "index.html").resolve()
 
@@ -584,6 +585,18 @@ class SiteIntegrityTest(unittest.TestCase):
                         broken.append(f"{rel_src}: missing fragment #{frag} in {target.relative_to(SITE_DIR)}")
 
         self.assertEqual(broken, [], "Broken internal links:\n" + "\n".join(broken))
+
+    def test_the_404_page_works_at_any_depth(self) -> None:
+        # GitHub Pages serves it at the missing address itself, /docs/no/such/page say.
+        text = (SITE_DIR / "404.html").read_text(encoding="utf-8")
+        ext = _HtmlLinkExtractor()
+        ext.feed(text)
+        fonts = re.findall(r'url\("([^"]*)"\)', text)
+        self.assertGreater(len(fonts), 0)
+        for font in fonts:
+            self.assertTrue((SITE_DIR / font.lstrip("/")).is_file(), font)
+        for ref in ext.refs + fonts:
+            self.assertRegex(ref, r"^/(?!/)")
 
 
 class MergesTest(unittest.TestCase):

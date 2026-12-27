@@ -110,6 +110,107 @@ async fn a_revoke_whose_names_are_not_cleared_is_recorded_and_told() {
     assert_eq!(told(&h, "assistant", &name).await, ["done/cut_network"], "told once");
 }
 
+/// The same with the client's own names on the row, a first try's cut or a later one's: they are
+/// cleared by the sweep or by the operator's next revoke, and what was recorded and told of them
+/// with the cut is not recorded or told again.
+#[tokio::test]
+async fn names_cleared_after_the_cut_are_not_recorded_or_told_a_second_time() {
+    for (failed_first, by_operator) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("failed first {failed_first}, by the operator {by_operator}");
+        let h = start_ctl_with(|s| format!("{s}\n[clients.assistant.grants.\"gh.read\"]\nscope = {{ repos = [\"org/repo\"] }}\n")).await;
+        let name = h.create("assistant", json!({"persistent": true, "profile": "deps-npm", "grants": ["gh.read"]})).await;
+        h.sql_exec("UPDATE sandboxes SET own = '[\"search.items\"]' WHERE name = ?1", [&name]);
+        if failed_first {
+            {
+                let mut f = h.fake.lock().unwrap();
+                f.fail_grants = true;
+                f.fail_on = Some(("/stop".into(), 500, json!({"error": {"code": "internal", "message": "x"}})));
+            }
+            assert_eq!(h.ctl("POST", &ctl(&name, "revoke"), None).await.status, 502, "{case}");
+        }
+        fail_writes(&h, "own", "1");
+        if failed_first {
+            h.sweep(0).await;
+        } else {
+            let r = h.ctl("POST", &ctl(&name, "revoke"), None).await;
+            assert_eq!((r.status, r.code().as_str()), (500, "broker_internal"), "{case}: {}", text(&r));
+        }
+        let rows = || (audit(&h, "profile", &name), audit(&h, "grants", &name));
+        let cut = rows();
+        assert_eq!(cut.0.len(), 1 + failed_first as usize, "{case}: {cut:?}");
+        // The first try closed the row, so a later one's cut has the names alone.
+        let from = if failed_first { json!([]) } else { json!(["gh.read"]) };
+        assert_eq!(cut.1, [json!({"from": from, "to": [], "by": "control", "own_revoked": ["search.items"]})], "{case}");
+        assert_eq!(told(&h, "assistant", &name).await, ["done/cut_network"], "{case}");
+        // Still not taken: the names stay owed, and nothing more is said of them.
+        if by_operator {
+            assert_eq!(h.ctl("POST", &ctl(&name, "revoke"), None).await.status, 500, "{case}");
+        } else {
+            h.sweep(0).await;
+        }
+        assert_eq!(rows(), cut, "{case}");
+        assert_eq!(col::<Option<String>>(&h, &name, "own").as_deref(), Some("[\"search.items\"]"), "{case}");
+        heal(&h);
+        let calls = h.reqs_to("PUT", "/grants").len();
+        if by_operator {
+            // The operator's own revoke cuts again, and one that fails is a failure of its own.
+            {
+                let mut f = h.fake.lock().unwrap();
+                f.fail_grants = true;
+                f.fail_on = Some(("/stop".into(), 500, json!({"error": {"code": "internal", "message": "x"}})));
+            }
+            assert_eq!(h.ctl("POST", &ctl(&name, "revoke"), None).await.status, 502, "{case}");
+            let r = h.ctl("POST", &ctl(&name, "revoke"), None).await;
+            assert_eq!(r.status, 200, "{case}: {}", text(&r));
+            assert_eq!(h.reqs_to("PUT", "/grants").len(), calls + 2, "{case}: asked of the runner both times");
+            let (profile, grants) = rows();
+            let since: Vec<_> = profile[cut.0.len()..].iter().map(|d| d["reason"].clone()).collect();
+            assert_eq!(since, ["revoke_failed", "revoke_applied"], "{case}");
+            assert_eq!(grants, cut.1, "{case}: the names are recorded once");
+        } else {
+            h.sweep(0).await;
+            assert_eq!(h.reqs_to("PUT", "/grants").len(), calls, "{case}: the cut is not made again");
+            assert_eq!(rows(), cut, "{case}: recorded once");
+        }
+        assert_eq!(col::<Option<String>>(&h, &name, "own"), None, "{case}: cleared");
+        assert_eq!(told(&h, "assistant", &name).await, ["done/cut_network"], "{case}: told once");
+        assert_eq!(h.status_of(&name), "running", "{case}");
+    }
+}
+
+/// A database that takes neither the clearing nor the record of a later try's cut: the revoke is
+/// owed whole, so the sweep that finds the database well records it and tells the client.
+#[tokio::test]
+async fn a_cut_neither_cleared_nor_recorded_is_made_and_recorded_again() {
+    let h = start_ctl_with(|s| format!("{s}\n[clients.assistant.grants.\"gh.read\"]\nscope = {{ repos = [\"org/repo\"] }}\n")).await;
+    let name = h.create("assistant", json!({"persistent": true, "profile": "deps-npm", "grants": ["gh.read"]})).await;
+    h.sql_exec("UPDATE sandboxes SET own = '[\"search.items\"]' WHERE name = ?1", [&name]);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.fail_grants = true;
+        f.fail_on = Some(("/stop".into(), 500, json!({"error": {"code": "internal", "message": "x"}})));
+    }
+    assert_eq!(h.ctl("POST", &ctl(&name, "revoke"), None).await.status, 502);
+    fail_writes(&h, "own", "1");
+    for table in ["audit", "notices"] {
+        h.sql_exec(&format!("CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'injected'); END"), []);
+    }
+    h.sweep(0).await;
+    heal(&h);
+    for table in ["audit", "notices"] {
+        h.sql_exec(&format!("DROP TRIGGER fail_{table}"), []);
+    }
+    assert_eq!(audit(&h, "profile", &name).len(), 1, "the failure alone");
+    for _ in 0..2 {
+        h.sweep(0).await;
+        let rows = audit(&h, "profile", &name);
+        assert_eq!(rows.iter().map(|d| d["reason"].clone()).collect::<Vec<_>>(), ["revoke_failed", "revoke_applied"]);
+        assert_eq!(audit(&h, "grants", &name).len(), 1);
+        assert_eq!(told(&h, "assistant", &name).await, ["done/cut_network"]);
+        assert_eq!(col::<Option<String>>(&h, &name, "own"), None);
+    }
+}
+
 /// A revoke that ended in a stop (the runner would not cut), or found its guest ended: the end's
 /// own transaction has cleared the names, and no later write stands between it and the record.
 #[tokio::test]

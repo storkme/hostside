@@ -226,6 +226,19 @@ async fn revoke(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Brok
     }
 }
 
+/// What is owed of a revoke of a running sandbox (`App::revoke_owed`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Owed {
+    /// The cut, asked of the runner again by the broker's start (HS-208).
+    Again,
+    /// The cut, by a revoke that failed since, with none applied after (HS-294).
+    Failed,
+    /// The client's own names, still on the row: the cut is made, recorded and told. Kept in
+    /// memory alone, so a broker that starts meanwhile owes the cut [`Owed::Again`] and records
+    /// and tells that one too: it cannot know that the last one lived to do so.
+    Names,
+}
+
 /// How long the broker's start, or a sweep pass, waits for the revokes it applies again.
 const OWED_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -239,7 +252,7 @@ pub(crate) async fn revoke_at_start(app: &Arc<App>) -> rusqlite::Result<()> {
         .prepare("SELECT id FROM sandboxes WHERE status = 'running' AND revoked = 1 ORDER BY id")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(ids.iter().map(|id| (*id, false)));
+    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(ids.iter().map(|id| (*id, Owed::Again)));
     revoke_owed(app, ids).await;
     Ok(())
 }
@@ -294,6 +307,16 @@ async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
     if row.status != "running" || !row.revoked {
         return true;
     }
+    if app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&id) == Some(&Owed::Names) {
+        // The cut stands; only the names are left.
+        return match app.db().set_own(id, &[]) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(client = %row.client, sandbox = %row.name, error = %e, "a revoked sandbox's own capability names were not cleared; they are still owed");
+                false
+            }
+        };
+    }
     match revoke_running(app, &row, true).await {
         Ok(_) => true,
         Err(e) => {
@@ -306,6 +329,18 @@ async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
 /// The running half of a revoke. `retry`: the broker's own later try of one that is owed, whose
 /// failure is in the audit already and adds no row; an operator's failed revoke always has one.
 async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Response, BrokerError> {
+    let names_owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&row.id) == Some(&Owed::Names);
+    let cleared;
+    let row = if names_owed {
+        // An earlier revoke made its cut and said so, the names it took with it: they are cleared
+        // before anything else, so that no row, notice or answer of this one has them again.
+        app.db().set_own(row.id, &[])?;
+        app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).remove(&row.id);
+        cleared = Row { own: None, ..row.clone() };
+        &cleared
+    } else {
+        row
+    };
     let prev = row.profile.clone();
     let prev_allow = row.allow.clone();
     let prev_grants = row.grant_names();
@@ -361,38 +396,37 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
     if cut_net && cut_caps {
         // Its failure is answered only once the revoke is recorded and told (HS-286): the row is
         // closed already, so a revoke asked again could not say what it was on. Names left on the
-        // row grant nothing, and that next revoke, or the session's end, clears them.
+        // row grant nothing, and the sweep, that next revoke or the session's end clears them.
         let names_cleared = app.db().set_own(row.id, &[]);
         // A failure whose row was not stored is known by the owed revoke alone.
-        // Names left on the row keep an owed revoke owed, its failure told by this one's row.
-        let failed = {
-            let mut owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner());
-            let failed = owed.get_mut(&row.id).is_some_and(std::mem::take);
-            if names_cleared.is_ok() {
-                owed.remove(&row.id);
+        let failed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&row.id) == Some(&Owed::Failed);
+        let mut recorded = true;
+        let mut record = |kind, details| {
+            if let Err(e) = App::audit_row(&app.db(), crate::now_ms(), &row.client, Some(&row.name), kind, None, details) {
+                error!(kind, error = %e, "an audit row was not stored");
+                recorded = false;
             }
-            failed
         };
         let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
         if failure.is_some() || failed {
-            app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_applied(row));
+            record(kind::PROFILE, revoke_applied(row));
         } else if changed {
-            app.audit(
-                &row.client,
-                Some(&row.name),
-                kind::PROFILE,
-                None,
-                revoked_to_deny_all(&prev, prev_allow.as_deref()),
-            );
+            record(kind::PROFILE, revoked_to_deny_all(&prev, prev_allow.as_deref()));
         }
         if !prev_grants.is_empty() || !prev_own.is_empty() {
-            app.audit(
-                &row.client,
-                Some(&row.name),
-                kind::GRANTS,
-                None,
-                revoked_grants(&prev_grants, &prev_own),
-            );
+            record(kind::GRANTS, revoked_grants(&prev_grants, &prev_own));
+        }
+        {
+            // The names alone are owed only of a cut that is recorded: a database that took
+            // neither has the whole revoke again, and its record with it.
+            let mut owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner());
+            if names_cleared.is_ok() {
+                owed.remove(&row.id);
+            } else if recorded {
+                owed.insert(row.id, Owed::Names);
+            } else {
+                owed.entry(row.id).or_insert(Owed::Again);
+            }
         }
         // After a failure the row is closed already: what it was on is in the failure's row, and
         // where that row was not stored, or does not know, the client is not told (HS-300).
@@ -429,7 +463,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
                 audit_revoked(app, row);
             } else {
                 // Still owed, to the sweep: the guest may hold what the row says is gone (HS-294).
-                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id, true);
+                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id, Owed::Failed);
                 if !(retry && failure.is_some()) {
                     app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(row));
                 }

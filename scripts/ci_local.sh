@@ -51,6 +51,7 @@ CI_ONLY=(
   "git rev-parse HEAD^{tree}"
 )
 STEPS=(
+  "python3 -m unittest scripts/test_ci_gates.py"
   "scripts/scrub.sh"
   "scripts/changelog_check.sh"
   "scripts/toolchain_check.sh"

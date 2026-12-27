@@ -65,6 +65,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # the changelog check compares the branch with its base
+      # First and always: the next two steps can skip what follows them, these tests included.
+      - run: python3 -m unittest scripts/test_ci_gates.py
       - id: reuse
         if: github.event_name == 'push'
         env:

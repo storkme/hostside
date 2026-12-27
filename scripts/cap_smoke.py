@@ -227,18 +227,6 @@ def check(label, ok, detail=""):
     return ok
 
 
-known = []
-
-
-def known_failure(label, ok, detail=""):
-    """A check that is known to fail, for a fault that is somebody's to fix and not this
-    proof's to hide: printed as XFAIL and counted apart, it does not fail the run. Once it
-    passes it says so, and belongs in check()."""
-    known.append(bool(ok))
-    print(("ok   (no longer fails: make this a check)" if ok else "XFAIL"), label, detail, flush=True)
-    return ok
-
-
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path, timeout=120):
         super().__init__("broker", timeout=timeout)
@@ -3248,6 +3236,24 @@ def session_caps(broker_audit, sandbox):
     return rb, caps
 
 
+def gateway_rows(gw_audit, sandbox, want):
+    """A stopped sandbox's rows in the gateway's audit, waited for until they are `want`: the
+    audit's process as it ended, its rows counted by capability and outcome, and their targets."""
+    for _ in range(50):
+        r = subprocess.run([gw_audit, "--sandbox", sandbox, "--limit", "1000"], capture_output=True, text=True, timeout=30)
+        rows = collections.Counter()
+        targets = set()
+        for line in r.stdout.splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 8:
+                rows[(cols[5], cols[7])] += 1
+                targets.add(cols[6])
+        if rows == want or r.returncode != 0:
+            break
+        time.sleep(0.1)
+    return r, rows, targets
+
+
 # --- Phase 4b: a grant narrowed to one repository for one sandbox (HS-64) ---
 #
 # The proof's client may push to ORG/REPO and ORG/EMPTY (scripts/kvm_proof.sh). A sandbox created with
@@ -3781,17 +3787,7 @@ def smoke_own_pulls(cap_sock_path, mock, gw_audit, broker_audit, gw_metrics=None
 
         # --- the audit ---
         want = collections.Counter((cap, "refused:" + word if word else "granted") for cap, word in tally)
-        rows = collections.Counter()
-        for _ in range(50):
-            r = subprocess.run([gw_audit, "--sandbox", stopped, "--limit", "1000"], capture_output=True, text=True, timeout=30)
-            rows = collections.Counter()
-            for line in r.stdout.splitlines():
-                cols = line.split("\t")
-                if len(cols) >= 8:
-                    rows[(cols[5], cols[7])] += 1
-            if rows == want or r.returncode != 0:
-                break
-            time.sleep(0.1)
+        r, rows, _ = gateway_rows(gw_audit, stopped, want)
         check(
             "hostside-gateway audit: one row for each call the guest made, refused:content and refused:scope where it was refused, and no row for a question the gateway asked",
             r.returncode == 0
@@ -3938,17 +3934,7 @@ def smoke_cap_mcp(cap_sock_path, bare_sock_path, mock, gw_audit):
         check("clean stop of the sandbox", st == 200, f"HTTP {st}")
         stopped, name = name, None
         want = collections.Counter({("github.pr", "granted"): 1, ("github.pr.read", "granted"): 1, ("github.pr.read", "refused:scope"): 1})
-        rows = collections.Counter()
-        for _ in range(50):
-            r = subprocess.run([gw_audit, "--sandbox", stopped, "--limit", "1000"], capture_output=True, text=True, timeout=30)
-            rows = collections.Counter()
-            for line in r.stdout.splitlines():
-                cols = line.split("\t")
-                if len(cols) >= 8:
-                    rows[(cols[5], cols[7])] += 1
-            if rows == want or r.returncode != 0:
-                break
-            time.sleep(0.1)
+        r, rows, _ = gateway_rows(gw_audit, stopped, want)
         check(
             "hostside-gateway audit: one row for each of the three calls that were sent, the gateway's own refusal among them, and none for the call that did not fit or the name that is no tool: the program adds no authority and no call of its own",
             r.returncode == 0 and rows == want,
@@ -4572,20 +4558,7 @@ def smoke_model_api(cap_sock_path, control_sock_path, model, gw_log, gw_metrics,
         stopped = name
         name = None
         want = collections.Counter((cap, "refused:" + word if word else "granted") for cap, word in tally)
-        rows = collections.Counter()
-        targets = set()
-        for _ in range(50):
-            r = subprocess.run([gw_audit, "--sandbox", stopped, "--limit", "1000"], capture_output=True, text=True, timeout=30)
-            rows = collections.Counter()
-            targets = set()
-            for line in r.stdout.splitlines():
-                cols = line.split("\t")
-                if len(cols) >= 8:
-                    rows[(cols[5], cols[7])] += 1
-                    targets.add(cols[6])
-            if rows == want or r.returncode != 0:
-                break
-            time.sleep(0.1)
+        r, rows, targets = gateway_rows(gw_audit, stopped, want)
         check(
             "hostside-gateway audit: one row for each call the guest made, with its outcome: granted, and refused:bad_request, :scope, :too_large, :rate_limit and :not_granted where it was refused (a call outside /call/ under (others))",
             r.returncode == 0 and rows == want and sum(want.values()) == len(tally),
@@ -7732,8 +7705,7 @@ def main():
         # The last of all: it replaces the image every later boot would use.
         smoke_environments_stale(args.env_client_sock, args.runner_image, args.image_sha256, args.env_stale_wait_secs)
 
-    still = len(known) - sum(known)
-    print(f"\nSummary: {sum(results)}/{len(results)} checks passed" + (f"; {still} known failure(s), marked XFAIL above" if still else ""))
+    print(f"\nSummary: {sum(results)}/{len(results)} checks passed")
     sys.exit(0 if all(results) else 1)
 
 

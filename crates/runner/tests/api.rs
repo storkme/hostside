@@ -686,7 +686,7 @@ async fn another_uid_is_closed_before_a_byte_is_read() {
     // The listener admits uid 0 alone; the test runs as another uid, so its connection is closed
     // unread: an end of stream, not a response.
     let (dir, rt, _fake, server, _sock) = setup("peer", Limits::default(), None);
-    let mut cfg = (*rt.cfg).clone();
+    let mut cfg = (*rt.cfg()).clone();
     cfg.listen.path = dir.path().join("api2.sock");
     let cfg = Arc::new(cfg);
     let listener = api::bind(&cfg).await.unwrap();
@@ -1343,14 +1343,14 @@ async fn a_failed_create_whose_process_survives_keeps_its_record_so_a_restart_ke
     assert_eq!(status, 404, "a create that failed is no guest");
     // A restart with the process still in its cgroup, its uid hidden: its slot alone is kept.
     let hidden = 0x3fff_fff0;
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let rt2 = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile_with_stale_for_test(vec![("c".to_string(), vec![hidden])]);
     assert_eq!(rt2.slots_held(), vec![None, Some("c".to_string()), None], "that slot, not every slot");
     assert!(rt2.get("c").is_err(), "still no guest");
     assert!(rt2.get("a").is_ok());
     assert!(record.exists(), "and the record stays for the next restart");
     // A restart once the process is gone: the record goes, and so does the slot.
-    let rt3 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let rt3 = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt3.reconcile();
     assert_eq!(rt3.slots_free(), 3);
     assert!(!dir.path().join("state/vms/c").exists());
@@ -3527,7 +3527,7 @@ async fn a_restart_keeps_the_console_of_a_create_that_never_finished() {
     std::fs::write(half.join("console.cut"), b"").unwrap();
     server.abort();
 
-    let restarted = || Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let restarted = || Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     // Its process still there: nothing of it is moved.
     let rt2 = restarted();
     rt2.reconcile_with_stale_for_test(vec![("v-2".to_string(), vec![0x3fff_fff0])]);
@@ -3696,7 +3696,7 @@ async fn a_sealed_guest_never_starts_again() {
     // A runner that restarts on the same state: still sealed, still never started.
     server.abort();
     let fake2 = Arc::new(FakeLauncher::new());
-    let rt2 = Runtime::new(rt.cfg.clone(), fake2 as Arc<dyn hostside_runner::launcher::Launcher>);
+    let rt2 = Runtime::new(rt.cfg(), fake2 as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     let sock2 = dir.path().join("api2.sock");
     let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
@@ -3892,7 +3892,7 @@ async fn a_seal_survives_a_restart() {
     assert_eq!(seal(&sock, "g").0, 200);
     server.abort();
     // The same state directory, a runner that starts anew.
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let rt2 = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     let sock2 = dir.path().join("api2.sock");
     let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
@@ -4232,7 +4232,7 @@ async fn a_record_from_before_reads_image_null() {
     object.remove("image");
     object.remove("sealed");
     std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let rt2 = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     let sock2 = dir.path().join("api2.sock");
     let listener = tokio::net::UnixListener::bind(&sock2).unwrap();
@@ -4298,7 +4298,7 @@ async fn a_restart_takes_the_disk_files_length_when_it_is_longer_than_its_record
     server.abort();
     let disk = dir.path().join("state/vms/g/work.ext4");
     std::fs::OpenOptions::new().write(true).open(&disk).unwrap().set_len(160 << 20).unwrap();
-    let rt2 = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let rt2 = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     rt2.reconcile();
     assert_eq!(rt2.get("g").unwrap().meta().disk_size_bytes, 160u64 << 20);
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("state/vms/g/meta.json")).unwrap()).unwrap();
@@ -5814,7 +5814,7 @@ async fn share_base_image_boots_from_the_clients_own_copy() {
     assert_eq!((last().image, last().shared_root), (image.clone(), false));
 
     // The next runner's start removes every copy.
-    let next = Runtime::new(rt.cfg.clone(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    let next = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
     next.reconcile();
     assert!(!dir.path().join("state/shared-images").exists());
     server.abort();

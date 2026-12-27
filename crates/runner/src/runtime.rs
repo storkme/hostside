@@ -280,7 +280,9 @@ pub struct Health {
 }
 
 pub struct Runtime {
-    pub cfg: Arc<Config>,
+    /// The configuration in force. A reload swaps it whole (`apply_live`): every call reads one
+    /// snapshot of it (`cfg()`), never the lock across a wait.
+    cfg: RwLock<Arc<Config>>,
     pub launcher: Arc<dyn Launcher>,
     cap_registry: Option<Arc<CapRegistry>>,
     guests: RwLock<HashMap<String, Arc<Guest>>>,
@@ -305,6 +307,11 @@ struct Slots {
     holder: Vec<Option<String>>,
     /// MiB taken by the holder of each slot (`mem_mib + vmm_overhead_mib + proxy_mem_mib`); 0 when free.
     cost: Vec<u64>,
+    /// The slots that may be handed out: `0..open`, the `slots` in force. The table can be
+    /// longer: a reload that lowered `slots` closes the slots past it, and a restart keeps a
+    /// stale process's slot past it. A closed slot is never handed out, held or not; its holder
+    /// keeps it, and its cost, until its end frees it.
+    open: usize,
 }
 
 /// A guest the runner knows: its record, its turn, and while it runs its live part.
@@ -576,13 +583,13 @@ impl Runtime {
     pub fn new(cfg: Arc<Config>, launcher: Arc<dyn Launcher>) -> Arc<Runtime> {
         let image_path = cfg.image.clone();
         let shared = crate::shared_image::SharedImages::new(&cfg.state_dir, image_path.clone());
-        let slots = Slots { holder: vec![None; cfg.slots as usize], cost: vec![0; cfg.slots as usize] };
+        let slots = Slots { holder: vec![None; cfg.slots as usize], cost: vec![0; cfg.slots as usize], open: cfg.slots as usize };
         let cap_registry = cfg
             .cap_register_sock
             .clone()
             .map(|sock| CapRegistry::new(sock, cfg.gateway_uid()));
         Arc::new(Runtime {
-            cfg,
+            cfg: RwLock::new(cfg),
             launcher,
             cap_registry,
             guests: RwLock::new(HashMap::new()),
@@ -595,13 +602,19 @@ impl Runtime {
         })
     }
 
-    pub fn state_dir(&self) -> &Path {
-        &self.cfg.state_dir
+    pub fn state_dir(&self) -> PathBuf {
+        self.cfg().state_dir.clone()
+    }
+
+    /// The configuration in force now: one snapshot, for one call. Its paths and uids are the
+    /// start's always; its limits and `slots` are the last reload's.
+    pub fn cfg(&self) -> Arc<Config> {
+        self.cfg.read().unwrap().clone()
     }
 
     // ---------------------------------------------------------------- the runner's own stop
 
-    fn is_stopping(&self) -> bool {
+    pub fn is_stopping(&self) -> bool {
         *self.stopping.borrow()
     }
 
@@ -667,19 +680,36 @@ impl Runtime {
         Ok(turn)
     }
 
-    /// What a guest of `mem_mib` takes of the budget: its memory, its VMM's headroom, its
-    /// proxy's ceiling, and (when `cap_enabled`) its `hostside-gateway-front` ceiling.
-    fn cost_mib(&self, mem_mib: u32, cap_enabled: bool) -> u64 {
-        let l = &self.cfg.limits;
-        let cap = if cap_enabled && self.cfg.cap_front.is_some() { l.cap_front_mem_mib as u64 } else { 0 };
+    /// What a guest of `mem_mib` takes of the budget under `cfg`: its memory, its VMM's
+    /// headroom, its proxy's ceiling, and (when `cap_enabled`) its `hostside-gateway-front` ceiling.
+    fn cost_mib(cfg: &Config, mem_mib: u32, cap_enabled: bool) -> u64 {
+        let l = &cfg.limits;
+        let cap = if cap_enabled && cfg.cap_front.is_some() { l.cap_front_mem_mib as u64 } else { 0 };
         mem_mib as u64 + l.vmm_overhead_mib as u64 + l.proxy_mem_mib as u64 + cap
     }
 
-    /// Admits a guest of `mem_mib` if the budget has room for it and a slot is free: takes both.
-    fn take_slot(&self, id: &str, mem_mib: u32, cap_enabled: bool) -> Result<Slot, ApiError> {
-        let cost = self.cost_mib(mem_mib, cap_enabled);
+    /// Admits a guest of `mem_mib` if the budget has room for it and an open slot is free:
+    /// takes both. The numbers are one snapshot of the config, read under the slots' lock, which
+    /// a reload holds while it swaps them: the budget, the cost and the open slots are of one
+    /// moment. The snapshot's limits come back with the slot: the boot caps the guest with
+    /// them, so its `memory.max` is the cost it was admitted at.
+    ///
+    /// `judge` is the call's own checks of a live limit (its disk, its lifetime), made against
+    /// the same snapshot before anything is taken: pure, no disk I/O, under the slots' lock.
+    fn take_slot(&self, id: &str, vcpus: u32, mem_mib: u32, cap_enabled: bool, judge: &dyn Fn(&crate::config::Limits) -> Result<(), ApiError>) -> Result<(Slot, crate::config::Limits), ApiError> {
         let mut slots = self.slots.lock().unwrap();
-        let budget = self.cfg.limits.mem_budget_mib as u64;
+        let cfg = self.cfg();
+        judge(&cfg.limits)?;
+        // Again in this snapshot: the call's first check may be of an older one (a start checks
+        // before it waits for the guest's turn), and a reload may have lowered them since.
+        if vcpus > cfg.limits.vcpus_max {
+            return Err(ApiError::too_big(Limit::VcpusMax, cfg.limits.vcpus_max, format!("vcpus over vcpus_max ({})", cfg.limits.vcpus_max)));
+        }
+        if mem_mib > cfg.limits.mem_mib_max {
+            return Err(ApiError::too_big(Limit::MemMibMax, cfg.limits.mem_mib_max, format!("mem_mib over mem_mib_max ({})", cfg.limits.mem_mib_max)));
+        }
+        let cost = Self::cost_mib(&cfg, mem_mib, cap_enabled);
+        let budget = cfg.limits.mem_budget_mib as u64;
         let used: u64 = slots.cost.iter().sum();
         if cost > budget {
             return Err(ApiError::too_big(Limit::MemBudgetMib, budget, format!("a guest of {mem_mib} MiB takes {cost} MiB with its overheads, over mem_budget_mib ({budget})")));
@@ -690,10 +720,29 @@ impl Runtime {
                 budget.saturating_sub(used)
             )));
         }
-        let n = slots.holder.iter().position(|s| s.is_none()).ok_or_else(|| ApiError::limit("no slot free"))?;
+        let open = slots.open;
+        let n = slots.holder[..open].iter().position(|s| s.is_none()).ok_or_else(|| ApiError::limit("no slot free"))?;
         slots.holder[n] = Some(id.to_string());
         slots.cost[n] = cost;
-        Ok(self.cfg.slot(n as u16))
+        Ok((cfg.slot(n as u16), cfg.limits))
+    }
+
+    /// Puts `new` in force: its limits and `slots`, every other key the start's. Under the
+    /// slots' lock, taken before the config's, as `take_slot` takes them: no admission sees
+    /// the new budget with the old slots, or the reverse. Nothing held is touched. A lower
+    /// `slots` closes the slots past it; a higher one opens them, the table grown where it is
+    /// shorter. The uids of slots it opens must be locked before (`uids_lock::take_added`).
+    pub fn apply_live(&self, new: &Config) {
+        let mut slots = self.slots.lock().unwrap();
+        let mut cfg = self.cfg.write().unwrap();
+        let next = Arc::new(cfg.with_live_of(new));
+        let open = next.slots as usize;
+        if slots.holder.len() < open {
+            slots.holder.resize(open, None);
+            slots.cost.resize(open, 0);
+        }
+        slots.open = open;
+        *cfg = next;
     }
 
     /// Frees the one slot a session held, by its index, and only if it is still that guest's:
@@ -731,8 +780,17 @@ impl Runtime {
         self.slots.lock().unwrap().holder.get(n as usize).is_some_and(|s| s.as_deref() == Some(id))
     }
 
+    /// The open slots no guest holds: what a create could have now. A closed slot is never
+    /// counted, held or not.
     pub fn slots_free(&self) -> usize {
-        self.slots.lock().unwrap().holder.iter().filter(|s| s.is_none()).count()
+        let slots = self.slots.lock().unwrap();
+        slots.holder[..slots.open].iter().filter(|s| s.is_none()).count()
+    }
+
+    /// The slots of `from..to` that nobody holds: past the table, or in it and free.
+    pub fn slots_unheld(&self, from: u16, to: u16) -> Vec<u16> {
+        let slots = self.slots.lock().unwrap();
+        (from..to).filter(|n| slots.holder.get(*n as usize).is_none_or(|h| h.is_none())).collect()
     }
 
     /// Distinct slots: who holds each, for the tests and the log.
@@ -742,8 +800,9 @@ impl Runtime {
 
     /// The budget's MiB no holder of a slot has taken.
     pub fn mem_budget_free_mib(&self) -> u64 {
-        let used: u64 = self.slots.lock().unwrap().cost.iter().sum();
-        (self.cfg.limits.mem_budget_mib as u64).saturating_sub(used)
+        let slots = self.slots.lock().unwrap();
+        let used: u64 = slots.cost.iter().sum();
+        (self.cfg().limits.mem_budget_mib as u64).saturating_sub(used)
     }
 
     pub fn disks_bytes(&self) -> u64 {
@@ -759,10 +818,11 @@ impl Runtime {
     // ---------------------------------------------------------------- health, list
 
     pub async fn health(&self) -> Health {
+        let cfg = self.cfg();
         let image = self.image.current().await;
         let guests = self.guests();
         let running = guests.iter().filter(|g| g.state() != State::Stopped).count();
-        let state_free = crate::os::statfs_available(&self.cfg.state_dir).unwrap_or(0);
+        let state_free = crate::os::statfs_available(&cfg.state_dir).unwrap_or(0);
         let host_mem = crate::os::mem_available().unwrap_or(0);
         let mem = match self.launcher.memory_available() {
             Some(m) => m.min(host_mem),
@@ -773,7 +833,7 @@ impl Runtime {
             version: VERSION,
             running,
             slots_free: self.slots_free(),
-            mem_budget_mib: self.cfg.limits.mem_budget_mib as u64,
+            mem_budget_mib: cfg.limits.mem_budget_mib as u64,
             mem_budget_free_mib: self.mem_budget_free_mib(),
             state_free_bytes: state_free,
             disks_bytes: guests.iter().map(|g| g.meta().disk_size_bytes).sum(),
@@ -808,22 +868,19 @@ impl Runtime {
     /// is resumed however old its create is. Past it is `too_long`, a refusal of its own, which
     /// the broker answers as the client's to fix, with the limit.
     fn check_lifetime(&self, deadline_ms: i64, session_start_ms: i64) -> Result<(), ApiError> {
-        let max = self.cfg.limits.max_lifetime_secs.saturating_mul(1000);
-        if deadline_ms > session_start_ms.saturating_add(max as i64) {
-            return Err(ApiError::too_long(self.cfg.limits.max_lifetime_secs));
-        }
-        Ok(())
+        lifetime_within(&self.cfg().limits, deadline_ms, session_start_ms)
     }
 
     fn check_sizes(&self, vcpus: u32, mem_mib: u32) -> Result<(), ApiError> {
+        let cfg = self.cfg();
         if vcpus == 0 || mem_mib == 0 {
             return Err(ApiError::bad_request("vcpus and mem_mib are at least 1"));
         }
-        if vcpus > self.cfg.limits.vcpus_max {
-            return Err(ApiError::too_big(Limit::VcpusMax, self.cfg.limits.vcpus_max, format!("vcpus over vcpus_max ({})", self.cfg.limits.vcpus_max)));
+        if vcpus > cfg.limits.vcpus_max {
+            return Err(ApiError::too_big(Limit::VcpusMax, cfg.limits.vcpus_max, format!("vcpus over vcpus_max ({})", cfg.limits.vcpus_max)));
         }
-        if mem_mib > self.cfg.limits.mem_mib_max {
-            return Err(ApiError::too_big(Limit::MemMibMax, self.cfg.limits.mem_mib_max, format!("mem_mib over mem_mib_max ({})", self.cfg.limits.mem_mib_max)));
+        if mem_mib > cfg.limits.mem_mib_max {
+            return Err(ApiError::too_big(Limit::MemMibMax, cfg.limits.mem_mib_max, format!("mem_mib over mem_mib_max ({})", cfg.limits.mem_mib_max)));
         }
         Ok(())
     }
@@ -838,24 +895,23 @@ impl Runtime {
     }
 
     /// `state_reserve_bytes` and `disks_max_bytes`; `delta` is reserved until the guest is in the
-    /// map (`unreserve`) or the create is undone, and `disk_size` is the whole disk being judged.
-    fn check_space(&self, delta: u64, disk_size: u64) -> Result<(), ApiError> {
-        if disk_size > self.cfg.limits.disks_max_bytes {
-            return Err(ApiError::too_big(Limit::DisksMaxBytes, self.cfg.limits.disks_max_bytes, format!("a disk of {disk_size} bytes is over disks_max_bytes ({})", self.cfg.limits.disks_max_bytes)));
+    /// map (`unreserve`) or the create is undone, and `disk_size` is the whole disk being judged. Answers the bytes the
+    /// state's filesystem had free, for the admission to judge again.
+    fn check_space(&self, limits: &crate::config::Limits, delta: u64, disk_size: u64) -> Result<u64, ApiError> {
+        if disk_size > limits.disks_max_bytes {
+            return Err(ApiError::too_big(Limit::DisksMaxBytes, limits.disks_max_bytes, format!("a disk of {disk_size} bytes is over disks_max_bytes ({})", limits.disks_max_bytes)));
         }
-        let free = crate::os::statfs_available(&self.cfg.state_dir).map_err(|e| ApiError::internal(format!("the state filesystem: {e}")))?;
-        if free < self.cfg.limits.state_reserve_bytes {
-            return Err(ApiError::limit(format!("the state filesystem has {free} bytes free, under its reserve")));
-        }
+        let free = crate::os::statfs_available(&self.cfg().state_dir).map_err(|e| ApiError::internal(format!("the state filesystem: {e}")))?;
+        reserve_left(limits, free)?;
         let mut reserved = self.reserved.lock().unwrap();
         let sum = self.disks_bytes() + *reserved + delta;
-        if sum > self.cfg.limits.disks_max_bytes {
+        if sum > limits.disks_max_bytes {
             // The broker reads the `reason` word (`disks_full`) to tell this case from its other
             // `limit`s: waiting for a sandbox to end frees no disk (crates/broker/src/runner.rs).
             return Err(ApiError::limit_disks_full(format!("the disks would hold {sum} bytes, over disks_max_bytes")));
         }
         *reserved += delta;
-        Ok(())
+        Ok(free)
     }
 
     fn unreserve(&self, size: u64) {
@@ -950,6 +1006,7 @@ impl Runtime {
     }
 
     fn resolve_boot_opts(&self, daemon_entrypoint: Option<&str>, bundle: Option<&str>) -> Result<Option<PathBuf>, ApiError> {
+        let cfg = self.cfg();
         if let Some(path) = daemon_entrypoint {
             if !crate::vmconfig::valid_daemon_entrypoint(path) {
                 return Err(ApiError::bad_request(
@@ -958,8 +1015,7 @@ impl Runtime {
             }
         }
         match bundle {
-            Some(name) => self
-                .cfg
+            Some(name) => cfg
                 .bundles
                 .get(name)
                 .cloned()
@@ -988,7 +1044,7 @@ impl Runtime {
             }
             return Ok((None, serde_json::Value::Null));
         }
-        if self.cfg.cap_front.is_none() || self.cap_registry.is_none() {
+        if self.cfg().cap_front.is_none() || self.cap_registry.is_none() {
             return Err(ApiError::no_capabilities());
         }
         let Some(p) = principal else {
@@ -1059,15 +1115,16 @@ impl Runtime {
     /// the `running` one is written here, with `session_start_ms`, the start the caller checked
     /// the deadline against. On a failure the launcher has removed what it made; the caller
     /// decides what else goes.
-    async fn boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, spec: BootSpec, session_start_ms: i64, shared: Option<crate::shared_image::Copy>) -> Result<(), BootError> {
+    async fn boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, limits: crate::config::Limits, spec: BootSpec, session_start_ms: i64, shared: Option<crate::shared_image::Copy>) -> Result<(), BootError> {
         let deadline = spec.deadline;
+        let cfg = self.cfg();
         let req = BootRequest {
             id: &guest.id,
             slot,
             vcpus: spec.vcpus,
             mem_mib: spec.mem_mib,
             policy: &spec.policy,
-            ready_timeout: self.cfg.limits.ready_timeout(),
+            limits,
             disk: &guest.disk,
             disk_size_bytes: guest.meta().disk_size_bytes,
             daemon_entrypoint: spec.daemon_entrypoint,
@@ -1075,7 +1132,7 @@ impl Runtime {
             cap_enabled: spec.cap_enabled,
             audit_connections: spec.audit_connections,
             console_lock: guest.console_lock.clone(),
-            image: shared.as_ref().map_or(&self.cfg.image, |c| &c.path),
+            image: shared.as_ref().map_or(&cfg.image, |c| &c.path),
             shared_root: shared.is_some(),
             cache_keep_mib: spec.cache_keep_mib,
             fresh_console: spec.fresh_console,
@@ -1166,7 +1223,7 @@ impl Runtime {
     /// its slot and its `starting` record: the slot registered at the gateway (with
     /// capabilities), a last look at the runner's stop, the boot. A boot that fails has its
     /// registration cleared here, survivor or not; everything else is the caller's to undo.
-    async fn register_and_boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, mut spec: BootSpec, session_start_ms: i64) -> Result<(), NotBooted> {
+    async fn register_and_boot(self: &Arc<Self>, guest: &Arc<Guest>, slot: Slot, limits: crate::config::Limits, mut spec: BootSpec, session_start_ms: i64) -> Result<(), NotBooted> {
         // The client's own copy of the image first, before anything is registered: a boot
         // that cannot have it is refused, never booted from the ordinary drive instead.
         // Not waited for once the runner is stopping: this call holds the guest's turn, which
@@ -1175,7 +1232,7 @@ impl Runtime {
             Some(key) => {
                 let mut stopping = self.stopping.subscribe();
                 tokio::select! {
-                    copy = self.shared_copy(key, spec.deadline) => Some(copy.map_err(|e| NotBooted::NoSharedImage(Box::new(e)))?),
+                    copy = self.shared_copy(key, spec.deadline, limits.state_reserve_bytes) => Some(copy.map_err(|e| NotBooted::NoSharedImage(Box::new(e)))?),
                     _ = stopping.wait_for(|s| *s) => return Err(NotBooted::Stopping),
                 }
             }
@@ -1199,7 +1256,7 @@ impl Runtime {
         if self.is_stopping() {
             return Err(NotBooted::Stopping);
         }
-        let booted = self.boot(guest, slot, spec, session_start_ms, shared).await;
+        let booted = self.boot(guest, slot, limits, spec, session_start_ms, shared).await;
         if booted.is_err() && cap_enabled {
             if let Some(reg) = &self.cap_registry {
                 let _ = reg.clear(slot.n).await;
@@ -1210,14 +1267,14 @@ impl Runtime {
 
     /// The client's own copy of the image (`shared_image.rs`), checked against the image's hash
     /// now; waited for until `deadline`. No room is `limit`, as for a disk.
-    async fn shared_copy(&self, key: &str, deadline: Instant) -> Result<crate::shared_image::Copy, ApiError> {
+    async fn shared_copy(&self, key: &str, deadline: Instant, reserve: u64) -> Result<crate::shared_image::Copy, ApiError> {
         use crate::shared_image::CopyError;
         let want = match tokio::time::timeout_at(deadline, self.image.current()).await {
             Ok(Some(hash)) => hash,
             Ok(None) => return Err(ApiError::internal("the image cannot be hashed: no copy of it can be checked")),
             Err(_) => return Err(ApiError::deadline_passed("the deadline passed while the image was hashed for its copy")),
         };
-        match self.shared.ensure(key, &want, self.cfg.limits.state_reserve_bytes, deadline).await {
+        match self.shared.ensure(key, &want, reserve, deadline).await {
             Ok(copy) => Ok(copy),
             Err(CopyError::NoRoom(why)) => {
                 tracing::warn!(key, "{why}");
@@ -1324,6 +1381,7 @@ impl Runtime {
     }
 
     pub async fn create(self: &Arc<Self>, req: CreateReq) -> Result<GuestView, ApiError> {
+        let cfg = self.cfg();
         let (id, disk, deadline_ms, req) = req.into_start();
         if !valid_id(&id) {
             return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
@@ -1340,8 +1398,8 @@ impl Runtime {
                 if *mib == 0 {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
                 }
-                if *mib > self.cfg.limits.disk_mib_max {
-                    return Err(ApiError::too_big(Limit::DiskMibMax, self.cfg.limits.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                if *mib > cfg.limits.disk_mib_max {
+                    return Err(ApiError::too_big(Limit::DiskMibMax, cfg.limits.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", cfg.limits.disk_mib_max)));
                 }
                 *mib as u64 * 1024 * 1024
             }
@@ -1355,8 +1413,8 @@ impl Runtime {
                 if *mib == 0 {
                     return Err(ApiError::bad_request("disk.new_mib is at least 1"));
                 }
-                if *mib > self.cfg.limits.disk_mib_max {
-                    return Err(ApiError::too_big(Limit::DiskMibMax, self.cfg.limits.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
+                if *mib > cfg.limits.disk_mib_max {
+                    return Err(ApiError::too_big(Limit::DiskMibMax, cfg.limits.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", cfg.limits.disk_mib_max)));
                 }
                 if !valid_id(src) {
                     return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
@@ -1367,7 +1425,7 @@ impl Runtime {
                 *mib as u64 * 1024 * 1024
             }
         };
-        let dir = self.cfg.state_dir.join("vms").join(&id);
+        let dir = cfg.state_dir.join("vms").join(&id);
         let mut meta = Meta::new(&id, spec.vcpus, spec.mem_mib, size);
         meta.state = State::Starting;
         meta.session_start_ms = now;
@@ -1377,7 +1435,7 @@ impl Runtime {
         // no session knows that the call which set it is gone (`clear_unfinished_start`).
         let _turn = guest.turn.try_lock().expect("a new guest's turn is free");
         // The disk's bytes, reserved until the guest is in the map, where they are counted.
-        self.check_space(size, size)?;
+        let free = self.check_space(&self.cfg().limits, size, size)?;
         // The id is claimed under the pool's lock, taken first and held to the claim (its order
         // everywhere: pool, then map). Every create takes it, so creates are one at a time from
         // the checks to the claim: of two creates of one id, one is `exists` and takes nothing,
@@ -1413,7 +1471,7 @@ impl Runtime {
                 self.unreserve(size);
                 return Err(e);
             }
-            if let Err(e) = crate::kept::remove(&self.cfg.state_dir, &id) {
+            if let Err(e) = crate::kept::remove(&cfg.state_dir, &id) {
                 self.unreserve(size);
                 tracing::error!(id = %id, error = %e, "an earlier guest's kept console would not go: the create is refused");
                 return Err(ApiError::internal("a console kept of an earlier guest of this id could not be removed"));
@@ -1444,8 +1502,23 @@ impl Runtime {
                 rt.free_slot(slot.n, &id);
             }
         };
-        let slot = match self.take_slot(&id, spec.mem_mib, spec.cap_enabled) {
-            Ok(slot) => slot,
+        // The disk asked for, the reserve and the lifetime, again against the admission's own snapshot.
+        let new_mib = match &disk {
+            DiskSpec::New(mib) | DiskSpec::GrownCopyOf(_, mib) => Some(*mib),
+            DiskSpec::CopyOf(_) => None,
+        };
+        let judge = |l: &crate::config::Limits| -> Result<(), ApiError> {
+            if new_mib.is_some_and(|m| m > l.disk_mib_max) {
+                return Err(ApiError::too_big(Limit::DiskMibMax, l.disk_mib_max, format!("disk.new_mib over disk_mib_max ({})", l.disk_mib_max)));
+            }
+            if size > l.disks_max_bytes {
+                return Err(ApiError::too_big(Limit::DisksMaxBytes, l.disks_max_bytes, format!("a disk of {size} bytes is over disks_max_bytes ({})", l.disks_max_bytes)));
+            }
+            reserve_left(l, free)?;
+            lifetime_within(l, deadline_ms, now)
+        };
+        let (slot, limits) = match self.take_slot(&id, spec.vcpus, spec.mem_mib, spec.cap_enabled, &judge) {
+            Ok(taken) => taken,
             Err(e) => {
                 undo(self, None, false);
                 return Err(e);
@@ -1471,7 +1544,7 @@ impl Runtime {
             // again under the source's turn: the record and the disks' sum take the size copied,
             // and the growth is checked against `disks_max_bytes` as a reservation of its own.
             if made > size {
-                if let Err(e) = self.check_space(made - size, made) {
+                if let Err(e) = self.check_space(&limits, made - size, made) {
                     undo(self, Some(slot), true);
                     return Err(e);
                 }
@@ -1486,7 +1559,7 @@ impl Runtime {
             undo(self, Some(slot), true);
             return Err(ApiError::deadline_passed("the deadline passed while the disk was made"));
         }
-        match self.register_and_boot(&guest, slot, spec, now).await {
+        match self.register_and_boot(&guest, slot, limits, spec, now).await {
             Ok(()) => {
                 tracing::info!(id = %id, slot = slot.n, "created");
                 Ok(guest.view())
@@ -1555,10 +1628,15 @@ impl Runtime {
         }
         let disk_size = guest.refresh_disk_size().map_err(|e| ApiError::internal(format!("the disk: {e}")))?;
         guest.persist();
-        if disk_size > u64::from(self.cfg.limits.disk_mib_max) * 1024 * 1024 {
-            return Err(ApiError::disk_too_big(disk_size.div_ceil(1 << 20), self.cfg.limits.disk_mib_max));
-        }
-        let slot = self.take_slot(id, spec.mem_mib, spec.cap_enabled)?;
+        // The disk and the lifetime judged against the admission's snapshot, not one read before
+        // the wait for the turn: a reload in the wait is met here. The disk was read above.
+        let judge = |l: &crate::config::Limits| -> Result<(), ApiError> {
+            if disk_size > u64::from(l.disk_mib_max) * 1024 * 1024 {
+                return Err(ApiError::disk_too_big(disk_size.div_ceil(1 << 20), l.disk_mib_max));
+            }
+            lifetime_within(l, deadline_ms, now)
+        };
+        let (slot, limits) = self.take_slot(id, spec.vcpus, spec.mem_mib, spec.cap_enabled, &judge)?;
         // The record says `starting` and which slot before the first wait: a start that ends
         // half-way leaves a slot that its record accounts for (`clear_unfinished_start`).
         guest.update(|m| {
@@ -1566,7 +1644,7 @@ impl Runtime {
             m.slot = Some(slot.n);
         });
         guest.persist();
-        match self.register_and_boot(&guest, slot, spec, now).await {
+        match self.register_and_boot(&guest, slot, limits, spec, now).await {
             Ok(()) => {
                 tracing::info!(id, slot = slot.n, "started");
                 Ok(guest.view())
@@ -1606,7 +1684,8 @@ impl Runtime {
             (live, begun, taken_up)
         };
         let id = guest.id.clone();
-        let lim = &self.cfg.limits;
+        // The halt's timings as they are now: a reload during the end does not move them.
+        let lim = self.cfg().limits;
         guest.update(|m| m.state = State::Stopping);
         guest.persist();
         // F-5(b): clear capability slot registration and revoke `hostside-gateway-front` BEFORE halt/grace
@@ -1948,7 +2027,7 @@ impl Runtime {
             }
         }
         if let Some(ending) = guest.ending() {
-            let lim = &self.cfg.limits;
+            let lim = self.cfg().limits;
             let wait = lim.halt_ack() + lim.halt_grace() + end_beyond_the_halt();
             let mut done = ending.done.subscribe();
             let _ = tokio::time::timeout(wait, done.wait_for(|d| *d)).await;
@@ -1997,7 +2076,7 @@ impl Runtime {
         if !valid_id(id) {
             return Err(ApiError::bad_request("an id is ^[a-z0-9][a-z0-9-]{0,39}$"));
         }
-        let keep = self.cfg.limits.console_keep_bytes as u64;
+        let keep = self.cfg().limits.console_keep_bytes as u64;
         let io = |e: std::io::Error| {
             tracing::error!(id, error = %e, "a console was not read");
             ApiError::internal("the console could not be read")
@@ -2013,7 +2092,7 @@ impl Runtime {
         // guest in the map, its console in the pool), or never made.
         let kept = {
             let _pool = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            crate::kept::read(&self.cfg.state_dir, id, now_ms(), keep, tail).map_err(io)?
+            crate::kept::read(&self.cfg().state_dir, id, now_ms(), keep, tail).map_err(io)?
         };
         match (kept, guest) {
             (Some(read), _) => Ok(read),
@@ -2030,8 +2109,8 @@ impl Runtime {
         let kept = {
             let _l = lock.lock().unwrap_or_else(|e| e.into_inner());
             match until_ms {
-                Some(until_ms) => crate::kept::keep(&self.cfg.state_dir, id, from, now_ms(), until_ms),
-                None => crate::kept::keep_failed_boot(&self.cfg.state_dir, id, from, now_ms()),
+                Some(until_ms) => crate::kept::keep(&self.cfg().state_dir, id, from, now_ms(), until_ms),
+                None => crate::kept::keep_failed_boot(&self.cfg().state_dir, id, from, now_ms()),
             }
         };
         match &kept {
@@ -2040,7 +2119,7 @@ impl Runtime {
             Err(e) => tracing::warn!(id, error = %e, "its console was not kept"),
         }
         self.trim_kept_locked();
-        let at = crate::kept::dir(&self.cfg.state_dir, id).join(crate::console::LOG);
+        let at = crate::kept::dir(&self.cfg().state_dir, id).join(crate::console::LOG);
         (matches!(kept, Ok(Some(_))) && at.is_file()).then_some(at)
     }
 
@@ -2052,7 +2131,8 @@ impl Runtime {
     }
 
     fn trim_kept_locked(&self) {
-        match crate::kept::trim(&self.cfg.state_dir, now_ms(), self.cfg.limits.consoles_kept_max_bytes) {
+        let cfg = self.cfg();
+        match crate::kept::trim(&cfg.state_dir, now_ms(), cfg.limits.consoles_kept_max_bytes) {
             Ok(t) => {
                 if t.finished + t.expired + t.over_cap + t.broken + t.failed > 0 {
                     tracing::info!(finished = t.finished, expired = t.expired, over_cap = t.over_cap, broken = t.broken, failed = t.failed, bytes = t.bytes, "kept consoles trimmed");
@@ -2124,10 +2204,15 @@ impl Runtime {
         if new_mib == 0 {
             return Err(ApiError::bad_request("new_mib is at least 1"));
         }
-        if new_mib > self.cfg.limits.disk_mib_max {
-            return Err(ApiError::too_big(Limit::DiskMibMax, self.cfg.limits.disk_mib_max, format!("new_mib over disk_mib_max ({})", self.cfg.limits.disk_mib_max)));
-        }
+        let within = |max: u32| match new_mib > max {
+            true => Err(ApiError::too_big(Limit::DiskMibMax, max, format!("new_mib over disk_mib_max ({max})"))),
+            false => Ok(()),
+        };
+        within(self.cfg().limits.disk_mib_max)?;
         let _turn = self.turn_of(&guest).await?;
+        // One snapshot from here: a reload may have changed the limits during the wait.
+        let limits = self.cfg().limits;
+        within(limits.disk_mib_max)?;
         match guest.state() {
             State::Stopped => {}
             State::Starting | State::Running | State::Stopping => return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state())))),
@@ -2147,7 +2232,7 @@ impl Runtime {
         if new_size == old_size {
             return Ok(guest.view());
         }
-        self.check_space(new_size - old_size, new_size)?;
+        self.check_space(&limits, new_size - old_size, new_size)?;
         let grow = (|| -> std::io::Result<()> {
             let f = std::fs::OpenOptions::new().write(true).open(&guest.disk)?;
             f.set_len(new_size)?;
@@ -2333,13 +2418,13 @@ impl Runtime {
     /// The reconcile, with `stale` the cgroups' part: what was killed and removed, and the
     /// cgroups (by id, their pids) that would not empty.
     fn reconcile_with(&self, stale: impl FnOnce() -> Option<(usize, Vec<(String, Vec<u32>)>)>) {
-        let vms = self.cfg.state_dir.join("vms");
+        let vms = self.cfg().state_dir.join("vms");
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&vms);
         // `vms` itself is what every guest is found by, and may be new: once is enough.
-        if let Err(e) = crate::os::sync_path(&self.cfg.state_dir) {
+        if let Err(e) = crate::os::sync_path(&self.cfg().state_dir) {
             tracing::warn!(error = %e, "the state directory could not be synced to the drive");
         }
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.cfg.state_dir.join("jail").join("firecracker"));
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.cfg().state_dir.join("jail").join("firecracker"));
         // Before any directory goes: a keep the last runner died in is finished, or what it had
         // moved is put back beside the console it was for.
         self.trim_kept();
@@ -2453,7 +2538,7 @@ impl Runtime {
             found += 1;
         }
         // The stale jails, but those of a process that still runs.
-        let jails = self.cfg.state_dir.join("jail").join("firecracker");
+        let jails = self.cfg().state_dir.join("jail").join("firecracker");
         let mut removed = 0;
         if let Ok(entries) = std::fs::read_dir(&jails) {
             for entry in entries.flatten() {
@@ -2484,8 +2569,9 @@ impl Runtime {
 
     /// The slot of a guest's uid, of its proxy's, or of its `hostside-gateway-front`'s.
     fn slot_of_uid(&self, uid: u32) -> Option<u16> {
-        let slots = self.cfg.slots as u32;
-        for base in [Some(self.cfg.vm_uid_base), Some(self.cfg.proxy_uid_base), self.cfg.cap_uid_base].into_iter().flatten() {
+        let cfg = self.cfg();
+        let slots = cfg.slots as u32;
+        for base in [Some(cfg.vm_uid_base), Some(cfg.proxy_uid_base), cfg.cap_uid_base].into_iter().flatten() {
             if uid >= base && uid - base < slots {
                 return Some((uid - base) as u16);
             }
@@ -2509,15 +2595,24 @@ impl Runtime {
                 Some(n) => keep.push(n),
                 None => {
                     tracing::error!(id, processes = pids.len(), "a stale process whose slot neither /proc nor the record says: every slot is kept taken");
-                    keep.extend(0..self.cfg.slots);
+                    let len = self.slots.lock().unwrap().holder.len() as u16;
+                    keep.extend(0..len);
                 }
             }
         }
         // Its budget stays taken with it: at the size its record says, else at the most a guest may be.
-        let cost = self.cost_mib(mem_mib.unwrap_or(self.cfg.limits.mem_mib_max), self.cfg.cap_front.is_some());
+        let cfg = self.cfg();
+        let cost = Self::cost_mib(&cfg, mem_mib.unwrap_or(cfg.limits.mem_mib_max), cfg.cap_front.is_some());
         let mut slots = self.slots.lock().unwrap();
         for n in keep {
-            if slots.holder.get(n as usize).is_some_and(|s| s.is_none()) {
+            // A record's slot past the table (the last runner had more slots) grows the table
+            // to hold it, closed: never dropped, so a later reload that opens it does not hand
+            // out a uid the stale process still runs as.
+            if slots.holder.len() <= n as usize {
+                slots.holder.resize(n as usize + 1, None);
+                slots.cost.resize(n as usize + 1, 0);
+            }
+            if slots.holder[n as usize].is_none() {
                 tracing::error!(id, slot = n, cost_mib = cost, "a process of the last runner's guest still runs: the slot and its budget stay taken");
                 slots.holder[n as usize] = Some(id.to_string());
                 slots.cost[n as usize] = cost;
@@ -2529,6 +2624,39 @@ impl Runtime {
     pub fn keep_slots_of_stale_for_test(&self, id: &str, pids: &[u32], recorded: Option<u16>, mem_mib: Option<u32>) {
         self.keep_slots_of_stale(id, pids, recorded, mem_mib)
     }
+}
+
+/// One past the highest slot a guest's record (`vms/<id>/meta.json`) names, 0 when none does.
+pub fn slots_named_by_records(state_dir: &Path) -> u16 {
+    let mut end = 0u16;
+    for entry in std::fs::read_dir(state_dir.join("vms")).into_iter().flatten().flatten() {
+        let slot = std::fs::read(entry.path().join("meta.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("slot")?.as_u64())
+            .and_then(|n| u16::try_from(n).ok());
+        if let Some(n) = slot {
+            end = end.max(n.saturating_add(1));
+        }
+    }
+    end
+}
+
+/// The state's filesystem, with `free` bytes free, has its reserve.
+fn reserve_left(limits: &crate::config::Limits, free: u64) -> Result<(), ApiError> {
+    if free < limits.state_reserve_bytes {
+        return Err(ApiError::limit(format!("the state filesystem has {free} bytes free, under its reserve")));
+    }
+    Ok(())
+}
+
+/// `max_lifetime_secs` of `l`: a deadline at most that long after the session's start.
+fn lifetime_within(l: &crate::config::Limits, deadline_ms: i64, session_start_ms: i64) -> Result<(), ApiError> {
+    let max = l.max_lifetime_secs.saturating_mul(1000);
+    if deadline_ms > session_start_ms.saturating_add(max as i64) {
+        return Err(ApiError::too_long(l.max_lifetime_secs));
+    }
+    Ok(())
 }
 
 fn state_word(s: State) -> &'static str {
@@ -2769,8 +2897,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
-        let kept = rt.take_slot("g", 512, false).unwrap();
-        let later = rt.take_slot("g", 512, false).unwrap();
+        let kept = rt.take_slot("g", 1, 512, false, &|_| Ok(())).unwrap().0;
+        let later = rt.take_slot("g", 1, 512, false, &|_| Ok(())).unwrap().0;
         assert!(rt.slot_kept_by("g"));
         rt.free_slot(later.n, "g");
         assert_eq!(rt.slots_held(), vec![Some("g".to_string()), None]);
@@ -3478,5 +3606,313 @@ mod tests {
             own,
             share_base_image: None, guest_cache_keep_mib: None,
         }
+    }
+}
+
+/// The limits and `slots` changed while guests run (`apply_live`, docs/runner.md, *Changing the
+/// limits without a restart*).
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::config::Limits;
+    use crate::launcher::FakeLauncher;
+
+    fn req(id: &str, mem_mib: u32) -> CreateReq {
+        CreateReq {
+            id: id.into(),
+            vcpus: 1,
+            mem_mib,
+            disk: DiskSpec::New(1),
+            policy: Policy::default(),
+            guest_cache_keep_mib: None,
+            deadline_ms: now_ms() + 60_000,
+            daemon_entrypoint: None,
+            bundle: None,
+            cap_enabled: false,
+            principal: None,
+            grants: serde_json::Value::Null,
+            own_grants: vec![],
+            audit_connections: false,
+            own: None,
+            share_base_image: None,
+        }
+    }
+
+    /// A runtime of `slots` slots and a budget of `budget` MiB over a fake launcher.
+    fn runtime(dir: &Path, slots: u16, budget: u32) -> (Arc<Runtime>, FakeLauncher) {
+        let mut cfg = Config::for_tests(dir.to_path_buf(), dir.join("api.sock"), Limits { mem_budget_mib: budget, ..Default::default() });
+        cfg.slots = slots;
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let fake = FakeLauncher::new();
+        (Runtime::new(Arc::new(cfg), Arc::new(fake.clone())), fake)
+    }
+
+    /// The config in force with `f` done to it, as a reload would bring it.
+    fn changed(rt: &Runtime, f: impl FnOnce(&mut Config)) -> Config {
+        let mut c = (*rt.cfg()).clone();
+        f(&mut c);
+        c
+    }
+
+    fn costs(rt: &Runtime) -> Vec<u64> {
+        rt.slots.lock().unwrap().cost.clone()
+    }
+
+    // 512 MiB guests cost 512 + 128 + 64 = 704 MiB with the default overheads.
+
+    #[tokio::test]
+    async fn a_raised_budget_admits_what_the_old_one_refused_and_touches_no_running_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, fake) = runtime(dir.path(), 4, 1408);
+        rt.create(req("a", 512)).await.unwrap();
+        rt.create(req("b", 512)).await.unwrap();
+        let refused = rt.create(req("c", 512)).await.unwrap_err();
+        assert_eq!(refused.code, "limit", "{refused:?}");
+        let live = rt.get("a").unwrap().live().unwrap();
+        rt.apply_live(&changed(&rt, |c| c.limits.mem_budget_mib = 2112));
+        rt.create(req("c", 512)).await.unwrap();
+        assert_eq!(fake.alive(), 3);
+        assert_eq!(fake.state.halts.load(std::sync::atomic::Ordering::SeqCst), 0, "no guest was halted");
+        assert!(Arc::ptr_eq(&rt.get("a").unwrap().live().unwrap(), &live), "the running guest's session is the same");
+        assert_eq!(rt.health().await.mem_budget_mib, 2112);
+    }
+
+    #[tokio::test]
+    async fn a_budget_lowered_below_use_ends_nothing_and_refuses_until_there_is_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, fake) = runtime(dir.path(), 4, 2816);
+        for id in ["a", "b", "c"] {
+            rt.create(req(id, 512)).await.unwrap();
+        }
+        // 2112 MiB used; the budget goes to 1408, which two guests fill.
+        rt.apply_live(&changed(&rt, |c| c.limits.mem_budget_mib = 1408));
+        assert_eq!(fake.alive(), 3, "nothing ended");
+        assert_eq!(rt.mem_budget_free_mib(), 0);
+        assert_eq!(rt.health().await.mem_budget_free_mib, 0);
+        assert_eq!(rt.create(req("d", 512)).await.unwrap_err().code, "limit");
+        // One end: 1408 used, still no room for a fourth.
+        rt.stop("a").await.unwrap();
+        assert_eq!(rt.create(req("d", 512)).await.unwrap_err().code, "limit");
+        // Two ends: 704 used, room for one.
+        rt.stop("b").await.unwrap();
+        rt.create(req("d", 512)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_boot_is_capped_with_the_limits_it_was_admitted_with_whatever_a_reload_does_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, fake) = runtime(dir.path(), 2, 4096);
+        fake.set(|b| b.boot_delay = Duration::from_millis(300));
+        let boot = {
+            let rt = rt.clone();
+            tokio::spawn(async move { rt.create(req("a", 512)).await })
+        };
+        // The boot is under way once its record names its slot: admitted, not yet booted.
+        let t0 = std::time::Instant::now();
+        while fake.state.boots.lock().unwrap().is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the boot never began");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rt.apply_live(&changed(&rt, |c| {
+            c.limits.vmm_overhead_mib = 1000;
+            c.limits.console_keep_bytes = 8192;
+        }));
+        boot.await.unwrap().unwrap();
+        let booted = fake.state.boots.lock().unwrap()[0].limits;
+        assert_eq!(booted.vmm_overhead_mib, 128, "the boot's limits are the admission's");
+        assert_eq!(booted.console_keep_bytes, Limits::default().console_keep_bytes);
+        assert_eq!(costs(&rt)[0], 512 + 128 + 64, "the slot's cost is the admission's, and matches the cap");
+        // The next boot has the new numbers, in its cap and in its cost alike.
+        fake.set(|b| b.boot_delay = Duration::ZERO);
+        rt.create(req("b", 512)).await.unwrap();
+        assert_eq!(fake.state.boots.lock().unwrap()[1].limits.vmm_overhead_mib, 1000);
+        assert_eq!(costs(&rt)[1], 512 + 1000 + 64);
+    }
+
+    #[tokio::test]
+    async fn the_boot_takes_the_admission_limits_not_those_in_force_at_its_call() {
+        // The admission, then a reload, then the boot: the order a slow create can come to.
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, fake) = runtime(dir.path(), 2, 4096);
+        let (slot, limits) = rt.take_slot("a", 1, 512, false, &|_| Ok(())).unwrap();
+        rt.apply_live(&changed(&rt, |c| c.limits.vmm_overhead_mib = 1000));
+        let (_, _, _, start) = req("a", 512).into_start();
+        let spec = rt.boot_spec(start, true, true).unwrap();
+        let dir_a = dir.path().join("vms").join("a");
+        std::fs::create_dir(&dir_a).unwrap();
+        let guest = Arc::new(Guest::new("a", dir_a, Meta::new("a", 1, 512, 1 << 20)));
+        rt.boot(&guest, slot, limits, spec, now_ms(), None).await.unwrap();
+        assert_eq!(fake.state.boots.lock().unwrap()[0].limits.vmm_overhead_mib, 128);
+        assert_eq!(costs(&rt)[0], 704);
+    }
+
+    #[tokio::test]
+    async fn a_start_judges_its_disk_by_the_limits_of_its_admission_not_those_before_its_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 2, 1 << 20);
+        let mut r = req("a", 512);
+        r.disk = DiskSpec::New(64);
+        rt.create(r).await.unwrap();
+        rt.stop("a").await.unwrap();
+        rt.apply_live(&changed(&rt, |c| c.limits.disk_mib_max = 32));
+        // The start comes to the wait for the turn under the lower limit; a reload in the wait
+        // raises it again.
+        let guest = rt.get("a").unwrap();
+        let turn = guest.turn.lock().await;
+        let start = {
+            let rt = rt.clone();
+            let (_, _, _, s) = req("a", 512).into_start();
+            tokio::spawn(async move { rt.start("a", s).await })
+        };
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        rt.apply_live(&changed(&rt, |c| c.limits.disk_mib_max = 128));
+        drop(turn);
+        start.await.unwrap().unwrap();
+        // Lowered again: refused, and no slot is kept for it.
+        rt.stop("a").await.unwrap();
+        rt.apply_live(&changed(&rt, |c| c.limits.disk_mib_max = 32));
+        let (_, _, _, s) = req("a", 512).into_start();
+        assert_eq!(rt.start("a", s).await.unwrap_err().code, "disk_too_big");
+        assert_eq!(rt.slots_held(), vec![None, None]);
+    }
+
+    #[test]
+    fn the_admission_checks_the_sizes_again_in_its_own_snapshot() {
+        // A start checks the sizes before it waits for the guest's turn: a reload in that wait
+        // that lowers them is met at the admission.
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 2, 1 << 20);
+        rt.apply_live(&changed(&rt, |c| {
+            c.limits.mem_mib_max = 1024;
+            c.limits.vcpus_max = 1;
+        }));
+        let e = rt.take_slot("a", 1, 2048, false, &|_| Ok(())).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("too_big", "mem_mib over mem_mib_max (1024)"));
+        let e = rt.take_slot("a", 2, 512, false, &|_| Ok(())).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("too_big", "vcpus over vcpus_max (1)"));
+        assert_eq!(rt.slots_held(), vec![None, None], "nothing taken");
+        rt.take_slot("a", 1, 1024, false, &|_| Ok(())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_growth_that_waited_is_judged_by_the_limits_after_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 2, 1 << 20);
+        rt.create(req("a", 512)).await.unwrap();
+        rt.stop("a").await.unwrap();
+        let guest = rt.get("a").unwrap();
+        let turn = guest.turn.lock().await;
+        let growing = tokio::spawn({
+            let rt = rt.clone();
+            async move { rt.grow_disk("a", 8).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!growing.is_finished(), "it waits for the turn");
+        rt.apply_live(&changed(&rt, |c| c.limits.disk_mib_max = 4));
+        drop(turn);
+        let e = growing.await.unwrap().unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("too_big", "new_mib over disk_mib_max (4)"));
+        assert_eq!(rt.get("a").unwrap().meta().disk_size_bytes, 1 << 20, "not grown");
+    }
+
+    #[test]
+    fn the_records_say_the_highest_slot_they_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, fake) = runtime(dir.path(), 2, 1 << 20);
+        assert_eq!(slots_named_by_records(dir.path()), 0);
+        for (id, slot) in [("a", Some(1)), ("b", Some(6)), ("c", None)] {
+            std::fs::create_dir_all(dir.path().join("vms").join(id)).unwrap();
+            let mut m = Meta::new(id, 1, 512, 1 << 20);
+            m.slot = slot;
+            std::fs::write(dir.path().join("vms").join(id).join("meta.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        assert_eq!(slots_named_by_records(dir.path()), 7);
+        assert_eq!(crate::launcher::Launcher::slots_named(&fake, dir.path()), 7);
+    }
+
+    #[tokio::test]
+    async fn a_shrink_ends_nothing_counts_open_slots_alone_and_never_hands_out_a_closed_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, fake) = runtime(dir.path(), 4, 1 << 20);
+        for id in ["a", "b", "c", "d"] {
+            rt.create(req(id, 512)).await.unwrap();
+        }
+        let slot_of = |id: &str| rt.get(id).unwrap().live().unwrap().slot.n;
+        assert_eq!(slot_of("d"), 3);
+        rt.apply_live(&changed(&rt, |c| c.slots = 2));
+        assert_eq!(fake.alive(), 4, "nothing ended");
+        assert_eq!(rt.slots_free(), 0);
+        assert_eq!(rt.health().await.slots_free, 0);
+        // Slot 3 frees: closed, so not free, and not handed out.
+        rt.stop("d").await.unwrap();
+        assert_eq!(rt.slots_held()[3], None);
+        assert_eq!(rt.slots_free(), 0, "a closed slot is not counted free");
+        let e = rt.create(req("e", 512)).await.unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("limit", "no slot free"));
+        // Slot 0 frees: open, handed out.
+        rt.stop("a").await.unwrap();
+        assert_eq!(rt.slots_free(), 1);
+        rt.create(req("e", 512)).await.unwrap();
+        assert_eq!(slot_of("e"), 0);
+        // Grown again: slot 3 is open once more, slot 2 still c's.
+        rt.apply_live(&changed(&rt, |c| c.slots = 4));
+        assert_eq!(rt.slots_free(), 1);
+        rt.create(req("f", 512)).await.unwrap();
+        assert_eq!(slot_of("f"), 3);
+        assert_eq!(slot_of("c"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_grow_opens_slots_past_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 1, 1 << 20);
+        rt.create(req("a", 512)).await.unwrap();
+        assert_eq!(rt.create(req("b", 512)).await.unwrap_err().message, "no slot free");
+        rt.apply_live(&changed(&rt, |c| c.slots = 3));
+        rt.create(req("b", 512)).await.unwrap();
+        rt.create(req("c", 512)).await.unwrap();
+        assert_eq!(rt.get("c").unwrap().live().unwrap().slot, rt.cfg().slot(2));
+        assert_eq!(rt.slots_held().len(), 3);
+    }
+
+    #[test]
+    fn a_quarantined_slot_past_a_shrink_keeps_its_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 4, 1 << 20);
+        rt.keep_slots_of_stale_for_test("gone", &[], Some(3), Some(512));
+        rt.apply_live(&changed(&rt, |c| c.slots = 2));
+        assert_eq!(rt.slots_held()[3].as_deref(), Some("gone"));
+        assert_eq!(costs(&rt)[3], 704);
+        assert_eq!(rt.mem_budget_free_mib(), (1 << 20) - 704, "its cost still counts");
+        assert_eq!(rt.slots_free(), 2);
+    }
+
+    #[test]
+    fn a_stale_slot_past_the_table_at_the_reconcile_is_kept_and_never_handed_out_after_a_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 2, 1 << 20);
+        // The last runner had more slots: its record says slot 5.
+        rt.keep_slots_of_stale_for_test("old", &[], Some(5), Some(512));
+        assert_eq!(rt.slots_held().len(), 6, "the table holds it");
+        assert_eq!(rt.slots_held()[5].as_deref(), Some("old"));
+        assert_eq!(costs(&rt)[5], 704);
+        assert_eq!(rt.slots_free(), 2, "a slot past `slots` is closed");
+        rt.apply_live(&changed(&rt, |c| c.slots = 6));
+        let mut given = Vec::new();
+        for i in 0..5 {
+            given.push(rt.take_slot(&format!("g{i}"), 1, 512, false, &|_| Ok(())).unwrap().0.n);
+        }
+        assert_eq!(given, vec![0, 1, 2, 3, 4]);
+        assert_eq!(rt.take_slot("g5", 1, 512, false, &|_| Ok(())).unwrap_err().message, "no slot free", "slot 5 is the stale process's");
+    }
+
+    #[test]
+    fn the_unheld_added_slots_are_those_nobody_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _fake) = runtime(dir.path(), 2, 1 << 20);
+        rt.keep_slots_of_stale_for_test("old", &[], Some(3), Some(512));
+        assert_eq!(rt.slots_unheld(2, 6), vec![2, 4, 5]);
     }
 }

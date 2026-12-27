@@ -293,7 +293,7 @@ pub fn bind_unix_private(path: &Path) -> io::Result<std::os::unix::net::UnixList
 /// right after the fork, before anything waits for the child (a child not yet waited for keeps
 /// its pid, even as a zombie), so it is the child's and no other's.
 #[derive(Debug)]
-pub struct Pidfd(OwnedFd);
+pub struct Pidfd(OwnedFd, u32);
 
 impl Pidfd {
     pub fn open(pid: u32) -> io::Result<Pidfd> {
@@ -301,7 +301,13 @@ impl Pidfd {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Pidfd(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+        // SAFETY: `fd` was just returned by pidfd_open, is open, and nothing else owns it.
+        Ok(Pidfd(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }, pid))
+    }
+
+    /// The pid it was opened for.
+    pub fn pid(&self) -> u32 {
+        self.1
     }
 
     fn signal(&self, sig: libc::c_int) -> io::Result<()> {
@@ -313,6 +319,11 @@ impl Pidfd {
         } else {
             Ok(())
         }
+    }
+
+    /// `SIGHUP`, through the descriptor: to the process it was opened for or to nobody.
+    pub fn hangup(&self) -> io::Result<()> {
+        self.signal(libc::SIGHUP)
     }
 
     /// `SIGKILL`. A process that was reaped already is `ESRCH`, and nobody else is signalled.

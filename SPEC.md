@@ -5167,9 +5167,12 @@ while one does not answer, its guests are missing from them.
 in config) and nothing else. Every sweep reads it, from the runner's
 `GET /v1/health` and the sweep's own `GET /v1/vms`; a scrape never asks the
 runner anything, and reads what the last sweep left (every `interval_secs`,
-2 minutes by default; none at all while the sweep is off).
+2 minutes by default; none at all while the sweep is off). So each of them
+can be one sweep old: a runner whose limits or `slots` changed by a reload
+(docs/runner.md, *Changing the limits without a restart*) shows it from the
+next sweep. Each has a `# HELP` line that says so.
 
-| gauge | |
+| gauge | at the last sweep, so up to one sweep old |
 |---|---|
 | `hostside_runner_up` | 1 when the runner answered both, else 0 |
 | `hostside_runner_slots_free` | its health's `slots_free`: guests it can start now |

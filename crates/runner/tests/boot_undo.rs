@@ -74,7 +74,7 @@ impl Journal {
         let look = {
             let watched = self.watched.lock().unwrap();
             let (rt, id) = watched.as_ref().expect("a test names the guest it watches");
-            rt.upgrade().map(|rt| format!("record {}, slots {}", record(&rt.cfg.state_dir, id), held(&rt)))
+            rt.upgrade().map(|rt| format!("record {}, slots {}", record(&rt.cfg().state_dir, id), held(&rt)))
         };
         self.steps.lock().unwrap().push(format!("{what}: {}", look.unwrap_or_default()));
     }
@@ -498,7 +498,7 @@ async fn a_start_that_fails_before_its_boot_leaves_the_guest_as_it_was() {
 
     // No room for it: no slot was taken.
     let lines = lines_of("sb-g").len();
-    let big = StartReq { mem_mib: b.rt.cfg.limits.mem_mib_max + 1, ..start(true) };
+    let big = StartReq { mem_mib: b.rt.cfg().limits.mem_mib_max + 1, ..start(true) };
     assert_eq!(b.rt.start("sb-g", big).await.unwrap_err().code, "too_big");
     as_it_was("a size over the limit");
     for id in ["sb-x", "sb-y"] {
@@ -671,7 +671,7 @@ async fn a_stop_clears_the_registration_first_and_keeps_a_survivors_slot() {
     // The survivor may have written after that sync: the runner that finds it gone syncs again.
     let journal = Arc::new(Journal::default());
     let launcher = Arc::new(Watching { fake: FakeLauncher::new(), journal: journal.clone(), asked: Mutex::default() });
-    let next = Runtime::new(b.rt.cfg.clone(), launcher as Arc<dyn Launcher>);
+    let next = Runtime::new(b.rt.cfg(), launcher as Arc<dyn Launcher>);
     journal.watch(&next, "st-g");
     next.reconcile();
     assert_eq!(journal.take(), ["sync: record stopped/0, slots -,-"]);
@@ -778,7 +778,7 @@ async fn a_slow_sync_holds_its_stop_and_nothing_else() {
     // What the next runner finds.
     let journal = Arc::new(Journal::default());
     let launcher = Arc::new(Watching { fake: FakeLauncher::new(), journal: journal.clone(), asked: Mutex::default() });
-    let next = Runtime::new(b.rt.cfg.clone(), launcher as Arc<dyn Launcher>);
+    let next = Runtime::new(b.rt.cfg(), launcher as Arc<dyn Launcher>);
     journal.watch(&next, "sl-g");
     next.reconcile();
     assert_eq!(journal.take(), ["sync: record stopping/0, slots -,-"], "and not the disk of the one stopped before");

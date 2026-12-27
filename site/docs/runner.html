@@ -893,6 +893,93 @@ a warning in the log at every start. On such a host guests writing their own
 disks can bring the filesystem to zero free; creates and growths are then
 refused (<code>limit</code>), and a record that cannot be written is an error in the
 log (a seal's is the seal's failure, <em>Sealed guests</em>).</p>
+<h3 id="changing-the-limits-without-a-restart">Changing the limits without a restart</h3>
+<p>Every <code>[limits]</code> key and <code>slots</code> can change while guests run. Edit the file,
+then reload:</p>
+<pre tabindex="0"><code class="language-sh">sudo systemctl reload hostside-runner          <span class="hl-comment"># Linux: the unit's ExecReload= runs the line below</span>
+sudo /opt/hostside-runner/hostside-runner --reload   <span class="hl-comment"># a Mac, or by hand: the same, at the terminal</span>
+</code></pre>
+<p><code>hostside-runner --reload [--config PATH] [--pid PID]</code> checks the whole file
+as <code>--check-config</code> does. A file with a problem is refused there, with the
+same lines, and the runner is not asked. A good file is sent on: SIGHUP to
+the runner. The runner reads the file again, checks it again, and compares it
+with what is in force. Then it answers, and <code>--reload</code> prints the answer and
+exits 0 when the file is in force, 1 when it is not:</p>
+<pre tabindex="0"><code>hostside-runner: /etc/hostside/runner.toml is in force (generation 3, sha256 9f2c…)
+  slots: 8 -&gt; 12
+  limits.mem_budget_mib: 20480 -&gt; 40960
+  8 guests running, none touched
+</code></pre>
+<p><strong>Whole or nothing.</strong> Every other key needs a restart, which ends every
+guest. A file that changes one of them is refused whole: no limit is
+applied either, and each such key is named (<code>own_addresses: changed, needs a restart (each guest's proxy was given it at its boot); a restart ends every guest</code>). So a reload that succeeds means the whole file is in force, byte for
+byte: the answer carries the sha256 of the bytes applied. To apply the
+limits now, put the restart key back and reload again.</p>
+<p><strong>No running guest is ended or slowed by a reload,</strong> and its memory and size
+stay as they were at its boot. A lower number refuses new boots. Two kinds
+reach a running guest at its own next step: an extend is judged by the new
+<code>max_lifetime_secs</code>, and its end uses the new halt timings.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>from when</th></tr></thead><tbody><tr><td><code>mem_budget_mib</code>, <code>slots</code>, <code>vcpus_max</code>, <code>mem_mib_max</code>, <code>disk_mib_max</code>, <code>disks_max_bytes</code>, <code>state_reserve_bytes</code>, <code>max_lifetime_secs</code></td><td>the next create, start, growth or extend. A budget below what the guests hold now refuses until enough of them end (<code>mem_budget_free_mib</code> is 0 meanwhile). A kept guest bigger than a new maximum is <code>too_big</code> at its next start, as after a restart. A session keeps its deadline; an extend past a new <code>max_lifetime_secs</code> is <code>too_long</code></td></tr><tr><td><code>vmm_overhead_mib</code>, <code>proxy_mem_mib</code>, <code>cap_front_mem_mib</code>, <code>ready_timeout_secs</code>, <code>console_keep_bytes</code></td><td>the next boot. Each boot is admitted and capped with one snapshot of the numbers: its <code>memory.max</code> is the cost it was admitted at, whatever a reload does during the boot. Running guests keep theirs. A console read is capped at the new <code>console_keep_bytes</code> at once</td></tr><tr><td><code>halt_grace_secs</code>, <code>halt_ack_secs</code></td><td>the next end. An end already under way keeps its timings</td></tr><tr><td><code>consoles_kept_max_bytes</code></td><td>the next trim, within a minute. Lowered, it deletes the oldest kept consoles of deleted guests: no guest ends, but those logs are gone</td></tr></tbody></table></div>
+<p><strong>Fewer slots</strong> close the slots past the new count. A guest in a closed slot
+keeps it, and its share of the budget, until it ends. Then the slot is not
+handed out again, and <code>slots_free</code> never counts it. <strong>More slots</strong> first
+lock the added uids against other runners (<em>One runner at a time</em> in
+docs/cap.md): if another runner holds one, the reload is refused and nothing
+changes. Uids once locked stay locked until the runner exits, so slots
+closed and opened again take no lock. On a Mac, whatever runs under an added
+slot's uids is ended first, as at a start. A record that names a slot past
+<code>slots</code> (written before a shrink, by a runner that then restarted) has that
+slot's uids locked at the start too, before the reconcile, and on a Mac swept
+with the rest.</p>
+<p><strong><code>MemoryMax</code>.</strong> The unit's <code>MemoryMax</code> bounds the runner and every guest.
+A budget over the runner's own cgroup <code>memory.max</code> is a warning, not a
+refusal: a budget may promise more than there is, on purpose. Raise both
+together. <code>sudo systemctl set-property hostside-runner MemoryMax=41G</code> takes
+effect at once and ends nothing.</p>
+<p><strong>The broker.</strong> Nothing is cached there that a reload makes wrong. It learns
+"no room" from the runner's own refusal. A create that waits for room retries
+within 30 s after a raise. The <code>hostside_runner_*</code> gauges come from its sweep
+(every 2 minutes by default), so they can be one sweep old.
+<code>hostside-check</code> reads runner.toml from disk, which after a successful reload
+is what is in force.</p>
+<p><strong>What is in force</strong> is in <code>in-force.json</code>, beside the runner's socket
+(<code>/run/hostside-runner/in-force.json</code> for the shipped config), 0644. The
+runner writes it, whole by a rename, once it serves and after each reload:
+<code>pid</code>, <code>boot</code> (the host's boot id, empty on a Mac) and <code>started</code> (when that process started, so a pid reused since is
+not taken for it), <code>generation</code> (1 at the start, one more for each reload applied),
+<code>path</code>, <code>sha256</code> and <code>since_ms</code> of what is in force, <code>slots</code>, every
+<code>limits</code> key, <code>attempts</code>, and <code>last</code>: the last reload's <code>n</code>, <code>at_ms</code>,
+<code>sha256</code>, <code>outcome</code> (<code>applied</code> or <code>refused</code>), <code>problems</code>, <code>changes</code>,
+<code>warnings</code> and <code>running</code>. Beside it is <code>in-force.lock</code>: the runner holds
+an exclusive lock on it for its whole life, taken before it writes the
+record, and never removes it. Runners whose sockets are in one directory share
+the record and the lock, so only the first can reload: give each runner its
+own directory. A second runner there does not get the lock: it logs an
+error, writes no record, and leaves the first one's alone. A runner that ends removes only its own
+record.</p>
+<p><code>--reload</code> takes the record and the lock file only when each is a regular
+file, not a link, owned by root or by the user running it, and writable by
+nobody else; otherwise it names the file and signals nothing. It signals
+only the pid named in the record, only when that runner reads the same file,
+and (with <code>--pid</code>, as the unit gives <code>$MAINPID</code>) only when it is that pid. It
+opens the process first, then checks that it started when the record says,
+that somebody holds the lock, and that the record still names that pid, then signals through what it opened: a
+pidfd on Linux; on a Mac, the pid with its start time, looked at again just
+before the <code>kill</code>. (A Mac has no pidfd, so an instant is left there in which
+the runner could end and another process get its pid.) With no record, or nobody holding the lock, it refuses and
+signals nothing: the runner is still starting, is gone, or is older than
+<code>--reload</code>. That matters: a runner older than this ends at SIGHUP, and every
+guest with it. An older binary does not know <code>--reload</code>, and refuses it.</p>
+<p><strong>SIGHUP</strong> is ignored from the runner's first line, and a reload once it
+serves. A bare HUP in the first moments of a start, while the runner reads its
+file and hashes the image, is lost, and the runner starts with the file it
+read: <code>--reload</code> says it is still starting, so use that. A HUP after that and
+before it serves waits, and a HUP while it stops is refused.
+<code>systemctl kill -s HUP hostside-runner</code> is a reload, never an end. Reloads
+run one at a time; HUPs that come during one are one more reload after it.
+<code>--reload</code> waits for the answer about the bytes it checked. If the file was
+written again since, it says so, with the runner's answer about the newer
+file, and exits 1. It waits 30 s at most.</p>
 <h3 id="state-and-the-jail">State, and the jail</h3>
 <pre tabindex="0"><code>&lt;state_dir&gt;/vms/&lt;id&gt;/meta.json     the guest's record: sizes, times, the last end and its usage, the last CPU reading, the image its last boot ran on, whether it is sealed
 &lt;state_dir&gt;/vms/&lt;id&gt;/work.ext4     its workspace disk (sparse); root's 0600 while it is stopped
@@ -2216,6 +2303,7 @@ be) are folded in.</em></p>
 <li class="toc-3"><a href="#where-it-runs-and-as-whom">Where it runs, and as whom</a></li>
 <li class="toc-3"><a href="#on-a-mac">On a Mac</a></li>
 <li class="toc-3"><a href="#config-etchostsiderunnertoml">Config (/etc/hostside/runner.toml)</a></li>
+<li class="toc-3"><a href="#changing-the-limits-without-a-restart">Changing the limits without a restart</a></li>
 <li class="toc-3"><a href="#state-and-the-jail">State, and the jail</a></li>
 <li class="toc-3"><a href="#the-api">The API</a></li>
 <li class="toc-3"><a href="#a-clients-own-capabilities-own">A client's own capabilities (own)</a></li>

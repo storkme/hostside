@@ -1,6 +1,8 @@
 //! `hostside-runner`: the binary. `hostside-runner --check-config [PATH]` validates the
 //! configuration and starts nothing; `hostside-runner [--config PATH]` is the
-//! service (root; the path defaults to `/etc/hostside/runner.toml`).
+//! service (root; the path defaults to `/etc/hostside/runner.toml`);
+//! `hostside-runner --reload [--config PATH] [--pid PID]` puts the file's limits and `slots`
+//! in force in the running service, whole or not at all (`reload.rs`).
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -23,6 +25,9 @@ mod log_cap;
 
 
 fn main() {
+    // SIGHUP is a reload, never an end: ignored from here until `serve` catches it, so that a
+    // HUP while the runner starts ends nothing (one before `serve` is lost). Caught, its handler is tokio's to the exit.
+    hostside_runner::reload::ignore_hangup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--version` is taken as the sole argument only, and answered before anything is looked for.
     if let [flag] = args.as_slice() {
@@ -33,6 +38,8 @@ fn main() {
     }
     let mut given: Option<PathBuf> = None;
     let mut check = false;
+    let mut reload = false;
+    let mut pid: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -45,22 +52,44 @@ fn main() {
                     }
                 }
             }
+            "--reload" => reload = true,
+            "--pid" => {
+                let given = args.get(i + 1).unwrap_or_else(|| usage("--pid needs a number"));
+                pid = Some(given.parse().unwrap_or_else(|_| usage(&format!("--pid: {given:?} is not a pid"))));
+                i += 1;
+            }
             "--config" => {
                 given = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage("--config needs a path"))));
                 i += 1;
             }
             "--help" | "-h" => {
-                println!("hostside-runner: the runner of hostsided (docs/runner.md)\n  hostside-runner [--config PATH]        the service, as root\n  hostside-runner --check-config [PATH]  validate and start nothing\n  hostside-runner --version              say the version and the commit, and nothing else (alone)");
+                println!("hostside-runner: the runner of hostsided (docs/runner.md)\n  hostside-runner [--config PATH]        the service, as root\n  hostside-runner --check-config [PATH]  validate and start nothing\n  hostside-runner --reload [--config PATH] [--pid PID]\n                                         put the file's limits and slots in force in the running service, whole or not at all\n  hostside-runner --version              say the version and the commit, and nothing else (alone)");
                 return;
             }
             other => usage(&format!("unknown argument {other:?}")),
         }
         i += 1;
     }
+    if check && reload {
+        usage("--check-config and --reload: one of the two");
+    }
+    if pid.is_some() && !reload {
+        usage("--pid goes with --reload");
+    }
     let path = given.unwrap_or_else(|| PathBuf::from(hostside_runner::config::DEFAULT_PATH));
-    let (cfg, report) = match Config::load_and_check(&path) {
+    if reload {
+        let said = hostside_runner::reload::cli(&path, pid, &hostside_runner::reload::Kill, hostside_runner::reload::ANSWER_WAIT);
+        for line in said.out {
+            println!("hostside-runner: {line}");
+        }
+        for line in said.err {
+            eprintln!("hostside-runner: {line}");
+        }
+        std::process::exit(said.code);
+    }
+    let (cfg, report, sha256) = match Config::load_and_check_hashed(&path) {
         Ok(x) => x,
-        Err(problems) => {
+        Err((problems, _)) => {
             for p in problems {
                 eprintln!("hostside-runner: {p}");
             }
@@ -112,18 +141,22 @@ fn main() {
         tracing::warn!(error = %e, "the log will not be cut as it grows");
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hostside-runner").build().expect("the tokio runtime");
-    runtime.block_on(serve(cfg));
+    runtime.block_on(serve(cfg, path, sha256));
     // Not waited for without end: a blocking task still at work would hold the exit past the
     // unit's stop timeout.
     runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
 fn usage(msg: &str) -> ! {
-    eprintln!("hostside-runner: {msg}\n  hostside-runner [--config PATH] | hostside-runner --check-config [PATH] | hostside-runner --version");
+    eprintln!("hostside-runner: {msg}\n  hostside-runner [--config PATH] | hostside-runner --check-config [PATH] | hostside-runner --reload [--config PATH] [--pid PID] | hostside-runner --version");
     std::process::exit(2);
 }
 
-async fn serve(cfg: Config) {
+async fn serve(cfg: Config, path: PathBuf, sha256: String) {
+    // Before anything else: from here a HUP waits for the reload task, which acts on it once
+    // the runner serves. A child spawned from here (all are spawned later) has the default
+    // action again at its exec, as for any signal with a handler.
+    let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("SIGHUP can be caught");
     let cfg = Arc::new(cfg);
     #[cfg(target_os = "linux")]
     let cg = match hostside_runner::cgroup::Cgroups::setup() {
@@ -147,6 +180,24 @@ async fn serve(cfg: Config) {
     #[cfg(target_os = "linux")]
     let launcher: Arc<dyn Launcher> = Arc::new(RealLauncher { cfg: cfg.clone(), cg, spawner });
     let rt = Runtime::new(cfg.clone(), launcher);
+    // A record may name a slot past `slots` (a shrink before this start), whose process may
+    // still run: its uids are locked before the reconcile sweeps them, and a grow later locks
+    // only past them. Another runner holding one stops the start, as at the first lock.
+    let named = {
+        let (launcher, dir) = (rt.launcher.clone(), cfg.state_dir.clone());
+        tokio::task::spawn_blocking(move || launcher.slots_named(&dir)).await.unwrap_or(0)
+    };
+    let locked_to = cfg.slots.max(named);
+    if named > cfg.slots {
+        let c = cfg.clone();
+        match tokio::task::spawn_blocking(move || hostside_runner::uids_lock::take_added(&c, c.slots, named)).await.unwrap_or_else(|e| Err(e.to_string())) {
+            Ok(locks) => locks.into_iter().for_each(std::mem::forget),
+            Err(e) => {
+                tracing::error!("refusing to start: a record names slot {}: {e}", named - 1);
+                std::process::exit(1);
+            }
+        }
+    }
     rt.reconcile();
     // The kept consoles' times run out whether or not anything is deleted or read.
     {
@@ -165,6 +216,16 @@ async fn serve(cfg: Config) {
     for warning in cfg.warnings() {
         tracing::warn!("{warning}");
     }
+    // The cgroup's file, read off the async threads.
+    let launcher = rt.launcher.clone();
+    if let Ok(Some(warning)) = tokio::task::spawn_blocking({
+        let cfg = cfg.clone();
+        move || hostside_runner::reload::budget_over_memory_max(&cfg, launcher.memory_max())
+    })
+    .await
+    {
+        tracing::warn!("{warning}");
+    }
     if !hostside_runner::os::hypervisor_present() {
         tracing::warn!("/dev/kvm is not a character device: no sandbox can start until it is (see docs/install.md section 1)");
     }
@@ -173,6 +234,30 @@ async fn serve(cfg: Config) {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM can be caught");
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).expect("SIGINT can be caught");
     let server = axum::serve(listener, router);
+    // Reloads from here, once the runner serves: the in-force file is written first, and a HUP
+    // that came while the runner started is acted on next.
+    // Only while this runner holds the lock beside the in-force file, for its whole life: a
+    // second runner there publishes nothing, and leaves the first one's record alone.
+    let in_force = hostside_runner::reload::in_force_path(&cfg);
+    let lock_at = hostside_runner::reload::lock_path(&in_force);
+    let locked = tokio::task::spawn_blocking(move || hostside_runner::reload::take_runner_lock(&lock_at, hostside_runner::reload::LOCK_WAIT))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let owns_record = match locked {
+        Ok(file) => {
+            // Held to the exit, as the uid locks are.
+            std::mem::forget(file);
+            let reloader = hostside_runner::reload::Reloader::new(rt.clone(), path, sha256, hostside_runner::uids_lock::host_dir().to_path_buf())
+                .with_locked_to(locked_to);
+            tokio::spawn(hostside_runner::reload::serve(reloader, hup));
+            true
+        }
+        Err(e) => {
+            tracing::error!("{e}");
+            tokio::spawn(hostside_runner::reload::refuse_all(hup));
+            false
+        }
+    };
     // The server, and its listening socket with it, goes with this `select`: a new call is
     // refused at the connect, as when the runner is down.
     let signalled = tokio::select! {
@@ -198,6 +283,13 @@ async fn serve(cfg: Config) {
             }
             _ = term.recv() => tracing::warn!("a second signal: exiting with guests still ending"),
             _ = int.recv() => tracing::warn!("a second signal: exiting with guests still ending"),
+        }
+    }
+    // No reload is answered past here: a `--reload` finds no runner, and signals nothing. Only
+    // this runner's own record goes.
+    if owns_record {
+        if let Err(e) = tokio::task::spawn_blocking(move || hostside_runner::reload::remove_if_ours(&in_force)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+            tracing::warn!(error = %e, "the in-force file was not removed");
         }
     }
     tracing::info!(refused = refused.load(Ordering::Relaxed), "hostside-runner stops");

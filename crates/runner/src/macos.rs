@@ -261,6 +261,15 @@ impl Pidfd {
         // SAFETY: two numbers; the process was just seen to be the one that was opened.
         ret(unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) })
     }
+    /// `SIGHUP`, once the pid is seen to be the process that was opened (its start time). The
+    /// window left is the instant between that look and the `kill`.
+    pub fn hangup(&self) -> io::Result<()> {
+        if !self.unreaped() {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        // SAFETY: two numbers; the process was just seen to be the one that was opened.
+        ret(unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGHUP) })
+    }
     /// Here a zombie does not count: it answers nobody.
     pub fn unreaped(&self) -> bool {
         bsdinfo(self.pid).is_ok_and(|i| (i.pbi_start_tvsec, i.pbi_start_tvusec) == self.started)

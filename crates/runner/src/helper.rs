@@ -405,7 +405,7 @@ impl HelperLauncher {
 
     /// The most a guest's helper may hold, in bytes: what it was admitted at.
     fn memory(&self, req: &BootRequest<'_>) -> u64 {
-        (u64::from(req.mem_mib) + u64::from(self.cfg.limits.vmm_overhead_mib)) << 20
+        (u64::from(req.mem_mib) + u64::from(req.limits.vmm_overhead_mib)) << 20
     }
 
     fn command(&self, req: &BootRequest<'_>, jail: &Jail, opts: &crate::vmconfig::BootOpts) -> Command {
@@ -513,7 +513,7 @@ impl HelperLauncher {
             uid: slot.proxy_uid,
             gid: slot.proxy_uid,
             listener: listener.as_raw_fd(),
-            bounds: Bounds { mem_mib: cfg.limits.proxy_mem_mib },
+            bounds: Bounds { mem_mib: req.limits.proxy_mem_mib },
         };
         let proxy_err = |e: proxy::ProxyError| (BootKind::Proxy, e.to_string());
         let mut proxy = ProxyProcess::start(&self.spawner, spec, req.policy).await.map_err(proxy_err)?;
@@ -528,7 +528,7 @@ impl HelperLauncher {
                 return Err((BootKind::CapFront, "capabilities are not configured".into()));
             };
             let listener = listen_for(&jail.cap_sock, slot.vm_uid).map_err(io_err)?;
-            let spec = CapFrontSpec { path, front_sock, uid, gid: uid, listener: listener.as_raw_fd(), bounds: Bounds { mem_mib: cfg.limits.cap_front_mem_mib } };
+            let spec = CapFrontSpec { path, front_sock, uid, gid: uid, listener: listener.as_raw_fd(), bounds: Bounds { mem_mib: req.limits.cap_front_mem_mib } };
             let front = CapFrontProcess::start(&self.spawner, spec).await.map_err(|e| (BootKind::CapFront, e.to_string()))?;
             tokio::spawn(watch_side(format!("{} front", req.id), front.pid(), front.pidfd()));
             Some(front)
@@ -574,7 +574,7 @@ impl HelperLauncher {
         tokio::spawn(watch_helper(req.id.to_string(), pid, req.vcpus, self.memory(req), disk, req.disk_size_bytes, pidfd.clone()));
         let cpu = Arc::new(OnceLock::new());
         let exit = wait_with_usage(child, cpu.clone()).map_err(io_err)?;
-        let (_counts, console) = console::spawn(con, Jail::console_path(&cfg.state_dir, req.id), cfg.limits.console_keep_bytes, req.console_lock.clone(), req.fresh_console);
+        let (_counts, console) = console::spawn(con, Jail::console_path(&cfg.state_dir, req.id), req.limits.console_keep_bytes, req.console_lock.clone(), req.fresh_console);
         proxy::end_the_guest_with_its_proxy(proxy.exit_watch(), exit.clone(), pidfd.clone());
         if let Some(cf) = &cap_front {
             cap::end_the_guest_with_its_cap_front(cf.exit_watch(), exit.clone(), pidfd.clone());
@@ -596,7 +596,7 @@ impl HelperLauncher {
             slots: self.slots.clone(),
         };
         // As the jailer's guests are waited for: the agent's ready frame, asked for until the limit.
-        let deadline = started + req.ready_timeout;
+        let deadline = started + req.limits.ready_timeout();
         loop {
             if let Waited::Exited(status) = guest.exit_now() {
                 return Err((BootKind::Exited, format!("the process ended before ready, {}", proxy::describe(status))));
@@ -620,7 +620,7 @@ impl HelperLauncher {
                 },
             };
             if Instant::now() >= deadline {
-                return Err((BootKind::Ready, format!("no ready frame within {} s (last: {last})", req.ready_timeout.as_secs())));
+                return Err((BootKind::Ready, format!("no ready frame within {} s (last: {last})", req.limits.ready_timeout().as_secs())));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -653,8 +653,39 @@ impl Launcher for HelperLauncher {
         })
     }
 
-    /// Every slot's uids swept, whatever the last runner's records say. A guest is named by its
-    /// directory's `slot` file.
+    /// The added slots' uids swept, as the start sweeps every slot's: a process left there (by
+    /// a runner of an earlier config, or anyone) must not meet the slot's next guest.
+    fn slots_added(&self, slots: &[u16]) -> Result<(), String> {
+        for &n in slots {
+            let uids = uids(&self.cfg.slot(n));
+            if matches!(pids_of(&uids), Ok(p) if p.is_empty()) {
+                continue;
+            }
+            let stuck = sweep(&uids);
+            if !stuck.is_empty() {
+                return Err(format!("slot {n}: processes under its uids {uids:?} would not end ({stuck:?})"));
+            }
+            tracing::warn!(slot = n, "what ran under an added slot's uids was killed");
+        }
+        Ok(())
+    }
+
+    /// The guests' records, and this launcher's own `slot` files.
+    fn slots_named(&self, state_dir: &Path) -> u16 {
+        let own = std::fs::read_dir(run_dir(state_dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path().join("slot")).ok()?.trim().parse::<u16>().ok())
+            .map(|n| n.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        crate::runtime::slots_named_by_records(state_dir).max(own)
+    }
+
+    /// Every slot's uids swept, whatever the last runner's records say, up to the highest slot a
+    /// record names where that is past `slots` (the start locked those uids too). A guest is
+    /// named by its directory's `slot` file.
     fn reconcile(&self) -> Option<Stale> {
         // More than one, where an earlier guest's directory would not go.
         let mut names: HashMap<u16, Vec<String>> = HashMap::new();
@@ -668,7 +699,7 @@ impl Launcher for HelperLauncher {
             stale.push(id);
         }
         let (mut cleared, mut left) = (0, Vec::new());
-        for n in 0..self.cfg.slots {
+        for n in 0..self.cfg.slots.max(self.slots_named(&self.cfg.state_dir)) {
             let uids = uids(&self.cfg.slot(n));
             let was = pids_of(&uids);
             if matches!(&was, Ok(p) if p.is_empty()) {

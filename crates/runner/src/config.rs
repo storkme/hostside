@@ -278,6 +278,16 @@ impl<'de> Deserialize<'de> for Uid {
 
 /// Where the config is when no flag says.
 pub const DEFAULT_PATH: &str = "/etc/hostside/runner.toml";
+
+/// A load and check with the sha256 of the bytes checked: the config, the report and the hash;
+/// or every problem, and the hash when the file could be read.
+pub type Hashed = Result<(Config, Vec<String>, String), (Vec<String>, Option<String>)>;
+
+/// The sha256 of `bytes`, in lower-case hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
 /// Where it was before the rename to hostside: not read, only looked for.
 const OLD_DEFAULT_PATH: &str = "/etc/sandbox-broker/runner.toml";
 
@@ -365,7 +375,7 @@ pub struct Listen {
     pub uid: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     pub vcpus_max: u32,
@@ -689,14 +699,146 @@ impl Config {
         runner_dir: &io::Result<PathBuf>,
         off: Option<&OffHost>,
     ) -> Result<(Config, Vec<String>), Vec<String>> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
+        Self::load_hashed_with(path, runner_dir, off).map(|(cfg, report, _)| (cfg, report)).map_err(|(problems, _)| problems)
+    }
+
+    /// [`Config::load_and_check`], and the sha256 of the very bytes it checked. A reload
+    /// matches the runner's answer to the file by it. A refusal carries the hash too, when
+    /// the file could be read.
+    pub fn load_and_check_hashed(path: &Path) -> Hashed {
+        Self::load_hashed_with(path, &running_dir(), None)
+    }
+
+    fn load_hashed_with(
+        path: &Path,
+        runner_dir: &io::Result<PathBuf>,
+        off: Option<&OffHost>,
+    ) -> Hashed {
+        let read = |e: io::Error| {
             let note = if e.kind() == io::ErrorKind::NotFound { old_default_note(path) } else { String::new() };
             vec![format!("{}: {e}{note}", path.display())]
-        })?;
-        let mut cfg: Config = toml::from_str(&text).map_err(|e| vec![format!("{path:?}: {e}")])?;
+        };
+        let bytes = std::fs::read(path).map_err(|e| (read(e), None))?;
+        let sha = sha256_hex(&bytes);
+        let text = String::from_utf8(bytes).map_err(|_| (read(io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")), Some(sha.clone())))?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|e| (vec![format!("{path:?}: {e}")], Some(sha.clone())))?;
         let defaulted = cfg.fill_cap_defaults(runner_dir);
-        let report = cfg.check_filled(&defaulted, runner_dir, off)?;
-        Ok((cfg, report))
+        let report = cfg.check_filled(&defaulted, runner_dir, off).map_err(|p| (p, Some(sha.clone())))?;
+        Ok((cfg, report, sha))
+    }
+
+    /// The keys that differ from `new` and are read only at the start: one line each, which a
+    /// reload refuses with. Every key is named here, with no `..`: a key added to `Config` does
+    /// not compile until it is put among these or among the live ones ([`Config::live_changes`]).
+    pub fn restart_keys_changed(&self, new: &Config) -> Vec<String> {
+        let Config {
+            listen,
+            state_dir,
+            #[cfg(target_os = "linux")]
+            jailer,
+            #[cfg(target_os = "linux")]
+            firecracker,
+            #[cfg(target_os = "macos")]
+            vm_helper,
+            proxy,
+            kernel,
+            image,
+            vm_uid_base,
+            proxy_uid_base,
+            slots: _,
+            own_addresses,
+            tls_name_check,
+            bundles,
+            cap_front,
+            cap_uid_base,
+            cap_front_sock,
+            cap_register_sock,
+            cap_service_uid,
+            limits: _,
+        } = self;
+        let mut out = Vec::new();
+        let mut differs = |changed: bool, key: &str, why: &str| {
+            if changed {
+                out.push(format!("{key}: changed, needs a restart ({why}); a restart ends every guest"));
+            }
+        };
+        differs(listen.path != new.listen.path, "listen.path", "the socket is bound once, at the start");
+        differs(listen.uid != new.listen.uid, "listen.uid", "the broker's uid is taken once, at the start");
+        differs(*state_dir != new.state_dir, "state_dir", "every guest's record, disk and jail are under it");
+        #[cfg(target_os = "linux")]
+        differs(*jailer != new.jailer, "jailer", "the launcher is made once, at the start");
+        #[cfg(target_os = "linux")]
+        differs(*firecracker != new.firecracker, "firecracker", "the launcher is made once, at the start");
+        #[cfg(target_os = "macos")]
+        differs(*vm_helper != new.vm_helper, "vm_helper", "the launcher is made once, at the start");
+        differs(*proxy != new.proxy, "proxy", "the launcher is made once, at the start");
+        differs(*kernel != new.kernel, "kernel", "the launcher is made once, at the start");
+        differs(*image != new.image, "image", "its hash is kept from the start, and the broker compares it");
+        differs(*vm_uid_base != new.vm_uid_base, "vm_uid_base", "running guests run as its uids");
+        differs(*proxy_uid_base != new.proxy_uid_base, "proxy_uid_base", "running proxies run as its uids");
+        differs(*own_addresses != new.own_addresses, "own_addresses", "each guest's proxy was given it at its boot");
+        differs(*tls_name_check != new.tls_name_check, "tls_name_check", "each guest's proxy was given it at its boot");
+        differs(*bundles != new.bundles, "bundles", "they are checked once, at the start");
+        differs(*cap_front != new.cap_front, "cap_front", "capabilities are set up once, at the start");
+        differs(*cap_uid_base != new.cap_uid_base, "cap_uid_base", "running fronts run as its uids");
+        differs(*cap_front_sock != new.cap_front_sock, "cap_front_sock", "capabilities are set up once, at the start");
+        differs(*cap_register_sock != new.cap_register_sock, "cap_register_sock", "capabilities are set up once, at the start");
+        differs(*cap_service_uid != new.cap_service_uid, "cap_service_uid", "capabilities are set up once, at the start");
+        out
+    }
+
+    /// The live keys that differ from `new`, one line each: `limits.mem_budget_mib: 20480 -> 40960`.
+    /// Every limit is named, with no `..`, as in [`Config::restart_keys_changed`].
+    pub fn live_changes(&self, new: &Config) -> Vec<String> {
+        let Limits {
+            vcpus_max,
+            mem_mib_max,
+            mem_budget_mib,
+            vmm_overhead_mib,
+            proxy_mem_mib,
+            cap_front_mem_mib,
+            disk_mib_max,
+            disks_max_bytes,
+            state_reserve_bytes,
+            max_lifetime_secs,
+            halt_grace_secs,
+            halt_ack_secs,
+            ready_timeout_secs,
+            console_keep_bytes,
+            consoles_kept_max_bytes,
+        } = self.limits;
+        let n = &new.limits;
+        let mut out = Vec::new();
+        if self.slots != new.slots {
+            out.push(format!("slots: {} -> {}", self.slots, new.slots));
+        }
+        let mut was = |key: &str, old: u64, new: u64| {
+            if old != new {
+                out.push(format!("limits.{key}: {old} -> {new}"));
+            }
+        };
+        was("vcpus_max", vcpus_max.into(), n.vcpus_max.into());
+        was("mem_mib_max", mem_mib_max.into(), n.mem_mib_max.into());
+        was("mem_budget_mib", mem_budget_mib.into(), n.mem_budget_mib.into());
+        was("vmm_overhead_mib", vmm_overhead_mib.into(), n.vmm_overhead_mib.into());
+        was("proxy_mem_mib", proxy_mem_mib.into(), n.proxy_mem_mib.into());
+        was("cap_front_mem_mib", cap_front_mem_mib.into(), n.cap_front_mem_mib.into());
+        was("disk_mib_max", disk_mib_max.into(), n.disk_mib_max.into());
+        was("disks_max_bytes", disks_max_bytes, n.disks_max_bytes);
+        was("state_reserve_bytes", state_reserve_bytes, n.state_reserve_bytes);
+        was("max_lifetime_secs", max_lifetime_secs, n.max_lifetime_secs);
+        was("halt_grace_secs", halt_grace_secs, n.halt_grace_secs);
+        was("halt_ack_secs", halt_ack_secs, n.halt_ack_secs);
+        was("ready_timeout_secs", ready_timeout_secs, n.ready_timeout_secs);
+        was("console_keep_bytes", console_keep_bytes as u64, n.console_keep_bytes as u64);
+        was("consoles_kept_max_bytes", consoles_kept_max_bytes, n.consoles_kept_max_bytes);
+        out
+    }
+
+    /// This config with `new`'s live keys: the limits and `slots`. Every other key stays the
+    /// one the runner started with.
+    pub fn with_live_of(&self, new: &Config) -> Config {
+        Config { limits: new.limits, slots: new.slots, ..self.clone() }
     }
 
     /// The check, over a copy of this config whose capability defaults are filled in (as a load

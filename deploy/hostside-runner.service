@@ -21,6 +21,10 @@ StartLimitBurst=10
 [Service]
 Type=simple
 ExecStart=/opt/hostside-runner/hostside-runner --config /etc/hostside/runner.toml
+# `systemctl reload`: the file's [limits] and slots in force, whole or not at all, and no guest
+# ended. It fails, and says why, for a file with a problem or one that changes a key that needs a
+# restart; nothing changes then (docs/runner.md, *Changing the limits without a restart*).
+ExecReload=/opt/hostside-runner/hostside-runner --reload --config /etc/hostside/runner.toml --pid $MAINPID
 Restart=always
 RestartSec=2
 Environment=RUST_LOG=info
@@ -46,7 +50,8 @@ TimeoutStopSec=45
 # every proxy (proxy_mem_mib), and the runner itself. The runner admits guests against
 # limits.mem_budget_mib, the sum of those per guest, so the rule is: mem_budget_mib plus what
 # the runner itself needs (and a copy_of's cp) fits MemoryMax. The example runner.toml's 5632 MiB
-# leave 512 MiB of the 6 GiB for the runner. Change the budget with it, not the slots.
+# leave 512 MiB of the 6 GiB for the runner. Change the budget with it, not the slots. A raise
+# takes effect at once and ends nothing: systemctl set-property hostside-runner MemoryMax=…
 CPUWeight=40
 MemoryMax=6G
 # When memory runs out, the kernel's OOM killer takes a guest before the runner. The runner

@@ -244,6 +244,11 @@ impl Cgroups {
         (n, left)
     }
 
+    /// The service cgroup's `memory.max` (the unit's `MemoryMax`), when one is set: `max` is none.
+    pub fn memory_max(&self) -> Option<u64> {
+        fs::read_to_string(self.own.join("memory.max")).ok()?.trim().parse().ok()
+    }
+
     /// What the runner's subtree may still allocate: the service cgroup's `memory.max` less its
     /// `memory.current`, when a maximum is set (the unit's `MemoryMax`).
     pub fn memory_available(&self) -> Option<u64> {

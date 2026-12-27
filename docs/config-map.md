@@ -159,6 +159,7 @@ when it does not. A refusal's code and status are the client's (SPEC.md,
 |---|---|---|
 | no `User=` (root) | hostside-gateway.toml `[listen] runner_uid = "root"`. | hostside-gateway.toml's row. |
 | `ExecStart=… --config /etc/hostside/runner.toml` | where runner.toml is. | The start stops. |
+| `ExecReload=… --reload --config /etc/hostside/runner.toml --pid $MAINPID` | the same path as `ExecStart=`. | `systemctl reload` refuses and signals nothing: the runner reads another file. |
 | `StateDirectory=hostside-runner` | runner.toml `state_dir`. | runner.toml's row. |
 | `RuntimeDirectory=hostside-runner` | the directory of runner.toml `listen.path` and of config.toml's `[runners.main] socket`. | config.toml's row. |
 | `ReadWritePaths=… -/run/hostside-gateway` | hostside-gateway.tmpfiles.conf's `/run/hostside-gateway`. | hostside-gateway.tmpfiles.conf's row. |

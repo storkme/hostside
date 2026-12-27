@@ -1,6 +1,9 @@
 # The runner's configuration (docs/runner.md, *Config*): /etc/hostside/runner.toml.
 # `hostside-runner --check-config [PATH]` validates it and starts nothing. A value that does not
 # parse, a path that is not there, or a firecracker not named so, stops the start.
+# Every [limits] key and `slots` change without a restart, and end no guest: edit, then
+# `sudo systemctl reload hostside-runner` (docs/runner.md, *Changing the limits without a
+# restart*). Every other key needs a restart, which ends every guest; a reload refuses it.
 # What must agree with the other files in deploy/: docs/config-map.md.
 
 # HTTP/1.1 on a Unix socket; the broker's uid alone is admitted (the socket is its file, 0600).

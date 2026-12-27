@@ -108,6 +108,9 @@ impl Metrics {
         let mut last = "";
         for ((fam, l), (gauge, v)) in m.iter() {
             if fam != last {
+                if let Some(help) = help(fam) {
+                    out += &format!("# HELP {fam} {help}\n");
+                }
                 out += &format!(
                     "# TYPE {fam} {}\n",
                     if *gauge { "gauge" } else { "counter" }
@@ -138,9 +141,40 @@ impl Metrics {
     }
 }
 
+/// What a family's `# HELP` line says, where it has one. The runner's gauges have one each:
+/// they come from the broker's sweep, never from a scrape, so they can be one sweep old.
+fn help(family: &str) -> Option<&'static str> {
+    Some(match family {
+        "hostside_runner_up" => "1 when the runner answered the last sweep's health and list, else 0. From the last sweep: up to one sweep old.",
+        "hostside_runner_slots_free" => "The runner's slots_free at the last sweep: guests it could start then. Up to one sweep old.",
+        "hostside_runner_guests_running" => "The guests the runner's list showed not stopped at the last sweep. Up to one sweep old.",
+        "hostside_runner_state_free_bytes" => "Room on the runner's state filesystem at the last sweep. Up to one sweep old.",
+        "hostside_runner_disks_bytes" => "Every guest's disk size, summed, at the last sweep. Up to one sweep old.",
+        "hostside_runner_mem_available_bytes" => "The lesser of the host's and the runner's cgroup's available memory at the last sweep. Up to one sweep old.",
+        "hostside_runner_mem_budget_free_bytes" => "What of the runner's memory budget no guest held at the last sweep. Up to one sweep old.",
+        "hostside_runner_kvm" => "1 when the runner's /dev/kvm was a character device at the last sweep, else 0. Up to one sweep old.",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runners_gauges_say_they_are_the_last_sweeps() {
+        let m = Metrics::default();
+        m.set("hostside_runner_slots_free", &[("runner", "main")], 3);
+        m.set("hostside_waiting_calls", &[], 0);
+        assert_eq!(
+            m.render(),
+            "# HELP hostside_runner_slots_free The runner's slots_free at the last sweep: guests it could start then. Up to one sweep old.\n\
+             # TYPE hostside_runner_slots_free gauge\n\
+             hostside_runner_slots_free{runner=\"main\"} 3\n\
+             # TYPE hostside_waiting_calls gauge\n\
+             hostside_waiting_calls 0\n"
+        );
+    }
 
     #[test]
     fn a_histogram_in_prometheus_text() {

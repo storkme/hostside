@@ -44,7 +44,7 @@ fn memory_limits(mem_mib: u32, overhead_mib: u32) -> (u64, u64) {
 }
 
 fn jailer_command(cfg: &Config, req: &BootRequest<'_>, parent_cgroup: &str) -> Command {
-    let (mem_high, mem_max) = memory_limits(req.mem_mib, cfg.limits.vmm_overhead_mib);
+    let (mem_high, mem_max) = memory_limits(req.mem_mib, req.limits.vmm_overhead_mib);
     let mut cmd = Command::new(&cfg.jailer);
     cmd.arg("--id").arg(req.id)
         .arg("--exec-file").arg(&cfg.firecracker)
@@ -108,6 +108,10 @@ impl Launcher for RealLauncher {
     fn memory_available(&self) -> Option<u64> {
         self.cg.memory_available()
     }
+
+    fn memory_max(&self) -> Option<u64> {
+        self.cg.memory_max()
+    }
 }
 
 impl RealLauncher {
@@ -155,7 +159,7 @@ impl RealLauncher {
         // By the path, not the descriptor: a socket's inode is not its file's.
         os::chmod(&jail.proxy_sock, 0o600).map_err(|e| made(BootKind::Io, e))?;
         os::give_to(&jail.proxy_sock, req.slot.vm_uid, req.slot.vm_uid).map_err(|e| made(BootKind::Io, e))?;
-        let cgroup_procs = CString::new(self.cg.make_proxy_cgroup(req.id, cfg.limits.proxy_mem_mib as u64 * 1024 * 1024).map_err(|e| made(BootKind::Io, e))?.as_os_str().as_bytes())
+        let cgroup_procs = CString::new(self.cg.make_proxy_cgroup(req.id, req.limits.proxy_mem_mib as u64 * 1024 * 1024).map_err(|e| made(BootKind::Io, e))?.as_os_str().as_bytes())
             .map_err(|e| made(BootKind::Io, io::Error::new(io::ErrorKind::InvalidInput, e)))?;
         let spec = proxy::ProxySpec {
             path: cfg.proxy.clone(),
@@ -231,7 +235,7 @@ impl RealLauncher {
                 let ended = shutdown_proxy_only(proxy).await;
                 return Err(if ended { made(BootKind::Io, e) } else { BootError::after_abort(BootKind::Io, e.to_string(), false) });
             }
-            let cf_cg = match self.cg.make_cap_front_cgroup(req.id, cfg.limits.cap_front_mem_mib as u64 * 1024 * 1024)
+            let cf_cg = match self.cg.make_cap_front_cgroup(req.id, req.limits.cap_front_mem_mib as u64 * 1024 * 1024)
                 .and_then(|p| CString::new(p.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e)))
             {
                 Ok(c) => c,
@@ -348,7 +352,7 @@ impl RealLauncher {
             }
         };
         let console_path = Jail::console_path(&cfg.state_dir, req.id);
-        let (_counts, console_task) = console::spawn(con, console_path, cfg.limits.console_keep_bytes, req.console_lock.clone(), req.fresh_console);
+        let (_counts, console_task) = console::spawn(con, console_path, req.limits.console_keep_bytes, req.console_lock.clone(), req.fresh_console);
         // The guest does not outlive its proxy or cap_front (killed for flooding, or crashed):
         // the guest is killed with it, and ends as a crash.
         proxy::end_the_guest_with_its_proxy(proxy.exit_watch(), exit_rx.clone(), pidfd.clone());
@@ -373,7 +377,7 @@ impl RealLauncher {
             linked_image,
         };
         // 5. Readiness: the ready frame, retried until the limit.
-        let deadline = Instant::now() + req.ready_timeout;
+        let deadline = Instant::now() + req.limits.ready_timeout();
         let mut attempts = 0u32;
         let mut last: String;
         loop {
@@ -417,7 +421,7 @@ impl RealLauncher {
             }
             if Instant::now() >= deadline {
                 let ended = guest.abort().await;
-                return Err(BootError::after_abort(BootKind::Ready, format!("no ready frame within {} s (last: {last})", req.ready_timeout.as_secs()), ended));
+                return Err(BootError::after_abort(BootKind::Ready, format!("no ready frame within {} s (last: {last})", req.limits.ready_timeout().as_secs()), ended));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -711,7 +715,7 @@ mod tests {
         let policy = Policy::default();
         let req = BootRequest {
             id: "guest", slot: cfg.slot(0), vcpus: 1, mem_mib: 512, policy: &policy,
-            ready_timeout: Duration::from_secs(1), disk: Path::new("work.ext4"),
+            limits: cfg.limits, disk: Path::new("work.ext4"),
             disk_size_bytes: 67_108_864, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, audit_connections: false, console_lock: console::new_lock(),
             image: &cfg.image, fresh_console: true, new_workspace: true, shared_root: false, cache_keep_mib: None,

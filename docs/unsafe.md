@@ -29,7 +29,9 @@ what it returns; 460 with `crates/image-build`, which builds the guest image on 
 descriptor given to the two programs it starts, and the `kill` of a build that hangs;
 462 with the gateway's profile test on a Mac (`sysctl`), and the runner's look for an account on its pools' uids (`getpwuid_r`);
 465 with the image build on Linux, which ends its VM on HUP, INT and TERM (`signal`)
-and, killed outright itself, through a guard that holds the VM's pidfd.*
+and, killed outright itself, through a guard that holds the VM's pidfd;
+469 with the runner's reload: it ignores SIGHUP from its first line (`signal`), and
+`hostside-runner --reload` sends it (`kill`).*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

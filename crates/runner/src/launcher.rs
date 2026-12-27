@@ -39,7 +39,10 @@ pub struct BootRequest<'a> {
     pub vcpus: u32,
     pub mem_mib: u32,
     pub policy: &'a Policy,
-    pub ready_timeout: Duration,
+    /// The limits the guest was admitted with: one snapshot, the one its cost was taken from.
+    /// The launcher caps the guest with these and never with its own copy of the config, so a
+    /// reload between the admission and the boot cannot cap a guest at another cost.
+    pub limits: crate::config::Limits,
     /// `vms/<id>/work.ext4`.
     pub disk: &'a Path,
     /// The admitted length, also the VMM's maximum file size.
@@ -266,6 +269,24 @@ pub trait Launcher: Send + Sync {
     fn memory_available(&self) -> Option<u64> {
         None
     }
+    /// The runner's own cgroup `memory.max` in bytes (the unit's `MemoryMax`), where one is set.
+    /// A reload warns when the budget is over it. It blocks on a file read.
+    fn memory_max(&self) -> Option<u64> {
+        None
+    }
+    /// One past the highest slot any record under `state_dir` names, 0 when none does: the start
+    /// locks and sweeps up to it as well as up to `slots`. It blocks.
+    fn slots_named(&self, state_dir: &Path) -> u16 {
+        crate::runtime::slots_named_by_records(state_dir)
+    }
+    /// Before a reload opens `slots`, which this runner never opened and nobody holds: whatever
+    /// runs under their uids is ended, as the start does for every slot where it has to. An error
+    /// names what still runs, and the reload is refused. Nothing to do where the start does not
+    /// sweep (Linux: a guest is known by its cgroup, and the reconcile kept every slot a stale one
+    /// holds). It blocks.
+    fn slots_added(&self, _slots: &[u16]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What a reconcile found: how many guests' leftovers it cleared, and those (by id, their pids)
@@ -349,6 +370,8 @@ pub struct RecordedBoot {
     /// The file the jail would link as the root, and whether it is a shared pmem root.
     pub image: PathBuf,
     pub shared_root: bool,
+    /// The limits the boot was given.
+    pub limits: crate::config::Limits,
     /// The boot's `guest_cache_keep_mib`.
     pub cache_keep_mib: Option<u32>,
 }
@@ -460,6 +483,7 @@ impl Launcher for FakeLauncher {
                 new_workspace: req.new_workspace,
                 image: req.image.to_path_buf(),
                 shared_root: req.shared_root,
+                limits: req.limits,
                 cache_keep_mib: req.cache_keep_mib,
             });
             let b = self.state.behaviours.lock().unwrap().clone();

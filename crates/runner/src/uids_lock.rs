@@ -138,6 +138,11 @@ const HOST_DIR: &str = "/var/lib/hostside-runner";
 #[cfg(target_os = "macos")]
 const HOST_DIR: &str = "/private/var/run";
 
+/// Where [`take_slots`] and [`take_added`] keep the host's file.
+pub fn host_dir() -> &'static Path {
+    Path::new(HOST_DIR)
+}
+
 /// The lock on every uid a slot has (the guest's, the proxy's, and with capabilities on the
 /// front's), among all the runners of a host, capabilities on or off. A second runner over any of
 /// them would run its guests and proxies under the first one's uids, and on a Mac, where there is
@@ -148,7 +153,7 @@ pub fn take_slots(config: &Config) -> Result<Vec<UidsLock>, String> {
 }
 
 /// [`take_slots`] with the directory named: the tests', which never touch the host's own.
-fn take_slots_in(dir: &Path, config: &Config) -> Result<Vec<UidsLock>, String> {
+pub(crate) fn take_slots_in(dir: &Path, config: &Config) -> Result<Vec<UidsLock>, String> {
     // Made for a runner started by hand on a host the unit never ran on; one that is there is
     // left as it is.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| {
@@ -168,6 +173,43 @@ fn take_slots_in(dir: &Path, config: &Config) -> Result<Vec<UidsLock>, String> {
     };
     // A refusal drops what was taken before it.
     bases.into_iter().filter_map(|(key, base)| Some((key, base?))).map(lock).collect()
+}
+
+/// The locks a reload takes before it opens slots `from..to`: the added uids of every pool in
+/// the host's file, and the added capability uids in the gateway's directory. `from` is the
+/// most slots this runner has ever locked, never the slots in force: a lock over bytes this
+/// process already holds, on a new open file, is refused as another runner's would be. So
+/// slots closed by a shrink and opened again take nothing, and uids once locked stay locked to
+/// the exit. A refusal drops what this call took, and names the uids and the file.
+pub fn take_added(config: &Config, from: u16, to: u16) -> Result<Vec<UidsLock>, String> {
+    take_added_in(Path::new(HOST_DIR), config, from, to)
+}
+
+/// [`take_added`] with the host's directory named: the tests'.
+pub fn take_added_in(dir: &Path, config: &Config, from: u16, to: u16) -> Result<Vec<UidsLock>, String> {
+    if to <= from {
+        return Ok(Vec::new());
+    }
+    let n = to - from;
+    let said = |key: &str, e: TakeError| match e {
+        TakeError::Held { path, base, slots } => format!(
+            "slots: another runner holds uids {} ({key}, {}): each runner needs uids of its own",
+            TakeError::range(base, slots),
+            path.display()
+        ),
+        TakeError::Failed { path, cause } => format!("slots: {} cannot be made or locked ({cause})", path.display()),
+    };
+    let mut taken = Vec::new();
+    let bases = [("vm_uid_base", Some(config.vm_uid_base)), ("proxy_uid_base", Some(config.proxy_uid_base)), ("cap_uid_base", config.cap_uid_base)];
+    for (key, base) in bases.into_iter().filter_map(|(key, base)| Some((key, base?))) {
+        taken.push(asked_again(dir, HOST_LOCK_NAME, base + u32::from(from), n).map_err(|e| said(key, e))?);
+    }
+    // The gateway's directory, as `take` locks it at the start.
+    if let (Some(base), Some(sock), Some(_)) = (config.cap_uid_base, config.cap_register_sock.as_ref(), config.cap_front_sock.as_ref()) {
+        let gw = sock.parent().unwrap_or_else(|| Path::new("."));
+        taken.push(asked_again(gw, LOCK_NAME, base + u32::from(from), n).map_err(|e| said("cap_uid_base", e))?);
+    }
+    Ok(taken)
 }
 
 fn asked_again(dir: &Path, name: &str, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
@@ -192,7 +234,7 @@ pub fn lock_range(dir: &Path, base: u32, slots: u16) -> Result<UidsLock, TakeErr
 }
 
 /// [`lock_range`] on the file at `path`.
-fn lock_file(path: PathBuf, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
+pub(crate) fn lock_file(path: PathBuf, base: u32, slots: u16) -> Result<UidsLock, TakeError> {
     let failed = |cause: String| TakeError::Failed { path: path.clone(), cause };
     // O_RDWR (the lock wants it), O_CREAT (made when the gateway's directory has none yet),
     // O_NOFOLLOW (a link there is a refusal, never a file opened through it), O_NONBLOCK (a

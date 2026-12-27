@@ -90,6 +90,43 @@ async fn a_trusted_clients_status_leaves_out_what_it_has_no_limit_of_its_own_for
     assert_eq!(caps["running"], Value::Null, "a budget that sets none stays null");
 }
 
+/// How busy the host is, as the sweep last read it: to a trusted client alone, always there for
+/// it, and null without a reading, from an older runner, for a figure that is no percentage, and
+/// once a pass had no answer.
+#[tokio::test]
+async fn a_trusted_clients_status_says_how_busy_the_host_is() {
+    let h = start_all().await;
+    let said = async || status(&h, "foreman").await.get("host_cpu_wait_percent").cloned().expect("always there");
+    h.fake.lock().unwrap().host_cpu_wait_percent = Some(json!(37.5));
+    assert_eq!(said().await, Value::Null, "no reading yet");
+    for (sent, want) in [
+        (Some(json!(37.5)), json!(37.5)),
+        (Some(json!(0.0)), json!(0.0)),
+        (Some(Value::Null), Value::Null),
+        (Some(json!(100.0)), json!(100.0)),
+        (Some(json!(100.5)), Value::Null),
+        (Some(json!(-1.0)), Value::Null),
+        (Some(json!(2)), json!(2.0)),
+        (None, Value::Null),
+    ] {
+        h.fake.lock().unwrap().host_cpu_wait_percent = sent.clone();
+        h.sweep(0).await;
+        assert_eq!(said().await, want, "{sent:?}");
+    }
+    h.fake.lock().unwrap().host_cpu_wait_percent = Some(json!(37.5));
+    h.sweep(0).await;
+    assert_eq!(said().await, json!(37.5));
+    let arch = status(&h, "foreman").await["arch"].clone();
+    h.fake.lock().unwrap().fail_on = Some(("GET /v1/health".into(), 500, json!({"error": {"code": "internal"}})));
+    h.sweep(0).await;
+    assert_eq!(said().await, Value::Null, "a figure from an earlier pass is not shown as this one's");
+    assert_eq!(status(&h, "foreman").await["arch"], arch, "the rest of the last health stands");
+    h.fake.lock().unwrap().fail_on = None;
+    h.sweep(0).await;
+    let other = status(&h, "assistant").await;
+    assert!(other.get("trusted").is_none() && other.get("host_cpu_wait_percent").is_none(), "{other}");
+}
+
 #[tokio::test]
 async fn a_trusted_clients_written_limits_are_in_its_status_and_widen_shows_its_rule() {
     let h = start_all().await;

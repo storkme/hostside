@@ -340,7 +340,7 @@ bodies noted.
 | GET | `/v1/sandboxes` | | `{"sandboxes": [sandbox…]}`, the caller's only |
 | GET | `/v1/sandboxes/{name}` | | the sandbox object |
 | DELETE | `/v1/sandboxes/{name}` | | 204; stops it first if it's running (its usage ledgered), and removes its workspace; `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
-| POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "mem_peak_bytes", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU; `mem_peak_bytes` null if it is not known, below); a persistent one keeps its workspace. `broker_upstream` (502, `upstream_code` `internal`) with the sandbox `stopped` when the host could not write its disk to the drive: the end is recorded as any, and a second stop answers 200 |
+| POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "cpu_wait_ms", "mem_peak_bytes", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU; `cpu_wait_ms` null if it is not known, below; `mem_peak_bytes` null if it is not known, below); a persistent one keeps its workspace. `broker_upstream` (502, `upstream_code` `internal`) with the sandbox `stopped` when the host could not write its disk to the drive: the end is recorded as any, and a second stop answers 200 |
 | POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), `task` (the sandbox's new label, judged as a create's: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*), `for_ms` or `until` beside `grants` (see *A grant with a time limit*) and `own` (a trusted client's own capabilities for the session a resume boots; see *A client's own capabilities*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
 | PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
@@ -496,6 +496,18 @@ answer, the list, a show and `/v1/status`.
   as a whole is one such end), or the image is from before it. It is the
   guest's word, and code with root in the sandbox can change it: use it to
   choose `mem_mib`, not to charge or to limit by.
+- `cpu_wait_ms`, in the `usage` of a stop, is how long the sandbox waited for
+  a core of the host: time in which it had a thread ready to run and other
+  work, or its own other threads, had the cores. Beside `active_cpu_ms`
+  it tells a busy host (a long wait) from slow work (little or none). It
+  is the host kernel's figure for the sandbox's whole VM (`some` in its cgroup's
+  `cpu.pressure`), averaged over the cores the VM was using: with one vCPU it is
+  the wait itself, and with two busy ones, one of which waited 3 s, about 1.5 s.
+  So it is not a sum over threads, and not the time a job lost. It does not
+  count waiting for the disk, the network or memory, and says nothing of what
+  the host ran instead. It is `null` when it is not known: a host kernel without
+  pressure figures (PSI), a Mac, a runner from before it. Nothing is charged,
+  refused or limited by it, and a `null` does not make a session's usage lost.
 - `snapshot_expiry_ms` is the effective kept-workspace duration from the create,
   stored after the broker clamps it (`0` means no expiry; `null` when the
   sandbox is not kept). `snapshot` is
@@ -945,11 +957,11 @@ the runner: planned, not done). When the provider changes, only the inside chang
 
 Clients depend on these keys, so they don't change without a note to both
 clients. Caps that don't apply are `null`, never a magic number. A trusted
-client's answer (*Trusted clients*) adds `"trusted": true` and
+client's answer (*Trusted clients*) adds `"trusted": true`,
 `own_hosts` (whether it may name hosts of its own, *A client's
-own hosts*), and leaves out
+own hosts*) and `host_cpu_wait_percent` (how busy the host is), and leaves out
 `profile_rule` and each cap it has no limit of its own for; a client without
-the key has neither key and every key below, as before.
+the key has none of the three and every key below, as before.
 
 ```json
 {
@@ -4053,7 +4065,16 @@ leaves out (the built-in maxima when the operator wrote none; docs/cap.md,
   `own_hosts` (*since HS-157*): `true` when it may name hosts of
   its own (`allow`, *A client's own hosts*), `false` when its config writes
   `profiles`; a client without the key has no `own_hosts` key, and
-  may name none. It leaves out `profile_rule` unless
+  may name none. And it has `host_cpu_wait_percent`, how busy its runner's host
+  is: how much of a recent minute the host's threads waited for a core, in percent
+  (`some avg60` of the host's `/proc/pressure/cpu`, averaged by the kernel over the
+  cores in use). 0 is no waiting, and a host can use every core and still say 0:
+  it is not how much of the CPU is used. It is one number for the whole
+  machine, everything outside hostside included, as the sweep last read it (up to one
+  sweep, two minutes, old), and `null` when the last pass had none: the sweep is off
+  or has not run, the runner did not answer, is from before it or on a Mac, or its
+  kernel has no pressure figures. Other clients' work and the operator's own show
+  in it, so a client without the key has no such key. It leaves out `profile_rule` unless
   `widen` is written, and leaves out of `caps` each cap the client has none of its own: `vcpus_per_sandbox`
   (unless its budget states `max_vcpus`), `mem_mib_max` and `mem_mb_max`,
   `disk_mib_max` and `disk_mb_max`, `timeout_max_ms`, `extend_max_ms`,

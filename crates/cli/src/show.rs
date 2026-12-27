@@ -514,17 +514,25 @@ pub fn sandbox(b: &Value) -> String {
 /// A stop's `usage`: `ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`. The two byte counts
 /// are the session's network bytes through the proxy, the outside to the guest and the guest to
 /// the outside (`ingress_bytes`, `egress_bytes`). The most memory it needed is there when the host
-/// knows it: `cpu 1.4s, memory at most 612 MiB, net in …`.
+/// knows it: `cpu 1.4s, memory at most 612 MiB, net in …`. So is a wait for the host's cores, when it
+/// is long enough to matter ([`cpu_wait`]): `cpu 1.4s (12s waiting), …`.
 pub fn usage(us: &Value) -> String {
     let part = |k: &str, f: &dyn Fn(u64) -> String| u(us, k).map(f).unwrap_or_else(|| "-".into());
     format!(
-        "ran {}, cpu {}{}, net in {}, net out {}",
+        "ran {}, cpu {}{}{}, net in {}, net out {}",
         part("duration_ms", &fmt_ms),
         part("active_cpu_ms", &fmt_ms),
+        cpu_wait(us).map(|w| format!(" ({} waiting)", fmt_ms(w))).unwrap_or_default(),
         u(us, "mem_peak_bytes").map(|p| format!(", memory at most {}", fmt_bytes(p))).unwrap_or_default(),
         part("ingress_bytes", &fmt_bytes),
         part("egress_bytes", &fmt_bytes)
     )
+}
+
+/// The session's wait for a core, where it says something: a second or more, and a twentieth or
+/// more of the CPU it used. A busy host makes it large beside the CPU; every session has a little.
+fn cpu_wait(us: &Value) -> Option<u64> {
+    u(us, "cpu_wait_ms").filter(|w| *w >= 1000 && *w >= u(us, "active_cpu_ms").unwrap_or(0) / 20)
 }
 
 /// `POST …/stop`.
@@ -726,6 +734,10 @@ pub fn status(v: &Value) -> String {
             line += &format!(" (without {})", without.join(", "));
         }
         add("base image", hostside_client::display::escape_display(&line));
+    }
+    // How busy the host is, to a trusted client alone; no line where the broker does not know.
+    if let Some(p) = v.get("host_cpu_wait_percent").and_then(Value::as_f64) {
+        add("host cpu wait", format!("{p:.*}% over a recent minute (0% is no waiting for a core)", usize::from(p < 10.0)));
     }
     add("client", client_of(v).into());
     add("budget", fields::read_str(v, fields::BUDGET_READ).unwrap_or("(none)").into());
@@ -984,6 +996,16 @@ mod tests {
     }
 
     #[test]
+    fn status_says_how_busy_the_host_is_when_it_is_told() {
+        let line = |p: Value| status(&json!({"client": "dev", "host_cpu_wait_percent": p})).lines().find(|l| l.starts_with("host cpu wait")).map(|l| l.split_whitespace().skip(3).collect::<Vec<_>>().join(" "));
+        assert_eq!(line(json!(37.52)).unwrap(), "38% over a recent minute (0% is no waiting for a core)");
+        assert_eq!(line(json!(0.08)).unwrap(), "0.1% over a recent minute (0% is no waiting for a core)");
+        assert_eq!(line(json!(0)).unwrap(), "0.0% over a recent minute (0% is no waiting for a core)");
+        assert_eq!(line(Value::Null), None);
+        assert!(!status(&json!({"client": "dev"})).contains("host cpu"), "not a trusted client, or an older broker");
+    }
+
+    #[test]
     fn status_prints_waiting_calls_and_omits_an_empty_or_old_key() {
         let calls = json!({"waiting": [
             {"kind": "create", "waits_for": "running", "arrived_at": "2026-12-14T12:00:00Z", "wait_until": "2026-12-14T12:10:00Z", "ahead": 0},
@@ -1201,6 +1223,18 @@ mod tests {
         assert_eq!(stopped(&peak), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net in 12 KiB, net out 7.4 KiB\n");
         peak["usage"]["mem_peak_bytes"] = Value::Null;
         assert_eq!(stopped(&peak), stopped(&b), "not known: not said");
+        let waited = |ms: Value, cpu: Value| {
+            let mut w = b.clone();
+            w["usage"]["cpu_wait_ms"] = ms;
+            w["usage"]["active_cpu_ms"] = cpu;
+            stopped(&w)
+        };
+        assert_eq!(waited(json!(12_000), json!(1433)), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s (12s waiting), net in 12 KiB, net out 7.4 KiB\n");
+        assert_eq!(waited(json!(3_000), json!(60_000)).matches("(3s waiting)").count(), 1, "a twentieth");
+        assert!(waited(json!(1_000), Value::Null).contains("cpu - (1s waiting)"), "the CPU not known");
+        for (ms, cpu) in [(json!(999), 1433), (json!(0), 1433), (json!(2_999), 60_000), (Value::Null, 1433)] {
+            assert!(!waited(ms.clone(), json!(cpu)).contains("waiting"), "{ms} beside {cpu}: too little to say, or not known");
+        }
         let mut not_kept = b.clone();
         not_kept["persistent"] = json!(false);
         assert_eq!(stopped(&not_kept), "sw-dev-1 stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB; not kept: the host will delete it\n");

@@ -199,6 +199,9 @@ fn as_trusted(app: &App, client: &str, answer: &mut Value) {
     o.insert("trusted".into(), json!(true));
     // Whether it may name host names of its own (SPEC.md, *A client's own hosts*).
     o.insert("own_hosts".into(), json!(a.may_name_own()));
+    // How busy the host is, everything on it counted: other clients' work and the operator's
+    // own show in it, so a client without the key is not told.
+    o.insert("host_cpu_wait_percent".into(), json!(app.host_cpu_wait(app.cfg.runner(client))));
     if a.widen_rule().is_none() {
         o.remove("profile_rule");
     }

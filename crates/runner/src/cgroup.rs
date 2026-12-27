@@ -129,6 +129,14 @@ impl Cgroups {
         parse_usage_usec(&text)
     }
 
+    /// How long the guest's threads waited for a core, in microseconds: the `some` total of its
+    /// cgroup's `cpu.pressure`. None when the cgroup is gone, and where the kernel keeps no PSI:
+    /// the file is not there, or reading it is `EOPNOTSUPP`.
+    pub fn cpu_wait_usec(&self, id: &str) -> Option<u64> {
+        let text = fs::read_to_string(self.guest_dir(id).join("cpu.pressure")).ok()?;
+        linux::pressure_some(&text, "total")
+    }
+
     /// `oom_kill` of the guest's cgroup's `memory.events`: how many of its processes an OOM
     /// killer of the host killed. The file is hierarchical, so a cgroup the jailer made below
     /// counts too, and so does a kill for the service's own `MemoryMax`. None when the cgroup
@@ -343,6 +351,33 @@ mod tests {
         assert_eq!(cg.oom_kills("g-1"), Some(1));
         fs::write(cg.guest_dir("g-1").join("memory.events"), "garbage").unwrap();
         assert_eq!(cg.oom_kills("g-1"), None, "malformed");
+    }
+
+    #[test]
+    fn the_wait_is_the_some_total_of_the_guests_cpu_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg = Cgroups { rel: String::new(), own: dir.path().to_path_buf() };
+        assert_eq!(cg.cpu_wait_usec("g-1"), None, "no cgroup");
+        fs::create_dir_all(cg.guest_dir("g-1")).unwrap();
+        assert_eq!(cg.cpu_wait_usec("g-1"), None, "no PSI: no file");
+        let file = cg.guest_dir("g-1").join("cpu.pressure");
+        fs::write(&file, "some avg10=1.53 avg60=0.40 avg300=0.09 total=6612345\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=17\n").unwrap();
+        assert_eq!(cg.cpu_wait_usec("g-1"), Some(6_612_345));
+        // A file that opens and cannot be read, as with PSI off at boot (`EOPNOTSUPP`).
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(cg.cpu_wait_usec("g-1"), None);
+    }
+
+    #[test]
+    fn a_pressure_file_reads_by_its_some_line_or_not_at_all() {
+        let text = "full avg60=9.00 total=9\nsome avg10=1.53 avg60=0.40 avg300=0.09 total=6612345\n";
+        assert_eq!(linux::pressure_some::<u64>(text, "total"), Some(6_612_345));
+        assert_eq!(linux::pressure_some::<f64>(text, "avg60"), Some(0.4));
+        assert_eq!(linux::pressure_some::<f64>(text, "avg6"), None, "a whole key");
+        for text in ["", "full total=1\n", "some avg60=1.00\n", "some total=\n", "some total=x\n", "some total=-1\n", "sometotal=1\n"] {
+            assert_eq!(linux::pressure_some::<u64>(text, "total"), None, "{text:?}");
+        }
     }
 
     #[test]

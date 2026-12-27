@@ -36,6 +36,13 @@ pub struct Usage {
     /// `None` (`null` in the answer and the record) when the cgroup was never read in the
     /// session (HS-253): not known, never a 0.
     pub cpu_usec: Option<u64>,
+    /// How long the guest's threads waited for a core of the host, from its cgroup's
+    /// `cpu.pressure`: wall time in which one was ready to run and had none, as the kernel
+    /// averages it over the cores they used (of two threads each on its own core, one that waits 3 s is some
+    /// 1.5 s). To read beside `cpu_usec`, and nothing is judged by it. `None` when it was never
+    /// read: a kernel without PSI, a Mac, a record from before it.
+    #[serde(default)]
+    pub cpu_wait_usec: Option<u64>,
     /// The most memory the guest needed at once, as its agent said when it was halted: the
     /// guest's word, for choosing a size and for nothing that is enforced. `None` when the
     /// agent did not say (a crash, a kill, an end taken up, an older image).
@@ -127,6 +134,9 @@ pub struct Meta {
     /// The last CPU reading of the running session, every 5 s: what a restart has left.
     #[serde(default)]
     pub last_cpu_usec: Option<u64>,
+    /// The last reading of its wait for a core, taken with it.
+    #[serde(default)]
+    pub last_cpu_wait_usec: Option<u64>,
     /// The slot the guest holds while it starts or runs (and while a process of it that
     /// survived SIGKILL holds it): what a restart keeps taken for a stale process whose uid
     /// `/proc` will not show. The record's alone: never in the API's guest object.
@@ -181,6 +191,7 @@ impl Meta {
             work: None,
             last_end: None,
             last_cpu_usec: None,
+            last_cpu_wait_usec: None,
             slot: None,
             session: None,
             image: None,
@@ -201,6 +212,7 @@ mod tests {
         assert_eq!(meta.state, State::Running);
         let v: serde_json::Value = serde_json::to_value(&meta).unwrap();
         assert_eq!(v["last_end"]["usage"]["cpu_usec"], 3260000);
+        assert_eq!(v["last_end"]["usage"]["cpu_wait_usec"], serde_json::Value::Null, "a record from before the wait reads as not known");
         assert_eq!(v["last_end"]["usage"]["names"], serde_json::json!({}), "a record from before the names reads with none");
         assert_eq!(v["state"], "running");
         let meta2 = Meta::new("v-1", 1, 1024, 1 << 30);

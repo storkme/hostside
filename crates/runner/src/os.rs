@@ -17,7 +17,7 @@ use crate::linux as system;
 #[cfg(target_os = "macos")]
 use crate::macos as system;
 
-pub use system::{bind_unix_private, connect_unix_as, fsuid_now, hypervisor_present, mem_available, peer_cred, proc_uid, Bounds, Pidfd, Privileges};
+pub use system::{bind_unix_private, connect_unix_as, cpu_wait_percent, fsuid_now, hypervisor_present, mem_available, peer_cred, proc_uid, Bounds, Pidfd, Privileges};
 
 pub fn cstr(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_encoded_bytes())

@@ -35,6 +35,11 @@ pub fn mem_available() -> Option<u64> {
     (r == 0).then(|| (u64::from(vm.free_count) + u64::from(vm.inactive_count) + u64::from(vm.purgeable_count)) * page)
 }
 
+/// macOS keeps no pressure figure: not known.
+pub fn cpu_wait_percent() -> Option<f64> {
+    None
+}
+
 /// The versions of macOS that the Seatbelt profiles were tried on: they name system calls by number, as
 /// one version's libraries make them.
 const TRIED_ON: &[&str] = &["27.3"];

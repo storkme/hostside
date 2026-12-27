@@ -143,6 +143,8 @@ impl BootError {
 #[derive(Clone, Debug, Default)]
 pub struct Final {
     pub cpu_usec: Option<u64>,
+    /// The wait for a core, read with it; None where there is no such reading.
+    pub cpu_wait_usec: Option<u64>,
     /// The proxy's last counters: `None` when it never gave any (killed, ended or deaf before
     /// its first counters answer; or taken already by an end that stopped half-way), so the
     /// session's names were never read.
@@ -223,6 +225,11 @@ pub trait GuestHandle: Send + Sync {
     fn counters(&self) -> BoxFut<'_, Result<Counters, String>>;
     /// The guest's cgroup `cpu.stat`, if the cgroup is still there.
     fn cpu_usec(&self) -> Option<u64>;
+    /// How long its threads waited for a core of the host (the cgroup's `cpu.pressure`). None where the
+    /// launcher has no such reading (a Mac), and on a kernel without PSI.
+    fn cpu_wait_usec(&self) -> Option<u64> {
+        None
+    }
     /// Where the agent answers, and who must be listening there, for `open`.
     fn agent_endpoint(&self) -> Option<agent::Endpoint>;
     /// Shuts down side processes (`hostside-proxy` and `hostside-gateway-front`) and `cgroup.kill`s their cgroups
@@ -327,6 +334,8 @@ pub struct FakeBehaviours {
     /// The guest's own cgroup will not empty at finish: something its process left behind.
     pub guest_cgroup_survives: bool,
     pub halt_takes: Duration,
+    /// The wait for a core the guest's cgroup says; None: a kernel without PSI.
+    pub cpu_wait_usec: Option<u64>,
     /// The peak memory the agent names as it is halted.
     pub mem_peak_bytes: Option<u64>,
     /// The agent's socket is served by another process than the guest's (a planted socket):
@@ -611,6 +620,10 @@ impl GuestHandle for FakeGuest {
         (!self.state.cpu_unread.load(Ordering::SeqCst)).then(|| self.state.cpu.load(Ordering::SeqCst))
     }
 
+    fn cpu_wait_usec(&self) -> Option<u64> {
+        self.state.behaviours.lock().unwrap().cpu_wait_usec
+    }
+
     fn agent_endpoint(&self) -> Option<agent::Endpoint> {
         let path = self.state.socks.lock().unwrap().get(&self.id).cloned()?;
         let mut ep = agent::Endpoint::own(path);
@@ -635,7 +648,7 @@ impl GuestHandle for FakeGuest {
             let connections = b.connections.clone();
             let oom_kills = b.oom_kills;
             drop(b);
-            Final { cpu_usec: self.cpu_usec(), counters: self.last_counters(), connections, cap_front_survived, proxy_survived, guest_survived, oom_kills }
+            Final { cpu_usec: self.cpu_usec(), cpu_wait_usec: self.cpu_wait_usec(), counters: self.last_counters(), connections, cap_front_survived, proxy_survived, guest_survived, oom_kills }
         })
     }
 }

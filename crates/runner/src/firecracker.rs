@@ -542,9 +542,10 @@ impl RealGuest {
         // still in `guests/<id>` is something it left behind under the slot's uid. Killed
         // through the cgroup; if the cgroup will not empty, the slot's uid is still in use.
         let guest_survived = !self.cg.kill_guest(&self.id).await;
-        // cpu.stat once more, before the cgroup goes. And memory.events: whether an OOM killer
+        // cpu.stat and cpu.pressure once more, before the cgroup goes. And memory.events: whether an OOM killer
         // of the host killed the guest. `cgroup.kill` above does not count there.
         let cpu_usec = self.cg.cpu_usec(&self.id);
+        let cpu_wait_usec = self.cg.cpu_wait_usec(&self.id);
         let oom_kills = self.cg.oom_kills(&self.id);
         if let Err(e) = Jail::park_disk(&self.disk) {
             tracing::warn!(id = %self.id, error = %e, "the disk was not taken back");
@@ -580,7 +581,7 @@ impl RealGuest {
         if oom_kills.is_some_and(|n| n > 0) {
             tracing::warn!(id = %self.id, oom_kills, "an OOM killer of the host killed a process of the guest's cgroup");
         }
-        Final { cpu_usec, counters, connections, cap_front_survived, proxy_survived, guest_survived, oom_kills }
+        Final { cpu_usec, cpu_wait_usec, counters, connections, cap_front_survived, proxy_survived, guest_survived, oom_kills }
     }
 }
 
@@ -666,6 +667,10 @@ impl GuestHandle for RealGuest {
 
     fn cpu_usec(&self) -> Option<u64> {
         self.cg.cpu_usec(&self.id)
+    }
+
+    fn cpu_wait_usec(&self) -> Option<u64> {
+        self.cg.cpu_wait_usec(&self.id)
     }
 
     fn agent_endpoint(&self) -> Option<agent::Endpoint> {

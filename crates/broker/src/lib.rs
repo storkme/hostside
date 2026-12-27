@@ -633,6 +633,20 @@ impl App {
         self.last_health(runner, |h| h.image_without.clone())
     }
 
+    /// How busy the runner's host was at the sweep's last pass (`host_cpu_wait_percent`): None
+    /// for no reading, a runner that sends none, and a figure that is no percentage.
+    pub(crate) fn host_cpu_wait(&self, runner: &str) -> Option<f64> {
+        self.last_health(runner, |h| h.host_cpu_wait_percent).filter(|p| (0.0..=100.0).contains(p))
+    }
+
+    /// A pass that read no health of the runner: how busy its host was is not known any more.
+    /// The rest of the last health stands, as it does not change by the minute.
+    pub(crate) fn forget_host_cpu_wait(&self, runner: &str) {
+        if let Some(h) = self.healths.lock().unwrap_or_else(|e| e.into_inner()).get_mut(runner) {
+            h.host_cpu_wait_percent = None;
+        }
+    }
+
     /// Whether the runner's health said it keeps connection records (HS-111), at the sweep's
     /// last read of it: false before the first read, and for a runner from before the field.
     /// A create or a start sends `audit_connections` only to one that said so.
@@ -1364,6 +1378,7 @@ impl App {
     pub(crate) fn usage_json(u: &Option<runner::Usage>) -> Value {
         json!({
             "active_cpu_ms": u.as_ref().and_then(|u| u.cpu_usec).map(|c| c / 1000),
+            "cpu_wait_ms": u.as_ref().and_then(|u| u.cpu_wait_usec).map(|c| c / 1000),
             "mem_peak_bytes": u.as_ref().and_then(|u| u.mem_peak_bytes),
             "duration_ms": u.as_ref().map(|u| u.duration_ms),
             "ingress_bytes": u.as_ref().map(|u| u.ingress_bytes),

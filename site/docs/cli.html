@@ -285,7 +285,9 @@ that broker's build has none, and a broker from before the line sends neither
 and prints no <code>host</code> line). Then what your sandboxes run on, <code>arch</code> (<code>x86_64</code> or
 <code>aarch64</code>) and <code>base image</code> (the first 12 hex of the hash of the image the host
 boots now, with <code> (without rust)</code> after it when that image was built without
-its Rust toolchain), each left out when the broker does not know it. Then your client's profiles, grants and grant sets, caps and usage
+its Rust toolchain), each left out when the broker does not know it. A trusted client also has
+<code>host cpu wait  12% over a recent minute (0% is no waiting for a core)</code>: how busy the host is, everything on it counted
+(SPEC.md, <em>Trusted clients</em>, <code>host_cpu_wait_percent</code>), and no line when it is not known. Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (<code>deny-all</code>, <code>allow-all</code> and a profile configured with a <code>mode</code> only alone:
@@ -788,7 +790,10 @@ session used, as <code>sw-dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612
 cached files left out, and is not there when the host does not know it (a line on stderr then
 advises on <code>--mem</code> in two clear cases, and not with <code>--json</code>: the session came within a
 tenth of all its memory, or ran for a minute or more and half its memory would have been
-plenty: <code>memory: it needed 612 MiB of its 4 GiB; for the same work --mem 1G would do</code>), and the two net counts are the bytes the session sent through the
+plenty: <code>memory: it needed 612 MiB of its 4 GiB; for the same work --mem 1G would do</code>). After the cpu,
+<code>(12s waiting)</code> says the host was busy: how long the sandbox was ready to run and had
+no core (SPEC.md, <code>cpu_wait_ms</code>). It is there when that is a second or more and at least a twentieth
+of the cpu; <code>--json</code> has it always. The two net counts are the bytes the session sent through the
 host's network proxy, into the sandbox and out of it, followed by <code>; workspace kept</code> for a sandbox that is kept, with <code>until DATE (TIME)</code> when it expires, or
 <code>; not kept: the host will delete it</code> for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not
 kept is the broker's to delete once it has stopped: usually

@@ -261,6 +261,10 @@ pub struct Health {
     pub state_free_bytes: u64,
     pub disks_bytes: u64,
     pub mem_available_bytes: u64,
+    /// How much of the last minute the threads of the whole host, a guest's or not, waited for a
+    /// core, in percent (`some avg60` of `/proc/pressure/cpu`); null on a kernel without PSI and
+    /// on a Mac.
+    pub host_cpu_wait_percent: Option<f64>,
     /// Whether `/dev/kvm` is a character device: no sandbox starts without it.
     pub kvm: bool,
     /// The hash of the image file now (docs/runner.md, *The image*), null when it cannot be hashed.
@@ -403,16 +407,22 @@ impl Guest {
         f(&mut self.meta.lock().unwrap());
     }
 
-    /// Keeps a CPU reading of `session` in the record, for an end that has none of its own. Only
+    /// Keeps a reading of `session`'s CPU, and of its wait for a core, in the record, for an end that has none of its own. Only
     /// while the record is that session's and not ended: the 5 s sampler does not hold the turn,
     /// and its reading may come when the next session has booted, which would then be charged for
-    /// it. Never a lower one over a higher: a session's CPU only grows.
-    fn read_cpu(&self, session: u64, cpu: Option<u64>) {
+    /// it. Never a lower one over a higher: both only grow in a session. Each is kept on its own:
+    /// a wait that cannot be read (`None`) takes nothing from the CPU.
+    fn read_cpu(&self, session: u64, cpu: Option<u64>, wait: Option<u64>) {
         let mut kept = false;
         self.update(|m| {
-            if m.session == Some(session) && m.state != State::Stopped && cpu > m.last_cpu_usec {
-                m.last_cpu_usec = cpu;
-                kept = true;
+            if m.session != Some(session) || m.state == State::Stopped {
+                return;
+            }
+            for (last, read) in [(&mut m.last_cpu_usec, cpu), (&mut m.last_cpu_wait_usec, wait)] {
+                if read > *last {
+                    *last = read;
+                    kept = true;
+                }
             }
         });
         if kept {
@@ -838,6 +848,7 @@ impl Runtime {
             state_free_bytes: state_free,
             disks_bytes: guests.iter().map(|g| g.meta().disk_size_bytes).sum(),
             mem_available_bytes: mem,
+            host_cpu_wait_percent: crate::os::cpu_wait_percent(),
             kvm: crate::os::hypervisor_present(),
             image,
             image_without: self.image.without(),
@@ -1170,6 +1181,7 @@ impl Runtime {
             m.work = booted.work.map(str::to_string);
             m.deadline_ms = Some(deadline_ms_of(deadline));
             m.last_cpu_usec = None; // the session before's goes; none read yet of this one
+            m.last_cpu_wait_usec = None;
             // The previous boot's image goes now: it is not this guest's, and the new one is
             // set below, once its hash is known.
             m.image = None;
@@ -1761,13 +1773,13 @@ impl Runtime {
             // reading, and leave the disk, jail, and guest cgroup as they are.
             let (counters, connections) = live.handle.shutdown_sides().await;
             live.handle.kill_sides().await;
-            Final { cpu_usec: live.handle.cpu_usec(), counters, connections, cap_front_survived: false, proxy_survived: false, guest_survived: false, oom_kills: None }
+            Final { cpu_usec: live.handle.cpu_usec(), cpu_wait_usec: live.handle.cpu_wait_usec(), counters, connections, cap_front_survived: false, proxy_survived: false, guest_survived: false, oom_kills: None }
         } else {
             live.handle.finish().await
         };
         // Kept at once: the cgroup may be gone now, and an end that takes this one up, should it
         // stop half-way, could not read it again.
-        guest.read_cpu(live.session, fin.cpu_usec);
+        guest.read_cpu(live.session, fin.cpu_usec, fin.cpu_wait_usec);
         // A crash the host's OOM killer made says so. Read by `finish`, before the cgroup went.
         let told = reason_with_oom(reason, fin.oom_kills);
         if told != reason {
@@ -1816,7 +1828,7 @@ impl Runtime {
                 end
             }
         };
-        let (usage, cpu_usec) = (&last_end.usage, last_end.usage.cpu_usec);
+        let (usage, cpu_usec, cpu_wait_usec) = (&last_end.usage, last_end.usage.cpu_usec, last_end.usage.cpu_wait_usec);
         if let Err(e) = guest.refresh_disk_size() {
             tracing::error!(id = %id, error = %e, "the disk's length could not be read at the end");
         }
@@ -1827,6 +1839,7 @@ impl Runtime {
             m.state = State::Stopped;
             m.last_end = Some(last_end.clone());
             m.last_cpu_usec = cpu_usec;
+            m.last_cpu_wait_usec = cpu_wait_usec;
             if !slot_stays {
                 m.slot = None; // kept otherwise: a restart keeps it taken if the process is still there
             }
@@ -1837,7 +1850,7 @@ impl Runtime {
         // The end is whole: nothing of this session is left for another end to take up.
         *guest.ending.lock().unwrap() = None;
         let _ = live.done.send(true);
-        tracing::info!(id = %id, reason = last_end.reason.as_str(), cpu_usec = usage.cpu_usec, duration_ms = usage.duration_ms, egress = usage.egress_bytes, ingress = usage.ingress_bytes, "ended");
+        tracing::info!(id = %id, reason = last_end.reason.as_str(), cpu_usec = usage.cpu_usec, cpu_wait_usec = usage.cpu_wait_usec, duration_ms = usage.duration_ms, egress = usage.egress_bytes, ingress = usage.ingress_bytes, "ended");
         Some(Ended { last_end, synced })
     }
 
@@ -1852,6 +1865,7 @@ impl Runtime {
         clear_acked: bool,
     ) -> LastEnd {
         let cpu_usec = fin.cpu_usec.or_else(|| guest.meta().last_cpu_usec);
+        let cpu_wait_usec = fin.cpu_wait_usec.or_else(|| guest.meta().last_cpu_wait_usec);
         // A proxy that never gave its counters (killed, ended or deaf before its first counters
         // answer, a read's or the shutdown's): its names were never read (HS-59), and its bytes
         // are none.
@@ -1859,6 +1873,7 @@ impl Runtime {
         let counters = fin.counters.unwrap_or_default();
         let usage = Usage {
             cpu_usec,
+            cpu_wait_usec,
             mem_peak_bytes: None, // the agent's word at the halt: `end` has it
             duration_ms: live.started.elapsed().as_millis() as u64,
             egress_bytes: counters.egress_bytes,
@@ -2507,7 +2522,7 @@ impl Runtime {
                     reason: REASON_RESTART.to_string(),
                     at_ms: now,
                     // Its names and caps went with the runner: lost, not none (HS-59).
-                    usage: Usage { cpu_usec: cpu, mem_peak_bytes: None, duration_ms, egress_bytes: 0, ingress_bytes: 0, names: Default::default(), caps: Default::default(), counts_lost: true },
+                    usage: Usage { cpu_usec: cpu, cpu_wait_usec: meta.last_cpu_wait_usec, mem_peak_bytes: None, duration_ms, egress_bytes: 0, ingress_bytes: 0, names: Default::default(), caps: Default::default(), counts_lost: true },
                     session: meta.session,
                 });
                 meta.state = State::Stopped;
@@ -2678,7 +2693,7 @@ fn deadline_ms_of(at: Instant) -> i64 {
     }
 }
 
-/// One task per running guest: reads `cpu.stat` every 5 s, ends the guest at its deadline
+/// One task per running guest: reads `cpu.stat` and `cpu.pressure` every 5 s, ends the guest at its deadline
 /// whatever the broker does (H-7), and ends it as a crash when the process goes on its own.
 async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut deadline_rx: watch::Receiver<Instant>, mut done_rx: watch::Receiver<bool>) {
     let mut next_sample = Instant::now() + SAMPLE_EVERY;
@@ -2706,7 +2721,7 @@ async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut de
                     continue;
                 }
                 if now >= next_sample {
-                    guest.read_cpu(live.session, live.handle.cpu_usec());
+                    guest.read_cpu(live.session, live.handle.cpu_usec(), live.handle.cpu_wait_usec());
                     next_sample = now + SAMPLE_EVERY;
                 }
             }
@@ -3409,22 +3424,42 @@ mod tests {
         let mut meta = Meta::new("g", 1, 512, 1 << 20);
         (meta.state, meta.session) = (State::Running, Some(1));
         let g = Guest::new("g", dir.path().to_path_buf(), meta);
-        g.read_cpu(1, None);
+        g.read_cpu(1, None, None);
         assert_eq!(g.meta().last_cpu_usec, None, "no reading is not a 0");
-        g.read_cpu(1, Some(0));
+        g.read_cpu(1, Some(0), None);
         assert_eq!(g.meta().last_cpu_usec, Some(0), "a 0 that was read is one");
-        g.read_cpu(1, Some(700_000));
-        g.read_cpu(1, Some(500_000));
-        g.read_cpu(1, None);
+        g.read_cpu(1, Some(700_000), None);
+        g.read_cpu(1, Some(500_000), None);
+        g.read_cpu(1, None, None);
         assert_eq!(g.meta().last_cpu_usec, Some(700_000), "the highest stands");
         let on_disk: Meta = serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap()).unwrap();
         assert_eq!(on_disk.last_cpu_usec, Some(700_000), "written");
         g.update(|m| (m.session, m.last_cpu_usec) = (Some(2), None));
-        g.read_cpu(1, Some(800_000));
+        g.read_cpu(1, Some(800_000), None);
         assert_eq!(g.meta().last_cpu_usec, None, "the session before's late sample");
         g.update(|m| m.state = State::Stopped);
-        g.read_cpu(2, Some(1));
+        g.read_cpu(2, Some(1), None);
         assert_eq!(g.meta().last_cpu_usec, None, "ended: its end is written");
+    }
+
+    #[test]
+    fn a_wait_reading_is_kept_as_the_cpus_is_and_apart_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = Meta::new("g", 1, 512, 1 << 20);
+        (meta.state, meta.session) = (State::Running, Some(1));
+        let g = Guest::new("g", dir.path().to_path_buf(), meta);
+        let kept = |g: &Guest| (g.meta().last_cpu_usec, g.meta().last_cpu_wait_usec);
+        g.read_cpu(1, Some(700_000), None);
+        assert_eq!(kept(&g), (Some(700_000), None), "no wait to read: the CPU is kept as ever");
+        g.read_cpu(1, Some(700_000), Some(0));
+        assert_eq!(kept(&g), (Some(700_000), Some(0)), "a 0 that was read is one");
+        g.read_cpu(1, None, Some(90_000));
+        g.read_cpu(1, Some(800_000), Some(40_000));
+        assert_eq!(kept(&g), (Some(800_000), Some(90_000)), "the highest of each stands");
+        let on_disk: Meta = serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.last_cpu_wait_usec, Some(90_000), "written");
+        g.read_cpu(2, None, Some(100_000));
+        assert_eq!(kept(&g).1, Some(90_000), "another session's");
     }
 
     #[test]

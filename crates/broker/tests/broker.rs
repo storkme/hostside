@@ -1511,7 +1511,7 @@ async fn stop_then_not_running_and_non_persistent_deleted() {
         (r.json()["status"].as_str(), r.json()["expires_at"].clone()),
         (Some("stopped"), Value::Null)
     );
-    let usage = json!({"active_cpu_ms": 1433, "mem_peak_bytes": null, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555});
+    let usage = json!({"active_cpu_ms": 1433, "cpu_wait_ms": null, "mem_peak_bytes": null, "duration_ms": 7498, "ingress_bytes": 12360, "egress_bytes": 7555});
     assert_eq!(
         r.json()["usage"],
         usage,
@@ -1558,7 +1558,7 @@ async fn stop_then_not_running_and_non_persistent_deleted() {
     assert_eq!(r.code(), "broker_not_found");
     let r = h.stop("assistant", &kept).await;
     assert_eq!(r.json()["status"], "stopped", "stopping twice is a no-op");
-    let none = json!({"active_cpu_ms": null, "mem_peak_bytes": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
+    let none = json!({"active_cpu_ms": null, "cpu_wait_ms": null, "mem_peak_bytes": null, "duration_ms": null, "ingress_bytes": null, "egress_bytes": null});
     assert_eq!(
         r.json()["usage"],
         none,
@@ -1584,6 +1584,27 @@ async fn a_sandbox_tells_its_peak_memory() {
     let r = h.stop("assistant", &name).await;
     assert_eq!(r.json()["usage"]["mem_peak_bytes"], 300 << 20);
     assert!(r.json().get("mem_peak_bytes").is_none(), "a stopped one's is its usage's");
+}
+
+/// A session's wait for a core is in the stop's usage and in its audit row; a runner that does not
+/// say (an older one, or a host without the figure) loses nothing by it: the CPU is charged and
+/// nothing is called lost.
+#[tokio::test]
+async fn a_stop_tells_the_wait_for_a_core() {
+    let h = start().await;
+    for (said, want) in [(Some(12_345_678), json!(12_345)), (Some(0), json!(0)), (None, Value::Null)] {
+        let before = h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = 'assistant'");
+        h.fake.lock().unwrap().cpu_wait_usec = said;
+        let name = h.create("assistant", json!({})).await;
+        let r = h.stop("assistant", &name).await;
+        assert_eq!(r.json()["usage"].get("cpu_wait_ms"), Some(&want), "{said:?}");
+        assert_eq!(r.json()["usage"]["active_cpu_ms"], 1433);
+        assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage WHERE agent = 'assistant'"), before + 1433, "the CPU alone is charged");
+        let row: String = h.sql(&format!("SELECT details FROM audit WHERE kind = 'session' AND sandbox = '{name}'"));
+        let row: Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(row["usage"].get("cpu_wait_ms"), Some(&want), "{row}");
+        assert!(row.get("usage_lost").is_none(), "{row}");
+    }
 }
 
 #[tokio::test]

@@ -736,6 +736,16 @@ def smoke_peak_memory(sock_path):
         st, sb = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
         said = (sb.get("usage") or {}).get("mem_peak_bytes") if isinstance(sb, dict) else None
         check("peak memory: the stop's usage says the same", st == 200 and said == full, f"HTTP {st} {said} for {full}")
+        # The wait for a core, from the real guest's cgroup: a number wherever the host's kernel has PSI.
+        usage = (sb.get("usage") or {}) if isinstance(sb, dict) else {}
+        wait, ran = usage.get("cpu_wait_ms", "absent"), usage.get("duration_ms") or 0
+        try:
+            with open("/proc/pressure/cpu") as f:
+                psi = f.read().startswith("some ")
+        except OSError:
+            psi = False
+        good = type(wait) is int and 0 <= wait <= ran if psi else wait is None
+        check("cpu wait: the stop's usage has it where the host's kernel does", st == 200 and good, f"{wait} ms of {ran} ms, cpu {usage.get('active_cpu_ms')} ms, PSI {psi}")
     finally:
         if name:
             call(sock_path, "DELETE", f"/v1/sandboxes/{name}")

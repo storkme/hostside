@@ -224,6 +224,11 @@ pub struct Usage {
     /// and counted as lost, never a 0.
     #[serde(default)]
     pub cpu_usec: Option<i64>,
+    /// How long the session's threads waited for a core of the host. `None` when the runner does
+    /// not know (a kernel without PSI, a Mac, a runner from before it): told on, and unlike the
+    /// CPU never charged, and never a reason to call the usage lost.
+    #[serde(default)]
+    pub cpu_wait_usec: Option<i64>,
     /// The guest's own word for the most memory it needed at once: told on, never judged by.
     /// `None` when it is not known, and from a runner before it.
     #[serde(default)]
@@ -268,6 +273,10 @@ pub struct Health {
     /// What of its memory budget no guest has taken, in MiB; absent from a runner older than the budget.
     #[serde(default)]
     pub mem_budget_free_mib: Option<u64>,
+    /// How much of the last minute the threads of the runner's whole host waited for a core, in
+    /// percent; null where its kernel does not say, absent from an older runner.
+    #[serde(default)]
+    pub host_cpu_wait_percent: Option<f64>,
     /// Whether the runner's `/dev/kvm` is a character device; absent from a runner older than this field.
     #[serde(default)]
     pub kvm: Option<bool>,

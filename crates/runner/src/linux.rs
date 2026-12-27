@@ -52,6 +52,19 @@ pub fn mem_available() -> Option<u64> {
     None
 }
 
+/// One value (`avg60`, `total`) of the `some` line of a pressure file (the kernel's
+/// Documentation/accounting/psi.rst). None when the line or the value is not there or does not read.
+pub fn pressure_some<T: std::str::FromStr>(text: &str, key: &str) -> Option<T> {
+    let line = text.lines().find_map(|l| l.strip_prefix("some "))?;
+    line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))?.parse().ok()
+}
+
+/// How much of the last minute the host's threads waited for a core, in percent, averaged by the
+/// kernel over the cores in use: `some avg60` of `/proc/pressure/cpu`. None on a kernel without PSI.
+pub fn cpu_wait_percent() -> Option<f64> {
+    pressure_some(&std::fs::read_to_string("/proc/pressure/cpu").ok()?, "avg60")
+}
+
 /// The last capability the kernel knows (`/proc/sys/kernel/cap_last_cap`, 40 when it cannot be read).
 fn cap_last_cap() -> libc::c_int {
     std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")

@@ -413,6 +413,10 @@ pub struct Fake {
     pub mem_available_bytes: i64,
     /// The peak memory the agent says, in its `pong` and at the end; none unless a test sets it.
     pub mem_peak_bytes: Option<u64>,
+    /// A session's wait for a core; None leaves the key out, as an older runner does.
+    pub cpu_wait_usec: Option<i64>,
+    /// The health's `host_cpu_wait_percent` as sent; None leaves it out, as an older runner does.
+    pub host_cpu_wait_percent: Option<Value>,
     /// The agent delays every `pong` this long (past the broker's 2 s, the
     /// fields are absent).
     pub pong_ms: u64,
@@ -646,6 +650,8 @@ impl Default for Fake {
             disk_used_bytes: 183_500_800,
             mem_available_bytes: 812_851_200,
             mem_peak_bytes: None,
+            cpu_wait_usec: None,
+            host_cpu_wait_percent: None,
             pong_ms: 0,
             cmd_exit: 3,
             stdout_bytes: 0,
@@ -787,7 +793,7 @@ impl Fake {
 
     /// What a session's end reports, as every end reports the same.
     pub(crate) fn usage_values(&self) -> Usage {
-        ((!self.cpu_unread).then_some(self.cpu_usec), self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone(), self.mem_peak_bytes)
+        ((!self.cpu_unread).then_some(self.cpu_usec), self.duration_ms, self.egress_bytes, self.ingress_bytes, self.names.clone(), self.mem_peak_bytes, self.cpu_wait_usec)
     }
 
     /// Deadlines pass: a running guest past its deadline is ended.
@@ -968,12 +974,12 @@ impl Fake {
     }
 }
 
-/// A session's end as the fake reports it: CPU, duration, bytes, names, peak memory.
-pub(crate) type Usage = (Option<i64>, i64, i64, i64, Value, Option<u64>);
+/// A session's end as the fake reports it: CPU, duration, bytes, names, peak memory, wait for a core.
+pub(crate) type Usage = (Option<i64>, i64, i64, i64, Value, Option<u64>, Option<i64>);
 
 /// Ends a running guest: its usage recorded, its running commands lost.
 pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
-    let (cpu_usec, duration_ms, egress_bytes, ingress_bytes, names, mem_peak_bytes) = u;
+    let (cpu_usec, duration_ms, egress_bytes, ingress_bytes, names, mem_peak_bytes, cpu_wait_usec) = u;
     let t = now_ms();
     let mut usage = json!({
         "cpu_usec": cpu_usec,
@@ -983,6 +989,9 @@ pub(crate) fn end_vm(vm: &mut Vm, reason: &str, u: &Usage) {
         "ingress_bytes": ingress_bytes,
         "names": names,
     });
+    if let Some(wait) = cpu_wait_usec {
+        usage["cpu_wait_usec"] = json!(wait);
+    }
     if !vm.next_caps.is_null() {
         usage["caps"] = vm.next_caps.clone();
     }
@@ -1423,6 +1432,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             // HS-257: left out, as an older runner does, when the knob is unset.
             if let Some(arch) = &g.arch {
                 body["arch"] = json!(arch);
+            }
+            if let Some(wait) = &g.host_cpu_wait_percent {
+                body["host_cpu_wait_percent"] = wait.clone();
             }
             if let Some(without) = &g.image_without {
                 body["image_without"] = without.clone();

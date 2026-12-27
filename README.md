@@ -457,7 +457,7 @@ status keys and the refusal codes. In short:
   new session. The runner's `max_lifetime_secs` is a backstop on one session,
   counted from each start: it never limits how late a kept workspace is
   resumed.
-- Stop returns the sandbox object plus `usage` (`active_cpu_ms`,
+- Stop returns the sandbox object plus `usage` (`active_cpu_ms`, `cpu_wait_ms`,
   `duration_ms`, `ingress_bytes`, `egress_bytes`) for the session it
   stopped. A persistent sandbox keeps its workspace (its `snapshot`) until
   you delete it (deploy/config.toml drops it after 7 days unused) or until

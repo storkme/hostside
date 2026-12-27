@@ -451,6 +451,7 @@
         "timeout_ms": 600000,
         "usage": {
           "active_cpu_ms": 1433,
+          "cpu_wait_ms": null,
           "duration_ms": 7498,
           "egress_bytes": 7555,
           "ingress_bytes": 12360,

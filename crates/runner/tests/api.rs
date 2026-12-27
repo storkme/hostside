@@ -749,8 +749,10 @@ async fn a_start_finds_what_the_last_runner_left() {
         // A create that never finished has no `started_ms`; a start that never finished does.
         let started = if id == "starting-1" { "null".to_string() } else { (now - 4000).to_string() };
         let text = format!(
-            r#"{{"id":"{id}","state":"{st}","vcpus":1,"mem_mib":1024,"disk_size_bytes":1048576,"session_start_ms":{now},"started_ms":{started},"deadline_ms":{},"boot_ms":1000,"work":"rw","last_end":null,"last_cpu_usec":321000,"slot":1}}"#,
-            now + 60000
+            r#"{{"id":"{id}","state":"{st}","vcpus":1,"mem_mib":1024,"disk_size_bytes":1048576,"session_start_ms":{now},"started_ms":{started},"deadline_ms":{},"boot_ms":1000,"work":"rw","last_end":null,"last_cpu_usec":321000{},"slot":1}}"#,
+            now + 60000,
+            // The others are as a runner from before the wait wrote them.
+            if id == "running-1" { r#","last_cpu_wait_usec":45000"# } else { "" }
         );
         std::fs::write(vms.join(id).join("meta.json"), text).unwrap();
     }
@@ -771,6 +773,7 @@ async fn a_start_finds_what_the_last_runner_left() {
     assert_eq!(r.state(), State::Stopped);
     assert_eq!(r.meta().last_end.unwrap().reason, "runner_restart");
     assert_eq!(r.meta().last_end.unwrap().usage.cpu_usec, Some(321000), "the last reading stands");
+    assert_eq!(r.meta().last_end.unwrap().usage.cpu_wait_usec, Some(45000), "and the wait's");
     let d = r.meta().last_end.unwrap().usage.duration_ms;
     assert!((3900..=5000).contains(&d), "duration {d}");
     assert!(r.meta().last_end.unwrap().usage.egress_bytes == 0);
@@ -2878,6 +2881,42 @@ async fn an_end_with_no_cpu_reading_says_null() {
     let usage = json(&body)["last_end"]["usage"].clone();
     assert_eq!(usage.get("cpu_usec"), Some(&serde_json::Value::Null), "named, and null: {usage}");
     assert!(usage["duration_ms"].is_u64(), "the rest is known: {usage}");
+    server.abort();
+}
+
+/// The wait for a core is in the usage beside the CPU, null where the kernel gives none, which
+/// loses nothing else; and a session's is never the one before's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_tells_the_wait_for_a_core_or_null() {
+    let (_dir, _rt, fake, server, sock) = setup("cpu-wait", Limits::default(), None);
+    let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    fake.burn(700_000);
+    for (said, want) in [(Some(90_000), json_u64(90_000)), (None, serde_json::Value::Null), (Some(0), json_u64(0))] {
+        fake.set(|b| b.cpu_wait_usec = said);
+        let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let usage = json(&body)["last_end"]["usage"].clone();
+        assert_eq!(usage.get("cpu_wait_usec"), Some(&want), "{said:?}: {usage}");
+        assert_eq!(usage["cpu_usec"], 700_000);
+        assert!(usage.get("counts_lost").is_none(), "{usage}");
+        assert_eq!(http(&sock, "POST", "/v1/vms/v-1/start", Some(&start_body()), &[]).0, 200);
+    }
+    server.abort();
+}
+
+/// The health says how busy the host is, from the kernel this runs on: a percentage, or null
+/// where it keeps no PSI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_health_says_the_hosts_cpu_wait() {
+    let (_dir, _rt, _fake, server, sock) = setup("host-wait", Limits::default(), None);
+    let h = health(&sock);
+    let said = h.get("host_cpu_wait_percent").expect("always there");
+    if std::fs::read_to_string("/proc/pressure/cpu").is_ok() {
+        assert!(said.as_f64().is_some_and(|p| (0.0..=100.0).contains(&p)), "{h}");
+    } else {
+        assert!(said.is_null(), "{h}");
+    }
     server.abort();
 }
 

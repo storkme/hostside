@@ -246,7 +246,9 @@ that broker's build has none, and a broker from before the line sends neither
 and prints no `host` line). Then what your sandboxes run on, `arch` (`x86_64` or
 `aarch64`) and `base image` (the first 12 hex of the hash of the image the host
 boots now, with ` (without rust)` after it when that image was built without
-its Rust toolchain), each left out when the broker does not know it. Then your client's profiles, grants and grant sets, caps and usage
+its Rust toolchain), each left out when the broker does not know it. A trusted client also has
+`host cpu wait  12% over a recent minute (0% is no waiting for a core)`: how busy the host is, everything on it counted
+(SPEC.md, *Trusted clients*, `host_cpu_wait_percent`), and no line when it is not known. Then your client's profiles, grants and grant sets, caps and usage
 (environments among them: how many you hold, and the most you may). The
 profiles are the ones you may name, one alone or several together
 (`deny-all`, `allow-all` and a profile configured with a `mode` only alone:
@@ -865,7 +867,10 @@ in 12 KiB, net out 7.4 KiB`, where the memory is the most it needed at once,
 cached files left out, and is not there when the host does not know it (a line on stderr then
 advises on `--mem` in two clear cases, and not with `--json`: the session came within a
 tenth of all its memory, or ran for a minute or more and half its memory would have been
-plenty: `memory: it needed 612 MiB of its 4 GiB; for the same work --mem 1G would do`), and the two net counts are the bytes the session sent through the
+plenty: `memory: it needed 612 MiB of its 4 GiB; for the same work --mem 1G would do`). After the cpu,
+`(12s waiting)` says the host was busy: how long the sandbox was ready to run and had
+no core (SPEC.md, `cpu_wait_ms`). It is there when that is a second or more and at least a twentieth
+of the cpu; `--json` has it always. The two net counts are the bytes the session sent through the
 host's network proxy, into the sandbox and out of it, followed by `; workspace
 kept` for a sandbox that is kept, with `until DATE (TIME)` when it expires, or
 `; not kept: the host will delete it` for one that is not; a kept sandbox keeps its workspace, and a sandbox that is not

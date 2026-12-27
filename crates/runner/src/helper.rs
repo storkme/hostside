@@ -860,7 +860,7 @@ impl GuestHandle for HelperGuest {
             } else {
                 tracing::error!(id = %self.id, slot = self.slot.n, proxy_gone, front_gone, guest_gone, "a process of the slot survived SIGKILL: its directory stays, its slot quarantined");
             }
-            Final { cpu_usec: self.cpu_usec(), counters, connections, cap_front_survived: !front_gone, proxy_survived: !proxy_gone, guest_survived: !guest_gone, oom_kills: None }
+            Final { cpu_usec: self.cpu_usec(), cpu_wait_usec: None, counters, connections, cap_front_survived: !front_gone, proxy_survived: !proxy_gone, guest_survived: !guest_gone, oom_kills: None }
         })
     }
 }

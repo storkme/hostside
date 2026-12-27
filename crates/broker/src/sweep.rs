@@ -76,6 +76,8 @@ async fn list(
             // The broker's reading of the runner's image (SPEC.md, *Stale*) and the rest: a health
             // that answers replaces it, with none when it names none; one that does not leaves it.
             app.note_health(name, h);
+        } else {
+            app.forget_host_cpu_wait(name);
         }
         runner_health(app, name, health.as_ref(), listed.as_ref().ok().map(Vec::as_slice));
         match listed {

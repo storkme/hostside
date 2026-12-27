@@ -1629,7 +1629,7 @@ behind dies with it, each waited 2 s for `populated 0`, and to `guests/<id>`
 if it still holds a process once the guest's own is gone (whatever the
 guest's process left behind under the slot's uid), waited 5 s, as the
 guest's own process is after its SIGKILL; the console's pipe drained to
-its end; `cpu.stat`
+its end; `cpu.stat` and `cpu.pressure`
 read once more if the cgroup is still there (the last 5 s reading stands if
 the jailer removed it first, so a session's CPU is exact to within 5 s at
 worst, or `null` if there was none); the disk chowned back to root 0600; the jail and the guest's and the
@@ -1649,7 +1649,9 @@ go, the slot is freed and the guest is deleted; if not, it is `slot_kept` and
 everything stays. A restart asks the same of every stale cgroup, and it too
 leaves a slot taken when one will not empty. **CPU time** is read from the guest's
 cgroup's `cpu.stat` (`usage_usec`) **every 5 s while it runs** (and written
-to the record each time) **and once more when it ends**. If `guests/<id>`,
+to the record each time) **and once more when it ends**. **The wait for a core** is
+read beside it each time, from the same cgroup's `cpu.pressure` (the `total` of its
+`some` line); where that cannot be read the CPU time is kept all the same. If `guests/<id>`,
 `proxies/<id>` or `cap_fronts/<id>` still holds a process after its
 `cgroup.kill`, the jail and the cgroups stay and **the slot is not freed**:
 its uids are not given to another guest while a process of theirs lives. The
@@ -1956,7 +1958,7 @@ The entries are passed to the proxy as they are. `"any_name": true` stands for
 
 | call | body | does | answers |
 |---|---|---|---|
-| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","kvm","image","image_without","arch","connection_audit"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `image_without` is what that file was built without, `["rust"]` or `[]`, `null` when it cannot be told (*The image*); `arch` is the runner's own architecture, its guests' too, `x86_64` or `aarch64` (HS-257); `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it); `connection_audit` is `true` (HS-111: this runner takes `audit_connections` and answers `GET /v1/vms/{id}/connections`; whether a boot's proxy keeps records is its guest object's alone; a runner from before has no such field); `share_base_image` is `true` when this runner can boot a guest from a client's own copy of the image as a shared pmem root (*A shared root*), `false` on a Mac, and absent from a runner from before it; `guest_cache_keep` is `true` when this runner can boot a guest with `guest_cache_keep_mib` (*A kept file cache*), `false` on a Mac, and absent from a runner from before it |
+| `GET /v1/health` | | | `{"version","running","slots_free","mem_budget_mib","mem_budget_free_mib","state_free_bytes","disks_bytes","mem_available_bytes","host_cpu_wait_percent","kvm","image","image_without","arch","connection_audit"}`: `running` counts the guests not stopped; `image` is the hash of the image file as it is now (*The image*), `null` when it cannot be hashed; `image_without` is what that file was built without, `["rust"]` or `[]`, `null` when it cannot be told (*The image*); `arch` is the runner's own architecture, its guests' too, `x86_64` or `aarch64` (HS-257); `mem_budget_free_mib` is `mem_budget_mib` less what the guests holding a slot take; `mem_available_bytes` is the lesser of the host's `MemAvailable` and the service cgroup's `memory.max` less `memory.current`; `host_cpu_wait_percent` is how much of the last minute the whole host's threads waited for a core, in percent, whatever they belong to (`some avg60` of `/proc/pressure/cpu`, averaged by the kernel over the cores in use), `null` on a kernel without PSI and on a Mac, and absent from a runner from before it; `kvm` is true when `/dev/kvm` is a character device (no sandbox starts without it); `connection_audit` is `true` (HS-111: this runner takes `audit_connections` and answers `GET /v1/vms/{id}/connections`; whether a boot's proxy keeps records is its guest object's alone; a runner from before has no such field); `share_base_image` is `true` when this runner can boot a guest from a client's own copy of the image as a shared pmem root (*A shared root*), `false` on a Mac, and absent from a runner from before it; `guest_cache_keep` is `true` when this runner can boot a guest with `guest_cache_keep_mib` (*A kept file cache*), `false` on a Mac, and absent from a runner from before it |
 | `POST /v1/vms` | `{"id","vcpus","mem_mib","disk":{"new_mib":n} or {"copy_of":"<id>"} or {"copy_of":"<id>","new_mib":n},"names":[…],"any_name":false,"deadline_ms"}`, and optionally `"principal":{"client","sandbox","session"}` (with `"trusted":true` for a trusted client's guest, passed on to the gateway as is: docs/cap.md, *`register.sock`*; a runner before HS-159 refuses the key, `bad_request`), `"grants":{…}`, `"own_grants":[…]`, `"cap_enabled":false`, `"own":{…}` (a trusted client's own capabilities, with `cap_enabled`; *A client's own capabilities*, below), `"daemon_entrypoint":"/opt/bundle/…"`, `"bundle":"<name>", `"audit_connections":false` (HS-111)`, `"share_base_image":"<key>"` (*A shared root*; a runner from before it refuses the key, `bad_request`), `"guest_cache_keep_mib":N` (*A kept file cache*; the same) | claims the id under the map's lock (of two creates of one id, one is `exists` and takes nothing), reserves the disk's bytes (so two creates at once cannot both pass `disks_max_bytes`; released on every failure) and takes a slot; makes the disk (sparse and blank, or a copy of a **stopped** guest's, sealed or not, with `cp --reflink=auto --sparse=always`, **holding the source's turn** for the copy, 600 s at most, `cp` killed at the limit); a copy with `new_mib` (HS-88, the **grown copy**) is admitted at that size (within `disk_mib_max`, else `too_big`; its bytes reserved against `disks_max_bytes`, with a single disk over that maximum `too_big` and aggregate disk bytes over it `limit`), checked against the source's size under the source's turn (smaller is `bad_request`, the same size no growth; the size is the source's disk file's length, not its record's, and a plain copy is recorded and admitted at that length), grown by a sparse truncate once copied, before its first boot, and recorded at that size (`disk_size_bytes`); the agent grows the filesystem at that boot; with `cap_enabled`, registers the slot's principal and grants (`set`, the part beside them when there is one) and starts the capability front before the boot (a grant the service refuses is `grant_refused`; a part it refuses in one of its closed forms is `own_refused`; any other refused registration is `boot_failed`); boots, waits for `ready` | a `disk` that is not exactly one of its three shapes (another shape, or a key beyond them) is `bad_request`, with nothing made; a deadline further than `max_lifetime_secs` from now is `too_long`, with nothing made; a `copy_of` of an id with no guest is `not_found`, with nothing made (the broker reads it as an environment's disk gone: SPEC.md, *Environments*); 201, the guest; on any failure everything made is removed, jail and cgroups too (`boot_failed`, 502), unless its process survives SIGKILL: then nothing of it is removed, its record (`starting`, its slot) kept for a restart, its slot taken, and a create of its id is `slot_kept` until a restart finds the process gone; a copy whose source holds a kept slot is `slot_kept` too (its disk is not copied until the runner restarts); a deadline that passes while the disk is made is `deadline_passed`, with nothing made; with `share_base_image`, a key that is not 64 lower-case hex, or a runner that cannot, is `bad_request`, no room for the client's copy of the image is `limit`, a deadline that passes while it is made is `deadline_passed`, and a copy that fails (the image cannot be hashed, its bytes are not the image's) is `internal`, each with nothing made; a `guest_cache_keep_mib` below 64, or on a runner that cannot, is `bad_request`, with nothing made |
 | `GET /v1/vms` | | | `{"vms":[guest…]}` |
 | `GET /v1/vms/{id}` | | | the guest |
@@ -2019,7 +2021,7 @@ The broker clamps a session to
  "session_start_ms":1764417600000,"started_ms":1764417600000,"deadline_ms":1764419400000,"boot_ms":1060,"work":"rw",
  "image":"<64 hex>",
  "last_end":{"reason":"halt","at_ms":1764417000000,
-             "usage":{"cpu_usec":3260000,"mem_peak_bytes":641728512,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000,
+             "usage":{"cpu_usec":3260000,"cpu_wait_usec":140000,"mem_peak_bytes":641728512,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000,
                       "names":{"github.com":{"granted":3,"refused":{}},"pastebin.com":{"granted":0,"refused":{"not_allowed":1}}},
                       "caps":{"web.fetch":{"granted":2,"refused":{"rate_limit":1}}}}}}
 ```
@@ -2039,6 +2041,18 @@ themselves are never in the object (*A guest's connection records*).
 `last_end` is `null` until a first session ends, and stays from the session
 before while a new one runs. **Usage of a session**: `cpu_usec` as above,
 `null` when the cgroup was never read in the session (not known, never a 0);
+`cpu_wait_usec`, how long the guest waited for a core of the host: the kernel's
+`some` total for the guest's cgroup, all of Firecracker's threads with the vCPUs.
+It is wall time in which a thread was ready to run and had no core, averaged by
+the kernel over the cores the cgroup was busy on, each by its busy time. Tried
+on Linux 6.6 with threads that only spin, each fixed to a core, for 6 s: one alone waited 0.00 s; each
+of two groups that shared a core used 3.0 s of CPU and waited 3.0 s; a group with one
+thread on a shared core and one on a core of its own used 9.0 s and waited 1.5 s, though
+the one thread waited 3.0; and a group whose own two threads shared a core waited
+6.0 s, so a guest's own threads count against each other. It is `null` when it was
+never read (a kernel without PSI, where the file is missing or reading it is
+`EOPNOTSUPP`; a Mac; a record from before it), and nothing is judged, charged
+or called lost by it, a `null` least of all;
 `mem_peak_bytes`, the most memory the guest needed at once, page cache left
 out, as its agent said when it was halted (docs/engine.md, `halting`): the
 guest's own word, for choosing a size, and nothing is enforced by it. It is

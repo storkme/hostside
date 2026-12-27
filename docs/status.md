@@ -81,6 +81,19 @@ As of 7 December 2026, and not rerun since for this page:
 - **Installing on a fresh host:** a clean Ubuntu 24.04 VM, by [the install page](install.md): install, a
   sandbox, an upgrade, uninstall and purge.
 
+## The release downloads
+
+0.6.0, on 27 December 2026, with the files that were then published:
+
+- **Installed on fresh rented servers:** x86-64 (Debian 12) and arm64 (Ubuntu 24.04), neither with
+  Docker, by the one-line script of [the install page](install.md) with the download handed to it from
+  the server's own disk, as it was not published yet. On each: a sandbox made and used, stopped and
+  resumed; the server rebooted, after which a sandbox that ran and one that was stopped both resumed
+  with their files; and 0.5.0 upgraded to 0.6.0, with the same two kept.
+- **The proof on real microVMs** on the x86-64 programs, on a rented server: 683 of 683 checks.
+
+The records of these runs are not public.
+
 ## Adversarial checks
 
 - **An early exercise, 5 December 2026:** model agents were given a sandbox and told to break out, for
@@ -100,6 +113,5 @@ As of 7 December 2026, and not rerun since for this page:
 - **An outside security review.** None. Not audited.
 - **Honeytokens** (a decoy credential that trips the killswitch): planned, not in the tree.
 - **Other people's machines.** Everything above ran on the author's hardware, apart from the hosted
-  tests and the fresh-host install.
+  tests, the fresh-host install and the rented servers the releases are checked on.
 - **macOS.** The command-line client is type-checked for it in CI; nothing is linked or run there.
-- **Releases to download.** The first tagged release will be source only.

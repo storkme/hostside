@@ -167,6 +167,17 @@ commented on in agents' runs.</li>
 <li><strong>Installing on a fresh host:</strong> a clean Ubuntu 24.04 VM, by <a href="install.html">the install page</a>: install, a
 sandbox, an upgrade, uninstall and purge.</li>
 </ul>
+<h2 id="the-release-downloads">The release downloads</h2>
+<p>0.6.0, on 27 December 2026, with the files that were then published:</p>
+<ul>
+<li><strong>Installed on fresh rented servers:</strong> x86-64 (Debian 12) and arm64 (Ubuntu 24.04), neither with
+Docker, by the one-line script of <a href="install.html">the install page</a> with the download handed to it from
+the server's own disk, as it was not published yet. On each: a sandbox made and used, stopped and
+resumed; the server rebooted, after which a sandbox that ran and one that was stopped both resumed
+with their files; and 0.5.0 upgraded to 0.6.0, with the same two kept.</li>
+<li><strong>The proof on real microVMs</strong> on the x86-64 programs, on a rented server: 683 of 683 checks.</li>
+</ul>
+<p>The records of these runs are not public.</p>
 <h2 id="adversarial-checks">Adversarial checks</h2>
 <ul>
 <li><strong>An early exercise, 5 December 2026:</strong> model agents were given a sandbox and told to break out, for
@@ -186,9 +197,8 @@ the one that wrote it, with the attacker stated first. These reviews find real d
 <li><strong>An outside security review.</strong> None. Not audited.</li>
 <li><strong>Honeytokens</strong> (a decoy credential that trips the killswitch): planned, not in the tree.</li>
 <li><strong>Other people's machines.</strong> Everything above ran on the author's hardware, apart from the hosted
-tests and the fresh-host install.</li>
+tests, the fresh-host install and the rented servers the releases are checked on.</li>
 <li><strong>macOS.</strong> The command-line client is type-checked for it in CI; nothing is linked or run there.</li>
-<li><strong>Releases to download.</strong> The first tagged release will be source only.</li>
 </ul>
       <nav class="pager" aria-label="Adjacent pages">
         <a class="prev" href="./security.html"><span>Previous</span><strong>← Security model</strong></a>
@@ -209,6 +219,7 @@ tests and the fresh-host install.</li>
 <li class="toc-3"><a href="#coding-agents-in-sandboxes">Coding agents in sandboxes</a></li>
 <li class="toc-3"><a href="#a-week-of-jobs">A week of jobs</a></li>
 <li class="toc-2"><a href="#checked-against-real-services">Checked against real services</a></li>
+<li class="toc-2"><a href="#the-release-downloads">The release downloads</a></li>
 <li class="toc-2"><a href="#adversarial-checks">Adversarial checks</a></li>
 <li class="toc-2"><a href="#not-yet">Not yet</a></li>
 </ul>

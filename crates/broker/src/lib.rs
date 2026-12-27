@@ -447,7 +447,7 @@ impl App {
             BrokerError::no_guest(row)
         })?;
         self.runners.get(name).ok_or_else(|| {
-            error!(sandbox = %row.name, runner = %name, "a sandbox's runner is not in the config; its guest cannot be reached");
+            error!(client = %row.client, sandbox = %row.name, runner = %name, "a sandbox's runner is not in the config; its guest cannot be reached");
             BrokerError::upstream("the sandbox's runner is not one the broker is configured with")
         })
     }
@@ -1295,7 +1295,7 @@ impl App {
         let cpu_ms = usage.and_then(|u| u.cpu_usec).map(|c| c / 1000);
         match cpu_ms {
             Some(ms) => db.add_usage(&row.client, &day(now()), ms)?,
-            None => warn!(sandbox = %row.name, "an ended session whose CPU is not known; not charged"),
+            None => warn!(client = %row.client, sandbox = %row.name, "an ended session whose CPU is not known; not charged"),
         }
         let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
         let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
@@ -1343,7 +1343,7 @@ impl App {
             let r = match connections {
                 Some(c) => audit::connections(c, sid),
                 None => {
-                    warn!(sandbox = %row.name, "a session's connection records could not be read: its session row says lost");
+                    warn!(client = %row.client, sandbox = %row.name, "a session's connection records could not be read: its session row says lost");
                     audit::Records { rows: Vec::new(), total: None, lost: true, capped: false }
                 }
             };
@@ -1356,7 +1356,7 @@ impl App {
             }
             records = Some(r);
         } else if row.audit_asked {
-            warn!(sandbox = %row.name, "a session asked the connection setting ran without it: its session row says off and lost");
+            warn!(client = %row.client, sandbox = %row.name, "a session asked the connection setting ran without it: its session row says off and lost");
             details["connections_lost"] = json!(true);
         }
         Self::audit_row(db, now_ms(), &row.client, Some(&row.name), audit::kind::SESSION, None, details)?;
@@ -1444,7 +1444,7 @@ impl App {
 
     /// The structured line paired with every counted session end. `reason` keeps the runner's
     /// word only when recognized; `cause` is the closed end vocabulary used by the metric.
-    fn log_stopped(sandbox: Option<&str>, guest_id: Option<&str>, cause: &'static str, guest: Option<&runner::Guest>) {
+    fn log_stopped(sandbox: Option<(&str, &str)>, guest_id: Option<&str>, cause: &'static str, guest: Option<&runner::Guest>) {
         let reason = guest
             .and_then(|g| g.last_end.as_ref())
             .map(|e| match e.reason.as_str() {
@@ -1453,8 +1453,8 @@ impl App {
             })
             .unwrap_or("halt");
         let cause = Self::end_reason(cause, guest);
-        if let Some(sandbox) = sandbox {
-            info!(sandbox, reason, cause, "stopped");
+        if let Some((client, sandbox)) = sandbox {
+            info!(client, sandbox, reason, cause, "stopped");
         } else if let Some(guest_id) = guest_id {
             info!(guest = guest_id, reason, cause, "stopped");
         } else if let Some(guest) = guest {
@@ -1465,7 +1465,7 @@ impl App {
     }
 
     /// A session's end, counted and logged once: `hostside_guest_ends_total`.
-    pub(crate) fn count_end(&self, cause: &'static str, guest: Option<&runner::Guest>, sandbox: Option<&str>, guest_id: Option<&str>) {
+    pub(crate) fn count_end(&self, cause: &'static str, guest: Option<&runner::Guest>, sandbox: Option<(&str, &str)>, guest_id: Option<&str>) {
         let reason = Self::end_reason(cause, guest);
         self.metrics.inc("hostside_guest_ends_total", &[("reason", reason)]);
         Self::log_stopped(sandbox, guest_id, cause, guest);
@@ -1538,7 +1538,7 @@ impl App {
             Ok(Some(ended)) => {
                 ended.count(&self.metrics);
                 self.cmd_ended.notify_waiters();
-                self.count_end(cause, guest, Some(&row.name), None);
+                self.count_end(cause, guest, Some((&row.client, &row.name)), None);
                 self.room_freed_by(&row.client, row.runner.as_deref(), None);
                 Ok(true)
             }
@@ -1569,7 +1569,7 @@ impl App {
         let db = self.db();
         let done: rusqlite::Result<Option<Ended>> = (move || {
             let tx = db.conn.unchecked_transaction()?;
-            let recorded = db.session_end_recorded(&row.name, sid)?;
+            let recorded = db.session_end_recorded(&row.client, &row.name, sid)?;
             // HS-251: the mark goes with the end, in this one transaction, whichever arm runs.
             // A boot whose answer was lost ran on the image the guest now names (HS-257). The row keeps
             // why that end stopped it, as any end's stop does: the stray's is its last session, and a
@@ -1586,12 +1586,12 @@ impl App {
         match done {
             Ok(Some(ended)) => {
                 ended.count(&self.metrics);
-                self.count_end(cause, Some(guest), Some(&row.name), None);
+                self.count_end(cause, Some(guest), Some((&row.client, &row.name)), None);
                 Ok(true)
             }
             Ok(None) => Ok(false),
             Err(e) => {
-                error!(sandbox = %row.name, error = %e, "a stray guest's end was not recorded; the row is left as it is (an abandoned guest is tried again)");
+                error!(client = %row.client, sandbox = %row.name, error = %e, "a stray guest's end was not recorded; the row is left as it is (an abandoned guest is tried again)");
                 Err(e)
             }
         }
@@ -1705,7 +1705,7 @@ impl App {
                 // the HTTP status, and a category that is the broker's own word (SPEC.md,
                 // *Connection audit*: no arbitrary runner-provided string is logged).
                 let (category, status) = e.shape();
-                warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "a stopped guest's connection records were not read; the session's row says lost");
+                warn!(client = %row.client, sandbox = %row.name, category, status = status.unwrap_or(0), "a stopped guest's connection records were not read; the session's row says lost");
                 None
             }
         }
@@ -1725,8 +1725,8 @@ impl App {
     /// For the tests: `guest_missing` for the named sandbox as a caller that
     /// read the row when it had `seen_status` would call it.
     #[doc(hidden)]
-    pub fn guest_missing_as_seen(&self, name: &str, seen_status: &str) {
-        let mut row = self.db().one("name = ?1", params![name]).ok().flatten().expect("a row");
+    pub fn guest_missing_as_seen(&self, client: &str, name: &str, seen_status: &str) {
+        let mut row = self.db().one("agent = ?1 AND name = ?2", params![client, name]).unwrap().expect("a row");
         row.status = seen_status.to_string();
         let _ = self.guest_missing(&row);
     }
@@ -1758,7 +1758,7 @@ impl App {
         let (ran, other) = match marked {
             Ok(m) => m,
             Err(e) => {
-                error!(sandbox = %row.name, error = %e, "the runner no longer has this sandbox's guest, and its row was not marked gone");
+                error!(client = %row.client, sandbox = %row.name, error = %e, "the runner no longer has this sandbox's guest, and its row was not marked gone");
                 return false;
             }
         };
@@ -1766,11 +1766,11 @@ impl App {
             return false;
         }
         if ran == 1 {
-            self.count_end(end::GONE, None, Some(&row.name), None);
+            self.count_end(end::GONE, None, Some((&row.client, &row.name)), None);
             self.metrics.inc("hostside_usage_lost_total", &[]);
         }
         self.room_freed_by(&row.client, row.runner.as_deref(), None);
-        warn!(sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
+        warn!(client = %row.client, sandbox = %row.name, "the runner no longer has this sandbox's guest; it is gone");
         let body = json!({"type": "stopped", "reason": "sweep", "sandbox": row.name, "persistent": row.persistent});
         self.notice(&row.client, body);
         true
@@ -1807,11 +1807,11 @@ impl App {
         match self.stop_session_held(row, cause, told, hold, false).await {
             Ok((_, why, _)) => why,
             Err(e) if e.code == "broker_not_running" => {
-                info!(sandbox = %row.name, "not stopped: the guest had ended on its own; the sweep records its end");
+                info!(client = %row.client, sandbox = %row.name, "not stopped: the guest had ended on its own; the sweep records its end");
                 None
             }
             Err(e) => {
-                warn!(sandbox = %row.name, code = e.code, "stop failed");
+                warn!(client = %row.client, sandbox = %row.name, code = e.code, "stop failed");
                 None
             }
         }
@@ -1866,7 +1866,7 @@ impl App {
             if let Some(runner) = row.runner.as_deref() {
                 self.capacity_freed(runner);
             }
-            info!(sandbox = %row.name, "deleted after its stop (not persistent)");
+            info!(client = %row.client, sandbox = %row.name, "deleted after its stop (not persistent)");
         }
     }
 
@@ -1887,7 +1887,7 @@ impl App {
         match runner.delete(id, keep_until_ms).await {
             Ok(()) => true,
             Err(e) => {
-                warn!(sandbox = %row.name, code = "delete", "the runner could not delete the guest");
+                warn!(client = %row.client, sandbox = %row.name, code = "delete", "the runner could not delete the guest");
                 let _ = e;
                 false
             }
@@ -1919,7 +1919,7 @@ impl App {
                 // host: only the operator's restart lifts it, and the delete can be asked
                 // again after. Any other refusal is as ever.
                 runner::RunnerError::Refused { ref code, .. } if code == "slot_kept" => {
-                    warn!(sandbox = %row.name, what = "a delete", "the runner refused the delete: a process of a last session survived its kill and holds the slot");
+                    warn!(client = %row.client, sandbox = %row.name, what = "a delete", "the runner refused the delete: a process of a last session survived its kill and holds the slot");
                     runner::slot_kept_delete(&row.name)
                 }
                 e => self.runner_err(row, e, "a delete"),
@@ -2017,7 +2017,7 @@ impl App {
             // It still runs, as far as the table knows, and its timeout has passed: marked
             // before the guest is opened for the kill, whatever becomes of the kill.
             app.mark_timed_out(&id, sandbox);
-            info!(sandbox = %row.name, cmd = %id, "a command reached its timeout_ms; killing it");
+            info!(client = %row.client, sandbox = %row.name, cmd = %id, "a command reached its timeout_ms; killing it");
             let r = if plain {
                 app.kill_plain(&row, &id, "SIGKILL").await
             } else {
@@ -2037,7 +2037,7 @@ impl App {
             };
             if let Err(e) = &r {
                 let (category, code, status) = e.shape();
-                warn!(sandbox = %row.name, cmd = %id, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
+                warn!(client = %row.client, sandbox = %row.name, cmd = %id, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
                       "could not kill a command at its timeout");
             }
         });
@@ -2088,14 +2088,14 @@ impl App {
                 None => None,
                 Some(Some(payload)) => Some(proto::parse::<proto::Exit>(&payload).map_or(CommandEnd::Lost, |e| command_end(&e))),
                 Some(None) => {
-                    warn!(sandbox = %row.name, cmd = %cid, "a command's end was not said after a SIGKILL sent to its agent: it is lost");
+                    warn!(client = %row.client, sandbox = %row.name, cmd = %cid, "a command's end was not said after a SIGKILL sent to its agent: it is lost");
                     Some(CommandEnd::Lost)
                 }
             };
             if let Some(end) = end {
                 if app.end_command(&cid, &end) {
                     app.touch(row.id);
-                    info!(sandbox = %row.name, cmd = %cid, ?end, "a command ended");
+                    info!(client = %row.client, sandbox = %row.name, cmd = %cid, ?end, "a command ended");
                 }
             }
             app.ends_due.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -2239,11 +2239,11 @@ impl App {
                     // No wait will ever be answered by this guest: asked again, the answer
                     // would be the same every time. The command's end is not to be heard.
                     Err(agent::AgentError::Protocol { .. }) => {
-                        warn!(sandbox = %row.name, cmd = %cid, "the agent is of another protocol version: the command is lost");
+                        warn!(client = %row.client, sandbox = %row.name, cmd = %cid, "the agent is of another protocol version: the command is lost");
                         break Some(CommandEnd::Lost);
                     }
                     Err(agent::AgentError::Refused { code: c, .. }) if c == code::UNKNOWN_FRAME => {
-                        warn!(sandbox = %row.name, cmd = %cid, "the agent does not know the wait frame: the command is lost");
+                        warn!(client = %row.client, sandbox = %row.name, cmd = %cid, "the agent does not know the wait frame: the command is lost");
                         break Some(CommandEnd::Lost);
                     }
                     Err(e) => {
@@ -2251,7 +2251,7 @@ impl App {
                             break Some(CommandEnd::Lost);
                         }
                         let (category, code, status) = e.shape();
-                        warn!(sandbox = %row.name, cmd = %cid, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
+                        warn!(client = %row.client, sandbox = %row.name, cmd = %cid, category, code = code.unwrap_or("-"), status = status.unwrap_or(0),
                               again_in_secs = retry.as_secs(), "the watcher's wait broke; asking again");
                         if app.while_running(&cid, row.id, tokio::time::sleep(retry)).await.is_none() {
                             break None;
@@ -2264,7 +2264,7 @@ impl App {
             if let Some(end) = end {
                 if app.end_command(&cid, &end) {
                     app.touch(row.id);
-                    info!(sandbox = %row.name, cmd = %cid, ?end, "a command ended");
+                    info!(client = %row.client, sandbox = %row.name, cmd = %cid, ?end, "a command ended");
                 }
             }
             // The end is in the table: the place is free before anyone is told of it.
@@ -3081,15 +3081,15 @@ mod tests {
         // A broker halt has no runner end; a runner deadline carries its raw reason while the
         // logged cause is the same closed word used by the counter.
         tracing::subscriber::with_default(subscriber, || {
-            super::App::log_stopped(Some("broker-ended"), None, super::end::STOP, None);
-            super::App::log_stopped(Some("runner-ended"), None, super::end::HALT, Some(&guest));
+            super::App::log_stopped(Some(("assistant", "broker-ended")), None, super::end::STOP, None);
+            super::App::log_stopped(Some(("assistant", "runner-ended")), None, super::end::HALT, Some(&guest));
             let mut untrusted = guest.clone();
             untrusted.last_end.as_mut().unwrap().reason = "private_runner_text_123".into();
-            super::App::log_stopped(Some("other-ended"), None, super::end::HALT, Some(&untrusted));
+            super::App::log_stopped(Some(("assistant", "other-ended")), None, super::end::HALT, Some(&untrusted));
         });
         let lines = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        assert!(lines.contains("stopped sandbox=\"broker-ended\" reason=\"halt\" cause=\"stop\""), "{lines}");
-        assert!(lines.contains("stopped sandbox=\"runner-ended\" reason=\"deadline\" cause=\"timeout\""), "{lines}");
+        assert!(lines.contains("stopped client=\"assistant\" sandbox=\"broker-ended\" reason=\"halt\" cause=\"stop\""), "{lines}");
+        assert!(lines.contains("stopped client=\"assistant\" sandbox=\"runner-ended\" reason=\"deadline\" cause=\"timeout\""), "{lines}");
         assert!(lines.contains("reason=\"other\"") && !lines.contains("private_runner_text_123"), "{lines}");
         assert_eq!(lines.lines().count(), 3, "{lines}");
     }

@@ -70,6 +70,7 @@ struct Lines {
     /// The sandbox and the command, for timeouts and the record.
     app: Arc<App>,
     client_name: Arc<str>,
+    client: String,
     sandbox: String,
     cid: String,
     /// The bytes of an unfinished character, per stream (stdout, stderr).
@@ -164,11 +165,11 @@ impl Lines {
         self.app.metrics.inc("hostside_stream_truncated_total", &l);
         if matches!(self.kind, Kind::Logs { .. }) {
             let who = if self.cid == proto::DAEMON_ID { "the daemon" } else { "the command" };
-            warn!(target: LOG, sandbox = %self.sandbox, cap = self.cap, "a logs read was cut at the byte cap");
+            warn!(target: LOG, client = %self.client, sandbox = %self.sandbox, cap = self.cap, "a logs read was cut at the byte cap");
             let msg = format!("output cut at {} bytes; the read ended ({who} was not touched)", self.cap);
             self.last(json!({"error": {"code": "broker_stream_cap", "message": msg}}));
         } else {
-            warn!(target: LOG, sandbox = %self.sandbox, cap = self.cap, "command output stopped at the byte cap; the command continues");
+            warn!(target: LOG, client = %self.client, sandbox = %self.sandbox, cap = self.cap, "command output stopped at the byte cap; the command continues");
             self.stream_capped = true;
         }
     }
@@ -365,6 +366,7 @@ pub(super) fn lines(
         agent,
         app: ctx.app.clone(),
         client_name: ctx.client.clone(),
+        client: row.client.clone(),
         sandbox: row.name.clone(),
         cid: cid.to_string(),
         carry: [Vec::new(), Vec::new()],

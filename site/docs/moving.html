@@ -105,8 +105,8 @@ need hostside 0.4.0 or later and the same CPU architecture. The exact rules are
 in <a href="cli.html">cli.md</a>.</em></p>
 <h2 id="the-move">The move</h2>
 <p>On the first host, stop the sandbox and export it:</p>
-<pre tabindex="0"><code class="language-sh">hostside stop sw-dev-4
-hostside <span class="hl-keyword">export</span> sw-dev-4 dev.hsb
+<pre tabindex="0"><code class="language-sh">hostside stop dev-4
+hostside <span class="hl-keyword">export</span> dev-4 dev.hsb
 </code></pre>
 <p>The last line says how big the file is. Copy it to the other host as you would
 any private file:</p>
@@ -118,12 +118,12 @@ have there:</p>
 </code></pre>
 <p>It prints the new sandbox's name and leaves it stopped, with everything already on
 that host's drive: a power cut after that loses nothing. Start it, and carry on:</p>
-<pre tabindex="0"><code class="language-sh">hostside resume sw-dev-1
-hostside shell sw-dev-1
+<pre tabindex="0"><code class="language-sh">hostside resume dev-1
+hostside shell dev-1
 </code></pre>
 <p>The first sandbox is still on the first host, unchanged. The two are separate
 from here on: nothing keeps them in step. Remove the old one when you are sure
-of the new one (<code>hostside rm sw-dev-4</code>), and the file with it.</p>
+of the new one (<code>hostside rm dev-4</code>), and the file with it.</p>
 <p>If you reach the other host by an <code>ssh://</code> address (0.5.0 or later) or a forwarded socket
 (<a href="remote.html">remote.md</a>), there is nothing to copy: <code>hostside</code> reads and writes
 the file on the machine you run it on.</p>
@@ -147,8 +147,8 @@ been tried.</p>
 arm64. Sandboxes on an Apple silicon Mac are arm64. Take the project over with git instead, in its
 repository on your machine, and let <code>hostside up</code> build the environment again from
 its recipe (<a href="recipes.html">recipes.md</a>):</p>
-<pre tabindex="0"><code class="language-sh">hostside --sock FIRST-HOST git fetch sw-dev-4 --uncommitted   <span class="hl-comment"># into the branch hostside/sw-dev-4</span>
-git switch hostside/sw-dev-4                                  <span class="hl-comment"># up sends the branch you are on</span>
+<pre tabindex="0"><code class="language-sh">hostside --sock FIRST-HOST git fetch dev-4 --uncommitted   <span class="hl-comment"># into the branch hostside/dev-4</span>
+git switch hostside/dev-4                                  <span class="hl-comment"># up sends the branch you are on</span>
 hostside --sock OTHER-HOST up
 </code></pre>
 <p>The agent's logs and the packages do not come along.</p>

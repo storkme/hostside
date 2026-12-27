@@ -801,7 +801,7 @@ async fn good_import_round_trip_escaping_another_base_and_json() {
     assert!(o.stdout.contains("it was used with the grant gh.read, which this sandbox does not have"), "{o:?}");
     assert!(o.stdout.contains("it was used with the profile deps-npm, which this sandbox does not have"), "{o:?}");
     assert!(o.stdout.contains("mounted at /opt/bundle, and this host has none"), "{o:?}");
-    assert!(o.stdout.contains("stopped; start it with: hostside resume sw-assistant-"), "{o:?}");
+    assert!(o.stdout.contains("stopped; start it with: hostside resume assistant-"), "{o:?}");
 
     // Verify sandbox is stopped, kept, task=import, disk=2048, and NO `own` was sent on create/start.
     let name = o.stdout.split(':').next().unwrap().trim().to_string();
@@ -875,7 +875,7 @@ async fn import_helper_failure_marker_mismatch_and_failed_delete() {
     let o = hs(&sock, &["import", bundle_path.to_str().unwrap()]).await;
     assert_eq!(o.code, 1, "{o:?}");
     assert!(o.stderr.contains("hostile path work/.sb/x refused"), "{o:?}");
-    assert!(o.stderr.contains("deleted sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("deleted assistant-"), "{o:?}");
     assert!(hs(&sock, &["ls", "-q"]).await.stdout.trim().is_empty());
 
     // 2. Helper fails AND delete fails -> names the sandbox that could not be deleted!
@@ -883,11 +883,11 @@ async fn import_helper_failure_marker_mismatch_and_failed_delete() {
     let o = hs(&sock, &["import", bundle_path.to_str().unwrap()]).await;
     assert_eq!(o.code, 1, "{o:?}");
     assert!(
-        o.stderr.contains("could not delete sw-assistant-") && o.stderr.contains("hostside rm sw-assistant-"),
+        o.stderr.contains("could not delete assistant-") && o.stderr.contains("hostside rm assistant-"),
         "{o:?}"
     );
     let leftover = hs(&sock, &["ls", "-q"]).await.stdout.trim().to_string();
-    assert!(leftover.starts_with("sw-assistant-"), "{leftover:?}");
+    assert!(leftover.starts_with("assistant-"), "{leftover:?}");
     assert_eq!(hs(&sock, &["rm", &leftover]).await.code, 0);
 
     // 3. `/work/.sb/imported` mismatch -> deletes created sandbox.
@@ -923,7 +923,7 @@ async fn import_helper_failure_marker_mismatch_and_failed_delete() {
     let o = hs(&sock, &["import", bundle_path.to_str().unwrap()]).await;
     t.await.unwrap();
     assert_eq!(o.code, 1, "{o:?}");
-    assert!(o.stderr.contains("does not match") && o.stderr.contains("deleted sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("does not match") && o.stderr.contains("deleted assistant-"), "{o:?}");
     assert!(hs(&sock, &["ls", "-q"]).await.stdout.trim().is_empty());
 
     // 4. File size changes while importing (grows between manifest read and stream send).
@@ -950,7 +950,7 @@ async fn import_helper_failure_marker_mismatch_and_failed_delete() {
     let o = hs(&sock, &["import", bundle_path.to_str().unwrap()]).await;
     t.await.unwrap();
     assert_eq!(o.code, 1, "{o:?}");
-    assert!(o.stderr.contains("file size changed") && o.stderr.contains("deleted sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("file size changed") && o.stderr.contains("deleted assistant-"), "{o:?}");
     assert!(hs(&sock, &["ls", "-q"]).await.stdout.trim().is_empty());
 }
 
@@ -987,7 +987,7 @@ async fn ctrl_c_cleans_up_on_export_and_import() {
     let o = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.unwrap().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(130), "{stderr}");
-    assert!(stderr.contains("deleted sw-assistant-"), "{stderr}");
+    assert!(stderr.contains("deleted assistant-"), "{stderr}");
     let names = hs(&sock, &["ls", "-q"]).await.stdout;
     assert_eq!(names.trim(), kept, "only the original sandbox remains: {names:?}");
 
@@ -1634,7 +1634,7 @@ async fn an_import_that_did_not_finish_says_so_in_its_label() {
             t.await.unwrap();
         }
         assert_eq!(o.code, exit, "{case}: {o:?}");
-        assert_eq!(o.stderr.contains("could not delete sw-assistant-"), exit != 0, "{case}: {o:?}");
+        assert_eq!(o.stderr.contains("could not delete assistant-"), exit != 0, "{case}: {o:?}");
         let name = hs(&sock, &["ls", "-q"]).await.stdout.trim().to_string();
         let shown: Value = serde_json::from_str(&hs(&sock, &["--json", "show", &name]).await.stdout).unwrap();
         assert_eq!(shown["task"], json!(last), "{case}: {shown}");
@@ -1728,7 +1728,7 @@ async fn ctrl_c_after_the_stream_broke_is_an_interrupt() {
     ctrl_c(&child);
     let o = ended(child).await;
     assert_eq!((o.code, o.stdout.as_str()), (130, ""), "{o:?}");
-    assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted sw-assistant-"), "{o:?}");
+    assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted assistant-"), "{o:?}");
     assert_eq!(hs(&h.sock("assistant"), &["ls", "-q"]).await.stdout.trim(), kept);
 }
 
@@ -1795,7 +1795,7 @@ async fn ctrl_c_before_a_refusal_is_an_interrupt() {
     let o = ended(child).await;
     helper.await.unwrap();
     assert_eq!(o.code, 130, "{o:?}");
-    assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted sw-assistant-"), "{o:?}");
+    assert!(o.stderr.starts_with("hostside: interrupted\nhostside: deleted assistant-"), "{o:?}");
     assert_eq!(hs(&h.sock("assistant"), &["ls", "-q"]).await.stdout.trim(), kept);
 }
 

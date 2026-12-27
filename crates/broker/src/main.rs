@@ -29,7 +29,7 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const USAGE: &str = "usage: hostsided --version | hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox>|stop <sandbox>|release <sandbox>|unprotect <sandbox>|rm-environment <client>/<name> [...]";
+    const USAGE: &str = "usage: hostsided --version | hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox> [--client CLIENT]|stop <sandbox> [--client CLIENT]|release <sandbox> [--client CLIENT]|unprotect <sandbox> [--client CLIENT]|rm-environment <client>/<name> [...]";
     // The admin commands (SPEC.md, *The audit*): the database read-only,
     // beside a running broker; their output is the terminal's alone.
     match args.first().map(String::as_str) {

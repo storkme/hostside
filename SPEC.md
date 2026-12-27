@@ -50,7 +50,7 @@ property belongs to, so that a new property lands on the right one: what
 outlives a boot belongs to the sandbox or its workspace, and what ends with
 the boot belongs to the session.
 
-- **The sandbox** is a name (`sw-<client>-<n>`, never reused) and its client,
+- **The sandbox** is a name (never reused within its client) and its client,
   and what is stored for it:
   - whether it is persistent, and its `task` (the create's, or the last resume's
     that gave one);
@@ -203,13 +203,16 @@ protocol*; the codec, type numbers, refusal words and bodies are the
 
   | thing | id | where |
   |---|---|---|
-  | a sandbox | `sw-<client>-<n>`, `<n>` the table's row | `/v1` |
+  | a sandbox | its client's chosen name or `<base>-<n>` (*Create*) | `/v1` |
   | its guest | `v-<tag>-<n>`: `<tag>` is 6 hex made once per database (the `meta` table), `<n>` a counter there that never goes back | the runner |
   | a session (one boot) | `s-<n>`, from the same counter | the table |
   | a command | `c-<n>`, from one counter for the whole broker (not per sandbox) that never goes back, so a fresh sandbox's first command need not be `c-1`; also the agent's id of the command | `/v1` and the agent |
 
-  The runner never sees a client's name or a task, and no frame carries one
-  (docs/engine.md: the guest knows no name of the broker's). For
+  Capability registration carries the client, sandbox and session together.
+  The CLI supplies the current sandbox name for the default interactive
+  Bash prompt in the shell command's environment (a nested shell too; the
+  user's own `PS1` or `PROMPT_COMMAND` wins). It leaves the guest's
+  `HOSTNAME` at `sandbox` and writes no prompt setting in the workspace. For
   `share_base_image` it gets a key, the SHA-256 of the client's name (*A
   shared base image*). Runner ids,
   sessions and the runner's name never reach a client.
@@ -329,8 +332,8 @@ ceiling on its bodies: it matters only for a client that sends bodies for
 sandboxes it has since stopped or deleted, whose next body then waits).
 The three numbers above are constants today, not config keys. The unit sets `LimitNOFILE=65536`.
 
-**Sandboxes are addressed by the broker's name** (`sw-<client>-<n>`). The
-broker maps a name to its guest and current session internally. One version
+**Sandboxes are addressed by name within the calling client.** The
+broker maps the pair to its guest and current session internally. One version
 prefix, `/v1`, for everything. JSON in, JSON out, except the file and stream
 bodies noted.
 
@@ -388,7 +391,7 @@ and the steps' times are kept as histograms (*Metrics*).
 **The sandbox object:**
 
 ```json
-{"name": "sw-assistant-17", "task": "suite", "status": "running",
+{"name": "assistant-17", "task": "suite", "status": "running",
  "profile": "deny-all", "profiles": ["deny-all"],
  "persistent": false, "vcpus": 2, "cwd": "/work/sandbox",
  "mem_mib": 512, "disk_mib": 2048, "mem_mb": 512, "disk_mb": 2048, "disk_used_bytes": 183500800,
@@ -544,13 +547,29 @@ present only when it has some.
 **Create** body (every field optional):
 
 ```json
-{"task": "suite", "profile": "deps-npm", "persistent": false, "vcpus": 1,
+{"name": "suite-check", "task": "suite", "profile": "deps-npm", "persistent": false, "vcpus": 1,
  "mem_mib": 1024, "disk_mib": 2048,
  "timeout_ms": 600000, "snapshot_expiry_ms": 604800000, "wait_ms": 600000,
  "grants": ["docs.search"], "wants": ["notes.read"],
  "env": {"CI": "1"},
  "source": {"git": {"url": "https://github.com/o/r", "depth": 1, "revision": "main"}}}
 ```
+
+`name` chooses the sandbox's exact name. It must be a string matching
+`^[a-z0-9][a-z0-9-]{0,39}$` (otherwise 400 `broker_bad_request`). A name
+already used by this client is 409 `broker_conflict`, even after deletion.
+Different clients can each use the same name.
+
+Without `name`, the broker uses `<environment>-<n>` for a create with
+`source.environment`, and `<client>-<n>` otherwise, including copies and
+Git sources. Each client and base has its own counter starting at 1.
+The broker skips used names. Choosing `app-9` leaves `app-1` available.
+The 40-character limit applies only to a chosen name. The name is spent
+when the broker writes the starting row, even if boot later fails. The one
+exception is a create with `wait_ms` that the runner refuses for room: no
+guest was made, so that attempt's row is removed and its name is free again,
+for the call's next attempt or a later create. A read during the attempt
+may show the name as `starting`.
 
 `mem_mib` and `disk_mib` are the names since 2026-12-06; `mem_mb` and
 `disk_mb` are the old ones, kept for now (a resume's `disk_mib` likewise).
@@ -1019,18 +1038,18 @@ the key has none of the three and every key below, as before.
     {"kind": "create", "waits_for": "running",
      "arrived_at": "2026-12-14T12:00:00Z",
      "wait_until": "2026-12-14T12:10:00Z", "ahead": 1},
-    {"kind": "resume", "sandbox": "sw-assistant-12", "waits_for": "capacity",
+    {"kind": "resume", "sandbox": "assistant-12", "waits_for": "capacity",
      "arrived_at": "2026-12-14T12:00:00Z",
      "wait_until": "2026-12-14T12:10:00Z", "ahead": 0}
   ],
   "sandboxes": [
-    {"name": "sw-assistant-17", "task": "suite", "status": "running",
+    {"name": "assistant-17", "task": "suite", "status": "running",
      "profile": "deny-all", "profiles": ["deny-all"], "persistent": false,
      "…": "the sandbox object"},
-    {"name": "sw-assistant-18", "task": "suite", "status": "running",
+    {"name": "assistant-18", "task": "suite", "status": "running",
      "profile": "deny-all", "profiles": ["deny-all"], "persistent": false,
      "…": "the sandbox object"},
-    {"name": "sw-assistant-12", "task": "suite", "status": "stopped",
+    {"name": "assistant-12", "task": "suite", "status": "stopped",
      "profile": "deny-all", "profiles": ["deny-all"], "persistent": true,
      "…": "the sandbox object"}
   ]
@@ -1169,7 +1188,7 @@ which may name a path of its host's, stays in the broker's log).
 | `broker_grant_refused` | 409 | a grant the host refused at a create, at a live change of grants, or at a resume of a sandbox already running: `grant` is one of the grants that call sent (never a name it did not ask for), `word` the gateway's closed reason (`unknown_capability`, `bad_grant`, `bad_scope`, `scope_too_large`, `bad_limits`, `over_ceiling`), the broker's own `over_ceiling` for a sandbox's `limits` over its client's grant, before anything is asked of the runner, at any of the three calls (a stopped sandbox's resume included: *Limits for one sandbox*), or `unavailable` (the runner has no capability setup: an operator's fix). The message carries a short gloss (*Capabilities*) |
 | `broker_held` | 409 | the client's resume or delete of a sandbox an operator's stop holds, a create whose `source.from` is one, or an environment `PUT` from one; it clears when the operator releases it (*Control socket*) |
 | `broker_protected` | 409 | the client's resume or delete of a sandbox it protected, or an environment `PUT` from one; it clears when the client unprotects it (*Protected sandboxes*). The message names the call and the CLI command that does |
-| `broker_conflict` | 409 | a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox; a `PUT …/profile` that would make the network `allow-all` while an upload is in flight on that sandbox (`files are being written to this sandbox; its network cannot be allow-all until that ends` — the upload read the profile under the sandbox's turn and writes to the guest outside it, and the change is sent again once the upload ends); a create whose `starting` row another hand transitioned (failed, or deleted) while the runner made its guest (`the sandbox's create did not complete; retry`) |
+| `broker_conflict` | 409 | a chosen sandbox name already used by this client, an ambiguous control target, a running session was not booted with capabilities but a grant was added, or a control call races a starting sandbox; a `PUT …/profile` that would make the network `allow-all` while an upload is in flight on that sandbox (`files are being written to this sandbox; its network cannot be allow-all until that ends` — the upload read the profile under the sandbox's turn and writes to the guest outside it, and the change is sent again once the upload ends); a create whose `starting` row another hand transitioned (failed, or deleted) while the runner made its guest (`the sandbox's create did not complete; retry`) |
 | `broker_not_a_file` | 409 | a file read of a directory, a device or a symlink (`reason`: `not_a_file`, `symlink`); a symlink is never followed |
 | `broker_workspace_unavailable` | 409 | the guest's workspace is `ro` or `none`: no upload, no detached command |
 | `broker_logs_gone` | 410 | the logs of a command the agent no longer keeps (see *Limits*); its object stays. The console of a sandbox that ended, which the host dropped before its `logs_until` (*The console*); the network counts of one whose end kept none, or whose counts the host lost (a runner's restart, a proxy or a gateway that never gave them) (*The network counts*) |
@@ -1461,7 +1480,7 @@ back.
 
 Clients only ever send the `/v1` create body. Unknown fields are refused
 (`broker_refused`). The broker writes the row first (its name
-`sw-<client>-<row>`, its guest's id `v-<tag>-<n>`), then builds the runner's
+as in *Create*, its guest's id `v-<tag>-<n>`), then builds the runner's
 request itself, and **always sets**:
 
 - `POST /v1/vms` with the guest's `id`; `vcpus` (clamped, default 1);
@@ -3014,7 +3033,7 @@ writing them again.
 
 ```json
 {"name": "rust-web", "build": 3, "built_ms": 1797066720000,
- "made_from": "sw-chatbot-a-12",
+ "made_from": "chatbot-a-12",
  "from": {"name": "rust-base", "build": 2},
  "base": "<64 hex>", "arch": "x86_64", "recipe": "<64 hex>", "disk_mib": 8192,
  "disk_used_bytes": 3649999872, "stale": false,
@@ -3075,7 +3094,7 @@ no lock and make no runner call.
 ### Making one: `PUT /v1/environments/{name}`
 
 ```json
-{"source": {"sandbox": "sw-chatbot-a-12"},
+{"source": {"sandbox": "chatbot-a-12"},
  "recipe": "<64 hex: the client's digest of what built it>",
  "sandbox": {"profile": "deps-rust", "mem_mib": 1536,
              "persistent": true, "snapshot_expiry_ms": 604800000}}
@@ -4414,7 +4433,7 @@ The broker's way to push into an agent's context. How the agent surfaces a
 notice is its own business.
 
 ```json
-{"id": 412, "type": "warning", "sandbox": "sw-assistant-17", "profile": "deps-npm",
+{"id": 412, "type": "warning", "sandbox": "assistant-17", "profile": "deps-npm",
  "profiles": ["deps-npm"], "open_min": 10, "action": "cut_network",
  "at": "2026-11-08T14:30:00Z"}
 ```
@@ -4465,7 +4484,7 @@ notice is its own business.
   `cut_network` names the list the sandbox is on; a `done` of
   `cut_network` or `cut_grants` names `deny-all`, the list it is on after.
 - **Fields are broker-made only:** IDs, times, counts, enums, exit codes,
-  and an environment's name, which its client chose. They never carry
+  and sandbox and environment names, which the client may choose. They never carry
   command output, filenames, or anything else from inside a sandbox.
 - Kept in SQLite until acked, redelivered on every poll until then. IDs are
   stable, so redelivery is idempotent.
@@ -4483,6 +4502,16 @@ notice is its own business.
 - `meta`: this database's `tag` (6 hex, made once), and the three counters
   that never go back (`counter` for guests and sessions, `cmd_counter` for
   commands, `build_counter` for environments' builds).
+- `sandbox_names` permanently records spent (client, name) pairs.
+  `sandbox_counters` records the last generated number per client and base.
+  Both survive retention. At upgrade the broker transactionally rebuilds
+  `sandboxes` with uniqueness on (client, name) and reserves every existing
+  name, including deleted ones (as every later open does, so names made by a
+  release from before the table are reserved when it comes back). Row IDs,
+  `sw-…` names, running sessions and command references stay intact. The
+  previous broker can open the database but downgrade is unsafe. Its control
+  calls assume global uniqueness and its creates do not maintain the
+  reservations.
 - `sandboxes`: rowid, name, client, `task` tag, `vm_id` (`v-<tag>-<n>`), its
   `runner`, `session_id` (`s-<n>`), `profile` (its profiles: the one name
   as text for a list of one, as before lists, and a JSON array of the names,
@@ -4870,7 +4899,8 @@ runner's list in `ps` answers the broker's uid alone.
   last, by the prompt) in the order the broker wrote them (a row's time is
   the wall clock's, which can step back, so two times may not ascend), as a table (`TIME CLIENT SANDBOX KIND WHAT`, the
   WHAT a line per kind) or, with `--json`, a JSON object a line (`id`, `at`,
-  `at_ms`, `client`, `sandbox`, `kind`, `details`). `--since` takes an age
+  `at_ms`, `client`, `sandbox`, `kind`, `details`). `--sandbox` matches every
+  client with that name. Add `--client` to select one. `--since` takes an age
   (`<n>` and `s`, `m`, `h`, `d` or `w`) or a UTC time (`2026-11-29`,
   `2026-11-29T14:00`, `…:SS`, a space for the `T`, a `Z` taken).
   Individual `connection` rows (HS-111) are excluded unless `--kind
@@ -4916,11 +4946,11 @@ move the cursor or recolour the terminal; `--json` escapes them as JSON does.
 
 ```
 TIME                  CLIENT      SANDBOX         KIND     WHAT
-2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  create   profile github, persistent, 1 vcpu, 1024 MiB, disk 2048 MiB, git https://github.com/o/r
-2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  c-1 cargo test -- 'it'\''s'  (cwd /work/sandbox; env RUST_LOG)  => nonzero exit 3 in 0.0s
-2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  c-2 [detach] yes  (cwd /work/sandbox)  running
-2026-11-29T15:12:24Z  assistant  sw-assistant-2  command  c-3 printf '\u{1b}]0;pwned\u{7}'  (cwd /work/sandbox)  => nonzero exit 3 in 0.0s
-2026-11-29T15:12:24Z  chatbot-a  sw-chatbot-a-1  command  refused: broker_secret
+2026-11-29T15:12:24Z  chatbot-a  chatbot-a-1  create   profile github, persistent, 1 vcpu, 1024 MiB, disk 2048 MiB, git https://github.com/o/r
+2026-11-29T15:12:24Z  chatbot-a  chatbot-a-1  command  c-1 cargo test -- 'it'\''s'  (cwd /work/sandbox; env RUST_LOG)  => nonzero exit 3 in 0.0s
+2026-11-29T15:12:24Z  chatbot-a  chatbot-a-1  command  c-2 [detach] yes  (cwd /work/sandbox)  running
+2026-11-29T15:12:24Z  assistant  assistant-2  command  c-3 printf '\u{1b}]0;pwned\u{7}'  (cwd /work/sandbox)  => nonzero exit 3 in 0.0s
+2026-11-29T15:12:24Z  chatbot-a  chatbot-a-1  command  refused: broker_secret
 ```
 
 ## Control socket
@@ -5003,8 +5033,11 @@ for the broker's and the runner's own bounded steps at most (the longest:
 a create's clone, `clone_secs`). Each runs to its end once begun, whether
 or not the operator's client stays for the answer.
 
-Bodies are empty or `{}`; a body with fields is `400`, so a field a later
-version adds cannot pass quietly for an old client's no-op. Refusals are
+For revoke, stop, release and unprotect, POST an empty body, `{}`, or
+`{"client":"dev"}` to select one client. Other fields and queries are
+`400`. With no client and multiple owners (including spent names), the
+broker returns `409 broker_conflict` listing the clients and takes no
+action. An explicit client matches only that client's sandbox. Refusals are
 the broker's own shapes: `400` for a name that is not a sandbox's, `404`
 for one that is none, `409` for a deleted one (its name is spent) or one
 still starting (`retry`), `502` when the runner refused the swap and the
@@ -5076,10 +5109,10 @@ at the terminal, over that one socket:
 
 ```sh
 hostsided control ls     [--config PATH | --socket PATH] [--json]
-hostsided control revoke <sandbox> [--config PATH | --socket PATH]
-hostsided control stop   <sandbox> [--config PATH | --socket PATH]
-hostsided control release <sandbox> [--config PATH | --socket PATH]
-hostsided control unprotect <sandbox> [--config PATH | --socket PATH]
+hostsided control revoke <sandbox> [--client CLIENT] [--config PATH | --socket PATH]
+hostsided control stop   <sandbox> [--client CLIENT] [--config PATH | --socket PATH]
+hostsided control release <sandbox> [--client CLIENT] [--config PATH | --socket PATH]
+hostsided control unprotect <sandbox> [--client CLIENT] [--config PATH | --socket PATH]
 hostsided control rm-environment <client>/<name> [--config PATH | --socket PATH]
 ```
 

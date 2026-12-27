@@ -240,6 +240,12 @@ sudo -u assistant hostside run <span class="hl-string">"</span><span class="hl-v
 sudo -u assistant hostside cp <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">:/work/sandbox/uname.txt"</span> .
 sudo -u assistant hostside rm <span class="hl-string">"</span><span class="hl-var">$box</span><span class="hl-string">"</span>
 </code></pre>
+<p>For client <code>assistant</code>, the first plain create is <code>assistant-1</code>.
+With environment <code>py-deps</code>, <code>new --environment py-deps</code> and <code>up</code> count
+from <code>py-deps-1</code> instead. Choose an exact name with <code>new --name review</code>
+or <code>up --name review</code>. Each client keeps its own names forever, even
+after deletion. Automatic numbering skips names already used.
+<code>hostside shell review</code> shows <code>sandbox@review:/work/sandbox$</code> by default.</p>
 <p><code>new</code> puts the sandbox's name on stdout, one line, so <code>box=$(hostside new …)</code>
 holds it. Unless <code>--json</code> is given, it prints two stderr lines: whether the
 workspace is kept and its effective expiry after stopping, then when the

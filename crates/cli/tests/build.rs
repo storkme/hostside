@@ -209,10 +209,10 @@ async fn build_makes_then_replaces_and_if_changed_skips() {
     // stderr: hostside's lines, the script's output between them, in order.
     let lines: Vec<&str> = o.stderr.lines().collect();
     assert!(lines[0].starts_with("hostside: recipe ") && lines[0].contains(" entries, ") && lines[0].ends_with(" packed"), "{o:?}");
-    assert!(lines[1].starts_with("hostside: building rust-web in sw-assistant-"), "{o:?}");
+    assert!(lines[1].starts_with("hostside: building rust-web in assistant-"), "{o:?}");
     assert!(lines[2].starts_with("hostside: running setup.sh as root in /work (c-"), "{o:?}");
     assert!(o.stderr.contains("installing\n") && o.stderr.contains("warn\n"), "{o:?}");
-    assert!(o.stderr.contains("hostside: setup.sh exited 0\nhostside: stopped sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh exited 0\nhostside: stopped assistant-"), "{o:?}");
     let argvs = commands(&h);
     assert!(argvs.iter().any(|a| a.first().map(String::as_str) == Some("/work/.recipe/setup.sh")), "{argvs:?}");
     // The sandbox became the environment, and its recipe is the digest of the directory.
@@ -273,7 +273,7 @@ async fn a_script_that_fails_keeps_its_sandbox_and_says_how_to_go_on() {
     let v = json_of(&o);
     assert_eq!((v["outcome"].as_str(), v["step"].as_str()), (Some("failed"), Some("setup")), "{o:?}");
     assert_eq!(v["command"]["exit_code"], json!(3));
-    assert!(v["kept"].as_str().unwrap().starts_with("sw-assistant-"), "{v}");
+    assert!(v["kept"].as_str().unwrap().starts_with("assistant-"), "{v}");
     let tail = v["output_tail"].as_str().unwrap();
     assert!(tail.contains("reading") && tail.contains("no such package"), "{v}");
     assert_eq!(v["error"], Value::Null);
@@ -315,9 +315,9 @@ async fn ctrl_c_during_the_script_stops_it_and_keeps_the_sandbox() {
     let o = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await.unwrap().unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(130), "{err}");
-    assert!(err.contains("hostside: interrupted; sw-assistant-") && err.contains(" is kept, stopped ("), "{err}");
-    assert!(err.contains("hostside: its log:        hostside resume sw-assistant-"), "{err}");
-    assert!(err.contains("hostside: finish it:      hostside environment save rust-web sw-assistant-"), "{err}");
+    assert!(err.contains("hostside: interrupted; assistant-") && err.contains(" is kept, stopped ("), "{err}");
+    assert!(err.contains("hostside: its log:        hostside resume assistant-"), "{err}");
+    assert!(err.contains("hostside: finish it:      hostside environment save rust-web assistant-"), "{err}");
     assert!(String::from_utf8_lossy(&o.stdout).is_empty());
     let killed = {
         let g = h.fake.lock().unwrap();
@@ -595,8 +595,8 @@ async fn a_put_not_answered_twice_is_exit_4_with_the_save_line() {
     let puts: Vec<Vec<u8>> = seen.lock().unwrap().iter().filter(|(m, t, _)| m == "PUT" && t.contains("/v1/environments/rust-web")).map(|r| r.2.clone()).collect();
     assert_eq!(puts.len(), 2, "{puts:?}");
     assert_eq!(puts[0], puts[1], "the same body both times");
-    assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names sw-assistant-"), "{o:?}");
-    assert!(o.stderr.contains("hostside: if it did not, finish it: hostside environment save rust-web sw-assistant-") && o.stderr.contains(" --mem 512M"), "{o:?}");
+    assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names assistant-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: if it did not, finish it: hostside environment save rust-web assistant-") && o.stderr.contains(" --mem 512M"), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -664,7 +664,7 @@ async fn a_put_that_may_have_sealed_the_disk_is_exit_4() {
     h.fake.lock().unwrap().seal_fails_after_marking = true;
     let o = hs(&h.sock("assistant"), &["environment", "build", "rust-web", path(&d)]).await;
     assert_eq!(o.code, 4, "{o:?}");
-    assert!(o.stderr.contains("hostside: the environment may not be saved; sw-assistant-") && o.stderr.contains("is kept, and its disk may be sealed"), "{o:?}");
+    assert!(o.stderr.contains("hostside: the environment may not be saved; assistant-") && o.stderr.contains("is kept, and its disk may be sealed"), "{o:?}");
     assert!(!o.stderr.contains("look at it:") && !o.stderr.contains("its log:"), "{o:?}");
     assert!(o.stderr.contains("hostside: finish it:      hostside environment save rust-web ") && o.stderr.contains("hostside: or delete it:   hostside rm "), "{o:?}");
 }
@@ -727,7 +727,7 @@ async fn a_signal_with_the_create_in_flight_says_a_sandbox_may_exist() {
         assert!(t0.elapsed() < Duration::from_secs(20), "no sandbox was made");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(hs(&h.sock("assistant"), &["ls"]).await.stdout.contains("sw-assistant-"));
+    assert!(hs(&h.sock("assistant"), &["ls"]).await.stdout.contains("assistant-"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -741,7 +741,7 @@ async fn a_signal_with_the_put_in_flight_lets_it_run_to_its_end() {
     let (code, v, err) = ended(c).await;
     assert_eq!(code, Some(130), "{err}");
     assert_eq!((v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone()), (Some("interrupted"), Some("put"), Value::Null), "{v}");
-    assert!(err.contains("hostside: interrupted during the save, which runs to its end without hostside: hostside environment show rust-web names sw-assistant-"), "{err}");
+    assert!(err.contains("hostside: interrupted during the save, which runs to its end without hostside: hostside environment show rust-web names assistant-"), "{err}");
     // The PUT was sent and applied: the environment exists and its made_from names the sandbox.
     let t0 = std::time::Instant::now();
     let e = loop {
@@ -1064,7 +1064,7 @@ async fn a_guest_lost_during_the_script_is_lost_and_kept() {
     crasher.await.unwrap();
     assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("setup")), "{o:?}");
     assert_eq!(v["command"]["status"], json!("lost"), "{v}");
-    assert!(o.stderr.contains("hostside: setup.sh was lost: the session ended under it (its timeout, a stop, a crash, or the host out of memory: hostside console sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh was lost: the session ended under it (its timeout, a stop, a crash, or the host out of memory: hostside console assistant-"), "{o:?}");
     assert!(v["kept"].as_str().is_some(), "{v}");
     assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n");
 }
@@ -1192,7 +1192,7 @@ async fn a_put_sent_and_lost_then_not_connected_is_exit_4() {
     let o = via(&h, vec![rule("PUT", "/v1/environments/rust-web", 0, 1, Do::DropAnswerThenUnlink)], &["--json", "environment", "build", "rust-web", path(&d)]).await;
     let v = json_of(&o);
     assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str(), v["kept"].clone(), v["error"].clone()), (4, Some("unknown"), Some("put"), Value::Null, Value::Null), "{o:?}");
-    assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: the broker did not answer the save twice; it may have landed: hostside environment show rust-web names assistant-"), "{o:?}");
 }
 
 /// The first PUT landed, its answer was lost, and another save replaced the environment before
@@ -2215,7 +2215,7 @@ async fn up_success_prints_the_name_and_compact_results() {
     let out = hs_in_with(&sock, &top, &["up", "--trust", digest], Some(&xdg)).await;
     assert_eq!(out.code, 0, "{out:?}");
     let name = out.stdout.strip_suffix('\n').unwrap();
-    assert!(name.starts_with("sw-assistant-") && !name.contains(char::is_whitespace), "{out:?}");
+    assert!(name == "dev-1" && !name.contains(char::is_whitespace), "{out:?}");
     assert!(out.stderr.contains("hostside: environment dev  build 1  made"), "{out:?}");
     assert!(out.stderr.contains(&format!("sandbox {name}  made  ·  session ends in ")), "{out:?}");
     assert!(out.stderr.contains("kept; workspace expires 1d after it stops"), "{out:?}");
@@ -2232,7 +2232,7 @@ async fn up_success_prints_the_name_and_compact_results() {
     assert!(v["environment"]["recipe_hosts"].is_object(), "{v}");
     let box2 = v["sandbox"]["name"].as_str().unwrap();
     assert_eq!(v["sandbox"]["created_at"], json_of(&hs(&sock, &["show", box2, "--json"]).await)["created_at"], "{v}");
-    assert!(!refused.stderr.contains("hostside shell sw-") || refused.stderr.contains("already has"), "{refused:?}");
+    assert!(!refused.stderr.contains("hostside shell dev-") || refused.stderr.contains("already has"), "{refused:?}");
     assert!(!refused.stderr.ends_with(&format!("hostside shell {box2}\n")), "{refused:?}");
     println!("json:\n{}", refused.stdout);
     println!("approval:\n{}success stdout:\n{}success stderr:\n{}", refused.stderr, out.stdout, out.stderr);
@@ -2505,8 +2505,8 @@ async fn up_leaves_the_sandbox_when_the_push_fails() {
     let lines: Vec<&str> = o.stderr.lines().collect();
     let at = |what: &str| lines.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no `{what}` in {o:?}"));
     assert!(at("1 file of the source directory under deps/ (include)") < at("hostside: environment dev  build 1  made"), "{o:?}");
-    assert!(at("hostside: environment dev  build 1  made") < at("sandbox sw-assistant-"), "{o:?}");
-    assert!(at("sandbox sw-assistant-") < at("the push did not end well"), "{o:?}");
+    assert!(at("hostside: environment dev  build 1  made") < at("sandbox dev-"), "{o:?}");
+    assert!(at("sandbox dev-") < at("the push did not end well"), "{o:?}");
     let made = o.stderr.lines().find_map(|l| l.strip_prefix("sandbox ").and_then(|r| r.split_once("  made").map(|(name, _)| name))).unwrap_or_else(|| panic!("{o:?}")).to_string();
     assert!(o.stderr.contains(&format!("hostside: the push did not end well; {made} was made and is left as it is (hostside show {made}; hostside rm {made} deletes it)\n")), "{o:?}");
     assert!(!o.stderr.contains("is up;"), "{o:?}");
@@ -2706,7 +2706,8 @@ async fn up_takes_keep_and_no_keep_as_new_does() {
         let name = o.stderr.lines().find_map(|l| l.strip_prefix("sandbox ").and_then(|r| r.split_once("  made").map(|(name, _)| name))).map(String::from);
         name
     };
-    let o = hs_in(&sock, &top, &["up", "--no-keep"]).await;
+    let o = hs_in(&sock, &top, &["up", "--no-keep", "--name", "review"]).await;
+    assert_eq!(stop(&o).as_deref(), Some("review"), "{o:?}");
     if let Some(n) = stop(&o) { hs(&sock, &["stop", &n]).await; }
     assert!(o.stderr.contains("not kept; deleted when it stops"), "{o:?}");
     let o = hs_in(&sock, &top, &["up", "--keep", "2h"]).await;
@@ -2774,7 +2775,7 @@ async fn environment_save_no_keep_is_a_default_of_not_keeping() {
     let o = hs(&sock, &["--json", "environment", "build", "e", path(&d)]).await;
     let name = json_of(&o)["kept"].as_str().unwrap_or_else(|| panic!("{o:?}")).to_string();
     let o = hs(&sock, &["environment", "build", "e", path(&d)]).await;
-    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: finish it:      hostside environment save e sw-assistant-") && l.ends_with(" --no-keep")), "{o:?}");
+    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: finish it:      hostside environment save e assistant-") && l.ends_with(" --no-keep")), "{o:?}");
     let o = hs(&sock, &["environment", "save", "e", &name, "--keep", "--no-keep"]).await;
     assert_eq!(o.code, 2, "{o:?}");
     let (s, seen) = relay_rec(&h, vec![]);
@@ -2844,7 +2845,7 @@ async fn recipe_hosts_is_in_every_failure_and_null_when_the_recipe_was_not_read(
     // The finish-it line carries each host of `[sandbox] allow`.
     let name = v["kept"].as_str().unwrap().to_string();
     let o = hs(&sock, &["environment", "build", "e", path(&d)]).await;
-    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: finish it:      hostside environment save e sw-assistant-") && l.ends_with(" --allow api.example.com")), "{name}: {o:?}");
+    assert!(o.stderr.lines().any(|l| l.starts_with("hostside: finish it:      hostside environment save e assistant-") && l.ends_with(" --allow api.example.com")), "{name}: {o:?}");
     assert!(o.stderr.contains(" --allow api.example.com\n"), "{o:?}");
     // The recipe's own problems: null.
     let d = recipe("setup = \"setup.sh\"\nallow = []\n", &[]);

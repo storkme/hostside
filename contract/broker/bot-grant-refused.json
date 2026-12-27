@@ -136,7 +136,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-5",
+        "name": "chatbot-a-5",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -161,7 +161,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-5/stop",
+      "path": "/v1/sandboxes/chatbot-a-5/stop",
       "query": {}
     },
     "response": {
@@ -179,7 +179,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-5",
+        "name": "chatbot-a-5",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -214,7 +214,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-5/resume",
+      "path": "/v1/sandboxes/chatbot-a-5/resume",
       "query": {}
     },
     "response": {

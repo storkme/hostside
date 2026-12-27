@@ -266,7 +266,7 @@ def main():
         check(st == 0 and "dev" in out, "status: the client's caps and usage", err)
         st, out, err = hs("new", "--task", "cli-live", "--keep", "--grant-set", "read", "--timeout", "20m", "--mem", "1G")
         box = out.strip()
-        check(st == 0 and box.startswith("sw-dev-"), "new: a kept sandbox with a grant set, its name printed", f"{st} {out} {err}")
+        check(st == 0 and box.startswith("dev-"), "new: a kept sandbox with a grant set, its name printed", f"{st} {out} {err}")
         st, out, err = hs("ls")
         row = next((l for l in out.splitlines() if l.startswith(box + " ")), "")
         check(st == 0 and "running" in row and "yes" in row and "1 GiB" in row, "ls: the sandbox, running, kept, 1 GiB", out)

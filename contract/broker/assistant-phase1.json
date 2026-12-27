@@ -27,7 +27,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-1",
+        "name": "assistant-1",
         "persistent": false,
         "profile": "deps-npm",
         "profiles": [
@@ -52,7 +52,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "path": "/v1/sandboxes/assistant-1/files",
       "query": {
         "cwd": "/vercel"
       }
@@ -73,7 +73,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "path": "/v1/sandboxes/assistant-1/commands",
       "query": {}
     },
     "response": {
@@ -104,7 +104,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-assistant-1/profile",
+      "path": "/v1/sandboxes/assistant-1/profile",
       "query": {}
     },
     "response": {
@@ -120,7 +120,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-1",
+        "name": "assistant-1",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -152,7 +152,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "path": "/v1/sandboxes/assistant-1/commands",
       "query": {}
     },
     "response": {
@@ -180,7 +180,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "path": "/v1/sandboxes/assistant-1/files",
       "query": {
         "cwd": "/vercel",
         "path": "package.json"
@@ -197,7 +197,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "path": "/v1/sandboxes/assistant-1/files",
       "query": {
         "path": "missing.txt"
       }
@@ -291,7 +291,7 @@
             "mem_available_bytes": 812851200,
             "mem_mb": 512,
             "mem_mib": 512,
-            "name": "sw-assistant-1",
+            "name": "assistant-1",
             "persistent": false,
             "profile": "deny-all",
             "profiles": [
@@ -329,7 +329,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-1/stop",
+      "path": "/v1/sandboxes/assistant-1/stop",
       "query": {}
     },
     "response": {
@@ -344,7 +344,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-1",
+        "name": "assistant-1",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -375,7 +375,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1",
+      "path": "/v1/sandboxes/assistant-1",
       "query": {}
     },
     "response": {

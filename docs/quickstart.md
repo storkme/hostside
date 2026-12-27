@@ -177,6 +177,13 @@ sudo -u assistant hostside cp "$box:/work/sandbox/uname.txt" .
 sudo -u assistant hostside rm "$box"
 ```
 
+For client `assistant`, the first plain create is `assistant-1`.
+With environment `py-deps`, `new --environment py-deps` and `up` count
+from `py-deps-1` instead. Choose an exact name with `new --name review`
+or `up --name review`. Each client keeps its own names forever, even
+after deletion. Automatic numbering skips names already used.
+`hostside shell review` shows `sandbox@review:/work/sandbox$` by default.
+
 `new` puts the sandbox's name on stdout, one line, so `box=$(hostside new …)`
 holds it. Unless `--json` is given, it prints two stderr lines: whether the
 workspace is kept and its effective expiry after stopping, then when the

@@ -276,9 +276,9 @@ pub async fn connect_unix(socket: &Path, cancel: &mut watch::Receiver<bool>) -> 
 /// Open a client's directory without following a link, and pin it while
 /// connecting. The descriptor path avoids following a replacement made
 /// between the directory check and connect. Nothing is sent before peer_cred.
-pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capability: &str, sandbox: &str, cancel: &mut watch::Receiver<bool>) -> Result<BoxIo, Refusal> {
+pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capability: &str, client: &str, sandbox: &str, cancel: &mut watch::Receiver<bool>) -> Result<BoxIo, Refusal> {
     let unavailable = || {
-        tracing::warn!(%capability, %sandbox, "own socket unavailable");
+        tracing::warn!(%capability, %client, %sandbox, "own socket unavailable");
         UPSTREAM_ERROR
     };
     let pinned = crate::own::open_client_dir(dir, gateway_uid).map_err(|_| unavailable())?;
@@ -291,14 +291,14 @@ pub async fn connect_own_unix(dir: &Path, gateway_uid: u32, socket: &Path, capab
             Ok(Ok(stream)) => stream,
             Ok(Err(_)) => return Err(unavailable()),
             Err(_) => {
-                tracing::warn!(%capability, %sandbox, "own socket connection timed out");
+                tracing::warn!(%capability, %client, %sandbox, "own socket connection timed out");
                 return Err(UPSTREAM_TIMEOUT);
             }
         },
     };
     let peer = stream.peer_cred().map_err(|_| unavailable())?;
     if !same_uid(md.uid(), peer.uid()) {
-        tracing::warn!(%capability, %sandbox, directory_uid = md.uid(), peer_uid = peer.uid(), "own socket peer uid mismatch");
+        tracing::warn!(%capability, %client, %sandbox, directory_uid = md.uid(), peer_uid = peer.uid(), "own socket peer uid mismatch");
         return Err(UPSTREAM_ERROR);
     }
     Ok(Box::new(stream))

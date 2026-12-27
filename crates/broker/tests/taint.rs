@@ -209,7 +209,7 @@ async fn a_database_from_the_first_broker_opens_and_records_taint() {
     );
     assert!(!tainted(&h, "sw-assistant-1"), "an older row reads as untainted");
     let name = h.create("assistant", json!({"profile": "deps-npm"})).await;
-    assert_eq!(name, "sw-assistant-2");
+    assert_eq!(name, "assistant-1");
     upload(&h, "assistant", &name).await;
     assert!(tainted(&h, &name));
     let r = h

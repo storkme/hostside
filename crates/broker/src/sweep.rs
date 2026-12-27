@@ -26,7 +26,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// then stands. `None`: leave it to the next pass.
 async fn hold(app: &App, row: &Row) -> Option<(OwnedMutexGuard<()>, Row)> {
     let Ok(held) = tokio::time::timeout(LOCK_WAIT, app.lock(row.id)).await else {
-        warn!(sandbox = %row.name, "sweep: a call on this sandbox is taking long; left to the next pass");
+        warn!(client = %row.client, sandbox = %row.name, "sweep: a call on this sandbox is taking long; left to the next pass");
         return None;
     };
     Some((held, app.row(row.id).ok()?))
@@ -164,16 +164,16 @@ fn own_tag(app: &App, id: &str) -> bool {
 /// guest and the row are left as they are; an orphan's delete, which would
 /// take the guest's records with it, waits for the pass that writes it).
 async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
-    error!(sandbox = %row.name, status = %row.status, "a guest runs on the runner that the table doesn't count as running; stopping it");
+    error!(client = %row.client, sandbox = %row.name, status = %row.status, "a guest runs on the runner that the table doesn't count as running; stopping it");
     // Through the runner that listed it, not the one the row names: a row may name a runner
     // the config no longer has (renamed, say), and the guest is where it was seen.
     if row.runner.as_deref() != Some(seen.runner.as_str()) {
-        warn!(sandbox = %row.name, row_runner = ?row.runner, listed_by = %seen.runner,
+        warn!(client = %row.client, sandbox = %row.name, row_runner = ?row.runner, listed_by = %seen.runner,
               "sweep: the row names another runner than the one that listed its guest (a runner renamed in the config?); stopping it where it was seen");
     }
     let Some(r) = app.runners_map().get(&seen.runner) else { return false };
     if let Err(e) = app.db().stray_found(row.id) {
-        error!(sandbox = %row.name, error = %e, "sweep: writing the table; the guest is stopped by the next pass");
+        error!(client = %row.client, sandbox = %row.name, error = %e, "sweep: writing the table; the guest is stopped by the next pass");
         return false;
     }
     // The runner's words are its own (a taken runner could write anything): the log has the
@@ -182,7 +182,7 @@ async fn stop_stray(app: &App, row: &Row, seen: &Seen) -> bool {
         Ok(g) => g,
         Err(e) => {
             let (category, status) = e.shape();
-            warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop the guest; the next pass retries");
+            warn!(client = %row.client, sandbox = %row.name, category, status = status.unwrap_or(0), "sweep: could not stop the guest; the next pass retries");
             return false;
         }
     };
@@ -213,7 +213,7 @@ async fn stray_end(app: &App, row: &Row, r: &runner::Runner, g: &runner::Guest) 
     // the end already in the audit — nor a clear that fails leaves a mark behind an end that
     // is in the audit: nothing commits without the mark gone, and a failed clear counts as
     // unsettled (`false`), the end left for the pass that can commit it.
-    if app.db().session_end_recorded(&row.name, &sid).unwrap_or(false) {
+    if app.db().session_end_recorded(&row.client, &row.name, &sid).unwrap_or(false) {
         // Already there: the same transaction settles the mark alone, and answers false.
         app.stray_ended(row, &sid, g, end::STRAY, None).is_ok()
     } else {
@@ -282,7 +282,7 @@ async fn settle_boot_on(app: &App, row: &Row, r: &runner::Runner) -> Result<(), 
             return Unsettled::Runner(e);
         }
         let (category, status) = e.shape();
-        warn!(sandbox = %row.name, category, status = status.unwrap_or(0),
+        warn!(client = %row.client, sandbox = %row.name, category, status = status.unwrap_or(0),
               "a boot the broker asked for could not be settled with its runner; its mark is left for the next pass");
         Unsettled::Runner(e)
     };
@@ -379,7 +379,7 @@ async fn pass(app: &Arc<App>, now: i64) {
     let mut stale = 0usize;
     for (id, _) in stale_rows {
         if app.is_creating(id) {
-            info!(sandbox = %app.row(id).map(|r| r.name).unwrap_or_default(), "sweep: a create is in flight on a starting row past the stale time; left alone");
+            info!(sandbox_id = id, "sweep: a create is in flight on a starting row past the stale time; left alone");
             continue;
         }
         match app.db().create_abandoned(id) {
@@ -575,7 +575,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             Ok(g) => g,
             Err(e) => {
                 let (category, status) = e.shape();
-                warn!(sandbox = %now.name, category, status = status.unwrap_or(0),
+                warn!(client = %now.client, sandbox = %now.name, category, status = status.unwrap_or(0),
                       "sweep: a guest the list showed ended or stray could not be read again; left to the next pass");
                 continue;
             }
@@ -584,13 +584,13 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
             if g.running() && now.status != "running" {
                 stop_stray(app, &now, &Seen { runner: seen.runner.clone(), guest: g }).await;
             } else {
-                info!(sandbox = %now.name, status = %now.status, "sweep: a guest the list showed running is not; nothing to stop");
+                info!(client = %now.client, sandbox = %now.name, status = %now.status, "sweep: a guest the list showed running is not; nothing to stop");
             }
             continue;
         }
         if g.running() {
             // Resumed since the list (a new session): leave the row alone.
-            info!(sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a guest the list showed ended is not; left alone");
+            info!(client = %now.client, sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a guest the list showed ended is not; left alone");
             continue;
         }
         if record_end(app, &now, r, &g).await {
@@ -663,12 +663,12 @@ async fn runner_says_gone(app: &App, now: &Row) -> bool {
     match r.get(vm_id).await {
         Err(runner::RunnerError::Refused { status: 404, code, .. }) if code == "not_found" => true,
         Ok(g) => {
-            info!(sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a sandbox the list did not have is on its runner; left alone");
+            info!(client = %now.client, sandbox = %now.name, state = runner::closed_state(&g.state), "sweep: a sandbox the list did not have is on its runner; left alone");
             false
         }
         Err(e) => {
             let (category, status) = e.shape();
-            warn!(sandbox = %now.name, category, status = status.unwrap_or(0),
+            warn!(client = %now.client, sandbox = %now.name, category, status = status.unwrap_or(0),
                   "sweep: a sandbox the list did not have could not be read again; left to the next pass");
             false
         }
@@ -1097,19 +1097,19 @@ async fn look(app: &App, row: &Row, answered: &HashSet<String>) {
             let total = network_activity(&n);
             if app.note_counts_seen(sid, total) {
                 if app.touch_session(row.id, sid) {
-                    info!(sandbox = %row.name, counts = total, "sweep: network activity since the last look; touched, not stopped for idle");
+                    info!(client = %row.client, sandbox = %row.name, counts = total, "sweep: network activity since the last look; touched, not stopped for idle");
                 } else {
-                    info!(sandbox = %row.name, counts = total, "sweep: network activity since the last look, but the row no longer runs the session read; not touched");
+                    info!(client = %row.client, sandbox = %row.name, counts = total, "sweep: network activity since the last look, but the row no longer runs the session read; not touched");
                 }
             }
         }
         Ok(n) => {
-            warn!(sandbox = %row.name, live = n.live, counts_lost = n.counts_lost,
+            warn!(client = %row.client, sandbox = %row.name, live = n.live, counts_lost = n.counts_lost,
                   "sweep: the runner's network counts are not the running session's; the idle stop goes on");
         }
         Err(e) => {
             let (category, status) = e.shape();
-            warn!(sandbox = %row.name, category, status = status.unwrap_or(0),
+            warn!(client = %row.client, sandbox = %row.name, category, status = status.unwrap_or(0),
                   "sweep: the runner did not answer a network read before an idle stop; stopped as before");
         }
     }
@@ -1199,7 +1199,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
                 // Told once the row says it (HS-286): a row not written still says the network is
                 // open, and the next pass cuts it again and tells the client then.
                 if let Err(e) = app.db().network_closed(row.id) {
-                    error!(sandbox = %row.name, error = %e, "sweep: a network was cut to deny-all and its row not written; the next pass does it again");
+                    error!(client = %row.client, sandbox = %row.name, error = %e, "sweep: a network was cut to deny-all and its row not written; the next pass does it again");
                     continue;
                 }
                 act(app, "cut_network");
@@ -1208,7 +1208,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
                 let body = crate::profiles::with_keys(body, &["deny-all".to_string()], &[]);
                 app.notice(&row.client, body);
             } else {
-                error!(sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
+                error!(client = %row.client, sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
                 if app.stop_fail_closed(&row, "sweep").await {
                     act(app, "cut_network_stop");
                 }
@@ -1285,7 +1285,7 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
             // An operator's stop holds it: no time limit deletes it, and no
             // warning of a deletion that will not come is sent.
             if due.is_some_and(|due| now >= due) {
-                info!(sandbox = %row.name, "sweep: held by an operator, so past its time limit it is kept");
+                info!(client = %row.client, sandbox = %row.name, "sweep: held by an operator, so past its time limit it is kept");
             }
             continue;
         }
@@ -1480,7 +1480,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
 /// A kept sandbox chosen under disk pressure, deleted if it still is what it was chosen as.
 async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, name: &str, row: Row) -> bool {
     if row.held {
-        info!(sandbox = %row.name, runner = %name,
+        info!(client = %row.client, sandbox = %row.name, runner = %name,
               "sweep: held by an operator, so disk pressure passes it over");
         return false;
     }
@@ -1510,7 +1510,7 @@ async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg
             true
         }
         Err(e) => {
-            warn!(sandbox = %row.name, code = e.code, status = e.status.as_u16(),
+            warn!(client = %row.client, sandbox = %row.name, code = e.code, status = e.status.as_u16(),
                   "sweep: the disk-pressure delete failed; the next candidate goes on");
             false
         }

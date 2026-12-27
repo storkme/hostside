@@ -67,7 +67,7 @@ impl Timer {
             let earliest = self.next_due(id, end);
             if earliest <= Instant::now() {
                 if let Err(e) = api::expire_grants(app, &row).await {
-                    error!(sandbox = %row.name, code = e.code, "could not expire grants");
+                    error!(client = %row.client, sandbox = %row.name, code = e.code, "could not expire grants");
                     self.retry.insert(id, (end, Instant::now() + Duration::from_secs(5)));
                 } else {
                     self.retry.remove(&id);

@@ -269,7 +269,7 @@ async fn a_guest_that_hit_its_deadline_is_a_timeout() {
     );
     assert_eq!(h.status_of(&plain), "deleted", "not persistent: deleted");
     assert_eq!(h.status_of(&kept), "stopped");
-    assert_eq!(h.sql::<i64>("SELECT snapshot_size FROM sandboxes WHERE name = 'sw-assistant-2'"), 183500800);
+    assert_eq!(h.sql::<i64>("SELECT snapshot_size FROM sandboxes WHERE name = 'assistant-2'"), 183500800);
     h.sweep(0).await;
     assert_eq!(h.notices("assistant").await.len(), 2, "once");
     // A crash and a runner's restart have their own reasons.

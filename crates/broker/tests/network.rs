@@ -266,7 +266,7 @@ async fn a_lost_session_keeps_no_earlier_session_s_counts() {
     h.stop("assistant", &name).await;
     let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), None).await;
     assert_eq!(r.status, 200);
-    h.app.guest_missing_as_seen(&name, "running");
+    h.app.guest_missing_as_seen("assistant", &name, "running");
     assert_eq!(h.status_of(&name), "gone");
     assert_eq!(kept_network(&h, &name), None);
 }

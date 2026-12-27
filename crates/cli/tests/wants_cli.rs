@@ -134,7 +134,7 @@ async fn a_left_out_wanted_name_prints_its_line() {
     let o = hs(&xdg, &h.sock("chatbot-b"), &["new", "--environment", "empty"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.trim().to_owned();
-    assert!(name.starts_with("sw-chatbot-b-"), "{o:?}");
+    assert!(name.starts_with("empty-"), "{o:?}");
     assert!(
         o.stderr.contains(&format!("hostside: starting without git.push: {NOT_ALLOWED}")),
         "{o:?}"

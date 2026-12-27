@@ -1,11 +1,11 @@
 //! SQLite state. One connection behind the App's mutex; nothing here awaits.
 
-use rusqlite::{params, Connection, OptionalExtension, Row as SqlRow};
+use rusqlite::{params, Connection, OptionalExtension, Row as SqlRow, TransactionBehavior};
 use std::collections::HashMap;
 use crate::drain::Drain;
 use std::path::Path;
 
-const SCHEMA: &str = "
+const PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
 -- A commit returns once it is on the disk (SQLite's default, said here): what the audit and
@@ -14,6 +14,9 @@ PRAGMA synchronous = FULL;
 -- A deleted row's bytes are overwritten, not left in a free page of the
 -- file (the WAL is another matter: `audit_prune` truncates it, ADR-0009).
 PRAGMA secure_delete = ON;
+";
+
+const SCHEMA: &str = "
 -- This database's own: its tag (the runner's ids are v-<tag>-<n>), and two
 -- counters that never go back: `counter` for a sandbox's guest and a session,
 -- `cmd_counter` for a command, so no id is ever reused.
@@ -25,8 +28,8 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sandboxes (
-    id               INTEGER PRIMARY KEY,
-    name             TEXT UNIQUE,
+    id               INTEGER PRIMARY KEY AUTOINCREMENT, -- never given again: locks, timers and a create's hold are kept by it
+    name             TEXT,
     agent            TEXT NOT NULL,
     task             TEXT,
     session_id       TEXT,            -- s-<n>: one boot
@@ -65,7 +68,16 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     own              TEXT,            -- the client's own capabilities its last boot sent (proposal 0013; kept when the session ends, proposal 0016 R-111): their names alone, a JSON array of strings sorted; NULL for none, and after a revoke
     describe         TEXT,            -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
     boot_asked_ms    INTEGER,         -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; 1 where that session ran when its guest was lost, or as a stray (HS-320); NULL otherwise
-    base             TEXT             -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
+    base             TEXT,            -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
+    UNIQUE(agent, name)
+);
+-- Outlives every sandbox and every retention policy. Only generated names
+-- advance a base's counter, even when a chosen name ends in digits.
+CREATE TABLE IF NOT EXISTS sandbox_names (
+    agent TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(name, agent)
+);
+CREATE TABLE IF NOT EXISTS sandbox_counters (
+    agent TEXT NOT NULL, base TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(agent, base)
 );
 -- Commands the broker started, by the agent's id (c-<n>), on their sandbox.
 CREATE TABLE IF NOT EXISTS commands (
@@ -98,7 +110,7 @@ CREATE TABLE IF NOT EXISTS audit (
     id      INTEGER PRIMARY KEY,
     at      INTEGER NOT NULL,         -- unix ms
     agent   TEXT NOT NULL,
-    sandbox TEXT,                     -- sw-<client>-<n>; null where the call had none
+    sandbox TEXT,                     -- within agent; null where the call had none
     -- command | files_put | files_get | profile | create | stop | resume |
     -- delete | extend | session
     kind    TEXT NOT NULL,
@@ -341,7 +353,7 @@ impl Row {
         match self.grant_limits.as_deref() {
             None => Ok(Default::default()),
             Some(g) => serde_json::from_str(g).map_err(|_| {
-                tracing::error!(sandbox = %self.name, "the stored grant limits are unreadable");
+                tracing::error!(client = %self.client, sandbox = %self.name, "the stored grant limits are unreadable");
                 crate::error::BrokerError::new(
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     "broker_internal",
@@ -355,7 +367,7 @@ impl Row {
         match self.grant_until.as_deref() {
             None => Ok(Default::default()),
             Some(g) => serde_json::from_str(g).map_err(|_| {
-                tracing::error!(sandbox = %self.name, "the stored grant end times are unreadable");
+                tracing::error!(client = %self.client, sandbox = %self.name, "the stored grant end times are unreadable");
                 crate::error::BrokerError::internal()
             }),
         }
@@ -368,7 +380,7 @@ impl Row {
         match self.grant_scopes.as_deref() {
             None => Ok(Default::default()),
             Some(g) => serde_json::from_str(g).map_err(|_| {
-                tracing::error!(sandbox = %self.name, "the stored grant scopes are unreadable");
+                tracing::error!(client = %self.client, sandbox = %self.name, "the stored grant scopes are unreadable");
                 crate::error::BrokerError::new(
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     "broker_internal",
@@ -841,9 +853,7 @@ fn bump_in(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
 }
 
 impl Db {
-    pub fn open(path: &Path) -> rusqlite::Result<Db> {
-        let conn = Connection::open(path)?;
-        private(path);
+    fn schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(SCHEMA)?;
         for (table, col, decl) in ADDED {
             let have: Vec<String> = conn
@@ -854,6 +864,51 @@ impl Db {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
             }
         }
+        Ok(())
+    }
+
+    pub fn open(path: &Path) -> rusqlite::Result<Db> {
+        let mut conn = Connection::open(path)?;
+        private(path);
+        conn.execute_batch(PRAGMAS)?;
+        // One transaction, so an upgrade interrupted at any point leaves the database as it
+        // was (the journal undoes what was written). IMMEDIATE takes the write lock at once,
+        // where the busy timeout applies, not at the first write of a deferred transaction,
+        // where another's write in between fails it at once.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::schema(&tx)?;
+        // SQLite cannot drop a UNIQUE column constraint. Rebuild once, after
+        // ADDED, copying by column name (old databases have different orders).
+        // Keep row ids, command references and live runner/session ids intact.
+        let global: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('sandboxes') i
+             WHERE i.[unique] AND (SELECT group_concat(name) FROM pragma_index_info(i.name)) = 'name')",
+            [], |r| r.get(0),
+        )?;
+        if global {
+            tx.execute_batch("ALTER TABLE sandboxes RENAME TO old_sandboxes;
+                              DROP INDEX IF EXISTS sandboxes_session;")?;
+            Self::schema(&tx)?;
+            // Every column the two have, from the tables themselves: a list kept here would
+            // lose what it leaves out (COLS does: `network`).
+            let cols: String = tx.query_row(
+                "SELECT group_concat(name, ', ') FROM pragma_table_info('sandboxes')
+                 WHERE name IN (SELECT name FROM pragma_table_info('old_sandboxes'))",
+                [], |r| r.get(0),
+            )?;
+            tx.execute_batch(&format!(
+                "INSERT INTO sandboxes ({cols}) SELECT {cols} FROM old_sandboxes;
+                 DROP TABLE old_sandboxes;"
+            ))?;
+        }
+        // Every name a row has is spent for its client ([`Db::name_taken`]): the upgrade's
+        // rows, and those of a release before the names table, should one have run on this
+        // database in between and made its own.
+        tx.execute(
+            "INSERT OR IGNORE INTO sandbox_names (agent, name) SELECT agent, name FROM sandboxes WHERE name IS NOT NULL",
+            [],
+        )?;
+        tx.commit()?;
         // A create's env is read only to run a command in a live sandbox; one that is deleted,
         // gone or failed keeps none (a row from before this was cleared at the end).
         conn.execute("UPDATE sandboxes SET env = NULL WHERE env IS NOT NULL AND status IN ('deleted', 'gone', 'failed')", [])?;
@@ -977,10 +1032,11 @@ impl Db {
             .optional()
     }
 
-    /// The sandbox by name, on any client's (the name is unique over all of
-    /// them, `sw-<client>-<n>`): the control socket's way in.
-    pub fn by_name_any(&self, name: &str) -> rusqlite::Result<Option<Row>> {
-        self.one("name = ?1", params![name])
+    pub fn name_taken(&self, client: &str, name: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sandbox_names WHERE agent = ?1 AND name = ?2)",
+            params![client, name], |r| r.get(0),
+        )
     }
 
     /// Every sandbox but a deleted one, over all clients, newest first: the
@@ -993,12 +1049,14 @@ impl Db {
         out
     }
 
-    /// Writes the row before the runner is asked; the name comes from its
-    /// rowid, the guest's id from the counter.
+    /// Reserve and write together under the broker database guard, before
+    /// asking the runner. Even an abandoned boot spends its name.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_starting(
         &self,
         client: &str,
+        chosen: Option<&str>,
+        environment: Option<&str>,
         task: Option<&str>,
         session_id: &str,
         profile: &str,
@@ -1022,19 +1080,33 @@ impl Db {
         // A create with no env stores NULL (`Row::env_map` reads it as empty): a row that holds
         // an env is one a clearing must take out of the write-ahead log too (`wipe_wal_if`).
         let env: Option<&str> = (env != "{}").then_some(env);
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let name = if let Some(name) = chosen {
+            name.to_owned()
+        } else {
+            let base = environment.unwrap_or(client);
+            loop {
+                let n: i64 = tx.query_row(
+                    "INSERT INTO sandbox_counters VALUES (?1, ?2, 1)
+                     ON CONFLICT(agent, base) DO UPDATE SET n = n + 1 RETURNING n",
+                    params![client, base], |r| r.get(0),
+                )?;
+                let candidate = format!("{base}-{n}");
+                if !self.name_taken(client, &candidate)? {
+                    break candidate;
+                }
+            }
+        };
+        tx.execute("INSERT INTO sandbox_names VALUES (?1, ?2)", params![client, name])?;
+        tx.execute(
             "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
-                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names, audit_asked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names, audit_asked, name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![client, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
-                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow, audit_asked],
+                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow, audit_asked, name],
         )?;
         let id = self.conn.last_insert_rowid();
-        let name = format!("sw-{client}-{id}");
-        self.conn.execute(
-            "UPDATE sandboxes SET name = ?1 WHERE id = ?2",
-            params![name, id],
-        )?;
+        tx.commit()?;
         Ok((id, name))
     }
 
@@ -1477,13 +1549,34 @@ impl Db {
     }
 
     /// A wait-enabled create that the runner refused for capacity was only
-    /// an admission probe; its allocated row must not be client-visible.
-    pub fn discard_failed_create(&self, id: i64) -> rusqlite::Result<()> {
+    /// an admission probe; its row is removed, as no guest was made for it, and its name
+    /// goes with it (`generated`: its number too, when no later create of the same base has
+    /// taken one since), so the call's next attempt takes the same name again. Without this,
+    /// a client waiting through a full host would spend a name per attempt.
+    pub fn discard_failed_create(&self, id: i64, generated: bool) -> rusqlite::Result<()> {
         let held = self.env_held(id);
-        self.conn.execute(
-            "UPDATE sandboxes SET status = 'deleted', env = NULL WHERE id = ?1 AND status = 'failed'",
-            params![id],
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        let spent: Option<(String, String)> = tx
+            .query_row(
+                "SELECT agent, name FROM sandboxes WHERE id = ?1 AND status = 'failed'",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((agent, name)) = spent {
+            // It ran no command (the runner made no guest), so nothing refers to the row.
+            tx.execute("DELETE FROM commands WHERE sandbox = ?1", params![id])?;
+            tx.execute("DELETE FROM sandboxes WHERE id = ?1 AND status = 'failed'", params![id])?;
+            tx.execute("DELETE FROM sandbox_names WHERE agent = ?1 AND name = ?2", params![agent, name])?;
+            if let Some(n) = generated.then(|| generated_number(&name)).flatten() {
+                tx.execute(
+                    "UPDATE sandbox_counters SET n = n - 1 WHERE agent = ?1 AND base = ?2 AND n = ?3",
+                    params![agent, n.0, n.1],
+                )?;
+                tx.execute("DELETE FROM sandbox_counters WHERE n <= 0", [])?;
+            }
+        }
+        tx.commit()?;
         self.wipe_wal_if(held)
     }
 
@@ -2042,23 +2135,23 @@ impl Db {
     /// Whether the audit holds the `session` row of a session's end (HS-111): the row written
     /// under the sandbox's name with this session id. A stray's end makes no transition a
     /// retry could be told by, so it is written only where this says it is not there yet.
-    pub fn session_end_recorded(&self, sandbox: &str, sid: &str) -> rusqlite::Result<bool> {
+    pub fn session_end_recorded(&self, client: &str, sandbox: &str, sid: &str) -> rusqlite::Result<bool> {
         self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit WHERE sandbox = ?1 AND kind = 'session' AND json_extract(details, '$.session') = ?2)",
-            params![sandbox, sid],
+            "SELECT EXISTS(SELECT 1 FROM audit WHERE agent = ?3 AND sandbox = ?1 AND kind = 'session' AND json_extract(details, '$.session') = ?2)",
+            params![sandbox, sid, client],
             |r| r.get(0),
         )
     }
 
     /// The audit's first failed revoke of this session with none applied after it (HS-294): its
     /// details, or none when the audit's last word is not a failure.
-    pub fn revoke_failure_open(&self, sandbox: &str, sid: &str) -> rusqlite::Result<Option<Value>> {
-        let of = "FROM audit WHERE sandbox = ?1 AND kind = 'profile' AND json_extract(details, '$.session') = ?2 AND json_extract(details, '$.reason')";
+    pub fn revoke_failure_open(&self, client: &str, sandbox: &str, sid: &str) -> rusqlite::Result<Option<Value>> {
+        let of = "FROM audit WHERE agent = ?5 AND sandbox = ?1 AND kind = 'profile' AND json_extract(details, '$.session') = ?2 AND json_extract(details, '$.reason')";
         let first: Option<String> = self
             .conn
             .query_row(
                 &format!("SELECT details {of} = ?3 AND id > (SELECT COALESCE(MAX(id), 0) {of} = ?4) ORDER BY id LIMIT 1"),
-                params![sandbox, sid, crate::audit::REVOKE_FAILED, crate::audit::REVOKE_APPLIED],
+                params![sandbox, sid, crate::audit::REVOKE_FAILED, crate::audit::REVOKE_APPLIED, client],
                 |r| r.get(0),
             )
             .optional()?;
@@ -2138,6 +2231,15 @@ use serde_json::Value;
 /// The database and its WAL files, the broker's user's alone (0600): the
 /// audit is in it (ADR-0009). SQLite makes the WAL and shm files with the
 /// database's own mode, so they follow it once it is set.
+/// A generated name's base and number (`<base>-<n>`, `n` at least 1): what
+/// [`Db::discard_failed_create`] gives back. A chosen name that happens to look like one is
+/// never passed here.
+fn generated_number(name: &str) -> Option<(String, i64)> {
+    let (base, n) = name.rsplit_once('-')?;
+    let n = n.parse::<i64>().ok().filter(|n| *n >= 1)?;
+    (!base.is_empty()).then(|| (base.to_owned(), n))
+}
+
 fn private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     for suffix in ["", "-wal", "-shm"] {
@@ -2213,7 +2315,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         let columns: Vec<(String, String, String)> = conn
-            .prepare("SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table'")
+            .prepare("SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
@@ -2416,7 +2518,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         db.next_id().unwrap();
         assert_eq!(seen(&db, "a counter"), [FULL]);
         let id = db
-            .insert_starting("assistant", None, "s-1", "deny-all", None, true, 1, 0, "v-x-1", "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, true, 1, 0, "v-x-1", "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
             .unwrap()
             .0;
         assert_eq!(seen(&db, "a sandbox"), [FULL]);
@@ -2578,7 +2680,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// A build sandbox as a `PUT` finds one: kept and stopped.
     fn stopped_sandbox(db: &Db, n: i64) -> i64 {
         let id = db
-            .insert_starting("assistant", None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
             .unwrap()
             .0;
         db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![id]).unwrap();
@@ -2675,7 +2777,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let db = Db::open(Path::new(":memory:")).unwrap();
         let tag = db.tag();
         db.insert_starting(
-            "assistant",
+            "assistant", None, None,
             None,
             "s-3",
             "deny-all",
@@ -2735,6 +2837,164 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(db.command_on("c-2", 2).unwrap().is_none(), "another sandbox's");
         assert_eq!(db.workspaces("assistant").unwrap(), 1);
     }
+
+    /// A wait-enabled create's refused probe gives its name back ([`Db::discard_failed_create`]):
+    /// a chosen one, and a generated one with its number, so the call's next attempt has them.
+    /// A number a later create of the same base has moved past is not given back: the count
+    /// only ever moves on.
+    #[test]
+    fn a_refused_probe_gives_its_name_back() {
+        let dir = std::env::temp_dir().join(format!("sbx-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("broker.db")).unwrap();
+        let starting = |db: &Db, client: &str, chosen: Option<&str>, env: Option<&str>| {
+            db.insert_starting(client, chosen, env, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+                .unwrap()
+        };
+        // A chosen name.
+        let (id, name) = starting(&db, "assistant", Some("mine"), None);
+        assert_eq!(name, "mine");
+        assert!(db.name_taken("assistant", "mine").unwrap());
+        db.set_status(id, "failed").unwrap();
+        db.discard_failed_create(id, false).unwrap();
+        assert!(!db.name_taken("assistant", "mine").unwrap());
+        assert!(db.one("id = ?1", params![id]).unwrap().is_none(), "the row is gone");
+        let (_, again) = starting(&db, "assistant", Some("mine"), None);
+        assert_eq!(again, "mine");
+        // A generated one: the client's next create has the number the probe took.
+        let (probe, name) = starting(&db, "assistant", None, Some("my-project"));
+        assert_eq!(name, "my-project-1");
+        db.set_status(probe, "failed").unwrap();
+        db.discard_failed_create(probe, true).unwrap();
+        let (probe, name) = starting(&db, "assistant", None, Some("my-project"));
+        assert_eq!(name, "my-project-1", "the number is the probe's again");
+        db.set_status(probe, "failed").unwrap();
+        // Another create of the base took the next number while this probe was refused: the
+        // count has moved past the probe's, and stays where it is.
+        let (_, name) = starting(&db, "assistant", None, Some("my-project"));
+        assert_eq!(name, "my-project-2");
+        db.discard_failed_create(probe, true).unwrap();
+        let (_, name) = starting(&db, "assistant", None, Some("my-project"));
+        assert_eq!(name, "my-project-3");
+        // A number a chosen name takes is skipped when the count reaches it.
+        let (_, name) = starting(&db, "assistant", Some("my-project-4"), None);
+        assert_eq!(name, "my-project-4");
+        let (_, name) = starting(&db, "assistant", None, Some("my-project"));
+        assert_eq!(name, "my-project-5");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row's id is never another sandbox's: locks, timers and a create's hold on its row
+    /// are kept by it, and one of a discarded probe may outlive the row.
+    #[test]
+    fn a_discarded_probes_id_is_not_used_again() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let starting = |client: &str| {
+            db.insert_starting(client, None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+                .unwrap()
+                .0
+        };
+        let probe = starting("assistant");
+        db.set_status(probe, "failed").unwrap();
+        db.discard_failed_create(probe, true).unwrap();
+        assert!(starting("other") > probe);
+    }
+
+    /// The rebuild that lets two clients share a name copies every column there is, and a
+    /// row's id keeps its place in the count.
+    #[test]
+    fn the_rebuild_for_names_copies_every_column() {
+        let dir = std::env::temp_dir().join(format!("sbx-cols-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        let columns = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT name FROM pragma_table_info('sandboxes')")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        {
+            // The old shape, with every column a release has added since.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(FIRST).unwrap();
+            for (_, col, decl) in ADDED.iter().filter(|(table, ..)| *table == "sandboxes") {
+                conn.execute_batch(&format!("ALTER TABLE sandboxes ADD COLUMN {col} {decl}")).unwrap();
+            }
+            for (i, col) in columns(&conn).iter().enumerate().filter(|(_, col)| *col != "id") {
+                conn.execute(&format!("UPDATE sandboxes SET {col} = ?1"), params![format!("{}", 1000 + i)]).unwrap();
+            }
+            conn.execute("UPDATE sandboxes SET id = 41, status = 'stopped', name = 'sw-1000-41'", []).unwrap();
+        }
+        let all = |conn: &Connection, of: &[String]| -> Vec<rusqlite::types::Value> {
+            conn.query_row(&format!("SELECT {} FROM sandboxes", of.join(", ")), [], |r| (0..of.len()).map(|i| r.get(i)).collect()).unwrap()
+        };
+        let (cols, before) = {
+            let conn = Connection::open(&path).unwrap();
+            let mut cols = columns(&conn);
+            // The first release's, which nothing has read since.
+            cols.retain(|c| c != "snapshot_id");
+            let before = all(&conn, &cols);
+            (cols, before)
+        };
+        let db = Db::open(&path).unwrap();
+        for ((col, was), is) in cols.iter().zip(&before).zip(&all(&db.conn, &cols)) {
+            assert_eq!(is, was, "{col}");
+        }
+        db.conn.execute("DELETE FROM sandboxes", []).unwrap();
+        let (id, _) = db
+            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+            .unwrap();
+        assert_eq!(id, 42);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_generated_name_splits_at_its_last_dash() {
+        assert_eq!(generated_number("my-project-12").unwrap(), ("my-project".to_string(), 12));
+        assert_eq!(generated_number("dev-2-1").unwrap(), ("dev-2".to_string(), 1), "a base may end in a number");
+        assert_eq!(generated_number("assistant-1").unwrap(), ("assistant".to_string(), 1));
+        assert_eq!(generated_number("mine"), None);
+        assert_eq!(generated_number("mine-0"), None);
+        assert_eq!(generated_number("mine-x"), None);
+        assert_eq!(generated_number("-1"), None, "a base is at least one character");
+    }
+
+    /// A release from before the names table, run on this database in between, makes no
+    /// reservation for the names it gives: the next open reserves every name a row has, so a
+    /// client cannot take one of those again either.
+    #[test]
+    fn an_open_reserves_the_names_an_earlier_release_made() {
+        let dir = std::env::temp_dir().join(format!("sbx-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        let db = Db::open(&path).unwrap();
+        let (id, name) = db
+            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+            .unwrap();
+        assert_eq!(name, "assistant-1");
+        drop(db);
+        // The earlier release, on the same database: a row with a name of its own, which it
+        // does not reserve.
+        let old = Connection::open(&path).unwrap();
+        old.execute("INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded, vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names, audit_asked, name)
+                     VALUES ('assistant', NULL, 's-9', 'deny-all', 0, 1, 9, 9, 'deleted', 9, 'v-9', 'host1', 1, NULL, 1, 1, 0, '[]', 0, 0, NULL, 0, 'sw-assistant-9')", [])
+            .unwrap();
+        drop(old);
+        let db = Db::open(&path).unwrap();
+        assert!(db.name_taken("assistant", "sw-assistant-9").unwrap(), "reserved by the open");
+        let _ = db.set_status(id, "deleted");
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert!(db.name_taken("assistant", "assistant-1").unwrap(), "a deleted row's name stays spent across an open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
     /// A reader holding the log when an env is cleared: the clearing does not wait out the 5 s
@@ -2752,7 +3012,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(!db.wal_owed.load(Relaxed), "a fresh open truncates");
         let tag = db.tag();
         let (id, _) = db
-            .insert_starting("bot", None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false, false)
+            .insert_starting("bot", None, None, None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false, false)
             .unwrap();
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
@@ -2830,7 +3090,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let now = crate::now();
         let seven = |client: &str, persistent: bool| {
             let (_, name) = db
-                .insert_starting(client, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
+                .insert_starting(client, None, None, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
                 .unwrap();
             db.conn
                 .execute(
@@ -2844,7 +3104,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let implicit = seven("assistant", true);
         let asked = seven("bot", true);
         let (_, plain) = db
-            .insert_starting("assistant", None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
             .unwrap();
         // An explicit ask under the old clamp: three days, kept.
         db.conn
@@ -2903,3 +3163,4 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(Db::open(&fresh).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
+

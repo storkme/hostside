@@ -12,8 +12,8 @@ in [cli.md](cli.md).*
 On the first host, stop the sandbox and export it:
 
 ```sh
-hostside stop sw-dev-4
-hostside export sw-dev-4 dev.hsb
+hostside stop dev-4
+hostside export dev-4 dev.hsb
 ```
 
 The last line says how big the file is. Copy it to the other host as you would
@@ -34,13 +34,13 @@ It prints the new sandbox's name and leaves it stopped, with everything already 
 that host's drive: a power cut after that loses nothing. Start it, and carry on:
 
 ```sh
-hostside resume sw-dev-1
-hostside shell sw-dev-1
+hostside resume dev-1
+hostside shell dev-1
 ```
 
 The first sandbox is still on the first host, unchanged. The two are separate
 from here on: nothing keeps them in step. Remove the old one when you are sure
-of the new one (`hostside rm sw-dev-4`), and the file with it.
+of the new one (`hostside rm dev-4`), and the file with it.
 
 If you reach the other host by an `ssh://` address (0.5.0 or later) or a forwarded socket
 ([remote.md](remote.md)), there is nothing to copy: `hostside` reads and writes
@@ -85,8 +85,8 @@ repository on your machine, and let `hostside up` build the environment again fr
 its recipe ([recipes.md](recipes.md)):
 
 ```sh
-hostside --sock FIRST-HOST git fetch sw-dev-4 --uncommitted   # into the branch hostside/sw-dev-4
-git switch hostside/sw-dev-4                                  # up sends the branch you are on
+hostside --sock FIRST-HOST git fetch dev-4 --uncommitted   # into the branch hostside/dev-4
+git switch hostside/dev-4                                  # up sends the branch you are on
 hostside --sock OTHER-HOST up
 ```
 

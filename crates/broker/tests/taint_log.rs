@@ -82,7 +82,7 @@ async fn entering_tainted_and_open_is_logged_once_with_names_only() {
         (name.as_str(), "deps-rust", "moved off deny-all"),
         (name.as_str(), "github", "resumed off deny-all"),
         (
-            "sw-chatbot-b-2",
+            "chatbot-b-2",
             "deps-py",
             "created off deny-all from a tainted sandbox",
         ),

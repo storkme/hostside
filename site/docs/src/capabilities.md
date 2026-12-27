@@ -61,7 +61,7 @@ A sandbox with grants has a Unix socket at `$HOSTSIDE_CAP_SOCK`. It speaks plain
 ```sh
 curl --unix-socket "$HOSTSIDE_CAP_SOCK" http://cap/_grants
 {"caller": "vm", "client": "mybot",
- "sandbox": "sw-mybot-1", "session": "s-91",
+ "sandbox": "mybot-1", "session": "s-91",
  "capabilities": {
    "notes.read": {
      "kind": "backend",
@@ -246,7 +246,7 @@ Depending on the client's setting, a running sandbox's grants may only shrink, o
 b -X POST http://broker/v1/sandboxes \
   -d '{"grant_set": "author"}'
 
-b -X PUT http://broker/v1/sandboxes/sw-mybot-1/grants \
+b -X PUT http://broker/v1/sandboxes/mybot-1/grants \
   -d '{"grants": ["git.fetch"]}'
 ```
 
@@ -256,7 +256,7 @@ Dropping a grant ends the calls that were using it. They are cut mid-stream, not
 
 ```sh
 hostsided control ls
-hostsided control revoke sw-mybot-1
+hostsided control revoke mybot-1 --client mybot
 ```
 
 ## A tool of your own
@@ -273,7 +273,7 @@ A tool is an HTTP/1.1 server on a Unix socket, in any language, in any repositor
 | `Capability-Name` | the capability called |
 | `Capability-Client` | the client |
 | `Capability-Caller` | `vm`, or `host` for a client on the host |
-| `Capability-Sandbox` | the sandbox's name |
+| `Capability-Sandbox` | the sandbox's name within `Capability-Client` |
 | `Capability-Session` | its current session |
 | `Capability-Scope` | the grant's scope, as JSON; yours to interpret |
 

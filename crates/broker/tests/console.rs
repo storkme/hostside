@@ -286,10 +286,10 @@ async fn a_failed_create_keeps_no_console() {
     let body = json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/missing"}}});
     let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
     assert_eq!(r.code(), "broker_clone_failed");
-    let vm: String = h.sql("SELECT vm_id FROM sandboxes WHERE name = 'sw-chatbot-a-1'");
+    let vm: String = h.sql("SELECT vm_id FROM sandboxes WHERE name = 'chatbot-a-1'");
     assert_eq!(kept_until(&h, &vm), None);
     assert!(h.fake.lock().unwrap().kept.is_empty());
-    let r = h.call("chatbot-a", "GET", &console_path("sw-chatbot-a-1"), None).await;
+    let r = h.call("chatbot-a", "GET", &console_path("chatbot-a-1"), None).await;
     assert_eq!((r.status, r.code().as_str()), (404, "broker_not_found"));
 }
 

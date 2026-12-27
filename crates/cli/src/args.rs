@@ -321,6 +321,10 @@ pub struct CreateOpts {
 
 #[derive(Args, Debug, Default, PartialEq)]
 pub struct NewOpts {
+    #[arg(long, value_name = "NAME", value_parser = chosen_name,
+          help = "exact sandbox name (default: ENVIRONMENT-N or CLIENT-N)",
+          long_help = "Choose an exact sandbox name matching ^[a-z0-9][a-z0-9-]{0,39}$. A name your client has used, even if deleted, is refused. The default is ENVIRONMENT-N or CLIENT-N, counting from 1 per client and base and skipping used names.")]
+    name: Option<String>,
     #[command(flatten)]
     own: OwnArgs,
     #[arg(
@@ -504,7 +508,7 @@ pub enum Commands {
                       was last used and expires, its kept workspace, and what its last \
                       session used.\n\
                       \n\
-                      hostside show sw-dev-1\n\
+                      hostside show dev-1\n\
                       \n\
                       A sandbox that is not there is a refusal: `hostside: broker_not_found: \
                       ...`, exit 1.",
@@ -618,6 +622,10 @@ pub enum Commands {
                           SIGHUP. A step that fails ends `up` with that step's own status."
     )]
     Up {
+        #[arg(long, value_name = "NAME", value_parser = chosen_name,
+              help = "exact sandbox name (default: ENVIRONMENT-N)",
+              long_help = "Choose an exact sandbox name matching ^[a-z0-9][a-z0-9-]{0,39}$. A name your client has used, even if deleted, is refused. The default is ENVIRONMENT-N, counting from 1 per client and base and skipping used names.")]
+        name: Option<String>,
         #[arg(
             long = "wait",
             value_name = "DURATION",
@@ -689,8 +697,8 @@ pub enum Commands {
                       `--` before a command that starts with `-`; a later `--` stays in the \
                       command's argv.\n\
                       \n\
-                      hostside run sw-dev-1 -- npm test\n\
-                      id=$(hostside run sw-dev-1 --detach -- make -j2); hostside logs sw-dev-1 \"$id\"\n\
+                      hostside run dev-1 -- npm test\n\
+                      id=$(hostside run dev-1 --detach -- make -j2); hostside logs dev-1 \"$id\"\n\
                       \n\
                       Ctrl-C stops the command too, as ssh does: hostside sends it SIGTERM, \
                       says so in one line, and exits 130; a second Ctrl-C just exits. Any \
@@ -720,7 +728,7 @@ pub enum Commands {
             help = "start it and print its id; read it later with logs",
             long_help = "Do not wait for the command or stream its output: print its id at \
                          once, and say on stderr how to follow it: `hostside: c-7 runs \
-                         detached; follow it with: hostside logs sw-dev-1 c-7` (not with \
+                         detached; follow it with: hostside logs dev-1 c-7` (not with \
                          --json). `hostside logs BOX ID` reads it later. A detached command's \
                          refusal is exit 1, as for any other command."
         )]
@@ -745,8 +753,8 @@ pub enum Commands {
                       oom, its signal). With ID, one command in full. Detached commands \
                       and the shell's helper are in the list too.\n\
                       \n\
-                      hostside cmds sw-dev-1\n\
-                      hostside cmds sw-dev-1 c-3",
+                      hostside cmds dev-1\n\
+                      hostside cmds dev-1 c-3",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -771,12 +779,12 @@ pub enum Commands {
                       With no ID, it reads the newest command of the sandbox, the first one \
                       `hostside cmds BOX` lists, exactly as if you had given its id, and says \
                       which on stderr first: `hostside: the newest command is c-7`. A sandbox \
-                      that has run no command is `hostside: sw-dev-1 has run no command`, exit \
+                      that has run no command is `hostside: dev-1 has run no command`, exit \
                       255.\n\
                       \n\
-                      hostside logs sw-dev-1\n\
-                      hostside logs sw-dev-1 c-3 --tail 4K\n\
-                      id=$(hostside run sw-dev-1 --detach -- make -j2); hostside logs sw-dev-1 \"$id\"",
+                      hostside logs dev-1\n\
+                      hostside logs dev-1 c-3 --tail 4K\n\
+                      id=$(hostside run dev-1 --detach -- make -j2); hostside logs dev-1 \"$id\"",
         after_long_help = "Exit status: the command's own; 124 it reached its timeout and was \
                           killed; 127 it could not be started; 255 hostside, the broker or \
                           the stream failed; 2 a usage error."
@@ -816,8 +824,8 @@ pub enum Commands {
                       deleted (a day by default; a notice's logs_until says until when). When \
                       the start was dropped, a line on stderr says so.\n\
                       \n\
-                      hostside console sw-dev-1\n\
-                      hostside console sw-dev-1 --tail 4K",
+                      hostside console dev-1\n\
+                      hostside console dev-1 --tail 4K",
         after_long_help = "Exit status: 0 the console was read whole; 1 the broker refused \
                           (broker_not_found: no such sandbox, or its console's time ran out; \
                           broker_logs_gone: the host dropped it early), could not be reached, \
@@ -846,7 +854,7 @@ pub enum Commands {
                       once it has stopped, the last session's; and for a while after it ends \
                       and is deleted (a day by default; a notice's logs_until says until when).\n\
                       \n\
-                      hostside network sw-dev-1",
+                      hostside network dev-1",
         after_long_help = "Exit status: 0 read; 1 the broker refused (broker_not_found: no such \
                           sandbox, or its time ran out; broker_logs_gone: the host kept no \
                           counts of its last session) or could not be reached; 2 a usage error."
@@ -863,7 +871,7 @@ pub enum Commands {
                       USR2, TERM, CONT, STOP). TERM by default. A kill that reaches nothing \
                       left to kill is not an error.\n\
                       \n\
-                      hostside kill sw-dev-1 c-3 --signal INT",
+                      hostside kill dev-1 c-3 --signal INT",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -902,7 +910,7 @@ pub enum Commands {
                       broker once a second.\n\
                       \n\
                       hostside notices\n\
-                      hostside notices --box sw-dev-1\n\
+                      hostside notices --box dev-1\n\
                       hostside notices --wait 90s\n\
                       hostside notices ack 412 413",
         after_long_help = "Exit status: 0; 1 the broker refused (`ack` of an id that is not \
@@ -952,13 +960,13 @@ pub enum Commands {
                       no short file behind.\n\
                       \n\
                       A copy that succeeds says one line on stderr: `copied 14 files (2.3 \
-                      MiB) to sw-dev-1:/work/sandbox/src`, or `copied 1 file (6 B) to \
+                      MiB) to dev-1:/work/sandbox/src`, or `copied 1 file (6 B) to \
                       ./a.txt` for a file out, `copied 1 file (6 B) to stdout` for a copy out \
                       to `-`. `--json` says nothing.\n\
                       \n\
-                      hostside cp ./src sw-dev-1:/work/sandbox/\n\
-                      hostside cp sw-dev-1:coverage/report.txt .\n\
-                      hostside cp sw-dev-1:out.json - | jq .\n\
+                      hostside cp ./src dev-1:/work/sandbox/\n\
+                      hostside cp dev-1:coverage/report.txt .\n\
+                      hostside cp dev-1:out.json - | jq .\n\
                       \n\
                       Watch for: an upload is refused while the sandbox's profile is \
                       allow-all, is capped by your client's upload cap (`hostside status`), \
@@ -993,10 +1001,10 @@ pub enum Commands {
                       names hosts and your client may not name its own (only a trusted client \
                       may). `--add-allow` is judged the same way.\n\
                       \n\
-                      hostside profile sw-dev-1 deny-all\n\
-                      hostside profile sw-dev-1 github deps-rust\n\
-                      hostside profile sw-dev-1 github --allow api.example.com\n\
-                      hostside profile sw-dev-1 --add-allow files.example.com",
+                      hostside profile dev-1 deny-all\n\
+                      hostside profile dev-1 github deps-rust\n\
+                      hostside profile dev-1 github --allow api.example.com\n\
+                      hostside profile dev-1 --add-allow files.example.com",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -1020,10 +1028,10 @@ pub enum Commands {
                       name the sandbox holds from your client's file or a grant configured \
                       for your client; repeat either, and give both at once if you like.\n\
                       \n\
-                      hostside grants sw-dev-1 --grant net.http --grant fs.write\n\
-                      hostside grants sw-dev-1 --grant-set work\n\
-                      hostside grants sw-dev-1 --no-grants\n\
-                      hostside grants sw-dev-1 --add tracker.write --remove net.http",
+                      hostside grants dev-1 --grant net.http --grant fs.write\n\
+                      hostside grants dev-1 --grant-set work\n\
+                      hostside grants dev-1 --no-grants\n\
+                      hostside grants dev-1 --add tracker.write --remove net.http",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -1041,7 +1049,7 @@ pub enum Commands {
     #[command(
         about = "Renew a running sandbox's own keys",
         long_about = "Looks up the capabilities the running sandbox holds from you in your capabilities file, reads their keys again, and sends them with the definitions as the file has them now. The host takes the keys only if those definitions are the ones the sandbox holds; if one has changed, nothing is renewed, and the way on is hostside stop, then hostside resume. Nothing is asked.\n\n\
-                      hostside renew sw-dev-1",
+                      hostside renew dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused, could not be reached, your capabilities file no longer has a capability the sandbox holds, or a definition changed; 2 a usage error."
     )]
     Renew {
@@ -1077,8 +1085,8 @@ pub enum Commands {
                       by your client's extend cap, as `hostside status` shows it. Clamped to \
                       the extend cap and to what is left of the session's lifetime.\n\
                       \n\
-                      hostside extend sw-dev-1 15m\n\
-                      hostside extend sw-dev-1",
+                      hostside extend dev-1 15m\n\
+                      hostside extend dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused, could not be reached, or its \
                           status names no extend cap (give a DURATION); 2 a usage error."
     )]
@@ -1104,7 +1112,7 @@ pub enum Commands {
                       options choose among the grants it had. A sandbox that was not kept is gone once it \
                       stops, and cannot be resumed. `start` is the same command.\n\
                       \n\
-                      hostside stop sw-dev-1 && hostside resume sw-dev-1 --disk 8G",
+                      hostside stop dev-1 && hostside resume dev-1 --disk 8G",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -1156,7 +1164,7 @@ pub enum Commands {
                       says how many you may protect; they do not count against your kept \
                       sandboxes.\n\
                       \n\
-                      hostside stop sw-dev-1 && hostside protect sw-dev-1",
+                      hostside stop dev-1 && hostside protect dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused (it is not kept, or not \
                           stopped, or you are at your protected limit), or could not be reached; \
                           2 a usage error."
@@ -1174,7 +1182,7 @@ pub enum Commands {
                       (max_persistent 0): the operator's `hostsided control unprotect` lifts it \
                       then. No expiry is restored.\n\
                       \n\
-                      hostside unprotect sw-dev-1",
+                      hostside unprotect dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -1223,7 +1231,7 @@ pub enum Commands {
 
     #[command(
         about = "Stop the sandbox (a kept one keeps its workspace)",
-        long_about = "Stops the sandbox and prints what its session used, as `sw-dev-1 \
+        long_about = "Stops the sandbox and prints what its session used, as `dev-1 \
                       stopped: ran 4m30s, cpu 1.4s, net in 12 KiB, net out 7.4 KiB`. The two \
                       net counts are the bytes the session sent through the host's network \
                       proxy, in and out of the sandbox. A kept sandbox keeps its workspace \
@@ -1231,7 +1239,7 @@ pub enum Commands {
                       again; for one that is not kept the line ends `; not kept: the host \
                       will delete it`.\n\
                       \n\
-                      hostside stop sw-dev-1",
+                      hostside stop dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -1251,9 +1259,9 @@ pub enum Commands {
                       --exclude PATH leaves out additional paths. Fails if the stream exceeds \
                       the sandbox's disk size plus a tenth unless --max-size raises the cap.\n\
                       \n\
-                      hostside stop sw-dev-4\n\
-                      hostside export sw-dev-4 dev.hsb\n\
-                      hostside export sw-dev-4 dev.hsb --with-caches --label why=\"before the trip\" --force",
+                      hostside stop dev-4\n\
+                      hostside export dev-4 dev.hsb\n\
+                      hostside export dev-4 dev.hsb --with-caches --label why=\"before the trip\" --force",
         after_long_help = "Exit status: 0 written; 1 the broker refused, could not be reached, \
                           the sandbox or host could not be exported, or the transfer failed; \
                           2 a usage error; 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (partial \
@@ -1337,7 +1345,7 @@ pub enum Commands {
         long_about = "Deletes the sandbox, stopping it first if it runs, with its workspace; \
                       a kept sandbox's workspace goes too. Nothing is printed.\n\
                       \n\
-                      hostside rm sw-dev-1",
+                      hostside rm dev-1",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
                           usage error."
     )]
@@ -1357,7 +1365,7 @@ pub enum Commands {
                       NAME` prints one and `environment rm NAME` deletes it. Each has its own \
                       help: `hostside environment save --eli5`.\n\
                       \n\
-                      hostside environment save rust-base sw-dev-1\n\
+                      hostside environment save rust-base dev-1\n\
                       hostside environment ls\n\
                       hostside new --environment rust-base",
         after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
@@ -1380,9 +1388,9 @@ pub enum Commands {
                       directory), as git's own. Each has its own help: `hostside git push \
                       --eli5`.\n\
                       \n\
-                      hostside git push sw-dev-1\n\
-                      hostside git -C ~/src push sw-dev-1 feature\n\
-                      hostside git fetch sw-dev-1",
+                      hostside git push dev-1\n\
+                      hostside git -C ~/src push dev-1 feature\n\
+                      hostside git fetch dev-1",
         after_long_help = "Exit status: 0 done, or already up to date; 1 refused (a check of \
                           hostside's, git's in the sandbox, or the broker's), or the broker \
                           could not be reached; 2 a usage error (no subcommand included); 3 git \
@@ -1414,10 +1422,10 @@ pub enum Commands {
                       stream ends. Each connection is logged on stderr (`stream 1: opened`), \
                       and each open one holds one of your client's long-call slots.\n\
                       \n\
-                      hostside run sw-dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1\n\
-                      hostside forward sw-dev-1 8080 &\n\
+                      hostside run dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1\n\
+                      hostside forward dev-1 8080 &\n\
                       curl http://127.0.0.1:8080/\n\
-                      hostside forward sw-dev-1 /work/app.sock --listen-unix /tmp/app.sock\n\
+                      hostside forward dev-1 /work/app.sock --listen-unix /tmp/app.sock\n\
                       \n\
                       Watch for: anyone who can connect to the listener reaches the service, \
                       so --listen-tcp takes loopback addresses alone (127.0.0.1:PORT, \
@@ -1468,7 +1476,7 @@ pub enum Commands {
 
     #[command(
         about = "An interactive terminal in the sandbox (default: bash -l)",
-        long_about = "An interactive terminal in the sandbox, like ssh: CMD (by default \
+        long_about = "An interactive terminal in the sandbox, like ssh. The default Bash prompt shows the sandbox name while HOSTNAME stays sandbox. CMD (by default \
                       `bash -l`) runs on a pseudo-terminal there, with the options given \
                       (--cwd, --env, --sudo, --timeout). Your terminal is in raw mode for \
                       the session, so Ctrl-C, Ctrl-Z, Ctrl-D and the rest go to the sandbox; \
@@ -1476,8 +1484,8 @@ pub enum Commands {
                       `kill -9` excepted: `reset` fixes the terminal then). Type `~.` first \
                       on a line to disconnect; `~~` sends one `~`.\n\
                       \n\
-                      hostside shell sw-dev-1                  bash -l\n\
-                      hostside shell sw-dev-1 --sudo -- htop   any command, on a terminal, as root\n\
+                      hostside shell dev-1                  bash -l\n\
+                      hostside shell dev-1 --sudo -- htop   any command, on a terminal, as root\n\
                       \n\
                       Watch for: it needs a sandbox image built with /usr/local/bin/hostside-pty \
                       (without it, hostside says so and exits 127). That helper is started there as a detached \
@@ -1559,10 +1567,10 @@ pub enum GitCommands {
                       made locally there, with `--history N` commits behind the tip (20 by \
                       default), and checks the branch out.\n\
                       \n\
-                      hostside git push sw-dev-1\n\
-                      hostside git push sw-dev-1 feature\n\
-                      hostside git push sw-dev-1 --history 5\n\
-                      hostside git -C ~/src push sw-dev-1 HEAD:refs/heads/wip\n\
+                      hostside git push dev-1\n\
+                      hostside git push dev-1 feature\n\
+                      hostside git push dev-1 --history 5\n\
+                      hostside git -C ~/src push dev-1 HEAD:refs/heads/wip\n\
                       \n\
                       Watch for: what would overwrite the sandbox's working tree (a modified \
                       tracked file, an untracked file in the way), a push that is not a \
@@ -1623,9 +1631,9 @@ pub enum GitCommands {
                       there and in no directory of the sandbox's. Nothing in the sandbox is \
                       written, at any step.\n\
                       \n\
-                      hostside git fetch sw-dev-1\n\
-                      hostside git fetch sw-dev-1 --uncommitted\n\
-                      hostside git -C ~/src fetch sw-dev-1 feature:from-box\n\
+                      hostside git fetch dev-1\n\
+                      hostside git fetch dev-1 --uncommitted\n\
+                      hostside git -C ~/src fetch dev-1 feature:from-box\n\
                       \n\
                       Watch for: what is not a repository at /work/sandbox, a branch that is \
                       not there, a local branch that is checked out, a fetch that is not a \
@@ -1748,8 +1756,8 @@ pub enum EnvCommands {
                       whether it was made or replaced (`rust-base  build 7  made`); with \
                       --json, the environment as it came.\n\
                       \n\
-                      hostside stop sw-dev-1\n\
-                      hostside environment save rust-base sw-dev-1 --profile deps-rust --mem 1536M\n\
+                      hostside stop dev-1\n\
+                      hostside environment save rust-base dev-1 --profile deps-rust --mem 1536M\n\
                       \n\
                       Watch for: a refusal other than broker_upstream or broker_internal \
                       means this attempt sealed nothing, and the sandbox is as it was and \
@@ -2083,6 +2091,7 @@ pub enum Source {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct New {
+    pub name: Option<String>,
     pub own: OwnArgs,
     pub task: Option<String>,
     pub profiles: Vec<String>,
@@ -2199,7 +2208,7 @@ pub enum Cmd {
     EnvironmentShow { name: String },
     EnvironmentRm { name: String },
     EnvironmentBuild { name: String, dir: std::path::PathBuf, if_changed: bool, wait_ms: Option<u64>, source: Option<std::path::PathBuf>, dry_run: bool, trust: Option<String>, allow_open_key_file: bool },
-    Up { wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, grant: Vec<String>, for_ms: Option<u64>, hold: Vec<String> },
+    Up { name: Option<String>, wait_ms: Option<u64>, task: Option<String>, keep: Option<u64>, no_keep: bool, trust: Option<String>, allow_open_key_file: bool, grant: Vec<String>, for_ms: Option<u64>, hold: Vec<String> },
     GitPush(GitPush),
     GitFetch(GitFetch),
     Forward { name: String, target: Target, listen: Listen },
@@ -2345,6 +2354,14 @@ fn is_environment_name(s: &str) -> bool {
     hostside_client::recipe::is_environment_name(s)
 }
 
+fn chosen_name(s: &str) -> Result<String, String> {
+    if is_environment_name(s) {
+        Ok(s.to_string())
+    } else {
+        Err("a chosen sandbox name must match ^[a-z0-9][a-z0-9-]{0,39}$".into())
+    }
+}
+
 fn environment_name(s: &str) -> Result<String, String> {
     if is_environment_name(s) {
         Ok(s.to_string())
@@ -2357,7 +2374,7 @@ fn environment_name(s: &str) -> Result<String, String> {
 /// rule is `^[A-Za-z0-9_-]+$` and at most 128 characters). Mirrored here, as the task and the
 /// environment names are, and checked by a test against the broker's own. Checked wherever a BOX
 /// is taken, so that a bad one is a usage error before anything is sent.
-fn is_sandbox_name(s: &str) -> bool {
+pub(crate) fn is_sandbox_name(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
@@ -2618,7 +2635,7 @@ impl Commands {
             Commands::Show { name } => Cmd::Show { name },
             Commands::Status => Cmd::Status,
             Commands::New(n) => Cmd::New(n.into_new(m.subcommand_matches("new").expect("new was matched"), root)?),
-            Commands::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } => Cmd::Up { wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, grant, for_ms, hold },
+            Commands::Up { name, wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } => Cmd::Up { name, wait_ms, task, keep: keep_of(keep), no_keep, trust, allow_open_key_file, grant, for_ms, hold },
             Commands::Run { exec, detach, argv } => Cmd::Run(Run { detach, argv, ..exec.into_run() }),
             Commands::Shell { exec, argv } => Cmd::Shell(Run { detach: false, argv, ..exec.into_run() }),
             Commands::Cmds { name, id } => Cmd::Cmds { name, id },
@@ -2731,7 +2748,7 @@ impl NewOpts {
     /// `--environment`, the one that came last wins; and `--rev` or `--depth` goes with `--git` alone, so beside a `--from`
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
-        let NewOpts { own, task, create, no_keep, env, git, rev, depth, from, environment } = self;
+        let NewOpts { name, own, task, create, no_keep, env, git, rev, depth, from, environment } = self;
         let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants } = create;
         let for_ms = grants.for_ms;
         // The source that came last wins: the last place each of the three was given.
@@ -2748,7 +2765,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), for_ms, env, source })
+        Ok(New { name, own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), for_ms, env, source })
     }
 }
 
@@ -3270,10 +3287,18 @@ mod tests {
 
     #[test]
     fn new_and_its_options() {
+        for verb in ["new", "up"] {
+            match cmd(&format!("{verb} --name my-project-1")) {
+                Cmd::New(New { name, .. }) | Cmd::Up { name, .. } => assert_eq!(name.as_deref(), Some("my-project-1")),
+                _ => unreachable!(),
+            }
+            assert!(err(&format!("{verb} --name No")).contains("chosen sandbox name"));
+        }
         let c = cmd("new --task t --profile deps-npm --vcpus 2 --mem 1G --disk 4096 --timeout 30m --grant-set work --env CI=1 --git https://example.com/r --rev main --depth 1");
         assert_eq!(
             c,
             Cmd::New(New {
+                name: None,
                 own: OwnArgs::default(),
                 task: Some("t".into()),
                 profiles: vec!["deps-npm".into()],
@@ -3408,13 +3433,13 @@ mod tests {
 
     #[test]
     fn up_parses() {
-        assert_eq!(cmd("up"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
-        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
-        assert_eq!(cmd("up --keep"), Cmd::Up { wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
-        assert_eq!(cmd("up --keep 2h"), Cmd::Up { wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
-        assert_eq!(cmd("up --no-keep"), Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up"), Cmd::Up { name: None, wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --wait 10m --task review-1"), Cmd::Up { name: None, wait_ms: Some(600_000), task: Some("review-1".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --keep"), Cmd::Up { name: None, wait_ms: None, task: None, keep: Some(0), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --keep 2h"), Cmd::Up { name: None, wait_ms: None, task: None, keep: Some(7_200_000), no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --no-keep"), Cmd::Up { name: None, wait_ms: None, task: None, keep: None, no_keep: true, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
         assert!(err("up --keep --no-keep").contains("cannot be used with"), "{}", err("up --keep --no-keep"));
-        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
+        assert_eq!(cmd("up --task=a --wait=1h"), Cmd::Up { name: None, wait_ms: Some(3_600_000), task: Some("a".into()), keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant: vec![], for_ms: None, hold: vec![] });
         // The task's rule is `new`'s, and so is the wait's.
         assert!(err("up --task Review").contains("a label is 1 to 64 of a-z, 0-9 and -"), "{}", err("up --task Review"));
         assert!(err("up --wait 2h").contains("at most 1h"), "{}", err("up --wait 2h"));
@@ -3434,7 +3459,7 @@ mod tests {
         // A start takes --grant and --hold, and no file (proposal 0016, `R-95`, `R-101`).
         assert_eq!(
             cmd("up --grant a.read --grant b.write --hold c --trust sha256:d --allow-open-key-file"),
-            Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: Some("sha256:d".into()), allow_open_key_file: true, grant: vec!["a.read".into(), "b.write".into()], for_ms: None, hold: vec!["c".into()] }
+            Cmd::Up { name: None, wait_ms: None, task: None, keep: None, no_keep: false, trust: Some("sha256:d".into()), allow_open_key_file: true, grant: vec!["a.read".into(), "b.write".into()], for_ms: None, hold: vec!["c".into()] }
         );
         for line in ["new --own caps.toml", "resume sw-a-1 --own caps.toml", "renew sw-a-1 --own caps.toml", "up --own caps.toml"] {
             assert!(err(line).contains("unexpected argument '--own'"), "{line}: {}", err(line));

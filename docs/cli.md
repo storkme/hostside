@@ -234,6 +234,14 @@ With `--json` each prints one object. No key source is run for it and no key is 
 
 ## Commands
 
+Use `hostside up --name review` or `hostside new --name review` to choose
+an exact name matching `^[a-z0-9][a-z0-9-]{0,39}$`. A name your client has
+used is refused even after deletion. Other clients may use the same name.
+By default `up` and `new --environment my-project` use the environment
+name and a number, for example `my-project-1`. Other creates, including
+`new --from` and imports, use your client name and a number. Each client
+counts from 1 for each base and skips used names. Existing names still work.
+
 A BOX is a sandbox's name: 1 to 128 of the letters, digits, `-` and `_` (the
 broker's rule). Any other is a usage error, exit 2, before anything is sent:
 the line on stderr shows what was given, its first 40 characters, and says
@@ -323,13 +331,13 @@ under disk pressure (SPEC.md, *Sweep*).
 ```sh
 hostside ls
 hostside ls -q
-hostside show sw-dev-1
+hostside show dev-1
 ```
 
 `show`'s `base image` line is the image the sandbox last booted on, which
 can be another than the host's now; it is left out when the broker has none.
 
-**`new`**: creates a sandbox, waits until it runs, and prints its name, so
+**`new [--name NAME]`**: creates a sandbox, waits until it runs, and prints its name, so
 `box=$(hostside new)` works. Unless `--json` is given, it prints one line on stderr: when the
 session ends, whether the workspace is kept, and its effective expiry after stopping. `--task TEXT` (a label of yours: 1 to 64 of `a-z`,
 `0-9` and `-`, the broker's rule; hostside checks it, so any other is a usage
@@ -431,7 +439,7 @@ default's network (its profiles and its hosts go together).
 `--disk` is at least the environment's size: a larger one grows the copy, a smaller one is `broker_bad_request`. An environment you do
 not have is `broker_not_found`.
 
-**`up [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep] [--grant NAME]... [--for DURATION] [--hold NAME]... [--trust DIGEST] [--allow-open-key-file]`**: from a git checkout, a workspace
+**`up [--name NAME] [--wait DURATION] [--task TEXT] [--keep [DURATION]] [--no-keep] [--grant NAME]... [--for DURATION] [--hold NAME]... [--trust DIGEST] [--allow-open-key-file]`**: from a git checkout, a workspace
 with the checkout's commit in it, in one command. Run it inside a checkout
 whose top holds `.hostside/env/recipe.toml` ([recipes.md](recipes.md)). In
 order, each step the command of that name, by the same code:
@@ -543,14 +551,14 @@ order, each step the command of that name, by the same code:
    (`main` for a detached `HEAD`), so the workspace has the branch checked out
    at `/work/sandbox` with the commit in it. The push's result is on one line on stderr.
 6. The sandbox's name on stdout, one line (so `box=$(hostside up)` works),
-   and last on stderr `hostside shell sw-dev-12`.
+   and last on stderr `hostside shell dev-12`.
 
    Where an earlier `up` in this checkout, on this host, made a sandbox that
    can still be gone back to, one line comes just before that last one, naming
    the newest and saying how many others there are: `hostside: this checkout
-   already has sw-dev-3 (running): hostside shell sw-dev-3`, or `hostside:
-   this checkout already has sw-dev-3 (stopped) and 1 other: hostside resume
-   sw-dev-3 && hostside shell sw-dev-3` (with `--sock` in the commands when
+   already has dev-3 (running): hostside shell dev-3`, or `hostside:
+   this checkout already has dev-3 (stopped) and 1 other: hostside resume
+   dev-3 && hostside shell dev-3` (with `--sock` in the commands when
    `up` was given it). A stopped sandbox counts only if it is kept, and
    neither held nor protected. `up` still makes the new one. It remembers what
    it made in `sandboxes-made`, beside the trusted-capabilities file
@@ -571,8 +579,8 @@ from the commit; the sandbox has the commit, without it`).
 If a step fails, `up` ends with that step's own exit status and prints no name
 on stdout. When it fails after the sandbox was made (the push), the sandbox is
 left as it is and the line says so: `hostside: the push did not end well;
-sw-dev-12 was made and is left as it is (hostside show sw-dev-12; hostside rm
-sw-dev-12 deletes it)`. `up` deletes nothing. The exit statuses are the
+dev-12 was made and is left as it is (hostside show dev-12; hostside rm
+dev-12 deletes it)`. `up` deletes nothing. The exit statuses are the
 steps': 0 up; 1 the broker refused a step or could not be reached, or a check
 of the build failed; 2 a usage error, or what step 1 and 2 refuse, another project's
 environment (step 3), or a recipe the build refuses; 3 a command of the build, or git, ended without success;
@@ -589,7 +597,7 @@ BOX`, and hints:
 ```json
 {"outcome": "failed", "step": "push",
  "environment": {"name": "dev", "build": 43, "…": "as environment build --json"},
- "sandbox": {"name": "sw-dev-12", "status": "running", "…": "as new --json"},
+ "sandbox": {"name": "dev-12", "status": "running", "…": "as new --json"},
  "push": {"outcome": "failed", "…": "as git push --json"}}
 ```
 
@@ -624,7 +632,7 @@ exit 255.
 When the command itself ends with a non-zero exit and the sandbox's count of
 refused connections rose while it ran, `run` adds one line on stderr after
 the command's output: `hostside: 3 connections were refused while this ran;
-hostside network sw-dev-1 lists them` (`1 connection was refused` for one).
+hostside network dev-1 lists them` (`1 connection was refused` for one).
 It reads the counts `hostside network` shows once before the command starts
 and once after it fails, each read given 2 s: if either does not answer in
 time or is refused, nothing is said and the exit status is the command's, as
@@ -645,13 +653,13 @@ added with `--json`.
 
 With `--detach`, stdout is the command's id and nothing else, so `id=$(hostside
 run BOX --detach -- CMD)` holds the id. One line on stderr follows it:
-`hostside: c-7 runs detached; follow it with: hostside logs sw-dev-1 c-7`.
+`hostside: c-7 runs detached; follow it with: hostside logs dev-1 c-7`.
 It is said whether or not stderr is a terminal, and not with `--json`, as the
 refused-connections line above.
 
 ```sh
-hostside run sw-dev-1 -- npm test
-hostside run sw-dev-1 --sudo --env DEBIAN_FRONTEND=noninteractive -- apt-get install -y jq
+hostside run dev-1 -- npm test
+hostside run dev-1 --sudo --env DEBIAN_FRONTEND=noninteractive -- apt-get install -y jq
 ```
 
 Ctrl-C stops the command too, as ssh does: hostside sends it SIGTERM, waits
@@ -683,15 +691,15 @@ detached commands are in that list too), and does exactly what it does when
 that id is given: `--tail`, `--no-follow` and the exit status are the same.
 First it says one line on stderr, `hostside: the newest command is c-7` (the
 real id; also with `--json`, where it is the only place the id is said). A
-sandbox that has run no command is `hostside: sw-dev-1 has run no command`,
+sandbox that has run no command is `hostside: dev-1 has run no command`,
 exit 255.
 
 ```sh
-id=$(hostside run sw-dev-1 --detach -- make -j2)
-hostside logs sw-dev-1 "$id" --tail 4K
-hostside logs sw-dev-1
-hostside logs sw-dev-1 "$id" --no-follow
-hostside kill sw-dev-1 "$id" --signal INT
+id=$(hostside run dev-1 --detach -- make -j2)
+hostside logs dev-1 "$id" --tail 4K
+hostside logs dev-1
+hostside logs dev-1 "$id" --no-follow
+hostside kill dev-1 "$id" --signal INT
 ```
 
 **`console BOX [--tail SIZE]`**: the sandbox's serial console, as the host
@@ -709,7 +717,7 @@ for them was full) is `broker_logs_gone`. Exit 0, or 1 for a refusal or a
 stream that broke (SPEC.md, *The console*).
 
 ```sh
-hostside console sw-dev-1 --tail 4K
+hostside console dev-1 --tail 4K
 ```
 
 **`network BOX`**: what the sandbox's session asked of the network, as the
@@ -738,7 +746,7 @@ running session: no names asked for, no capabilities called`), without the
 line about what the counts cover.
 
 ```
-$ hostside network sw-dev-1
+$ hostside network dev-1
 NAME                GRANTED  REFUSED
 (others)            0        not_allowed 12
 pastebin.com        0        not_allowed 3
@@ -774,7 +782,7 @@ hostside asks it once a second. `ack` takes no `--box`. Exit 0, or 1 for a refus
 
 ```sh
 hostside notices
-hostside notices --box sw-dev-1
+hostside notices --box dev-1
 hostside notices --wait 90s
 hostside notices ack 412 413
 ```
@@ -801,8 +809,8 @@ hostside notices ack 412 413
 - `-` is stdin (read whole) or stdout.
 
 A copy that succeeds says one line on stderr, in one form: `copied 14 files
-(2.3 MiB) to sw-dev-1:/work/sandbox/src` for a directory in (the files counted
-before compression), `copied 1 file (4 B) to sw-dev-1:/work/sandbox/a.txt` for
+(2.3 MiB) to dev-1:/work/sandbox/src` for a directory in (the files counted
+before compression), `copied 1 file (4 B) to dev-1:/work/sandbox/a.txt` for
 a file or stdin in, and `copied 1 file (6 B) to ./a.txt` for a file out (the
 local path it was written to, or `copied 1 file (6 B) to stdout` for a copy
 out to `-`: the line is on stderr, so the bytes on stdout are untouched);
@@ -811,9 +819,9 @@ or a broken pipe) is dropped: it comes after the copy, the delete or the
 command, and never changes the exit status.
 
 ```sh
-hostside cp ./src sw-dev-1:/work/sandbox/
-hostside cp sw-dev-1:coverage/report.txt .
-hostside cp sw-dev-1:out.json - | jq .
+hostside cp ./src dev-1:/work/sandbox/
+hostside cp dev-1:coverage/report.txt .
+hostside cp dev-1:out.json - | jq .
 ```
 
 **`profile BOX [PROFILE...] [--allow HOST...]`** (or `profile BOX --add-allow HOST...`), **`grants BOX ...`**,
@@ -830,9 +838,9 @@ them (at least one `PROFILE`, `--allow` or `--add-allow`; `--allow` alone is
 deny-all` closes everything. `--add-allow HOST` (repeated) keeps the profiles
 and hosts of its own the sandbox has and adds these; with a `PROFILE` or
 `--allow` it is a usage error (exit 2). The broker judges the result as any
-profile change. After the sandbox line, stderr says `hostside: sw-dev-1: added
+profile change. After the sandbox line, stderr says `hostside: dev-1: added
 to its own hosts: files.example.com`, and for a name that was among them
-`hostside: sw-dev-1: already among its own hosts: api.example.com` (exit 0).
+`hostside: dev-1: already among its own hosts: api.example.com` (exit 0).
 A host a profile already allows is added to its own all the same.
 `--add-allow` reads the sandbox, then writes: a change another command makes
 in between is written over. The capability grants (`--grant NAME`, repeated, or
@@ -843,26 +851,26 @@ status` shows it; clamped to the extend cap and to what is left of the
 session's lifetime). A trusted client with no extend cap of its own gives a
 `DURATION` (with none, hostside says the status names no extend cap), and
 one past the host's session length is refused, naming it. Each prints one line, the sandbox as it now is
-(`sw-dev-1 running, profile deps-rust+github, session ends in …`): its name,
+(`dev-1 running, profile deps-rust+github, session ends in …`): its name,
 status, profile (several joined by `+`, then its own hosts, each after
 a `+`), grants (a name with a time limit followed by `(until HH:MM)`, your
-local time: `sw-dev-12 running, grants tracker.read (host), tracker.write (host)
+local time: `dev-12 running, grants tracker.read (host), tracker.write (host)
 (until 14:07)`) and expiry. When a `profile` change, with `--allow` or without,
 took away hosts of its own the sandbox had, a second line on stderr names
-them: `hostside: sw-dev-1: taken from its own hosts: api.example.com;
+them: `hostside: dev-1: taken from its own hosts: api.example.com;
 --add-allow puts them back`. `resume`,
 `protect` and `unprotect` print the same line.
 
 ```sh
-hostside profile sw-dev-1 deny-all
-hostside profile sw-dev-1 deps-rust github
-hostside profile sw-dev-1 github --allow api.example.com
-hostside profile sw-dev-1 --add-allow files.example.com
-hostside extend sw-dev-1 15m
+hostside profile dev-1 deny-all
+hostside profile dev-1 deps-rust github
+hostside profile dev-1 github --allow api.example.com
+hostside profile dev-1 --add-allow files.example.com
+hostside extend dev-1 15m
 ```
 
 **`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the
-session used, as `sw-dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net
+session used, as `dev-1 stopped: ran 4m30s, cpu 1.4s, memory at most 612 MiB, net
 in 12 KiB, net out 7.4 KiB`, where the memory is the most it needed at once,
 cached files left out, and is not there when the host does not know it (a line on stderr then
 advises on `--mem` in two clear cases, and not with `--json`: the session came within a
@@ -882,11 +890,11 @@ DURATION` waits for running or capacity room with the same syntax and
 two-second stderr line as `new --wait`; the grant
 options select among those it had, and `--for DURATION` limits the `--grant`
 names as for `new`), and delete it with its workspace. A
-successful `rm` says `deleted sw-dev-1` on stderr (nothing with `--json`).
+successful `rm` says `deleted dev-1` on stderr (nothing with `--json`).
 
 ```sh
-hostside stop sw-dev-1 && hostside resume sw-dev-1
-hostside rm sw-dev-1
+hostside stop dev-1 && hostside resume dev-1
+hostside rm dev-1
 ```
 
 **`protect BOX`**, **`unprotect BOX`**: protect a stopped kept sandbox as a
@@ -900,9 +908,9 @@ kept-sandbox limit; unprotecting one needs a place among the kept (with none all
 the one line `changed` prints, with `protected` at its end while it is.
 
 ```sh
-hostside stop sw-dev-1 && hostside protect sw-dev-1
-hostside new --from sw-dev-1
-hostside unprotect sw-dev-1
+hostside stop dev-1 && hostside protect dev-1
+hostside new --from dev-1
+hostside unprotect dev-1
 ```
 
 **`drain [--for DURATION] [--reason TEXT] [--wait]`**, **`drain --off`**: the
@@ -941,9 +949,9 @@ hostside drain --off     # HOSTSIDE_CONTROL_SOCK is set
 **`export BOX FILE [--with-caches] [--exclude PATH]... [--label NAME=VALUE]... [--force] [--max-size SIZE]`** and **`import FILE [--profile NAME]... [--allow HOST]... [--grant NAME]... [--grant-set NAME] [--no-grants] [--for DURATION] [--vcpus N] [--mem SIZE] [--disk SIZE] [--timeout DURATION] [--keep [DURATION]] [--wait DURATION]`**: move a kept sandbox's workspace and root overlay changes between hosts as a single local bundle file (`.hsb`, gzip-compressed PAX tar, mode `0600`), carrying uncommitted work, coding-agent logs and installed packages. [moving.md](moving.md) is the walk through it.
 
 ```console
-$ hostside stop sw-dev-4
-$ hostside export sw-dev-4 dev.hsb
-sw-dev-4: 1.6 GiB in 42,552 files; left out 610 MiB (/work/.cargo/registry, ...)
+$ hostside stop dev-4
+$ hostside export dev-4 dev.hsb
+dev-4: 1.6 GiB in 42,552 files; left out 610 MiB (/work/.cargo/registry, ...)
 largest: /work/sandbox 700 MiB, /work/.cache/ms-playwright 400 MiB
 wrote dev.hsb, 575 MiB. It holds this sandbox's files and agent logs: keep it private.
 ```
@@ -952,9 +960,9 @@ then, against the other host:
 
 ```console
 $ hostside import dev.hsb --profile deps-npm
-sw-dev-1: imported from sw-dev-4 (exported 2026-12-22, hostside 0.4.0, x86_64)
+dev-1: imported from dev-4 (exported 2026-12-22, hostside 0.4.0, x86_64)
 it was used with the grant gh.read, which this sandbox does not have
-stopped; start it with: hostside resume sw-dev-1
+stopped; start it with: hostside resume dev-1
 ```
 
 - **Export** requires a stopped, kept, unprotected, unheld sandbox whose broker reports non-null `arch` and `base` (0.4.0+) and whose own last-boot `base` is recorded (otherwise it refuses: `it has not run since the host was upgraded; run it once, stop it, and export again`). An existing `FILE` is refused before anything starts unless `--force` is given, and `FILE`'s directory must be writable. The CLI resumes the sandbox (without sending client-own capabilities or changing its stored timeout), runs `/usr/local/bin/hostside-bundle pack` as root over a `/stream` socket under `/run/bundle-<random>/s`, writes `FILE.part` (`0600`, `O_EXCL`; an old `0600` regular `.part` of yours is replaced), hashes as it writes, verifies the byte count and SHA-256 against the helper's summary line, syncs, renames `FILE.part` to `FILE`, syncs the directory, and stops the sandbox. Default caches (cargo, npm, pip, apt and Rust `target` directories under `/work/sandbox`) are left out unless `--with-caches` is passed; `--exclude PATH` (plain absolute guest path, repeated; `/`, `/work` and `/work/.sb` are refused) leaves out additional paths; `--label NAME=VALUE` (repeated) records user labels in the manifest; `--max-size SIZE` overrides the default transfer cap of the sandbox's disk size plus a tenth. Any failure or Ctrl-C removes `FILE.part` and stops the sandbox again (leaving an existing `FILE` untouched).
@@ -1025,8 +1033,8 @@ is the same, and what hostside prints keeps the word `environment`.
 the broker refused, or could not be reached; 2 a usage error.
 
 ```sh
-hostside stop sw-dev-1
-hostside environment save rust-base sw-dev-1 --profile deps-rust --mem 1536M
+hostside stop dev-1
+hostside environment save rust-base dev-1 --profile deps-rust --mem 1536M
 hostside environment ls
 hostside new --environment rust-base
 hostside environment rm rust-base
@@ -1250,8 +1258,8 @@ create's answer ends `create`, and `upload` begins with it. In order:
    (`unknown`): a sandbox may
    have been made (`hostside ls`; no build uses it, and it goes at its
    expiry once it stops), and building again is the remedy. Then `hostside:
-   building rust-web in sw-dev-14`, and with `from`, `hostside: building
-   rust-web in sw-dev-14, on rust-base@7` (the build the create copied).
+   building rust-web in dev-14`, and with `from`, `hostside: building
+   rust-web in rust-base-14, on rust-base@7` (the build the create copied).
 5. **The script.** Every command of a build is `POST …/commands` with
    `{"command", "args", "cwd": "/work", "sudo": true, "detach": true}` and no
    `timeout_ms`: the session's `timeout` bounds it, and ends it `lost`.
@@ -1289,7 +1297,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    Then it removes `/work/.recipe` (the same `rm`, `remove`), which must
    succeed by the same rule; stops the sandbox (`POST …/stop`, `stop`),
    whose answer must have `status` `stopped` (`hostside: stopped
-   sw-dev-14`); and sends the `PUT` (`put`) with `[sandbox]` as `sandbox`
+   dev-14`); and sends the `PUT` (`put`) with `[sandbox]` as `sandbox`
    and the digest as `recipe`. Its answer is the one line on stdout, as
    `save`'s: `rust-web  build 8  made`, or `replaced`.
 7. **Failure.** Anything else in steps 5 and 6 fails the build, and no
@@ -1299,7 +1307,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
      `removing /work/.recipe` in its place:
      1. `status` `lost`: `hostside: setup.sh was lost: the session ended
         under it (its timeout, a stop, a crash, or the host out of memory:
-        hostside console sw-dev-14)`;
+        hostside console dev-14)`;
      2. `timed_out`: `hostside: setup.sh reached its timeout` (hostside
         sends none, so this holds only for a command the broker timed out
         on its own);
@@ -1322,7 +1330,7 @@ create's answer ends `create`, and `upload` begins with it. In order:
    - the stop of step 6 answered with `status` `gone` (the runner no longer
      has the guest), or refused `broker_not_found` (the guest found gone as
      the stop ran, or the sandbox deleted: SPEC.md, *Refusals*), exit 1
-     (`refused`): `hostside: sw-dev-14 is gone; nothing is kept`, with `kept`
+     (`refused`): `hostside: dev-14 is gone; nothing is kept`, with `kept`
      and `expires_at` `null`, and for `broker_not_found` that refusal in
      `error`.
 
@@ -1331,22 +1339,22 @@ create's answer ends `create`, and `upload` begins with it. In order:
    session still runs), and says what is left from its answer:
 
    ```
-   hostside: the build failed; sw-dev-14 is kept, stopped (expires in 24h)
-   hostside: look at it:     hostside resume sw-dev-14
-   hostside: its log:        hostside resume sw-dev-14 && hostside logs sw-dev-14 c-2
-   hostside: finish it:      hostside environment save rust-web sw-dev-14 --profile deps-rust --mem 1536M --keep 7d
-   hostside: or delete it:   hostside rm sw-dev-14
+   hostside: the build failed; dev-14 is kept, stopped (expires in 24h)
+   hostside: look at it:     hostside resume dev-14
+   hostside: its log:        hostside resume dev-14 && hostside logs dev-14 c-2
+   hostside: finish it:      hostside environment save rust-web dev-14 --profile deps-rust --mem 1536M --keep 7d
+   hostside: or delete it:   hostside rm dev-14
    ```
 
    That is for `status` `stopped`, its expiry the answer's
    `snapshot.expires_at` (`no expiry` when it has none). For `gone`, or a
    refusal `broker_not_found`, which says the same of the sandbox, the
-   one line `hostside: the build failed, and sw-dev-14 is gone; nothing is
+   one line `hostside: the build failed, and dev-14 is gone; nothing is
    kept`, with `kept` and `expires_at` `null`; `error` stays the failure's.
    For a stop refused otherwise, not answered, or whose connection could
    not be made, this one or step 6's, the
-   first line is `hostside: the build failed; sw-dev-14 is kept, and may
-   still run: hostside stop sw-dev-14`, and the rest as above. Step 6's stop
+   first line is `hostside: the build failed; dev-14 is kept, and may
+   still run: hostside stop dev-14`, and the rest as above. Step 6's stop
    answered `gone` or `broker_not_found` has its one line above and nothing
    more. The exit is the failure's.
 
@@ -1394,7 +1402,7 @@ always was: `hostside: environment rust-web  build 8  replaced  built in
 script's last 20 lines are printed in full (escaped, not dimmed), then the
 failure's lines as step 7 prints them; the rest of the script's output is on
 the kept sandbox's log, and the `its log` line names how to read it
-(`hostside logs sw-dev-14 c-2`). On a signal the status only comes down, and
+(`hostside logs dev-14 c-2`). On a signal the status only comes down, and
 the interrupt's lines follow as *Ctrl-C* says. On a pipe (a CI, a test),
 none of this: every line as it comes, as it always was, and the first-build
 line with it.
@@ -1408,14 +1416,14 @@ refusal's line, then:
 - `broker_upstream` or `broker_internal`, exit 4 (`unknown`): the sandbox's disk may be
   sealed without the environment made, and a sealed one will not resume
   (`broker_refused`). `hostside: the environment may not be saved;
-  sw-dev-14 is kept, and its disk may be sealed`, then the `finish it`
+  dev-14 is kept, and its disk may be sealed`, then the `finish it`
   line (the `PUT` sent again finishes it, since sealing a sealed guest
   succeeds) and the `or delete it` line, with no `look at it` or `its log`.
 - `broker_not_owner`, exit 1 (`refused`): the sandbox is no longer a kept one of yours
-  with a guest. `hostside: the environment was not saved, and sw-dev-14 is
+  with a guest. `hostside: the environment was not saved, and dev-14 is
   no longer yours to keep (hostside ls)`, and nothing more.
 - any other refusal, exit 1 (`refused`): it left the sandbox as it was (SPEC.md, *A
-  failure*). `hostside: the environment was not saved; sw-dev-14 is kept,
+  failure*). `hostside: the environment was not saved; dev-14 is kept,
   stopped (expires in 24h)`, its expiry from step 6's stop, and the other
   lines of step 7.
 
@@ -1447,7 +1455,7 @@ as no answer. The broker answers the second after the first has ended
   line, and the sandbox kept as for any other refusal (*A refused `PUT`*);
 - no answer either, with one try sent: exit 4 (`unknown`), with `hostside:
   the broker did not answer the save twice; it may have landed: hostside
-  environment show rust-web names sw-dev-14 on its made from line if it
+  environment show rust-web names dev-14 on its made from line if it
   did`, then `hostside: if it did not, finish it:` with the `save` line.
 
 **Ctrl-C** (or SIGTERM, or SIGHUP), exit 130 (`interrupted`) each time.
@@ -1469,7 +1477,7 @@ signal came, and `kept` says what may be left:
 - with the `PUT` sent and not answered (`step` `put`, `kept` `null`, as
   not known): at once, `hostside: interrupted
   during the save, which runs to its end without hostside: hostside
-  environment show rust-web names sw-dev-14 on its made from line if it
+  environment show rust-web names dev-14 on its made from line if it
   landed`.
 
 So under `interrupted`, `step` `create` or `put` is a call in flight whose
@@ -1517,7 +1525,7 @@ On every failure but a usage error it has one object, with every key
 always there:
 
 ```json
-{"outcome": "failed", "kept": "sw-dev-14", "step": "setup",
+{"outcome": "failed", "kept": "dev-14", "step": "setup",
  "recipe": "369b72807037306b763f101e6e0ce70bc46cb04491998ee95ab0fabf559a2899",
  "expires_at": "2026-12-13T16:20:00Z",
  "command": {"id": "c-2", "status": "finished", "exit_code": 3, "…": "its object"},
@@ -1958,8 +1966,8 @@ fails is logged on stderr (`hostside forward: stream 1: refused: ...`) and
 the listener goes on. Ctrl-C (or SIGTERM, or SIGHUP) stops it, exit 0.
 
 ```sh
-hostside run sw-dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1
-hostside forward sw-dev-1 8080 &
+hostside run dev-1 --detach -- python3 -m http.server 8080 --bind 127.0.0.1
+hostside forward dev-1 8080 &
 curl http://127.0.0.1:8080/
 ```
 
@@ -2016,9 +2024,17 @@ in one.
 
 ## The shell
 
+The default Bash prompt shows the current sandbox, for example
+`sandbox@my-project-1:/work/sandbox$`, and so does a root shell's
+(`my-project-1:/work/sandbox#`). The guest hostname stays `sandbox`. The
+CLI sets the stock prompt to the name through the shell's environment, so a
+nested shell has it too; a `PS1` or `PROMPT_COMMAND` of your own wins, custom
+prompts and shell files are left alone, and nothing is written in the
+workspace. Copies and imports show their own names.
+
 ```sh
-hostside shell sw-dev-1                  # bash -l
-hostside shell sw-dev-1 --sudo -- htop   # any command, on a terminal, as root
+hostside shell dev-1                  # bash -l
+hostside shell dev-1 --sudo -- htop   # any command, on a terminal, as root
 ```
 
 `hostside shell BOX [--cwd DIR] [--env NAME=VALUE]... [--sudo] [--timeout

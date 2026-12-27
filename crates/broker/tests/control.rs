@@ -1209,3 +1209,54 @@ async fn the_admin_shows_environments() {
     assert!(t.contains(&format!("environment rust-web build {}, replaced build {}", e2["build"], e["build"])), "{t}");
     assert!(t.contains(&format!("environment rust-web build {} (by control)", e2["build"])), "{t}");
 }
+
+#[tokio::test]
+async fn one_spelling_two_owners() {
+    let h = start_ctl().await;
+    let a = "assistant";
+    let b = "chatbot-a";
+    for client in [a, b] {
+        assert_eq!(h.create(client, json!({"name":"shared","persistent":true,"profile":"deps-npm"})).await, "shared");
+    }
+    for bad in [json!({"client":null}), json!({"client":"assistant","extra":true}), json!([])] {
+        assert_eq!(h.ctl("POST", &ctl("/shared/stop"), Some(bad)).await.status, 400);
+    }
+    let path = "/v1/sandboxes/shared/commands";
+    let sent = h.call(a, "POST", path, Some(json!({"command":"echo","args":["private"]}))).await;
+    assert_eq!(sent.status, 200);
+    assert_eq!(h.call(a, "GET", path, None).await.json()["commands"][0]["id"], "c-1");
+    assert_eq!(h.call(b, "GET", path, None).await.json()["commands"], json!([]));
+    assert_eq!(h.call(b, "GET", &format!("{path}/c-1"), None).await.status, 404);
+    for op in ["revoke", "stop", "release", "unprotect"] {
+        let uri = ctl(&format!("/shared/{op}"));
+        let refused = h.ctl("POST", &uri, None).await;
+        assert_eq!(refused.status, 409);
+        let msg = refused.json()["error"]["message"].as_str().unwrap().to_string();
+        assert!(msg.contains(a) && msg.contains(b), "{msg}");
+        assert_eq!(h.ctl("POST", &uri, Some(json!({"client":"unknown"}))).await.status, 404);
+        let target = h.ctl("POST", &uri, Some(json!({"client":a}))).await;
+        assert_eq!(target.status, 200, "{op}: {}", target.json());
+        assert_eq!(target.json()["client"], a);
+    }
+    let untouched = h.call(b, "GET", "/v1/sandboxes/shared", None).await.json();
+    assert_eq!(untouched["status"], "running");
+    assert_eq!(untouched["profile"], "deps-npm");
+    let notes = h.call(a, "GET", "/v1/notices", None).await.json();
+    assert!(notes["notices"].as_array().unwrap().iter().any(|n| n["sandbox"] == "shared"));
+    assert_eq!(h.call(b, "GET", "/v1/notices", None).await.json()["notices"], json!([]));
+    let audit = |client| hostsided::admin::query(&h.db(), client, Some("shared"), None, None).unwrap();
+    assert_eq!(audit(None).len(), audit(Some(a)).len() + audit(Some(b)).len());
+    assert!(audit(Some(a)).iter().any(|r| r.kind == "command"));
+    assert!(!audit(Some(b)).iter().any(|r| r.kind == "command"));
+    // One owner's gone: the bare name stays ambiguous, naming both, and never
+    // turns to the client that still has it.
+    assert_eq!(h.call(a, "DELETE", "/v1/sandboxes/shared", None).await.status, 204);
+    let refused = h.ctl("POST", &ctl("/shared/stop"), None).await;
+    assert_eq!(refused.status, 409);
+    let msg = refused.json()["error"]["message"].as_str().unwrap().to_string();
+    assert!(msg.contains(a) && msg.contains(b), "{msg}");
+    assert_eq!(h.ctl("POST", &ctl("/shared/stop"), Some(json!({"client":a}))).await.status, 409, "deleted");
+    let args = ["stop", "shared", "--client", b, "--socket", h.csock().to_str().unwrap()]
+        .map(String::from);
+    assert!(hostsided::control::cli(&args).await.unwrap().contains("stopped"));
+}

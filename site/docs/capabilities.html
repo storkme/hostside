@@ -149,7 +149,7 @@
 <p><code>GET /_grants</code> lists the sandbox's capabilities, how to call each, its limits and what has been used today. It is a good first thing to show a model: the answer is the tool list.</p>
 <pre tabindex="0"><code class="language-sh">curl --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_CAP_SOCK</span><span class="hl-string">"</span> http://cap/_grants
 <span class="hl-punct">{</span><span class="hl-string">"caller"</span>: <span class="hl-string">"vm"</span>, <span class="hl-string">"client"</span>: <span class="hl-string">"mybot"</span>,
- <span class="hl-string">"sandbox"</span>: <span class="hl-string">"sw-mybot-1"</span>, <span class="hl-string">"session"</span>: <span class="hl-string">"s-91"</span>,
+ <span class="hl-string">"sandbox"</span>: <span class="hl-string">"mybot-1"</span>, <span class="hl-string">"session"</span>: <span class="hl-string">"s-91"</span>,
  <span class="hl-string">"capabilities"</span>: <span class="hl-punct">{</span>
    <span class="hl-string">"notes.read"</span>: <span class="hl-punct">{</span>
      <span class="hl-string">"kind"</span>: <span class="hl-string">"backend"</span>,
@@ -268,13 +268,13 @@ git push origin HEAD:bot/fix-123
 <pre tabindex="0"><code class="language-sh">b -X POST http://broker/v1/sandboxes <span class="hl-punct">\</span>
   -d <span class="hl-string">'{"grant_set": "author"}'</span>
 
-b -X PUT http://broker/v1/sandboxes/sw-mybot-1/grants <span class="hl-punct">\</span>
+b -X PUT http://broker/v1/sandboxes/mybot-1/grants <span class="hl-punct">\</span>
   -d <span class="hl-string">'{"grants": ["git.fetch"]}'</span>
 </code></pre>
 <h3 id="taking-them-away">Taking them away</h3>
 <p>Dropping a grant ends the calls that were using it. They are cut mid-stream, not left to finish. An operator can also revoke a sandbox from outside the client: its network goes to none and its grants to nothing, and that sandbox can never be widened again.</p>
 <pre tabindex="0"><code class="language-sh">hostsided control ls
-hostsided control revoke sw-mybot-1
+hostsided control revoke mybot-1 --client mybot
 </code></pre>
 <h2 id="a-tool-of-your-own">A tool of your own</h2>
 <p>A tool is an HTTP/1.1 server on a Unix socket, in any language, in any repository. <a href="https://github.com/storkme/hostside/blob/main/scripts/cap_tool.py">scripts/cap_tool.py</a> is a complete one in a page. Adding one is a menu entry and a grant; nothing in the broker, the runner or the gateway changes.</p>
@@ -284,7 +284,7 @@ hostsided control revoke sw-mybot-1
 <li><strong>Decide what this sandbox may touch.</strong> The gateway has checked the grant, the method, the path prefix, the sizes and the counts. The meaning is yours. A tool that decides nothing by who is calling gives every holder the same reach.</li>
 <li><strong>Be a leaf.</strong> Answer with a length or chunked, stay bounded, and never call back into the sandbox that called you.</li>
 </ol>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>header the gateway sets</th><th>value</th></tr></thead><tbody><tr><td><code>Capability-Name</code></td><td>the capability called</td></tr><tr><td><code>Capability-Client</code></td><td>the client</td></tr><tr><td><code>Capability-Caller</code></td><td><code>vm</code>, or <code>host</code> for a client on the host</td></tr><tr><td><code>Capability-Sandbox</code></td><td>the sandbox's name</td></tr><tr><td><code>Capability-Session</code></td><td>its current session</td></tr><tr><td><code>Capability-Scope</code></td><td>the grant's scope, as JSON; yours to interpret</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>header the gateway sets</th><th>value</th></tr></thead><tbody><tr><td><code>Capability-Name</code></td><td>the capability called</td></tr><tr><td><code>Capability-Client</code></td><td>the client</td></tr><tr><td><code>Capability-Caller</code></td><td><code>vm</code>, or <code>host</code> for a client on the host</td></tr><tr><td><code>Capability-Sandbox</code></td><td>the sandbox's name within <code>Capability-Client</code></td></tr><tr><td><code>Capability-Session</code></td><td>its current session</td></tr><tr><td><code>Capability-Scope</code></td><td>the grant's scope, as JSON; yours to interpret</td></tr></tbody></table></div>
 <p>A sandbox cannot forge these. Its own <code>Capability-*</code> headers are stripped before the gateway, and one that arrived anyway would be refused. Its <code>Authorization</code> and <code>Cookie</code> headers never reach a tool either.</p>
 <h2 id="limits-and-the-record">Limits and the record</h2>
 <div class="table-wrap" tabindex="0"><table><thead><tr><th>limit</th><th>counted per</th><th>notes</th></tr></thead><tbody><tr><td><code>concurrent</code></td><td>sandbox and capability</td><td>Calls in flight. Taken before a request body is read.</td></tr><tr><td><code>per_minute</code></td><td>sandbox and capability</td><td>A sliding 60 seconds.</td></tr><tr><td><code>per_day</code></td><td>client and capability</td><td>The UTC day, kept in a database, so it survives a restart. Shared by the client's sandboxes. A call refused before it is sent on spends none of it; one refused by the pull-request ownership rule has.</td></tr><tr><td><code>body_max_bytes</code>, <code>response_max_bytes</code></td><td>call</td><td>A request over its size is refused. An answer over its size is broken off, so the caller sees a failed response and never a short one that looks whole.</td></tr></tbody></table></div>

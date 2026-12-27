@@ -236,7 +236,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-1",
+        "name": "assistant-1",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -263,7 +263,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-assistant-1/profile",
+      "path": "/v1/sandboxes/assistant-1/profile",
       "query": {}
     },
     "response": {
@@ -285,7 +285,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-assistant-1/profile",
+      "path": "/v1/sandboxes/assistant-1/profile",
       "query": {}
     },
     "response": {
@@ -310,7 +310,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "path": "/v1/sandboxes/assistant-1/commands",
       "query": {}
     },
     "response": {
@@ -330,7 +330,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "path": "/v1/sandboxes/assistant-1/files",
       "query": {}
     },
     "response": {
@@ -349,7 +349,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1/commands/c-99",
+      "path": "/v1/sandboxes/assistant-1/commands/c-99",
       "query": {}
     },
     "response": {
@@ -368,7 +368,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1/files",
+      "path": "/v1/sandboxes/assistant-1/files",
       "query": {}
     },
     "response": {
@@ -464,7 +464,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-2",
+        "name": "assistant-2",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -488,7 +488,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-2/stop",
+      "path": "/v1/sandboxes/assistant-2/stop",
       "query": {}
     },
     "response": {
@@ -503,7 +503,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-2",
+        "name": "assistant-2",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -537,7 +537,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-2/commands",
+      "path": "/v1/sandboxes/assistant-2/commands",
       "query": {}
     },
     "response": {
@@ -556,14 +556,14 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-2/commands",
+      "path": "/v1/sandboxes/assistant-2/commands",
       "query": {}
     },
     "response": {
       "body_json": {
         "error": {
           "code": "broker_not_running",
-          "message": "sw-assistant-2 is stopped; resume it first"
+          "message": "assistant-2 is stopped; resume it first"
         }
       },
       "content_type": "application/json",
@@ -575,14 +575,14 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-2/commands/c-99/logs",
+      "path": "/v1/sandboxes/assistant-2/commands/c-99/logs",
       "query": {}
     },
     "response": {
       "body_json": {
         "error": {
           "code": "broker_not_running",
-          "message": "sw-assistant-2 is stopped; resume it first"
+          "message": "assistant-2 is stopped; resume it first"
         }
       },
       "content_type": "application/json",
@@ -594,7 +594,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-2/files",
+      "path": "/v1/sandboxes/assistant-2/files",
       "query": {
         "path": "x"
       }
@@ -603,7 +603,7 @@
       "body_json": {
         "error": {
           "code": "broker_not_running",
-          "message": "sw-assistant-2 is stopped; resume it first"
+          "message": "assistant-2 is stopped; resume it first"
         }
       },
       "content_type": "application/json",
@@ -615,7 +615,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-2/stop",
+      "path": "/v1/sandboxes/assistant-2/stop",
       "query": {}
     },
     "response": {
@@ -630,7 +630,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-2",
+        "name": "assistant-2",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -664,7 +664,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-2/resume",
+      "path": "/v1/sandboxes/assistant-2/resume",
       "query": {}
     },
     "response": {
@@ -680,7 +680,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-2",
+        "name": "assistant-2",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -704,7 +704,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "DELETE",
-      "path": "/v1/sandboxes/sw-assistant-2",
+      "path": "/v1/sandboxes/assistant-2",
       "query": {}
     },
     "response": {
@@ -735,7 +735,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-3",
+        "name": "assistant-3",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -766,7 +766,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-3/commands",
+      "path": "/v1/sandboxes/assistant-3/commands",
       "query": {}
     },
     "response": {
@@ -786,7 +786,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-assistant-3/files",
+      "path": "/v1/sandboxes/assistant-3/files",
       "query": {}
     },
     "response": {
@@ -808,7 +808,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-3/commands",
+      "path": "/v1/sandboxes/assistant-3/commands",
       "query": {}
     },
     "response": {

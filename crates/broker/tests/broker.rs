@@ -73,7 +73,7 @@ fn keys(v: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn create_clamps_forces_and_names_from_the_row() {
+async fn create_clamps_forces_and_names_from_the_client() {
     let h = start().await;
     let body = json!({"profile": "deps-npm", "task": "web", "vcpus": 9, "timeout_ms": 99_999_999, "persistent": false});
     let r = h.call("assistant", "POST", "/v1/sandboxes", Some(body)).await;
@@ -82,7 +82,7 @@ async fn create_clamps_forces_and_names_from_the_row() {
     assert_eq!(keys(&o), RUNNING_KEYS);
     assert_eq!(
         (o["name"].as_str(), o["task"].as_str(), o["status"].as_str()),
-        (Some("sw-assistant-1"), Some("web"), Some("running"))
+        (Some("assistant-1"), Some("web"), Some("running"))
     );
     assert_eq!(
         (o["profile"].as_str(), o["vcpus"].as_i64(), o["cwd"].as_str()),
@@ -129,7 +129,7 @@ async fn create_clamps_forces_and_names_from_the_row() {
     for body in [
         json!({"tags": {"owner": "bot"}}),
         json!({"networkPolicy": {"mode": "deny-all"}}),
-        json!({"name": "x"}),
+        json!({"base_name": "x"}),
         json!({"ports": [80]}),
         json!({"runner": "elsewhere"}),
     ] {
@@ -172,7 +172,7 @@ async fn create_fails_when_the_guest_cannot_boot() {
         (r.json()["error"]["upstream_status"].as_i64(), r.json()["error"]["upstream_code"].as_str()),
         (Some(502), Some("boot_failed"))
     );
-    assert_eq!(h.status_of("sw-assistant-1"), "failed");
+    assert_eq!(h.status_of("assistant-1"), "failed");
     assert!(h.fake.lock().unwrap().vms.is_empty(), "the runner removed everything");
     // A slow boot: the answer waits for the guest to run.
     h.fake.lock().unwrap().boot_ms = 300;
@@ -180,7 +180,7 @@ async fn create_fails_when_the_guest_cannot_boot() {
     let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({}))).await;
     assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
     assert!(t.elapsed() >= std::time::Duration::from_millis(300));
-    assert_eq!(h.status_of("sw-assistant-2"), "running");
+    assert_eq!(h.status_of("assistant-2"), "running");
 }
 
 #[tokio::test]
@@ -318,7 +318,7 @@ async fn runner_errors_are_wrapped_never_raw() {
         !e["message"].as_str().unwrap().contains("private"),
         "the runner's own message stays inside"
     );
-    assert_eq!(h.status_of("sw-assistant-1"), "failed");
+    assert_eq!(h.status_of("assistant-1"), "failed");
 
     // The host has no room: the runner's limit is a quota, never a 429.
     h.fake.lock().unwrap().fail_next = Some((429, json!({"error": {"code": "limit", "message": "no slot free"}})));
@@ -1860,7 +1860,7 @@ async fn extends_never_take_a_session_past_its_maximum_lifetime() {
         )
         .await;
     async fn extend(h: &H, name: &str, ms: u64) -> Resp {
-        let client = name.rsplit_once('-').unwrap().0.trim_start_matches("sw-");
+        let client = name.rsplit_once('-').unwrap().0;
         let path = sb(name, "/extend");
         h.call(client, "POST", &path, Some(json!({"ms": ms}))).await
     }
@@ -1993,7 +1993,7 @@ async fn a_create_whose_client_hung_up_is_deleted() {
         "the runner has already made it"
     );
     h.until("the create to be undone", |h| {
-        h.status_of("sw-chatbot-a-1") == "deleted"
+        h.status_of("chatbot-a-1") == "deleted"
     })
     .await;
     assert!(
@@ -2004,7 +2004,7 @@ async fn a_create_whose_client_hung_up_is_deleted() {
     // The audit row says the create was undone (SPEC: `undone` when its client hung up and the
     // broker deleted it).
     let d: Value = serde_json::from_str(
-        &h.sql::<String>("SELECT details FROM audit WHERE kind = 'create' AND sandbox = 'sw-chatbot-a-1'"),
+        &h.sql::<String>("SELECT details FROM audit WHERE kind = 'create' AND sandbox = 'chatbot-a-1'"),
     )
     .unwrap();
     assert_eq!(d["undone"], json!(true), "{d}");
@@ -2051,7 +2051,7 @@ async fn a_create_whose_client_hangs_up_during_the_pong_is_deleted_too() {
         "the runner has already made it"
     );
     h.until("the create to be undone", |h| {
-        h.status_of("sw-chatbot-a-1") == "deleted"
+        h.status_of("chatbot-a-1") == "deleted"
     })
     .await;
     assert!(
@@ -2062,7 +2062,7 @@ async fn a_create_whose_client_hangs_up_during_the_pong_is_deleted_too() {
     // The audit row says the create was undone, though the hang-up landed after the row's
     // details were built (SPEC: `undone` when its client hung up and the broker deleted it).
     let d: Value = serde_json::from_str(
-        &h.sql::<String>("SELECT details FROM audit WHERE kind = 'create' AND sandbox = 'sw-chatbot-a-1'"),
+        &h.sql::<String>("SELECT details FROM audit WHERE kind = 'create' AND sandbox = 'chatbot-a-1'"),
     )
     .unwrap();
     assert_eq!(d["undone"], json!(true), "{d}");
@@ -2391,8 +2391,8 @@ async fn a_git_source_is_cloned_in_the_guest() {
         (r.json()["error"]["exit_code"].as_i64(), r.json()["error"]["stderr_tail"].as_str()),
         (Some(128), Some("fatal: repository not found\n"))
     );
-    // Names come from the table's row: the third create of this broker.
-    assert_eq!(h.status_of("sw-chatbot-a-3"), "deleted");
+    // The other client does not advance this counter.
+    assert_eq!(h.status_of("chatbot-a-2"), "deleted");
     assert!(h.reqs_to("POST", "/stop").len() == 1, "ledgered before the delete");
     let m = h.metrics().await;
     assert!(m.contains("hostside_guest_ends_total{reason=\"create_failed\"} 1"), "{m}");
@@ -2435,7 +2435,7 @@ async fn a_commit_id_is_fetched_and_checked_out_in_the_guest() {
         let body = json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": id, "depth": depth.parse::<u64>().unwrap()}}});
         let r = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(body)).await;
         assert_eq!(r.status, 201, "{}", r.json());
-        let name = format!("sw-chatbot-a-{}", n + 1);
+        let name = format!("chatbot-a-{}", n + 1);
         assert_eq!((r.json()["name"].as_str(), h.status_of(&name).as_str()), (Some(name.as_str()), "running"));
         assert!(r.headers.get("server-timing").is_some_and(|v| v.to_str().unwrap().contains("clone;dur=")), "{:?}", r.headers.get("server-timing"));
         let exec = |step: &[&str]| json!({"argv": step, "env": {}, "cwd": "/work", "uid": 1000});
@@ -2458,7 +2458,7 @@ async fn a_commit_id_is_fetched_and_checked_out_in_the_guest() {
     }
     // A name is cloned as before: one step, `--branch` and all.
     h.create("chatbot-a", json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": "v1.0"}}})).await;
-    assert_eq!(git_execs(&h, "sw-chatbot-a-3")[0]["argv"], json!(["git", "clone", "--depth", "1", "--no-recurse-submodules", "--branch", "v1.0", "--", "https://github.com/o/r", "/work/sandbox"]));
+    assert_eq!(git_execs(&h, "chatbot-a-3")[0]["argv"], json!(["git", "clone", "--depth", "1", "--no-recurse-submodules", "--branch", "v1.0", "--", "https://github.com/o/r", "/work/sandbox"]));
 }
 
 /// HS-125: a commit the server does not give (it has no such commit, or will not fetch by id)
@@ -2493,7 +2493,7 @@ async fn a_commit_id_that_is_not_fetched_is_a_clone_failed_with_nothing_left() {
         } else {
             assert_eq!((e["exit_code"].as_i64(), e["stderr_tail"].as_str()), (None, Some("")), "a step out of time");
         }
-        let name = format!("sw-chatbot-a-{}", n + 1);
+        let name = format!("chatbot-a-{}", n + 1);
         let steps = git_execs(&h, &name);
         assert_eq!(steps.len(), 3, "{program}: init, the remote and the fetch; no switch");
         assert_eq!(steps[2]["argv"], json!(["git", "-C", "/work/sandbox", "fetch", "--depth", "2", "--no-recurse-submodules", "--", "origin", SHA1]));
@@ -2514,7 +2514,7 @@ async fn a_commit_id_that_is_not_fetched_is_a_clone_failed_with_nothing_left() {
 async fn an_abbreviated_commit_id_is_cloned_as_a_name_and_the_refusal_names_the_way_out() {
     let h = start().await;
     h.create("chatbot-a", json!({"profile": "github", "source": {"git": {"url": "https://github.com/o/r", "revision": "20261214"}}})).await;
-    assert_eq!(git_execs(&h, "sw-chatbot-a-1")[0]["argv"][6], "20261214", "a name that is there: cloned");
+    assert_eq!(git_execs(&h, "chatbot-a-1")[0]["argv"][6], "20261214", "a name that is there: cloned");
     h.fake.lock().unwrap().programs.insert(
         "git clone".into(),
         Program::Instant {
@@ -2537,7 +2537,7 @@ async fn an_abbreviated_commit_id_is_cloned_as_a_name_and_the_refusal_names_the_
         assert_eq!((r.status, r.code().as_str()), (422, "broker_clone_failed"), "{rev}: {}", r.json());
         assert_eq!(r.json()["error"]["message"], message, "{rev}");
         assert_eq!(r.json()["error"]["exit_code"], 128);
-        assert_eq!(h.status_of(&format!("sw-chatbot-a-{}", i + 2)), "deleted");
+        assert_eq!(h.status_of(&format!("chatbot-a-{}", i + 2)), "deleted");
     }
 }
 
@@ -3003,7 +3003,7 @@ async fn a_stale_row_is_not_counted_gone_twice() {
     assert_eq!(ends(&h.metrics().await), (1, 0));
     assert_eq!(lost(&h.metrics().await), 0, "an end with usage counts none");
     // A caller that read the row while it ran finds the runner without the guest.
-    h.app.guest_missing_as_seen(&kept, "running");
+    h.app.guest_missing_as_seen("chatbot-a", &kept, "running");
     assert_eq!(h.status_of(&kept), "gone");
     assert_eq!(ends(&h.metrics().await), (1, 0), "the stop was counted; the stale status does not count it again");
     assert_eq!(lost(&h.metrics().await), 0, "no transition, nothing counted");
@@ -3011,8 +3011,8 @@ async fn a_stale_row_is_not_counted_gone_twice() {
     let live = h.create("chatbot-a", json!({})).await;
     let charged = h.sql::<i64>("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage");
     let session_rows = h.sql::<i64>("SELECT COUNT(*) FROM audit WHERE kind = 'session'");
-    h.app.guest_missing_as_seen(&live, "running");
-    h.app.guest_missing_as_seen(&live, "running");
+    h.app.guest_missing_as_seen("chatbot-a", &live, "running");
+    h.app.guest_missing_as_seen("chatbot-a", &live, "running");
     assert_eq!(ends(&h.metrics().await), (1, 1));
     assert_eq!(lost(&h.metrics().await), 1, "once at the transition that made it: {}", h.metrics().await);
     // And no end is recorded for it: no new `session` audit row, no ledger entry (HS-230).
@@ -3035,7 +3035,7 @@ async fn a_guest_found_gone_by_a_call_during_the_sweep_is_counted_once() {
     }
     let meanwhile = async {
         held.reached.notified().await;
-        h.app.guest_missing_as_seen(&name, "running");
+        h.app.guest_missing_as_seen("chatbot-a", &name, "running");
         held.open.notify_one();
     };
     tokio::join!(h.sweep(0), meanwhile);
@@ -3647,4 +3647,70 @@ async fn resumes_and_a_sweep_at_once_end_the_session_once_and_boot_once() {
     assert_eq!(h.reqs_to("POST", "/start").len(), 1);
     assert_eq!(h.status_of(&name), "running");
     assert_eq!(h.sql::<i64>(&format!("SELECT COUNT(*) FROM audit WHERE sandbox = '{name}' AND kind = 'session' AND json_extract(details, '$.session') = '{before}'")), 1);
+}
+
+#[tokio::test]
+async fn names_are_exact_atomic_and_spent_forever() {
+    let h = start().await;
+    let create = |name: Value| h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"name":name})));
+    for bad in [json!(null), json!(3), json!(""), json!("-x"), json!("A"), json!("a_b"), json!("x".repeat(41))] {
+        let r = create(bad).await;
+        assert_eq!((r.status, r.code().as_str()), (400, "broker_bad_request"));
+    }
+    let name = "0-".repeat(20);
+    let (a, b) = tokio::join!(create(json!(name)), create(json!(name)));
+    let (ok, duplicate) = if a.status == 201 { (a,b) } else { (b,a) };
+    assert_eq!(ok.json()["name"], name);
+    assert_eq!(duplicate.status, 409);
+    assert_eq!(duplicate.code(), "broker_conflict");
+    assert!(duplicate.json()["error"]["message"].as_str().unwrap().contains("already"));
+    h.stop("assistant", &name).await;
+    assert_eq!(create(json!(name)).await.status, 409);
+    h.sql_exec("DELETE FROM sandboxes WHERE name = ?1", [&name]);
+    assert_eq!(create(json!(name)).await.status, 409);
+    let (a, b) = tokio::join!(h.create("assistant", json!({})), h.create("assistant", json!({})));
+    let mut names = [a,b];
+    names.sort();
+    assert_eq!(names, ["assistant-1", "assistant-2"]);
+}
+
+#[tokio::test]
+async fn upgrade_keeps_a_running_guest_its_commands_and_spent_names() {
+    let h = start().await;
+    let client = "assistant";
+    let legacy = "sw-assistant-1";
+    h.create(client, json!({"name":legacy})).await;
+    let sid = h.sid(legacy);
+    let vm = h.vm_id(legacy);
+    let cmd = sb(legacy, "/commands");
+    assert_eq!(h.call(client, "POST", &cmd, Some(json!({"command":"echo"}))).await.status, 200);
+    let spent = h.create(client, json!({"name":"sw-assistant-2"})).await;
+    h.stop(client, &spent).await;
+
+    // Give the next broker the previous schema, with a real running guest
+    // still on the fake runner and its command pointing to the original id.
+    let ddl: String = h.sql("SELECT sql FROM sqlite_master WHERE name = 'sandboxes'");
+    let old = ddl.replace("UNIQUE(agent, name)", "UNIQUE(name)");
+    assert_ne!(ddl, old);
+    h.db().execute_batch(&format!("
+        ALTER TABLE sandboxes RENAME TO before;
+        {old};
+        INSERT INTO sandboxes SELECT * FROM before;
+        DROP TABLE before;
+        CREATE INDEX sandboxes_session ON sandboxes(session_id);
+        DROP TABLE sandbox_names;
+        DROP TABLE sandbox_counters;
+    ")).unwrap();
+    let _running = restart(&h, |s| s).await;
+    assert_eq!(h.sid(legacy), sid);
+    assert_eq!(h.vm_id(legacy), vm);
+    assert_eq!(h.call(client, "GET", &cmd, None).await.json()["commands"][0]["id"], "c-1");
+    assert_eq!(h.call(client, "POST", &cmd, Some(json!({"command":"echo"}))).await.status, 200);
+    for name in [legacy, &spent] {
+        assert_eq!(h.call(client, "POST", "/v1/sandboxes", Some(json!({"name":name}))).await.status, 409);
+    }
+    assert_eq!(h.create("chatbot-a", json!({"name":legacy})).await, legacy);
+    let _again = restart(&h, |s| s).await;
+    assert_eq!(h.create(client, json!({})).await, "assistant-1");
+    assert_eq!(h.call(client, "GET", &cmd, None).await.json()["commands"].as_array().unwrap().len(), 2);
 }

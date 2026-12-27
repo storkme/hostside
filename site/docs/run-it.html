@@ -222,23 +222,28 @@ another shell, with <code>HOSTSIDE_HOLD_DIR</code> the same directory:</p>
 c<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-punct">{</span> curl -s --unix-socket <span class="hl-string">"</span><span class="hl-var">$HOSTSIDE_HOLD_DIR</span><span class="hl-string">/dev/api.sock"</span> <span class="hl-string">"</span><span class="hl-var">$@</span><span class="hl-string">"</span><span class="hl-punct">;</span> echo<span class="hl-punct">;</span> <span class="hl-punct">}</span>
 c http://broker/v1/status
 c -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"task":"smoke","persistent":true}'</span>
-c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d <span class="hl-string">'{"command":"echo","args":["hi"]}'</span>
-c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d <span class="hl-string">'{"command":"sleep","args":["30"],"detach":true}'</span>
-c http://broker/v1/sandboxes/sw-dev-1/commands
-c <span class="hl-string">'http://broker/v1/sandboxes/sw-dev-1/commands/c-2?wait=5'</span>
-c -X POST http://broker/v1/sandboxes/sw-dev-1/stop
-c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d <span class="hl-string">'{"disk_mib":4096}'</span>
-c -X DELETE http://broker/v1/sandboxes/sw-dev-1
+c -X POST http://broker/v1/sandboxes/dev-1/commands -d <span class="hl-string">'{"command":"echo","args":["hi"]}'</span>
+c -X POST http://broker/v1/sandboxes/dev-1/commands -d <span class="hl-string">'{"command":"sleep","args":["30"],"detach":true}'</span>
+c http://broker/v1/sandboxes/dev-1/commands
+c <span class="hl-string">'http://broker/v1/sandboxes/dev-1/commands/c-2?wait=5'</span>
+c -X POST http://broker/v1/sandboxes/dev-1/stop
+c -X POST http://broker/v1/sandboxes/dev-1/resume -d <span class="hl-string">'{"disk_mib":4096}'</span>
+c -X DELETE http://broker/v1/sandboxes/dev-1
 </code></pre>
-<p>The create's answer names the sandbox: <code>sw-dev-1</code> is a new stack's first, and
-the number goes up with every create. A create that names no <code>timeout_ms</code>
+<p>Read the sandbox name from the create response. Here the first is <code>dev-1</code>.
+With an environment the default is its name plus a number, as in <code>my-project-1</code>.
+Numbers start at 1 per client and base and skip used names. Choose an exact
+name with <code>"name":"review"</code> or <code>--name review</code> on <code>hostside new</code> or
+<code>hostside up</code>. Names stay reserved for that client after deletion.
+The default shell prompt shows the name, for example <code>sandbox@review:/work/sandbox$</code>.</p>
+<p>A create that names no <code>timeout_ms</code>
 gets five minutes. This sandbox holds no capability and has no network: <code>dev</code>
 has no default grant set and, without more, the one profile, <code>deny-all</code>.
 <code>"grant_set":"work"</code> in the create gives it the stack's Git and pull-request
 capabilities. A stack started with <code>HOSTSIDE_HOLD_PROFILES=deps-npm</code> as well has a
 profile of that name, which allows the real <code>registry.npmjs.org</code>:
 <code>"profile":"deps-npm"</code> in the create puts the sandbox on it, and
-<code>c -X PUT http://broker/v1/sandboxes/sw-dev-1/profile -d '{"profile":"deny-all"}'</code>
+<code>c -X PUT http://broker/v1/sandboxes/dev-1/profile -d '{"profile":"deny-all"}'</code>
 cuts it off again.</p>
 <p><code>scripts/broker_smoke.py SOCKET</code> runs a sample flow against a running broker
 that has a runner. It needs a client with a profile <code>deps-npm</code> and the

@@ -527,6 +527,9 @@ async fn own_hosts_of(c: &Client, name: &str) -> Vec<String> {
 /// profile, the grants) is the broker's to decide, from its config for this client.
 fn create_body(n: &New) -> Value {
     let mut body = json!({});
+    if let Some(name) = &n.name {
+        body["name"] = json!(name);
+    }
     if let Some(t) = &n.task {
         body["task"] = json!(t);
     }
@@ -1481,9 +1484,9 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
     if let Some(code) = on_the_callers_file(&cmd, g.json)? {
         return Ok(code);
     }
-    if let Cmd::Up { wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } = &cmd {
+    if let Cmd::Up { name, wait_ms, task, keep, no_keep, trust, allow_open_key_file, grant, for_ms, hold } = &cmd {
         let mut told = UpTold::default();
-        let r = up(g, *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, *for_ms, hold, &mut told).await;
+        let r = up(g, name.as_deref(), *wait_ms, task.as_deref(), *keep, *no_keep, trust.as_deref(), *allow_open_key_file, grant, *for_ms, hold, &mut told).await;
         return if g.json { up_json(r, told) } else { r };
     }
     // The fetch and the push: their own exit statuses, with a signal's count.
@@ -2364,7 +2367,7 @@ fn up_json(r: Result<i32, Error>, mut told: UpTold) -> Result<i32, Error> {
 /// steps answered is put in `told`; with `--json` the caller prints it, and nothing here is
 /// on stdout.
 #[allow(clippy::too_many_arguments)]
-async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, grant: &[String], for_ms: Option<u64>, hold: &[String], told: &mut UpTold) -> Result<i32, Error> {
+async fn up(g: &Global, chosen: Option<&str>, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u64>, no_keep: bool, trust: Option<&str>, allow_open_key_file: bool, grant: &[String], for_ms: Option<u64>, hold: &[String], told: &mut UpTold) -> Result<i32, Error> {
     use hostside_client::recipe;
     // 1. The checkout, and its recipe.
     let here = std::env::current_dir().map_err(|e| Error::other(format!("the current directory: {e}")))?;
@@ -2463,6 +2466,7 @@ async fn up(g: &Global, wait_ms: Option<u64>, task: Option<&str>, keep: Option<u
     told.step = UpStep::Sandbox;
     let c = client(g).map_err(Error::other)?;
     let n = New {
+        name: chosen.map(String::from),
         task: task.map(String::from).or_else(|| branch.as_deref().and_then(task_of_branch)),
         wait_ms,
         keep,
@@ -3124,7 +3128,7 @@ mod limit_tests {
     /// Proposal 0016, `R-101`: `--for` with no name it limits is a usage error; with one, none.
     #[test]
     fn for_needs_a_name_it_limits() {
-        let up = |grant: Vec<String>, for_ms| Cmd::Up { wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant, for_ms, hold: vec![] };
+        let up = |grant: Vec<String>, for_ms| Cmd::Up { name: None, wait_ms: None, task: None, keep: None, no_keep: false, trust: None, allow_open_key_file: false, grant, for_ms, hold: vec![] };
         assert!(for_without_name(&up(vec![], Some(1))));
         assert!(!for_without_name(&up(vec!["a".into()], Some(1))));
         assert!(!for_without_name(&up(vec![], None)));

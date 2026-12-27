@@ -42,7 +42,7 @@ b http://broker/v1/status
 
 | call | what it does |
 |---|---|
-| `POST /v1/sandboxes` | Create one and boot it. Optional: a network profile, grants, CPUs, memory, disk, a lifetime, `persistent`, and a `source`: a public Git URL to clone, or another of your sandboxes to copy. |
+| `POST /v1/sandboxes` | Create and boot one. Choose an exact `name` or get a number after the environment or client name. Optional: a network profile, grants, CPUs, memory, disk, a lifetime, `persistent`, and a `source`: a public Git URL to clone, an environment, or another of your sandboxes to copy. |
 | `GET /v1/sandboxes`<br>`GET /v1/sandboxes/{name}` | Your sandboxes, or one: status, profile, grants, sizes, free disk and memory, when it expires. |
 | `POST …/{name}/commands` | Run a command. The answer streams its output, or with `detach` returns an id at once. |
 | `GET …/commands/{id}`<br>`GET …/commands/{id}/logs`<br>`POST …/commands/{id}/kill` | A command's status (optionally waiting for its end), its output from the start or the tail, and a signal. |
@@ -61,18 +61,18 @@ A command's output streams back as one JSON object per line. The last line is al
 Commands run as an ordinary user. `"sudo": true` runs one as root, which is root in the guest and nothing more.
 
 ```sh
-b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands \
+b -X POST http://broker/v1/sandboxes/mybot-1/commands \
   -d '{"command": "npm", "args": ["test"], "timeout_ms": 600000}'
 {"stream": "stdout", "data": "…"}
 {"stream": "stderr", "data": "…"}
 {"exit_code": 0, "duration_ms": 48213}
 
-b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands \
+b -X POST http://broker/v1/sandboxes/mybot-1/commands \
   -d '{"command": "cargo", "args": ["build"], "detach": true}'
 {"id": "c-2", "status": "running"}
 
-b 'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2?wait=20'
-b 'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/logs?tail_bytes=4096'
+b 'http://broker/v1/sandboxes/mybot-1/commands/c-2?wait=20'
+b 'http://broker/v1/sandboxes/mybot-1/commands/c-2/logs?tail_bytes=4096'
 ```
 
 ### A stream into the sandbox
@@ -80,7 +80,7 @@ b 'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/logs?tail_bytes=4096'
 If the agent starts a server in its sandbox, such as a dev server, a language server or an MCP server, your tooling can open a byte stream straight to its port or its Unix socket. Nothing is exposed on any network to do it.
 
 ```http
-POST /v1/sandboxes/sw-mybot-1/stream?port=3000 HTTP/1.1
+POST /v1/sandboxes/mybot-1/stream?port=3000 HTTP/1.1
 Connection: Upgrade
 Upgrade: hostside-stream
 
@@ -157,7 +157,7 @@ The proxy counts bytes in and out per session, and which names were asked for, f
 ```sh
 b -X POST http://broker/v1/sandboxes -d '{"profile": "deps-npm"}'
 # … npm ci …
-b -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile \
+b -X PUT http://broker/v1/sandboxes/mybot-1/profile \
   -d '{"profile": "deny-all"}'
 # … now run what the model wrote …
 ```

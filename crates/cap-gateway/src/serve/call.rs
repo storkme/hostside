@@ -292,6 +292,7 @@ impl Asker {
             socket: socket.to_path_buf(),
             timeout,
             capability: cap.to_string(),
+            client: principal.client.clone(),
             sandbox: principal.sandbox.clone(),
         })
     }

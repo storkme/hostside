@@ -186,7 +186,7 @@ def listener(a):
 def main():
     ap = argparse.ArgumentParser(description="A local socket that reaches a service inside a sandbox: one stream per connection.")
     ap.add_argument("--sock", required=True, help="the broker's API socket of a client: the caller's own")
-    ap.add_argument("--sandbox", required=True, help="the sandbox's name (sw-<client>-<n>)")
+    ap.add_argument("--sandbox", required=True, help="the sandbox name returned by create")
     target = ap.add_mutually_exclusive_group(required=True)
     target.add_argument("--port", type=int, help="a TCP port on the guest's loopback (neither 1080 nor 2500)")
     target.add_argument("--unix", help="a Unix socket in the guest, under /run/ or /work/")

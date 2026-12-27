@@ -1014,7 +1014,7 @@ menu's, or the narrower one the grant carries. A Git capability shows its `remot
 policy in force.
 
 ```json
-{"caller":"vm","client":"agent-b","sandbox":"sw-agent-b-17","session":"s-91",
+{"caller":"vm","client":"agent-b","sandbox":"agent-b-17","session":"s-91",
  "capabilities":{"notes.read":{"kind":"backend","description":"…","call":"/call/notes.read",
    "methods":["GET"],"paths":["/notes"],"query":["q"],
    "limits":{"per_day":2000,"per_minute":60,"concurrent":4,"body_max_bytes":1024,"response_max_bytes":1048576,"max_secs":600},
@@ -1614,7 +1614,7 @@ one the live proof runs.
    | `Capability-Name` | the capability called |
    | `Capability-Client` | the client |
    | `Capability-Caller` | `vm` or `host` |
-   | `Capability-Sandbox`, `Capability-Session` | a guest's: the sandbox's name and its session |
+   | `Capability-Sandbox`, `Capability-Session` | the sandbox's name within `Capability-Client` and its session |
    | `Capability-Scope` | the grant's scope, when it has one: compact JSON, ASCII, at most 4 KiB |
 
 3. **What arrives**: the method; the path under the capability (`/` when

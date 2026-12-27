@@ -77,19 +77,19 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
             RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache => false,
         };
         if applied_maybe {
-            warn!(sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");
+            warn!(client = %row.client, sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");
             if app.stop_fail_closed(&row, "sweep").await {
                 // Stopped, and the client told.
             } else if let Some(state) = app.runner_of(&row)?.get(row.vm_id.as_deref().unwrap_or("")).await.ok().map(|g| g.state).filter(|s| s != "running") {
                 // The runner ends a guest whose proxy did not confirm a swap itself (its
                 // proxy killed, the guest with it): the stop found it ended or ending,
                 // and its end comes to the row as any end of its own does.
-                warn!(sandbox = %row.name, state = runner::closed_state(&state), "a profile change failed at the runner, which ended the guest itself");
+                warn!(client = %row.client, sandbox = %row.name, state = runner::closed_state(&state), "a profile change failed at the runner, which ended the guest itself");
             } else {
                 // Neither the swap nor the stop is known to have been made: the guest
                 // may run on with the list that was asked for while its row names
                 // the one before. Nothing in the row can say so; the operator is told.
-                error!(sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
+                error!(client = %row.client, sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
                        "a profile change failed at the runner and the guest could not be stopped: its proxy may allow what the asked profile does while its row says the other; stop or revoke it by hand");
             }
         }
@@ -106,7 +106,7 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
     // the sweep would never close it: fail closed, as a grants change's write does.
     if let Err(e) = written {
         if !app.stop_fail_closed(&row, "sweep").await {
-            error!(sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
+            error!(client = %row.client, sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
                    "a profile change's row was not written and the guest could not be stopped: its proxy allows what the asked profile does while its row says the other; stop or revoke it by hand");
         }
         return Err(e.into());

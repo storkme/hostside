@@ -65,6 +65,7 @@ pub fn resolve_path(cwd: Option<&str>, path: &str) -> String {
 /// the client, and what it remembers. The runner's body is built from it.
 #[derive(Debug)]
 pub struct CreatePlan {
+    pub name: Option<String>,
     /// The profiles it is on, sorted (`["deny-all"]` when the create names none).
     pub profiles: Vec<String>,
     /// The sandbox's own host names (`allow`, SPEC.md, *A client's own hosts*): lowercased,
@@ -230,6 +231,7 @@ pub struct CommandPlan {
 }
 
 const CREATE_FIELDS: &[&str] = &[
+    "name",
     "task",
     "profile",
     "profiles",
@@ -581,6 +583,11 @@ pub fn plan_create(
 ) -> Result<CreatePlan, BrokerError> {
     let a = &cfg.clients[client];
     only(m, CREATE_FIELDS)?;
+    let name = match m.get("name") {
+        None => None,
+        Some(Value::String(s)) if valid_env_name(s) => Some(s.clone()),
+        _ => return Err(BrokerError::bad("name must match ^[a-z0-9][a-z0-9-]{0,39}$")),
+    };
     let task = opt_task(m)?;
     // Its profiles where it judged its one: checks 1 to 5 (SPEC.md, *Profiles that compose*).
     let (profiles, names, profile) = judge_network(a, m, "")?.unwrap_or_else(|| (vec!["deny-all".to_string()], Vec::new(), Profile::DenyAll));
@@ -654,6 +661,7 @@ pub fn plan_create(
     let scopes = crate::narrow::effective(a, &[], &grants, crate::narrow::parse(m, own)?, &Default::default())?;
     let limits = crate::sandbox_limits::effective(a, &[], &grants, crate::sandbox_limits::parse(m, own)?, &Default::default())?;
     Ok(CreatePlan {
+        name,
         profiles,
         names,
         profile,
@@ -2337,7 +2345,7 @@ mod tests {
             ("assistant", json!({"tags": {"owner": "bot"}}), "broker_refused"),
             ("assistant", json!({"networkPolicy": {"mode": "deny-all"}}), "broker_refused"),
             ("assistant", json!({"ports": [3000]}), "broker_refused"),
-            ("assistant", json!({"name": "mine"}), "broker_refused"),
+            ("assistant", json!({"name": "Mine"}), "broker_bad_request"),
             ("assistant", json!({"task": "Not OK"}), "broker_refused"),
             ("assistant", json!({"runner": "elsewhere"}), "broker_refused"),
             ("bot", json!({"persistent": true}), "broker_refused"),

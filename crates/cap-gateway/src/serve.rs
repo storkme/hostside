@@ -259,9 +259,10 @@ impl Who {
     }
 
     /// Whose in-flight and per-minute counts a call is held against.
+    /// Length-prefix the client since principal fields may contain separators.
     fn quota_key(&self) -> String {
         match self {
-            Who::Vm { principal, .. } => format!("vm/{}", principal.sandbox),
+            Who::Vm { principal, .. } => format!("vm/{}:{}/{}", principal.client.len(), principal.client, principal.sandbox),
             Who::Host(a) => format!("host/{}", a.name),
         }
     }
@@ -669,6 +670,19 @@ mod tests {
     use crate::table::Menu;
     use std::collections::BTreeMap;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn sandbox_quota_follows_the_client_and_name_across_boots() {
+        let key = |client: &str, session: &str| Who::Vm {
+            uid: 10,
+            principal: Arc::new(Principal {
+                client: client.into(), sandbox: "shared".into(), session: session.into(), trusted: false,
+            }),
+            own: None,
+        }.quota_key();
+        assert_eq!(key("first", "s-1"), key("first", "s-2"));
+        assert_ne!(key("first", "s-1"), key("second", "s-1"));
+    }
 
     /// A gateway with nothing on its menu: only its rooms are asked of it.
     fn gateway() -> (tempfile::TempDir, Arc<Gateway>) {

@@ -1424,6 +1424,7 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
     // 3. Create a kept sandbox via the same `create_body` as `new` (no `own`,
     // disk = --disk or manifest.disk_mib).
     let create_new = New {
+        name: None,
         task: Some(if relabel { UNFINISHED } else { IMPORTED }.to_string()),
         profiles: opts.profiles.clone(),
         allow: opts.allow.clone(),

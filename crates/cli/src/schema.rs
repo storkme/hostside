@@ -276,7 +276,7 @@ const TABLE: &[(&str, Io)] = &[
     (
         "drain",
         Io {
-            human: "one line: `draining until TIME (REASON); N running` or `not draining; N running`; with --wait, then a line each time what runs changes (`2 still running: sw-a-1 (client), ...`), and `nothing runs any more` at the end",
+            human: "one line: `draining until TIME (REASON); N running` or `not draining; N running`; with --wait, then a line each time what runs changes (`2 still running: a-1 (client), ...`), and `nothing runs any more` at the end",
             json: "the control socket's answer as it came, `{draining, since, until, reason, running}`; with --wait, one line each time it changes",
             ends: &[
                 (Code(0), "done (with --wait: nothing runs any more)"),

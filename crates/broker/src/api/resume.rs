@@ -137,7 +137,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
             runner.stop(&vm_id).await.is_ok()
         };
         if !stopped {
-            error!(sandbox = %row.name, "the resume's row was not written and its guest could not be stopped: stop or revoke it by hand");
+            error!(client = %row.client, sandbox = %row.name, "the resume's row was not written and its guest could not be stopped: stop or revoke it by hand");
         }
         return Err(e.into());
     }
@@ -152,7 +152,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
             app.tainted_open(&row.client, &row.name, &network.list, &network.hosts, how);
         }
     }
-    info!(sandbox = %row.name, profile = %profiles::network_text(&network.list, &network.hosts), "resumed");
+    info!(client = %row.client, sandbox = %row.name, profile = %profiles::network_text(&network.list, &network.hosts), "resumed");
     let mut details = profiles::with_keys(json!({"was": row.status, "disk_mb": grow_to.or(*grew_disk)}), &network.list, &network.hosts);
     grants.audit(&mut details, next.cap_enabled);
     if !requested_until.is_empty() { details["until"] = json!(requested_until); }
@@ -582,7 +582,7 @@ fn settle_refused_start(app: &App, row: &Row, e: &RunnerError) {
     };
     if refused_before_boot {
         if let Err(db) = app.db().boot_settled(row.id) {
-            error!(error = %db, sandbox = %row.name, "a refused start's boot mark was not cleared; the sweep settles it");
+            error!(error = %db, client = %row.client, sandbox = %row.name, "a refused start's boot mark was not cleared; the sweep settles it");
         }
     }
 }

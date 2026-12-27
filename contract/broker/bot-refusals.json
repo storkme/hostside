@@ -25,7 +25,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-2",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "github",
         "profiles": [
@@ -48,7 +48,7 @@
     "request": {
       "body_json": {
         "source": {
-          "from": "sw-chatbot-b-1"
+          "from": "chatbot-b-1"
         }
       },
       "client": "chatbot-a",
@@ -167,7 +167,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-4",
+        "name": "chatbot-a-3",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -215,7 +215,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-2/stop",
+      "path": "/v1/sandboxes/chatbot-a-1/stop",
       "query": {}
     },
     "response": {
@@ -230,7 +230,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-2",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "github",
         "profiles": [
@@ -289,7 +289,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "path": "/v1/sandboxes/chatbot-a-3/files",
       "query": {}
     },
     "response": {
@@ -309,7 +309,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "path": "/v1/sandboxes/chatbot-a-3/files",
       "query": {}
     },
     "response": {
@@ -328,7 +328,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "path": "/v1/sandboxes/chatbot-a-3/files",
       "query": {
         "path": "dir"
       }
@@ -350,7 +350,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/files",
+      "path": "/v1/sandboxes/chatbot-a-3/files",
       "query": {
         "path": "link"
       }
@@ -375,7 +375,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/profile",
+      "path": "/v1/sandboxes/chatbot-a-3/profile",
       "query": {}
     },
     "response": {
@@ -398,7 +398,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/extend",
+      "path": "/v1/sandboxes/chatbot-a-3/extend",
       "query": {}
     },
     "response": {
@@ -422,7 +422,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands",
+      "path": "/v1/sandboxes/chatbot-a-3/commands",
       "query": {}
     },
     "response": {
@@ -443,7 +443,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-1/logs",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-1/logs",
       "query": {}
     },
     "response": {
@@ -470,7 +470,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands",
+      "path": "/v1/sandboxes/chatbot-a-3/commands",
       "query": {}
     },
     "response": {
@@ -490,7 +490,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands",
+      "path": "/v1/sandboxes/chatbot-a-3/commands",
       "query": {}
     },
     "response": {
@@ -650,7 +650,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-12",
       "query": {
         "wait": "1"
       }
@@ -676,7 +676,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-13/logs",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-13/logs",
       "query": {
         "tail_bytes": "2"
       }
@@ -702,7 +702,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-13",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-13",
       "query": {}
     },
     "response": {
@@ -727,7 +727,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-12",
       "query": {}
     },
     "response": {
@@ -751,7 +751,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-13/logs",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-13/logs",
       "query": {}
     },
     "response": {
@@ -770,7 +770,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/stop",
+      "path": "/v1/sandboxes/chatbot-a-3/stop",
       "query": {}
     },
     "response": {
@@ -785,7 +785,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-4",
+        "name": "chatbot-a-3",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -816,7 +816,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-12",
       "query": {}
     },
     "response": {
@@ -841,14 +841,14 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-4/commands/c-12/logs",
+      "path": "/v1/sandboxes/chatbot-a-3/commands/c-12/logs",
       "query": {}
     },
     "response": {
       "body_json": {
         "error": {
           "code": "broker_not_running",
-          "message": "sw-chatbot-a-4 is stopped and was not kept: it cannot be resumed"
+          "message": "chatbot-a-3 is stopped and was not kept: it cannot be resumed"
         }
       },
       "content_type": "application/json",
@@ -863,7 +863,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-2/resume",
+      "path": "/v1/sandboxes/chatbot-a-1/resume",
       "query": {}
     },
     "response": {
@@ -879,7 +879,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-2",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "github",
         "profiles": [
@@ -903,7 +903,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-2/stop",
+      "path": "/v1/sandboxes/chatbot-a-1/stop",
       "query": {}
     },
     "response": {
@@ -918,7 +918,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-2",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "github",
         "profiles": [
@@ -955,7 +955,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-2/resume",
+      "path": "/v1/sandboxes/chatbot-a-1/resume",
       "query": {}
     },
     "response": {
@@ -977,7 +977,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-5/extend",
+      "path": "/v1/sandboxes/chatbot-a-4/extend",
       "query": {}
     },
     "response": {
@@ -985,7 +985,7 @@
         "error": {
           "cap": "lifetime",
           "code": "broker_quota",
-          "message": "sw-chatbot-a-5's session has reached its maximum lifetime of 1800000 ms (timeout_max_ms); a stop and resume starts a new session, but only a persistent sandbox can be resumed"
+          "message": "chatbot-a-4's session has reached its maximum lifetime of 1800000 ms (timeout_max_ms); a stop and resume starts a new session, but only a persistent sandbox can be resumed"
         }
       },
       "content_type": "application/json",
@@ -997,7 +997,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-5/stop",
+      "path": "/v1/sandboxes/chatbot-a-4/stop",
       "query": {}
     },
     "response": {
@@ -1012,7 +1012,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-5",
+        "name": "chatbot-a-4",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [

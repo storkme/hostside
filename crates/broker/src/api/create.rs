@@ -363,6 +363,12 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
     // Capabilities are on when the client has grants, or when the call carries the client's
     // own: the runner takes `own` only with `cap_enabled`.
     let cap_enabled = a.has_caps() || own_part.is_some();
+    if let Some(name) = &plan.name {
+        if db.name_taken(&ctx.client, name)? {
+            return Err(BrokerError::new(StatusCode::CONFLICT, "broker_conflict",
+                format!("Sandbox name {name} was already used by this client; names stay reserved after deletion")));
+        }
+    }
     app.check_caps(&db, &ctx.client, plan.persistent, arrival)?;
     #[cfg(feature = "test-hooks")]
     app.admission_gate();
@@ -373,6 +379,8 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
     let vars: Value = plan.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_, _>>().into();
     let (id, name) = db.insert_starting(
         &ctx.client,
+        plan.name.as_deref(),
+        env.map(|e| e.name.as_str()),
         plan.task.as_deref(),
         &sid,
         &profiles::encode(&plan.profiles),
@@ -497,7 +505,8 @@ async fn running_guest(call: &Call<'_>, meta: &mut Meta, plan: &rules::CreatePla
         Err(e) => {
             app.db().set_status(new.id, "failed")?;
             if call.waits_for_room(&e) {
-                app.db().discard_failed_create(new.id)?;
+                // The probe's name goes back with its row: no guest was ever made under it.
+                app.db().discard_failed_create(new.id, plan.name.is_none())?;
                 meta.sandbox = None;
                 // The probe row held one of the budget's running places while the runner was asked:
                 // calls waiting for that place are woken now, whatever this call does next.
@@ -832,10 +841,10 @@ async fn exec_plain(
 /// Undo a create that failed after the guest was made: stopped (its usage
 /// ledgered) and deleted, like any non-persistent sandbox.
 async fn abandon(app: &App, row: &Row, why: &str) {
-    error!(sandbox = %row.name, why, "create abandoned");
+    error!(client = %row.client, sandbox = %row.name, why, "create abandoned");
     let row = app.row(row.id).unwrap_or_else(|_| row.clone());
     if let Err(e) = app.delete_row(&row, crate::end::CREATE_FAILED).await {
-        warn!(sandbox = %row.name, code = e.code, "an abandoned create could not be deleted; the sweep deletes it once its row says the create failed, or that it was deleted");
+        warn!(client = %row.client, sandbox = %row.name, code = e.code, "an abandoned create could not be deleted; the sweep deletes it once its row says the create failed, or that it was deleted");
     }
 }
 
@@ -849,6 +858,6 @@ async fn undo_create(app: &App, client: &str, name: &str, row: &Row) {
     app.metrics.inc("hostside_creates_undone_total", &l);
     app.event(client, "create_undone", Some(name), 200, None, 0, 0);
     if let Err(e) = app.delete_row(row, crate::end::CREATE_UNDONE).await {
-        warn!(sandbox = %name, code = e.code, "could not delete it; the sweep stops it once idle");
+        warn!(client, sandbox = %name, code = e.code, "could not delete it; the sweep stops it once idle");
     }
 }

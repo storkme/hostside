@@ -1094,10 +1094,10 @@ async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_
     if !call.record_ended && conflict(&e) && app.guest_ended(row, &e).await {
         return Err(BrokerError::not_running(row));
     }
-    warn!(sandbox = %row.name, what = call.what, "grants swap failed; stopping guest to fail closed");
+    warn!(client = %row.client, sandbox = %row.name, what = call.what, "grants swap failed; stopping guest to fail closed");
     let stopped = app.stop_fail_closed(row, "sweep").await;
     if !stopped && timed_out {
-        error!(sandbox = %row.name, "expired grant could not be removed and guest could not be stopped");
+        error!(client = %row.client, sandbox = %row.name, "expired grant could not be removed and guest could not be stopped");
     }
     if timed_out && stopped {
         return Ok(None);
@@ -1119,7 +1119,7 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     // the guest ended by itself has that end recorded instead.
     if running && client.is_none() {
         if !app.stop_fail_closed(row, "sweep").await && !crate::sweep::reconcile_ended(app, row.id).await {
-            error!(sandbox = %row.name, "expired grant could not be removed without client policy and guest could not be stopped");
+            error!(client = %row.client, sandbox = %row.name, "expired grant could not be removed without client policy and guest could not be stopped");
             return Err(BrokerError::internal());
         }
         running = false;
@@ -1549,7 +1549,7 @@ async fn network(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Response, Bro
                 return Ok(network_answer(false, &Value::Null, &Value::Null));
             }
             warn!(
-                sandbox = %row.name,
+                client = %row.client, sandbox = %row.name,
                 runner_status = status,
                 "the runner answered not_found to a network read of a sandbox the table has: a runner from before the network call (it is served once the runner restarts), or a guest that has just ended (the sweep will see)"
             );
@@ -1596,7 +1596,7 @@ fn console_not_found(row: &Row, status: u16) -> BrokerError {
         return BrokerError::not_found("sandbox");
     }
     warn!(
-        sandbox = %row.name,
+        client = %row.client, sandbox = %row.name,
         runner_status = status,
         "the runner answered not_found to a console read of a sandbox the table has: a runner from before the console call (it is served once the runner restarts), or a guest that has just ended (the sweep will see)"
     );
@@ -1646,7 +1646,7 @@ fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: tokio:
                 Some(Err(e)) => {
                     st.ended = true;
                     let (category, status) = e.shape();
-                    warn!(sandbox = %st.fin.sandbox, category, status = status.unwrap_or(0), "a console read broke off: its stream ends without its last line");
+                    warn!(client = %st.fin.client, sandbox = %st.fin.sandbox, category, status = status.unwrap_or(0), "a console read broke off: its stream ends without its last line");
                     return Some((Err(std::io::Error::other("the runner's console broke off")), st));
                 }
             };
@@ -1771,13 +1771,14 @@ fn raw_stream(
     let mut finish = Finish::new(ctx, "files_get", row, 0, slot);
     finish.file_audit = Some((path, false));
     let fin = Arc::new(std::sync::Mutex::new(finish));
+    let client = row.client.clone();
     let sandbox = row.name.clone();
     let deadline = tokio::time::Instant::now() + crate::agent::waits(crate::KILL_END_WAIT);
     let s = futures_util::stream::unfold((ag, 0u64, deadline), move |(mut ag, mut got, mut deadline)| {
-        let (fin, sandbox) = (fin.clone(), sandbox.clone());
+        let (fin, client, sandbox) = (fin.clone(), client.clone(), sandbox.clone());
         async move {
             let broken = |why: &'static str, next: (Agent, u64, tokio::time::Instant)| {
-                warn!(sandbox = %sandbox, why, "file read aborted; the body is broken off");
+                warn!(client = %client, sandbox = %sandbox, why, "file read aborted; the body is broken off");
                 Some((Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why)), next))
             };
             if tokio::time::Instant::now() >= deadline {
@@ -1816,7 +1817,7 @@ fn raw_stream(
                 Ok(Some((ty::ERROR, payload))) => {
                     let e = agent::error_of(&payload).map(|e| e.code).unwrap_or_default();
                     // The agent's word if it is shaped like one: never a guest's own text as a log field.
-                    warn!(sandbox = %sandbox, code = agent::word(&e), "the agent refused mid-read; the body is aborted");
+                    warn!(client = %client, sandbox = %sandbox, code = agent::word(&e), "the agent refused mid-read; the body is aborted");
                     Some((Err(std::io::Error::other("the agent refused")), (ag, got, deadline)))
                 }
                 Ok(Some(_)) | Err(_) => Some((Err(std::io::Error::other("a broken transfer")), (ag, got, deadline))),

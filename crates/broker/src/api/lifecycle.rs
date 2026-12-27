@@ -178,9 +178,9 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
                 // wherever a running guest holds what its row does not say (HS-270).
                 if let Err(back) = app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), expires).await {
                     let (category, status) = back.shape();
-                    warn!(sandbox = %row.name, category, status = status.unwrap_or(0), "an extend's row was not written and its deadline not put back; stopping the guest instead");
+                    warn!(client = %row.client, sandbox = %row.name, category, status = status.unwrap_or(0), "an extend's row was not written and its deadline not put back; stopping the guest instead");
                     if !app.stop_fail_closed(&row, "sweep").await {
-                        error!(sandbox = %row.name, "an extend's row was not written and its guest could not be stopped: it may run past the expiry its row has");
+                        error!(client = %row.client, sandbox = %row.name, "an extend's row was not written and its guest could not be stopped: it may run past the expiry its row has");
                     }
                 }
                 return Err(e.into());

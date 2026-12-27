@@ -236,24 +236,30 @@ HOSTSIDE_HOLD_DIR=/path/to/a/directory/of/yours
 c() { curl -s --unix-socket "$HOSTSIDE_HOLD_DIR/dev/api.sock" "$@"; echo; }
 c http://broker/v1/status
 c -X POST http://broker/v1/sandboxes -d '{"task":"smoke","persistent":true}'
-c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d '{"command":"echo","args":["hi"]}'
-c -X POST http://broker/v1/sandboxes/sw-dev-1/commands -d '{"command":"sleep","args":["30"],"detach":true}'
-c http://broker/v1/sandboxes/sw-dev-1/commands
-c 'http://broker/v1/sandboxes/sw-dev-1/commands/c-2?wait=5'
-c -X POST http://broker/v1/sandboxes/sw-dev-1/stop
-c -X POST http://broker/v1/sandboxes/sw-dev-1/resume -d '{"disk_mib":4096}'
-c -X DELETE http://broker/v1/sandboxes/sw-dev-1
+c -X POST http://broker/v1/sandboxes/dev-1/commands -d '{"command":"echo","args":["hi"]}'
+c -X POST http://broker/v1/sandboxes/dev-1/commands -d '{"command":"sleep","args":["30"],"detach":true}'
+c http://broker/v1/sandboxes/dev-1/commands
+c 'http://broker/v1/sandboxes/dev-1/commands/c-2?wait=5'
+c -X POST http://broker/v1/sandboxes/dev-1/stop
+c -X POST http://broker/v1/sandboxes/dev-1/resume -d '{"disk_mib":4096}'
+c -X DELETE http://broker/v1/sandboxes/dev-1
 ```
 
-The create's answer names the sandbox: `sw-dev-1` is a new stack's first, and
-the number goes up with every create. A create that names no `timeout_ms`
+Read the sandbox name from the create response. Here the first is `dev-1`.
+With an environment the default is its name plus a number, as in `my-project-1`.
+Numbers start at 1 per client and base and skip used names. Choose an exact
+name with `"name":"review"` or `--name review` on `hostside new` or
+`hostside up`. Names stay reserved for that client after deletion.
+The default shell prompt shows the name, for example `sandbox@review:/work/sandbox$`.
+
+A create that names no `timeout_ms`
 gets five minutes. This sandbox holds no capability and has no network: `dev`
 has no default grant set and, without more, the one profile, `deny-all`.
 `"grant_set":"work"` in the create gives it the stack's Git and pull-request
 capabilities. A stack started with `HOSTSIDE_HOLD_PROFILES=deps-npm` as well has a
 profile of that name, which allows the real `registry.npmjs.org`:
 `"profile":"deps-npm"` in the create puts the sandbox on it, and
-`c -X PUT http://broker/v1/sandboxes/sw-dev-1/profile -d '{"profile":"deny-all"}'`
+`c -X PUT http://broker/v1/sandboxes/dev-1/profile -d '{"profile":"deny-all"}'`
 cuts it off again.
 
 `scripts/broker_smoke.py SOCKET` runs a sample flow against a running broker
@@ -407,7 +413,7 @@ read-only, beside the running broker:
 ```sh
 sudo /opt/hostside/hostsided audit             # audit rows, newest last; connection details require --kind connection
 sudo /opt/hostside/hostsided audit --client mybot --kind command --since 2h
-sudo /opt/hostside/hostsided audit --sandbox sw-mybot-3 --json   # JSON lines, for jq
+sudo /opt/hostside/hostsided audit --client mybot --sandbox mybot-3 --json   # JSON lines, for jq
 sudo -u hostside /opt/hostside/hostsided ps   # sandboxes, running commands, the runner's own list
 sudo -u hostside /opt/hostside/hostsided ps --json | jq '.sandboxes[].name'
 ```

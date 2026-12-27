@@ -145,8 +145,13 @@ async fn capacity_refusal_of_a_wait_enabled_create_leaves_no_visible_row() {
     assert_eq!(listed.json()["sandboxes"].as_array().unwrap().len(), 1);
     let failed: i64 = h.sql("SELECT count(*) FROM sandboxes WHERE status IN ('failed', 'starting')");
     assert_eq!(failed, 0);
-    let discarded: i64 = h.sql("SELECT count(*) FROM sandboxes WHERE status = 'deleted'");
-    assert_eq!(discarded, 1);
+    // The probe's row is gone, not left `deleted`, and its name went with it: the sandbox the
+    // retry made has the client's first name, as if the refusal had never been.
+    let probe_rows: i64 = h.sql("SELECT count(*) FROM sandboxes WHERE status = 'deleted'");
+    assert_eq!(probe_rows, 0);
+    assert_eq!(r.json()["name"], "assistant-1");
+    let spent: i64 = h.sql("SELECT count(*) FROM sandbox_names WHERE agent = 'assistant'");
+    assert_eq!(spent, 1);
     assert_eq!(h.app.waiting_calls(), 0);
 
     // A timed-out probe is invisible too, whereas a non-waiting refusal keeps
@@ -200,7 +205,7 @@ async fn running_waiter_is_served_when_guest_is_found_gone() {
     let first = h.create("assistant", json!({})).await;
     let pending = spawn_create(&h, "assistant", json!({"wait_ms": 5000}));
     wait_queued(&h, 1).await;
-    h.app.guest_missing_as_seen(&first, "running");
+    h.app.guest_missing_as_seen("assistant", &first, "running");
     assert_eq!(pending.await.unwrap().status, 201);
     assert_eq!(h.app.waiting_calls(), 0);
 }

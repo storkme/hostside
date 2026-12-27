@@ -356,7 +356,7 @@ async fn a_guest_that_is_not_running_after_its_create_is_deleted() {
     let r = h.call(TIGHT, "POST", "/v1/sandboxes", Some(json!({}))).await;
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"), "{}", text(&r));
     assert!(text(&r).contains("it is not running"), "{}", text(&r));
-    left_nothing(&h, "sw-assistant-1", "deleted", "not running").await;
+    left_nothing(&h, "assistant-1", "deleted", "not running").await;
 }
 
 #[tokio::test]
@@ -370,7 +370,7 @@ async fn a_create_whose_directory_cannot_be_made_is_deleted() {
         assert!(text(&r).contains(says), "{}", text(&r));
         assert_eq!(asked(&h, 0), ["POST vms", "POST stop", &format!("DELETE v-{}-1", h.tag())]);
         h.fake.lock().unwrap().programs.clear();
-        left_nothing(&h, "sw-assistant-1", "deleted", says).await;
+        left_nothing(&h, "assistant-1", "deleted", says).await;
     }
 }
 
@@ -387,11 +387,11 @@ async fn a_create_whose_row_was_failed_meanwhile_lets_its_guest_go() {
             async move { h.call(TIGHT, "POST", "/v1/sandboxes", Some(json!({}))).await }
         });
         hold.reached.notified().await;
-        set(&h, "sw-assistant-1", &format!("status = '{meanwhile}'"));
+        set(&h, "assistant-1", &format!("status = '{meanwhile}'"));
         hold.open.notify_one();
         let r = c.await.unwrap();
         assert_eq!((r.status, r.code().as_str()), answer, "{meanwhile}: {}", text(&r));
-        left_nothing(&h, "sw-assistant-1", "deleted", meanwhile).await;
+        left_nothing(&h, "assistant-1", "deleted", meanwhile).await;
     }
 }
 

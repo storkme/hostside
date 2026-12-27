@@ -41,6 +41,24 @@ fn nonce() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Run before each prompt, from the environment (so a nested shell has it too,
+/// and a login file's own `PROMPT_COMMAND` or `PS1` wins over it). Only the
+/// image's stock prompts are recognized (a user's, root's, with or without
+/// the terminal title); a changed one no longer matches, so it runs again for
+/// nothing. Neither the workspace nor the guest hostname carries an identity.
+fn prompt_command(name: &str) -> String {
+    // The replacement is Bash source. Accept only a broker identifier.
+    assert!(crate::args::is_sandbox_name(name));
+    r#"__hostside_ps1=${PS1-}
+case "${__hostside_ps1#'\[\e]0;\u@\h: \w\a\]'}" in
+  '${debian_chroot:+($debian_chroot)}\u@\h:\w\$ '|\
+  '${debian_chroot:+($debian_chroot)}\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '|\
+  '${debian_chroot:+($debian_chroot)}\h:\w\$ ')
+    PS1=${__hostside_ps1//\\h/@NAME@} ;;
+esac
+unset __hostside_ps1"#.replace("@NAME@", name)
+}
+
 /// The helper's command: its socket, the terminal's size, the shell.
 pub fn helper_body(o: &Run, sock: &str, rows: u16, cols: u16, term_name: &str) -> Value {
     let mut args: Vec<String> = vec![
@@ -57,6 +75,11 @@ pub fn helper_body(o: &Run, sock: &str, rows: u16, cols: u16, term_name: &str) -
     args.extend(o.argv.iter().cloned());
     let mut env = Map::new();
     env.insert("TERM".into(), json!(term_name));
+    if o.argv.is_empty() && crate::args::is_sandbox_name(&o.name)
+        && !o.env.iter().any(|(k, _)| k == "PS1" || k == "PROMPT_COMMAND")
+    {
+        env.insert("PROMPT_COMMAND".into(), json!(prompt_command(&o.name)));
+    }
     for (k, v) in &o.env {
         env.insert(k.clone(), json!(v));
     }
@@ -371,6 +394,37 @@ async fn session(c: &Client, o: &Run) -> Result<i32, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn login_prompt_uses_this_shells_target_only() {
+        let mut o = Run::default();
+        for name in ["my-project-1", "copy", "imported-2", "sw-dev-1"] {
+            o.name = name.into();
+            let b = helper_body(&o, "/work/x.sock", 40, 120, "xterm");
+            let hook = b["env"]["PROMPT_COMMAND"].as_str().unwrap();
+            for ps1 in [
+                r"${debian_chroot:+($debian_chroot)}\u@\h:\w\$ ",
+                r"\[\e]0;\u@\h: \w\a\]${debian_chroot:+($debian_chroot)}\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ ",
+                r"${debian_chroot:+($debian_chroot)}\h:\w\$ ",
+                r"custom \u@\h:\w\$ ",
+            ] {
+                // Run twice, the second time as a nested shell that set the stock prompt again.
+                let output = std::process::Command::new("bash")
+                    .args(["--noprofile", "--norc", "-c",
+                        r#"PS1=$1; HOSTNAME=sandbox; eval "$PROMPT_COMMAND"; eval "$PROMPT_COMMAND"; PS1=$1; eval "$PROMPT_COMMAND"; printf '%s|%s|%s' "$PS1" "$HOSTNAME" "$PROMPT_COMMAND""#, "bash", ps1])
+                    .env("PROMPT_COMMAND", hook).output().unwrap();
+                let want = if ps1.starts_with("custom") { ps1.into() } else { ps1.replace(r"\h", name) };
+                let out = String::from_utf8(output.stdout).unwrap();
+                let mut fields = out.splitn(3, '|');
+                assert_eq!(fields.next(), Some(want.as_str()));
+                assert_eq!(fields.next(), Some("sandbox"), "the hostname is not touched");
+                assert_eq!(fields.next(), Some(hook), "the hook stays for a nested shell");
+                assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+            }
+        }
+        o.env.push(("PS1".into(), "mine".into()));
+        assert!(helper_body(&o, "/work/x.sock", 40, 120, "xterm")["env"].get("PROMPT_COMMAND").is_none());
+    }
+
     use super::*;
 
     #[test]

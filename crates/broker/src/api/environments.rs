@@ -228,7 +228,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         // A slot kept for a process that survived its kill holds the guest on the host:
         // nothing can be saved from it until the operator's restart lifts the hold.
         Err(RunnerError::Refused { status, code, .. }) if code == "slot_kept" => {
-            warn!(runner_status = status, sandbox = %row.name, "the runner refused the seal: a process of a last session survived its kill and holds the slot");
+            warn!(runner_status = status, client = %row.client, sandbox = %row.name, "the runner refused the seal: a process of a last session survived its kill and holds the slot");
             return Err(crate::runner::slot_kept_seal(&row.name));
         }
         Err(RunnerError::Refused { code, .. }) if code == "conflict" => {

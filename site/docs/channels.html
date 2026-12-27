@@ -121,27 +121,27 @@ b<span class="hl-punct">(</span><span class="hl-punct">)</span> <span class="hl-
 b http://broker/v1/status
 </code></pre>
 <h3 id="the-calls">The calls</h3>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>call</th><th>what it does</th></tr></thead><tbody><tr><td><code>POST /v1/sandboxes</code></td><td>Create one and boot it. Optional: a network profile, grants, CPUs, memory, disk, a lifetime, <code>persistent</code>, and a <code>source</code>: a public Git URL to clone, or another of your sandboxes to copy.</td></tr><tr><td><code>GET /v1/sandboxes</code><br><code>GET /v1/sandboxes/{name}</code></td><td>Your sandboxes, or one: status, profile, grants, sizes, free disk and memory, when it expires.</td></tr><tr><td><code>POST …/{name}/commands</code></td><td>Run a command. The answer streams its output, or with <code>detach</code> returns an id at once.</td></tr><tr><td><code>GET …/commands/{id}</code><br><code>GET …/commands/{id}/logs</code><br><code>POST …/commands/{id}/kill</code></td><td>A command's status (optionally waiting for its end), its output from the start or the tail, and a signal.</td></tr><tr><td><code>PUT …/{name}/files</code><br><code>GET …/{name}/files</code></td><td>Unpack a <code>tar.gz</code> into the sandbox (32 MiB at most), or read one file out.</td></tr><tr><td><code>POST …/{name}/stream</code></td><td>Upgrade to a raw two-way byte stream to a port or a Unix socket inside the sandbox.</td></tr><tr><td><code>PUT …/{name}/profile</code><br><code>PUT …/{name}/grants</code></td><td>Change the network profile or the capability grants of a running sandbox.</td></tr><tr><td><code>POST …/{name}/stop</code><br><code>POST …/{name}/resume</code><br><code>POST …/{name}/extend</code><br><code>DELETE …/{name}</code></td><td>Stop it (the answer carries the session's CPU time and bytes), boot it again on its kept disk, push its deadline out, or remove it and its disk.</td></tr><tr><td><code>GET /v1/notices</code></td><td>Long-poll for things that happened without you: a detached command ended, a sandbox was stopped for idling, its network was cut.</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>call</th><th>what it does</th></tr></thead><tbody><tr><td><code>POST /v1/sandboxes</code></td><td>Create and boot one. Choose an exact <code>name</code> or get a number after the environment or client name. Optional: a network profile, grants, CPUs, memory, disk, a lifetime, <code>persistent</code>, and a <code>source</code>: a public Git URL to clone, an environment, or another of your sandboxes to copy.</td></tr><tr><td><code>GET /v1/sandboxes</code><br><code>GET /v1/sandboxes/{name}</code></td><td>Your sandboxes, or one: status, profile, grants, sizes, free disk and memory, when it expires.</td></tr><tr><td><code>POST …/{name}/commands</code></td><td>Run a command. The answer streams its output, or with <code>detach</code> returns an id at once.</td></tr><tr><td><code>GET …/commands/{id}</code><br><code>GET …/commands/{id}/logs</code><br><code>POST …/commands/{id}/kill</code></td><td>A command's status (optionally waiting for its end), its output from the start or the tail, and a signal.</td></tr><tr><td><code>PUT …/{name}/files</code><br><code>GET …/{name}/files</code></td><td>Unpack a <code>tar.gz</code> into the sandbox (32 MiB at most), or read one file out.</td></tr><tr><td><code>POST …/{name}/stream</code></td><td>Upgrade to a raw two-way byte stream to a port or a Unix socket inside the sandbox.</td></tr><tr><td><code>PUT …/{name}/profile</code><br><code>PUT …/{name}/grants</code></td><td>Change the network profile or the capability grants of a running sandbox.</td></tr><tr><td><code>POST …/{name}/stop</code><br><code>POST …/{name}/resume</code><br><code>POST …/{name}/extend</code><br><code>DELETE …/{name}</code></td><td>Stop it (the answer carries the session's CPU time and bytes), boot it again on its kept disk, push its deadline out, or remove it and its disk.</td></tr><tr><td><code>GET /v1/notices</code></td><td>Long-poll for things that happened without you: a detached command ended, a sandbox was stopped for idling, its network was cut.</td></tr></tbody></table></div>
 <h3 id="commands">Commands</h3>
 <p>A command's output streams back as one JSON object per line. The last line is always the exit code or an error; a stream that ends without one broke.</p>
 <p><strong>A command outlives its caller.</strong> If your tooling times out or crashes, the command runs on and can be listed, read, waited on and killed by its id. With <code>detach</code>, the broker sends a notice when it ends.</p>
 <p>Commands run as an ordinary user. <code>"sudo": true</code> runs one as root, which is root in the guest and nothing more.</p>
-<pre tabindex="0"><code class="language-sh">b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands <span class="hl-punct">\</span>
+<pre tabindex="0"><code class="language-sh">b -X POST http://broker/v1/sandboxes/mybot-1/commands <span class="hl-punct">\</span>
   -d <span class="hl-string">'{"command": "npm", "args": ["test"], "timeout_ms": 600000}'</span>
 <span class="hl-punct">{</span><span class="hl-string">"stream"</span>: <span class="hl-string">"stdout"</span>, <span class="hl-string">"data"</span>: <span class="hl-string">"…"</span><span class="hl-punct">}</span>
 <span class="hl-punct">{</span><span class="hl-string">"stream"</span>: <span class="hl-string">"stderr"</span>, <span class="hl-string">"data"</span>: <span class="hl-string">"…"</span><span class="hl-punct">}</span>
 <span class="hl-punct">{</span><span class="hl-string">"exit_code"</span>: 0, <span class="hl-string">"duration_ms"</span>: <span class="hl-number">48213</span><span class="hl-punct">}</span>
 
-b -X POST http://broker/v1/sandboxes/sw-mybot-1/commands <span class="hl-punct">\</span>
+b -X POST http://broker/v1/sandboxes/mybot-1/commands <span class="hl-punct">\</span>
   -d <span class="hl-string">'{"command": "cargo", "args": ["build"], "detach": true}'</span>
 <span class="hl-punct">{</span><span class="hl-string">"id"</span>: <span class="hl-string">"c-2"</span>, <span class="hl-string">"status"</span>: <span class="hl-string">"running"</span><span class="hl-punct">}</span>
 
-b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2?wait=20'</span>
-b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/logs?tail_bytes=4096'</span>
+b <span class="hl-string">'http://broker/v1/sandboxes/mybot-1/commands/c-2?wait=20'</span>
+b <span class="hl-string">'http://broker/v1/sandboxes/mybot-1/commands/c-2/logs?tail_bytes=4096'</span>
 </code></pre>
 <h3 id="a-stream-into-the-sandbox">A stream into the sandbox</h3>
 <p>If the agent starts a server in its sandbox, such as a dev server, a language server or an MCP server, your tooling can open a byte stream straight to its port or its Unix socket. Nothing is exposed on any network to do it.</p>
-<pre tabindex="0"><code class="language-http"><span class="hl-keyword">POST</span> /v1/sandboxes/sw-mybot-1/stream?port=3000 <span class="hl-keyword">HTTP/1.1</span>
+<pre tabindex="0"><code class="language-http"><span class="hl-keyword">POST</span> /v1/sandboxes/mybot-1/stream?port=3000 <span class="hl-keyword">HTTP/1.1</span>
 <span class="hl-key">Connection</span><span class="hl-punct">:</span> Upgrade
 <span class="hl-key">Upgrade</span><span class="hl-punct">:</span> hostside-stream
 
@@ -188,7 +188,7 @@ b <span class="hl-string">'http://broker/v1/sandboxes/sw-mybot-1/commands/c-2/lo
 <p>The proxy counts bytes in and out per session, and which names were asked for, for the private audit. It does not throttle: there is no bandwidth limit yet.</p>
 <pre tabindex="0"><code class="language-sh">b -X POST http://broker/v1/sandboxes -d <span class="hl-string">'{"profile": "deps-npm"}'</span>
 <span class="hl-comment"># … npm ci …</span>
-b -X PUT http://broker/v1/sandboxes/sw-mybot-1/profile <span class="hl-punct">\</span>
+b -X PUT http://broker/v1/sandboxes/mybot-1/profile <span class="hl-punct">\</span>
   -d <span class="hl-string">'{"profile": "deny-all"}'</span>
 <span class="hl-comment"># … now run what the model wrote …</span>
 </code></pre>

@@ -2430,3 +2430,25 @@ async fn base_without_is_the_runners_last_reading() {
         assert_eq!(said().await, want, "{sent:?}");
     }
 }
+
+#[tokio::test]
+async fn numbering_is_by_client_and_base_and_skips_exact_names() {
+    let h = start_with(envs(3)).await;
+    for client in ["assistant", "chatbot-a"] {
+        let source = kept(&h, client, json!({})).await;
+        assert_eq!(source, format!("{client}-1"));
+        made(&h, client, "my-project", from(&source)).await;
+        for (more, expected) in [
+            (json!({}), "my-project-1"),
+            (json!({"name":"my-project-3"}), "my-project-3"),
+            (json!({"name":"my-project-99"}), "my-project-99"),
+            (json!({}), "my-project-2"),
+            (json!({}), "my-project-4"),
+        ] {
+            let r = create_from(&h, client, "my-project", more).await;
+            assert_eq!(r.json()["name"], expected, "{}", text(&r));
+            h.stop(client, expected).await;
+        }
+        assert_eq!(h.create(client, json!({})).await, format!("{client}-2"));
+    }
+}

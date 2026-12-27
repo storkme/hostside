@@ -32,7 +32,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "github",
         "profiles": [
@@ -67,7 +67,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "path": "/v1/sandboxes/chatbot-a-1/commands",
       "query": {}
     },
     "response": {
@@ -96,7 +96,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/files",
+      "path": "/v1/sandboxes/chatbot-a-1/files",
       "query": {}
     },
     "response": {
@@ -108,7 +108,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/files",
+      "path": "/v1/sandboxes/chatbot-a-1/files",
       "query": {
         "path": ".bot/WORKLOG.md"
       }
@@ -132,7 +132,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "path": "/v1/sandboxes/chatbot-a-1/commands",
       "query": {}
     },
     "response": {
@@ -149,7 +149,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands/c-2",
+      "path": "/v1/sandboxes/chatbot-a-1/commands/c-2",
       "query": {
         "wait": "1"
       }
@@ -175,7 +175,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "path": "/v1/sandboxes/chatbot-a-1/commands",
       "query": {}
     },
     "response": {
@@ -215,7 +215,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands/c-2",
+      "path": "/v1/sandboxes/chatbot-a-1/commands/c-2",
       "query": {
         "wait": "true"
       }
@@ -242,7 +242,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands/c-2/logs",
+      "path": "/v1/sandboxes/chatbot-a-1/commands/c-2/logs",
       "query": {
         "tail_bytes": "10"
       }
@@ -271,7 +271,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "path": "/v1/sandboxes/chatbot-a-1/profile",
       "query": {}
     },
     "response": {
@@ -287,7 +287,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -314,7 +314,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "path": "/v1/sandboxes/chatbot-a-1/profile",
       "query": {}
     },
     "response": {
@@ -330,7 +330,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deps-rust",
         "profiles": [
@@ -357,7 +357,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "path": "/v1/sandboxes/chatbot-a-1/profile",
       "query": {}
     },
     "response": {
@@ -373,7 +373,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -400,7 +400,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/profile",
+      "path": "/v1/sandboxes/chatbot-a-1/profile",
       "query": {}
     },
     "response": {
@@ -419,7 +419,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/stop",
+      "path": "/v1/sandboxes/chatbot-a-1/stop",
       "query": {}
     },
     "response": {
@@ -434,7 +434,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -468,7 +468,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1",
+      "path": "/v1/sandboxes/chatbot-a-1",
       "query": {}
     },
     "response": {
@@ -483,7 +483,7 @@
         "last_used_at": "2026-11-08T12:00:00Z",
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -512,14 +512,14 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/commands",
+      "path": "/v1/sandboxes/chatbot-a-1/commands",
       "query": {}
     },
     "response": {
       "body_json": {
         "error": {
           "code": "broker_not_running",
-          "message": "sw-chatbot-a-1 is stopped; resume it first"
+          "message": "chatbot-a-1 is stopped; resume it first"
         }
       },
       "content_type": "application/json",
@@ -534,7 +534,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/resume",
+      "path": "/v1/sandboxes/chatbot-a-1/resume",
       "query": {}
     },
     "response": {
@@ -550,7 +550,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -577,7 +577,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/extend",
+      "path": "/v1/sandboxes/chatbot-a-1/extend",
       "query": {}
     },
     "response": {
@@ -593,7 +593,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-1",
+        "name": "chatbot-a-1",
         "persistent": true,
         "profile": "deny-all",
         "profiles": [
@@ -617,7 +617,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-chatbot-a-1/files",
+      "path": "/v1/sandboxes/chatbot-a-1/files",
       "query": {
         "path": "README.md"
       }
@@ -651,7 +651,7 @@
             "mem_available_bytes": 812851200,
             "mem_mb": 512,
             "mem_mib": 512,
-            "name": "sw-chatbot-a-1",
+            "name": "chatbot-a-1",
             "persistent": true,
             "profile": "deny-all",
             "profiles": [
@@ -677,7 +677,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "DELETE",
-      "path": "/v1/sandboxes/sw-chatbot-a-1",
+      "path": "/v1/sandboxes/chatbot-a-1",
       "query": {}
     },
     "response": {
@@ -808,7 +808,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-2",
+        "name": "chatbot-a-2",
         "persistent": false,
         "profiles": [
           "deps-rust",
@@ -837,7 +837,7 @@
       "client": "chatbot-a",
       "listener": "unix",
       "method": "PUT",
-      "path": "/v1/sandboxes/sw-chatbot-a-2/profile",
+      "path": "/v1/sandboxes/chatbot-a-2/profile",
       "query": {}
     },
     "response": {
@@ -853,7 +853,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-chatbot-a-2",
+        "name": "chatbot-a-2",
         "persistent": false,
         "profile": "github",
         "profiles": [

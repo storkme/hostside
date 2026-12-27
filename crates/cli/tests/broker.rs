@@ -115,7 +115,7 @@ async fn sandboxes_commands_and_refusals() {
     let o = hs(&sock, &["new", "--task", "cli", "--profile", "deps-npm", "--keep", "--vcpus", "1", "--mem", "512M", "--timeout", "10m"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.trim().to_string();
-    assert!(name.starts_with("sw-assistant-"), "{o:?}");
+    assert!(name.starts_with("assistant-"), "{o:?}");
 
     let o = hs(&sock, &["ls"]).await;
     assert_eq!(o.code, 0, "{o:?}");
@@ -227,7 +227,7 @@ async fn new_keeps_for_one_day_by_default_and_reports_both_effective_times() {
     let o = hs(&sock, &["new"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.trim().to_string();
-    assert!(name.starts_with("sw-assistant-"), "{o:?}");
+    assert!(name.starts_with("assistant-"), "{o:?}");
     assert_eq!(o.stdout, format!("{name}\n"), "{o:?}");
     assert_eq!(o.stderr.lines().count(), 1, "{o:?}");
     assert!(o.stderr.lines().next().unwrap().contains("kept; workspace expires 1d after it stops"), "{o:?}");
@@ -1955,10 +1955,10 @@ async fn a_client_that_may_not_name_its_own_is_refused_and_status_says_so() {
 async fn new_prints_only_the_name_on_stdout() {
     let h = start().await;
     let sock = h.sock("assistant");
-    let o = hs(&sock, &["new", "--task", "stdout-only", "--no-keep"]).await;
+    let o = hs(&sock, &["new", "--name", "chosen", "--task", "stdout-only", "--no-keep"]).await;
     assert_eq!(o.code, 0, "{o:?}");
     let name = o.stdout.strip_suffix('\n').unwrap_or_else(|| panic!("the name ends the line: {o:?}"));
-    assert!(name.starts_with("sw-assistant-") && !name.contains(char::is_whitespace), "{o:?}");
+    assert!(name == "chosen" && !name.contains(char::is_whitespace), "{o:?}");
     assert!(o.stderr.contains("not kept") && o.stderr.contains(&format!("sandbox {name}  made")), "the notes are on stderr: {o:?}");
     let _ = hs(&sock, &["rm", name]).await;
 }

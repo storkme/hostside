@@ -23,7 +23,7 @@
         "mem_available_bytes": 812851200,
         "mem_mb": 512,
         "mem_mib": 512,
-        "name": "sw-assistant-1",
+        "name": "assistant-1",
         "persistent": false,
         "profile": "deny-all",
         "profiles": [
@@ -55,7 +55,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "POST",
-      "path": "/v1/sandboxes/sw-assistant-1/commands",
+      "path": "/v1/sandboxes/assistant-1/commands",
       "query": {}
     },
     "response": {
@@ -86,7 +86,7 @@
             "cmd": "c-1",
             "exit_code": 0,
             "id": 1,
-            "sandbox": "sw-assistant-1",
+            "sandbox": "assistant-1",
             "timed_out": false,
             "type": "done"
           }
@@ -113,7 +113,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1/commands/c-1",
+      "path": "/v1/sandboxes/assistant-1/commands/c-1",
       "query": {
         "wait": "true"
       }
@@ -140,7 +140,7 @@
       "client": "assistant",
       "listener": "unix",
       "method": "GET",
-      "path": "/v1/sandboxes/sw-assistant-1/commands/c-1/logs",
+      "path": "/v1/sandboxes/assistant-1/commands/c-1/logs",
       "query": {}
     },
     "response": {
@@ -179,7 +179,7 @@
             "logs_until": "2026-11-09T12:00:00Z",
             "persistent": false,
             "reason": "idle",
-            "sandbox": "sw-assistant-1",
+            "sandbox": "assistant-1",
             "type": "stopped"
           }
         ]

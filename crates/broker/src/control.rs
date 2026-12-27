@@ -46,6 +46,9 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bod
         .unwrap_or("")
         .split('/')
         .collect();
+    if method == Method::POST && uri.query().is_some() {
+        return BrokerError::bad("control POST takes no query, specify client in the body").into_response();
+    }
     let res = match (method, segs.as_slice()) {
         (Method::GET, ["control", "v1", "sandboxes"]) => list(&app).await,
         (Method::POST, ["control", "v1", "sandboxes", name, "revoke"]) => {
@@ -202,8 +205,7 @@ fn controlled(r: &Row) -> Value {
 /// runner refuses either, the guest stopped instead; a stopped one has its stored profile
 /// forced closed, so the next resume starts shut, and keeps no own capability names.
 async fn revoke(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
-    no_fields(body).await?;
-    let row = row_by_name(app, name)?;
+    let row = row_by_name(app, name, body).await?;
     // A call on this sandbox (a resume, a stop, the sweep's own) may be
     // mid-way: take its turn, then act on the row as it then stands. The
     // turn is never held across an exchange whose pace the guest sets
@@ -347,8 +349,8 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
     };
     // A revoke of this session the audit says failed, and none since that it says was applied.
     let failure = row.session_id.as_deref().and_then(|sid| {
-        app.db().revoke_failure_open(&row.name, sid).unwrap_or_else(|e| {
-            error!(sandbox = %row.name, error = %e, "the audit was not read for an earlier failed revoke");
+        app.db().revoke_failure_open(&row.client, &row.name, sid).unwrap_or_else(|e| {
+            error!(client = %row.client, sandbox = %row.name, error = %e, "the audit was not read for an earlier failed revoke");
             None
         })
     });
@@ -419,7 +421,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
     } else {
         // Fail closed, as the sweep's cut is: no swap, no network/caps. The revoked state is
         // already written (F-12); bring the guest down, its own capabilities with it.
-        warn!(sandbox = %row.name, "could not cut network/grants on revoke; stopping the guest instead");
+        warn!(client = %row.client, sandbox = %row.name, "could not cut network/grants on revoke; stopping the guest instead");
         if !app.stop_fail_closed(row, "control").await {
             if app.row(row.id).is_ok_and(|now| now.status != "running") {
                 // The runner no longer has the guest (the stop marked it `gone`): nothing holds
@@ -592,8 +594,7 @@ fn revoke_applied(row: &Row) -> Value {
 /// hold is recorded before the runner is asked and kept by the stop's own write.
 /// A persistent one already stopped is held as it lies.
 async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
-    no_fields(body).await?;
-    let row = row_by_name(app, name)?;
+    let row = row_by_name(app, name, body).await?;
     let _held = app.lock(row.id).await;
     let row = app.row(row.id)?;
     let holds = app.cfg.control.as_ref().is_none_or(|c| c.stop_holds);
@@ -746,8 +747,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
 /// The operator's release of a held sandbox: the client may resume and
 /// delete it again, and the sweep's limits apply to it again.
 async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
-    no_fields(body).await?;
-    let row = row_by_name(app, name)?;
+    let row = row_by_name(app, name, body).await?;
     let _held = app.lock(row.id).await;
     let row = app.row(row.id)?;
     if row.status == "deleted" {
@@ -772,8 +772,7 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
 /// the client's `max_persistent` is not asked: a client left over it cannot keep another
 /// sandbox until it is under. No expiry is restored.
 async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, BrokerError> {
-    no_fields(body).await?;
-    let row = row_by_name(app, name)?;
+    let row = row_by_name(app, name, body).await?;
     let _held = app.lock(row.id).await;
     let row = app.row(row.id)?;
     if row.status == "deleted" {
@@ -835,15 +834,47 @@ pub(crate) async fn no_fields(body: Body) -> Result<(), BrokerError> {
     }
 }
 
-/// The row a control call names, whatever client owns it: the name must be a
-/// sandbox's shape, the sandbox must exist (404) and not be deleted (409).
-/// The state is judged again once the call holds the sandbox's lock.
-fn row_by_name(app: &App, name: &str) -> Result<Row, BrokerError> {
+/// Include spent names in the ambiguity check. An old operator command
+/// must never start targeting another client after a deletion.
+async fn row_by_name(app: &App, name: &str, body: Body) -> Result<Row, BrokerError> {
     if !rules::valid_id(name) {
         return Err(BrokerError::bad("names must match ^[A-Za-z0-9_-]+$"));
     }
-    app.db()
-        .by_name_any(name)?
+    let bad = || BrokerError::bad("body must be empty, {} or an object with just a client name");
+    let b = crate::api::body_bytes(body, 4096, "control body too large").await?;
+    let client = if b.is_empty() {
+        None
+    } else {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Selector {
+            Empty {},
+            Named { client: String },
+        }
+        if b.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(bad());
+        }
+        match serde_json::from_slice(&b).map_err(|_| bad())? {
+            Selector::Empty {} => None,
+            Selector::Named { client } if rules::valid_id(&client) => Some(client),
+            _ => return Err(bad()),
+        }
+    };
+    let db = app.db();
+    let client = match client {
+        Some(c) => c,
+        None => {
+            let mut stmt = db.conn.prepare("SELECT agent FROM sandbox_names WHERE name = ?1 ORDER BY agent")?;
+            let clients = stmt.query_map([name], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            match clients.as_slice() {
+                [] => return Err(BrokerError::not_found("sandbox")),
+                [only] => only.clone(),
+                _ => return Err(BrokerError::new(StatusCode::CONFLICT, "broker_conflict",
+                    format!("ambiguous sandbox {name}, specify --client from {}", clients.join(", ")))),
+            }
+        }
+    };
+    db.one("agent = ?1 AND name = ?2", [&client, name])?
         .ok_or_else(|| BrokerError::not_found("sandbox"))
 }
 
@@ -859,7 +890,7 @@ fn is_deleted(row: &Row) -> BrokerError {
 
 // -------------------------------------------------------------- the client
 
-pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--config PATH | --socket PATH] | hostsided control release <sandbox> [--config PATH | --socket PATH] | hostsided control unprotect <sandbox> [--config PATH | --socket PATH] | hostsided control rm-environment <client>/<name> [--config PATH | --socket PATH]";
+pub const USAGE: &str = "usage: hostsided control ls [--config PATH | --socket PATH] [--json] | hostsided control revoke <sandbox> [--client CLIENT] [--config PATH | --socket PATH] | hostsided control stop <sandbox> [--client CLIENT] [--config PATH | --socket PATH] | hostsided control release <sandbox> [--client CLIENT] [--config PATH | --socket PATH] | hostsided control unprotect <sandbox> [--client CLIENT] [--config PATH | --socket PATH] | hostsided control rm-environment <client>/<name> [--config PATH | --socket PATH]";
 
 
 /// `hostsided control`: the operator's client, over the control socket.
@@ -872,12 +903,17 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
         return Err(USAGE.into());
     };
     let mut socket = None;
+    let mut target = None;
     let mut config = crate::config::DEFAULT_PATH.to_string();
     let mut json = false;
     let mut pos: Vec<&str> = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--client" if target.is_none() && matches!(cmd.as_str(), "revoke" | "stop" | "release" | "unprotect") => {
+                let client = it.next().filter(|s| rules::valid_id(s)).ok_or(USAGE)?;
+                target = Some(json!({"client": client}));
+            }
             "--socket" => socket = Some(it.next().ok_or(USAGE)?.clone()),
             "--config" => config = it.next().ok_or(USAGE)?.clone(),
             "--json" if cmd == "ls" => json = true,
@@ -931,7 +967,7 @@ pub async fn cli(args: &[String]) -> Result<String, String> {
                 &path,
                 Method::POST,
                 &format!("/control/v1/sandboxes/{name}/{op}"),
-                None,
+                target.as_ref(),
             )
             .await?;
             Ok(action_line(op, &v))

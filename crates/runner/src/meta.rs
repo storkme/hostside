@@ -21,6 +21,11 @@ pub enum State {
 pub const REASON_HALT: &str = "halt";
 pub const REASON_DEADLINE: &str = "deadline";
 pub const REASON_CRASH: &str = "crash";
+/// The host kernel's OOM killer killed the guest's Firecracker: what would be `crash` when the
+/// guest's cgroup counts a kill (`memory.events`, `oom_kill`). The guest's own cgroup limit
+/// and the runner service's limit both count. Never a guess: a count that cannot be read is
+/// `crash`.
+pub const REASON_OUT_OF_MEMORY: &str = "out_of_memory";
 pub const REASON_KILLED: &str = "killed";
 pub const REASON_RESTART: &str = "runner_restart";
 

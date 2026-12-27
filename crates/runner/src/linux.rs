@@ -121,6 +121,9 @@ impl Privileges {
     ///
     /// Called in a forked child before its exec alone: system calls and nothing else.
     pub unsafe fn drop_to(&self, uid: u32, gid: u32) -> io::Result<()> {
+        // Before the uid and the capabilities go: a write with CAP_SYS_RESOURCE also sets the
+        // floor the process may lower itself to later.
+        reset_oom_score_adj()?;
         if libc::geteuid() == 0 {
             self.lower(uid, gid)?;
         }
@@ -180,6 +183,37 @@ impl Privileges {
     }
 }
 
+/// What every child of the runner writes to its `oom_score_adj` before its exec: 0. The unit
+/// sets the runner itself below 0 (`OOMScoreAdjust`), and a child inherits that: the guests,
+/// their sides and the helpers go back to 0, so that an OOM killer takes them before the runner.
+pub const CHILD_OOM_SCORE_ADJ: &[u8] = b"0\n";
+const OOM_SCORE_ADJ: &std::ffi::CStr = c"/proc/self/oom_score_adj";
+
+/// Sets this process's `oom_score_adj` to 0 ([`CHILD_OOM_SCORE_ADJ`]). Raising it needs no
+/// privilege. `EACCES` comes only for a value below the process's `oom_score_adj_min`, so the
+/// inherited value is above 0 already: that is left as it is. Any other failure is an error,
+/// so no child runs at the runner's own value unnoticed.
+///
+/// # Safety
+///
+/// Called in a forked child before its exec alone: open, write and close, nothing that
+/// allocates or takes a lock.
+pub unsafe fn reset_oom_score_adj() -> io::Result<()> {
+    let fd = libc::open(OOM_SCORE_ADJ.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = libc::write(fd, CHILD_OOM_SCORE_ADJ.as_ptr() as *const libc::c_void, CHILD_OOM_SCORE_ADJ.len());
+    let err = if n < 0 { Some(io::Error::last_os_error()) } else { None };
+    libc::close(fd);
+    match err {
+        Some(e) if e.raw_os_error() == Some(libc::EACCES) => Ok(()),
+        Some(e) => Err(e),
+        None if n as usize != CHILD_OOM_SCORE_ADJ.len() => Err(io::Error::from_raw_os_error(libc::EIO)),
+        None => Ok(()),
+    }
+}
+
 /// What a forked child does before it execs the jailer: the parent-death
 /// signal (SIGKILL), which holds only until the jailer's own `setuid` clears
 /// it (a jailer that hangs before that still ends with its runner), and the
@@ -192,8 +226,11 @@ pub struct JailerDrop {
 impl JailerDrop {
     /// # Safety
     ///
-    /// Called in a forked child before its exec (`pre_exec`) alone: `prctl` and `getppid`.
+    /// Called in a forked child before its exec (`pre_exec`) alone: `prctl`, `getppid`, and
+    /// the write of `oom_score_adj`.
     pub unsafe fn apply(&self) -> io::Result<()> {
+        // Firecracker keeps it through the jailer's exec and its setuid.
+        reset_oom_score_adj()?;
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
             return Err(io::Error::last_os_error());
         }

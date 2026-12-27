@@ -511,8 +511,10 @@ impl RealGuest {
         // still in `guests/<id>` is something it left behind under the slot's uid. Killed
         // through the cgroup; if the cgroup will not empty, the slot's uid is still in use.
         let guest_survived = !self.cg.kill_guest(&self.id).await;
-        // cpu.stat once more, before the cgroup goes.
+        // cpu.stat once more, before the cgroup goes. And memory.events: whether an OOM killer
+        // of the host killed the guest. `cgroup.kill` above does not count there.
         let cpu_usec = self.cg.cpu_usec(&self.id);
+        let oom_kills = self.cg.oom_kills(&self.id);
         if let Err(e) = Jail::park_disk(&self.disk) {
             tracing::warn!(id = %self.id, error = %e, "the disk was not taken back");
         }
@@ -544,7 +546,10 @@ impl RealGuest {
             guest_survived,
             "the guest is finished"
         );
-        Final { cpu_usec, counters, connections, cap_front_survived, proxy_survived, guest_survived }
+        if oom_kills.is_some_and(|n| n > 0) {
+            tracing::warn!(id = %self.id, oom_kills, "an OOM killer of the host killed a process of the guest's cgroup");
+        }
+        Final { cpu_usec, counters, connections, cap_front_survived, proxy_survived, guest_survived, oom_kills }
     }
 }
 
@@ -690,6 +695,30 @@ mod tests {
         let separator = args.iter().position(|a| *a == "--").unwrap();
         assert_eq!(args[limit + 1], "fsize=67108864");
         assert!(limit + 1 < separator, "the limit belongs to the jailer");
+    }
+
+    #[tokio::test]
+    async fn the_jailer_starts_at_oom_score_adj_zero() {
+        // This process raised (no privilege needed), so that 0 is the child's own doing. Where
+        // the value cannot be moved between 0 and 100, a child could not reach 0 either: skipped.
+        let own = "/proc/self/oom_score_adj";
+        if std::fs::write(own, "0\n").is_err() || std::fs::write(own, "100\n").is_err() {
+            eprintln!("skipping: this process's oom_score_adj cannot be moved between 0 and 100 here");
+            return;
+        }
+        let (spawner, _thread) = Spawner::new();
+        let (stdin_r, _stdin_w) = std::io::pipe().unwrap();
+        let (mut out_r, out_w) = std::io::pipe().unwrap();
+        let err_w = out_w.try_clone().unwrap();
+        let mut cmd = Command::new("cat");
+        cmd.arg("/proc/self/oom_score_adj");
+        let mut child = spawn_jailer(&spawner, cmd, stdin_r, out_w, err_w).await.expect("the child starts");
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut out_r, &mut text).unwrap();
+        assert!(child.wait().unwrap().success(), "{text}");
+        assert_eq!(text.trim(), "0", "the jailer's child is at 0, not at the 100 it inherited");
+        // Back to 0, for the other tests of this process.
+        let _ = std::fs::write(own, "0\n");
     }
 
     #[test]

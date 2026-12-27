@@ -1293,7 +1293,7 @@ pub fn verdict(o: &Value, label: &str, sandbox: &str, is_setup: bool) -> Option<
         return None;
     }
     let mut line = if status == "lost" {
-        format!("{label} was lost: the session ended under it (its timeout, a stop, or a crash: hostside console {sandbox})")
+        format!("{label} was lost: the session ended under it (its timeout, a stop, a crash, or the host out of memory: hostside console {sandbox})")
     } else if flag("timed_out") {
         format!("{label} reached its timeout")
     } else if let Some(sig) = o.get("signal").and_then(Value::as_str).filter(|s| !s.is_empty()) {

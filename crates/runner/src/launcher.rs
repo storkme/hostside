@@ -145,6 +145,10 @@ pub struct Final {
     /// `guests/<id>` still held a process after its `cgroup.kill`: something the guest's
     /// process left behind under the slot's uid, which the slot's next guest must not meet.
     pub guest_survived: bool,
+    /// `oom_kill` of the guest's cgroup's `memory.events`, read before the cgroup goes: how
+    /// many of its processes an OOM killer of the host killed. None where it was not read
+    /// (no cgroups, a Mac; a file gone or not readable): then the end is never `out_of_memory`.
+    pub oom_kills: Option<u64>,
 }
 
 /// What a wait for a guest's process found.
@@ -307,6 +311,8 @@ pub struct FakeBehaviours {
     /// What a fake guest's end hands back of its connection records (HS-111): the default is
     /// a session that ran off.
     pub connections: Collected,
+    /// What a fake guest's end reads as its cgroup's `oom_kill`: None, not read.
+    pub oom_kills: Option<u64>,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -565,8 +571,9 @@ impl GuestHandle for FakeGuest {
             let proxy_survived = b.proxy_survives;
             let guest_survived = b.guest_cgroup_survives;
             let connections = b.connections.clone();
+            let oom_kills = b.oom_kills;
             drop(b);
-            Final { cpu_usec: self.cpu_usec(), counters: self.last_counters(), connections, cap_front_survived, proxy_survived, guest_survived }
+            Final { cpu_usec: self.cpu_usec(), counters: self.last_counters(), connections, cap_front_survived, proxy_survived, guest_survived, oom_kills }
         })
     }
 }

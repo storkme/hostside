@@ -1449,10 +1449,32 @@ this is what one would leave.
 
 The reason in `last_end` says what ended the process: `halt` (stop or
 delete), `deadline`, `crash` (the guest ended on its own, whatever was asked
-at the same moment), `killed` (the grace ran out, whatever asked for the
-end), `runner_restart`. A task per running guest watches the process, the
-clock and the deadline, so a guest that ends on its own is `crash` even if
-nobody asks.
+at the same moment), `out_of_memory`, `killed` (the grace ran out, whatever
+asked for the end), `runner_restart`. A task per running guest watches the
+process, the clock and the deadline, so a guest that ends on its own is
+`crash` even if nobody asks.
+
+`out_of_memory` is a `crash` the host's OOM killer made. At the end, before
+the guest's cgroup is removed, the runner reads `oom_kill` from the cgroup's
+`memory.events`. Only the guest's Firecracker runs there. A count of 1 or
+more makes the `crash` an `out_of_memory`. The file is hierarchical, so a
+kill for the guest's own `memory.max` counts, and so does a kill for the
+unit's `MemoryMax`. No other reason changes: a stop whose halt the guest
+answered stays `halt`, and a grace run out stays `killed`. A count that
+cannot be read (no file, no line, a number that does not parse) leaves
+`crash`: never a guess. The guest's own OOM killer, inside the VM, is not this:
+it ends a command (`oom`), not the guest. A Mac has no cgroups and never says
+`out_of_memory`. A broker from before this word counts it as `other`, keeps it
+as the session's `runner_reason`, and sends no `stopped` notice for the end
+the sweep finds; a control stop that finds it sends `control`.
+
+The unit sets the runner's `oom_score_adj` below 0 (`OOMScoreAdjust=-500`).
+Every child the runner starts (each guest's jailer, and so its Firecracker;
+the proxy; `hostside-gateway-front`; `cp`) writes 0 to its own
+`/proc/self/oom_score_adj` before its exec, so that the OOM killer takes a
+guest before the runner. Raising it needs no privilege. A child could lower
+itself again, but not below the floor systemd set with the value
+(`oom_score_adj_min`, -500): never below the runner.
 
 **A runner that stops** (SIGTERM or SIGINT: a restart of the service, an
 upgrade, a host's shutdown) halts its guests before it exits, so that what each

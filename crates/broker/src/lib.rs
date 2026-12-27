@@ -72,6 +72,9 @@ pub mod end {
     pub const TIMEOUT: &str = "timeout";
     /// The guest crashed, or was killed when its halt ran out of grace.
     pub const CRASH: &str = "crash";
+    /// The host's OOM killer killed the guest's Firecracker: the runner's `out_of_memory`.
+    /// A runner from before it says `crash` for the same end.
+    pub const OUT_OF_MEMORY: &str = "out_of_memory";
     /// The runner restarted under it.
     pub const HOST_RESTART: &str = "host_restart";
     /// The guest halted on its own (its notice says `sweep`).
@@ -90,7 +93,7 @@ pub mod end {
     pub const CONTROL: &str = "control";
 
     pub const ALL: &[&str] = &[
-        STOP, DELETE, IDLE, CUT_NETWORK, CREATE_FAILED, CREATE_UNDONE, TIMEOUT, CRASH, HOST_RESTART, HALT, STRAY,
+        STOP, DELETE, IDLE, CUT_NETWORK, CREATE_FAILED, CREATE_UNDONE, TIMEOUT, CRASH, OUT_OF_MEMORY, HOST_RESTART, HALT, STRAY,
         GONE, OTHER,
     ];
 }
@@ -1293,12 +1296,13 @@ impl App {
 
     /// The word a session's end is counted under: the runner's, where its
     /// `last_end` says the guest ended on its own or under it (a deadline, a
-    /// crash, a kill at the grace's end, a restart), else `cause`, the
+    /// crash, the host's OOM killer, a kill at the grace's end, a restart), else `cause`, the
     /// broker's reason for the stop it made or saw (a clean `halt`).
     pub(crate) fn end_reason(cause: &'static str, guest: Option<&runner::Guest>) -> &'static str {
         match guest.and_then(|g| g.last_end.as_ref()).map(|e| e.reason.as_str()) {
             Some("deadline") => end::TIMEOUT,
             Some("crash" | "killed") => end::CRASH,
+            Some("out_of_memory") => end::OUT_OF_MEMORY,
             Some("runner_restart") => end::HOST_RESTART,
             Some("halt") | None => cause,
             Some(_) => end::OTHER,
@@ -1311,7 +1315,7 @@ impl App {
         let reason = guest
             .and_then(|g| g.last_end.as_ref())
             .map(|e| match e.reason.as_str() {
-                "deadline" | "crash" | "killed" | "runner_restart" | "halt" => e.reason.as_str(),
+                "deadline" | "crash" | "out_of_memory" | "killed" | "runner_restart" | "halt" => e.reason.as_str(),
                 _ => "other",
             })
             .unwrap_or("halt");
@@ -1665,12 +1669,14 @@ impl App {
 
     /// The `stopped` notice for a guest that ended on its own, by the
     /// runner's reason: a deadline is `timeout`, a crash or a kill at the
-    /// grace's end is `crash`, a runner's restart is `host_restart`, and a
-    /// halt the broker did not make is `sweep`.
+    /// grace's end is `crash`, the host's OOM killer is `out_of_memory`, a
+    /// runner's restart is `host_restart`, and a halt the broker did not make
+    /// is `sweep`.
     pub(crate) fn notice_ended(&self, row: &Row, reason: &str) {
         let reason = match reason {
             "deadline" => "timeout",
             "crash" | "killed" => "crash",
+            "out_of_memory" => "out_of_memory",
             "runner_restart" => "host_restart",
             "halt" => "sweep",
             _ => return,
@@ -2828,6 +2834,10 @@ mod tests {
             image: None, sealed: false, audit_connections: false, stop_failed: false,
         };
         assert_eq!(super::App::end_reason(super::end::HALT, Some(&guest)), super::end::TIMEOUT);
+        let mut oom = guest.clone();
+        oom.last_end = Some(super::runner::LastEnd { reason: "out_of_memory".into(), at_ms: 0, usage: None });
+        assert_eq!(super::App::end_reason(super::end::HALT, Some(&oom)), super::end::OUT_OF_MEMORY);
+        assert!(super::end::ALL.contains(&super::end::OUT_OF_MEMORY), "its series is there from the start");
 
         #[derive(Clone, Default)]
         struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

@@ -522,6 +522,45 @@ async fn a_crash_a_killed_guest_and_a_failed_boot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_with_an_oom_kill_counted_is_out_of_memory_and_nothing_else_is() {
+    let mut limits = Limits::default();
+    limits.halt_grace_secs = 1;
+    limits.halt_ack_secs = 1;
+    let (_dir, _rt, fake, _server, sock) = setup("oom", limits, None);
+    // A guest that ends on its own: its cgroup's count says what killed it.
+    for (id, kills, reason) in [("oom-1", Some(1), "out_of_memory"), ("oom-3", Some(3), "out_of_memory"), ("oom-0", Some(0), "crash"), ("oom-unread", None, "crash")] {
+        fake.set(|b| {
+            b.exit_after = Some(Duration::from_millis(300));
+            b.oom_kills = kills;
+        });
+        let (status, _) = create(&sock, id, now_ms() + 60_000);
+        assert_eq!(status, 201);
+        let v = wait_state(&sock, id, "stopped", Duration::from_secs(10)).await;
+        assert_eq!(v["last_end"]["reason"], reason, "{id}: {v}");
+    }
+    // A stop, a SIGKILL after the grace, a deadline: what ended the session stays its reason,
+    // a count or not.
+    fake.set(|b| {
+        b.exit_after = None;
+        b.oom_kills = Some(1);
+    });
+    let (status, _) = create(&sock, "stopped-oom", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/stopped-oom/stop", None, &[]);
+    assert_eq!((status, json(&body)["last_end"]["reason"].as_str()), (200, Some("halt")));
+    fake.set(|b| b.ignore_halt = true);
+    let (status, _) = create(&sock, "killed-oom", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/killed-oom/stop", None, &[]);
+    assert_eq!((status, json(&body)["last_end"]["reason"].as_str()), (200, Some("killed")));
+    fake.set(|b| b.ignore_halt = false);
+    let (status, _) = create(&sock, "deadline-oom", now_ms() + 1_000);
+    assert_eq!(status, 201);
+    let v = wait_state(&sock, "deadline-oom", "stopped", Duration::from_secs(10)).await;
+    assert_eq!(v["last_end"]["reason"], "deadline", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guest_that_ends_without_a_status_ends_as_a_crash() {
     // The waiter's wait gave no status: the process has ended all the same. The guest's task
     // must end it (it asked again at once, without end), and its end must not take it for a
@@ -5309,6 +5348,15 @@ fn the_unit_signals_the_runner_alone_and_waits_longer_than_its_bound() {
     assert_eq!(value("KillMode="), "mixed");
     let wait: u64 = value("TimeoutStopSec=").parse().unwrap();
     assert!(wait >= hostside_runner::runtime::STOP_BOUND.as_secs() + 10, "{wait}");
+}
+
+/// The runner is below 0 for the OOM killer, so that its guests, which set themselves back to
+/// 0, go first. Not -1000: that would make the runner never killed, whatever it holds.
+#[test]
+fn the_unit_puts_the_runner_below_its_children_for_the_oom_killer() {
+    let unit = include_str!("../../../deploy/hostside-runner.service");
+    let adj: i32 = unit.lines().find_map(|l| l.strip_prefix("OOMScoreAdjust=")).expect("no OOMScoreAdjust= in the unit").parse().unwrap();
+    assert!((-999..0).contains(&adj), "{adj}");
 }
 
 /// The jailer makes `/dev/kvm` and `/dev/net/tun` in each guest's jail, so the unit must

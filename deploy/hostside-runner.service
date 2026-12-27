@@ -49,6 +49,13 @@ TimeoutStopSec=45
 # leave 512 MiB of the 6 GiB for the runner. Change the budget with it, not the slots.
 CPUWeight=40
 MemoryMax=6G
+# When memory runs out, the kernel's OOM killer takes a guest before the runner. The runner
+# is set below 0 here. Every child it starts (each guest's jailer and Firecracker, the proxy,
+# hostside-gateway-front, cp) sets itself back to 0 before its exec. A guest killed so ends
+# as `out_of_memory`. Not -1000: a runner that leaks can still be killed itself.
+# systemd sets this while it is still privileged, so -500 is also the floor any child may
+# lower itself to again (oom_score_adj_min): never below the runner's.
+OOMScoreAdjust=-500
 
 # State: /var/lib/hostside-runner (vms/<id>/{meta.json,work.ext4,console.log}, jail/, images/).
 # The socket: /run/hostside-runner/api.sock, the broker's, 0600.

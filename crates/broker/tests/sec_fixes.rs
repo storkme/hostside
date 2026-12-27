@@ -220,6 +220,24 @@ async fn a_control_stop_of_a_guest_that_halted_before_the_sweep_holds_and_answer
     assert_eq!(audit_of(&h, audit::kind::STOP).len(), 1, "no second stop row");
 }
 
+/// The same with a guest the host's OOM killer killed: the notice and the audit say
+/// `out_of_memory`, not `control` and not `crash`.
+#[tokio::test]
+async fn a_control_stop_of_a_guest_the_oom_killer_ended_says_out_of_memory() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.fake.lock().unwrap().out_of_memory(&h.vm_id(&name));
+    let r = h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let notices = h.notices("assistant").await;
+    let stopped = notices.iter().find(|n| n["type"] == "stopped").expect("a stopped notice");
+    assert_eq!(stopped["reason"], "out_of_memory");
+    let stops = audit_of(&h, audit::kind::STOP);
+    assert_eq!(stops[0].1["end_reason"], "out_of_memory");
+    let sessions = audit_of(&h, audit::kind::SESSION);
+    assert_eq!((sessions.len(), sessions[0].1["end"].clone()), (1, json!("out_of_memory")));
+}
+
 /// Control stop of a guest that self-halted (`last_end.reason == "halt"`) before the sweep
 /// records `end = "halt"` in the session audit and metrics, not `control`.
 #[tokio::test]

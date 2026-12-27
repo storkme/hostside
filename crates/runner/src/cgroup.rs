@@ -129,6 +129,15 @@ impl Cgroups {
         parse_usage_usec(&text)
     }
 
+    /// `oom_kill` of the guest's cgroup's `memory.events`: how many of its processes an OOM
+    /// killer of the host killed. The file is hierarchical, so a cgroup the jailer made below
+    /// counts too, and so does a kill for the service's own `MemoryMax`. None when the cgroup
+    /// is gone or the file says nothing that can be read. Read before the cgroup is removed.
+    pub fn oom_kills(&self, id: &str) -> Option<u64> {
+        let text = fs::read_to_string(self.guest_dir(id).join("memory.events")).ok()?;
+        parse_oom_kill(&text)
+    }
+
     /// Writes `cgroup.kill` to `cap_fronts/<id>` if populated and waits bounded for `populated 0`.
     /// Returns `true` when the cgroup is empty or absent, `false` if it remains populated.
     pub async fn kill_cap_front(&self, id: &str) -> bool {
@@ -285,9 +294,51 @@ pub fn parse_usage_usec(text: &str) -> Option<u64> {
     None
 }
 
+/// The `oom_kill` line of a `memory.events`. None when there is no such line, or its number
+/// does not read: then nothing is known, and the end stays `crash`.
+pub fn parse_oom_kill(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("oom_kill") {
+            let n = words.next()?.parse().ok()?;
+            return words.next().is_none().then_some(n);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oom_kill_is_read_from_memory_events() {
+        let one = "low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n";
+        assert_eq!(parse_oom_kill(one), Some(1));
+        let zero = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n";
+        assert_eq!(parse_oom_kill(zero), Some(0));
+        // `oom_group_kill` is another counter, not this one.
+        assert_eq!(parse_oom_kill("oom_group_kill 3\n"), None);
+        // No line, and lines that do not read: nothing known.
+        for text in ["", "low 0\nhigh 0\n", "oom_kill\n", "oom_kill x\n", "oom_kill -1\n", "oom_kill 1 2\n"] {
+            assert_eq!(parse_oom_kill(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn oom_kills_reads_the_guests_cgroup_and_none_when_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg = Cgroups { rel: String::new(), own: dir.path().to_path_buf() };
+        assert_eq!(cg.oom_kills("g-1"), None, "no cgroup");
+        fs::create_dir_all(cg.guest_dir("g-1")).unwrap();
+        assert_eq!(cg.oom_kills("g-1"), None, "no memory.events");
+        fs::write(cg.guest_dir("g-1").join("memory.events"), "oom 0\noom_kill 0\n").unwrap();
+        assert_eq!(cg.oom_kills("g-1"), Some(0));
+        fs::write(cg.guest_dir("g-1").join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+        assert_eq!(cg.oom_kills("g-1"), Some(1));
+        fs::write(cg.guest_dir("g-1").join("memory.events"), "garbage").unwrap();
+        assert_eq!(cg.oom_kills("g-1"), None, "malformed");
+    }
 
     #[test]
     fn usage_usec_is_read_from_cpu_stat() {

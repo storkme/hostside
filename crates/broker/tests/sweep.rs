@@ -2175,12 +2175,40 @@ async fn the_runners_health_is_read_by_the_sweep_never_by_a_scrape() {
     assert_eq!(gauge(&m, "hostside_runner_guests_running", "host1"), Some(1));
 }
 
+/// A guest the host's OOM killer killed, as the runner says it: the sweep's notice, the metric
+/// and the audit's session row all say `out_of_memory`, and a crash beside it stays `crash`.
+#[tokio::test]
+async fn an_out_of_memory_end_has_its_own_word_in_the_notice_the_metric_and_the_audit() {
+    let h = start().await;
+    let oom = h.create("assistant", json!({"persistent": true})).await;
+    let crashed = h.create("assistant", json!({"persistent": true})).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.out_of_memory(&h.vm_id(&oom));
+        f.crash(&h.vm_id(&crashed));
+    }
+    h.sweep(0).await;
+    assert_eq!((h.status_of(&oom).as_str(), h.status_of(&crashed).as_str()), ("stopped", "stopped"));
+    let mut said = kinds(&h.notices("assistant").await);
+    said.sort();
+    assert_eq!(said, ["stopped/crash", "stopped/out_of_memory"]);
+    let counted: Vec<_> = ends(&h.metrics().await).into_iter().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(counted, [("crash".to_string(), 1), ("out_of_memory".to_string(), 1)]);
+    let session = |name: &str| {
+        h.sql::<String>(&format!("SELECT details FROM audit WHERE kind = 'session' AND sandbox = '{name}'"))
+    };
+    let d: Value = serde_json::from_str(&session(&oom)).unwrap();
+    assert_eq!((d["end"].as_str(), d["runner_reason"].as_str()), (Some("out_of_memory"), Some("out_of_memory")), "{d}");
+    let d: Value = serde_json::from_str(&session(&crashed)).unwrap();
+    assert_eq!((d["end"].as_str(), d["runner_reason"].as_str()), (Some("crash"), Some("crash")), "{d}");
+}
+
 #[tokio::test]
 async fn every_sessions_end_is_counted_by_its_reason() {
     let h = start().await;
     let words = [
         "stop", "delete", "idle", "cut_network", "create_failed", "create_undone", "timeout", "crash",
-        "host_restart", "halt", "stray", "gone", "other",
+        "out_of_memory", "host_restart", "halt", "stray", "gone", "other",
     ];
     let zero: std::collections::BTreeMap<String, i64> = words.iter().map(|w| (w.to_string(), 0)).collect();
     assert_eq!(ends(&h.metrics().await), zero, "every word from the start");

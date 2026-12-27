@@ -1064,7 +1064,7 @@ async fn a_guest_lost_during_the_script_is_lost_and_kept() {
     crasher.await.unwrap();
     assert_eq!((o.code, v["outcome"].as_str(), v["step"].as_str()), (3, Some("failed"), Some("setup")), "{o:?}");
     assert_eq!(v["command"]["status"], json!("lost"), "{v}");
-    assert!(o.stderr.contains("hostside: setup.sh was lost: the session ended under it (its timeout, a stop, or a crash: hostside console sw-assistant-"), "{o:?}");
+    assert!(o.stderr.contains("hostside: setup.sh was lost: the session ended under it (its timeout, a stop, a crash, or the host out of memory: hostside console sw-assistant-"), "{o:?}");
     assert!(v["kept"].as_str().is_some(), "{v}");
     assert_eq!(hs(&h.sock("assistant"), &["environment", "ls"]).await.stdout, "no environments\n");
 }

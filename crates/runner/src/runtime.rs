@@ -18,7 +18,7 @@ use crate::error::{ApiError, Conflict, Limit};
 use crate::id::{name_fault, valid_id};
 use crate::jail::Jail;
 use crate::launcher::{BootError, BootRequest, Final, Launcher};
-use crate::meta::{now_ms, GuestView, LastEnd, Meta, State, Usage, REASON_CRASH, REASON_DEADLINE, REASON_HALT, REASON_KILLED, REASON_RESTART};
+use crate::meta::{now_ms, GuestView, LastEnd, Meta, State, Usage, REASON_CRASH, REASON_DEADLINE, REASON_HALT, REASON_KILLED, REASON_OUT_OF_MEMORY, REASON_RESTART};
 use crate::proxy::Policy;
 use crate::records;
 
@@ -212,6 +212,17 @@ pub enum Trigger {
     Crash,
     /// The runner itself is stopping (`stop_all`).
     Shutdown,
+}
+
+/// The end's reason once the guest's cgroup was read: `crash` is `out_of_memory` when an OOM
+/// killer of the host killed a process of the guest's cgroup. Only Firecracker runs there.
+/// Every other reason stays: a halt, a deadline, a kill or a restart is what ended the
+/// session, whatever the count says. A count not read (None) or zero leaves `crash`.
+pub fn reason_with_oom(reason: &'static str, oom_kills: Option<u64>) -> &'static str {
+    match oom_kills {
+        Some(n) if n > 0 && reason == REASON_CRASH => REASON_OUT_OF_MEMORY,
+        _ => reason,
+    }
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -865,6 +876,13 @@ impl Runtime {
         let mut cmd = tokio::process::Command::new(cp);
         cmd.args(how).arg(&from).arg(to);
         cmd.kill_on_drop(true); // a copy that outlives its limit is killed, not left to fill the disk
+        // At 0, not the runner's own OOMScoreAdjust: an OOM killer takes the copy first.
+        // SAFETY: the closure makes open, write and close alone (`reset_oom_score_adj`): it
+        // runs in the forked child before its exec, where nothing may allocate or lock.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| crate::linux::reset_oom_score_adj());
+        }
         let copy = tokio::time::timeout(Duration::from_secs(600), cmd.output());
         match copy.await {
             Ok(Ok(out)) if out.status.success() => {}
@@ -1561,13 +1579,19 @@ impl Runtime {
             // reading, and leave the disk, jail, and guest cgroup as they are.
             let (counters, connections) = live.handle.shutdown_sides().await;
             live.handle.kill_sides().await;
-            Final { cpu_usec: live.handle.cpu_usec(), counters, connections, cap_front_survived: false, proxy_survived: false, guest_survived: false }
+            Final { cpu_usec: live.handle.cpu_usec(), counters, connections, cap_front_survived: false, proxy_survived: false, guest_survived: false, oom_kills: None }
         } else {
             live.handle.finish().await
         };
         // Kept at once: the cgroup may be gone now, and an end that takes this one up, should it
         // stop half-way, could not read it again.
         guest.read_cpu(live.session, fin.cpu_usec);
+        // A crash the host's OOM killer made says so. Read by `finish`, before the cgroup went.
+        let told = reason_with_oom(reason, fin.oom_kills);
+        if told != reason {
+            reason = told;
+            guest.ending_for(reason);
+        }
         // HS-111: the session's connection records, from the proxy's pages at its shutdown,
         // into their private file for the broker's route alone: whole, or saying they are lost.
         // A file of this session already there (an end taken up) is kept as it is. A session
@@ -2467,6 +2491,18 @@ async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut de
 mod tests {
     use super::*;
     use crate::error::{Refused, RefusedGrant, RefusedOwn};
+
+    #[test]
+    fn only_a_crash_with_a_kill_counted_is_out_of_memory() {
+        // Each reason an end can have before the cgroup is read, with no count, zero, one, many.
+        for reason in [REASON_CRASH, REASON_HALT, REASON_DEADLINE, REASON_KILLED, REASON_RESTART] {
+            for kills in [None, Some(0), Some(1), Some(7)] {
+                let want = if reason == REASON_CRASH && kills.is_some_and(|n| n > 0) { REASON_OUT_OF_MEMORY } else { reason };
+                assert_eq!(reason_with_oom(reason, kills), want, "{reason} {kills:?}");
+            }
+        }
+        assert_eq!(REASON_OUT_OF_MEMORY, "out_of_memory");
+    }
 
     #[tokio::test]
     async fn failed_start_parks_disk_before_releasing_slot() {

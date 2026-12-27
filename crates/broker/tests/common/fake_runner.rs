@@ -734,6 +734,16 @@ impl Fake {
         }
     }
 
+    /// The host's OOM killer killed the guest's VMM: stopped, its end `out_of_memory`, as a
+    /// runner that read its cgroup's `memory.events` says it.
+    pub fn out_of_memory(&mut self, id: &str) {
+        self.tick();
+        if self.vms.get(id).is_some_and(|v| v.running()) {
+            let u = self.usage_values();
+            end_vm(self.vms.get_mut(id).unwrap(), "out_of_memory", &u);
+        }
+    }
+
     pub fn halt(&mut self, id: &str) {
         self.tick();
         if self.vms.get(id).is_some_and(|v| v.running()) {

@@ -1251,8 +1251,8 @@ create's answer ends `create`, and `upload` begins with it. In order:
      holds of its object, for `setup` as shown and for an `rm` with
      `removing /work/.recipe` in its place:
      1. `status` `lost`: `hostside: setup.sh was lost: the session ended
-        under it (its timeout, a stop, or a crash: hostside console
-        sw-dev-14)`;
+        under it (its timeout, a stop, a crash, or the host out of memory:
+        hostside console sw-dev-14)`;
      2. `timed_out`: `hostside: setup.sh reached its timeout` (hostside
         sends none, so this holds only for a command the broker timed out
         on its own);

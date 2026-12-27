@@ -689,8 +689,8 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
     if app.stopped_held(&row, &sid, Some(&guest), if already_ended { end::HALT } else { end::CONTROL }, hold, connections.as_ref()).is_err() {
         return Err(BrokerError::internal());
     }
-    if already_ended && reason.as_deref().is_some_and(|r| matches!(r, "deadline" | "crash" | "killed" | "runner_restart" | "halt")) {
-        // The guest's own end, said as the sweep says it (`timeout`, `crash`, `host_restart`).
+    if already_ended && reason.as_deref().is_some_and(|r| matches!(r, "deadline" | "crash" | "out_of_memory" | "killed" | "runner_restart" | "halt")) {
+        // The guest's own end, said as the sweep says it (`timeout`, `crash`, `out_of_memory`, `host_restart`).
         app.notice_ended(&row, reason.as_deref().unwrap_or_default());
     } else {
         let mut body = json!({"type": "stopped", "reason": "control", "sandbox": row.name,

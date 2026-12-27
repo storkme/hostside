@@ -1395,10 +1395,30 @@ deleted or the runner restarts. No panic that leaves such a record is known;
 this is what one would leave.</p>
 <p>The reason in <code>last_end</code> says what ended the process: <code>halt</code> (stop or
 delete), <code>deadline</code>, <code>crash</code> (the guest ended on its own, whatever was asked
-at the same moment), <code>killed</code> (the grace ran out, whatever asked for the
-end), <code>runner_restart</code>. A task per running guest watches the process, the
-clock and the deadline, so a guest that ends on its own is <code>crash</code> even if
-nobody asks.</p>
+at the same moment), <code>out_of_memory</code>, <code>killed</code> (the grace ran out, whatever
+asked for the end), <code>runner_restart</code>. A task per running guest watches the
+process, the clock and the deadline, so a guest that ends on its own is
+<code>crash</code> even if nobody asks.</p>
+<p><code>out_of_memory</code> is a <code>crash</code> the host's OOM killer made. At the end, before
+the guest's cgroup is removed, the runner reads <code>oom_kill</code> from the cgroup's
+<code>memory.events</code>. Only the guest's Firecracker runs there. A count of 1 or
+more makes the <code>crash</code> an <code>out_of_memory</code>. The file is hierarchical, so a
+kill for the guest's own <code>memory.max</code> counts, and so does a kill for the
+unit's <code>MemoryMax</code>. No other reason changes: a stop whose halt the guest
+answered stays <code>halt</code>, and a grace run out stays <code>killed</code>. A count that
+cannot be read (no file, no line, a number that does not parse) leaves
+<code>crash</code>: never a guess. The guest's own OOM killer, inside the VM, is not this:
+it ends a command (<code>oom</code>), not the guest. A Mac has no cgroups and never says
+<code>out_of_memory</code>. A broker from before this word counts it as <code>other</code>, keeps it
+as the session's <code>runner_reason</code>, and sends no <code>stopped</code> notice for the end
+the sweep finds; a control stop that finds it sends <code>control</code>.</p>
+<p>The unit sets the runner's <code>oom_score_adj</code> below 0 (<code>OOMScoreAdjust=-500</code>).
+Every child the runner starts (each guest's jailer, and so its Firecracker;
+the proxy; <code>hostside-gateway-front</code>; <code>cp</code>) writes 0 to its own
+<code>/proc/self/oom_score_adj</code> before its exec, so that the OOM killer takes a
+guest before the runner. Raising it needs no privilege. A child could lower
+itself again, but not below the floor systemd set with the value
+(<code>oom_score_adj_min</code>, -500): never below the runner.</p>
 <p><strong>A runner that stops</strong> (SIGTERM or SIGINT: a restart of the service, an
 upgrade, a host's shutdown) halts its guests before it exits, so that what each
 has written is on its disk; a guest that is killed instead loses what it had not

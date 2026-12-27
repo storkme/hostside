@@ -5,4 +5,5 @@
 # 462: the runner's check asks the host for the account of each uid of its pools (`getpwuid_r`).
 # 463: the image build on Linux ends its VM on HUP, INT and TERM (`signal`).
 # 465: and, killed outright itself, through a guard that holds the pidfd of the VM (`pidfd_open`, `pidfd_send_signal`).
-465
+# 467: every child of the runner sets its own `oom_score_adj` to 0 before its exec (`reset_oom_score_adj`), cp's `pre_exec` too.
+467

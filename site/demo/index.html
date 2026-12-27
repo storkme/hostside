@@ -135,7 +135,12 @@ main{position:relative;overflow:hidden;cursor:pointer;background:var(--paper);co
 #server .viewport{top:246px;height:306px}
 #grants{margin:19px;border:1px solid #68727d;border-radius:9px;color:#87e2c9;padding:12px 18px;background:#1a202a}
 #grants b{color:#ffda8b;font-size:22px}
-#board{position:absolute;inset:0;width:700px;height:570px}
+/* A system notification, inside the laptop's screen. Its wrapper clips the slide. */
+#notice{position:absolute;left:0;top:0;overflow:hidden;border-radius:13px;pointer-events:none}
+#notice div{position:absolute;right:22px;top:22px;width:590px;min-height:128px;padding:19px 24px 19px 122px;border-radius:28px;background:light-dark(#f7f7f8f2,#4d515bf5);box-shadow:0 0 0 1px #0003,0 18px 44px #0007;color:light-dark(#1d1f23,#f4f4f2);font:25px/1.28 var(--sans)}
+#notice b{display:block;font-size:29px;font-weight:720;line-height:1.2;margin-bottom:3px}
+#notice small{position:absolute;right:24px;top:23px;font-size:20px;opacity:.6}
+#notice svg{position:absolute;left:22px;top:24px;width:80px;height:80px}
 #night{position:absolute;left:50%;top:50%;transform-origin:0 0;overflow:hidden;width:1600px;height:900px;background:linear-gradient(#10172c,#244569 46%,#c18571 78%,#393446)}
 #night svg{display:block;width:100%;height:100%}
 #night:after{content:"";position:absolute;inset:15px;border-radius:102px;box-shadow:inset 0 0 0 13px #090e18,inset 0 0 0 17px #475569,inset 0 0 40px 15px #030916,0 0 0 150px #1d2635;pointer-events:none}
@@ -199,8 +204,11 @@ option{background:var(--paper);color:var(--ink)}
  <header><i class="light"></i><span id="tag"></span><small id="state"></small></header>
  <div class="viewport"><div class="log"></div></div>
  <div class="tests"></div><div id="noise"></div><div id="seam"></div><div id="flash"></div>
- <canvas id="board" width="1400" height="1140" aria-label="Last train home at 23:48, platform 3. Leaves in four minutes."></canvas>
 </div>
+<div id="notice"><div>
+ <svg viewBox="0 0 80 80" aria-hidden="true"><rect width="80" height="80" rx="19" fill="#fff"/><rect x=".5" y=".5" width="79" height="79" rx="18.5" fill="none" stroke="#0002"/><rect x="11" y="25" width="52" height="30" rx="8" fill="none" stroke="#2b2e35" stroke-width="4"/><path d="M67 34v12c3-1 5-3 5-6s-2-5-5-6z" fill="#2b2e35"/><rect x="16" y="30" width="8" height="20" rx="3" fill="#e0321c"/></svg>
+ <small>now</small><b>Low Battery</b>Your Mac will sleep soon unless plugged into a power outlet.
+</div></div>
 <div id="parcel"><div class="file">work.hsb<small>Stopped microVM</small></div></div>
 </div>
 </div>
@@ -311,14 +319,14 @@ function filmTime(s){
 }
 const scenes=[
  [0,'A clean machine'],[9,'npm update'],[12.1,'The theft'],[19.4,'The laptop'],
- [29.2,'The agent'],[40.8,'On the way home'],[45.7,'Stop and export'],
+ [29.2,'The agent'],[40.8,'Low battery'],[45.7,'Stop and export'],
  [54,'Move'],[58.8,'Server keys'],[63.6,'Import and resume'],
  [69.5,'The conversation'],[83,'On the train'],[90.5,'Credits']
 ].map(([at,name])=>[at&&filmTime(at),name]);
 const action={
  split:[2.72,3.92], flash:[17.99,18.10], black:[18.08,18.21], return:[19.55,20.22],
  remove:[22.32,23.02], create:[24.94,25.6],
- board:[40.85,42.22], unboard:[44.48,45.72],
+ notice:[40.95,41.6], dismiss:[46.3,46.9],
  stop:47.84, seal:[50.42,51.05], pack:[50.66,51.8], flight:[53.93,57.96],
  unpack:[65.88,67.04], unseal:[66.61,67.25], running:67.82,
  close:[72.77,73.86], solved:79.35,
@@ -339,6 +347,7 @@ const captions=[
  [23.69,26.50,'But hostside wrote it down.'],
  [28.19,30.47,'A new machine in about a second.'],
  [31.92,34.58,'Let the agent handle the update.'],
+ [40.95,43.45,'Your laptop won’t make it.'],
  [43.62,46.46,'The server can finish this.'],
  [47.02,50.48,'Stop. Move. Carry on.'],
  [50.74,54.57,'Keys don’t travel. The server has its own.','this model, this repo, nothing else'],
@@ -447,17 +456,6 @@ const resume=[
  [80.62,'agent','Pushed branch update-deps'],
  [81.38,'agent good','Opened pull request #12']
 ];
-const departures=[
- '  DEPARTURES    23:44',
- '',
- '      LAST TRAIN',
- '',
- '  23:48   HOME',
- '  PLATFORM         3',
- '',
- '  LEAVES IN   04 MIN',
- ''
-];
 // Camera stops [arrive, subject, landscape scale, portrait scale, vertical offset].
 const camera=[
  [0,'mac',2.13,1.69,-135],[1.65,'mac',2.02,1.52,-124],[2.3,'mac',1.93,1,-113],[3.97,'pair',.97,.95],
@@ -465,8 +463,8 @@ const camera=[
  [14.4,'vm',1.46,1,64],[18.17,'vm',1.89,1],
  [19,'pair',.97,.95],[20,'pair',.97,.95],[21,'mac',1.28,1],
  [22.11,'mac',1.28,1],[22.96,'pair',.97,.95],[26,'pair',.97,.95],
- [27.22,'vm',1.28,1],[40.35,'vm',1.28,1],[42.32,'board',1.46,1],
- [44.48,'board',1.46,1],[45.96,'pair',.97,.95],
+ [27.22,'vm',1.28,1],[43.7,'vm',1.28,1],
+ [45.6,'pair',.97,.95],
  [47.54,'pair',1.035,.99],[48.45,'pair',1.035,.99],[49.44,'mac',1.17,1],[49.95,'mac',1.17,1],
  [51.47,'pair',.97,.95],[53.57,'pair',.97,.95],
  [55.5,'both',.46,.38],[56.37,'both',.46,.38],[58.52,'cloudPair',.97,.95],
@@ -488,7 +486,7 @@ function put(el,text){
 const locations=document.querySelectorAll('.location');
 const guest=$('guest'),world=$('world'),phone=$('phone');
 const reduce=matchMedia('(prefers-reduced-motion: reduce)');
-let poster=true;
+let poster=true,trip=null;
 function guestPrompt(box){
  return `<span class="user">sandbox@${box}</span>:<span class="path">/work/sandbox</span>$ `;
 }
@@ -584,80 +582,6 @@ function meter(parent){
 }
 const tests=meter('#guest');
 meter('#phone')(14,1);
-// Two terminal characters by two lines per flap, anchored to the first prompt.
-// Cache glyphs before playing. Only the cells in flight need new pixels.
-const board=$('board'),ctx=board.getContext('2d');
-const flapWidth=24*.64*2,flapHeight=31*2;
-const tiles=[];
-const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-const atlas=new Map();
-ctx.scale(2,2);
-function glyph(ch,accent){
- const key=ch+accent;
- if(atlas.has(key))return atlas.get(key);
- const tile=document.createElement('canvas');
- tile.width=62;tile.height=124;
- const pen=tile.getContext('2d');
- pen.scale(2,2);
- pen.fillStyle='#11151c';pen.fillRect(0,0,31,62);
- pen.fillStyle=accent?'#414750':'#2b303b';pen.fillRect(1,2,29,28);
- pen.fillStyle=accent?'#343942':'#242932';pen.fillRect(1,32,29,28);
- pen.font='700 38px "Atkinson Hyperlegible Mono"';
- pen.fillStyle=accent?'#ffd17f':'#f4f0e7';
- pen.textAlign='center';pen.fillText(ch,15.5,44);
- pen.fillStyle='#0a0f17';pen.fillRect(0,30,31,2);
- atlas.set(key,tile);
- return tile;
-}
-for(let row=0;row<9;row++){
- for(let col=0;col<22;col++){
-  const index=row*22+col;
-  tiles.push({
-   x:20+col*flapWidth,y:8+row*flapHeight,
-   ch:departures[row][col]||' ',accent:row===2||row===7,
-   delay:.44*col/22+.14*row/9+.1*((index*47)%31)/31
-  });
- }
-}
-function flipBoard(){
- const [begin,arrive]=action.board,[leave,finish]=action.unboard;
- const visible=t>=begin&&t<finish;
- board.hidden=!visible;
- if(!visible)return;
- const reverse=t>leave;
- const phase=reverse?(finish-t)/(finish-leave):(t-begin)/(arrive-begin);
- if(phase>=1&&board.dataset.full==='yes')return;
- board.dataset.full=phase>=1?'yes':'no';
- ctx.clearRect(0,0,700,570);
- const seal=smooth(phase);
- ctx.fillStyle='#10151d';
- ctx.fillRect(0,0,700*seal,8);
- ctx.fillRect(0,566,700*seal,4);
- ctx.fillRect(0,0,20*seal,570);
- ctx.fillRect(700-5*seal,0,5*seal,570);
- for(const [i,tile] of tiles.entries()){
-  const {x,y,ch,accent,delay}=tile;
-  const f=clamp((phase-delay)/.33);
-  if(!f)continue;
-  const turn=f*2,step=Math.floor(turn);
-  const current=step>=1?ch:alphabet[(i*7+step*13)%36];
-  const face=glyph(current,accent);
-  if(f===1){
-   ctx.drawImage(face,x,y,flapWidth,62);
-   continue;
-  }
-  // Hinge at the centre seam. The top leaf folds over the previous bottom.
-  const angle=(turn-step)*Math.PI;
-  const depth=Math.cos(angle);
-  const previous=step?glyph(alphabet[(i*7+(step-1)*13)%36],accent):null;
-  ctx.drawImage(face,0,0,62,62,x,y,flapWidth,31);
-  if(previous)ctx.drawImage(previous,0,62,62,62,x,y+31,flapWidth,31);
-  if(depth>0&&previous)ctx.drawImage(previous,0,0,62,62,x,y+31*(1-depth),flapWidth,31*depth);
-  if(depth<0)ctx.drawImage(face,0,62,62,62,x,y+31,flapWidth,-31*depth);
-  ctx.fillStyle='rgba(4,9,19,'+(.55*Math.sin(angle))+')';
-  ctx.fillRect(x,y+31-Math.max(depth,0)*31,flapWidth,Math.abs(depth)*31);
- }
-}
 function train(review,out){
  const on=review>0;
  $('night').hidden=!on;
@@ -700,14 +624,12 @@ function terminals(){
  put($('tag'),'Linux microVM · '+boxes[segment]);
  put($('state'),dead?'offline':stopped?'stopped':'running');
  $('noise').style.opacity=hurt?ramp(13.6,17.67):0;
- flipBoard();
 }
 function view(){
- const points={mac:[0,0],pair:[gx/2,gy/2],vm:[gx,gy],board:[gx,gy],both:[(gx+dx)/2,(gy+dy)/2],
+ const points={mac:[0,0],pair:[gx/2,gy/2],vm:[gx,gy],both:[(gx+dx)/2,(gy+dy)/2],
   cloud:[dx,dy],cloudPair:[dx+gx/2,dy+gy/2],remote:[gx+dx,gy+dy]};
  function values([,name,wide,portrait,y=0]){
   const [x0,y0]=points[name];
-  if(name==='board')return [350+gx,285+gy+(tall?-190:-37),tall?portrait:wide];
   if(name==='both'&&!tall)return [350+x0,285+y0-103,wide];
   if(tall&&portrait>1)return [350/portrait,263,portrait];
   // Portrait keeps both terminals in view with a slight bias to the active one.
@@ -728,7 +650,7 @@ function machines(){
  host.style.width=(700+gx)+'px';
  host.style.height=(570+gy)+'px';
  host.style.clipPath=`inset(0 ${gx*split}px ${gy*split}px 0 round 13px)`;
- const focus=ramp(4.75,5.8)-ramp(18.17,19)+ramp(26,27.23)-ramp(44.5,45.74);
+ const focus=ramp(4.75,5.8)-ramp(18.17,19)+ramp(26,27.23)-ramp(43.7,45.4);
  host.style.opacity=1-.44*focus;
  q('#server .host').style.opacity=1-.53*(ramp(69.42,70.5)-ramp(71.59,72.7)+ramp(74.1,75.5));
  q('#mac .wall').style.transform=move(gx*(1-split),gy*(1-split))+` scale${tall?'X':'Y'}(${ramp(2.5,2.98)})`;
@@ -743,13 +665,18 @@ function machines(){
  const locate=ramp(54.86,55.38)-ramp(56.70,57.08)+ramp(72.29,72.7)-ramp(74,74.42);
  for(const label of locations)label.style.opacity=locate;
  $('seam').style.transform=`scaleY(${ramp(...action.seal)-ramp(...action.unseal)})`;
- $('flash').style.opacity=reduce.matches?0:ramp(...action.flash)*(1-ramp(18.1,18.21));
+ $('flash').style.opacity=reduce.matches||trip?0:ramp(...action.flash)*(1-ramp(18.1,18.21));
  const impact=reduce.matches?0:ramp(15.67,18.13)*(1-ramp(18.13,18.32));
  const jitter=Math.sin(t*79)*impact*5;
  const appear=ramp(2.64,2.93)-remove+create;
  guest.style.opacity=appear*(1-ramp(51.57,51.85)+ramp(65.82,66.14));
  guest.style.transform=move(x+jitter,y+2*jitter+48*(remove-create))+
   ` scale(${(.87+.13*appear)*(1-.557*folded)},${(.87+.13*appear)*(1-.446*folded)}) rotate(${(remove-create)*-8}deg)`;
+ const screen=$('notice'),shown=ramp(...action.notice)-ramp(...action.dismiss);
+ screen.style.width=(700+gx)+'px';
+ screen.style.height=(570+gy)+'px';
+ screen.style.visibility=shown?'visible':'hidden';
+ screen.firstElementChild.style.transform=move(640*(1-shown),0);
  const reveal=100*(1-split);
  guest.style.clipPath=tall?`inset(${reveal}% 0 0 0 round 13px)`:`inset(0 0 0 ${reveal}% round 13px)`;
  const size=1+.46*arc;
@@ -785,11 +712,11 @@ function draw(){
  q('#cap em').style.opacity=ramp(60.42,60.85);
  const fade=cap?(cap[0]?smooth((now-cap[0])/.2):1)*(1-smooth((now-cap[1]+.2)/.2)):0;
  // On the glass itself: a parent's opacity would switch its blur off during the fade.
- q('#cap span').style.opacity=poster?0:fade;
+ q('#cap span').style.opacity=poster||trip?0:fade;
  const wide=tall?0:ramp(54.31,55.56)-ramp(56.6,57.88)+ramp(72.02,72.75)-ramp(74.03,74.95);
  $('cap').style.transform=`translateY(${-118*wide+16*(1-fade)}%)`;
  const blackout=ramp(...action.black)-ramp(...action.return);
- $('black').style.opacity=blackout;
+ $('black').style.opacity=trip?0:blackout;
 
 
  $('end').style.opacity=ramp(...action.paper);
@@ -849,7 +776,7 @@ for(const [at] of scenes.slice(1)){
 }
 function progress(){
  if(capture)return;
- seek.value=now;
+ if(!drag)seek.value=now;
  const label=clock(now)+' / '+clock(LEN);
  put($('time'),label);
  const description=label+', '+chapter(now);
@@ -873,6 +800,7 @@ function tick(stamp){
 }
 function go(run){
  cancelAnimationFrame(raf);
+ trip=null;
  playing=run&&!document.hidden&&now<LEN;
  poster=false;
  $('poster').hidden=true;
@@ -885,9 +813,27 @@ function jump(n,run=playing){
  now=Math.max(0,Math.min(n,LEN));
  go(run);
 }
+// A skip runs through the film, forwards or back, in well under a second. Captions, the
+// flash and the blackout are left out on the way. With reduced motion it cuts instead.
+function travel(n,run=trip?trip.run:playing){
+ n=Math.max(0,Math.min(n,LEN));
+ const far=Math.abs(n-now);
+ if(poster||reduce.matches||document.hidden||far<.4){jump(n,run);return}
+ cancelAnimationFrame(raf);
+ trip={from:now,end:n,run,start:performance.now(),time:250+75*Math.sqrt(far)};
+ icon($('play'),run?'Pause':'Play');
+ raf=requestAnimationFrame(fly);
+}
+function fly(stamp){
+ const f=clamp((stamp-trip.start)/trip.time);
+ if(f===1){jump(trip.end,trip.run);return}
+ now=mix(trip.from,trip.end,smooth(f));
+ draw();progress();raf=requestAnimationFrame(fly);
+}
 function toggle(){
- if(!playing&&now>=LEN)now=0;
- go(!playing);
+ if(trip)jump(trip.end,!trip.run);
+ else if(!playing&&now>=LEN)travel(0,true);
+ else go(!playing);
 }
 function fullscreen(){
  if(document.fullscreenElement)document.exitFullscreen();
@@ -900,7 +846,7 @@ function fullState(){
 }
 function hint(event){
  const rect=seek.getBoundingClientRect();
- const frac=event?clamp((event.clientX-rect.left-7)/(rect.width-14)):now/LEN;
+ const frac=event?clamp((event.clientX-rect.left-7)/(rect.width-14)):(trip?trip.end:now)/LEN;
  const tip=$('hint');
  tip.hidden=false;
  put(tip,clock(frac*LEN)+' · '+chapter(frac*LEN));
@@ -911,10 +857,11 @@ function finishDrag(){
  if(!drag)return;
  drag=false;
  $('hint').hidden=true;
- go(resumeDrag);
+ if(trip){trip.run=resumeDrag;icon($('play'),resumeDrag?'Pause':'Play')}
+ else go(resumeDrag);
 }
 seek.addEventListener('pointerdown',e=>{
- drag=true;resumeDrag=playing;go(false);
+ drag=true;resumeDrag=trip?trip.run:playing;if(!poster)go(false);
  seek.setPointerCapture(e.pointerId);
  hint(e);
 });
@@ -922,7 +869,7 @@ seek.addEventListener('lostpointercapture',finishDrag);
 seek.addEventListener('pointermove',hint);
 seek.addEventListener('pointerleave',()=>{if(!drag)$('hint').hidden=true});
 seek.addEventListener('blur',()=>{$('hint').hidden=true});
-seek.addEventListener('input',()=>{jump(Number(seek.value));hint()});
+seek.addEventListener('input',()=>{travel(Number(seek.value));hint()});
 $('play').onclick=toggle;
 $('start').onclick=e=>{e.stopPropagation();toggle()};
 screenEl.onclick=toggle;
@@ -931,7 +878,8 @@ document.addEventListener('fullscreenchange',fullState);
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden){
   resumeDrag=false;
-  if(playing)go(false);
+  if(trip)jump(trip.end,false);
+  else if(playing)go(false);
  }
 });
 for(const event of ['pointermove','pointerdown','focusin','focusout','pointerleave']){
@@ -944,8 +892,8 @@ addEventListener('keydown',e=>{
  if(key===' '&&e.target===$('full'))return;
  if(![' ','k','f','arrowright','arrowleft','home','end'].includes(key))return;
  e.preventDefault();
- if(key==='arrowright'||key==='arrowleft')jump(now+(key==='arrowright'?5:-5));
- else if(key==='home'||key==='end')jump(key==='home'?0:LEN);
+ if(key==='arrowright'||key==='arrowleft')travel((trip?trip.end:now)+(key==='arrowright'?5:-5));
+ else if(key==='home'||key==='end')travel(key==='home'?0:LEN);
  else if(!e.repeat){
   if(key==='f')fullscreen();
   else toggle();
@@ -958,6 +906,9 @@ $('play').style.visibility='hidden';
 if(capture)go(false);
 fullState();progress();
 addEventListener('resize',fit);
-reduce.addEventListener('change',draw);
-document.fonts.ready.then(()=>{atlas.clear();board.dataset.full='no';draw()});
+reduce.addEventListener('change',()=>{
+ if(reduce.matches&&trip)jump(trip.end,trip.run);
+ else draw();
+});
+document.fonts.ready.then(draw);
 </script></body></html>

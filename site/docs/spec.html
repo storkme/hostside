@@ -1351,6 +1351,13 @@ A request body is read and checked before the lock is taken, so a slow
 client can't hold it. Streams never hold it. The sweep and the control
 socket take the same lock (see <em>Sweep</em>, <em>Control socket</em>). (The runner's
 own calls on one guest take turns too.)</li>
+<li><strong>A command's start holds that lock only to see that the sandbox still runs
+the session its agent was opened in, and to write the command's row.</strong> The
+guest sets the pace of the open before it and of the answer after it. A
+resumed guest has the id of the one before it, but the connection is to
+the guest that ran when it was opened: if a stop, or a stop and a resume,
+came meanwhile, nothing is sent, and the command is judged again on the
+sandbox as it is (<code>broker_not_running</code>, or run in the new session).</li>
 <li><strong>A file upload holds that lock only to judge the sandbox and record the
 taint</strong> (running, not <code>allow-all</code>). The write itself is an exchange with
 the guest's agent, whose pace the guest sets (up to 10 minutes), so it is

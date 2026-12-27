@@ -11,6 +11,7 @@ mod common;
 use common::*;
 use hostsided::audit;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn sb(name: &str, rest: &str) -> String {
@@ -185,6 +186,191 @@ async fn a_command_whose_body_arrives_after_a_resume_runs_under_the_new_session(
         new,
         "the command runs under the resumed session"
     );
+}
+
+// ------------------------------------- a stop or a resume while the agent opens, SEC-STATE-01
+
+/// A client's command, asked for beside the test.
+fn command_beside(h: &Arc<H>, name: &str, body: Value) -> tokio::task::JoinHandle<Resp> {
+    let (h, path) = (h.clone(), sb(name, "/commands"));
+    tokio::spawn(async move { h.call("chatbot-a", "POST", &path, Some(body)).await })
+}
+
+async fn resume(h: &H, name: &str) {
+    let r = h.call("chatbot-a", "POST", &sb(name, "/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+}
+
+/// Every command in the table: its session and status.
+fn commands_of(h: &H) -> Vec<(String, String)> {
+    let db = h.db();
+    let mut st = db.prepare("SELECT session, status FROM commands ORDER BY rowid").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// A stop and a resume that finish while the runner opens the agent, on whichever side of the
+/// connection's making: the resumed guest has the same id, so the command is sent to it only as
+/// the resumed session's. It runs once, and nothing is recorded under the ended session.
+#[tokio::test]
+async fn a_command_whose_agent_opens_after_a_resume_runs_under_the_new_session() {
+    for (at, detach) in [("open", false), ("open", true), ("opened", false), ("opened", true)] {
+        let h = Arc::new(start().await);
+        let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+        let (old, execs) = (h.sid(&name), h.frames_to("exec").len());
+        let hold = Hold::new(format!("{at} {}", h.vm_id(&name)));
+        h.fake.lock().unwrap().holds.push(hold.clone());
+        let call = command_beside(&h, &name, json!({"command": "true", "detach": detach}));
+        hold.reached.notified().await;
+        h.stop("chatbot-a", &name).await;
+        resume(&h, &name).await;
+        hold.open.notify_one();
+        let r = call.await.unwrap();
+        assert_eq!(r.status, 200, "{at}: {}", String::from_utf8_lossy(&r.body));
+        let new = h.sid(&name);
+        assert_ne!(new, old);
+        let sessions: Vec<String> = commands_of(&h).into_iter().map(|c| c.0).collect();
+        assert_eq!(sessions, [new], "{at}, detach {detach}: one command, the resumed session's");
+        assert_eq!(h.frames_to("exec").len(), execs + 1, "{at}, detach {detach}: sent once");
+        assert_eq!(audit_of(&h, audit::kind::COMMAND).len(), 1, "{at}, detach {detach}");
+    }
+}
+
+/// The same with a stop alone: not running, nothing sent, and nothing recorded as run.
+#[tokio::test]
+async fn a_command_whose_agent_opens_after_a_stop_is_refused_and_not_sent() {
+    for at in ["open", "opened"] {
+        let h = Arc::new(start().await);
+        let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+        let execs = h.frames_to("exec").len();
+        let hold = Hold::new(format!("{at} {}", h.vm_id(&name)));
+        h.fake.lock().unwrap().holds.push(hold.clone());
+        let call = command_beside(&h, &name, json!({"command": "true"}));
+        hold.reached.notified().await;
+        h.stop("chatbot-a", &name).await;
+        hold.open.notify_one();
+        let r = call.await.unwrap();
+        assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{at}");
+        assert_eq!(commands_of(&h), [], "{at}");
+        assert_eq!(h.frames_to("exec").len(), execs, "{at}: sent to a guest that was stopped");
+        let rows = audit_of(&h, audit::kind::COMMAND);
+        assert_eq!(rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(), [json!({"refused": "broker_not_running"})], "{at}");
+    }
+}
+
+/// An open that fails says nothing of a session begun since: neither its error nor what the
+/// broker makes of it (a guest the runner does not have is `gone`) is the resumed sandbox's.
+#[tokio::test]
+async fn an_open_that_fails_after_a_resume_is_not_the_new_session_s() {
+    for (status, code) in [(404, "not_found"), (409, "conflict"), (500, "internal")] {
+        let h = Arc::new(start().await);
+        let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+        let hold = Hold::new(format!("open {}", h.vm_id(&name)));
+        h.fake.lock().unwrap().holds.push(hold.clone());
+        let call = command_beside(&h, &name, json!({"command": "true"}));
+        hold.reached.notified().await;
+        h.stop("chatbot-a", &name).await;
+        resume(&h, &name).await;
+        h.fake.lock().unwrap().fail_next = Some((status, json!({"error": {"code": code, "message": "x"}})));
+        hold.open.notify_one();
+        let r = call.await.unwrap();
+        assert_eq!(r.status, 200, "{code}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(h.status_of(&name), "running", "{code}");
+        assert_eq!(commands_of(&h), [(h.sid(&name), "finished".to_string())], "{code}");
+        // With no resume it is the sandbox's own.
+        h.fake.lock().unwrap().fail_next = Some((status, json!({"error": {"code": code, "message": "x"}})));
+        let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "true"}))).await;
+        let want = if status == 500 { 502 } else { status };
+        assert_eq!(r.status, want, "{code}: {}", String::from_utf8_lossy(&r.body));
+    }
+}
+
+/// An attached command the agent has no room to keep opens the agent a second time, for its plain
+/// exec: that connection is held to the session too. What the first try recorded is a refusal,
+/// and the command is not left in the table as one the ended session lost.
+#[tokio::test]
+async fn a_plain_exec_s_second_open_is_held_to_the_session_too() {
+    for resumed in [true, false] {
+        let h = Arc::new(start().await);
+        let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+        // The agent says `too_many` though the broker counts fewer: the guest has them all.
+        for _ in 0..8 {
+            let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(json!({"command": "sleep", "args": ["infinity"], "detach": true}))).await;
+            assert_eq!(r.status, 200);
+        }
+        h.sql_exec("UPDATE commands SET status = 'lost'", []);
+        h.until("the watchers go", |h| h.app.watchers_alive() == 0).await;
+        h.sql_exec("DELETE FROM commands", []);
+        h.sql_exec("DELETE FROM audit WHERE kind = 'command'", []);
+        let execs = h.frames_to("exec").len();
+        let hold = Hold::new(format!("open {}", h.vm_id(&name)));
+        let after = Hold { key: format!("opened {}", h.vm_id(&name)), ..Hold::new("") };
+        h.fake.lock().unwrap().holds.push(after.clone());
+        let call = command_beside(&h, &name, json!({"command": "true"}));
+        // The first open is made; the second is held.
+        after.reached.notified().await;
+        h.fake.lock().unwrap().holds.push(hold.clone());
+        after.open.notify_one();
+        hold.reached.notified().await;
+        assert_eq!(h.frames_to("exec").len(), execs + 1, "the first was sent, and refused");
+        h.stop("chatbot-a", &name).await;
+        if resumed {
+            resume(&h, &name).await;
+        }
+        hold.open.notify_one();
+        let r = call.await.unwrap();
+        let rows: Vec<Value> = audit_of(&h, audit::kind::COMMAND).into_iter().map(|r| r.1).collect();
+        if resumed {
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            assert_eq!(commands_of(&h), [(h.sid(&name), "finished".to_string())]);
+            assert_eq!(h.frames_to("exec").len(), execs + 2, "sent to the resumed guest once");
+            assert_eq!((rows.len(), &rows[0]["outcome"]), (2, &json!("refused: too_many")), "{rows:?}");
+        } else {
+            assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"));
+            assert_eq!(commands_of(&h), []);
+            assert_eq!(h.frames_to("exec").len(), execs + 1);
+            assert_eq!((rows.len(), &rows[0]["outcome"]), (2, &json!("refused: too_many")), "{rows:?}");
+            assert_eq!(rows[1], json!({"refused": "broker_not_running"}), "what the call came to");
+        }
+    }
+}
+
+/// A detach refused at the bound holds no slot, so it does not queue for the sandbox's turn, which
+/// a stop or a revoke would then wait behind.
+#[tokio::test]
+async fn a_detach_at_the_bound_is_refused_without_the_sandbox_s_turn() {
+    let h = Arc::new(start().await);
+    let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+    let detach = json!({"command": "sleep", "args": ["infinity"], "detach": true});
+    for _ in 0..8 {
+        assert_eq!(h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(detach.clone())).await.status, 200);
+    }
+    // An extend has the turn, for as long as the runner takes to answer it.
+    let hold = Hold::new("/deadline");
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    let extend = {
+        let (h, path) = (h.clone(), sb(&name, "/extend"));
+        tokio::spawn(async move { h.call("chatbot-a", "POST", &path, Some(json!({"ms": 1000}))).await })
+    };
+    hold.reached.notified().await;
+    let r = tokio::time::timeout(Duration::from_secs(10), command_beside(&h, &name, detach)).await.expect("it waited for the turn").unwrap();
+    assert_eq!((r.status, r.json()["error"]["cap"].as_str()), (403, Some("detached")));
+    hold.open.notify_one();
+    assert_eq!(extend.await.unwrap().status, 200);
+}
+
+/// The sandbox's turn is not held while the agent opens, whose pace is the guest's: a stop does
+/// not wait for a guest that never says `ready`.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_command_whose_agent_never_says_ready() {
+    let h = Arc::new(start().await);
+    let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+    h.fake.lock().unwrap().silent_ready = true;
+    let opens = h.reqs_to("POST", "/open").len();
+    let call = command_beside(&h, &name, json!({"command": "true"}));
+    h.until("the agent's open", |h| h.reqs_to("POST", "/open").len() > opens).await;
+    tokio::time::timeout(Duration::from_secs(5), h.stop("chatbot-a", &name)).await.expect("the stop waited for the guest");
+    assert_eq!(h.status_of(&name), "stopped");
+    call.abort();
 }
 
 // ------------------------------------------------------------------ HS-97, SEC-STATE-03

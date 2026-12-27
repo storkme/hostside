@@ -1453,6 +1453,13 @@ back.
   client can't hold it. Streams never hold it. The sweep and the control
   socket take the same lock (see *Sweep*, *Control socket*). (The runner's
   own calls on one guest take turns too.)
+- **A command's start holds that lock only to see that the sandbox still runs
+  the session its agent was opened in, and to write the command's row.** The
+  guest sets the pace of the open before it and of the answer after it. A
+  resumed guest has the id of the one before it, but the connection is to
+  the guest that ran when it was opened: if a stop, or a stop and a resume,
+  came meanwhile, nothing is sent, and the command is judged again on the
+  sandbox as it is (`broker_not_running`, or run in the new session).
 - **A file upload holds that lock only to judge the sandbox and record the
   taint** (running, not `allow-all`). The write itself is an exchange with
   the guest's agent, whose pace the guest sets (up to 10 minutes), so it is

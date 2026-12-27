@@ -4,7 +4,7 @@ use super::lines::{lines, Kind};
 use super::{on_guest, open_agent_raw, read_json, session, streamed, Ctx, Finish, Meta, Query, LOG};
 use crate::agent::{self, Agent, AgentError};
 use crate::audit::kind;
-use crate::db::{CmdRow, CommandEnd, Row};
+use crate::db::{CmdRow, CommandEnd, Db, Row};
 use crate::error::BrokerError;
 use crate::runner::RunnerError;
 use crate::rules::{self, CommandPlan};
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit};
 use tracing::error;
 
 /// `?wait=<s>` on a command: at most this many seconds.
@@ -35,16 +35,40 @@ pub(super) async fn command(
     row: &Row,
     body: Body,
 ) -> Result<Response, BrokerError> {
-    let app = &ctx.app;
-    let a = app.client(&ctx.client);
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
-    // The body was read off the socket, which may have taken a while: the row and its session
-    // are read again before anything is written or the agent is opened (SEC-STATE-01), so a
-    // command is never attributed to a row's earlier session (a resume's, a delete's).
-    let row = &app.own(&ctx.client, &row.name)?;
+    loop {
+        // The body was read off the socket, which may have taken a while: the row and its session
+        // are read again before anything is written or the agent is opened (SEC-STATE-01), so a
+        // command is never attributed to a row's earlier session (a resume's, a delete's).
+        let row = ctx.app.own(&ctx.client, &row.name)?;
+        if let Some(answer) = command_in(ctx, meta, &row, &m).await? {
+            return Ok(answer);
+        }
+    }
+}
+
+/// The command, in the session `row` has. `None`: the sandbox left that session while its agent
+/// was being opened, so nothing was sent, and the command is judged anew on the row as it now
+/// stands (stopped, deleted, or in a session of its own again).
+///
+/// The agent is opened first, and only then is the sandbox's turn taken, to see that it still
+/// runs that session and to write the command's row. The connection is to the guest that ran
+/// when it was made (the runner holds it to that guest's process), so an exec sent on it later
+/// reaches that session's guest or none, though a resumed guest has the same id (SEC-STATE-01).
+/// The turn is not held while the agent opens or answers: the guest sets the pace of both, and
+/// a stop or a revoke would wait for it (`App::lock`).
+async fn command_in(
+    ctx: &Ctx,
+    meta: &mut Meta,
+    row: &Row,
+    m: &serde_json::Map<String, Value>,
+) -> Result<Option<Response>, BrokerError> {
+    let app = &ctx.app;
+    let a = app.client(&ctx.client);
+    let n = meta.bytes_in;
     let sid = session(row)?;
-    let plan = rules::plan_command(a, &app.secrets, &m)?;
+    let plan = rules::plan_command(a, &app.secrets, m)?;
     app.check_cpu(&app.db(), &ctx.client)?;
     // As the exec below has it: a guest whose workspace is not known to be `rw` (none
     // recorded, as an older row) runs a plain exec, which keeps no log to detach from.
@@ -73,28 +97,44 @@ pub(super) async fn command(
         (false, true) => "attached",
         (false, false) => "plain",
     };
-    let (cid, _starting) = {
+    // A detach at the bound is refused without asking the agent, and without the turn: it holds
+    // no slot, so a client's many would queue for the turn ahead of a stop or a revoke.
+    let opened = match plan.detach && at_bound {
+        true => None,
+        false => Some(meta.timings.timed("exec", open_agent_raw(app, row)).await),
+    };
+    let (cid, _starting, ag) = {
+        let _held = match &opened {
+            None => None,
+            Some(_) => match turn_in(app, row.id, &sid).await? {
+                None => return Ok(None),
+                held => held,
+            },
+        };
+        let ag = opened.transpose().map_err(|e| on_guest(app, e, row, "a command"))?;
         let mut db = app.db();
+        // Under the table's own lock, for the one that has no turn.
+        if !runs_in(&db, row.id, &sid)? {
+            return Ok(None);
+        }
         let cid = format!("c-{}", db.next_cmd_id()?);
         // Before anyone can read the row; until this call has its answer.
         let starting = app.start_begins(row.id, &cid);
         let started_ms = crate::now_ms();
         let timeout_at = plan.timeout_ms.map(|t| started_ms + t as i64);
         db.insert_command(&cid, row.id, &sid, now(), started_ms, timeout_at, kind)?;
-        (cid, starting)
+        (cid, starting, ag)
     };
     // A guest whose workspace is not rw takes a plain exec (attached only).
-    let mut exec = exec_of(row, &plan, &cwd, rw.then_some(cid.clone()));
-    let start = Start { ctx, row, plan: &plan, cid: &cid, cwd: &cwd, audited: AtomicBool::new(false), sent: AtomicBool::new(false) };
-    let mut started = if at_bound {
-        // A detach is recorded and answered as the agent's own refusal is. An attached
-        // command's row waits, as ever, for the agent to be open (its plain exec, below).
-        if plan.detach {
-            start.write_row();
-        }
-        Err(AgentError::Refused { code: proto::code::TOO_MANY.into(), message: String::new() })
-    } else {
-        meta.timings.timed("exec", start.attempt(&exec)).await
+    let mut exec = exec_of(row, &plan, &cwd, (rw && !at_bound).then(|| cid.clone()));
+    let start = Start { ctx, row, plan: &plan, cid: &cid, cwd: &cwd, sent: AtomicBool::new(false) };
+    start.write_row();
+    meta.audited = true;
+    let too_many = || AgentError::Refused { code: proto::code::TOO_MANY.into(), message: String::new() };
+    let mut started = match ag {
+        Some(ag) => meta.timings.timed("exec", start.send(ag, &exec)).await,
+        // Recorded and answered as the agent's own refusal is.
+        None => Err(too_many()),
     };
     // Eight detached commands run in the guest already: an attached command
     // still runs, as a plain exec (its connection is its life, so a client
@@ -112,15 +152,32 @@ pub(super) async fn command(
                 error!(target: LOG, error = %e, cmd = %cid, "a plain command was not recorded as one");
             }
         }
-        started = meta.timings.timed("exec", start.attempt(&exec)).await;
+        // A second connection, held to the session as the first was.
+        let opened = meta.timings.timed("exec", open_agent_raw(app, row)).await;
+        let held = match turn_in(app, row.id, &sid).await {
+            Ok(Some(held)) => held,
+            left => {
+                // This try's record is the agent's refusal, which is all that came of it; what
+                // the call comes to has a record of its own.
+                start.not_started(too_many(), false, &mut watch);
+                meta.audited = false;
+                return left.map(|_| None);
+            }
+        };
+        started = match opened {
+            Ok(ag) => {
+                drop(held);
+                meta.timings.timed("exec", start.send(ag, &exec)).await
+            }
+            Err(e) => return Err(start.not_started(e, false, &mut watch)),
+        };
     }
-    meta.audited = start.audited.load(Ordering::SeqCst);
     let ag = match started {
         Ok(ag) => ag,
         // The agent could not spawn the command: the command's exit (a null
         // code, `finished`), not a refusal.
         Err(AgentError::Refused { code, .. }) if code == proto::code::SPAWN => {
-            return Ok(with_command_id(start.not_spawned(n, slot), &cid));
+            return Ok(Some(with_command_id(start.not_spawned(n, slot), &cid)));
         }
         Err(e) => return Err(start.not_started(e, exec.detach, &mut watch)),
     };
@@ -138,10 +195,22 @@ pub(super) async fn command(
             // closing it ends nothing, and the broker reads no output it is
             // not streaming.
             ag.close();
-            return Ok(with_command_id(Json(json!({"id": cid, "status": "running"})).into_response(), &cid));
+            return Ok(Some(with_command_id(Json(json!({"id": cid, "status": "running"})).into_response(), &cid)));
         }
     }
-    Ok(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), Kind::Cmd { plain: !exec.detach }, None), &cid))
+    Ok(Some(with_command_id(lines(ctx, row, &cid, ag, n, slot.unwrap(), Kind::Cmd { plain: !exec.detach }, None), &cid)))
+}
+
+/// The sandbox's turn, if it still runs the session `sid`: asked for once an open has come to
+/// something, whatever that is, since a failed one too says nothing of a session begun since.
+async fn turn_in(app: &App, id: i64, sid: &str) -> Result<Option<OwnedMutexGuard<()>>, BrokerError> {
+    let held = app.lock(id).await;
+    Ok(runs_in(&app.db(), id, sid)?.then_some(held))
+}
+
+fn runs_in(db: &Db, id: i64, sid: &str) -> rusqlite::Result<bool> {
+    let now = db.one("id = ?1", rusqlite::params![id])?;
+    Ok(now.is_some_and(|r| r.status == "running" && r.session_id.as_deref() == Some(sid)))
 }
 
 /// A command's start, from its row in the table to the agent's answer.
@@ -151,8 +220,6 @@ struct Start<'a> {
     plan: &'a CommandPlan,
     cid: &'a str,
     cwd: &'a str,
-    /// Its audit row is written.
-    audited: AtomicBool,
     /// The exec was sent: the agent may have spawned it.
     sent: AtomicBool,
 }
@@ -169,9 +236,6 @@ impl Start<'_> {
     /// agent's answer sets the outcome (`not_started`) if it is a refusal or never
     /// came whole.
     fn write_row(&self) {
-        if self.audited.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let mut details = serde_json::Map::new();
         details.insert("cmd".into(), json!(self.cid));
         match &self.plan.secret {
@@ -200,13 +264,11 @@ impl Start<'_> {
         App::audit_in(&db, &self.ctx.client, Some(&self.row.name), kind::COMMAND, Some(self.cid), Value::Object(details));
     }
 
-    /// The agent opened and asked to run it, up to its `started`. A command being started
-    /// changes something: never raced with a hang-up (the stream is dropped with the client;
-    /// the watcher keeps the record).
-    async fn attempt(&self, exec: &proto::Exec) -> Result<Agent, AgentError> {
-        let mut ag = open_agent_raw(&self.ctx.app, self.row).await?;
+    /// The open agent asked to run it, up to its `started`. A command being started changes
+    /// something: never raced with a hang-up (the stream is dropped with the client; the watcher
+    /// keeps the record).
+    async fn send(&self, mut ag: Agent, exec: &proto::Exec) -> Result<Agent, AgentError> {
         // From here the agent may have spawned it, whatever comes back.
-        self.write_row();
         self.sent.store(true, Ordering::SeqCst);
         ag.send_json(ty::EXEC, exec).await?;
         ag.expect_within(crate::agent::ANSWER_TIMEOUT, ty::STARTED, |_, _| Ok(())).await?;
@@ -227,11 +289,11 @@ impl Start<'_> {
 
     /// What is kept of a command whose start failed, and the caller's refusal.
     ///
-    /// Nothing ran if the exec was never sent (the guest would not open:
-    /// the command is forgotten, its id is not given out again, and only
-    /// the refusal's code is kept, `serve`), or if the agent refused it
-    /// (eight run already, the guest went): the row, written when the exec
-    /// was sent, says `refused: <code>`. Any other failure after the exec
+    /// Nothing ran if the exec was never sent (a plain exec whose guest would
+    /// not open again: the command is forgotten, whatever a stop has said of
+    /// it since, and its id is not given out again), or if the agent refused
+    /// it (eight run already, the guest went): the audit row says
+    /// `refused: <code>`. Any other failure after the exec
     /// was sent (the connection broke, a frame was bad) leaves it unknown
     /// whether it ran: the row says `unknown`, never that nothing did.
     fn not_started(&self, e: AgentError, kept_by_agent: bool, watch: &mut Option<WatchSlot>) -> BrokerError {
@@ -266,19 +328,17 @@ impl Start<'_> {
         {
             let db = app.db();
             if !kept {
-                if let Err(e) = db.forget_command(self.cid, self.row.id) {
+                if let Err(e) = db.forget_command(self.cid, self.row.id, !may_have_run) {
                     error!(target: LOG, error = %e, cmd = %self.cid, "a refused command was not forgotten");
                 }
             }
-            if self.audited.load(Ordering::SeqCst) {
-                let outcome = by_agent.unwrap_or_else(|| {
-                    if may_have_run { crate::audit::UNKNOWN.to_string() } else { crate::audit::refused(err.code) }
-                });
-                let mut end = serde_json::Map::new();
-                end.insert("outcome".into(), json!(outcome));
-                if let Err(e) = db.audit_end(self.cid, &end) {
-                    error!(target: LOG, kind = kind::COMMAND, error = %e, "an audit row's outcome was not stored");
-                }
+            let outcome = by_agent.unwrap_or_else(|| {
+                if may_have_run { crate::audit::UNKNOWN.to_string() } else { crate::audit::refused(err.code) }
+            });
+            let mut end = serde_json::Map::new();
+            end.insert("outcome".into(), json!(outcome));
+            if let Err(e) = db.audit_end(self.cid, &end) {
+                error!(target: LOG, kind = kind::COMMAND, error = %e, "an audit row's outcome was not stored");
             }
         }
         err

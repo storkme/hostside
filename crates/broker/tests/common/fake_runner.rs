@@ -1350,6 +1350,18 @@ async fn handle(
     r
 }
 
+/// Waits on the hold whose key is `key`, if there is one.
+async fn held(f: &FakeRef, key: &str) {
+    let hold = {
+        let mut g = f.lock().unwrap();
+        g.holds.iter().position(|h| h.key == key).map(|i| g.holds.remove(i))
+    };
+    if let Some(h) = hold {
+        h.reached.notify_one();
+        h.open.notified().await;
+    }
+}
+
 /// The answer's status, its head and half its body; the rest never comes.
 async fn stalled(r: Response) -> Response {
     let (mut parts, body) = r.into_parts();
@@ -1986,7 +1998,12 @@ async fn boot_or_fail(
 /// `POST /v1/vms/{id}/open`: the upgrade (101), then the agent's protocol,
 /// relayed to the fake agent on a socketpair as the real runner relays it to
 /// the guest's vsock.
+///
+/// Held (`Fake::holds`) by `open <id>` before the guest is looked at, so the connection is to
+/// whichever boot runs when it is let go, and by `opened <id>` once it is made, to the boot that
+/// ran then.
 async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request) -> Response {
+    held(&f, &format!("open {id}")).await;
     {
         let mut g = f.lock().unwrap();
         g.tick();
@@ -2032,5 +2049,6 @@ async fn open(State(f): State<FakeRef>, Path(id): Path<String>, mut req: Request
         // The relay's end closes the agent's side.
         drop(host);
     });
+    held(&f, &format!("opened {id}")).await;
     (StatusCode::SWITCHING_PROTOCOLS, [("connection", "upgrade"), ("upgrade", "hostside-agent")]).into_response()
 }

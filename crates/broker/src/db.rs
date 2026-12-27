@@ -1389,11 +1389,12 @@ impl Db {
     }
 
     /// A command the agent never took (it refused the exec): no record, as
-    /// nothing ran. Its id is not given out again.
-    pub fn forget_command(&self, id: &str, sandbox: i64) -> rusqlite::Result<()> {
+    /// nothing ran. Its id is not given out again. One whose end is written already
+    /// (a stop's `lost`) stays, unless it was `never_sent`.
+    pub fn forget_command(&self, id: &str, sandbox: i64, never_sent: bool) -> rusqlite::Result<()> {
         self.conn.execute(
-            "DELETE FROM commands WHERE id = ?1 AND sandbox = ?2 AND status = 'running'",
-            params![id, sandbox],
+            "DELETE FROM commands WHERE id = ?1 AND sandbox = ?2 AND (status = 'running' OR ?3)",
+            params![id, sandbox, never_sent],
         )?;
         Ok(())
     }

@@ -69,10 +69,10 @@ async fn a_command_is_refused_in_order() {
     held.await.unwrap();
 }
 
-/// The command's row is there before the agent is opened, and its audit row only once it is
-/// open: a guest that never says `ready` leaves neither.
+/// The command's row and its audit row are there only once the agent is open: a guest that never
+/// says `ready` leaves neither, and uses up no id.
 #[tokio::test]
-async fn a_command_has_its_row_before_the_agent_is_open() {
+async fn a_command_has_no_row_until_the_agent_is_open() {
     hostsided::agent::shorten_waits_for_tests(1500);
     let h = Arc::new(start().await);
     let name = h.create("assistant", json!({})).await;
@@ -80,11 +80,14 @@ async fn a_command_has_its_row_before_the_agent_is_open() {
     let opens = h.reqs_to("POST", "/open").len();
     let call = run(&h, &name, json!({"command": "true"}));
     h.until("the agent's open", |h| h.reqs_to("POST", "/open").len() > opens).await;
-    assert_eq!((commands(&h), audited(&h)), (1, 0));
+    assert_eq!((commands(&h), audited(&h)), (0, 0));
     let r = call.await.unwrap();
     assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
-    assert_eq!(commands(&h), 0, "forgotten: nothing ran");
+    assert_eq!(commands(&h), 0, "nothing ran");
     assert_eq!(h.sql::<i64>("SELECT count(*) FROM audit WHERE kind = 'command' AND cmd = 'c-1'"), 0);
+    h.fake.lock().unwrap().silent_ready = false;
+    let r = h.call("assistant", "POST", &sb(&name, "/commands"), Some(json!({"command": "true", "detach": true}))).await;
+    assert_eq!(r.json()["id"], "c-1");
 }
 
 /// Its audit row is there before the agent has said anything of the exec, whatever comes next.

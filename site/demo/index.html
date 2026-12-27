@@ -18,36 +18,54 @@
 <style>
 @font-face{font-family:"Atkinson Hyperlegible Next";src:url(../fonts/AtkinsonHyperlegibleNext-latin.woff2) format("woff2");font-weight:200 800}
 @font-face{font-family:"Atkinson Hyperlegible Mono";src:url(../fonts/AtkinsonHyperlegibleMono-latin.woff2) format("woff2");font-weight:200 800}
-:root{color-scheme:light dark;--paper:light-dark(#f8f7f2,#17191e);--ground:light-dark(#e7e4db,#23262d);--ink:light-dark(#24272e,#e4e4df);--muted:light-dark(#5e636d,#a2a6af);--rule:light-dark(#cfccc2,#3b3f49);--brand:light-dark(#8c3219,#dd7352);--case:light-dark(#b9b5a9,#4a4f5b);--vmbg:light-dark(#fffefa,#1b1e24);--teal:light-dark(#17706a,#5cc9ba);--sans:"Atkinson Hyperlegible Next",system-ui,sans-serif;--mono:"Atkinson Hyperlegible Mono",ui-monospace,Menlo,Consolas,monospace}
+:root{color-scheme:light dark;--paper:light-dark(#f8f7f2,#17191e);--ground:light-dark(#e7e4db,#23262d);--ink:light-dark(#24272e,#e4e4df);--muted:light-dark(#5e636d,#a2a6af);--rule:light-dark(#cfccc2,#3b3f49);--brand:light-dark(#8c3219,#dd7352);--vmbg:light-dark(#fff,#272d39);--drive:light-dark(#2a55c4,#8fb0f5);--prompt:light-dark(#c02a0f,#f2926f);--teal:light-dark(#17706a,#5cc9ba);--sans:"Atkinson Hyperlegible Next",system-ui,sans-serif;--mono:"Atkinson Hyperlegible Mono",ui-monospace,Menlo,Consolas,monospace}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box}
 body{margin:0;overflow:hidden;color:var(--ink);font:16px var(--sans)}
 
-#field{position:absolute;inset:0;background:radial-gradient(var(--rule) .9px,transparent 1px) center/24px 24px;mask-image:linear-gradient(black 65%,transparent 98%)}
+/* Paper, the fan of planes and the three threads from the home page. */
+#field,#field:before,#field:after,#threads{position:absolute;inset:0}
+#field{mask-image:linear-gradient(black 55%,transparent 85%);background:linear-gradient(105deg,var(--ground),var(--paper) 67%)}
+#field:before,#field:after{content:"";background:conic-gradient(from 90deg at 0 0,var(--brand) 0 9deg,transparent 9deg 19deg,var(--brand) 19deg 39deg,transparent 39deg 55deg,var(--brand) 55deg 90deg,transparent 90deg);opacity:.055;mask-image:radial-gradient(95% 110% at top left,black,transparent)}
+#field:after{transform:rotate(180deg);opacity:.035}
+#threads{mask-image:linear-gradient(black 65%,transparent 83%);width:100%;height:100%;fill:none;stroke-width:1.3;stroke-opacity:.38}
 #stage,#hand,#world,.machine,.lid,.term,.base,.wall,#parcel,#route,#phone{position:absolute;transform-origin:0 0}
 #stage,#hand{left:50%;top:50%}
-.machine{width:1424px;height:570px;perspective:2200px;perspective-origin:50% 98%}
+.machine{width:1424px;height:570px}
 .tall .machine{width:700px;height:1164px}
-.lid{inset:-22px;transform-origin:50% 100%;border:2px solid #73767b;border-radius:34px;background:linear-gradient(120deg,#a4a7a7,#51545a 28%,#282d35 66%,#797c80);box-shadow:inset 0 2px 2px #fff9,0 20px 40px #1113}
-.lid:before{content:"";position:absolute;inset:5px;border-radius:28px;background:#181d24}
-.lid:after{content:"";position:absolute;z-index:0;inset:20px;border-radius:14px;background:repeating-linear-gradient(130deg,#8881 0 2px,transparent 2px 12px)}
-.base{left:-6%;width:112%;height:26px;top:calc(100% + 21px);border-radius:4px 4px 40px 40px;background:linear-gradient(#eef0ee,#aaaeb0 42%,#696d72);box-shadow:0 10px 13px #0003}
-.base:after{content:"";display:block;margin:auto;width:16%;height:10px;background:#73767b;border-radius:0 0 18px 18px}
+.lid{inset:-22px;transform-origin:50% 100%;border:2px solid #73767b;border-radius:34px;background:linear-gradient(125deg,#c9c8c3,#555862 30%,#22252c 68%,#a3a4a6)}
+.lid:before{content:"";position:absolute;inset:4px;border-radius:29px;background:#14171d}
+.lid:after{content:"";position:absolute;inset:20px;border-radius:14px;background:repeating-linear-gradient(130deg,#fff1 0 1px,transparent 1px 15px)}
+/* Lid and deck have identical dimensions and rotate about the same bottom edge.
+   Looking down from above the hinge exposes the keyboard and then the outer lid. */
+#mac{perspective:var(--distance);perspective-origin:50% var(--eye)}
+#mac.folding .lid{transform-style:preserve-3d}
+#mac:not(.folding) #back{display:none}
+#mac.folding .host{backface-visibility:hidden}
+#back,.deck{position:absolute;border-radius:34px;background:linear-gradient(110deg,#b8b9bc,#e2e1dd 40%,#b2b3b6);border:2px solid #76787d}
+#back{inset:-2px;transform:translateZ(-12px);box-shadow:0 9px 0 #77797d,inset 0 0 0 4px #fffa}
+.deck{inset:-22px;transform-origin:50% 100%;transform:rotateX(-90deg);box-shadow:inset 0 -40px 65px #0005}
+.deck:before,.deck:after{content:"";position:absolute;inset:39% 5% 5%;border-radius:18px;background:linear-gradient(90deg,transparent 30%,#393c44 30% 70%,transparent 70%) 0 0/100% 14% no-repeat,repeating-linear-gradient(90deg,transparent 0 5.95%,#b5b6ba 5.95% 6.25%),repeating-linear-gradient(#393c44 0 14%,#b5b6ba 14% 16.67%)}
+.deck:after{inset:4% 34% 65%;background:#ffffff13;border:3px solid #929499}
+#mac .base{left:calc(-22px - var(--overhang));right:calc(-22px - var(--overhang));height:24px;top:calc(100% + 19px + var(--depth));border-radius:3px 3px 32px 32px;background:linear-gradient(#e9e8e4,#b3b4b7 60%,#85868c);box-shadow:0 8px 9px -3px #12152066,0 22px 38px -5px #12152042}
+#mac .base:after{content:"";display:block;margin:auto;width:15%;height:9px;background:#777980;border-radius:0 0 18px 18px}
 #server .lid{border-radius:14px;background:linear-gradient(#848992,#3c424e)}
 #server .lid:before{border-radius:10px}
-#server .base{left:-1.5%;width:103%;height:32px;border-radius:0 0 10px 10px;background:#484e58}
+#server .base{top:calc(100% + 19px);box-shadow:0 16px 24px -8px #12152055;left:-1.5%;width:103%;height:32px;border-radius:0 0 10px 10px;background:#484e58}
 #server .base:after{margin:8px 40px;height:16px;width:76%;background:repeating-linear-gradient(90deg,#171b21 0 6px,transparent 6px 13px)}
 #server .base:before{content:"";float:right;margin:10px 42px;height:11px;width:11px;border-radius:100%;background:#65e9b5;box-shadow:-24px 0 #65e9b5,-48px 0 #ffcf7d}
-.term{width:700px;height:570px;border-radius:13px;overflow:hidden;font:500 24px/31px var(--mono);background:#222833;color:#f6f4eb;transform-origin:center}
-.host{left:20px;top:20px;z-index:1}.wall{z-index:2}.host .viewport{width:666px;height:482px}#mac header{width:700px}#mac .host{background:linear-gradient(#343c49 55px,#222833 55px)}
-header{height:55px;display:flex;align-items:center;gap:18px;padding:0 22px;background:#343c49;font:650 24px var(--sans);letter-spacing:.01em}
-header small{margin-left:auto;font:500 20px var(--mono);opacity:.85}
-.traffic{margin-right:46px;width:13px;height:13px;border-radius:50%;background:#fc856f;box-shadow:22px 0 #ffd17b,44px 0 #81cbb5}
-.wall{left:728px;top:12px;height:586px;width:8px;background:#ce4b25;border-radius:5px;box-shadow:0 0 10px #e5482433}
+.term{width:700px;height:570px;border-radius:13px;overflow:hidden;font:500 24px/31px var(--mono);background:#232730;color:#f4f3ee;transform-origin:center}
+.host{left:20px;top:20px;z-index:1}.wall{z-index:2}.host .viewport{width:666px;height:482px}
+/* Keep the shell label over its own terminal while the host spans both panes. */
+#mac header{width:700px}
+header{height:55px;display:flex;align-items:center;gap:18px;padding:0 22px;border-bottom:2px solid #8883;font:650 24px var(--sans)}
+header small{margin-left:auto;font:500 20px var(--mono);opacity:.78}
+.traffic{margin-right:46px;width:13px;height:13px;border-radius:50%;border:2px solid currentColor;box-shadow:22px 0 0 -2px #232730,22px 0,44px 0 0 -2px #232730,44px 0;opacity:.6}
+.wall{left:728px;top:12px;height:586px;width:8px;background:#cc5433}
 .tall .wall{left:12px;top:598px;width:716px;height:8px}
-#guest{background:var(--vmbg);color:var(--ink);box-shadow:inset 0 0 0 3px var(--teal);transform-origin:center}
-#guest header{background:#116961;color:white}
-.light{height:13px;width:13px;border-radius:50%;background:#98ffcf;box-shadow:0 0 0 6px #fff2}
+#guest{background:var(--vmbg);color:var(--ink)}
+.light{height:13px;width:13px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 5px #45b5a524}
+.hurt header,.dead header{color:#fff}
 .hurt header{background:#a43118!important}.hurt .light{background:#ffad83}
 .dead header{background:#525961!important}.dead .light{background:#bbb}
 .dead .log,.dead .tests{filter:grayscale(1);opacity:.35}
@@ -68,21 +86,21 @@ header small{margin-left:auto;font:500 20px var(--mono);opacity:.85}
 .past{opacity:.72;background:none;box-shadow:none}
 .dim{color:#bcc4d2}.mint{color:#87e2c9}
 .good{color:var(--teal);font-weight:700}.bad{color:var(--brand);font-weight:700}
-.user{color:light-dark(#157544,#75dc8e)}.path{color:light-dark(#2458bb,#84adff)}
+.user{color:var(--prompt);font-weight:700}.path{color:var(--drive)}
 .cursor{display:inline-block;width:.53em;height:1em;background:currentColor;vertical-align:-.16em}
 .agent{margin-top:11px;padding-left:34px}.agent:before{content:"●";position:absolute;left:3px;color:var(--teal)}
 .tests{display:flex;align-items:center;gap:7px;font:700 24px var(--mono);color:var(--teal)}
-#guest .tests{position:absolute;bottom:0;left:3px;right:3px;padding:15px 20px;background:var(--ground)}
+#guest .tests{position:absolute;bottom:0;left:3px;right:3px;padding:15px 20px;background:color-mix(in srgb,var(--teal) 9%,var(--vmbg))}
 .tests i{flex:1;height:17px;border-radius:3px;background:currentColor}.tests i.fail{background:repeating-linear-gradient(120deg,var(--brand) 0 5px,transparent 5px 8px);border:1px solid var(--brand)}
 .tests b{margin-left:12px}
 #noise{position:absolute;inset:0;background:repeating-linear-gradient(#a9311916 0 2px,transparent 2px 6px),linear-gradient(transparent,#cc43152b)}
-#route{overflow:visible;color:var(--teal)}
-.location{position:absolute;width:100%;top:116%;text-align:center;font-weight:740;font-size:74px;letter-spacing:-.025em}
-.tall .location{top:auto;bottom:103%;font-size:56px}.tall #server .location{bottom:auto;top:106%}
+#route{overflow:visible;fill:none;stroke:var(--drive);stroke-width:3px;stroke-opacity:.32;stroke-linecap:round;stroke-dasharray:1}
+.location{position:absolute;width:100%;top:calc(100% + 274px);text-align:center;font-weight:650;font-size:62px;letter-spacing:-.025em}
+.tall .location{top:auto;bottom:101%;font-size:64px}.tall #server .location{bottom:auto;top:106%}
 #flash{position:absolute;inset:0;background:#ffdfae;box-shadow:0 0 80px #ff6532}
 #black{position:absolute;inset:0;background:black;z-index:2;pointer-events:none}
-#seam{position:absolute;inset:0;background:linear-gradient(90deg,#116961 48%,#ffdc9e 48% 52%,#116961 52%);transform-origin:bottom}
-#guest .log .cmd{color:var(--ink)}
+#seam{position:absolute;inset:0;background:linear-gradient(90deg,#232730 49.4%,#cc5433 49.4% 50.6%,#232730 50.6%);transform-origin:center}
+#guest .log .cmd{color:inherit}
 #guest .cmd,#guest .prompt{font-size:22px}
 .agent.good{line-height:43px;font-size:28px;background:linear-gradient(90deg,#51bca42b,transparent)}
 .agent.good:before{font-size:23px}
@@ -92,12 +110,11 @@ header small{margin-left:auto;font:500 20px var(--mono);opacity:.85}
 #guest .log .blocked{background:var(--teal);color:var(--paper)}
 #mac .log .refused{color:#ffda8b;font-weight:700}
 #guest .log .failure{background:#e4663426}
-#parcel{width:310px;height:316px;transform-origin:center;filter:drop-shadow(0 18px 12px #1114)}
-.file{position:absolute;inset:0;background:#12766c;color:white;clip-path:polygon(0 0,74% 0,100% 25%,100% 100%,0 100%);border-radius:16px;text-align:center;font:700 46px var(--mono);padding-top:174px}
-.file:before{content:"";position:absolute;top:0;right:0;width:26%;height:25%;background:#92d5c4;border-radius:0 0 0 16px}
-.file:after{content:"";position:absolute;left:88px;top:0;width:32px;height:124px;background:repeating-conic-gradient(#fdf9e8 0 25%,transparent 25% 50%) 0 0/32px 28px;border-bottom:22px solid #ffd48a}
-.file small{display:block;font:500 25px var(--sans)}
-#phone{width:470px;height:860px;background:#181c22;border-radius:69px;box-shadow:0 0 0 4px #71767e,0 26px 54px #0004;padding:15px;transform-origin:center}
+#parcel{width:310px;height:316px;transform-origin:center;filter:drop-shadow(0 18px 16px #1115)}
+.file{position:absolute;inset:0;background:#232730;color:#fff;border-radius:20px;border:3px solid #aab6d3;text-align:center;font:700 46px var(--mono);padding-top:172px}
+.file svg{position:absolute;width:104px;left:50%;top:37px;transform:translateX(-50%)}
+.file small{display:block;color:#bbc8df;font:500 25px var(--sans)}
+#phone{width:470px;height:860px;background:#101319;border-radius:69px;box-shadow:0 0 0 3px #b4bac5,0 0 0 6px #58606d,0 26px 64px #0008;padding:15px;transform-origin:center}
 .screen{background:var(--vmbg);height:100%;border-radius:55px;padding:26px;font-size:25px;display:flex;flex-direction:column}
 .screen:before{content:"";margin:-10px auto 56px;background:#14171d;width:125px;height:34px;border-radius:32px}
 .screen:after{content:"";margin:29px auto -12px;background:var(--ink);width:138px;height:6px;border-radius:8px}
@@ -106,20 +123,23 @@ header small{margin-left:auto;font:500 20px var(--mono);opacity:.85}
 .screen .tests{flex-wrap:wrap;gap:5px}.screen .tests b{width:100%;margin:12px 0}
 #touch{position:absolute;bottom:78px;right:81px;border-radius:50%;height:52px;width:52px;background:#ffffff60;border:3px solid #fff;box-shadow:0 0 0 1px #0002}
 #approve{margin-top:auto;text-align:center;background:var(--teal);color:var(--paper);padding:20px;border-radius:20px;font-weight:700;font-size:32px}
-#cap{position:absolute;bottom:3%;width:100%;text-align:center;font-size:3.28cqw;line-height:1.13;font-weight:690;letter-spacing:-.02em;text-wrap:balance}
-#cap span{display:inline-block;background:color-mix(in srgb,var(--paper) 58%,transparent);-webkit-backdrop-filter:blur(10px) saturate(1.5);backdrop-filter:blur(10px) saturate(1.5);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--paper) 70%,transparent),0 0 0 1px color-mix(in srgb,var(--ink) 9%,transparent),0 8px 26px -12px #0005;padding:.32em .8em .36em;border-radius:.6em;max-width:96%}
-#end{position:absolute;inset:0;background:var(--paper);display:grid;place-content:center;text-align:center}
-.mark{font-size:min(20cqw,30cqh);line-height:1;letter-spacing:-.05em;font-weight:800;display:flex;justify-content:center;align-items:center;overflow:hidden}
-.mark i{width:.05em;height:1.04em;background:var(--brand);margin:0 .07em;z-index:1}.mark span{font-weight:300}.mark b{font-weight:800}
-#end p{font-size:min(8cqw,7cqh);font-weight:700;margin:4cqh 0}
-#end small{font-size:clamp(14px,2cqw,30px);color:var(--muted);text-wrap:balance;padding:0 14px}
+#cap{position:absolute;inset:auto 0 0;height:16%;display:grid;place-items:center;text-align:center;font-size:3.22cqw;line-height:1.1;letter-spacing:-.022em;text-wrap:balance}
+#cap span{display:block;max-width:94%}
+#matte{position:absolute;inset:84% 0 0;background:var(--paper)}
+#cap b{font-weight:620}
+#cap b:before{content:"";display:inline-block;width:.075em;height:.92em;background:var(--brand);vertical-align:-.07em;margin-right:.42em}
+#end{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
+.mark{font-size:min(20cqw,30cqh);line-height:1;letter-spacing:-.05em;font-weight:700;display:flex;justify-content:center;align-items:center;overflow:hidden}
+.mark i{width:.027em;height:1.04em;background:var(--brand);margin:0 .07em;z-index:1}.mark span{font-weight:300}.mark b{font-weight:700}
+#end p{font:550 min(7.4cqw,6.1cqh)/1.15 var(--mono);letter-spacing:-.035em;margin:3.5cqh 0 0}
+#end small{position:absolute;bottom:4cqh;left:5%;right:5%;font-size:clamp(14px,1.35cqw,20px);line-height:1.35;color:var(--muted);text-wrap:balance}
 /* The screen and its controls share a width. Only the screen is in the film. */
 body{height:100dvh;display:grid;place-items:center;background:var(--ground)}
 #player{display:grid;place-content:center;max-width:100%;background:transparent}
 #player:fullscreen{background:#10141b}
 main{position:relative;overflow:hidden;cursor:pointer;background:var(--paper);container-type:size}
 #cap em{display:block;font-size:.87em;font-style:normal;font-weight:550;color:var(--teal)}
-.tall #cap{font-size:5.6cqw;bottom:3%}
+.tall #cap{font-size:min(5.9cqw,4.5cqh)}
 #guest .tests{height:62px;font-size:26px}
 #guest .viewport{bottom:78px}
 #guest .log .instruction,.memory{background:light-dark(#ffebbf,#4e402b);padding:8px 12px 8px 36px;margin-top:10px;font-weight:700}
@@ -141,19 +161,29 @@ main{position:relative;overflow:hidden;cursor:pointer;background:var(--paper);co
 #notice b{display:block;font-size:29px;font-weight:720;line-height:1.2;margin-bottom:3px}
 #notice small{position:absolute;right:24px;top:23px;font-size:20px;opacity:.6}
 #notice svg{position:absolute;left:22px;top:24px;width:80px;height:80px}
+#carriage{position:absolute;inset:0}
 #night{position:absolute;left:50%;top:50%;transform-origin:0 0;overflow:hidden;width:1600px;height:900px;background:linear-gradient(#10172c,#244569 46%,#c18571 78%,#393446)}
+#pillar{position:absolute;inset:0 auto 0 0;width:9%;background:linear-gradient(90deg,#0a0e16,#252c39 12%,#131925 80%,#394355 86%,#080d19);box-shadow:0 0 3cqw #0a101b99}
 #night svg{display:block;width:100%;height:100%}
 #night:after{content:"";position:absolute;inset:15px;border-radius:102px;box-shadow:inset 0 0 0 13px #090e18,inset 0 0 0 17px #475569,inset 0 0 40px 15px #030916,0 0 0 150px #1d2635;pointer-events:none}
-#poster{position:absolute;inset:0;background:color-mix(in srgb,var(--paper) 68%,transparent);-webkit-backdrop-filter:blur(9px);backdrop-filter:blur(9px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5.4cqh;color:var(--ink)}
+#poster{position:absolute;inset:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;padding-left:6cqw;gap:5cqh}
 #poster[hidden],button[hidden],nav[hidden]{display:none}
-#posterTitle{margin:0;font-size:min(7.6cqw,13cqh);line-height:1;font-weight:760;letter-spacing:-.04em;text-align:center}
-#poster small{font:500 max(13px,min(1.7cqw,3cqh)) var(--mono);color:var(--muted)}
-.tall #posterTitle{font-size:12cqw}
+#poster .mark{font-size:3.2cqw}
+#posterTitle{margin:0;font-size:8.4cqw;line-height:.96;font-weight:700;letter-spacing:-.055em}
+#posterTitle span{display:block;font-weight:300}
+#poster small{font:500 max(13px,1.42cqw) var(--mono)}
+.tall #poster{align-items:center;padding:4cqh 0;justify-content:space-between;gap:1.6cqh}
+.tall #poster .mark{font-size:min(7cqw,4.6cqh)}
+.tall #posterTitle{font-size:min(12cqw,6.8cqh);margin-bottom:auto}
+.tall #posterTitle span{display:inline}
+.tall #poster small{font-size:min(4cqw,2.8cqh)}
 button,select,input{font:inherit;color:inherit;cursor:pointer}
 button{border:none;background:none;display:grid;place-items:center;padding:0}
-#start{width:min(16cqh,25cqw);aspect-ratio:1;border-radius:50%;background:var(--brand);color:var(--paper);box-shadow:0 0 0 .8cqh color-mix(in srgb,var(--brand) 18%,transparent),0 1cqh 3cqh #0003}
-#start:hover{background:color-mix(in srgb,var(--brand) 86%,var(--ink))}
-#start svg{width:46%;margin-left:6%;fill:currentColor}
+#start{display:flex;align-items:center;gap:1.45cqw}
+#start svg{width:min(10cqh,15cqw);padding:min(3.1cqh,4.65cqw);fill:var(--paper);border-radius:50%;background:var(--brand);transition:transform .28s cubic-bezier(.22,1,.36,1)}
+#start:hover svg{transform:scale(1.09)}
+.tall #start{gap:4cqw}
+@media(prefers-reduced-motion:reduce){#start svg{transition:none}}
 nav{display:flex;align-items:center;gap:8px;height:56px;position:relative;padding:0 6px;color:var(--ink);transition:opacity .25s}
 :fullscreen nav{color:white;--rule:#657080;--brand:#ffbf62}
 nav button,nav select{width:44px;height:44px;border-radius:8px}
@@ -185,12 +215,22 @@ option{background:var(--paper);color:var(--ink)}
 </style></head><body>
 <div id="player"><main aria-label="hostside in action, a silent film">
 <div id="field"></div>
+<svg id="threads" viewBox="0 0 1600 900" preserveAspectRatio="none" aria-hidden="true"></svg>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+ <symbol id="monogram" viewBox="0 0 100 100">
+  <path fill="currentColor" d="M5 16H35V84H5Z"/>
+  <path stroke="#c45132" stroke-width="8" d="M50 8V92"/>
+  <path fill="none" stroke="currentColor" stroke-width="6" d="M68 19H92V39H68ZM68 61H92V81H68Z"/>
+ </symbol>
+</svg>
 <div id="stage"><div id="world">
 <div id="mac" class="machine"><div class="location">Your MacBook</div>
+ <div class="deck"></div><div class="base"></div>
  <div class="lid">
+  <div id="back"></div>
   <div class="host term"><header><i class="traffic"></i>Your MacBook<small>my-project — zsh</small></header><div class="viewport"><div class="log"></div></div></div>
   <div class="wall"></div>
- </div><div class="base"></div>
+ </div>
 </div>
 <div id="server" class="machine"><div class="location">Cloud server</div>
  <div class="lid">
@@ -199,7 +239,7 @@ option{background:var(--paper);color:var(--ink)}
   <div class="wall"></div>
  </div><div class="base"></div>
 </div>
-<svg id="route" width="1" height="1"><path fill="none" stroke="currentColor" stroke-width="6" stroke-dasharray="15 19"/></svg>
+<svg id="route" width="1" height="1"></svg>
 <div id="guest" class="term">
  <header><i class="light"></i><span id="tag"></span><small id="state"></small></header>
  <div class="viewport"><div class="log"></div></div>
@@ -209,11 +249,11 @@ option{background:var(--paper);color:var(--ink)}
  <svg viewBox="0 0 80 80" aria-hidden="true"><rect width="80" height="80" rx="19" fill="#fff"/><rect x=".5" y=".5" width="79" height="79" rx="18.5" fill="none" stroke="#0002"/><rect x="11" y="25" width="52" height="30" rx="8" fill="none" stroke="#2b2e35" stroke-width="4"/><path d="M67 34v12c3-1 5-3 5-6s-2-5-5-6z" fill="#2b2e35"/><rect x="16" y="30" width="8" height="20" rx="3" fill="#e0321c"/></svg>
  <small>now</small><b>Low Battery</b>Your Mac will sleep soon unless plugged into a power outlet.
 </div></div>
-<div id="parcel"><div class="file">work.hsb<small>Stopped microVM</small></div></div>
+<div id="parcel"><div class="file"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#monogram"/></svg>work.hsb<small>Stopped microVM</small></div></div>
 </div>
 </div>
 <!-- Through the carriage window. Each moving layer is one wider, repeating strip. -->
-<div id="night" aria-hidden="true">
+<div id="carriage" aria-hidden="true"><div id="night">
 <svg viewBox="0 0 1600 900">
  <defs>
   <radialGradient id="glow"><stop stop-color="#fff5c3" stop-opacity=".48"/><stop offset="1" stop-color="#ffdd9d" stop-opacity="0"/></radialGradient>
@@ -253,8 +293,9 @@ option{background:var(--paper);color:var(--ink)}
  <rect width="1600" height="900" fill="url(#glass)"/>
  <g fill="#ffedcf" opacity=".13" transform="skewX(-23)"><rect x="270" y="84" width="443" height="25" rx="12"/><rect x="1040" y="84" width="514" height="25" rx="12"/></g>
 </svg>
-</div>
+</div></div>
 
+<div id="pillar"></div>
 <div id="hand"><div id="phone"><div class="screen">
  <div class="good">my-project &nbsp; / &nbsp; Pull request #12</div>
  <h2>Update dependencies, hold back <span style="white-space:nowrap">fast-widgets</span></h2>
@@ -265,12 +306,12 @@ option{background:var(--paper);color:var(--ink)}
  <div id="approve"></div><div id="touch"></div>
 </div></div>
 </div>
-<div id="cap" aria-live="polite"><span><b></b><em></em></span></div><div id="black"></div>
-<div id="end"><div class="mark"><b>host</b><i></i><span>side</span></div><p>Let it break.</p><small>hostside.dev · An illustration. Sandboxes on a Mac are a preview.</small></div>
+<div id="matte"></div><div id="cap" aria-live="polite"><span><b></b><em></em></span></div><div id="black"></div>
+<div id="end"><div class="mark"><b>host</b><i></i><span>side</span></div><p>hostside.dev</p><small>Let it break. · An illustration. Sandboxes on a Mac are a preview.</small></div>
 <div id="poster">
- <h1 id="posterTitle">See it in action</h1>
- <button id="start" aria-label="Play the film"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 2v20l17-10z"/></svg></button>
- <small>75 seconds, silent</small>
+ <div class="mark" aria-hidden="true"><b>host</b><i></i><span>side</span></div>
+ <h1 id="posterTitle">See it <span>in action</span></h1>
+ <button id="start" aria-label="Play the film, 75 seconds, silent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2v20l17-10z"/></svg><small>75 seconds, silent</small></button>
 </div>
 </main>
 <nav aria-label="Film controls">
@@ -329,11 +370,12 @@ const action={
  notice:[40.95,41.6], dismiss:[46.3,46.9],
  stop:47.84, seal:[50.42,51.05], pack:[50.66,51.8], flight:[53.93,57.96],
  unpack:[65.88,67.04], unseal:[66.61,67.25], running:67.82,
- close:[72.77,73.86], solved:79.35,
- phone:[83.04,84.86], touch:[87.46,87.96], approved:88.02, away:[90.09,91.41],
+ close:[72.47,73.86], solved:79.35,
+ phone:[82.82,84.15], touch:[87.46,87.96], approved:88.02, away:[90.09,91.41],
  paper:[90.35,91.2], wall:[90.92,91.78], wordmark:[91.42,92.48],
  title:[92.34,93.11], note:[92.85,93.55]
 };
+// Film seconds, caption, optional second line and its entrance time.
 const captions=[
  [0.00,3.06,'A fresh Linux machine for your project.'],
  [3.25,5.31,'Everything’s already installed.'],
@@ -346,11 +388,11 @@ const captions=[
  [21.25,23.25,'Your laptop didn’t notice.'],
  [23.69,26.50,'But hostside wrote it down.'],
  [28.19,30.47,'A new machine in about a second.'],
- [31.92,34.58,'Let the agent handle the update.'],
+ [31.36,34.58,'Let your agent handle the update.','Codex · Claude Code · pi · agy · opencode',31.57],
  [40.95,43.45,'Your laptop won’t make it.'],
  [43.62,46.46,'The server can finish this.'],
  [47.02,50.48,'Stop. Move. Carry on.'],
- [50.74,54.57,'Keys don’t travel. The server has its own.','this model, this repo, nothing else'],
+ [50.74,54.57,'Keys don’t travel. The server has its own.','this model, this repo, nothing else',51.95],
  [58.94,62.26,'Laptop shut. Still going.']
 ];
 const boxes=['my-project-1','my-project-2','cloud-1'];
@@ -456,23 +498,25 @@ const resume=[
  [80.62,'agent','Pushed branch update-deps'],
  [81.38,'agent good','Opened pull request #12']
 ];
-// Camera stops [arrive, subject, landscape scale, portrait scale, vertical offset].
+// Shot timings use film seconds so the camera can keep moving through a tape hold.
+// [arrival, subject, landscape magnification, vertical framing, cut]. A cut
+// stays on the previous composition right up to the cue, even on a backward seek.
 const camera=[
- [0,'mac',2.13,1.69,-135],[1.65,'mac',2.02,1.52,-124],[2.3,'mac',1.93,1,-113],[3.97,'pair',.97,.95],
- [4.74,'pair',.97,.95],[5.72,'vm',1.29,1],[12.1,'vm',1.29,1],
- [14.4,'vm',1.46,1,64],[18.17,'vm',1.89,1],
- [19,'pair',.97,.95],[20,'pair',.97,.95],[21,'mac',1.28,1],
- [22.11,'mac',1.28,1],[22.96,'pair',.97,.95],[26,'pair',.97,.95],
- [27.22,'vm',1.28,1],[43.7,'vm',1.28,1],
- [45.6,'pair',.97,.95],
- [47.54,'pair',1.035,.99],[48.45,'pair',1.035,.99],[49.44,'mac',1.17,1],[49.95,'mac',1.17,1],
- [51.47,'pair',.97,.95],[53.57,'pair',.97,.95],
- [55.5,'both',.46,.38],[56.37,'both',.46,.38],[58.52,'cloudPair',.97,.95],
- [60.17,'cloud',1.12,.97,18],[65.1,'cloud',1.12,.97,18],
- [66.24,'cloudPair',.97,.95],[69.25,'cloudPair',.97,.95],
- [70.2,'remote',1.28,1],[71.59,'remote',1.28,1],
- [72.7,'both',.46,.38],[73.95,'both',.46,.38],[75.5,'remote',1.3,1],
- [83,'remote',1.3,1],[84.54,'cloudPair',.92,.9]
+ [0,'mac',1.96,-92],[1.23,'mac',1.81,-76],[2.98,'pair',.92,35],
+ [3.46,'pair',.92,35],[4.94,'vm',1.11,34],[7.35,'vm',1.16,29],
+ [7.36,'vm',1.74,63,true],[15.9,'vm',1.89,76],[18.28,'vm',1.91,78],
+ [20.49,'vm',2.18,101],
+ [21,'pair',.89,35,true],[22.92,'pair',.94,35],
+ [23.55,'mac',1.74,65,true],[26.72,'mac',1.82,77],[28.28,'pair',.92,35],
+ [30.05,'pair',.92,35],[31.7,'vm',1.14,30],[34.38,'vm',1.16,29],
+ [34.63,'vm',1.73,54,true],[39.56,'vm',1.88,73],
+ [40.31,'vm',1.14,31,true],[42.32,'vm',1.14,31],[44.22,'pair',.94,35],
+ [46.98,'pair',.94,35],[48.88,'both',.44,-40],[49.43,'both',.44,-40],
+ [50.93,'cloudPair',.93,30],[51.93,'cloud',1.06,29],[54.54,'cloud',1.1,29],
+ [56.17,'cloudPair',.93,30],[57.16,'cloudPair',.93,30],
+ [57.28,'remote',1.22,26,true],[58.92,'remote',1.24,26],
+ [59,'both',.44,82,true],[61.32,'both',.45,82],
+ [61.4,'remote',1.14,31,true],[62.3,'remote',1.17,31],[63.93,'remote',1.67,47],[66.25,'remote',1.8,68]
 ];
 const $=id=>document.getElementById(id), q=s=>document.querySelector(s);
 const clamp=x=>Math.min(1,Math.max(0,x)), mix=(a,b,f)=>a+(b-a)*f;
@@ -480,6 +524,9 @@ const smooth=x=>clamp(x)**2*(3-2*clamp(x));
 const move=(x,y)=>`translate(${x}px,${y}px)`;
 let t=0, tapeNow=0, now=0, playing=false, last=0, tall, width,height,dx,dy,gx,gy;
 const ramp=(a,b)=>smooth((t-a)/(b-a));
+const cue=(a,b)=>smooth((now-a)/(b-a));
+// Longer deceleration than acceleration, with no hard stop at either end.
+const glide=x=>1-(1-x)**4*(1+4*x);
 function put(el,text){
  if(el.textContent!==text)el.textContent=text;
 }
@@ -582,16 +629,20 @@ function meter(parent){
 }
 const tests=meter('#guest');
 meter('#phone')(14,1);
-function train(review,out){
+const filmTimeOnTrain=filmTime(action.phone[0]);
+function train(review,credits){
  const on=review>0;
- $('night').hidden=!on;
+ $('carriage').hidden=!on;
+ if(!on){$('pillar').hidden=true;return}
 
- const seconds=reduce.matches?0:Math.max(0,t-action.phone[0]);
+ const seconds=reduce.matches?0:Math.max(0,now-filmTimeOnTrain);
  // The leading edge of the window wipes the laptop away like a passing post.
- $('night').style.clipPath=`inset(0 0 0 ${(1-review)*100}%)`;
- $('night').style.opacity=1;
+ $('carriage').style.clipPath=`inset(0 0 0 ${(1-review)*100}%)`;
+ $('pillar').hidden=review===1||reduce.matches;
+ $('pillar').style.left=(103-115*review)+'%';
+ $('carriage').style.opacity=1-credits;
  $('moon').style.transform=move(tall?-292:0,tall?-51:0);
- for(const [name,rate,period,offset] of [['far',55,1600,0],['near',198,870,155],['posts',535,760,350]]){
+ for(const [name,rate,period,offset] of [['far',72,1600,0],['near',282,870,155],['posts',870,760,350]]){
   $(name).style.transform=move(-((seconds*rate+offset)%period),0);
  }
 }
@@ -621,6 +672,9 @@ function terminals(){
  guest.classList.toggle('hurt',hurt);
  guest.classList.toggle('dead',dead||stopped);
  guest.classList.toggle('stopped',stopped);
+ // Reveal the title as a whole once the shutter, new pane or archive has settled.
+ const ready=[action.split,action.create,action.unseal][segment][1];
+ q('#guest header').style.opacity=ramp(ready,ready+.32);
  put($('tag'),'Linux microVM · '+boxes[segment]);
  put($('state'),dead?'offline':stopped?'stopped':'running');
  $('noise').style.opacity=hurt?ramp(13.6,17.67):0;
@@ -628,21 +682,58 @@ function terminals(){
 function view(){
  const points={mac:[0,0],pair:[gx/2,gy/2],vm:[gx,gy],both:[(gx+dx)/2,(gy+dy)/2],
   cloud:[dx,dy],cloudPair:[dx+gx/2,dy+gy/2],remote:[gx+dx,gy+dy]};
- function values([,name,wide,portrait,y=0]){
+ function values([,name,z,y]){
   const [x0,y0]=points[name];
-  if(name==='both'&&!tall)return [350+x0,285+y0-103,wide];
-  if(tall&&portrait>1)return [350/portrait,263,portrait];
-  // Portrait keeps both terminals in view with a slight bias to the active one.
-  const home=y0>=dy?dy:0;
-  const follow=tall&&name!=='both'?home+mix(gy/2,y0-home,.09):y0;
-  return [350+x0,285+follow+(tall?0:y),tall?portrait:wide];
+  if(tall){
+   // Stack both panes. A landscape close-up would crop the active terminal.
+   const center=y0>=dy?dy:0;
+   return name==='both'?[350,285+y0+16,.362]:[350,285+center+gy/2+34,.905];
+  }
+  // Keep the wall in shot on inserts, leave room for the other pane in medium shots.
+  const bias=name==='vm'||name==='remote'?-1:name==='mac'||name==='cloud'?1:0;
+  const offset=z>=1.5?Math.min(26,Math.max(0,775/z-350)):Math.max(0,744/z-350);
+  return [350+x0+bias*offset,285+y0+y,z];
  }
- if(poster)return values([0,'pair',.97,.95]);
- const i=camera.findIndex(c=>c[0]>t);
+ if(poster)return tall?[350,437,.712]:[220,211,.58];
+ const i=camera.findIndex(c=>c[0]>now);
  if(i<0)return values(camera[camera.length-1]);
- const k=ramp(camera[i-1][0],camera[i][0]),next=values(camera[i]);
- return values(camera[i-1]).map((v,j)=>mix(v,next[j],k));
+ const prev=camera[i-1],next=camera[i],a=values(prev),b=values(next);
+ if(next[4])return a;
+ if(reduce.matches)return now<(prev[0]+next[0])/2?a:b;
+ const f=(now-prev[0])/(next[0]-prev[0]);
+ const k=(Math.abs(a[2]-b[2])<.2||a[2]<.5)?smooth(f):glide(f);
+ // Interpolate distance, so the wide part of a travelling shot carries the pan.
+ const z=1/mix(1/a[2],1/b[2],k);
+ return [mix(a[0],b[0],k),mix(a[1],b[1],k),z];
 }
+function hinge(){
+ const mac=$('mac'),lid=q('#mac .lid');
+ const close=ramp(...action.close);
+ mac.classList.toggle('folding',close>0);
+ // Perspective distance is eleven deck lengths. The front edge at z = one
+ // length is consequently 10% wider, and drops a tenth of the eye height.
+ const depth=36+138*cue(59,60.73);
+ mac.style.setProperty('--eye',(tall?1186:592)-10*depth+'px');
+ mac.style.setProperty('--depth',depth+'px');
+ lid.style.transform=close?'rotateX('+(-90*close)+'deg)':'none';
+}
+function threads(){
+ const svg=$('threads');
+ for(const [n,color] of ['var(--drive)','var(--teal)','light-dark(#9a269f,#e797ef)'].entries()){
+  const y=365+n*85;
+  const g=document.createElementNS(svg.namespaceURI,'g');
+  g.style.stroke=color;
+  for(let i=-9;i<=9;i++){
+   const d=i*14;
+   const path=document.createElementNS(svg.namespaceURI,'path');
+   path.setAttribute('d',`M-90 ${y+d} C165 ${y-340-d} 268 ${y+269+d} 530 ${y+51}
+    S920 ${y+d} 1100 ${y} S1420 ${y-318-d} 1690 ${y+d}`);
+   g.append(path);
+  }
+  svg.append(g);
+ }
+}
+threads();
 function machines(){
  const split=ramp(...action.split);
  const host=q('#mac .host');
@@ -651,39 +742,42 @@ function machines(){
  host.style.height=(570+gy)+'px';
  host.style.clipPath=`inset(0 ${gx*split}px ${gy*split}px 0 round 13px)`;
  const focus=ramp(4.75,5.8)-ramp(18.17,19)+ramp(26,27.23)-ramp(43.7,45.4);
- host.style.opacity=1-.44*focus;
+ host.style.opacity=poster?1:1-.34*focus;
  q('#server .host').style.opacity=1-.53*(ramp(69.42,70.5)-ramp(71.59,72.7)+ramp(74.1,75.5));
  q('#mac .wall').style.transform=move(gx*(1-split),gy*(1-split))+` scale${tall?'X':'Y'}(${ramp(2.5,2.98)})`;
- const close=ramp(...action.close);
- q('#mac .lid').style.transform=`rotateX(${90*close}deg)`;
- q('#mac .lid').style.opacity=1-ramp(73.80,73.92);
+ hinge();
  const remove=ramp(...action.remove),create=ramp(...action.create);
  const pack=ramp(...action.pack),unpack=ramp(...action.unpack);
  const folded=pack-unpack,flight=ramp(...action.flight);
  const x=gx+dx*flight,y=gy+dy*flight;
  const arc=4*flight*(1-flight);
- const locate=ramp(54.86,55.38)-ramp(56.70,57.08)+ramp(72.29,72.7)-ramp(74,74.42);
- for(const label of locations)label.style.opacity=locate;
+ const locate=cue(48.37,48.72)-cue(49.38,49.63)+cue(59,59.32)-cue(61.1,61.4);
+ for(const label of locations){
+  label.style.opacity=locate;
+  label.style.transform=!tall&&now<55?move(0,-116):'';
+ }
  $('seam').style.transform=`scaleY(${ramp(...action.seal)-ramp(...action.unseal)})`;
  $('flash').style.opacity=reduce.matches||trip?0:ramp(...action.flash)*(1-ramp(18.1,18.21));
  const impact=reduce.matches?0:ramp(15.67,18.13)*(1-ramp(18.13,18.32));
- const jitter=Math.sin(t*79)*impact*5;
+ const jitter=Math.sin(t*79)*impact*1.8;
  const appear=ramp(2.64,2.93)-remove+create;
  guest.style.opacity=appear*(1-ramp(51.57,51.85)+ramp(65.82,66.14));
- guest.style.transform=move(x+jitter,y+2*jitter+48*(remove-create))+
-  ` scale(${(.87+.13*appear)*(1-.557*folded)},${(.87+.13*appear)*(1-.446*folded)}) rotate(${(remove-create)*-8}deg)`;
+ guest.style.transform=move(x+jitter,y+2*jitter+26*(remove-create))+
+  ` scale(${(.87+.13*appear)*(1-.557*folded)},${(.87+.13*appear)*(1-.446*folded)})`;
  const screen=$('notice'),shown=ramp(...action.notice)-ramp(...action.dismiss);
  screen.style.width=(700+gx)+'px';
  screen.style.height=(570+gy)+'px';
  screen.style.visibility=shown?'visible':'hidden';
- screen.firstElementChild.style.transform=move(640*(1-shown),0);
+ screen.firstElementChild.style.transform=move(0,-198*(1-shown));
  const reveal=100*(1-split);
  guest.style.clipPath=tall?`inset(${reveal}% 0 0 0 round 13px)`:`inset(0 0 0 ${reveal}% round 13px)`;
- const size=1+.46*arc;
+ const size=1+.34*arc;
  $('parcel').style.opacity=ramp(51.39,51.70)-ramp(65.98,66.32);
- $('parcel').style.transform=move(x+195+(tall?240*arc:0),y+127-(tall?0:510*arc))+
-  ` scale(${size+1.26*(1-folded)},${size+.804*(1-folded)}) rotate(${-9*Math.sin(2*Math.PI*flight)}deg)`;
- $('route').style.opacity=ramp(54.42,55.52)-ramp(56.42,57.52);
+ $('parcel').style.transform=move(x+195+(tall?240*arc:0),y+127-(tall?0:440*arc))+
+  ` scale(${size+1.26*(1-folded)},${size+.804*(1-folded)}) rotate(${-5*Math.sin(2*Math.PI*flight)}deg)`;
+ // Trace the transfer behind the archive, then draw the tail into the server.
+ $('route').style.opacity=ramp(54,54.72)-ramp(57.1,57.96);
+ $('route').style.strokeDashoffset=1-flight-ramp(55.52,58);
 }
 function draw(){
  tapeNow=poster?8.6:tapeAt(now);
@@ -691,15 +785,27 @@ function draw(){
  terminals();
  machines();
  const [x,y,z]=view();
- // Cut from the PR in the guest to the same test strip on the phone.
- const review=ramp(...action.phone),out=ramp(...action.away);
- const windowIn=ramp(83.04,84.32),lift=ramp(83.86,85.55);
- world.style.transform=move(-review*width*.69,0)+` scale(${z*(1-.22*review)})`+move(-x,-y);
- train(windowIn,out);
+ // Carry the test strip from the remote session to the phone.
+ const windowIn=ramp(...action.phone),out=ramp(...action.away);
+ const lift=glide(clamp((t-83.65)/2.56));
+ const credits=ramp(...action.paper);
+ const strands=$('threads');
+ strands.style.opacity=poster ? .87 : .22*(1-windowIn)+.42*credits;
+ strands.style.maskImage=poster&&!tall?'linear-gradient(90deg,transparent 5%,black 24%)':'';
+ const drift=reduce.matches||poster?0:Math.sin(now*.49);
+ // Their own layer, or every frame of the drift redraws them. Not once the phone
+ // is in: Chrome then drew a dark box round it.
+ strands.style.willChange=windowIn?'':'transform';
+ strands.style.transform=poster&&!tall?'translateX(25%) scaleY(1.28)':`translateY(${drift*2}%) scale(${1.12+.04*(z-1)})`;
+ $('field').style.opacity=1-windowIn+credits;
+ world.style.transform=move(-windowIn*width*.23,0)+` scale(${z*(1-.09*windowIn)})`+move(-x,-y);
+ train(windowIn,credits);
  world.style.opacity=windowIn===1?0:1;
- const phoneScale=(tall?1.04:.88)*(1+.055*ramp(85.3,89.2)+.055*Math.sin(Math.PI*lift));
- phone.style.transform=move(-235,-430+height*(1-lift+out)+(tall?175:0))+` scale(${phoneScale}) rotate(${7*(1-lift)-5*out}deg)`;
- phone.style.opacity=ramp(83.86,84.48);
+ // Opacity alone leaves a hard-edged dark box round the phone in Chrome.
+ world.style.visibility=windowIn===1?'hidden':'';
+ const phoneScale=(tall?1.17:.86)*(1+.07*ramp(84.8,89.8));
+ phone.style.transform=move(-235,-430+height*(1.3*(1-lift+out)))+` scale(${phoneScale}) rotate(${7*(1-lift)-5*out}deg)`;
+ phone.style.opacity=ramp(83.65,84.22)*(1-credits);
  const touch=ramp(...action.touch);
  $('touch').style.transform=`scale(${.4+.7*touch+.85*ramp(87.97,88.51)})`;
  $('touch').style.opacity=touch-ramp(88,88.51);
@@ -709,17 +815,18 @@ function draw(){
  const cap=captions.find(([a,b])=>now>=a&&now<b);
  put(q('#cap b'),cap?.[2]||'');
  put(q('#cap em'),cap?.[3]||'');
- q('#cap em').style.opacity=ramp(60.42,60.85);
+ q('#cap em').style.opacity=cap?.[4]?cue(cap[4],cap[4]+.28):0;
  const fade=cap?(cap[0]?smooth((now-cap[0])/.2):1)*(1-smooth((now-cap[1]+.2)/.2)):0;
- // On the glass itself: a parent's opacity would switch its blur off during the fade.
- q('#cap span').style.opacity=poster||trip?0:fade;
- const wide=tall?0:ramp(54.31,55.56)-ramp(56.6,57.88)+ramp(72.02,72.75)-ramp(74.03,74.95);
- $('cap').style.transform=`translateY(${-118*wide+16*(1-fade)}%)`;
+ // The caption band becomes an opaque matte for close shots, including
+ // the blank frames between captions, so the deck never crosses the type.
+ // Stacked machines have it only while the server slides up past the caption.
+ $('matte').style.opacity=poster?0:tall?cue(46.7,47)-cue(48.4,48.7):now>28?0:smooth((z-1.09)/.14);
+ $('cap').style.opacity=poster||trip?0:fade;
+ $('cap').style.transform=`translateY(${10*(1-fade)}%)`;
  const blackout=ramp(...action.black)-ramp(...action.return);
  $('black').style.opacity=trip?0:blackout;
 
-
- $('end').style.opacity=ramp(...action.paper);
+ $('end').style.opacity=credits;
  q('#end .mark i').style.transform=`scaleY(${ramp(...action.wall)})`;
  const open=ramp(...action.wordmark);
  for(const [part,sign] of [['b',1],['span',-1]]){
@@ -747,7 +854,7 @@ function icon(button,label){
 }
 function fit(){
  const w=innerWidth,h=innerHeight-(capture?0:bar.offsetHeight);
- tall=innerWidth<innerHeight;
+ tall=w<h;
  document.body.classList.toggle('tall',tall);
  // Letterbox on desktop. Portrait uses all available space.
  const pictureW=tall?w:Math.min(w,h*16/9);
@@ -759,10 +866,19 @@ function fit(){
  dx=tall?0:1770;dy=tall?1770:0;
  $('server').style.transform=move(dx,dy);
  $('route').style.transform=move(gx+350,gy+285);
- q('#route path').setAttribute('d',tall?'M0 0 Q480 885 0 1770':'M0 0 Q885 -1020 1770 0');
+ const route=$('route');
+ route.replaceChildren();
+ for(let i=-5;i<=5;i++){
+  const path=document.createElementNS(route.namespaceURI,'path');
+  path.setAttribute('pathLength',1);
+  path.setAttribute('d',tall?`M0 0 Q${480+i*16} 885 0 1770`:`M0 0 Q885 ${-880+i*16} 1770 0`);
+  route.append(path);
+ }
  const scale=Math.min(pictureW/width,pictureH*.85/height);
  $('hand').style.transform=`scale(${scale})`;
- $('stage').style.transform=move(0,-pictureH*.065)+` scale(${scale})`;
+ $('stage').style.transform=move(0,-pictureH*.08)+` scale(${scale})`;
+ $('mac').style.setProperty('--distance',11*(tall?1208:614)+'px');
+ $('mac').style.setProperty('--overhang',(tall?744:1468)*.05+'px');
  $('night').style.transform=`scale(${Math.max(pictureW/1600,pictureH/900)}) translate(-50%,-50%)`;
  draw();
 }

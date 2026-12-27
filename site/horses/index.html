@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Three horses · hostside</title>
-<meta name="description" content="Three agents, three sandboxes, one brief: draw a horse for the 404 page. A silent film, 47 seconds.">
+<meta name="description" content="Three agents, three sandboxes, one brief: draw a horse for the 404 page. A silent film, 40 seconds.">
 <link rel="canonical" href="https://hostside.dev/horses/">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="Three horses">
-<meta property="og:description" content="Three agents, three sandboxes, one brief: draw a horse for the 404 page. A silent film, 47 seconds.">
+<meta property="og:description" content="Three agents, three sandboxes, one brief: draw a horse for the 404 page. A silent film, 40 seconds.">
 <meta property="og:url" content="https://hostside.dev/horses/">
 <meta property="og:image" content="https://hostside.dev/horses/og.png">
 <meta property="og:image:type" content="image/png">
@@ -69,7 +69,7 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-of
 <main id="player" aria-label="hostside: three horses, silent film" aria-describedby="description">
   <div id="picture">
     <svg id="frame" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
-    <button id="start" aria-keyshortcuts="Space K" aria-label="Play three horses"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="50"/><path fill="white" d="M40 28L74 50L40 72Z"/></svg>0:47</button>
+    <button id="start" aria-keyshortcuts="Space K" aria-label="Play three horses"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="50"/><path fill="white" d="M40 28L74 50L40 72Z"/></svg>0:40</button>
     <div id="controls" role="group" aria-label="Playback" hidden>
       <button id="toggle" aria-keyshortcuts="Space K" aria-label="Play" title="Play (Space or K)"><svg viewBox="0 0 24 24"><path id="state"/></svg></button>
       <div id="track"><div id="trackLine"><div id="progress"></div></div><output id="chapter" hidden></output><input id="scrub" type="range" min="0" step="0.01" value="0" aria-label="Seek"></div>
@@ -78,7 +78,7 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-of
       <button id="full" aria-keyshortcuts="F" aria-label="Full screen" title="Full screen (F)"><svg viewBox="0 0 24 24"><path id="corners" fill="none" stroke="currentColor" stroke-width="2.4"/></svg></button>
     </div>
   </div>
-  <p id="description" class="sr">We went with this one. A furious, catlike horse blinks. Earlier that afternoon, the 404 page had no picture. The brief: Draw a horse for the 404 page. SVG. Under 1 KB. It should look a little lost. Three runs of hostside up give three agents a Linux machine each from one commit. They write public/horse.svg independently. The original checkout stays unchanged. A horse with a floating nostril, a worried donkey, and the furious one. The pointer rests on the donkey, then picks the third. Two hostside rm commands delete the other machines. The finished page: 404. Has anyone seen a page? hostside.dev. Open source, alpha, runs on your own Linux hardware. Horses drawn by real agents. Nobody helped.</p>
+  <p id="description" class="sr">We went with this one. A furious, catlike horse blinks. Earlier that afternoon, the 404 page had no picture. The brief: Draw a horse for the 404 page. SVG. Under 1 KB. It should look a little lost. A five-line script loops over 1 2 3: hostside up makes a box, and hostside run starts an agent in it with the brief. Three Linux machines, one commit. They write public/horse.svg independently. The original checkout stays unchanged. The three horses draw themselves side by side: one with a floating nostril, a worried donkey, and the furious one. The pointer rests on the donkey, then picks the third. Two hostside rm commands delete the other machines. The finished page: 404. Has anyone seen a page? Back to the script: 1 2 3 becomes {1..30}. Thirty boxes fill the screen, my-site-4 to my-site-33, each with its own slightly lost horse. hostside.dev. Open source, alpha, runs on your own Linux hardware. Horses drawn by real agents. Nobody helped.</p>
 </main>
 <script>
 'use strict';
@@ -128,9 +128,300 @@ const files = [
 `,
 `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g fill="#9b6848" stroke="#49382f" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M126 180Q103 211 112 252l-4 25h17l8-48 9 47h17l-5-49q22 10 55 4l-2 44h17l8-49 9 49h17l-3-61q20-26 9-50z"/><path d="M123 180q-22-31-2-55l-5-36 27 21q25-13 47-1l20-24 5 36q22 30 0 59l-26 17-43-2z"/><path d="M147 104l-17-37 33 26M186 101l27-32-7 43" fill="#b77d57"/><path d="M119 123q-15 39 8 54l8-19 13 21q18-10 19-35zM202 118q15 35-4 54l-7-19-15 22q-17-9-18-34z" fill="#f0d3aa"/><path d="M127 115q8-8 17 0M181 115q9-8 16 0" fill="none"/><path d="M130 131q6-6 11 0M184 130q6-6 11 0" fill="#302923"/><path d="M145 159q22-13 43 0-21 19-43 0" fill="#d98f76"/><path d="M140 98q-16 19-3 32M163 92q-4 24 2 33M182 96q14 12 9 28" fill="none"/></g><path d="M104 101q-22-17-11-34M217 78q18-13 16-29" fill="none" stroke="#49382f" stroke-width="5" stroke-linecap="round"/></svg>
 `];
+const herd = [
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect width="400" height="300" fill="#eef1f5"/><ellipse cx="200" cy="268" rx="110" ry="9" fill="#cdd3dc"/><g fill="#8a5a3a"><rect x="130" y="190" width="14" height="75" rx="6"/><rect x="156" y="195" width="14" height="70" rx="6"/><rect x="236" y="195" width="14" height="70" rx="6"/><rect x="262" y="190" width="14" height="75" rx="6"/><ellipse cx="205" cy="180" rx="85" ry="40"/><path d="M270 160 L305 90 L335 100 L330 125 L370 190 Q380 215 350 200 L320 160 L290 190Z"/></g><path d="M120 170 Q85 175 90 235 Q108 205 125 195Z" fill="#4a2c1a"/><path d="M296 98 Q270 95 268 140 Q285 120 300 125Z" fill="#4a2c1a"/><path d="M308 92 L312 70 L322 94Z" fill="#8a5a3a"/><circle cx="322" cy="112" r="6" fill="#fff"/><circle cx="324" cy="110" r="2" fill="#000"/><path d="M312 70 q-4-12 6-14" fill="none" stroke="#4a2c1a" stroke-width="3"/><path d="M338 68 q8-14 18-4 q4 12-8 12 M356 40 q10-6 10 6" fill="none" stroke="#7a8599" stroke-width="3"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#fff"/>
+<line x1="30" y1="250" x2="120" y2="250" stroke="#bbb" stroke-width="2" stroke-dasharray="4 7"/>
+<circle cx="330" cy="60" r="3" fill="#bbb"/>
+<g stroke="#555" stroke-width="7" stroke-linecap="round" fill="none">
+<path d="M120 182 L104 236 M134 186 L130 242 M168 186 L178 238 M182 180 L196 226"/>
+<path d="M100 160 Q80 168 88 198" stroke-width="4"/>
+</g>
+<ellipse cx="150" cy="168" rx="50" ry="22" fill="#555"/>
+<path d="M186 160 Q198 118 216 100 L224 84 L236 80 L254 92 L244 106 Q234 122 226 166 Z" fill="#555"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<path d="M30 242h340" stroke="#ddd" stroke-width="4"/>
+<g fill="none" stroke="#a98" stroke-width="10" stroke-linecap="round"><path d="M168 166v72M190 170v68M240 166v72M258 170v68"/></g>
+<ellipse cx="212" cy="148" rx="62" ry="34" fill="#a98"/>
+<path d="M252 128q32 8 46 42" fill="none" stroke="#a98" stroke-width="26" stroke-linecap="round"/>
+<ellipse cx="308" cy="186" rx="24" ry="16" fill="#a98" transform="rotate(32 308 186)"/>
+<path d="M298 168l-6-20 15 6z" fill="#876"/>
+<path fill="none" stroke="#876" stroke-linecap="round" stroke-width="7" d="M258 120q12 6 18 16M270 114q10 8 14 18M148 136q-24 16-20 46q3 18-8 26"/>
+<path d="M305 178q7 4 12 0M320 198q5-4 10-1" fill="none" stroke="#433" stroke-linecap="round" stroke-width="3"/>
+<path d="M312 92a15 15 0 0 1 15 15q-7 3-7 9" fill="none" stroke="#ba9" stroke-linecap="round" stroke-width="6"/>
+<circle cx="320" cy="128" r="4" fill="#ba9"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f4f4f0"/>
+<circle cx="340" cy="60" r="12" fill="#d0d0cc"/>
+<circle cx="354" cy="56" r="8" fill="#d0d0cc"/>
+<path d="M90 240H290" stroke="#999" stroke-width="2"/>
+<g fill="#6b4a2b">
+<ellipse cx="180" cy="150" rx="75" ry="30"/>
+<path d="M235 140L262 84L278 82L296 104L286 114L266 112L252 162Z"/>
+<path d="M105 140Q78 150 92 186Q100 160 110 152Z"/>
+<path d="M125 170h10v62h-10zM145 170h10v62h-10zM205 170h10v62h-10zM225 170h10v62h-10z"/>
+</g>
+<circle cx="284" cy="98" r="3" fill="#222"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#eef1f5"/>
+<ellipse cx="200" cy="268" rx="90" ry="8" fill="#cdd3db"/>
+<path d="M120 150Q80 160 90 220Q96 200 112 180Z" fill="#5a3a24"/>
+<ellipse cx="190" cy="170" rx="75" ry="38" fill="#a0693d"/>
+<g stroke="#7a4a28" stroke-width="10" stroke-linecap="round">
+<path d="M135 195V260M160 205V262M225 205V262M250 195V258"/>
+</g>
+<path d="M240 150L275 80L300 85L318 130L340 150Q345 175 320 172L290 160L262 175Z" fill="#a0693d"/>
+<path d="M272 82L262 55L286 78Z" fill="#a0693d"/>
+<path d="M270 85Q245 100 245 140L262 130Q262 105 280 95Z" fill="#5a3a24"/>
+<circle cx="296" cy="112" r="6" fill="#fff"/>
+<circle cx="298" cy="108" r="2.5" fill="#222"/>
+<path d="M288 98Q297 92 306 98" stroke="#222" fill="none" stroke-width="2"/>
+<circle cx="333" cy="160" r="2" fill="#5a3a24"/>
+<path d="M330 30Q345 30 345 45Q345 58 335 62M335 72v3" stroke="#889" stroke-width="6" fill="none" stroke-linecap="round"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f5f5f0"/>
+<ellipse cx="170" cy="170" rx="70" ry="32" fill="#8a6a4a"/>
+<path d="M222 158 L240 100 Q244 88 256 86 L276 92 L266 104 L262 112 L240 156 Z" fill="#8a6a4a"/>
+<path d="M254 88 L250 74 L262 84 Z" fill="#8a6a4a"/>
+<path d="M104 160 Q82 172 90 206 Q98 184 108 176 Z" fill="#6b5036"/>
+<g fill="#6b5036">
+<rect x="128" y="188" width="11" height="48" transform="rotate(-10 128 188)"/>
+<rect x="146" y="190" width="11" height="46"/>
+<rect x="196" y="190" width="11" height="46" transform="rotate(12 196 190)"/>
+<rect x="216" y="188" width="11" height="48"/>
+</g>
+<circle cx="264" cy="100" r="3" fill="#222"/>
+<path d="M40 250 H120 M150 256 H180 M240 252 H270" stroke="#999" stroke-width="2"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><ellipse cx="205" cy="266" rx="115" ry="13" fill="#def"/><path d="M112 193h148v54h-20v-37h-30v37h-19v-37h-33v37h-19v-37h-27z" fill="#a74"/><g fill="#b85"><ellipse cx="186" cy="184" rx="88" ry="48"/><path d="M238 194c6-53 25-94 57-114l31 23c-24 21-39 54-45 99z"/><path d="M305 77c2-18 10-32 22-39 3 16-4 32-15 44z"/></g><path d="M129 184c-35-24-62-17-73 5 22 6 35 19 43 43z" fill="#864"/><path d="M280 95c26-23 63-18 72 9 8 25-8 47-32 49-22 2-38-10-47-28z" fill="#c96"/><path d="M318 118c15-7 35-1 39 12 4 12-7 21-23 22-15 1-27-7-29-17-1-8 4-13 13-17z" fill="#da8"/><path d="M285 92c-16-8-25-21-26-36 15 1 28 10 36 24z" fill="#976"/><circle cx="328" cy="96" r="8" fill="#fff"/><circle cx="332" cy="97" r="3" fill="#221"/><path d="M337 140q7 8 15 2" fill="none" stroke="#643" stroke-width="2"/><path d="M359 47c2-11 13-16 21-10s5 16-2 21c-5 3-7 6-7 11" fill="none" stroke="#678" stroke-width="5"/><circle cx="371" cy="79" r="3" fill="#678"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#fff"/>
+<path d="M50 252H350" stroke="#aaa" stroke-width="2" stroke-dasharray="4 12"/>
+<path d="M140 190Q118 198 124 232" fill="none" stroke="#333" stroke-width="6" stroke-linecap="round"/>
+<ellipse cx="190" cy="200" rx="55" ry="28" fill="#333"/>
+<path d="M232 186L248 120Q253 104 274 100L296 112L278 130L262 192Z" fill="#333"/>
+<path d="M268 102L272 88L279 101Z" fill="#333"/>
+<circle cx="283" cy="111" r="2.5" fill="#fff"/>
+<path d="M160 214H170V262H160ZM178 214H188V262H178ZM214 214H224V256L236 264L231 270L214 262ZM232 214H242V262H232Z" fill="#333"/>
+<circle cx="330" cy="268" r="2" fill="#aaa"/>
+<circle cx="352" cy="280" r="1.5" fill="#aaa"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<ellipse cx="200" cy="258" rx="120" ry="12" fill="#ddd"/>
+<path d="M92 170q-28 35-20 69" stroke="#864" stroke-width="10" stroke-linecap="round" fill="none"/>
+<path d="M117 202l-10 54M150 208v48M224 205l6 51M253 188l17 64" stroke="#963" stroke-width="16" stroke-linecap="round" fill="none"/>
+<ellipse cx="178" cy="176" rx="91" ry="48" fill="#a74"/>
+<path d="M237 158q24-40 55-58 20 11 29 34-22 16-34 53z" fill="#a74"/>
+<path d="M294 109q-18-5-24 9 13 5 25 0zM307 103q-14-12-26 1 11 8 25 2z" fill="#963"/>
+<ellipse cx="315" cy="135" rx="26" ry="34" transform="rotate(-28 315 135)" fill="#b74"/>
+<ellipse cx="337" cy="165" rx="19" ry="13" transform="rotate(-28 315 135)" fill="#c96"/>
+<circle cx="319" cy="133" r="6" fill="#fff"/>
+<circle cx="317" cy="136" r="2.5" fill="#321"/>
+<path d="M333 172q8 5 14 0" stroke="#742" stroke-width="2" fill="none" stroke-linecap="round"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f6f6f2"/>
+<g fill="#333">
+<ellipse cx="190" cy="160" rx="70" ry="28"/>
+<path d="M236 150 L258 96 L276 100 L268 152Z"/>
+<ellipse cx="282" cy="92" rx="18" ry="11" transform="rotate(-25 282 92)"/>
+<path d="M272 84 L270 66 L282 80Z"/>
+<path d="M124 150 Q96 150 92 182 Q110 166 128 168Z"/>
+</g>
+<path d="M170 176V236M188 178V240M214 178V240M232 172V234" stroke="#333" stroke-width="9" stroke-linecap="round" fill="none"/>
+<path d="M90 252H300" stroke="#999" stroke-width="2" fill="none" stroke-dasharray="4 10"/>
+<circle cx="330" cy="250" r="3" fill="#999"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect width="400" height="300" fill="#eef1f5"/><ellipse cx="200" cy="270" rx="110" ry="8" fill="#cfd6df"/><g fill="#8b5a2b"><path d="M120 150q-10 60-5 110h14l6-90zM250 170l6 90h14q5-50-10-100z"/><path d="M160 175l-4 85h13l8-85zM215 175l6 85h13l-4-85z" fill="#734a22"/><ellipse cx="195" cy="150" rx="85" ry="40"/><path d="M255 140l35-85 20-5 40 35q10 15-5 25l-25-5-10 15-35 5z"/></g><path d="M255 130q-20-50 15-85-30 10-35 60z" fill="#3b2a1a"/><path d="M118 135q-35 10-40 55 10-30 40-30z" fill="#3b2a1a"/><path d="M292 52l5-22 10 20z" fill="#8b5a2b"/><circle cx="318" cy="68" r="6" fill="#fff"/><circle cx="320" cy="64" r="2.5" fill="#222"/><path d="M308 52q8-6 16 0" stroke="#222" fill="none" stroke-width="2"/><path d="M335 78q4 2 8 0" stroke="#222" fill="none" stroke-width="2"/><path d="M340 20q10-12 12 0q-2 8-8 6" stroke="#6a7a8c" fill="none" stroke-width="3"/><circle cx="344" cy="34" r="2" fill="#6a7a8c"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><path fill="#333" d="M112 140Q80 128 70 168Q96 150 116 156ZM110 150Q120 120 170 125L250 125Q270 110 285 80L300 45Q305 35 318 38L335 48Q345 55 338 68L322 90Q312 110 300 135Q305 150 300 165V240H290V170H200V240H185V175H140V245H130V170Q100 165 110 150Z"/><path fill="none" stroke="#333" stroke-width="3" stroke-linecap="round" d="M60 262H120M300 272H345M372 40a5 5 0 1 0 .1 0"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<ellipse cx="205" cy="250" rx="92" ry="8" fill="#e8e0d5"/>
+<g fill="#c98b5a" stroke="#4a3324" stroke-width="6" stroke-linejoin="round">
+<path d="M170 150c-14-25-32-44-55-55l-22 24c21 14 38 34 48 57z"/>
+<path d="M93 96c-9-18-23-26-29-21-5 4 3 18 15 30zM111 86c4-18 18-27 25-21 5 5-4 19-14 31z"/>
+<path d="M91 93c-16-2-25 12-30 29-4 13 4 23 16 22 12-1 19-12 23-25 4-11 3-24-9-26z"/>
+<path d="M166 152c11-28 89-32 134-15 31 12 39 45 14 64-27 21-91 22-130 8-30-11-36-38-18-57z"/>
+<path d="M177 212l-9 42h13l6-40zM199 216l-2 38h13l1-42zM282 214l7 38h12l-3-44zM305 207l13 42 11-3-11-45z"/>
+</g>
+<ellipse cx="82" cy="118" rx="8" ry="9" fill="#fff" stroke="#4a3324" stroke-width="3"/>
+<circle cx="79" cy="116" r="3" fill="#4a3324"/>
+<path d="M71 138q7 4 14 1" fill="none" stroke="#4a3324" stroke-width="4" stroke-linecap="round"/>
+<path d="M316 158c14 14 28 33 25 55-2 16-10 27-19 33" fill="none" stroke="#4a3324" stroke-width="8" stroke-linecap="round"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<g fill="none" stroke="#333" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M95 150C110 130 170 130 210 140C235 128 255 110 275 85L290 55L312 62L322 80L318 92L300 100C295 120 290 140 300 165L290 170C280 150 265 160 240 162C200 170 150 172 120 168C105 178 90 178 80 170Z"/>
+<path d="M95 150Q70 160 75 200M125 165L120 230M150 168L152 232M230 162L225 230M260 158L268 228M296 58L300 44L306 60"/>
+<path d="M110 250L190 250" stroke-dasharray="6 10"/>
+</g>
+<circle cx="312" cy="72" r="3" fill="#333"/>
+<g fill="#333"><circle cx="60" cy="60" r="2"/><circle cx="345" cy="200" r="2"/><circle cx="360" cy="235" r="2"/></g>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<path d="M82 171C54 186 55 228 76 251C67 226 70 200 93 188Z" fill="#643"/>
+<path d="M190 215h15v49h-13zm17 0h13v42h-11zm-99 0h15v50h-12zm17 0h12v42h-10z" fill="#9c623d"/>
+<ellipse cx="155" cy="185" rx="75" ry="43" fill="#b5764a"/>
+<path d="M205 168C215 125 228 94 250 88L270 118C248 140 236 168 225 190ZM248 92C258 70 292 72 300 92C306 104 334 116 350 132C360 146 330 154 310 144C286 132 244 116 248 92ZM265 82 255 55 274 76ZM290 78C300 58 314 64 300 86Z" fill="#b5764a"/>
+<circle cx="300" cy="107" r="9" fill="#fff"/>
+<circle cx="303" cy="109" r="4" fill="#241a14"/>
+<circle cx="276" cy="97" r="7" fill="#fff"/>
+<circle cx="272" cy="96" r="3" fill="#241a14"/>
+<ellipse cx="341" cy="137" rx="11" ry="8" fill="#d9a47a"/>
+<ellipse cx="341" cy="136" rx="3" ry="2" fill="#643"/>
+<path d="M332 146q-7 5-14 0" fill="none" stroke="#643" stroke-width="2"/>
+<path d="M245 62C236 78 239 88 245 88s9-10 0-26Z" fill="#8ecae6"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g fill="none" stroke="#333" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"><path d="M120 150Q190 118 262 146Q278 162 252 176Q190 192 120 170Z"/><path d="M252 150Q268 110 286 80"/><path d="M286 80L312 66Q322 70 316 82L298 96"/><path d="M284 80L280 64L292 74"/><path d="M140 170L134 240M160 180L158 246M226 180L232 236M244 176L256 250"/><path d="M120 150Q96 152 100 184Q102 200 86 214"/><path d="M80 262L150 262M190 262L198 262"/></g></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g fill="none" stroke="#333" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M40 270H360" stroke="#bbb"/><path d="M130 150Q200 130 260 150Q275 185 255 195Q195 205 140 195Q120 180 130 150Z" fill="#c8a27a"/><path d="M245 155L270 95Q275 80 290 85L320 110Q328 122 315 125L290 118L275 165" fill="#c8a27a"/><path d="M272 92L268 72L284 86M262 105Q250 120 252 140M258 100Q244 112 246 128" /><circle cx="296" cy="100" r="2" fill="#333"/><path d="M290 93Q296 90 300 94"/><path d="M150 195L146 268M170 198L176 268M232 198L228 268M250 194L258 268"/><path d="M130 158Q108 170 112 205Q114 215 106 222"/><path d="M325 70Q325 55 338 55Q350 57 345 70Q338 78 338 86M338 98V100"/></g></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<g transform="rotate(-6 180 150)" fill="#8b5a2b">
+<ellipse cx="170" cy="140" rx="62" ry="28"/>
+<path d="M220 132 L250 80 L268 64 L286 62 L298 76 L286 88 L280 102 L256 160 Z"/>
+<path d="M270 62 L266 44 L280 56 Z"/>
+<path d="M112 136 Q84 126 72 150 Q90 156 112 152 Z" fill="#6b4220"/>
+<rect x="122" y="160" width="11" height="54"/>
+<rect x="142" y="162" width="11" height="52"/>
+<rect x="188" y="162" width="11" height="50"/>
+<rect x="208" y="160" width="11" height="56"/>
+</g>
+<circle cx="292" cy="78" r="3" fill="#000"/>
+<path d="M60 240 Q120 228 180 246 T300 262 T370 240" fill="none" stroke="#aaa" stroke-width="2" stroke-dasharray="3 9"/>
+<ellipse cx="330" cy="120" rx="10" ry="3" fill="#ddd"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" fill="#b97a4b">
+<path d="M96 172a84 50 0 1 0 168 0a84 50 0 1 0-168 0M144 200l-6 58h20l6-52Zm24 0-2 58h22l2-58Zm48 3-2 53h20l4-54Zm12-15 4 70h22l-2-75ZM220 140l50-60 32 28-30 82-40 15Zm62-60c-6-24-18-36-30-40 12 20 13 36 20 50Zm14-2c4-26 18-40 32-44-2 20-10 38-16 50ZM270 90q2-28 30-28 40 0 48 38 2 30-28 32l-25 8q-27-6-25-32Z"/>
+<path fill="#7c4b2e" d="M104 150C72 148 54 176 58 222c16-22 20-46 48-52ZM280 74c-20 6-35 26-45 54 17-10 29-18 41-20Z"/>
+<ellipse cx="332" cy="112" rx="18" ry="14" fill="#d9a071"/>
+<circle cx="310" cy="92" r="8" fill="#fff" stroke="#4a2e1e" stroke-width="2"/>
+<circle cx="312" cy="94" r="3" fill="#2b1a12"/>
+<path d="M300 81q11-6 21 2" fill="none" stroke="#5c3a24" stroke-width="2.5"/>
+<ellipse cx="340" cy="108" rx="3" ry="4" fill="#6b4026"/>
+<path d="M327 124q8-5 15 1" fill="none" stroke="#5c3a24" stroke-width="2"/>
+<path d="M358 65c0 8-8 14-8 21 0 6 6 10 12 6s4-12-4-27Z" fill="#8fc7e8"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g transform="rotate(-6 180 150)" fill="#8b5a2b" stroke="#8b5a2b" stroke-linecap="round"><ellipse cx="160" cy="150" rx="58" ry="26" stroke="none"/><path d="M200 140L218 92L246 84L252 98L232 112L214 152Z" stroke="none"/><path d="M222 90L220 72L232 86Z" stroke="none"/><path d="M104 140Q78 146 90 178" fill="none" stroke-width="6"/><path d="M125 168L120 232M142 172L144 236M180 172L178 232M196 168L202 228" stroke-width="9"/></g><circle cx="239" cy="99" r="3" fill="#222"/><path d="M90 246H230" stroke="#bbb" stroke-width="3" stroke-dasharray="6 10" stroke-linecap="round"/><circle cx="330" cy="60" r="3" fill="#bbb"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<g stroke="#4a3428" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+<path d="M120 220q-45 0-60 45 35-5 52-25-15 25-15 45 40-15 45-65z" fill="#8b5a3c"/>
+<path d="M130 225v40M180 228v37M245 228v37M285 225v40" fill="none"/>
+<ellipse cx="205" cy="190" rx="95" ry="55" fill="#c98f5f"/>
+<path d="M250 170l38-75 65 20-15 70-50 30z" fill="#c98f5f"/>
+<path d="M310 110q-28-28-14-42 22 2 32 38" fill="#c98f5f"/>
+<path d="M363 113q6-36 24-33 12 22-8 44" fill="#c98f5f"/>
+<path d="M305 125q35-25 70 5 25 25 0 50-25 30-62 5-25-20-8-60z" fill="#c98f5f"/>
+<path d="M345 133q15-12 27 0 5 15-12 22-17 0-15-22z" fill="#fff"/>
+<circle cx="364" cy="141" r="5" fill="#2b1e18" stroke="none"/>
+<path d="M325 122q12-10 28-4" fill="none"/>
+<circle cx="380" cy="162" r="3" fill="#2b1e18" stroke="none"/>
+<path d="M355 180q10 5 17-2" fill="none"/>
+<path d="M306 98q0 15 10 22 8-11 2-26" fill="#8ec5e8"/>
+</g>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f4f1ea"/>
+<circle cx="70" cy="60" r="6" fill="#bbb"/>
+<path d="M60 250Q200 256 345 246" fill="none" stroke="#777" stroke-width="2"/>
+<ellipse cx="190" cy="170" rx="70" ry="35" fill="#8b5a2b"/>
+<path d="M230 150L262 92L284 88L292 112L266 160Z" fill="#8b5a2b"/>
+<ellipse cx="295" cy="95" rx="22" ry="13" transform="rotate(-25 295 95)" fill="#8b5a2b"/>
+<path d="M282 84L276 66L292 80Z" fill="#6b4420"/>
+<circle cx="300" cy="94" r="2.5" fill="#000"/>
+<path d="M122 165Q96 176 108 204Q114 182 126 172Z" fill="#6b4420"/>
+<rect x="142" y="193" width="11" height="52" fill="#8b5a2b"/>
+<rect x="164" y="193" width="11" height="52" fill="#8b5a2b"/>
+<rect x="206" y="193" width="11" height="52" fill="#8b5a2b"/>
+<rect x="228" y="193" width="11" height="52" fill="#8b5a2b"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><ellipse cx="200" cy="260" rx="110" ry="12" fill="#eee"/><g fill="#532"><path d="M288 150q40-5 34 35-4 30 16 45-26 3-35-27-8-23-18-28zM138 74q20 11 36 56l16 12q-30-30-48-50-6-10-4-18zM132 80q-18-20-34-8 14 4 26 18zM194 238l16-6-3 13-17 5zM255 245h21v13h-21zM233 245h20v13h-20zM145 245h21v13h-21z"/></g><g fill="#963"><path d="M250 195l8 55h18l-6-55zM232 198l4 52h17l-4-52zM178 195q3 29 16 43l16-6q-14-14-16-37z"/></g><g fill="#b85"><path d="M150 198l-2 52h18l2-52zM150 140q60-25 125 0 25 15 17 45-12 25-52 25h-70q-32-5-35-35-2-20 15-35zM155 150q-10-40-25-65l30-15q20 30 35 70zM134 78q-22-8-28 22l-28 36q-10 14 0 26 14 14 30 4 10-8 16-22l22-34q14-12 4-32z"/></g><circle cx="108" cy="104" r="10" fill="#fff"/><circle cx="104" cy="107" r="5" fill="#210"/><path d="M88 155q7 6 14 2-6 4-14-2z" fill="#654"/><path d="M85 48q-10 14 0 20 10-6 0-20z" fill="#7ac"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<path d="M130 150Q200 118 258 140L266 152Q270 164 254 170L142 176Q124 170 130 150Z" fill="#8a6a4a"/>
+<path d="M250 144L276 82L298 88L282 152Z" fill="#8a6a4a"/>
+<path d="M276 82L292 56L318 68L306 88L298 92Z" fill="#8a6a4a"/>
+<path d="M292 56L294 42L302 60Z" fill="#8a6a4a"/>
+<path d="M276 82L262 98L270 94L282 84Z" fill="#5c4530"/>
+<path d="M242 168H250V226H242Z M256 168H264V226H256Z" fill="#8a6a4a"/>
+<path d="M124 172L114 226L122 228L132 174Z M138 172H146V226H138Z" fill="#8a6a4a"/>
+<path d="M130 152Q108 150 112 178Q118 164 134 164Z" fill="#5c4530"/>
+<circle cx="302" cy="72" r="2.5" fill="#222"/>
+<path d="M70 240H110M140 246H170M196 240H206M232 248H250" stroke="#aaa" stroke-width="2" stroke-dasharray="3 6" fill="none"/>
+<circle cx="340" cy="206" r="2" fill="#aaa"/>
+<circle cx="356" cy="186" r="1.5" fill="#aaa"/>
+<circle cx="372" cy="168" r="1" fill="#aaa"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<g fill="#b73">
+<path d="M168 180c4-36 48-50 92-38 39 11 58 38 38 63-34 28-98 24-130-3z"/>
+<path d="M176 175c-16-24-30-52-43-73l-25 17c12 25 20 52 26 78z"/>
+<path d="M133 102c-21-6-45 5-61 24-10 12-9 25 2 31 10 5 20 1 24-6 10 7 26 4 31-8 4-9 2-17-3-23 5-5 8-11 7-18z"/>
+<path d="M118 101c-14-19-27-28-37-19-1 14 11 26 24 30zM128 97c6-21 17-29 24-18 0 14-9 25-17 31z"/>
+<path d="M178 196l-8 48h16l9-45zM204 210l-4 40h15l5-40zM262 211l6 39h15l-7-44zM286 198l9 42h15l-13-52z"/>
+</g>
+<circle cx="96" cy="124" r="9" fill="#fff"/>
+<circle cx="101" cy="119" r="3" fill="#222"/>
+<g fill="#654">
+<path d="M300 170c24 8 34 29 27 58 12-17 12-42-4-56-7-6-15-7-23-2z"/>
+<path d="M135 88c18 13 21 36 12 58 14-16 16-38 6-55zM153 113c14 13 18 34 12 52 12-17 11-37 0-51z"/>
+<path d="M169 244h17v8h-17zM198 250h17v8h-17zM267 250h18v8h-18zM295 240h18v8h-18z"/>
+<circle cx="79" cy="144" r="2"/>
+<path d="M78 155q8-6 16 0q-8 4-16 0z"/>
+</g>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect width="400" height="300" fill="#fff"/><path d="M228 185L222 262M242 185L248 262M162 185L158 262M176 185L182 262" stroke="#555" stroke-width="9" stroke-linecap="round"/><ellipse cx="200" cy="170" rx="55" ry="28" fill="#555"/><path d="M232 152L262 100L282 104L270 150Z" fill="#555"/><ellipse cx="280" cy="98" rx="18" ry="11" transform="rotate(-20 280 98)" fill="#555"/><path d="M292 100L308 112L296 114Z" fill="#555"/><path d="M272 88L270 74L281 86Z" fill="#555"/><path d="M147 160Q122 165 128 192Q134 176 147 174Z" fill="#555"/><circle cx="335" cy="60" r="3" fill="#999"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><path d="M40 262h320" stroke="#8a7" stroke-width="4" stroke-linecap="round"/><g fill="#a0703f" stroke="#5a3a1c" stroke-width="3" stroke-linejoin="round"><path d="M135 180v80h12l4-62M165 185v75h12l2-70M235 185v75h12l3-72M262 178v82h12l2-85"/><ellipse cx="205" cy="170" rx="80" ry="38"/><path d="M262 160l30-55 18 8-22 62z"/><path d="M285 100c5-12 30-15 42 0l14 28c3 8-6 14-14 10l-36-12z"/><path d="M296 96l-2-16 10 12M310 94l6-14 2 16"/></g><path d="M125 160c-20 5-25 40-15 60" fill="none" stroke="#4a2c12" stroke-width="7" stroke-linecap="round"/><path d="M292 110c-10 15-18 35-24 55" fill="none" stroke="#4a2c12" stroke-width="6"/><circle cx="318" cy="112" r="3.5" fill="#222"/><circle cx="333" cy="132" r="2" fill="#5a3a1c"/><path d="M345 50c0-14 22-14 22 0 0 10-11 10-11 22" fill="none" stroke="#999" stroke-width="5" stroke-linecap="round"/><circle cx="356" cy="86" r="3.5" fill="#999"/></svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f5f3ee"/>
+<g transform="translate(262 196) rotate(-9) scale(0.75)" fill="#6b4a2b">
+<ellipse cx="0" cy="0" rx="60" ry="28"/>
+<path d="M45 -10L68-62Q78-76 94-72L100-60Q90-54 88-40L72 10Z"/>
+<path d="M88-70L110-60L104-52L86-58Z"/>
+<circle cx="95" cy="-62" r="2.5" fill="#f5f3ee"/>
+<path d="M-50-5Q-82-22-96-4L-92 0Q-72-8-50 8Z"/>
+<rect x="-45" y="18" width="10" height="46"/>
+<rect x="-26" y="18" width="10" height="46"/>
+<rect x="30" y="18" width="10" height="46" transform="rotate(14 35 18)"/>
+<rect x="48" y="18" width="10" height="46" transform="rotate(-10 53 18)"/>
+</g>
+<circle cx="70" cy="250" r="3" fill="#6b4a2b"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<ellipse cx="235" cy="145" rx="78" ry="43" fill="#d95" stroke="#532" stroke-width="6"/>
+<path d="M180 120C150 130 138 165 130 198l32 12c8-32 24-52 55-58z" fill="#d95" stroke="#532" stroke-width="6"/>
+<path d="M132 190c-18 2-33 12-38 27-4 13 6 24 22 25l25-3c14-4 22-16 18-29-4-12-14-20-27-20z" fill="#d95" stroke="#532" stroke-width="6"/>
+<path d="M137 188c-5-17 3-26 13-22 6 3 2 14-4 24z" fill="#d95" stroke="#532" stroke-width="6"/>
+<circle cx="128" cy="211" r="8" fill="#fff"/>
+<circle cx="126" cy="213" r="3" fill="#532"/>
+<circle cx="101" cy="225" r="2" fill="#532"/>
+<path d="M105 234c5 4 10 4 15 0" fill="none" stroke="#532" stroke-width="3"/>
+<path d="M189 180l-8 63h-12l8-63zm16 0 4 63h12l-4-63zm54 0 2 63h12l-4-63zm18 0 10 60h12l-14-60z" fill="#d95" stroke="#532" stroke-width="4"/>
+<path d="M310 130c25 8 32 36 18 62-5 9-14 10-18 3" fill="none" stroke="#532" stroke-width="10"/>
+</svg>`,
+`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+<rect width="400" height="300" fill="#f5f3ee"/>
+<path d="M40 230 H360" stroke="#bbb" stroke-width="2" stroke-dasharray="4 8"/>
+<ellipse cx="200" cy="232" rx="70" ry="5" fill="#ddd"/>
+<g fill="#7a5c43">
+<ellipse cx="190" cy="150" rx="90" ry="38"/>
+<rect x="130" y="172" width="14" height="58"/>
+<rect x="150" y="172" width="14" height="58"/>
+<rect x="232" y="172" width="14" height="58"/>
+<rect x="252" y="172" width="14" height="58"/>
+<path d="M248 135 L270 60 L305 52 L322 72 L300 84 L282 135 Z"/>
+<path d="M100 135 Q70 145 78 185 Q92 158 108 150 Z"/>
+<path d="M272 60 L274 42 L284 58 Z"/>
+</g>
+<circle cx="306" cy="68" r="3" fill="#fff"/>
+<circle cx="335" cy="250" r="3" fill="#ccc"/>
+<circle cx="350" cy="240" r="2" fill="#ccc"/>
+</svg>`
+];
 const sizes = files.map(file => new TextEncoder().encode(file).length);
-const LEN = 47, pathName = 'public/horse.svg';
-const chapters = [[0,'The choice'],[3,'Earlier'],[5.4,'The brief'],[10.6,'One commit'],[15.6,'Three agents'],[21.2,'my-site-1'],[25.35,'my-site-2'],[29.65,'my-site-3'],[34.65,'The decision'],[40.6,'404'],[43.5,'hostside']];
+const LEN = 40, pathName = 'public/horse.svg';
+const chapters = [[0,'The choice'],[3,'Earlier'],[5.4,'The brief'],[8.8,'The script'],[11.5,'One commit'],[13.9,'Three agents'],[17.5,'Three horses'],[21.35,'The decision'],[27.4,'404'],[30.3,'Thirty'],[36.5,'hostside']];
 const $ = sel => document.querySelector(sel);
 const frame = $('#frame');
 const portrait = matchMedia('(max-aspect-ratio:4/5)');
@@ -223,7 +514,7 @@ function website(stage,finished){
   place(caption,W/2,tall?1458:691);
   const brief=group(stage);
   const width=tall?700:1232, height=tall?565:445;
-  group(brief,rect(12,12,width,height,ink)+paper(width,height)+terminal(43,50)+mono(106,62,37,'The brief','start',700)+rule(0,100,width));
+  group(brief,rect(12,12,width,height,ink)+paper(width,height)+terminal(43,50)+mono(106,62,37,'brief.txt','start',700)+rule(0,100,width));
   const lines=tall?['Draw a horse for','the 404 page.','SVG. Under 1 KB.','It should look a','little lost.']:
     ['Draw a horse for the 404 page.','SVG. Under 1 KB.','It should look a little lost.'];
   const size=tall?52:57, step=tall?80:92;
@@ -242,6 +533,63 @@ function website(stage,finished){
       n-=lines[i].length+1;
     }
     show(caret,t<9.95||t>10.27);
+  };
+}
+
+// The script on its sheet: typed at 10.6, and changed at the end.
+function script(stage){
+  const width=tall?700:1320, height=tall?640:480, size=tall?34:39, step=tall?64:66, top=tall?178:171;
+  const sheet=group(stage,rect(12,12,width,height,ink)+paper(width,height)+terminal(43,50)+mono(106,62,37,'horses.sh','start',700)+rule(0,100,width));
+  place(sheet,(W-width)/2-(tall?0:6),(H-height)/2-(tall?60:0));
+  const lines=['brief=$(cat brief.txt)','for i in 1 2 3; do','  box=$(hostside up)',
+    ...(tall?['  hostside run $box --detach \\','    -- claude -p "$brief"']:['  hostside run $box --detach -- claude -p "$brief"']),'done'];
+  const rows=lines.map((_,i)=>group(sheet,`<text class="mono" xml:space="preserve" x="44" y="${top+i*step}" font-size="${size}" font-weight="600"><tspan></tspan><tspan class="red" font-weight="800"></tspan><tspan></tspan></text>`).firstChild);
+  const caret=group(sheet,rect(0,-size*.79,size*.52,size,red));
+  const write=(row,a,b='',c='')=>[a,b,c].forEach((x,i)=>content(rows[row].children[i],x));
+  const at=(row,n)=>place(caret,44+em*size*n+2,top+row*step);
+  return {sheet,lines,write,at,caret};
+}
+function writing(stage){
+  const {lines,write,at,caret}=script(stage), total=lines.join('\n').length;
+  return t=>{
+    let n=Math.floor(total*ramp(t,.1,1.85));
+    lines.forEach((line,i)=>{
+      write(i,line.slice(0,Math.max(0,n)));
+      if(n>=0) at(i,Math.min(n,line.length));
+      n-=line.length+1;
+    });
+    show(caret,t<2.05||t>2.35);
+  };
+}
+// The same script, one word different. Then what it does.
+function thirty(stage){
+  const {sheet,lines,write,at,caret}=script(stage);
+  attr(caret.firstChild,'width',5); // a bar: it stands before a semicolon
+  lines.forEach((line,i)=>write(i,line));
+  const before='for i in ', old='1 2 3', now='{1..30}', after='; do';
+  const wall=group(stage,rect(0,0,W,H,'white'));
+  // Each box is a small sheet with its name in the corner; the drawing's empty margin is trimmed.
+  const cols=tall?3:6, rows=30/cols, gap=tall?24:18, w=tall?200:192, h=w*.75, cell=h+(tall?12:12);
+  const x0=(W-cols*w-(cols-1)*gap)/2, y0=(H-rows*cell+12)/2;
+  const tiles=herd.map((file,i)=>{
+    const tile=group(wall,rect(5,5,w,h,ink)+rect(0,0,w,h)), art=group(tile,file).firstElementChild;
+    attr(art,'viewBox','18 11 382 286.5');
+    attr(art,'width',w); attr(art,'height',h); if(!art.hasAttribute('fill')) attr(art,'fill','black');
+    group(tile,`<rect width="${w}" height="${h}" fill="none" stroke="${ink}" stroke-width="3"/>`+mono(10,22,tall?18:16,`my-site-${i+4}`,'start',750,true));
+    return {tile,x:x0+(i%cols)*(w+gap),y:y0+Math.floor(i/cols)*cell};
+  });
+  return t=>{
+    const gone=Math.floor(old.length*ramp(t,.62,.92)), typed=Math.floor(now.length*ramp(t,1.02,1.5));
+    const word=t<1.02?old.slice(0,old.length-gone):now.slice(0,typed);
+    write(1,before,t<.62?'':word,t<.62?old+after:after);
+    at(1,before.length+word.length-0); show(caret,t<2.05&&!(t>.3&&t<.45));
+    const run=t>=2.1;
+    show(sheet,!run); show(wall,run);
+    tiles.forEach(({tile,x,y},i)=>{
+      // Slow for the first few, then all at once.
+      const a=2.22+1.75*Math.pow(i/(tiles.length-1),.62), p=move(t,a,a+.16), s=.8+.2*p;
+      show(tile,p>0); place(tile,x+w*(1-s)/2,y+h*(1-s)/2,s);
+    });
   };
 }
 
@@ -337,28 +685,28 @@ function work(stage){
   const isolation=heading(stage,'Same path.','Separate files.');
   // Feed the next sheet out from behind the last one in portrait.
   const boxes=[2,1,0].map(i=>machine(stage,i,col,sheetY)).reverse();
-  const checkout=group(stage,paper(width,tall?367:208));
+  const checkout=group(stage,paper(width,tall?202:208));
   place(checkout,margin,sheetY);
   const panel=checkout.firstChild;
   const repo=group(checkout,commit(53,46)+mono(97,59,38,'my-site','start',700)+mono(299,58,32,'b7baa90'));
   const original=group(checkout,label(width-30,58,tall?27:35,'Your checkout','','end',650));
   const clean=group(checkout,label(width-30,58,tall?33:35,tall?'Checkout unchanged.':'Your checkout is unchanged.','','end',650));
   const entries=group(checkout,rule(0,90,width));
-  const jobs=[0,1,2].map(i=>command(entries,tall?45:27+i*(col+24),tall?167+84*i:165,tall?53:44,'hostside up',11.02+i,11.72+i));
+  command(entries,tall?45:27,tall?167:165,tall?53:44,'./horses.sh',0,.01)(1);
   return t=>{
     const edit=move(t,15.59,16.18);
     show(start.node,t<15.8); show(start.end,t>=11.72); show(seconds,t>=12.65);
     show(agents.node,t>=15.8&&t<18.92); show(agents.end,t>16.55);
     show(isolation.node,t>=18.92);
-    attr(panel,'height',mix(tall?367:208,90,edit));
+    attr(panel,'height',mix(tall?202:208,90,edit));
     show(entries,edit===0); show(original,edit<.5); show(clean,edit>=.5);
     if(tall) show(repo.lastChild,edit<.5);
-    for(let i=0;i<3;i++){jobs[i](t);boxes[i](t,edit);}
+    for(let i=0;i<3;i++)boxes[i](t,edit);
   };
 }
 
-// A close-up of each of the three concurrent writes. Cue points are local
-// seconds at the ends of the actual SVG elements, in document order.
+// The three concurrent writes, side by side. Cue points are the ends of the
+// actual SVG elements, in document order; each panel sets its own pace.
 const cues=[
   [.12,.39,.78,1.04,1.28,1.43,1.66,1.81,1.96,2.11,2.26,2.55,2.76],
   [.26,.51,.74,1.08,1.33,1.46,1.58,1.79,1.97,2.14,2.30,2.43,2.55,2.66,2.82,2.98],
@@ -377,60 +725,58 @@ function trace(el){
     attr(el,'style',`${outline}stroke-dasharray:${len};stroke-dashoffset:${len*(1-ramp(p,0,.89))};fill-opacity:${ease(p,.51,1)}`);
   };
 }
-function closeUp(parent,i){
-  const sheet=group(parent,rect(0,0,W,H,i===0?'#f5f1e8':'white'));
-  const top=tall?240:101, base=tall?1288:638;
-  const header=group(sheet,mono(margin,tall?123:68,tall?61:45,`my-site-${i+1}`,'start',750,true)+
-    mono(tall?margin:W-margin,tall?199:67,tall?42:37,pathName,tall?'start':'end',600)+
-    rule(margin,top,W-2*margin));
-  const footer=group(sheet,rule(margin,base,W-2*margin));
+function panel(parent,i){
+  // One third of the frame each: columns when wide, rows when tall.
+  const w=tall?W:W/3, h=tall?H/3:H, px=tall?0:i*w, py=tall?i*h:0, pad=tall?margin:30;
+  const root=group(parent,`<clipPath id="cut${i}"><rect/></clipPath>`);
+  const clip=root.querySelector('rect');
+  const sheet=group(root); attr(sheet,'clip-path',`url(#cut${i})`);
+  const back=group(sheet,rect(px,py,w,h,i===0?'#f5f1e8':'white'));
   const art=drawing(sheet,i);
-  sheet.append(header,footer);
-  const scale=tall?[2.08,2.42,3.32][i]:[2.38,2.19,2.12][i];
-  const cx=[200,228,180][i], cy=[154,161,163][i];
+  const words=group(root,(i?`<path class="rule" d="M${px} ${py}${tall?'h'+w:'v'+h}"/>`:'')+
+    mono(px+pad,py+(tall?66:62),tall?44:38,`my-site-${i+1}`,'start',750,true));
+  const count=group(words,mono(px+w-pad,py+(tall?64:h-34),tall?36:32,'','end',750)).firstChild;
+  const size=tall?25:20, baseline=py+h-(tall?26:84);
+  const code=group(words,mono(px+pad,baseline,size,'')).firstChild;
+  const caret=group(words,rect(0,-size*.8,size*.5,size,red));
+  const scale=tall?[1.55,1.5,1.72][i]:[1.5,1.47,1.95][i];
+  const cx=[200,232,167][i], cy=[158,164,166][i];
   const plot=art.parts.map(trace);
   const tags=[...files[i].matchAll(/<(?:rect|ellipse|circle|line|path)\b[^>]*>/g)];
-  const baseline=tall?1373:710;
-  const code=group(footer,mono(margin,baseline,tall?33:30,'')).firstChild;
-  const count=group(footer,mono(W-margin,tall?1502:713,tall?57:41,'','end',750)).firstChild;
-  const caret=group(footer,rect(0,-24,15,31,red));
-  const ends=cues[i];
-  return (t,x,closing)=>{
-    place(sheet,x,0);
-    show(sheet,Math.abs(x)<W);
-    if(Math.abs(x)>=W)return;
-    const offset=closing*H*.7;
-    place(header,0,-offset);
-    place(footer,0,offset);
-    // Match the last horse into the contact sheet without a cut.
-    const small=plate(2);
+  // All three start together and each finishes in its own time.
+  const pace=cues[i].at(-1)/[2.25,3.05,2.7][i], small=plate(i);
+  return (t,closing)=>{
+    show(root,closing<1||i===2);
+    attr(words,'opacity',1-ramp(closing,0,.4)); attr(back,'opacity',1-closing);
+    attr(clip,'x',mix(px,small.x,closing)); attr(clip,'y',mix(py,small.y,closing));
+    attr(clip,'width',mix(w,small.w,closing)); attr(clip,'height',mix(h,small.h,closing));
     const s=mix(scale,small.w/400,closing);
-    place(art.root,mix(W/2-scale*cx,small.x,closing),mix((top+base)/2-scale*cy,small.y,closing),s);
-    if(i===2) art.pose(blink(t,4.31));
+    place(art.root,mix(px+w/2-scale*cx,small.x,closing),mix(py+h*(tall?.53:.49)-scale*cy,small.y,closing),s);
+    if(i===2) art.pose(blink(t,3.2));
+    const ends=cues[i], u=(t-.12)*pace;
     let n=0;
-    while(n<ends.length && t>=ends[n]) n++;
-    const p=n===ends.length?1:ramp(t,ends[n-1]||0,ends[n]);
+    while(n<ends.length && u>=ends[n]) n++;
+    const p=n===ends.length?1:ramp(u,ends[n-1]||0,ends[n]);
     plot.forEach((draw,j)=>draw(j<n?1:j===n?p:0));
-    // Jump over the group tags between marks. All three files are ASCII.
     const tag=tags[n];
     const bytes=tag?tag.index+Math.ceil(tag[0].length*p):sizes[i];
-    const fragment=tag?files[i].slice(tag.index,bytes).slice(tall?-31:-51):'</svg>';
+    const fragment=tag?files[i].slice(tag.index,bytes).slice(tall?-40:-31):'</svg>';
     content(code,fragment);
-    place(caret,margin+fragment.length*em*(tall?33:30)+3,baseline);
+    place(caret,px+pad+fragment.length*em*size+3,baseline);
     show(caret,n<ends.length);
     content(count,bytes+' bytes');
   };
 }
 function plate(i){
-  // Put the two contenders at opposite ends of the table.
-  const slot=[1,0,2][i];
+  const slot=i; // where its panel was
   const w=tall?432:412;
   return {x:tall?50:60+slot*454,y:tall?80+slot*405:129,w,h:w*.75};
 }
 function mount(stage,i){
   const {x,y,w,h}=plate(i);
   const sheet=group(stage);
-  if(i!==2) place(drawing(sheet,i).root,0,0,w/400);
+  const own=i===2?null:drawing(sheet,i).root;
+  if(own) place(own,0,0,w/400);
   const marks=group(sheet,`<path class="rule" d="M0 17V0H17M${w-17} 0h17v17M${w} ${h-17}v17h-17M17 ${h}H0v-17"/>`);
   const tx=tall?w+44:w/2, anchor=tall?'start':'middle';
   group(sheet,mono(tx,tall?144:h+89,tall?38:43,`my-site-${i+1}`,anchor,750,true)+
@@ -438,10 +784,10 @@ function mount(stage,i){
   return (t,enter)=>{
     const remove=i===0?39.06:39.98;
     const gone=i===2?0:move(t,remove,remove+.16);
-    const travel=i===2?0:1-ramp(enter,.23,1);
+    if(own) show(own,enter===1); // until then the panel's drawing is on its way
     show(sheet,enter>0 && gone<1);
-    if(i===2)attr(sheet,'opacity',ramp(enter,.79,1));
-    place(sheet,x+gone*w/2-(tall?0:travel*980),y+gone*h/2-(tall?travel*930:0),1-gone);
+    attr(sheet,'opacity',ramp(enter,.6,1));
+    place(sheet,x+gone*w/2,y+gone*h/2,1-gone);
     if(i===2){
       const picked=t>=38.1;
       const scale=1-.07*move(t,38.07,38.23);
@@ -452,24 +798,21 @@ function mount(stage,i){
   };
 }
 function competition(stage){
-  const closeups=[0,1,2].map(i=>closeUp(stage,i));
+  const panels=[0,1,2].map(i=>panel(stage,i));
   const mounts=[0,1,2].map(i=>mount(stage,i));
   const rm1=command(stage,margin,tall?1400:707,tall?45:41,'hostside rm my-site-1',38.30,39.06);
   const rm2=command(stage,tall?margin:757,tall?1504:707,tall?45:41,'hostside rm my-site-2',39.22,39.98);
   const cursor=group(stage,`<path d="M0 0L9 84 30 63 47 97 64 88 46 55 76 51Z" fill="${red}" stroke="white" stroke-width="5" stroke-linejoin="round"/>`);
   return t=>{
-    const slide=move(t,25.13,25.55)+move(t,29.43,29.85);
     const closing=move(t,34.57,35.17);
-    closeups[0](t-21.2,-slide*W,0);
-    closeups[1](t-25.46,(1-slide)*W,0);
-    closeups[2](t-29.78,(2-slide)*W,closing);
+    panels.forEach(draw=>draw(t-30.72,closing));
     mounts.forEach(draw=>draw(t,closing));
     // Come to a full stop on the donkey. No drift during the decision.
     const approach=move(t,35.11,35.61);
     const choice=move(t,37.44,37.96);
     const click=1-.23*(ease(t,38.03,38.12)-ease(t,38.12,38.25));
-    const x=mix(tall?233:267,tall?287:1196,choice);
-    const y=mix(tall?280:333,tall?1124:348,choice);
+    const x=mix(tall?233:721,tall?287:1196,choice);
+    const y=mix(tall?685:333,tall?1124:348,choice);
     const arc=Math.sin(choice*Math.PI);
     place(cursor,mix(tall?W+35:W*.4,x,approach)+(tall?arc*73:0),mix(tall?H*.285:H+35,y,approach)+(tall?0:arc*92),click);
     show(cursor,t>35.1&&t<38.33);
@@ -494,9 +837,18 @@ function compose(){
   tall=portrait.matches; W=tall?780:1440; H=tall?1688:810; margin=tall?44:60;
   attr(frame,'viewBox',`0 0 ${W} ${H}`);
   frame.innerHTML=rect(0,0,W,H);
-  cuts=[[0,opening],[3,website],[10.6,work],[21.2,competition],[40.6,g=>website(g,true)],[43.5,endCard]].map(([start,build])=>{
-    const scene=group(frame);
-    return {start,scene,render:build(scene)};
+  // Each scene keeps the clock it was timed in; the third entry turns film time into it.
+  const later=by=>t=>t-by;
+  const pace=points=>t=>{
+    let k=1; while(k<points.length-1&&t>points[k][0]) k++;
+    const [a,b]=[points[k-1],points[k]];
+    return mix(a[1],b[1],(t-a[0])/(b[0]-a[0]));
+  };
+  cuts=[[0,opening,later(0)],[3,website,pace([[3,3],[5.9,5.9],[8.8,10.6]])],[8.8,writing,later(8.8)],
+    [11.5,work,pace([[11.5,10.9],[11.8,11.6],[13.5,14.8],[13.9,15.55],[14.4,16.2],[15.2,17.8],[17.5,21.2]])],
+    [17.5,competition,later(-13.22)],[27.4,g=>website(g,true),later(-13.2)],[30.3,thirty,later(30.3)],[36.5,endCard,later(0)]].map(([start,build,clock])=>{
+    const scene=group(frame), render=build(scene);
+    return {start,scene,render:t=>render(clock(t))};
   });
 }
 function draw(t){

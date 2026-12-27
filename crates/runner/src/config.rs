@@ -383,7 +383,8 @@ pub struct Limits {
     /// Guests are admitted while the sum, over every guest holding a slot, of `mem_mib +
     /// vmm_overhead_mib + proxy_mem_mib` stays within this: size it inside the unit's `MemoryMax`.
     pub mem_budget_mib: u32,
-    /// Added to a guest's memory for its jailer cgroup's `memory.max`: Firecracker's own footprint.
+    /// Added to a guest's memory for what its jailer cgroup is admitted at: Firecracker's own
+    /// footprint and the host's page cache for its disk. The cgroup's `memory.max` is 128 MiB above.
     pub vmm_overhead_mib: u32,
     /// The proxy cgroup's `memory.max`.
     pub proxy_mem_mib: u32,

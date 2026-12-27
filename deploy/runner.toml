@@ -54,7 +54,7 @@ vcpus_max = 2
 # 7 guests of 512 MiB (5152), or 9 of 384 (5472), or 3 of 1536 (5280).
 mem_budget_mib = 5632
 mem_mib_max = 1536            # the most one guest may ask; the default is 2048
-vmm_overhead_mib = 128        # added to a guest's memory for its Firecracker's memory.max
+vmm_overhead_mib = 128        # added to a guest's memory for its Firecracker; its memory.max is 128 MiB above the two
 proxy_mem_mib = 64            # the proxy's memory.max
 cap_front_mem_mib = 32        # a capability front's memory.max; counted for a guest with capabilities on
 disk_mib_max = 16384

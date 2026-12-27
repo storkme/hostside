@@ -788,7 +788,7 @@ There the VMM's refuses 334 of the 423 calls tried, and lets 36 through.</p>
 <span class="hl-key">vcpus_max</span> <span class="hl-punct">=</span> <span class="hl-number">2</span>
 <span class="hl-key">mem_budget_mib</span> <span class="hl-punct">=</span> <span class="hl-number">5632</span>               <span class="hl-comment"># guests are admitted while the sum of their mem_mib + overheads stays within this; inside the unit's 6 GiB</span>
 <span class="hl-key">mem_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">1536</span>                  <span class="hl-comment"># the most one guest may ask; the default is 2048</span>
-<span class="hl-key">vmm_overhead_mib</span> <span class="hl-punct">=</span> <span class="hl-number">128</span>              <span class="hl-comment"># added to a guest's memory for its Firecracker's memory.max</span>
+<span class="hl-key">vmm_overhead_mib</span> <span class="hl-punct">=</span> <span class="hl-number">128</span>              <span class="hl-comment"># added to a guest's memory for its Firecracker; its memory.max is 128 MiB above the two</span>
 <span class="hl-key">proxy_mem_mib</span> <span class="hl-punct">=</span> <span class="hl-number">64</span>                  <span class="hl-comment"># the proxy's memory.max</span>
 <span class="hl-key">cap_front_mem_mib</span> <span class="hl-punct">=</span> <span class="hl-number">32</span>              <span class="hl-comment"># each capability front's memory.max</span>
 <span class="hl-key">disk_mib_max</span> <span class="hl-punct">=</span> <span class="hl-number">16384</span>
@@ -919,7 +919,7 @@ limits now, put the restart key back and reload again.</p>
 stay as they were at its boot. A lower number refuses new boots. Two kinds
 reach a running guest at its own next step: an extend is judged by the new
 <code>max_lifetime_secs</code>, and its end uses the new halt timings.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>from when</th></tr></thead><tbody><tr><td><code>mem_budget_mib</code>, <code>slots</code>, <code>vcpus_max</code>, <code>mem_mib_max</code>, <code>disk_mib_max</code>, <code>disks_max_bytes</code>, <code>state_reserve_bytes</code>, <code>max_lifetime_secs</code></td><td>the next create, start, growth or extend. A budget below what the guests hold now refuses until enough of them end (<code>mem_budget_free_mib</code> is 0 meanwhile). A kept guest bigger than a new maximum is <code>too_big</code> at its next start, as after a restart. A session keeps its deadline; an extend past a new <code>max_lifetime_secs</code> is <code>too_long</code></td></tr><tr><td><code>vmm_overhead_mib</code>, <code>proxy_mem_mib</code>, <code>cap_front_mem_mib</code>, <code>ready_timeout_secs</code>, <code>console_keep_bytes</code></td><td>the next boot. Each boot is admitted and capped with one snapshot of the numbers: its <code>memory.max</code> is the cost it was admitted at, whatever a reload does during the boot. Running guests keep theirs. A console read is capped at the new <code>console_keep_bytes</code> at once</td></tr><tr><td><code>halt_grace_secs</code>, <code>halt_ack_secs</code></td><td>the next end. An end already under way keeps its timings</td></tr><tr><td><code>consoles_kept_max_bytes</code></td><td>the next trim, within a minute. Lowered, it deletes the oldest kept consoles of deleted guests: no guest ends, but those logs are gone</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>key</th><th>from when</th></tr></thead><tbody><tr><td><code>mem_budget_mib</code>, <code>slots</code>, <code>vcpus_max</code>, <code>mem_mib_max</code>, <code>disk_mib_max</code>, <code>disks_max_bytes</code>, <code>state_reserve_bytes</code>, <code>max_lifetime_secs</code></td><td>the next create, start, growth or extend. A budget below what the guests hold now refuses until enough of them end (<code>mem_budget_free_mib</code> is 0 meanwhile). A kept guest bigger than a new maximum is <code>too_big</code> at its next start, as after a restart. A session keeps its deadline; an extend past a new <code>max_lifetime_secs</code> is <code>too_long</code></td></tr><tr><td><code>vmm_overhead_mib</code>, <code>proxy_mem_mib</code>, <code>cap_front_mem_mib</code>, <code>ready_timeout_secs</code>, <code>console_keep_bytes</code></td><td>the next boot. Each boot is admitted and capped with one snapshot of the numbers: its memory limits follow from the cost it was admitted at, whatever a reload does during the boot. Running guests keep theirs. A console read is capped at the new <code>console_keep_bytes</code> at once</td></tr><tr><td><code>halt_grace_secs</code>, <code>halt_ack_secs</code></td><td>the next end. An end already under way keeps its timings</td></tr><tr><td><code>consoles_kept_max_bytes</code></td><td>the next trim, within a minute. Lowered, it deletes the oldest kept consoles of deleted guests: no guest ends, but those logs are gone</td></tr></tbody></table></div>
 <p><strong>Fewer slots</strong> close the slots past the new count. A guest in a closed slot
 keeps it, and its share of the budget, until it ends. Then the slot is not
 handed out again, and <code>slots_free</code> never counts it. <strong>More slots</strong> first
@@ -1329,8 +1329,8 @@ guest's turn first records its own reason: <code>halt</code>, <code>deadline</co
 <pre tabindex="0"><code>jailer --id &lt;id&gt; --exec-file &lt;firecracker&gt; --uid &lt;vm uid&gt; --gid &lt;vm uid&gt;
        --chroot-base-dir &lt;state_dir&gt;/jail --cgroup-version 2
        --parent-cgroup &lt;own cgroup, relative&gt;/guests
-       --cgroup memory.high=&lt;memory.max less an eighth of vmm_overhead_mib; see below&gt;
-       --cgroup memory.max=&lt;mem_mib + vmm_overhead_mib&gt; --cgroup pids.max=64
+       --cgroup memory.high=&lt;mem_mib + seven eighths of vmm_overhead_mib; see below&gt;
+       --cgroup memory.max=&lt;mem_mib + vmm_overhead_mib + 128 MiB&gt; --cgroup pids.max=64
        --resource-limit fsize=&lt;admitted disk size in bytes&gt;
        -- --config-file /vm.json --no-api
 </code></pre>
@@ -1340,11 +1340,17 @@ and a burst of writes fills it with pages that must reach the disk before
 they can be dropped. At <code>memory.high</code> the writer waits for the disk. Without
 it, a host kernel with the multi-gen LRU (<code>/sys/kernel/mm/lru_gen/enabled</code>)
 and a busy disk killed such a guest, however much memory the host had free.
+The kernel holds a writer only once its write is charged, so writes run past
+<code>memory.high</code>, by 44 MiB at the most measured. <code>memory.max</code> is therefore 128
+MiB above what the guest was admitted at. <code>mem_budget_mib</code> does not count
+those 128 MiB: only a guest held at <code>memory.high</code> uses them, for as long as
+its writes take. In the worst case every guest does at once, or a Firecracker
+that has been taken over keeps them.
 <code>vmm_overhead_mib</code> must also hold what cannot be dropped: the host's page
 tables, 4 MiB for each GiB of the guest, and up to 16 MiB for Firecracker
 and the kernel. <code>memory.high</code> is never below that, since it would slow the
-guest for good. With the default of 128 the wait shrinks from 24 GiB of
-guest memory and is gone at 28: raise the overhead for such guests.</p>
+guest for good. With the default of 128 the room above it shrinks from 24
+GiB of guest memory and is gone at 60: raise the overhead for such guests.</p>
 <p>Not <code>--daemonize</code> (it would send the console to <code>/dev/null</code>). Stdin is a
 pipe the runner holds open and never writes to (Firecracker v1.18 takes a
 tty or a FIFO alone as serial input and simply ignores a pipe: nothing is

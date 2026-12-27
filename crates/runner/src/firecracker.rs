@@ -28,19 +28,26 @@ use crate::proxy::{self, Counters, Policy, ProxyProcess};
 use crate::records::Collected;
 use crate::spawner::Spawner;
 
+/// How far past its admitted memory a guest's cgroup may go before the kernel kills it, in MiB.
+/// The kernel holds a writer at `memory.high` only once what it wrote is charged, so writers run
+/// past it: 44 MiB at the most measured, on a slow disk (HS-342). Not counted in the budget: only
+/// a guest that is being held there uses it.
+const HELD_MIB: u64 = 128;
+
 /// `memory.high` and `memory.max` of a guest's cgroup, in bytes. The host's page cache for the
 /// guest's disk is charged there too. When the guest has touched all of its memory, a burst of
 /// writes fills what is left with dirty pages, and a kernel with the multi-gen LRU then kills
 /// Firecracker instead of waiting for the disk (HS-342). At `memory.high` the writer waits. It
-/// lies an eighth of the overhead below the maximum, but never where memory that cannot be
-/// reclaimed would reach it, which would slow the guest for good: the host's page tables, 16
-/// bytes for each 4 KiB page of the guest, and 16 MiB for Firecracker and the kernel's own.
-/// An overhead with no room for both leaves it at the maximum, where it does nothing.
+/// lies an eighth of the overhead below what the guest was admitted at, but never where memory
+/// that cannot be reclaimed would reach it, which would slow the guest for good: the host's page
+/// tables, 16 bytes for each 4 KiB page of the guest, and 16 MiB for Firecracker and the
+/// kernel's own. The maximum is [`HELD_MIB`] above what the guest was admitted at.
 fn memory_limits(mem_mib: u32, overhead_mib: u32) -> (u64, u64) {
     let (mem, overhead) = (u64::from(mem_mib) << 20, u64::from(overhead_mib) << 20);
-    let max = mem + overhead;
+    let admitted = mem + overhead;
+    let max = admitted + (HELD_MIB << 20);
     let unreclaimable = mem / 256 + (16 << 20);
-    ((max - overhead / 8).max(mem + unreclaimable).min(max), max)
+    ((admitted - overhead / 8).max(mem + unreclaimable).min(max), max)
 }
 
 fn jailer_command(cfg: &Config, req: &BootRequest<'_>, parent_cgroup: &str) -> Command {
@@ -731,8 +738,8 @@ mod tests {
         let separator = args.iter().position(|a| *a == "--").unwrap();
         assert_eq!(args[limit + 1], "fsize=67108864");
         assert!(limit + 1 < separator, "the limit belongs to the jailer");
-        // 512 MiB and the overhead of 128: the writer waits 16 MiB before the kill.
-        for want in ["memory.high=654311424", "memory.max=671088640"] {
+        // 512 MiB and the overhead of 128: the writer waits at 624, and the kill is at 768.
+        for want in ["memory.high=654311424", "memory.max=805306368"] {
             let at = args.iter().position(|a| *a == want).unwrap_or_else(|| panic!("no {want} in {args:?}"));
             assert_eq!(args[at - 1], "--cgroup");
             assert!(at < separator, "the limit belongs to the jailer");
@@ -740,17 +747,17 @@ mod tests {
     }
 
     #[test]
-    fn the_writer_waits_an_eighth_of_the_overhead_before_the_kill() {
+    fn a_writer_waits_well_before_the_kill() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(memory_limits(3072, 128), (3184 * MIB, 3200 * MIB));
-        assert_eq!(memory_limits(3072, 512), (3520 * MIB, 3584 * MIB));
+        assert_eq!(memory_limits(3072, 128), (3184 * MIB, 3328 * MIB));
+        assert_eq!(memory_limits(3072, 512), (3520 * MIB, 3712 * MIB));
         // 24 GiB: 96 MiB of page tables and 16 more end where the eighth begins.
-        assert_eq!(memory_limits(24 << 10, 128), ((24 << 30) + 112 * MIB, (24 << 30) + 128 * MIB));
-        // Above, the page tables push it up, and from 28 GiB it is the maximum: no throttle.
-        assert_eq!(memory_limits(26 << 10, 128), ((26 << 30) + 120 * MIB, (26 << 30) + 128 * MIB));
-        assert_eq!(memory_limits(32 << 10, 128), ((32 << 30) + 128 * MIB, (32 << 30) + 128 * MIB));
+        assert_eq!(memory_limits(24 << 10, 128), ((24 << 30) + 112 * MIB, (24 << 30) + 256 * MIB));
+        // Above, the page tables push it up, and from 60 GiB it is the maximum: no throttle.
+        assert_eq!(memory_limits(32 << 10, 128), ((32 << 30) + 144 * MIB, (32 << 30) + 256 * MIB));
+        assert_eq!(memory_limits(64 << 10, 128), ((64 << 30) + 256 * MIB, (64 << 30) + 256 * MIB));
         // The smallest overhead a config may name.
-        assert_eq!(memory_limits(128, 1), (129 * MIB, 129 * MIB));
+        assert_eq!(memory_limits(256, 1), (273 * MIB, 385 * MIB));
     }
 
     #[tokio::test]

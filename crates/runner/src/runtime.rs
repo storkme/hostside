@@ -702,7 +702,7 @@ impl Runtime {
     /// takes both. The numbers are one snapshot of the config, read under the slots' lock, which
     /// a reload holds while it swaps them: the budget, the cost and the open slots are of one
     /// moment. The snapshot's limits come back with the slot: the boot caps the guest with
-    /// them, so its `memory.max` is the cost it was admitted at.
+    /// them, so its memory limits follow from the cost it was admitted at.
     ///
     /// `judge` is the call's own checks of a live limit (its disk, its lifetime), made against
     /// the same snapshot before anything is taken: pure, no disk I/O, under the slots' lock.

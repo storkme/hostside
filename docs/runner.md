@@ -800,7 +800,7 @@ cap_register_sock = "/run/hostside-gateway/register.sock"  # the default: the ga
 vcpus_max = 2
 mem_budget_mib = 5632               # guests are admitted while the sum of their mem_mib + overheads stays within this; inside the unit's 6 GiB
 mem_mib_max = 1536                  # the most one guest may ask; the default is 2048
-vmm_overhead_mib = 128              # added to a guest's memory for its Firecracker's memory.max
+vmm_overhead_mib = 128              # added to a guest's memory for its Firecracker; its memory.max is 128 MiB above the two
 proxy_mem_mib = 64                  # the proxy's memory.max
 cap_front_mem_mib = 32              # each capability front's memory.max
 disk_mib_max = 16384
@@ -957,7 +957,7 @@ reach a running guest at its own next step: an extend is judged by the new
 | key | from when |
 |---|---|
 | `mem_budget_mib`, `slots`, `vcpus_max`, `mem_mib_max`, `disk_mib_max`, `disks_max_bytes`, `state_reserve_bytes`, `max_lifetime_secs` | the next create, start, growth or extend. A budget below what the guests hold now refuses until enough of them end (`mem_budget_free_mib` is 0 meanwhile). A kept guest bigger than a new maximum is `too_big` at its next start, as after a restart. A session keeps its deadline; an extend past a new `max_lifetime_secs` is `too_long` |
-| `vmm_overhead_mib`, `proxy_mem_mib`, `cap_front_mem_mib`, `ready_timeout_secs`, `console_keep_bytes` | the next boot. Each boot is admitted and capped with one snapshot of the numbers: its `memory.max` is the cost it was admitted at, whatever a reload does during the boot. Running guests keep theirs. A console read is capped at the new `console_keep_bytes` at once |
+| `vmm_overhead_mib`, `proxy_mem_mib`, `cap_front_mem_mib`, `ready_timeout_secs`, `console_keep_bytes` | the next boot. Each boot is admitted and capped with one snapshot of the numbers: its memory limits follow from the cost it was admitted at, whatever a reload does during the boot. Running guests keep theirs. A console read is capped at the new `console_keep_bytes` at once |
 | `halt_grace_secs`, `halt_ack_secs` | the next end. An end already under way keeps its timings |
 | `consoles_kept_max_bytes` | the next trim, within a minute. Lowered, it deletes the oldest kept consoles of deleted guests: no guest ends, but those logs are gone |
 
@@ -1395,8 +1395,8 @@ does not outlive its proxy**: a proxy that ends while its
    jailer --id <id> --exec-file <firecracker> --uid <vm uid> --gid <vm uid>
           --chroot-base-dir <state_dir>/jail --cgroup-version 2
           --parent-cgroup <own cgroup, relative>/guests
-          --cgroup memory.high=<memory.max less an eighth of vmm_overhead_mib; see below>
-          --cgroup memory.max=<mem_mib + vmm_overhead_mib> --cgroup pids.max=64
+          --cgroup memory.high=<mem_mib + seven eighths of vmm_overhead_mib; see below>
+          --cgroup memory.max=<mem_mib + vmm_overhead_mib + 128 MiB> --cgroup pids.max=64
           --resource-limit fsize=<admitted disk size in bytes>
           -- --config-file /vm.json --no-api
    ```
@@ -1407,11 +1407,17 @@ does not outlive its proxy**: a proxy that ends while its
    they can be dropped. At `memory.high` the writer waits for the disk. Without
    it, a host kernel with the multi-gen LRU (`/sys/kernel/mm/lru_gen/enabled`)
    and a busy disk killed such a guest, however much memory the host had free.
+   The kernel holds a writer only once its write is charged, so writes run past
+   `memory.high`, by 44 MiB at the most measured. `memory.max` is therefore 128
+   MiB above what the guest was admitted at. `mem_budget_mib` does not count
+   those 128 MiB: only a guest held at `memory.high` uses them, for as long as
+   its writes take. In the worst case every guest does at once, or a Firecracker
+   that has been taken over keeps them.
    `vmm_overhead_mib` must also hold what cannot be dropped: the host's page
    tables, 4 MiB for each GiB of the guest, and up to 16 MiB for Firecracker
    and the kernel. `memory.high` is never below that, since it would slow the
-   guest for good. With the default of 128 the wait shrinks from 24 GiB of
-   guest memory and is gone at 28: raise the overhead for such guests.
+   guest for good. With the default of 128 the room above it shrinks from 24
+   GiB of guest memory and is gone at 60: raise the overhead for such guests.
 
    Not `--daemonize` (it would send the console to `/dev/null`). Stdin is a
    pipe the runner holds open and never writes to (Firecracker v1.18 takes a

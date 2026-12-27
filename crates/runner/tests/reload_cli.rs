@@ -9,6 +9,12 @@ fn reload(file: &Path, more: &[&str]) -> (Option<i32>, String, String) {
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
+/// The programs that run a guest, as this system's file names them.
+#[cfg(target_os = "linux")]
+const VMM: &str = "jailer = \"/opt/fc/jailer\"\nfirecracker = \"/opt/fc/firecracker\"\n";
+#[cfg(target_os = "macos")]
+const VMM: &str = "vm_helper = \"/opt/hostside-runner/hostside-vm\"\n";
+
 #[test]
 fn a_bad_file_exits_1_and_signals_nobody() {
     let dir = tempfile::tempdir().unwrap();
@@ -25,7 +31,7 @@ fn a_bad_file_exits_1_and_signals_nobody() {
     std::fs::write(
         &file,
         format!(
-            "listen = {{ path = {:?}, uid = \"0\" }}\nstate_dir = \"/var/lib/hostside-runner\"\njailer = \"/opt/fc/jailer\"\nfirecracker = \"/opt/fc/firecracker\"\nproxy = \"/opt/hostside-runner/hostside-proxy\"\nkernel = \"/var/lib/hostside/vmlinux\"\nimage = \"/var/lib/hostside/sandbox-base.ext4\"\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 2000\n",
+            "listen = {{ path = {:?}, uid = \"0\" }}\nstate_dir = \"/var/lib/hostside-runner\"\n{VMM}proxy = \"/opt/hostside-runner/hostside-proxy\"\nkernel = \"/var/lib/hostside/vmlinux\"\nimage = \"/var/lib/hostside/sandbox-base.ext4\"\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = 2000\n",
             run.join("api.sock")
         ),
     )

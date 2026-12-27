@@ -724,11 +724,17 @@ mod tests {
         }
     }
 
+    /// The programs that run a guest, as this system's file names them.
+    #[cfg(target_os = "linux")]
+    const VMM: &str = "jailer = \"/opt/fc/jailer\"\nfirecracker = \"/opt/fc/firecracker\"\n";
+    #[cfg(target_os = "macos")]
+    const VMM: &str = "vm_helper = \"/opt/hostside-runner/hostside-vm\"\n";
+
     /// A runner's file under `dir`, with `slots` and `extra` lines before `[limits]`, and
     /// `limits` in it.
     fn text(dir: &Path, slots: u16, extra: &str, limits: &str) -> String {
         format!(
-            "listen = {{ path = {:?}, uid = \"0\" }}\nstate_dir = {:?}\njailer = \"/opt/fc/jailer\"\nfirecracker = \"/opt/fc/firecracker\"\nproxy = \"/opt/hostside-runner/hostside-proxy\"\nkernel = \"/var/lib/hostside/vmlinux\"\nimage = \"/var/lib/hostside/sandbox-base.ext4\"\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\n{extra}\n[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n{limits}",
+            "listen = {{ path = {:?}, uid = \"0\" }}\nstate_dir = {:?}\n{VMM}proxy = \"/opt/hostside-runner/hostside-proxy\"\nkernel = \"/var/lib/hostside/vmlinux\"\nimage = \"/var/lib/hostside/sandbox-base.ext4\"\nvm_uid_base = 900000\nproxy_uid_base = 910000\nslots = {slots}\n{extra}\n[limits]\ndisks_max_bytes = 1048576\nstate_reserve_bytes = 1\n{limits}",
             dir.join("run").join("api.sock"),
             dir.join("state"),
         )
@@ -912,7 +918,10 @@ mod tests {
         assert_ne!(process_start(child.id()).unwrap(), 0);
         child.kill().unwrap();
         child.wait().unwrap();
+        // A Mac keeps the start read at the open, and looks again just before the signal.
+        #[cfg(target_os = "linux")]
         assert!(Target::started(&fd).is_err(), "an ended process has no start to compare");
+        assert!(Target::hangup(&fd).is_err(), "an ended process is not signalled");
     }
 
     #[test]

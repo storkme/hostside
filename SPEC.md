@@ -1684,11 +1684,17 @@ The scan reads each file's bytes as uploaded; it does not unpack compressed or p
 only when `<name>` is one of the **caller's own** persistent sandboxes, with
 its workspace kept. Otherwise it is refused with `broker_not_owner`; a
 source that is running is `broker_refused` (stop it first: its workspace is
-in use); one an operator holds (*Control socket*) is `broker_held`. A protected source (*Protected sandboxes*) is copied as any is, and the copy is not protected. The runner copies the stopped workspace. The new sandbox's profiles
+in use); one an operator holds (*Control socket*) is `broker_held`. A protected
+source (*Protected sandboxes*) is copied as any is, and the copy is not
+protected. The runner copies the stopped workspace. The new sandbox's profiles
 are checked against the source sandbox's last ones under the client's
 switch rule, as if the source had switched to them (the client's `widen`
 setting; a list by its union, *Profiles that compose*). Taint travels with the
-copy. A copy starts **without its source's `limits`**: a sandbox's own limits
+copy. A sandbox whose session ended by itself may still say `running`, until the
+sweep records the end. A copy asks its runner first: where the guest has
+ended, the broker records that end as the sweep would, and the copy is of a
+stopped sandbox. Where the runner does not answer, the copy goes by the row.
+A copy starts **without its source's `limits`**: a sandbox's own limits
 (*Limits for one sandbox*) do not travel, so a copy of a sandbox held to two
 calls a minute has the client's numbers unless its own request states
 `limits` again. The network is the create's own: a copy of a sandbox with hosts of
@@ -3239,6 +3245,12 @@ sandboxes, as a `source.from` must:
   is checked against `workspaces_max`: the sandbox's disk becomes the
   environment's, so the count does not grow.
 
+A sandbox whose session ended by itself may still say `running`, until the
+sweep records the end. An environment PUT asks its runner first: where the
+guest has ended, the broker records that end as the sweep would, and the PUT
+is of a stopped sandbox. Where the runner does not answer, the PUT goes by the
+row. A stopped sandbox needs no runner read here.
+
 **The checks, in order.** The first that fails is the answer:
 
 1. The request alone, before any lock: the path's `{name}` off its rule
@@ -3256,8 +3268,8 @@ sandboxes, as a `source.from` must:
    client's own hosts*). Profile names are not judged here.
 2. The sandbox, under the lock and the sandbox's turn, its row read again:
    not one of the caller's kept sandboxes with a guest (`broker_not_owner`);
-   held (`broker_held`); protected (`broker_protected`); `starting` or
-   `running` (`broker_refused`); revoked (`broker_refused`); made from the
+   held (`broker_held`); protected (`broker_protected`); record an ended
+   session as above; `starting` or `running` (`broker_refused`); revoked (`broker_refused`); made from the
    environment `{name}` (`broker_bad_request`); with a time limit still to
    come on a grant the defaults name (`broker_refused`).
 3. The defaults: a profile the client does not have, alone or in a list

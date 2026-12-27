@@ -1246,6 +1246,14 @@ impl<'a> SandboxOp<'a> {
     }
 }
 
+/// Under the sandbox's turn, record a session that ended before the sweep saw it.
+async fn source_with_its_end(app: &App, row: Row) -> Result<Row, BrokerError> {
+    if row.status == "running" && crate::sweep::reconcile_ended(app, row.id).await {
+        return app.row(row.id);
+    }
+    Ok(row)
+}
+
 /// The caller's sandbox a call names, which is a use of it.
 fn own_row(ctx: &Ctx, meta: &mut Meta, name: &str) -> Result<Row, BrokerError> {
     let row = ctx.app.own(&ctx.client, name)?;

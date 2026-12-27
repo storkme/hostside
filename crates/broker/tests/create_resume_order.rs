@@ -168,7 +168,11 @@ async fn a_copy_is_judged_in_order() {
     set(&h, &s, "held = 1, status = 'running'");
     refused(&h, TIGHT, "/v1/sandboxes", from(json!({})), 409, "broker_held", "stopped by an operator").await;
     set(&h, &s, "held = 0");
+    // The row says running while the fixture's guest is stopped. Keep the runner
+    // unavailable here to check the row's refusal without reconciling the guest.
+    h.fake.lock().unwrap().get_fails.insert(h.vm_id(&s), (500, "internal"));
     refused(&h, TIGHT, "/v1/sandboxes", from(json!({"profile": "docs"})), 403, "broker_refused", "stop it first").await;
+    h.fake.lock().unwrap().get_fails.clear();
     set(&h, &s, "status = 'stopped'");
     refused(&h, TIGHT, "/v1/sandboxes", from(json!({"grants": ["git.push"]})), 403, "broker_widen", "may not widen capability grants").await;
     refused(&h, TIGHT, "/v1/sandboxes", from(json!({})), 403, "broker_quota", "running").await;

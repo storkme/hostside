@@ -149,6 +149,59 @@ fn not_done<T>(t: &tokio::task::JoinHandle<T>) -> bool {
 
 // ------------------------------------------------------------------ the PUT
 
+/// A PUT records its source's end under its turn, just as a copy does.
+#[tokio::test]
+async fn put_reconciles_an_ended_source_before_saving_it() {
+    let h = start_with(envs(2)).await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    let r = put(&h, "assistant", "env", from(&name)).await;
+    assert_eq!(rc(&r), (403, "broker_refused".into()));
+    assert!(text(&r).contains(&format!("{name} is running: stop it first; an environment is made from a stopped sandbox")));
+    h.fake.lock().unwrap().crash(&vm);
+    let hidden = h.socket.with_extension("hidden");
+    std::fs::rename(&h.socket, &hidden).unwrap();
+    let r = put(&h, "assistant", "env", from(&name)).await;
+    std::fs::rename(&hidden, &h.socket).unwrap();
+    assert_eq!(rc(&r), (403, "broker_refused".into()));
+    assert!(text(&r).contains(&format!("{name} is running: stop it first")));
+    assert_eq!(h.status_of(&name), "running");
+    let before = h.reqs().len();
+    let r = put(&h, "chatbot-a", "env", from(&name)).await;
+    assert_eq!(rc(&r), (403, "broker_not_owner".into()));
+    assert_eq!(h.reqs().len(), before);
+    let r = put(&h, "assistant", "env", from(&name)).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    h.sweep(0).await;
+    assert_eq!(h.sql::<i64>(&format!("SELECT COUNT(*) FROM audit WHERE sandbox = '{name}' AND kind = 'session'")), 1);
+    assert_eq!(h.sql::<String>(&format!("SELECT json_extract(details, '$.runner_reason') FROM audit WHERE sandbox = '{name}' AND kind = 'session'")), "crash");
+    let stopped = kept(&h, "assistant", json!({})).await;
+    let path = format!("/v1/vms/{}", h.vm_id(&stopped));
+    let gets = h.reqs_to("GET", &path).len();
+    let r = put(&h, "assistant", "another", from(&stopped)).await;
+    assert_eq!(r.status, 201, "{}", text(&r));
+    assert_eq!(h.reqs_to("GET", &path).len(), gets);
+}
+
+#[tokio::test]
+async fn put_of_a_crashed_throwaway_does_not_ask_or_change_it() {
+    let h = start_with(envs(2)).await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    let row = || {
+        let db = h.db();
+        let mut stmt = db.prepare("SELECT * FROM sandboxes WHERE name = ?1").unwrap();
+        let count = stmt.column_count();
+        stmt.query_row([&name], |r| Ok((0..count).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>())).unwrap()
+    };
+    let before = row();
+    let sent = h.reqs().len();
+    let r = put(&h, "assistant", "env", from(&name)).await;
+    assert_eq!(rc(&r), (403, "broker_not_owner".into()));
+    assert_eq!(h.reqs().len(), sent);
+    assert_eq!(row(), before);
+}
+
 /// R-51: every refusal of checks 1 to 4, and the seal's `conflict`, changes nothing: no
 /// environment, the sandbox's row as it was, its guest not sealed, and it resumes (the held one
 /// once the operator releases it).

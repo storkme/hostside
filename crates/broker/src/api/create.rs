@@ -288,7 +288,13 @@ fn copy_source(db: &Db, client: &str, from: &str) -> Result<Row, BrokerError> {
 async fn source_turn(ctx: &Ctx, plan: &rules::CreatePlan) -> Result<Option<OwnedMutexGuard<()>>, BrokerError> {
     let Some(from) = &plan.source_from else { return Ok(None) };
     let src = copy_source(&ctx.app.db(), &ctx.client, from)?;
-    Ok(Some(ctx.app.lock(src.id).await))
+    let turn = ctx.app.lock(src.id).await;
+    // Read again under the turn. Held sources retain their existing refusal.
+    let src = ctx.app.row(src.id)?;
+    if !src.held {
+        super::source_with_its_end(&ctx.app, src).await?;
+    }
+    Ok(Some(turn))
 }
 
 /// What the new sandbox's disk is a copy of, if anything, and what comes with it.

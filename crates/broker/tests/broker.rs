@@ -3602,6 +3602,62 @@ async fn a_resume_of_a_guest_that_ended_boots_it_without_waiting_for_the_sweep()
     assert_eq!((h.status_of(&name), session(&h)), ("running".to_string(), session_now));
 }
 
+/// A copy reconciles an ended source under its turn, just as a resume does.
+#[tokio::test]
+async fn a_copy_of_an_ended_guest_does_not_wait_for_the_sweep() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    let vm = h.vm_id(&name);
+    let copy = || h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"source": {"from": name}})));
+    let running = copy().await;
+    assert_eq!((running.status, running.code().as_str()), (403, "broker_refused"));
+    assert_eq!(running.json()["error"]["message"], "source.from must name a stopped sandbox: stop it first");
+    h.fake.lock().unwrap().crash(&vm);
+    h.fake.lock().unwrap().get_fails.insert(vm.clone(), (500, "internal"));
+    let unavailable = copy().await;
+    assert_eq!((unavailable.status, unavailable.code().as_str()), (403, "broker_refused"));
+    assert_eq!(h.status_of(&name), "running");
+    h.fake.lock().unwrap().get_fails.clear();
+    let hidden = h.socket.with_extension("hidden");
+    std::fs::rename(&h.socket, &hidden).unwrap();
+    let unanswered = copy().await;
+    std::fs::rename(&hidden, &h.socket).unwrap();
+    assert_eq!((unanswered.status, unanswered.code().as_str()), (403, "broker_refused"));
+    assert_eq!(h.status_of(&name), "running");
+    let before = h.reqs().len();
+    let other = h.call("chatbot-a", "POST", "/v1/sandboxes", Some(json!({"source": {"from": name}}))).await;
+    assert_eq!((other.status, other.code().as_str()), (403, "broker_not_owner"));
+    assert_eq!(h.reqs().len(), before);
+    assert_eq!(copy().await.status, 201);
+    assert_eq!(h.status_of(&name), "stopped");
+    h.sweep(0).await;
+    assert_eq!(h.sql::<i64>(&format!("SELECT COUNT(*) FROM audit WHERE sandbox = '{name}' AND kind = 'session'")), 1);
+    assert_eq!(h.sql::<String>(&format!("SELECT json_extract(details, '$.runner_reason') FROM audit WHERE sandbox = '{name}' AND kind = 'session'")), "crash");
+    let gets = h.reqs_to("GET", &format!("/v1/vms/{vm}")).len();
+    assert_eq!(copy().await.status, 201);
+    assert_eq!(h.reqs_to("GET", &format!("/v1/vms/{vm}")).len(), gets);
+}
+
+#[tokio::test]
+async fn a_copy_of_an_ended_throwaway_is_refused_without_recording_its_end() {
+    let h = start().await;
+    let name = h.create("assistant", json!({})).await;
+    h.fake.lock().unwrap().crash(&h.vm_id(&name));
+    let row = || {
+        let db = h.db();
+        let mut stmt = db.prepare("SELECT * FROM sandboxes WHERE name = ?1").unwrap();
+        let count = stmt.column_count();
+        stmt.query_row([&name], |r| Ok((0..count).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>())).unwrap()
+    };
+    let before = row();
+    let sent = h.reqs().len();
+    let r = h.call("assistant", "POST", "/v1/sandboxes", Some(json!({"source": {"from": name}}))).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "broker_not_owner"));
+    assert_eq!(h.reqs().len(), sent);
+    assert_eq!(row(), before);
+    assert_eq!(h.status_of(&name), "running");
+}
+
 /// The guest ends after the resume found it running and before the runner is told its names:
 /// the resume is made again, of a stopped sandbox.
 #[tokio::test]

@@ -136,6 +136,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     if row.protected {
         return Err(BrokerError::protected(&row.name));
     }
+    row = super::source_with_its_end(app, row).await?;
     if row.status != "stopped" {
         return Err(BrokerError::refused(format!("{} is {}: stop it first; an environment is made from a stopped sandbox", row.name, row.status)));
     }

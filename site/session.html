@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>A real session · hostside</title>
-<meta name="description" content="The agent can read the ticket. Can it reply? A recorded hostside session, step by step, with every command and the same steps over the HTTP API.">
+<meta name="description" content="The agent can read the ticket. Can it reply? A recorded hostside session, step by step, with every command.">
 <link rel="canonical" href="https://hostside.dev/session.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="hostside">
 <meta property="og:title" content="A real hostside session">
-<meta property="og:description" content="The agent can read the ticket. Can it reply? A recorded hostside session, step by step, with every command and the same steps over the HTTP API.">
+<meta property="og:description" content="The agent can read the ticket. Can it reply? A recorded hostside session, step by step, with every command.">
 <meta property="og:url" content="https://hostside.dev/session.html">
 <meta property="og:image" content="https://hostside.dev/og.png">
 <meta property="og:image:type" content="image/png">
@@ -1153,7 +1153,7 @@
   <symbol id="m-fan-a" viewBox="0 0 1400 1000"><polygon points="0,80 640,165 0,410" opacity=".062"/><polygon points="0,175 880,320 0,555" opacity=".056"/><polygon points="0,280 990,500 0,700" opacity=".062"/><polygon points="0,400 845,680 0,840" opacity=".054"/><polygon points="0,535 590,825 0,940" opacity=".048"/></symbol>
 </defs></svg>
 <main>
-<script>document.documentElement.classList.add("js");(function () { var q = new URLSearchParams(location.search), d = document.documentElement; if (q.get("ink") === "mono") d.dataset.ink = "mono"; if (q.get("schematic") === "none") d.setAttribute("data-sch", "none"); if (q.get("shards") === "0") d.setAttribute("data-shards", "0"); })();</script>
+<script>if (location.hash === "#api") location.replace("./#api");document.documentElement.classList.add("js");(function () { var q = new URLSearchParams(location.search), d = document.documentElement; if (q.get("ink") === "mono") d.dataset.ink = "mono"; if (q.get("schematic") === "none") d.setAttribute("data-sch", "none"); if (q.get("shards") === "0") d.setAttribute("data-shards", "0"); })();</script>
 <div class="walled">
 
   <header class="open">
@@ -1163,7 +1163,7 @@
     <div class="sky">
     <div class="top">
       <a class="wm" href="./" aria-label="hostside 0.7.0, alpha"><b>host</b><span class="w" aria-hidden="true"></span><i>side</i><span class="tag" aria-hidden="true"><span class="ver">0.7.0 · </span>alpha</span></a>
-      <nav aria-label="Main"><a href="./#see">See it run</a><a href="./#for">Is it for you</a><a href="./#run">Install</a><a href="./#proven">Status</a><a href="./docs/index.html">Docs</a><a href="https://github.com/storkme/hostside/issues/new/choose">Feedback</a></nav>
+      <nav aria-label="Main"><a href="./#see">See it run</a><a href="./#api">API</a><a href="./#for">Is it for you</a><a href="./#run">Install</a><a href="./#proven">Status</a><a href="./docs/index.html">Docs</a><a href="https://github.com/storkme/hostside/issues/new/choose">Feedback</a></nav>
       <a class="out" href="https://github.com/storkme/hostside"><svg class="gh" viewBox="0 0 16 16" aria-hidden="true"><path d="M 8 0 c 4.42 0 8 3.58 8 8 a 8.013 8.013 0 0 1 -5.45 7.59 c -.4 .08 -.55 -.17 -.55 -.38 0 -.27 .01 -1.13 .01 -2.2 0 -.75 -.25 -1.23 -.54 -1.48 1.78 -.2 3.65 -.88 3.65 -3.95 0 -.88 -.31 -1.59 -.82 -2.15 .08 -.2 .36 -1.02 -.08 -2.12 0 0 -.67 -.22 -2.2 .82 -.64 -.18 -1.32 -.27 -2 -.27 -.68 0 -1.36 .09 -2 .27 -1.53 -1.03 -2.2 -.82 -2.2 -.82 -.44 1.1 -.16 1.92 -.08 2.12 -.51 .56 -.82 1.28 -.82 2.15 0 3.06 1.86 3.75 3.64 3.95 -.23 .2 -.44 .55 -.51 1.07 -.46 .21 -1.61 .55 -2.33 -.66 -.15 -.24 -.6 -.83 -1.23 -.82 -.67 .01 -.27 .38 .01 .53 .34 .19 .73 .9 .82 1.13 .16 .45 .68 1.31 2.69 .94 0 .67 .01 1.3 .01 1.49 0 .21 -.15 .45 -.55 .38 A 7.995 7.995 0 0 1 0 8 c 0 -4.42 3.58 -8 8 -8 Z"/></svg>GitHub</a>
       <button class="motion" type="button" aria-label="Pause homepage animation" title="Pause homepage animation" hidden>
         <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -1175,7 +1175,7 @@
     </div>
     <div class="intro-wrap"><div class="intro" id="why" aria-labelledby="h-why">
       <h1 class="lead" id="h-why">A real session, step by step</h1>
-      <div class="why"><p>Highlights of a recorded session, with every command written out below, and the same steps over the HTTP API. <a href="./">Back to hostside</a>.</p></div>
+      <div class="why"><p>Highlights of a recorded session, with every command written out below. <a href="./">Back to hostside</a>.</p></div>
     </div></div>
     </div>
   </header>
@@ -1185,10 +1185,6 @@
     <div class="shard l mid-l" aria-hidden="true"><svg viewBox="0 0 1400 1000" preserveAspectRatio="none"><use class="sh-b" href="#m-fan-b"/><use class="sh-a" href="#m-fan-a"/></svg></div>
     <section class="player linebox is-poster" id="player" aria-labelledby="h-player">
       <div class="pl-head"><h2 id="h-player">See it run</h2>
-        <div class="pl-views" role="group" aria-label="Demo view" hidden>
-          <button type="button" data-view="session" aria-pressed="true">CLI session</button>
-          <button type="button" data-view="api" aria-pressed="false">HTTP API</button>
-        </div>
         <span class="pl-duration">step through · about a minute</span>
         <div class="pl-transport"><span class="pl-count"></span>
           <button type="button" class="pl-step pl-prev" title="Previous step" aria-label="Previous step"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v14M16 4l-9 6 9 6Z"/></svg></button>
@@ -1229,124 +1225,6 @@
         <svg class="pl-link" aria-hidden="true"><path d=""/><circle cx="0" cy="0" r="3.5"/></svg>
       </div>
             <div class="pl-bar pl-hint"><div class="pl-ctl"><button type="button" class="pl-again">Restart</button></div><span class="pl-keys"><span class="k-hover">← Back · → Skip · P Play or pause</span><span class="k-touch">Tap to skip a step or choose a dash to jump</span></span></div>
-      <section id="api" aria-labelledby="api-title">
-        <h3 id="api-title">Run a sandbox from your app</h3>
-        <p>Your app sends HTTP over a Unix socket such as <code>/run/hostside/dev/api.sock</code>. Examples show selected response fields.</p>
-        <div class="api-actions" role="group" aria-label="API examples"></div>
-        <div class="api-examples" aria-live="polite">
-          <article>
-            <h4>Create a sandbox</h4>
-            <p>Start from an environment with pi and the project installed. Grant access to the model and read-only access to the tracker.</p>
-            <div class="api-pair">
-              <pre><b>POST /v1/sandboxes</b>
-{
-  "task": "HS-222",
-  "source": {"environment": "hostside"},
-  "timeout_ms": 2400000,
-  "profile": "deny-all",
-  "grants": ["model.openrouter", "tracker.read"]
-}</pre>
-              <pre><b>201 Created</b>
-{
-  "name": "sw-dev-1",
-  "status": "running",
-  "cwd": "/work/sandbox"
-}</pre>
-            </div>
-            <details class="api-curl"><summary>The same request with curl</summary>
-            <pre>curl --unix-socket /run/hostside/dev/api.sock http://localhost/v1/sandboxes -d '{
-  "task": "HS-222",
-  "source": {"environment": "hostside"},
-  "timeout_ms": 2400000,
-  "profile": "deny-all",
-  "grants": ["model.openrouter", "tracker.read"]
-}'</pre></details>
-          </article>
-          <article>
-            <h4>Run the agent</h4>
-            <p>Use the sandbox name from the first response. With <code>detach</code>, your worker gets a command ID immediately and can pick up the logs later.</p>
-            <div class="api-pair">
-              <pre><b>POST /v1/sandboxes/sw-dev-1/commands</b>
-{
-  "command": "pi",
-  "args": ["-p", "Fix HS-222 and run the tests."],
-  "detach": true
-}</pre>
-              <pre><b>200 OK</b>
-{
-  "id": "c-1",
-  "status": "running"
-}</pre>
-            </div>
-          </article>
-          <article>
-            <h4>Stream logs</h4>
-            <p>Follow <code>c-1</code> from another process. Each line is a JSON object. The last line tells your worker how the command finished.</p>
-            <div class="api-pair">
-              <pre><b>GET /v1/sandboxes/sw-dev-1/commands/c-1/logs</b></pre>
-              <pre><b>200 OK · NDJSON</b>
-{"stream":"stdout","data":"All 58 tests pass.\n"}
-{"exit_code":0,"duration_ms":48320,"timed_out":false}</pre>
-            </div>
-          </article>
-          <article>
-            <h4>Check access</h4>
-            <p>See which calls the host allowed or refused. Here the agent read the ticket, but a test write failed because the sandbox lacked <code>tracker.write</code>.</p>
-            <div class="api-pair">
-              <pre><b>GET /v1/sandboxes/sw-dev-1/network</b></pre>
-              <pre><b>200 OK</b>
-{
-  "live": true,
-  "caps": {
-    "tracker.read": {"granted": 5},
-    "tracker.write": {
-      "granted": 0,
-      "refused": {"not_granted": 1}
-    }
-  }
-}</pre>
-            </div>
-          </article>
-          <article>
-            <h4>Allow writes</h4>
-            <p>A <a href="./docs/spec.html#trusted-clients">trusted client</a> with permission to add grants can enable writes while the VM runs. <code>PUT</code> replaces the grant list and its time limits.</p>
-            <label class="api-time" hidden>Write access at 22:20 UTC for
-              <select><option value="1">1 minute</option><option value="10" selected>10 minutes</option><option value="30">30 minutes</option></select>
-            </label>
-            <div class="api-pair">
-              <pre><b>PUT /v1/sandboxes/sw-dev-1/grants</b>
-{
-  "grants": [
-    "model.openrouter",
-    "tracker.read",
-    "tracker.write"
-  ],
-  "for_ms": {"tracker.write": <strong id="api-ms">600000</strong>}
-}</pre>
-              <pre><b>200 OK</b>
-{
-  "until": {
-    "tracker.write": "<strong id="api-end">2026-12-20T22:30:00.000Z</strong>"
-  }
-}</pre>
-            </div>
-          </article>
-          <article>
-            <h4>Check expiry</h4>
-            <p>After the deadline, <code>tracker.write</code> drops off the list automatically. The agent can still read tickets.</p>
-            <div class="api-pair">
-              <pre><b>GET /v1/sandboxes/sw-dev-1</b></pre>
-              <pre><b>200 OK</b>
-{
-  "name": "sw-dev-1",
-  "status": "running",
-  "grants": ["model.openrouter", "tracker.read"]
-}</pre>
-            </div>
-          </article>
-        </div>
-        <p class="api-links"><a href="./docs/spec.html#the-brokers-own-api-v1">API reference →</a><a href="./docs/walkthroughs.html#5-narrow-while-working-wider-to-publish">Python walkthrough →</a></p>
-      </section>
       <!-- BEGIN TRANSCRIPT (generated by build-story-hs3.py from the same data as the player; do not edit by hand) -->
 <details class="pl-about pl-text" id="pl-text" open>
 <summary><span>Read the full session and original commands</span><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></summary>
@@ -2195,61 +2073,6 @@ last used    2026-12-20T22:30:25Z (now)</code></pre>
     function continueNext() { var k = cur; waitNext = false; nextB.hidden = true; interacted = true; started = true; auto = true; runBeat(k + 1); syncPlay(); }
     nextB.addEventListener('click', continueNext);
     settle(0); showPoster('start');
-    // The examples are static. Switching views pauses playback at the current step.
-    var api = $('#api', root), views = $('.pl-views', root);
-    var examples = $$('article', api), actions = $('.api-actions', api);
-    function showExample(index) {
-      examples.forEach(function (example, i) {
-        example.hidden = i !== index;
-        actions.children[i].setAttribute('aria-pressed', i === index);
-      });
-    }
-    examples.forEach(function (example, i) {
-      var heading = $('h4', example), button = document.createElement('button');
-      button.type = 'button'; button.textContent = heading.textContent; heading.className = 'api-h';
-      button.addEventListener('click', function () { showExample(i); });
-      actions.appendChild(button);
-    });
-    showExample(0);
-    var duration = $('.api-time select', api);
-    function showExpiry() {
-      var ms = Number(duration.value) * 60000;
-      $('#api-ms', api).textContent = ms;
-      $('#api-end', api).textContent = new Date(Date.UTC(2026, 11, 20, 22, 20) + ms).toISOString();
-    }
-    duration.addEventListener('change', showExpiry);
-    showExpiry(); duration.parentElement.hidden = false;
-    function showApi(on) {
-      if (on) pauseSession();
-      root.classList.toggle('api-view', on);
-      api.hidden = !on;
-      $$('button', views).forEach(function (button) {
-        button.setAttribute('aria-pressed', (button.dataset.view === 'api') === on);
-      });
-      if (!on && !posterOn) {
-        var betweenChapters = waitNext;
-        settle(cur);
-        if (betweenChapters) showNext(cur);
-      }
-    }
-    api.hidden = true; views.hidden = false;
-    $$('button', views).forEach(function (button) {
-      button.addEventListener('click', function () {
-        var on = button.dataset.view === 'api';
-        if (on === !api.hidden) return;
-        showApi(on);
-        history.replaceState(null, '', on ? '#api' : '#player');
-        root.scrollIntoView({block: 'start'});
-      });
-    });
-    function syncView() {
-      if (location.hash === '#api') {
-        showApi(true);
-        root.scrollIntoView({block: 'start'});
-      } else if (location.hash === '#player' && !api.hidden) showApi(false);
-    }
-    addEventListener('hashchange', syncView);
-    syncView();
 
   })();
 })();

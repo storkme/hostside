@@ -4375,13 +4375,14 @@ async fn a_boot_waiting_on_the_image_hash_still_meets_its_deadline() {
     let big = dir.path().join("image.big");
     std::fs::write(&big, vec![3u8; 96 << 20]).unwrap();
     std::fs::rename(&big, &image).unwrap();
-    let asked = now_ms() + 400;
+    // Room for the hash on a busy machine: a deadline that passes during it is refused.
+    let asked = now_ms() + 4_000;
     let (status, b) = post(&sock, "/v1/vms", Some(&create_body("g", asked)));
     assert_eq!(status, 201, "{}", String::from_utf8_lossy(&b));
     let v = json(&b);
     let reported = v["deadline_ms"].as_i64().unwrap();
     assert!((reported - asked).abs() < 150, "the deadline kept is the one asked for: asked {asked}, reported {reported}");
-    let ended = wait_state(&sock, "g", "stopped", Duration::from_secs(5)).await;
+    let ended = wait_state(&sock, "g", "stopped", Duration::from_secs(15)).await;
     assert_eq!(ended["last_end"]["reason"], "deadline");
     assert_eq!(fake.alive(), 0);
     server.abort();

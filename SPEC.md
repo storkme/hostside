@@ -1792,9 +1792,10 @@ What it means, in the operator's words:
 - A file read again after it was dropped is **read from the disk again**. A
   job that reads more files again and again than the amount holds is slower.
   Choose the amount above what the job reads again and again.
-  Measured on a Rust build in 4 GiB guests that kept 1.5 GiB, two runs
-  beside a guest without the setting: the build took 4 to 6% longer. A
-  small second build a minute later took 32 s against 26 s (one run).
+  Measured on Rust builds in 4 GiB guests that kept 1.5 GiB, beside a guest
+  without the setting: 4 to 6% longer in two runs, and 11 and 29% longer in
+  two later ones on a busy desktop, where a rebuild after a change took 9
+  and 24% longer.
   After the build the guest held about 2 GiB of the host's memory, and the
   one without the setting 4 GiB.
 - It is **no limit** on the guest. The guest can use all of its memory, and

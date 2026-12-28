@@ -60,7 +60,7 @@ STEPS=(
   "scripts/test_oneline.sh"
   "cargo clippy --workspace --locked --all-targets -- -D warnings"
   "python3 scripts/unsafe_ratchet.py"
-  "scripts/tests_in_memory.sh cargo test --workspace --locked --profile ci"
+  "scripts/tests_in_memory.sh scripts/tests_side_by_side.py cargo test --workspace --locked --profile ci"
   "cargo build --release --locked -p hostside-agent --target x86_64-unknown-linux-musl"
   "cargo check -p hostside -p hostside-runner -p hostside-proxy -p hostside-gateway-front -p hostside-vm -p hostside-image-build --target aarch64-apple-darwin --locked"
   "cargo check --locked --target aarch64-unknown-linux-musl -p hostside-agent -p hostside-cap-mcp"
@@ -138,6 +138,7 @@ for step in "${STEPS[@]}"; do
       ;;
   esac
   name=${step#scripts/tests_in_memory.sh }
+  name=${name#scripts/tests_side_by_side.py }
   name=${name%% --*}
   if [ "$rc" = 0 ]; then
     results+=("$name: ok$counts")

@@ -33,8 +33,8 @@
 # fails closed on a rename, so say so to whoever runs deploys before renaming.
 #
 # Where it runs: the repository variable SB_RUNNER names a self-hosted
-# runner's label; unset, GitHub's ubuntu-latest. A self-hosted runner keeps its
-# own CARGO_TARGET_DIR and CARGO_HOME between runs, so nothing here assumes the
+# runner's label; unset, GitHub's ubuntu-latest. A self-hosted runner has its
+# own CARGO_TARGET_DIR and CARGO_HOME, kept or built beforehand, so nothing here assumes the
 # target dir is in the workspace, and the cache step runs on GitHub's runners
 # only. The tests build with the `ci` profile (Cargo.toml): the dev profile
 # with line tables only for debug info, and no incremental build.
@@ -101,11 +101,12 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - if: steps.changes.outputs.rust == 'true'
         run: python3 scripts/unsafe_ratchet.py
+      # Every test binary runs, as many at a time as there are cores (scripts/tests_side_by_side.py).
       # The tests' own temporary files are in memory where there is room (the script says which);
       # nothing else in the job uses that directory. The name is the one the step had: see above.
       - name: Run cargo test --workspace --locked --profile ci
         if: steps.changes.outputs.rust == 'true'
-        run: scripts/tests_in_memory.sh cargo test --workspace --locked --profile ci
+        run: scripts/tests_in_memory.sh scripts/tests_side_by_side.py cargo test --workspace --locked --profile ci
       # After a failure or a cancel too: the directory of a run that was killed.
       - if: always() && steps.changes.outputs.rust == 'true'
         run: scripts/tests_in_memory.sh --clean
